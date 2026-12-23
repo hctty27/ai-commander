@@ -1,0 +1,22 @@
+# AI Commander
+
+A clean, independent Rust implementation of the Desktop Commander experience. Target: strict feature parity with the original open-source device and public remote tooling. No new product features and no claims of vendor affiliation. The original hosted relay is closed source, so this project implements equivalent behavior independently using public interfaces and MIT references.
+
+**Current milestone is a local, read-only protocol preview, not a replacement release.** See [feature parity inventory](docs/upstream-parity.md) and frozen reference schemas in [docs/upstream](docs/upstream/).
+
+The preview binds to loopback only and explicitly disables remote shell and writes until their authorization, process cleanup and original approval semantics are ported and tested. Devices are paired with expiring one-time codes plus PKCE. Separate bearer scopes protect the test owner, the devices and the MCP tools. A test owner authorizes a device, and the agent uses only its own device credential. The server does not forward owner credentials to agents. Device revocation closes the authorized transport; audit records exclude credentials, file contents and arguments. In-memory state is intentionally temporary for the local test. Production OAuth 2.1, metadata/discovery, resource audience restrictions, persistent storage, TLS, UI and actual old-kernel/client interoperability are still pending.
+
+## Build & isolated end-to-end test
+
+Rust toolchain 1.91.1 or newer.
+
+```sh
+cargo build --locked
+python3 tests/smoke.py
+```
+
+The smoke test creates a synthetic local fixture, uses fresh random credentials, starts separate server and agent processes, exercises real authenticated Streamable HTTP MCP using the official rmcp SDK, tests request denial and revocation, then terminates them. Never use production files or credentials. No server outside localhost is contacted by this test.
+
+## Release gate
+
+Complete every original tool in the parity inventory, including rich file handling and UI, auth and process permissions; differential tests against the frozen upstream for behavior; real ChatGPT/Claude/Codex connection, actual target old Linux kernel test (not merely a container), permissions and review, rollback/restore and independent security review. No public deployment until those gates pass.
