@@ -21,6 +21,7 @@ regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 globset = "0.4"
 pulldown-cmark = { version = "=0.13.4", default-features = false }
+yaml-rust2 = { version = "=0.10.4", default-features = false }
 ttf-parser = "=0.25.1"
 subsetter = { version = "=0.2.6", default-features = false }
 lopdf = { version = "0.38", default-features = false }

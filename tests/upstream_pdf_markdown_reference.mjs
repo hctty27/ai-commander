@@ -44,6 +44,52 @@ try{
  for(let i=0;i<4;i++)sameSize(a.getPage(i).getSize(),b.getPage(i).getSize());
  const text=(await h.read(insert)).metadata.pages.map(p=>p.text.trim());assert.deepEqual(text,['Alpha','Layout marker','Beta','Gamma']);
  assert.deepEqual((await h.read(path.join(rust,'layout-insert.pdf'))).metadata.pages.map(p=>p.text.trim()),text);
+ // Frozen upstream front matter merge and actual Chromium PDF rendering.
+ const frontMarkdown=`---
+document_title: Front Matter
+pdf_options:
+  format: a5
+  scale: 1.25
+  pageRanges: "3,1,1"
+  printBackground: false
+  margin: {top: 12mm, right: 16mm, bottom: 14mm, left: 15mm}
+  path: ${path.join(tmp,'ignored-front-path.pdf')}
+dest: ${path.join(tmp,'ignored-front-dest.pdf')}
+launch_options:
+  executablePath: /nonexistent-synthetic
+  args: ["--ignored-synthetic"]
+---
+First page marker with \`code\`.
+
+<div class="page-break"></div>
+
+Second private marker
+
+<div class="page-break"></div>
+
+Third page marker`;
+ const frontOptions={document_title:'Call title',pdf_options:{format:'letter',landscape:true,scale:0.8,pageRanges:'2',margin:{top:'1in'},path:path.join(tmp,'ignored-call-path.pdf')},dest:path.join(tmp,'ignored-call-dest.pdf')};
+ const frontFile=path.join(tmp,'front.pdf');await fs.writeFile(frontFile,await parseMarkdownToPdf(frontMarkdown,frontOptions));
+ const nativeFront=path.join(rust,'front.pdf');
+ const of=await PDFDocument.load(await fs.readFile(frontFile)),nf=await PDFDocument.load(await fs.readFile(nativeFront));
+ assert.equal(of.getPageCount(),2);assert.equal(nf.getPageCount(),2);assert.equal(of.getTitle(),'Front Matter');assert.equal(nf.getTitle(),'Front Matter');
+ sameSize(of.getPage(0).getSize(),nf.getPage(0).getSize());
+ for(const name of [frontFile,nativeFront]){
+   const r=await h.read(name);const texts=r.metadata.pages.map(p=>p.text);
+   assert.ok(texts[0].includes('First page marker')&&texts[1].includes('Third page marker')&&!texts.join(' ').includes('Second private marker'),JSON.stringify({name,texts}));
+ }
+ for(const name of ['ignored-front-path.pdf','ignored-front-dest.pdf','ignored-call-path.pdf','ignored-call-dest.pdf'])await assert.rejects(fs.stat(path.join(tmp,name)),{code:'ENOENT'});
+ // Actual content scale from PDF.js text matrix, not file metadata alone.
+ const {getDocumentProxy}=await import(pathToFileURL(path.join(upstream,'node_modules/unpdf/dist/index.mjs')).href);
+ const textSize=async(file)=>{const doc=await getDocumentProxy(new Uint8Array(await fs.readFile(file)));try{const page=await doc.getPage(1),content=await page.getTextContent();return content.items.find(i=>i.str?.includes('First page marker')).transform[3];}finally{if(typeof doc.destroy==='function')await doc.destroy();}};
+ const aScale=await textSize(frontFile),bScale=await textSize(nativeFront);assert.ok(Math.abs(aScale-bScale)<1,JSON.stringify({aScale,bScale}));
+ const frontInsert=path.join(tmp,'front-insert.pdf');
+ await fs.writeFile(frontInsert,await editPdf(main,[{type:'insert',pageIndex:1,markdown:'---\npdf_options: {height: 9in, width: 7in}\n---\nFront insert',pdfOptions:{height:'8in'}}],{pdf_options:{width:'6in'}}));
+ const ai=await PDFDocument.load(await fs.readFile(frontInsert)),bi=await PDFDocument.load(await fs.readFile(path.join(rust,'front-insert.pdf')));
+ assert.equal(ai.getPageCount(),4);assert.equal(bi.getPageCount(),4);
+ for(let i=0;i<4;i++)sameSize(ai.getPage(i).getSize(),bi.getPage(i).getSize());
+ assert.deepEqual((await h.read(frontInsert)).metadata.pages.map(p=>p.text.trim()),(await h.read(path.join(rust,'front-insert.pdf'))).metadata.pages.map(p=>p.text.trim()));
+ console.log('PASS actual original YAML front matter geometry, scale, title, range order and insert precedence');
  if(process.env.AIC_TEST_CJK==='1'){
    const unicode='# 中文标题\n\n你好 Rust，繁體字。**重点内容**，*斜体*。\n\n别名：㶷𤈎，不不。\n\n| 项目 | 内容 |\n|---|---|\n| 城市 | 深圳 |\n\n<div class="page-break"></div>\n\n第二页内容';
    const file=path.join(tmp,'unicode-original.pdf');await fs.writeFile(file,await parseMarkdownToPdf(unicode,{document_title:'中文文档'}));

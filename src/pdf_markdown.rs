@@ -1,5 +1,6 @@
 // Bounded native PDF layout. Markdown is parsed into styled content, never
 // evaluated as HTML, JavaScript, a local pathname or a remote resource.
+use crate::pdf_render_options;
 use crate::pdf_unicode::{Fonts, cjk_break, needs_font};
 use anyhow::{Context, Result, bail, ensure};
 use lopdf::{
@@ -330,15 +331,17 @@ fn wrap(line: &Line, size: f32, max: f32, fonts: &Fonts) -> Vec<Line> {
 
 struct Render {
     fonts: Fonts,
+    print_background: bool,
     layout: Layout,
     y: f32,
     pages: Vec<Vec<Operation>>,
     ops: Vec<Operation>,
 }
 impl Render {
-    fn new(layout: Layout, fonts: Fonts) -> Self {
+    fn new(layout: Layout, fonts: Fonts, print_background: bool) -> Self {
         Self {
             fonts,
+            print_background,
             layout,
             y: layout.h - layout.m[0],
             pages: vec![],
@@ -372,6 +375,9 @@ impl Render {
         self.op("S", vec![]);
     }
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: bool) {
+        if fill && !self.print_background {
+            return;
+        }
         self.op(if fill { "g" } else { "G" }, vec![0.94.into()]);
         self.op("re", vec![x.into(), y.into(), w.into(), h.into()]);
         self.op(if fill { "f" } else { "S" }, vec![]);
@@ -555,9 +561,19 @@ pub(crate) fn generate(
             .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control()),
         "PDF input contains control characters"
     );
+    let (markdown, options) = pdf_render_options::resolve(markdown, options, insert)?;
+    let pdf = &options["pdf_options"];
     ensure!(
-        !markdown.starts_with("---\n") || !markdown[4..].contains("\n---"),
-        "Markdown front matter not supported yet"
+        options["as_html"].as_bool() != Some(true),
+        "native PDF renderer does not output HTML"
+    );
+    ensure!(
+        pdf["displayHeaderFooter"].as_bool() != Some(true),
+        "PDF header/footer templates are not yet supported"
+    );
+    ensure!(
+        pdf["outline"].as_bool() != Some(true),
+        "PDF outlines are not yet supported"
     );
     for k in ["css", "stylesheet", "script", "marked_extensions"] {
         if let Some(v) = options.get(k) {
@@ -567,7 +583,16 @@ pub(crate) fn generate(
             );
         }
     }
-    let layout = Layout::resolved(inherited, options, insert)?;
+    let physical_layout = Layout::resolved(inherited, &options, &Value::Null)?;
+    let scale = pdf_render_options::scale(pdf)?;
+    let print_background = pdf_render_options::print_background(pdf)?;
+    // Scale the logical content coordinates while keeping physical paper
+    // dimensions and margins fixed, just as the original print renderer.
+    let layout = Layout {
+        w: physical_layout.w / scale,
+        h: physical_layout.h / scale,
+        m: physical_layout.m.map(|v| v / scale),
+    };
     let parser_options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut chars = BTreeSet::new();
@@ -584,7 +609,7 @@ pub(crate) fn generate(
             }
         }
     }
-    let mut r = Render::new(layout, Fonts::prepare(&chars)?);
+    let mut r = Render::new(layout, Fonts::prepare(&chars)?, print_background);
     let mut row = Line::new();
     let mut style = Style::default();
     let mut size = BASE;
@@ -753,6 +778,14 @@ pub(crate) fn generate(
     if !r.ops.is_empty() || r.pages.is_empty() {
         r.page()?;
     }
+    if let Some(indices) = pdf_render_options::ranges(pdf, r.pages.len())? {
+        r.pages = std::mem::take(&mut r.pages)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| indices.contains(&i).then_some(p))
+            .collect();
+        r.fonts.retain_selected(&r.pages)?;
+    }
     let mut doc = Document::with_version(if chars.is_empty() { "1.5" } else { "1.6" });
     let root = doc.new_object_id();
     let mut fonts = Dictionary::new();
@@ -772,7 +805,25 @@ pub(crate) fn generate(
     r.fonts.install(&mut doc, &mut fonts)?;
     let resources = doc.add_object(dictionary! {"Font"=>fonts});
     let mut pages = vec![];
-    for operations in r.pages {
+    for mut operations in r.pages {
+        if scale != 1. {
+            operations.insert(
+                0,
+                Operation::new(
+                    "cm",
+                    vec![
+                        scale.into(),
+                        0.into(),
+                        0.into(),
+                        scale.into(),
+                        0.into(),
+                        0.into(),
+                    ],
+                ),
+            );
+            operations.insert(0, Operation::new("q", vec![]));
+            operations.push(Operation::new("Q", vec![]));
+        }
         let stream = doc.add_object(Stream::new(
             dictionary! {},
             Content { operations }.encode()?,
@@ -781,7 +832,7 @@ pub(crate) fn generate(
             dictionary! {"Type"=>"Page","Parent"=>root,"Resources"=>resources,"Contents"=>stream},
         )));
     }
-    doc.objects.insert(root,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>pages.clone(),"Count"=>pages.len() as i64,"MediaBox"=>vec![0.into(),0.into(),layout.w.into(),layout.h.into()]}));
+    doc.objects.insert(root,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>pages.clone(),"Count"=>pages.len() as i64,"MediaBox"=>vec![0.into(),0.into(),physical_layout.w.into(),physical_layout.h.into()]}));
     let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>root});
     doc.trailer.set("Root", catalog);
     if let Some(title) = options["document_title"].as_str() {
@@ -896,5 +947,48 @@ mod tests {
             assert!(text.contains(fragment), "{text}");
         }
         assert!(bytes.len() < 256 * 1024);
+    }
+    #[test]
+    fn front_matter_scale_background_and_ranges() {
+        let data=generate("---\npdf_options: {format: a5, scale: 1.25, printBackground: false, pageRanges: '2'}\n---\nExcluded\n\n<div class=\"page-break\"></div>\n\nSelected `code`.",&Value::Null,None,&Value::Null).unwrap();
+        let doc = Document::load_mem(&data).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
+        assert!(doc.extract_text(&[1]).unwrap().contains("Selected"));
+        assert!(!doc.extract_text(&[1]).unwrap().contains("Excluded"));
+        let ops = Content::decode(&doc.get_page_content(doc.get_pages()[&1]).unwrap())
+            .unwrap()
+            .operations;
+        assert!(
+            ops.iter()
+                .any(|o| o.operator == "cm" && o.operands[0].as_float().unwrap() == 1.25)
+        );
+        assert!(!ops.iter().any(|o| o.operator == "f"));
+    }
+    #[test]
+    fn selected_unicode_pages_do_not_embed_excluded_codepoints() {
+        if std::env::var("AIC_TEST_CJK").as_deref() != Ok("1") {
+            return;
+        }
+        let data = generate(
+            "公开\n\n<div class=\"page-break\"></div>\n\n私密",
+            &json!({"pdf_options":{"pageRanges":"1"}}),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        let doc = Document::load_mem(&data).unwrap();
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "公开");
+        let maps: Vec<_> = doc
+            .objects
+            .values()
+            .filter_map(|o| o.as_stream().ok())
+            .filter_map(|s| s.get_plain_content().ok())
+            .filter_map(|b| String::from_utf8(b).ok())
+            .filter(|v| v.contains("beginbfchar"))
+            .collect();
+        assert_eq!(maps.len(), 1);
+        assert!(maps[0].contains("516C"));
+        assert!(!maps[0].contains("79C1"));
+        assert!(!maps[0].contains("5BC6"));
     }
 }

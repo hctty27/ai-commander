@@ -111,6 +111,95 @@ fn checked_pdf(bytes: &[u8]) -> Result<Document> {
     ensure!(bytes.len() <= LIMIT, "PDF exceeds preview size limit");
     let doc = Document::load_mem(bytes)?;
     ensure!(!doc.is_encrypted(), "encrypted PDF unsupported");
+    // lopdf intentionally skips malformed normal/ObjStm objects instead of
+    // failing its whole load. A faster worker can hit its recoverable
+    // decompression error before the OS resource limit, producing a partial
+    // document. Never report or rewrite such a truncated object graph.
+    use lopdf::xref::XrefEntry;
+    ensure!(
+        doc.reference_table.entries.len() <= 10_000,
+        "PDF cross-reference limit"
+    );
+    for (&number, entry) in &doc.reference_table.entries {
+        let id = match entry {
+            XrefEntry::Normal { generation, .. } => (number, *generation),
+            XrefEntry::Compressed { .. } => (number, 0),
+            XrefEntry::Free | XrefEntry::UnusableFree => continue,
+        };
+        ensure!(
+            doc.objects.contains_key(&id),
+            "PDF object missing after parsing (invalid or excessive stream)"
+        );
+    }
+
+    // ObjectStream::new also ignores errors from stream.decompress() and
+    // can return a container with a partial or empty index. Validate the
+    // decoded header and every referenced compressed member explicitly.
+    let mut container_indices = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+    let mut aggregate = 0usize;
+    for (&(number, _), object) in &doc.objects {
+        let Ok(stream) = object.as_stream() else {
+            continue;
+        };
+        if !stream.dict.has_type(b"ObjStm") {
+            continue;
+        }
+        aggregate = aggregate
+            .checked_add(stream.content.len())
+            .context("PDF object stream size overflow")?;
+        ensure!(
+            stream.content.len() <= 8 * LIMIT && aggregate <= 16 * LIMIT,
+            "PDF object stream expansion limit"
+        );
+        ensure!(
+            stream.dict.get(b"Filter").is_err(),
+            "PDF object stream could not be decompressed"
+        );
+        let first = usize::try_from(stream.dict.get(b"First")?.as_i64()?)?;
+        let count = usize::try_from(stream.dict.get(b"N")?.as_i64()?)?;
+        ensure!(
+            count <= 10_000 && first <= stream.content.len(),
+            "invalid PDF object stream header"
+        );
+        let header = std::str::from_utf8(&stream.content[..first])
+            .context("invalid PDF object stream index")?;
+        let mut words = header.split_ascii_whitespace();
+        let mut ids = Vec::with_capacity(count);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..count {
+            let id = words
+                .next()
+                .context("incomplete PDF object stream index")?
+                .parse::<u32>()?;
+            let offset = words
+                .next()
+                .context("incomplete PDF object stream index")?
+                .parse::<usize>()?;
+            ensure!(
+                offset < stream.content.len() - first
+                    && seen.insert(id)
+                    && doc.objects.contains_key(&(id, 0)),
+                "invalid or missing PDF object stream member"
+            );
+            ids.push(id);
+        }
+        ensure!(
+            words.next().is_none(),
+            "inconsistent PDF object stream count"
+        );
+        container_indices.insert(number, ids);
+    }
+    for (&number, entry) in &doc.reference_table.entries {
+        if let XrefEntry::Compressed { container, index } = entry {
+            ensure!(
+                container_indices
+                    .get(container)
+                    .and_then(|ids| ids.get(*index as usize))
+                    == Some(&number),
+                "inconsistent PDF compressed object index"
+            );
+        }
+    }
     ensure!(
         doc.objects.len() <= 10_000 && doc.max_id < 1_000_000,
         "PDF object limit"

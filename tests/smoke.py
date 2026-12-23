@@ -262,6 +262,41 @@ try:
     rich_before=(root/'rich.pdf').read_bytes()
     for bad in ['<script>bad</script>','![file](file:///etc/passwd)','&#x202e;','مرحبا']:
         check('unsupported Markdown content refuses atomic rewrite',call('write_pdf',{'deviceId':device,'path':'rich.pdf','content':bad}).get('isError') is True and (root/'rich.pdf').read_bytes()==rich_before)
+    front_md="""---
+document_title: Front Matter
+pdf_options:
+  format: a5
+  scale: 1.25
+  pageRanges: "3,1,1"
+  printBackground: false
+  margin: {top: 12mm, right: 16mm, bottom: 14mm, left: 15mm}
+  path: ../ignored-front-path.pdf
+dest: ../ignored-front-dest.pdf
+launch_options:
+  executablePath: /nonexistent-synthetic
+  args: ["--ignored-synthetic"]
+---
+First page marker with `code`.
+
+<div class="page-break"></div>
+
+Second private marker
+
+<div class="page-break"></div>
+
+Third page marker"""
+    front_options={'document_title':'Call title','pdf_options':{'format':'letter','landscape':True,'scale':0.8,'pageRanges':'2','margin':{'top':'1in'},'path':'../ignored-call-path.pdf'},'dest':'../ignored-call-dest.pdf'}
+    check('write_pdf parses bounded YAML front matter and drops unsafe output/launch options',not call('write_pdf',{'deviceId':device,'path':'front.pdf','content':front_md,'options':front_options}).get('isError'))
+    front_read=call('read_file',{'deviceId':device,'path':'front.pdf'})
+    front_text=' '.join(x.get('text','') for x in front_read['content'])
+    check('front matter title and pageRanges override call and dedupe into document order', 'Title: Front Matter' in front_text and '(2 pages)' in front_text and front_text.index('First page marker')<front_text.index('Third page marker') and 'Second private marker' not in front_text)
+    check('front matter alternate paths were never written',not any((root.parent/f).exists() for f in ['ignored-front-path.pdf','ignored-front-dest.pdf','ignored-call-path.pdf','ignored-call-dest.pdf']))
+    front_before=(root/'front.pdf').read_bytes()
+    for bad in ['---js\nthrow new Error("bad")\n---\nText','---\nfoo: &a 1\nbar: *a\n---\nText','---\nfoo: !include /etc/passwd\n---\nText','---\nkey: 1\nkey: 2\n---\nText','---\nfoo: '+('['*20)+'0'+(']'*20)+'\n---\nText','---\nx: '+('x'*17000)+'\n---\nText','---\npdf_options: {pageRanges: "999"}\n---\nText','---\npdf_options: {scale: 3}\n---\nText']:
+        check('unsafe or invalid PDF front matter rejected atomically',call('write_pdf',{'deviceId':device,'path':'front.pdf','content':bad}).get('isError') is True and (root/'front.pdf').read_bytes()==front_before)
+    check('JSON front matter is a data-only parser',not call('write_file',{'deviceId':device,'path':'json-front.pdf','content':'---json\n{"document_title":"JSON title","pdf_options":{"format":"a6"}}\n---\nJSON body'}).get('isError') and 'JSON title' in call('read_file',{'deviceId':device,'path':'json-front.pdf'})['content'][0]['text'])
+    if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
+        pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],'front.pdf').write_bytes(front_before)
     if os.environ.get('AIC_TEST_CJK')=='1':
         cjk_md="# 中文标题\n\n你好 Rust，繁體字。**重点内容**，*斜体*。\n\n别名：㶷𤈎，不不。\n\n| 项目 | 内容 |\n|---|---|\n| 城市 | 深圳 |\n\n<div class=\"page-break\"></div>\n\n第二页内容"
         cjk_result=call('write_pdf',{'deviceId':device,'path':'unicode.pdf','content':cjk_md,'options':{'document_title':'中文文档'}})
@@ -322,6 +357,11 @@ try:
             pathlib.Path(os.environ['AIC_PDF_REFERENCE_OUTPUT'],out).write_bytes((root/out).read_bytes())
     check('insert Markdown with first-page layout and scoped override',not call('write_pdf',{'deviceId':device,'path':'nested.pdf','outputPath':'layout-insert.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'Layout marker','pdfOptions':{'height':'8in'}}],'options':{'pdf_options':{'width':'6in'}}}).get('isError'))
     check('insert Markdown text retains original order',pdf_pages('layout-insert.pdf')[1]==['Alpha','Layout marker','Beta','Gamma'])
+    check('insert front matter wins over call and per-operation PDF options',not call('write_pdf',{'deviceId':device,'path':'nested.pdf','outputPath':'front-insert.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'---\npdf_options: {height: 9in, width: 7in}\n---\nFront insert','pdfOptions':{'height':'8in'}}],'options':{'pdf_options':{'width':'6in'}}}).get('isError'))
+    check('front matter inserted text and original page order preserved',pdf_pages('front-insert.pdf')[1]==['Alpha','Front insert','Beta','Gamma'])
+    if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
+        pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],'front-insert.pdf').write_bytes((root/'front-insert.pdf').read_bytes())
+
     if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
         pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],'layout-insert.pdf').write_bytes((root/'layout-insert.pdf').read_bytes())
     check('PDF separate writes leave original exact bytes',main_pdf.read_bytes()==original_pdf)
@@ -435,6 +475,16 @@ try:
         return bytes(out)
     (root/'bounded.pdf').write_bytes(pdf_stream_fixture(1))
     check('bounded compressed PDF parses through isolated worker',pdf_pages('bounded.pdf')[1]==['bounded PDF'])
+    # A small malformed ObjStm reliably triggers lopdf's recoverable skip
+    # independent of host CPU/allocator speed. The complete xref check must
+    # refuse this partial object graph rather than rewrite it.
+    small_obj=pdf_stream_fixture(1,True)
+    assert b'\x78\xda' in small_obj
+    malformed=small_obj.replace(b'\x78\xda',b'XX',1)
+    (root/'malformed-object.pdf').write_bytes(malformed)
+    malformed_info=call('get_file_info',{'deviceId':device,'path':'malformed-object.pdf'})['content'][0]['text']
+    check('recoverable parser object-stream skip yields safe metadata fallback',json.loads(malformed_info.split('metadata: ',1)[1])=={'isPdf':True})
+    check('recoverable parser skip refuses atomic PDF mutation',call('write_pdf',{'deviceId':device,'path':'malformed-object.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'no mutation'}]}).get('isError') is True and (root/'malformed-object.pdf').read_bytes()==malformed)
     (root/'large-stream.pdf').write_bytes(pdf_stream_fixture(300))
     (root/'large-object.pdf').write_bytes(pdf_stream_fixture(300,True))
     started=time.monotonic()

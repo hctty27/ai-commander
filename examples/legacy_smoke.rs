@@ -304,6 +304,27 @@ async fn main() -> Result<()> {
         h.call("write_pdf",json!({"deviceId":device,"path":"legacy-md.pdf","content":"# Heading\n\n**Bold** and *italic*.\n\n| A | B |\n|---|---|\n| One | Two |","options":{"pdf_options":{"format":"letter","landscape":true}}})).await?["isError"] != true
         && h.call("read_file",json!({"deviceId":device,"path":"legacy-md.pdf"})).await?["content"][1]["text"].as_str().is_some_and(|s| ["Heading","Bold","italic","One","Two"].iter().all(|v| s.contains(v))),
     )?;
+    let front=h.call("write_pdf",json!({"deviceId":device,"path":"legacy-front.pdf","content":"---\ndocument_title: Legacy front\npdf_options: {format: a5, scale: 1.25, pageRanges: '2', path: ignored.pdf}\ndest: ignored.pdf\n---\nFirst page\n\n<div class=\"page-break\"></div>\n\nSelected page"})).await?;
+    check(
+        "legacy native YAML front matter and page range",
+        front["isError"] != true,
+    )?;
+    let selected = h
+        .call(
+            "read_file",
+            json!({"deviceId":device,"path":"legacy-front.pdf"}),
+        )
+        .await?;
+    check(
+        "legacy front matter title selected page and ignored path",
+        selected["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Legacy front") && t.contains("(1 pages)"))
+            && selected["content"][1]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Selected page") && !t.contains("First page"))
+            && !allowed.join("ignored.pdf").exists(),
+    )?;
     let chinese=h.call("write_pdf",json!({"deviceId":device,"path":"legacy-cjk.pdf","content":"# 中文标题\n\n你好 Rust，繁體字。**重点内容**。\n\n别名：㶷𤈎，不不。"})).await?;
     if std::path::Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").exists() {
         check(

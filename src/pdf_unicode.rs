@@ -181,6 +181,34 @@ impl Font {
             metrics,
         })
     }
+    fn retain_codes(&self, codes: &BTreeSet<u16>, bold: bool) -> Result<Option<Self>> {
+        if codes.is_empty() {
+            return Ok(None);
+        }
+        let chars: BTreeSet<_> = self
+            .glyphs
+            .iter()
+            .filter(|(_, g)| codes.contains(&g.code))
+            .map(|(c, _)| *c)
+            .collect();
+        ensure!(
+            chars.len() == codes.len(),
+            "invalid selected PDF font codes"
+        );
+        if chars.len() == self.glyphs.len() {
+            return Ok(None);
+        }
+        let mut subset = Self::build(&chars, bold)?;
+        for (c, g) in &mut subset.glyphs {
+            let old = self.glyphs.get(c).context("invalid selected PDF glyph")?;
+            ensure!(
+                old.width == g.width,
+                "installed PDF font changed during generation"
+            );
+            g.code = old.code; // content streams retain the original codes.
+        }
+        Ok(Some(subset))
+    }
     fn embed(&self, doc: &mut Document, bold: bool) -> Result<ObjectId> {
         let ff = doc.add_object(Stream::new(
             dictionary! {"Subtype"=>"OpenType"},
@@ -286,6 +314,44 @@ impl Fonts {
         text.chars()
             .flat_map(|c| self.get(bold).glyphs[&c].code.to_be_bytes())
             .collect()
+    }
+    pub fn retain_selected(&mut self, pages: &[Vec<lopdf::content::Operation>]) -> Result<()> {
+        let mut codes = [BTreeSet::new(), BTreeSet::new()];
+        for page in pages {
+            let mut font = None;
+            for op in page {
+                if op.operator == "Tf" {
+                    font = match op.operands.first().and_then(|v| v.as_name().ok()) {
+                        Some(b"F5") => Some(0),
+                        Some(b"F6") => Some(1),
+                        _ => None,
+                    };
+                } else if op.operator == "Tj" {
+                    if let Some(idx) = font {
+                        let data = op
+                            .operands
+                            .first()
+                            .context("missing PDF text operand")?
+                            .as_str()?;
+                        ensure!(data.len() % 2 == 0, "invalid PDF Unicode text code");
+                        for b in data.chunks_exact(2) {
+                            codes[idx].insert(u16::from_be_bytes([b[0], b[1]]));
+                        }
+                    }
+                }
+            }
+        }
+        for (i, slot) in [&mut self.regular, &mut self.bold].into_iter().enumerate() {
+            if codes[i].is_empty() {
+                *slot = None;
+            } else {
+                let f = slot.as_ref().context("missing selected font")?;
+                if let Some(subset) = f.retain_codes(&codes[i], i == 1)? {
+                    *slot = Some(subset);
+                }
+            }
+        }
+        Ok(())
     }
     pub fn install(&self, doc: &mut Document, dict: &mut Dictionary) -> Result<()> {
         if let Some(f) = &self.regular {
