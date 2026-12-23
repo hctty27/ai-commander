@@ -238,6 +238,28 @@ try:
     with zipfile.ZipFile(corrupt,'w') as z:z.writestr('word/document.xml',main);z.writestr('../escape.txt','no extraction')
     before=corrupt.read_bytes()
     check('DOCX unsafe ZIP names refused before editing',call('edit_block',{'deviceId':device,'file_path':'corrupt.docx','old_string':'same','new_string':'bad','expected_replacements':2}).get('isError') and corrupt.read_bytes()==before)
+    # Exact reference snapshot produced by the frozen upstream DOCX handler.
+    ref=json.loads((pathlib.Path(__file__).parent/'docx_outline_fixture.json').read_text())
+    outline_file=root/'outline.docx'
+    with zipfile.ZipFile(outline_file,'w',compression=zipfile.ZIP_DEFLATED) as z:
+        for name,part in ref['parts'].items():z.writestr(name,part)
+    output=call('read_file',{'deviceId':device,'path':'outline.docx'})
+    check('DOCX outline exactly matches upstream heading/table/drawing/control/footer fixture',output['content'][0]['text']==ref['outline'])
+    created=root/'created.docx'
+    output=call('write_file',{'deviceId':device,'path':'created.docx','content':ref['createdInput']})
+    check('DOCX creation succeeds via original write_file tool',not output.get('isError') and created.is_file())
+    with zipfile.ZipFile(created) as z:actual={name:z.read(name).decode('utf-8') for name in z.namelist() if not name.endswith('/')}
+    check('DOCX created package content exactly matches five upstream XML files',actual==ref['createdParts'])
+    output=call('read_file',{'deviceId':device,'path':'created.docx'})
+    check('created DOCX outline exactly matches upstream',output['content'][0]['text']==ref['createdOutline'])
+    before=created.read_bytes()
+    check('DOCX append refuses without modifying file',call('write_file',{'deviceId':device,'path':'created.docx','content':'extra','mode':'append'}).get('isError') and created.read_bytes()==before)
+    check('DOCX invalid XML control input refuses without modifying file',call('write_file',{'deviceId':device,'path':'created.docx','content':'bad\x00text'}).get('isError') and created.read_bytes()==before)
+    created.chmod(0o640)
+    check('DOCX rewrite retains ordinary permission bits',not call('write_file',{'deviceId':device,'path':'created.docx','content':'replacement'}).get('isError') and created.stat().st_mode & 0o777==0o640)
+    blocked=root/'blocked.docx';blocked.symlink_to(pathlib.Path(td)/'outside.txt')
+    check('DOCX creation refuses external symlink',call('write_file',{'deviceId':device,'path':'blocked.docx','content':'bad'}).get('isError') and (pathlib.Path(td)/'outside.txt').read_text()=='not authorized')
+    check('DOCX append cannot create a file',call('write_file',{'deviceId':device,'path':'missing.docx','content':'bad','mode':'append'}).get('isError') and not (root/'missing.docx').exists())
     with zipfile.ZipFile(root/'test.xlsx','w') as z:
         z.writestr('[Content_Types].xml','<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
         z.writestr('_rels/.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')

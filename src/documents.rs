@@ -7,7 +7,7 @@ use lopdf::{
     dictionary,
 };
 use serde_json::{Value, json};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 const LIMIT: usize = 1024 * 1024;
 
 pub fn plain_pdf(text: &str) -> Result<Vec<u8>> {
@@ -198,44 +198,7 @@ fn docx_read(bytes: &[u8], a: &Value) -> Result<Value> {
             a["length"].as_u64(),
         )?));
     }
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let entry = archive.by_name("word/document.xml")?;
-    ensure!(
-        entry.size() <= LIMIT as u64,
-        "DOCX XML exceeds preview limit"
-    );
-    let mut xml = String::new();
-    entry.take(LIMIT as u64 + 1).read_to_string(&mut xml)?;
-    ensure!(xml.len() <= LIMIT, "DOCX XML too large");
-    let mut reader = quick_xml::Reader::from_str(&xml);
-    let mut text = String::new();
-    let mut in_text = false;
-    loop {
-        match reader.read_event()? {
-            quick_xml::events::Event::Start(e) => {
-                if e.local_name().as_ref() == b"t" {
-                    in_text = true;
-                }
-            }
-            quick_xml::events::Event::End(e) => match e.local_name().as_ref() {
-                b"t" => in_text = false,
-                b"p" => text.push('\n'),
-                _ => {}
-            },
-            quick_xml::events::Event::Text(e) if in_text => {
-                text.push_str(&quick_xml::escape::unescape(&e.decode()?)?)
-            }
-            quick_xml::events::Event::Eof => break,
-            _ => {}
-        }
-    }
-    let lines = text.lines().collect::<Vec<_>>();
-    let (start, end) = bounds(
-        lines.len(),
-        a["offset"].as_i64().unwrap_or(0),
-        a["length"].as_u64().unwrap_or(1000),
-    );
-    Ok(ok(lines[start..end].join("\n")))
+    Ok(ok(crate::docx_edit::outline(bytes)?))
 }
 fn parse_cell(s: &str) -> Result<(u32, u32)> {
     let clean = s.trim().replace('$', "");

@@ -223,6 +223,35 @@ impl Executor {
                 let p = self.relative(path)?;
                 let content = a["content"].as_str().context("missing content")?;
                 let mode = a["mode"].as_str().unwrap_or("rewrite");
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "docx" {
+                    ensure!(
+                        mode == "rewrite",
+                        "DOCX append not supported. Use edit_block to modify existing DOCX files."
+                    );
+                    let permissions = match self.dir.symlink_metadata(&p) {
+                        Ok(m) => {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not a regular file"
+                            );
+                            Some(m.permissions())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    let bytes = crate::docx_edit::create(content, MAX_BYTES as usize)?;
+                    self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
+                    return Ok(format!("Successfully wrote to {path}"));
+                }
+                ensure!(
+                    !documents::is_special(&ext),
+                    "unsupported structured format for write_file; original left unchanged"
+                );
                 let text = match mode {
                     "rewrite" => {
                         if let Ok(m) = self.dir.symlink_metadata(&p) {

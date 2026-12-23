@@ -278,3 +278,316 @@ pub(crate) fn raw_read(bytes: &[u8], offset: i64, length: Option<u64>) -> Result
         lines.len() - end
     ))
 }
+
+// Read the original DOCX outline representation, with raw XML fragments
+// suitable for passing directly to edit_block. Use parsed XML boundaries
+// instead of a regular expression for nested element slicing.
+fn slices<'a>(xml: &'a str, tag: Option<&[u8]>) -> Result<Vec<&'a str>> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut selected: Option<(usize, usize)> = None;
+    let mut out = Vec::new();
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event()? {
+            Event::Start(e) => {
+                if selected.is_none() && tag.map_or(depth == 0, |n| e.name().as_ref() == n) {
+                    selected = Some((start, depth));
+                }
+                depth += 1;
+            }
+            Event::Empty(e) => {
+                if selected.is_none() && tag.map_or(depth == 0, |n| e.name().as_ref() == n) {
+                    out.push(&xml[start..reader.buffer_position() as usize]);
+                }
+            }
+            Event::End(_) => {
+                ensure!(depth > 0, "unbalanced XML fragment");
+                depth -= 1;
+                if let Some((at, d)) = selected {
+                    if d == depth {
+                        out.push(&xml[at..reader.buffer_position() as usize]);
+                        selected = None;
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        ensure!(out.len() <= 20000, "too many XML elements");
+    }
+    Ok(out)
+}
+fn body_inner(body: &str) -> Result<&str> {
+    let mut reader = Reader::from_str(body);
+    match reader.read_event()? {
+        Event::Start(_) => {}
+        Event::Empty(_) => return Ok(""),
+        _ => bail!("invalid DOCX body"),
+    }
+    let start = reader.buffer_position() as usize;
+    let end = body.rfind("</").context("missing body close")?;
+    Ok(&body[start..end])
+}
+fn text_fragments<'a>(xml: &'a str, re: &regex::Regex) -> Vec<&'a str> {
+    re.captures_iter(xml)
+        .filter(|c| !c[1].trim().is_empty())
+        .filter_map(|c| c.get(0).map(|m| m.as_str()))
+        .collect()
+}
+fn all_text(xml: &str, re: &regex::Regex) -> String {
+    re.captures_iter(xml)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+fn js_truncate(s: &str, n: usize) -> String {
+    String::from_utf16_lossy(&s.encode_utf16().take(n).collect::<Vec<_>>())
+}
+fn size_kb(s: &str) -> String {
+    format!("{:.1}", js_len(s) as f64 / 1024.0)
+}
+fn append(out: &mut String, line: &str) -> Result<()> {
+    ensure!(
+        out.len().saturating_add(line.len()) <= 500_000,
+        "DOCX outline exceeds response limit; use raw offset"
+    );
+    out.push_str(line);
+    Ok(())
+}
+fn style<'a>(xml: &'a str, re: &regex::Regex) -> Option<&'a str> {
+    re.captures(xml).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+fn header_footer(name: &str) -> bool {
+    (name.starts_with("word/header") || name.starts_with("word/footer")) && name.ends_with(".xml")
+}
+pub(crate) fn outline(bytes: &[u8]) -> Result<String> {
+    use regex::Regex;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let names = archive_parts(&mut archive)?;
+    let xml = read_xml(&mut archive, "word/document.xml")?;
+    validate_xml(&xml)?;
+    let text_re = Regex::new(r"<w:t(?:\s[^>]*)?>([^<]*)</w:t>")?;
+    let p_style = Regex::new(r#"<w:pStyle\s+w:val="([^"]+)""#)?;
+    let tbl_style = Regex::new(r#"<w:tblStyle\s+w:val="([^"]+)""#)?;
+    let inner_table = Regex::new(r"<w:tbl[\s>]")?;
+    let mut out = String::new();
+    if let Some(body) = slices(&xml, Some(b"w:body"))?.first() {
+        let children = slices(body_inner(body)?, None)?;
+        let (mut paragraphs, mut tables, mut images) = (0, 0, 0);
+        let mut lines = String::new();
+        for (i, child) in children.iter().enumerate() {
+            let tag = child
+                .trim_start_matches('<')
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+                .unwrap_or("");
+            let mut line = format!("[{i}] {tag}");
+            match tag {
+                "w:p" => {
+                    paragraphs += 1;
+                    let text = all_text(child, &text_re);
+                    let fragments = text_fragments(child, &text_re);
+                    if let Some(st) = style(child, &p_style) {
+                        line.push_str(&format!(" style=\"{st}\""));
+                    }
+                    let drawing =
+                        child.contains("<w:drawing") || child.contains("<mc:AlternateContent");
+                    if drawing {
+                        images += 1;
+                        if !text.is_empty() {
+                            line.push_str(" (+ drawing/image)");
+                        } else {
+                            line.push_str(&format!(" [drawing/image, {}KB]", size_kb(child)));
+                        }
+                    }
+                    if !fragments.is_empty() {
+                        let joined = fragments.concat();
+                        line.push_str("\n  ");
+                        if js_len(&joined) > 500 {
+                            line.push_str(&fragments.iter().take(8).copied().collect::<String>());
+                            line.push_str("...");
+                        } else {
+                            line.push_str(&joined);
+                        }
+                    } else if !drawing {
+                        line.push_str(" (empty)");
+                    }
+                }
+                "w:tbl" => {
+                    tables += 1;
+                    let mut rows = Vec::new();
+                    for row in slices(child, Some(b"w:tr"))? {
+                        let cells = slices(row, Some(b"w:tc"))?
+                            .iter()
+                            .map(|c| all_text(c, &text_re))
+                            .collect::<Vec<_>>();
+                        if !cells.is_empty() {
+                            rows.push(cells);
+                        }
+                    }
+                    line.push_str(&format!(" ({} rows)", rows.len()));
+                    if let Some(st) = style(child, &tbl_style) {
+                        line.push_str(&format!(" style=\"{st}\""));
+                    }
+                    for (r, row) in rows.iter().enumerate() {
+                        let cells = row
+                            .iter()
+                            .map(|c| {
+                                if js_len(c) > 60 {
+                                    format!("{}…", js_truncate(c, 60))
+                                } else {
+                                    c.clone()
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        append(&mut line, &format!("\n  row{r}: [{}]", cells.join(" | ")))?;
+                    }
+                }
+                "w:sdt" => {
+                    let n = inner_table.find_iter(child).count();
+                    if n > 0 {
+                        tables += n;
+                        line.push_str(&format!(
+                            " (contains {n} table{})",
+                            if n == 1 { "" } else { "s" }
+                        ));
+                    }
+                    let fragments = text_fragments(child, &text_re);
+                    if !fragments.is_empty() {
+                        let joined = fragments.concat();
+                        line.push_str("\n  ");
+                        if js_len(&joined) > 150 {
+                            line.push_str(&fragments.iter().take(3).copied().collect::<String>());
+                            line.push_str("...");
+                        } else {
+                            line.push_str(&joined);
+                        }
+                    }
+                }
+                "w:sectPr" => line.push_str(" (section properties)"),
+                "mc:AlternateContent" => {
+                    images += 1;
+                    line.push_str(&format!(" [drawing, {}KB — skipped]", size_kb(child)));
+                }
+                _ => line.push_str(&format!(" ({}KB)", size_kb(child))),
+            }
+            if !lines.is_empty() {
+                append(&mut lines, "\n")?;
+            }
+            append(&mut lines, &line)?;
+        }
+        // Format the count first (the original uses body children before divider).
+        out = format!(
+            "DOCX Outline: {} body children, {paragraphs} paragraphs, {tables} tables, {images} images\nEdit with: edit_block(file, old_string=\"<w:t>old text</w:t>\", new_string=\"<w:t>new text</w:t>\")\nRaw XML: use read_file with offset=1 to see pretty-printed XML for advanced edits.\n{}\n",
+            children.len(),
+            "─".repeat(70)
+        );
+        append(&mut out, &lines)?;
+    } else {
+        out.push_str("[No w:body found in document.xml]");
+    }
+    let mut wrote_header = false;
+    for name in names.iter().filter(|n| header_footer(n)) {
+        let xml = read_xml(&mut archive, name)?;
+        validate_xml(&xml)?;
+        if !wrote_header {
+            append(&mut out, "\n\nHeaders/Footers:")?;
+            wrote_header = true;
+        }
+        let t = all_text(&xml, &text_re);
+        let name = name.strip_prefix("word/").unwrap_or(name);
+        if t.is_empty() {
+            append(&mut out, &format!("\n{name}: (no text content)"))?;
+        } else {
+            let t = if js_len(&t) > 100 {
+                format!("{}...", js_truncate(&t, 100))
+            } else {
+                t
+            };
+            append(&mut out, &format!("\n{name}: \"{t}\""))?;
+        }
+    }
+    let n = pretty(&xml)?.split('\n').count();
+    append(
+        &mut out,
+        &format!(
+            "\n\nRaw XML: {n} lines, {}KB.\nFor bulk changes (translation, mass find/replace): use start_process with a Python script using zipfile to edit <w:t> elements.",
+            size_kb(&xml)
+        ),
+    )?;
+    Ok(out)
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+pub(crate) fn create(text: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    ensure!(text.len() <= XML_LIMIT, "DOCX input exceeds limit");
+    ensure!(
+        text.chars()
+            .all(|c| matches!(c, '\t' | '\n' | '\r')
+                || c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'),
+        "invalid XML character in DOCX input"
+    );
+    let heading = regex::Regex::new(r"^(#{1,6})\s+(.+)")?;
+    let mut paragraphs = String::new();
+    for line in text.split('\n') {
+        let p = if let Some(c) = heading.captures(line) {
+            format!(
+                "<w:p><w:pPr><w:pStyle w:val=\"Heading{}\"/></w:pPr><w:r><w:t>{}</w:t></w:r></w:p>",
+                c[1].len(),
+                escape_xml(&c[2])
+            )
+        } else if line.trim().is_empty() {
+            "<w:p/>".to_owned()
+        } else {
+            format!(
+                "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+                escape_xml(line)
+            )
+        };
+        ensure!(
+            paragraphs.len() + p.len() <= XML_LIMIT,
+            "DOCX document exceeds XML limit"
+        );
+        paragraphs.push_str(&p);
+    }
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{paragraphs}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+    );
+    validate_xml(&doc)?;
+    const TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#;
+    const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    const DOC_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>"#;
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in [
+        ("[Content_Types].xml", TYPES),
+        ("_rels/.rels", RELS),
+        ("word/_rels/document.xml.rels", DOC_RELS),
+        ("word/styles.xml", STYLES),
+        ("word/document.xml", doc.as_str()),
+    ] {
+        writer.start_file(name, opts)?;
+        writer.write_all(data.as_bytes())?;
+    }
+    let result = writer.finish()?.into_inner();
+    ensure!(result.len() <= max_bytes, "DOCX output exceeds limit");
+    let mut archive = ZipArchive::new(Cursor::new(result.as_slice()))?;
+    archive_parts(&mut archive)?;
+    ensure!(
+        read_xml(&mut archive, "word/document.xml")? == doc,
+        "DOCX document roundtrip mismatch"
+    );
+    Ok(result)
+}
