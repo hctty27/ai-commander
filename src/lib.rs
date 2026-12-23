@@ -10,6 +10,7 @@ mod excel_edit;
 mod excel_read;
 mod file_view;
 pub mod history;
+pub mod named_server;
 mod oauth_db;
 pub mod oauth_issuer;
 pub mod oauth_resource;

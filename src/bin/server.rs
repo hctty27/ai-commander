@@ -2,12 +2,28 @@ use ai_commander::relay::Relay;
 use anyhow::{Context, Result, ensure};
 #[tokio::main]
 async fn main() -> Result<()> {
-    let token = std::env::var("AIC_TEST_OWNER_TOKEN")
-        .context("AIC_TEST_OWNER_TOKEN must be a high-entropy test-only secret")?;
     let addr = std::env::args()
         .nth(1)
         .unwrap_or("127.0.0.1:8765".into())
         .parse::<std::net::SocketAddr>()?;
+    match std::env::var("AIC_NAMED_HTTPS_MODE") {
+        Ok(mode) => {
+            let db = std::env::args()
+                .nth(2)
+                .context("named HTTPS requires persistent relay database")?;
+            ensure!(
+                std::env::args().len() == 3,
+                "unexpected named server arguments"
+            );
+            return ai_commander::named_server::NamedServer::from_env(&mode, addr, &db)?
+                .run()
+                .await;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let token = std::env::var("AIC_TEST_OWNER_TOKEN")
+        .context("AIC_TEST_OWNER_TOKEN must be a high-entropy test-only secret")?;
     ensure!(
         addr.ip().is_loopback(),
         "pre-production build is loopback-only"

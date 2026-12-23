@@ -50,7 +50,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Relay {
     inner: Arc<Mutex<Inner>>,
-    owner_hash: [u8; 32],
+    owner_hash: Option<[u8; 32]>,
     admin_session: Option<(String, crate::oidc_login::OidcLogin)>,
     oauth: Option<crate::oauth_resource::OAuthResource>,
 }
@@ -179,8 +179,11 @@ impl Relay {
             owner_token.len() >= 43,
             "use a randomly generated 256-bit test owner token"
         );
-        Ok(Self {
-            owner_hash: digest(owner_token),
+        Ok(Self::empty(Some(digest(owner_token))))
+    }
+    fn empty(owner_hash: Option<[u8; 32]>) -> Self {
+        Self {
+            owner_hash,
             admin_session: None,
             oauth: None,
             inner: Arc::new(Mutex::new(Inner {
@@ -193,11 +196,17 @@ impl Relay {
                 db: None,
                 healthy: true,
             })),
-        })
+        }
     }
     pub fn persistent(owner_token: &str, path: &std::path::Path) -> Result<Self> {
         let s = Self::new(owner_token)?;
-        let db = Db::open(path)?;
+        s.restore(Db::open(path)?)
+    }
+    pub(crate) fn persistent_named(path: &std::path::Path, binding: &[u8; 32]) -> Result<Self> {
+        Self::empty(None).restore(Db::open_bound(path, binding)?)
+    }
+    fn restore(self, db: Db) -> Result<Self> {
+        let s = self;
         let devices = db.devices()?;
         let events = db.recent_audit()?;
         let mut calls = db.calls()?;
@@ -231,7 +240,9 @@ impl Relay {
         Ok(s)
     }
     fn owner(&self, h: &HeaderMap) -> bool {
-        bearer(h).is_some_and(|t| bool::from(digest(t).ct_eq(&self.owner_hash)))
+        self.owner_hash
+            .as_ref()
+            .is_some_and(|hash| bearer(h).is_some_and(|t| bool::from(digest(t).ct_eq(hash))))
     }
     pub(crate) fn with_admin_session(
         mut self,

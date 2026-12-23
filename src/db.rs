@@ -3,7 +3,8 @@ use crate::support::Case;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
@@ -17,9 +18,16 @@ pub struct SavedDevice {
 }
 pub struct Db {
     conn: Connection,
+    _lock: File,
 }
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, None)
+    }
+    pub(crate) fn open_bound(path: &Path, binding: &[u8; 32]) -> Result<Self> {
+        Self::open_inner(path, Some(binding))
+    }
+    fn open_inner(path: &Path, binding: Option<&[u8; 32]>) -> Result<Self> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -31,27 +39,55 @@ impl Db {
                 && pm.permissions().mode() & 0o077 == 0,
             "database requires a private 0700 directory owned by server user"
         );
-        match OpenOptions::new()
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        };
-        let m = fs::symlink_metadata(path)?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let m = file.metadata()?;
         ensure!(
             m.is_file()
                 && m.uid() == unsafe { libc::geteuid() }
-                && m.permissions().mode() & 0o077 == 0,
+                && m.permissions().mode() & 0o077 == 0
+                && m.nlink() == 1,
             "database must be a private regular file"
+        );
+        ensure!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "relay database already used by another server"
         );
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL CHECK(length(token_hash)=32), revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, event_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS remote_calls(id TEXT PRIMARY KEY, created INTEGER NOT NULL, status TEXT NOT NULL, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS support_cases(id TEXT PRIMARY KEY, record_json TEXT NOT NULL);")?;
-        Ok(Self { conn })
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))")?;
+        use rusqlite::OptionalExtension;
+        let existing = conn
+            .query_row(
+                "SELECT identity FROM relay_identity WHERE id=1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        match (existing, binding) {
+            (None, None) => {}
+            (Some(old), Some(expected)) => ensure!(
+                old.as_slice() == expected,
+                "relay database bound to a different named identity"
+            ),
+            (None, Some(expected)) => {
+                let rows: i64 = conn.query_row("SELECT (SELECT count(*) FROM devices)+(SELECT count(*) FROM audit)+(SELECT count(*) FROM remote_calls)+(SELECT count(*) FROM support_cases)", [], |row| row.get(0))?;
+                ensure!(rows == 0, "cannot adopt populated unbound preview database");
+                conn.execute(
+                    "INSERT INTO relay_identity(id,identity) VALUES(1,?1)",
+                    [expected.as_slice()],
+                )?;
+            }
+            (Some(_), None) => {
+                anyhow::bail!("named relay database cannot be opened in test-owner mode")
+            }
+        }
+        Ok(Self { conn, _lock: file })
     }
     pub fn devices(&self) -> Result<Vec<SavedDevice>> {
         let mut q = self

@@ -93,6 +93,14 @@ impl OAuthResource {
             && bool::from(basic.ct_eq(introspection_hash))
     }
     pub fn from_env() -> Result<Option<Self>> {
+        Self::from_env_inner(None)
+    }
+    pub(crate) fn from_named_env(
+        config: &crate::named_server::NamedServer,
+    ) -> Result<Option<Self>> {
+        Self::from_env_inner(Some(config))
+    }
+    fn from_env_inner(named: Option<&crate::named_server::NamedServer>) -> Result<Option<Self>> {
         let resource = match std::env::var("AIC_OAUTH_RESOURCE") {
             Ok(v) => v,
             Err(std::env::VarError::NotPresent) => {
@@ -166,14 +174,24 @@ impl OAuthResource {
         );
         let mut metadata = resource_url.clone();
         metadata.set_path("/.well-known/oauth-protected-resource/mcp");
-        let client = crate::tls::http_builder(
-            Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(6)),
-        )?
-        .build()?;
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6));
+        if let Some(named) = named {
+            ensure!(
+                !test
+                    && issuer == named.origin
+                    && resource == format!("{issuer}/mcp")
+                    && introspection_url.as_str() == format!("{issuer}/introspect"),
+                "incorrect named introspection origin"
+            );
+            // Keep HTTPS/SNI/Host unchanged, but do not send confidential
+            // introspection credentials through public DNS or a reverse proxy.
+            builder = builder.resolve(&named.host, named.addr);
+        }
+        let client = crate::tls::http_builder(builder)?.build()?;
         Ok(Some(Self {
             client,
             resource,

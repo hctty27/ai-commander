@@ -363,7 +363,7 @@ pub struct AuthorizationServer {
     https_redirects: Vec<String>,
     cimd: Option<CimdPolicy>,
     owner_subject: String,
-    owner_hash: Hash,
+    owner_hash: Option<Hash>,
     introspection_auth_hash: Hash,
     oidc: Option<crate::oidc_login::OidcLogin>,
     shared_dashboard: bool,
@@ -445,8 +445,14 @@ fn registered(
 }
 impl AuthorizationServer {
     pub fn from_env() -> Result<Self> {
+        Self::from_env_inner(None)
+    }
+    pub(crate) fn from_named_env(config: &crate::named_server::NamedServer) -> Result<Self> {
+        Self::from_env_inner(Some(config))
+    }
+    fn from_env_inner(named: Option<&crate::named_server::NamedServer>) -> Result<Self> {
         ensure!(
-            std::env::var("AIC_AUTH_SERVER_LOCAL_PREVIEW").as_deref() == Ok("1"),
+            named.is_some() || std::env::var("AIC_AUTH_SERVER_LOCAL_PREVIEW").as_deref() == Ok("1"),
             "authorization server is local preview only"
         );
         let issuer = required("AIC_AUTH_ISSUER")?;
@@ -455,11 +461,18 @@ impl AuthorizationServer {
         } else {
             "http"
         };
-        local_url(&issuer, Some("/"), scheme)?;
-        ensure!(!issuer.ends_with('/'), "issuer must omit trailing slash");
         let resource = required("AIC_AUTH_RESOURCE")?;
-        let u = local_url(&resource, Some("/mcp"), scheme)?;
-        ensure!(u.as_str() == resource, "resource must be canonical");
+        if let Some(named) = named {
+            ensure!(
+                scheme == "https" && issuer == named.origin && resource == format!("{issuer}/mcp"),
+                "named issuer resource mismatch"
+            );
+        } else {
+            local_url(&issuer, Some("/"), scheme)?;
+            ensure!(!issuer.ends_with('/'), "issuer must omit trailing slash");
+            let u = local_url(&resource, Some("/mcp"), scheme)?;
+            ensure!(u.as_str() == resource, "resource must be canonical");
+        }
         let client_id = required("AIC_AUTH_CLIENT_ID")?;
         ensure!(urlsafe(&client_id), "invalid registered public client");
         let redirect = required("AIC_AUTH_REDIRECT")?;
@@ -468,11 +481,18 @@ impl AuthorizationServer {
             "registered callback must be canonical"
         );
         let owner_subject = required("AIC_AUTH_OWNER_SUBJECT")?;
-        let owner = required("AIC_AUTH_TEST_OWNER_TOKEN")?;
+        let owner = if named.is_some() {
+            None
+        } else {
+            Some(required("AIC_AUTH_TEST_OWNER_TOKEN")?)
+        };
         let id = required("AIC_AUTH_INTROSPECTION_ID")?;
         let key = required("AIC_AUTH_INTROSPECTION_SECRET")?;
         ensure!(
-            urlsafe(&id) && urlsafe(&key) && key.len() >= 32 && owner.len() >= 43 && owner != key,
+            urlsafe(&id)
+                && urlsafe(&key)
+                && key.len() >= 32
+                && owner.as_ref().is_none_or(|o| o.len() >= 43 && o != &key),
             "use separate high entropy preview credentials"
         );
         let dcr = match std::env::var("AIC_AUTH_DCR_LOCAL_PREVIEW") {
@@ -532,6 +552,16 @@ impl AuthorizationServer {
                         required("AIC_OIDC_OWNER_SUBJECT")?,
                     ]);
                 }
+                if let Some(named) = named {
+                    binding.push(
+                        if named.fixture {
+                            "named-fixture"
+                        } else {
+                            "named-production-candidate"
+                        }
+                        .into(),
+                    );
+                }
                 let identity = digest(&serde_json::to_string(&binding)?);
                 let template = Grant {
                     owner_id: owner_subject.clone(),
@@ -561,7 +591,8 @@ impl AuthorizationServer {
                 }
                 TokenStore::persistent(db, template, &clients)?
             }
-            None => TokenStore::default(),
+            None if named.is_none() => TokenStore::default(),
+            None => anyhow::bail!("named HTTPS requires persistent OAuth database"),
         };
         let introspection_auth_hash =
             digest(&format!("Basic {}", STANDARD.encode(format!("{id}:{key}"))));
@@ -579,7 +610,7 @@ impl AuthorizationServer {
             https_redirects,
             cimd,
             owner_subject,
-            owner_hash: digest(&format!("Bearer {owner}")),
+            owner_hash: owner.map(|owner| digest(&format!("Bearer {owner}"))),
             introspection_auth_hash,
             oidc: None,
             shared_dashboard: false,
@@ -588,6 +619,22 @@ impl AuthorizationServer {
     pub async fn configure_oidc(mut self) -> Result<Self> {
         self.oidc = crate::oidc_login::OidcLogin::from_env(&self.issuer).await?;
         Ok(self)
+    }
+    pub(crate) fn combined_named_router(
+        self,
+        relay: crate::relay::Relay,
+        oauth: crate::oauth_resource::OAuthResource,
+        fixture: bool,
+    ) -> Result<Router> {
+        ensure!(
+            self.owner_hash.is_none()
+                && self
+                    .oidc
+                    .as_ref()
+                    .is_some_and(|login| login.is_mock() == fixture),
+            "named HTTPS requires verified matching OIDC mode without legacy owner bearer"
+        );
+        self.combined_router(relay, oauth)
     }
     pub fn combined_router(
         mut self,
@@ -1246,7 +1293,11 @@ async fn browser_decide(
             return error(StatusCode::BAD_REQUEST, "invalid_request");
         }
         let presented = digest(&format!("Bearer {}", getp(&p, "credential")));
-        if !bool::from(presented.ct_eq(&s.owner_hash)) {
+        if !s
+            .owner_hash
+            .as_ref()
+            .is_some_and(|hash| bool::from(presented.ct_eq(hash)))
+        {
             return error(StatusCode::UNAUTHORIZED, "owner_required");
         }
     }
@@ -1269,7 +1320,7 @@ async fn decide(
     h: HeaderMap,
     Json(p): Json<Consent>,
 ) -> Response {
-    if s.oidc.is_some() || !auth(&h, &s.owner_hash) {
+    if s.oidc.is_some() || !s.owner_hash.as_ref().is_some_and(|hash| auth(&h, hash)) {
         return error(StatusCode::UNAUTHORIZED, "owner_required");
     }
     decide_inner(s, p).await
