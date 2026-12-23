@@ -84,6 +84,7 @@ try:
     st,b,h=req(issuer+'/.well-known/oauth-authorization-server')
     check('actual issuer metadata discovery',st==200 and b['issuer']==issuer and b['token_endpoint']==issuer+'/token' and b['code_challenge_methods_supported']==['S256'])
     check('issuer rejects foreign Host header',req(issuer+'/.well-known/oauth-authorization-server',headers={'Host':'untrusted.invalid'})[0]==400)
+    check('registration preview is disabled by default',req(issuer+'/register',obj={'redirect_uris':[redirect]})[0]==404)
     p,verifier=request_params()
     for k,v in [('redirect_uri','http://127.0.0.1:9/wrong'),('client_id','unknown'),('resource','http://127.0.0.1:9/mcp'),('scope','mcp:admin'),('response_type','token'),('state',''),('code_challenge_method','plain'),('code_challenge','short')]:
         st,b,h=authorize({**p,k:v});check('no redirect on invalid authorization '+k,st==400 and h.get('Location') is None)
