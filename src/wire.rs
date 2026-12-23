@@ -1,0 +1,35 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::{RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+pub fn secret() -> String {
+    let mut b = [0u8; 32];
+    OsRng.fill_bytes(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+pub fn digest(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
+}
+pub fn challenge(s: &str) -> String {
+    URL_SAFE_NO_PAD.encode(digest(s))
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: Uuid,
+    pub tool: String,
+    pub args: Value,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Reply {
+    pub id: Uuid,
+    pub result: Value,
+}
+pub fn ok(text: impl Into<String>) -> Value {
+    serde_json::json!({"content":[{"type":"text","text":text.into()}]})
+}
+pub fn fail(text: impl Into<String>) -> Value {
+    serde_json::json!({"content":[{"type":"text","text":text.into()}],"isError":true})
+}

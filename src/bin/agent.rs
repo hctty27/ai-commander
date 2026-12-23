@@ -1,0 +1,108 @@
+use ai_commander::{
+    tools::Executor,
+    wire::{Job, Reply, challenge, secret},
+};
+use anyhow::{Context, Result, ensure};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Url;
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    let base = Url::parse(
+        args.get(1)
+            .context("agent BASE_URL TEST_ROOT DEVICE_NAME")?,
+    )?;
+    ensure!(
+        base.scheme() == "http"
+            && matches!(base.host_str(), Some("127.0.0.1" | "[::1]"))
+            && base.username().is_empty()
+            && base.password().is_none()
+            && base.query().is_none()
+            && base.fragment().is_none(),
+        "isolated preview accepts loopback only"
+    );
+    ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "run test agent as a dedicated non-root user"
+    );
+    let root = Executor::new(Path::new(args.get(2).context("missing test root")?))?;
+    let name = args.get(3).context("missing device name")?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let verifier = secret();
+    let p: Value = http
+        .post(base.join("/device/start")?)
+        .json(&json!({"name":name,"code_challenge":challenge(&verifier)}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    println!(
+        "Pairing code: {}",
+        p["user_code"].as_str().context("missing code")?
+    );
+    let device_code = p["device_code"].as_str().context("missing device code")?;
+    let until = tokio::time::Instant::now() + Duration::from_secs(300);
+    let token = loop {
+        ensure!(tokio::time::Instant::now() < until, "pairing expired");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let r = http
+            .post(base.join("/device/poll")?)
+            .json(&json!({"device_code":device_code,"code_verifier":verifier}))
+            .send()
+            .await?;
+        if r.status().as_u16() == 409 {
+            continue;
+        }
+        let v: Value = r.error_for_status()?.json().await?;
+        break v["device_token"]
+            .as_str()
+            .context("missing device token")?
+            .to_owned();
+    };
+    let mut u = base.join("/agent")?;
+    u.set_scheme("ws")
+        .map_err(|_| anyhow::anyhow!("invalid scheme"))?;
+    let mut request = u.as_str().into_client_request()?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    auth.set_sensitive(true);
+    request.headers_mut().insert("authorization", auth);
+    let (mut socket, _) = connect_async(request).await?;
+    let ready = socket.next().await.context("relay disconnected")??;
+    let Message::Text(ready) = ready else {
+        anyhow::bail!("bad handshake")
+    };
+    ensure!(
+        serde_json::from_str::<Value>(&ready)?["status"] == "ready",
+        "relay did not confirm device"
+    );
+    println!("Device ready (read-only test agent)");
+    while let Some(m) = socket.next().await {
+        match m? {
+            Message::Text(t) => {
+                let job: Job = serde_json::from_str(&t)?;
+                let r = Reply {
+                    id: job.id,
+                    result: root.invoke(&job.tool, &job.args),
+                };
+                socket
+                    .send(Message::Text(serde_json::to_string(&r)?.into()))
+                    .await?
+            }
+            Message::Ping(p) => socket.send(Message::Pong(p)).await?,
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}

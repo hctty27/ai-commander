@@ -1,0 +1,29 @@
+name: AI Commander preview CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  isolated-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 build --locked
+      - run: python3 tests/smoke.py
+      - run: cargo +1.91.1 test --locked
+  static-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - run: file target/x86_64-unknown-linux-musl/release/agent && ! readelf -l target/x86_64-unknown-linux-musl/release/agent | grep -q INTERP
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-linux-x86_64-musl-preview
+          path: target/x86_64-unknown-linux-musl/release/agent
