@@ -295,6 +295,50 @@ async fn main() -> Result<()> {
         .await?["isError"]
             == true,
     )?;
+    let office: Value = serde_json::from_str(include_str!("../tests/office_search_fixture.json"))?;
+    use base64::engine::general_purpose::STANDARD as OFFICE_B64;
+    fs::write(
+        allowed.join("sales.xlsx"),
+        OFFICE_B64.decode(office["xlsx"].as_str().context("fixture xlsx")?)?,
+    )?;
+    fs::write(
+        allowed.join("memo.docx"),
+        OFFICE_B64.decode(office["docx"].as_str().context("fixture docx")?)?,
+    )?;
+    for (file, pattern, expected) in [
+        (
+            "sales.xlsx",
+            "Needle Code",
+            "Sales!Row1:1 - prefix Needle Code suffix",
+        ),
+        ("memo.docx", "中文关键词", "memo.docx:2 - 中文关键词"),
+    ] {
+        let start=h.call("start_search",json!({"deviceId":device,"path":file,"pattern":pattern,"searchType":"content","contextLines":0})).await?;
+        let sid = start["structuredContent"]["sessionId"]
+            .as_str()
+            .context("legacy Office session missing")?;
+        let mut page = Value::Null;
+        for _ in 0..100 {
+            page = h
+                .call(
+                    "get_more_search_results",
+                    json!({"deviceId":device,"sessionId":sid,"offset":0,"length":10}),
+                )
+                .await?;
+            if page["structuredContent"]["isComplete"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        check(
+            &format!("legacy actual Office worker search {file}"),
+            page["structuredContent"]["outcome"] == "completed"
+                && page["structuredContent"]["totalMatches"] == 1
+                && page["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(expected)),
+        )?;
+    }
     check(
         "actual MCP file write",
         h.call(

@@ -1,0 +1,237 @@
+// Literal Office text extraction for the frozen Desktop Commander search API.
+// Invoked only in the resource-limited document worker with authorized bytes.
+use anyhow::{Result, bail, ensure};
+use calamine::{Data, Reader, open_workbook_auto_from_rs};
+use serde::{Deserialize, Serialize};
+use std::io::Cursor;
+use zip::ZipArchive;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Hit {
+    pub suffix: String,
+    pub line: usize,
+    pub text: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Hits {
+    pub rows: Vec<Hit>,
+    pub limited: bool,
+}
+const MAX_HITS: usize = 2000;
+const MAX_HIT_BYTES: usize = 512 * 1024;
+const PARTS: [&str; 7] = [
+    "word/document.xml",
+    "word/header1.xml",
+    "word/header2.xml",
+    "word/header3.xml",
+    "word/footer1.xml",
+    "word/footer2.xml",
+    "word/footer3.xml",
+];
+struct Collector {
+    term: String,
+    insensitive: bool,
+    limit: usize,
+    bytes: usize,
+    hits: Hits,
+}
+impl Collector {
+    fn new(pattern: &str, insensitive: bool, max: usize) -> Self {
+        Self {
+            term: if insensitive {
+                pattern.to_lowercase()
+            } else {
+                pattern.to_owned()
+            },
+            insensitive,
+            limit: max.min(MAX_HITS),
+            bytes: 0,
+            hits: Hits {
+                rows: vec![],
+                limited: false,
+            },
+        }
+    }
+    // Returns true when at limit. Original concatenates & displays context,
+    // not only the matched string as ripgrep does on ordinary text.
+    fn add(&mut self, suffix: String, line: usize, text: &str) -> bool {
+        let haystack = if self.insensitive {
+            text.to_lowercase()
+        } else {
+            text.to_owned()
+        };
+        let Some(index) = haystack.find(&self.term) else {
+            return false;
+        };
+        if self.hits.rows.len() >= self.limit {
+            self.hits.limited = true;
+            return true;
+        }
+        // Map folded character positions to original text boundaries. ASCII and
+        // BMP CJK match the original; supplementary Unicode is codepoint-safe.
+        let before = haystack[..index].chars().count();
+        let matched = self.term.chars().count();
+        let chars = text.chars().collect::<Vec<_>>();
+        let start = before.saturating_sub(50).min(chars.len());
+        let end = (before.saturating_add(matched).saturating_add(50)).min(chars.len());
+        let mut preview = String::new();
+        if start > 0 {
+            preview.push_str("...")
+        }
+        preview.extend(chars[start..end].iter());
+        if end < chars.len() {
+            preview.push_str("...")
+        }
+        // Retain one extra codepoint for the parent's 100-character display.
+        let preview = preview.chars().take(101).collect::<String>();
+        let n = suffix.len() + preview.len() + 32;
+        if self.bytes + n > MAX_HIT_BYTES {
+            self.hits.limited = true;
+            return true;
+        }
+        self.bytes += n;
+        self.hits.rows.push(Hit {
+            suffix,
+            line,
+            text: preview,
+        });
+        false
+    }
+}
+fn cell(data: &Data, formula: bool) -> String {
+    match data {
+        Data::Empty if formula => "[object Object]".into(),
+        Data::Empty => String::new(),
+        Data::Int(n) => n.to_string(),
+        Data::Float(n) => n.to_string(),
+        Data::Bool(v) => v.to_string(),
+        Data::String(v) | Data::DateTimeIso(v) | Data::DurationIso(v) => v.clone(),
+        Data::DateTime(v) if v.is_datetime() => v
+            .as_datetime()
+            .map(|d| {
+                d.format("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)")
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        Data::DateTime(v) => v.as_f64().to_string(),
+        Data::Error(_) => "[object Object]".into(),
+    }
+}
+fn excel(bytes: &[u8], sink: &mut Collector) -> Result<()> {
+    let names = crate::excel_edit::workbook_sheets(bytes)?;
+    ensure!(names.len() <= 64, "Office search worksheet limit");
+    // Validate ALL sparse dimensions before handing any sheet to calamine.
+    let layouts = names
+        .iter()
+        .map(|name| crate::excel_edit::layout(bytes, name))
+        .collect::<Result<Vec<_>>>()?;
+    let cells: u64 = layouts
+        .iter()
+        .map(|x| u64::from(x.last.0) * u64::from(x.last.1))
+        .sum();
+    ensure!(
+        cells <= 200_000,
+        "Office search total worksheet extent limit"
+    );
+    let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))?;
+    for (name, layout) in names.iter().zip(layouts) {
+        let data = workbook.worksheet_range(name)?;
+        let formulas = workbook.worksheet_formula(name)?;
+        // Ensure dimensions seen by the parser agree with the checked OOXML.
+        ensure!(
+            data.get_size().0.saturating_mul(data.get_size().1) <= 100_000,
+            "Office parsed data extent limit"
+        );
+        ensure!(
+            formulas.get_size().0.saturating_mul(formulas.get_size().1) <= 100_000,
+            "Office parsed formula extent limit"
+        );
+        for r in 1..=layout.last.0 {
+            let mut row = String::new();
+            for c in 1..=layout.last.1 {
+                let mut pos = (r, c);
+                for &(lo, hi) in &layout.merges {
+                    if r >= lo.0 && r <= hi.0 && c >= lo.1 && c <= hi.1 {
+                        pos = lo;
+                        break;
+                    }
+                }
+                let pos = (pos.0 - 1, pos.1 - 1);
+                let has_formula = formulas.get_value(pos).is_some_and(|f| !f.is_empty());
+                let value = cell(data.get_value(pos).unwrap_or(&Data::Empty), has_formula);
+                if value.trim().is_empty() {
+                    continue;
+                }
+                ensure!(
+                    row.len() + value.len() + 1 <= 128 * 1024,
+                    "Office search row text limit"
+                );
+                if !row.is_empty() {
+                    row.push(' ')
+                }
+                row.push_str(&value);
+            }
+            if !row.is_empty() && sink.add(format!(":{name}!Row{r}"), r as usize, &row) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+fn docx(bytes: &[u8], sink: &mut Collector) -> Result<()> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let names = crate::docx_edit::archive_parts(&mut archive)?;
+    ensure!(
+        names.iter().any(|n| n == PARTS[0]),
+        "missing DOCX main document"
+    );
+    let regex = regex::Regex::new(r"<w:t(?:\s[^>]*)?>([^<]*)</w:t>")?;
+    for part in PARTS {
+        if !names.iter().any(|n| n == part) {
+            continue;
+        }
+        let xml = crate::docx_edit::read_xml(&mut archive, part)?;
+        crate::docx_edit::validate_xml(&xml)?;
+        let mut line = 0usize;
+        for capture in regex.captures_iter(&xml) {
+            let raw = capture.get(1).unwrap().as_str();
+            if raw.trim().is_empty() {
+                continue;
+            }
+            line += 1;
+            let suffix = if part == PARTS[0] {
+                String::new()
+            } else {
+                format!(":{}", part.strip_prefix("word/").unwrap())
+            };
+            if sink.add(suffix, line, raw) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn extract(
+    format: &str,
+    bytes: &[u8],
+    pattern: &str,
+    insensitive: bool,
+    max: usize,
+) -> Result<Hits> {
+    ensure!(
+        bytes.len() <= 1024 * 1024 && pattern.len() <= 4096 && (1..=10000).contains(&max),
+        "Office search input exceeds limit"
+    );
+    let mut sink = Collector::new(pattern, insensitive, max);
+    match format {
+        "xlsx" | "xlsm" => excel(bytes, &mut sink)?,
+        "docx" => docx(bytes, &mut sink)?,
+        "xls" | "xlsb" => {
+            bail!("original ExcelJS search does not support this binary workbook format")
+        }
+        _ => bail!("unsupported Office format"),
+    }
+    Ok(sink.hits)
+}

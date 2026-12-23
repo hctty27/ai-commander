@@ -84,6 +84,9 @@ struct Query {
     filename: Option<Rule>,
     regex: Option<Regex>,
     filters: Vec<Rule>,
+    office_filters: Vec<(Rule, bool)>,
+    office_patterns: Vec<String>,
+    insensitive: bool,
     hidden: bool,
     context: usize,
     exact: bool,
@@ -157,6 +160,8 @@ impl Query {
             None
         };
         let mut filters = vec![];
+        let mut office_filters = vec![];
+        let mut office_patterns = vec![];
         if !a["filePattern"].is_null() {
             let f = a["filePattern"]
                 .as_str()
@@ -166,6 +171,16 @@ impl Query {
                 ensure!(filters.len() < 64, "too many file globs");
                 let (exclude, glob) = g.strip_prefix('!').map_or((false, g), |g| (true, g));
                 filters.push(Rule::new(glob, kind == "files" && insensitive, exclude)?);
+                if kind == "content" {
+                    let dir_only = glob.ends_with('/');
+                    let office_glob = glob.trim_end_matches('/');
+                    if !office_glob.is_empty() {
+                        office_filters.push((Rule::new(office_glob, true, exclude)?, dir_only));
+                        if !exclude {
+                            office_patterns.push(glob.to_lowercase())
+                        }
+                    }
+                }
             }
         }
         let context = integer(a, "contextLines", 5, 0)?;
@@ -177,11 +192,50 @@ impl Query {
             filename,
             regex,
             filters,
+            office_filters,
+            office_patterns,
+            insensitive,
             hidden: boolean(a, "includeHidden", false)?,
             context: context as usize,
             exact,
             early: boolean(a, "earlyTermination", true)?,
         })
+    }
+    fn office_target(&self, root: &Path, extensions: &[&str]) -> bool {
+        if self.filename.is_some() {
+            return false;
+        }
+        let root = root.to_string_lossy().to_lowercase();
+        extensions.iter().any(|ext| {
+            root.ends_with(ext)
+                || self
+                    .office_patterns
+                    .iter()
+                    .any(|p| p.ends_with(ext) || p.contains(&format!("*{ext}")))
+        })
+    }
+    fn office_select(&self, relative: &Path) -> bool {
+        let has_positive = self.office_filters.iter().any(|(r, _)| !r.exclude);
+        if has_positive
+            && !self
+                .office_filters
+                .iter()
+                .any(|(r, dir_only)| !r.exclude && !*dir_only && r.matches(relative))
+        {
+            return false;
+        }
+        // Any matching exclusion on the file or an ancestor directory applies,
+        // even if a later positive alternative matches. This is upstream's
+        // Office-specific filtering, which is not rg's normal last-glob rule.
+        !self
+            .office_filters
+            .iter()
+            .filter(|(r, _)| r.exclude)
+            .any(|(r, dir_only)| {
+                relative.ancestors().enumerate().any(|(i, p)| {
+                    !p.as_os_str().is_empty() && (i > 0 || !*dir_only) && r.matches(p)
+                })
+            })
     }
     // Explicit positive rg globs override ignore and hidden decisions, while
     // negative globs are evaluated in original order, last matching rule wins.
@@ -687,6 +741,184 @@ fn repo_marker(dir: &Dir, p: &Path) -> bool {
     dir.symlink_metadata(p.join(".git"))
         .is_ok_and(|m| m.is_dir() || m.is_file())
 }
+fn scan_office(
+    dir: &Dir,
+    base: &Path,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+) -> Result<(&'static str, Option<String>)> {
+    const EXCEL: &[&str] = &[".xlsx", ".xlsm", ".xls", ".xlsb"];
+    let excel = q.office_target(root, EXCEL);
+    let docx = q.office_target(root, &[".docx"]);
+    if !excel && !docx {
+        return Ok(("completed", None));
+    }
+    let root_file = dir.symlink_metadata(root)?.is_file();
+    let mut todo = vec![(root.to_owned(), 0usize)];
+    let mut visited = 0usize;
+    let mut office_files = 0usize;
+    let mut partial = None;
+    while let Some((p, depth)) = todo.pop() {
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        visited += 1;
+        if visited > MAX_VISITED {
+            return Ok((
+                "partial",
+                Some("Office search traversal limit reached".into()),
+            ));
+        }
+        let meta = match dir.symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => {
+                partial = Some(format!("Office search could not access a file: {e}"));
+                continue;
+            }
+        };
+        if meta.is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if p != root
+                && p.file_name().is_some_and(|n| {
+                    n == "node_modules" || (!q.hidden && n.to_string_lossy().starts_with('.'))
+                })
+            {
+                continue;
+            }
+            if depth >= 64 {
+                partial = Some("Office search directory depth limit reached".into());
+                continue;
+            }
+            let entries = match dir.read_dir(&p) {
+                Ok(v) => v,
+                Err(e) => {
+                    partial = Some(format!("Office search could not list a directory: {e}"));
+                    continue;
+                }
+            };
+            for entry in entries {
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                if todo.len() + visited >= MAX_VISITED {
+                    return Ok((
+                        "partial",
+                        Some("Office search traversal limit reached".into()),
+                    ));
+                }
+                match entry {
+                    Ok(e) => todo.push((p.join(e.file_name()), depth + 1)),
+                    Err(e) => partial = Some(format!("Office directory entry unavailable: {e}")),
+                }
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let extension = p
+            .extension()
+            .map(|v| v.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !(excel
+            && EXCEL
+                .iter()
+                .any(|v| v.strip_prefix('.') == Some(extension.as_str()))
+            || docx && extension == "docx")
+        {
+            continue;
+        }
+        let relative = relative_to(root, &p);
+        if !root_file && !q.office_select(&relative) {
+            continue;
+        }
+        office_files += 1;
+        if office_files > 256 {
+            return Ok((
+                "partial",
+                Some("Office search file count limit reached".into()),
+            ));
+        }
+        let bytes = match bounded_file(dir, &p, MAX_FILE) {
+            Ok(v) => v,
+            Err(e) => {
+                partial = Some(format!(
+                    "Office file {} could not be read: {e}",
+                    p.display()
+                ));
+                continue;
+            }
+        };
+        let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
+        if remaining == 0 {
+            return Ok(max_outcome(s));
+        }
+        let deadline = Duration::from_millis(s.time_ms).saturating_sub(s.started.elapsed());
+        let hits = crate::pdf_worker::office_search(
+            &extension,
+            &bytes,
+            &s.pattern,
+            q.insensitive,
+            remaining,
+            deadline,
+            &|| s.cancel.load(Ordering::Acquire),
+        );
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        let hits = match hits {
+            Ok(v) => v,
+            Err(e) => {
+                partial = Some(format!(
+                    "Office file {} could not be searched: {e}",
+                    p.display()
+                ));
+                continue;
+            }
+        };
+        let display = base.join(
+            p.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect::<PathBuf>(),
+        );
+        for hit in hits.rows {
+            if let Some(o) = stop(s) {
+                return Ok((o, None));
+            }
+            if !push(
+                s,
+                format!(
+                    "📄 {}{}:{} - {}",
+                    display.display(),
+                    hit.suffix,
+                    hit.line,
+                    shown(&hit.text)
+                ),
+                true,
+            ) {
+                return Ok(("partial", Some("internal result size limit reached".into())));
+            }
+            if capped(s) {
+                return Ok(max_outcome(s));
+            }
+        }
+        if hits.limited {
+            partial = Some(format!(
+                "Office file {} exceeded match extraction limit",
+                p.display()
+            ))
+        }
+    }
+    Ok(if let Some(e) = partial {
+        ("partial", Some(e))
+    } else {
+        ("completed", None)
+    })
+}
+
 fn scan(
     dir: &Dir,
     base: &Path,
@@ -896,6 +1128,17 @@ fn scan(
         if capped(s) {
             return Ok(max_outcome(s));
         }
+    }
+    let (office_outcome, office_error) = scan_office(dir, base, root, s, q)?;
+    if !matches!(office_outcome, "completed" | "partial") {
+        return Ok((office_outcome, office_error));
+    }
+    if let Some(e) = office_error {
+        partial = Some(if let Some(previous) = partial {
+            format!("{previous}; {e}")
+        } else {
+            e
+        })
     }
     Ok(if let Some(e) = partial {
         ("partial", Some(e))

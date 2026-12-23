@@ -11,6 +11,7 @@ pub mod history;
 mod oauth_db;
 pub mod oauth_issuer;
 pub mod oauth_resource;
+mod office_search;
 mod oidc_login;
 mod pdf_images;
 mod pdf_markdown;

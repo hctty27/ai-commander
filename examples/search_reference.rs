@@ -8,6 +8,9 @@ use std::{
     time::Duration,
 };
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some(ai_commander::pdf_worker::MODE) {
+        return ai_commander::pdf_worker::entry();
+    }
     let root = std::env::args().nth(1).context("fixture root")?;
     let e = Executor::new(Path::new(&root))?;
     let mut input = String::new();

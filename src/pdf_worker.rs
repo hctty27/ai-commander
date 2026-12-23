@@ -15,6 +15,13 @@ pub const MODE: &str = "--internal-pdf-worker";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum Request {
+    OfficeSearch {
+        format: String,
+        bytes: String,
+        pattern: String,
+        insensitive: bool,
+        max: usize,
+    },
     CollectImages {
         markdown: String,
         options: Value,
@@ -101,6 +108,19 @@ fn limits() -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn execute(request: Request) -> Result<Value> {
     match request {
+        Request::OfficeSearch {
+            format,
+            bytes,
+            pattern,
+            insensitive,
+            max,
+        } => Ok(json!(crate::office_search::extract(
+            &format,
+            &decode(&bytes)?,
+            &pattern,
+            insensitive,
+            max
+        )?)),
         Request::CollectImages {
             markdown,
             options,
@@ -208,6 +228,14 @@ pub fn entry() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run(request: Request) -> Result<Value> {
+    run_controlled(request, std::time::Duration::from_secs(6), &|| false)
+}
+#[cfg(target_os = "linux")]
+fn run_controlled(
+    request: Request,
+    duration: std::time::Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value> {
     use std::{
         os::unix::process::CommandExt,
         process::{Command, Stdio},
@@ -232,11 +260,12 @@ fn run(request: Request) -> Result<Value> {
     unsafe {
         cmd.pre_exec(limits);
     }
-    let until = Instant::now() + Duration::from_secs(6);
+    let until = Instant::now() + duration.min(Duration::from_secs(6));
     let output = transfer_child(
         WorkerChild(cmd.spawn().context("start bounded PDF worker")?),
         &input,
         until,
+        cancelled,
     )?;
     match serde_json::from_slice::<Response>(&output).context("invalid PDF worker response")? {
         Response::Ok { result } => Ok(result),
@@ -261,6 +290,7 @@ fn transfer_child(
     mut child: WorkerChild,
     input: &[u8],
     until: std::time::Instant,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>> {
     use std::{
         os::fd::AsRawFd,
@@ -283,6 +313,7 @@ fn transfer_child(
     let mut block = [0u8; 32 * 1024];
     let mut status = None;
     while Instant::now() < until {
+        ensure!(!cancelled(), "document worker cancelled");
         if let Some(w) = writer.as_mut() {
             match w.write(&input[sent..(sent + block.len()).min(input.len())]) {
                 Ok(n) => {
@@ -339,6 +370,39 @@ fn transfer_child(
 mod tests {
     use super::*;
     #[test]
+    fn cancelled_document_child_is_killed_and_reaped() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let start = Instant::now();
+        let result = transfer_child(
+            WorkerChild(child),
+            b"small",
+            start + Duration::from_secs(6),
+            &|| start.elapsed() > Duration::from_millis(30),
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+    #[test]
     fn stalled_child_has_wall_deadline_and_is_reaped() {
         use std::{
             process::{Command, Stdio},
@@ -358,6 +422,7 @@ mod tests {
             WorkerChild(child),
             &input,
             start + Duration::from_millis(150),
+            &|| false,
         );
         assert!(result.unwrap_err().to_string().contains("wall time limit"));
         assert!(start.elapsed() < Duration::from_secs(3));
@@ -376,6 +441,44 @@ mod tests {
 #[cfg(not(target_os = "linux"))]
 fn run(_: Request) -> Result<Value> {
     bail!("PDF worker isolation requires Linux in this preview")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_controlled(_: Request, _: std::time::Duration, _: &dyn Fn() -> bool) -> Result<Value> {
+    bail!("document worker isolation requires Linux in this preview")
+}
+
+pub(crate) fn office_search(
+    format: &str,
+    bytes: &[u8],
+    pattern: &str,
+    insensitive: bool,
+    max: usize,
+    duration: std::time::Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<crate::office_search::Hits> {
+    let result = run_controlled(
+        Request::OfficeSearch {
+            format: format.to_owned(),
+            bytes: encode(bytes)?,
+            pattern: pattern.to_owned(),
+            insensitive,
+            max,
+        },
+        duration,
+        cancelled,
+    )?;
+    let hits: crate::office_search::Hits =
+        serde_json::from_value(result).context("invalid Office search worker result")?;
+    ensure!(
+        hits.rows.len() <= max
+            && hits
+                .rows
+                .iter()
+                .all(|r| r.line > 0 && r.suffix.len() <= 1024 && r.text.chars().count() <= 101),
+        "invalid Office search worker rows"
+    );
+    Ok(hits)
 }
 
 pub fn read(bytes: &[u8], args: &Value) -> Result<Value> {
