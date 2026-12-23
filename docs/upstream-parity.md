@@ -51,7 +51,7 @@ Upstream npm local-only tools and frontend resources are additionally inventorie
 |---|---|
 | OAuth device code + browser verification | Local device-code flow; test owner bearer approves, real browser login/OAuth pending |
 | Connect ChatGPT/Claude/Codex via remote MCP HTTP and OAuth | Local Streamable HTTP via official Rust SDK; standard OAuth discovery and actual clients pending |
-| Persistent identity, restart/revoke, logout | In-memory test pairing/revocation only; SQLite and secure stored credentials pending |
+| Persistent identity, restart/revoke, logout | SQLite device identity and revocation; private agent session, restart tested; OAuth expiry/rotation/logout pending |
 | Dashboard account, devices, connect instructions, revoke, online status | API semantics in test; UI and full parity pending |
 | Device outbound private transport, heartbeat, reconnection | Dedicated loopback websocket; secure TLS and reconnect/persistence pending |
 | Original terminal/files/search, rich documents, settings and approvals | See inventory; must complete, compare fixtures and verify original behavior before release |
@@ -66,3 +66,5 @@ A separate agent process with a synthetic fixture pairs using PKCE, authenticate
 Initial local isolated smoke test passed 20 assertions through actual separate relay and agent processes (Rust 1.91.1, Debian 13 modern kernel). Authenticated official Rust SDK MCP round-trip read of a fixture, negative-offset tail, unauthorized owner / token scope, wrong verifier, one-time code replay, traversal and external symlink denial, offline-device denial, revocation and transport close, and secret-free audit. No hosted ChatGPT OAuth or CentOS 7 VM test yet; no production deployment.
 
 Second milestone: 39 end-to-end checks plus 1 Rust unit test passed. 21 tool names now have a local preview implementation. Text rewrite/append/exact edit/create/move work only after local opt-in; rich file formats, preservation semantics, original process review policy and full system process control remain pending. Process preview only executes exact locally preauthorized commands, and handles owned sessions; search supports bounded async filename/content matching, glob filters, paging and cancellation, not yet all original ripgrep/rich-document behaviors. No external listener, hosted OAuth, production persistence, UI, real old-kernel certification or deployment.
+
+Third milestone: 46 end-to-end checks and one unit test passed. SQLite and secret-file state survive actual relay and agent process restarts, preserve device ID, retain the audit and reject a revoked stored credential after restart. Database and credential modes 0600 validated. Production OAuth/TLS and UI are not yet implemented.

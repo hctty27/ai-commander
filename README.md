@@ -4,7 +4,7 @@ A clean, independent Rust implementation of the Desktop Commander experience. Ta
 
 **Current milestone is a local, limited protocol and tool preview, not a replacement release.** See [feature parity inventory](docs/upstream-parity.md) and frozen reference schemas in [docs/upstream](docs/upstream/).
 
-The preview binds to loopback only and defaults to read-only. Test file writes require explicit `--allow-write`; basic process calls require an exact locally preauthorized `--allow-command` value, and cannot manage arbitrary system processes. These are preview subsets, not full original permission/review semantics. Devices are paired with expiring one-time codes plus PKCE. Separate bearer scopes protect the test owner, the devices and the MCP tools. A test owner authorizes a device, and the agent uses only its own device credential. The server does not forward owner credentials to agents. Device revocation closes the authorized transport; audit records exclude credentials, file contents and arguments. In-memory state is intentionally temporary for the local test. Production OAuth 2.1, metadata/discovery, resource audience restrictions, persistent storage, TLS, UI and actual old-kernel/client interoperability are still pending.
+The preview binds to loopback only and defaults to read-only. Test file writes require explicit `--allow-write`; basic process calls require an exact locally preauthorized `--allow-command` value, and cannot manage arbitrary system processes. These are preview subsets, not full original permission/review semantics. Devices are paired with expiring one-time codes plus PKCE. Separate bearer scopes protect the test owner, the devices and the MCP tools. A test owner authorizes a device, and the agent uses only its own device credential. The server does not forward owner credentials to agents. Device revocation closes the authorized transport; audit records exclude credentials, file contents and arguments. SQLite persists device token hashes, revocations and metadata-only audit; the separate agent state directory persists its bound device credential in a 0600 file, with an exclusive lock. Test-only owner authorization and loopback transport remain. Production OAuth 2.1, metadata/discovery, resource audience restrictions, token rotation, TLS, UI and actual old-kernel/client interoperability are still pending.
 
 ## Build & isolated end-to-end test
 
@@ -15,7 +15,7 @@ cargo build --locked
 python3 tests/smoke.py
 ```
 
-The smoke test creates a synthetic local fixture, uses fresh random credentials, starts separate server and agent processes, exercises real authenticated Streamable HTTP MCP using the official rmcp SDK (file reads and writes, search sessions, owned process sessions), tests request denial and revocation, then terminates them. Never use production files or credentials. No server outside localhost is contacted by this test.
+The smoke test creates a synthetic local fixture, uses fresh random credentials, starts separate server and agent processes, exercises real authenticated Streamable HTTP MCP using the official rmcp SDK (file reads and writes, search sessions, owned process sessions), tests request denial and revocation, restarts both processes to verify stable device identity and durable revocation, then terminates them. Never use production files or credentials. No server outside localhost is contacted by this test.
 
 ## Release gate
 

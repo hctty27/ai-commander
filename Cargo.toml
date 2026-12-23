@@ -13,6 +13,7 @@ cap-std = "3.4"
 futures-util = "0.3"
 rand = "0.8"
 regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
 globset = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 rmcp = { version = "3.17.0", features = ["server", "transport-streamable-http-server"] }

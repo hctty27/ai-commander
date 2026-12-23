@@ -1,3 +1,4 @@
+use ai_commander::agent_state::{Credential, Store};
 use ai_commander::{
     tools::Executor,
     wire::{Job, Reply, challenge, secret},
@@ -45,43 +46,65 @@ async fn main() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
-    let verifier = secret();
-    let p: Value = http
-        .post(base.join("/device/start")?)
-        .json(&json!({"name":name,"code_challenge":challenge(&verifier)}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    println!(
-        "Pairing code: {}",
-        p["user_code"].as_str().context("missing code")?
-    );
-    let device_code = p["device_code"].as_str().context("missing device code")?;
-    let until = tokio::time::Instant::now() + Duration::from_secs(300);
-    let token = loop {
-        ensure!(tokio::time::Instant::now() < until, "pairing expired");
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let r = http
-            .post(base.join("/device/poll")?)
-            .json(&json!({"device_code":device_code,"code_verifier":verifier}))
+    let store = args
+        .windows(2)
+        .find(|a| a[0] == "--state-dir")
+        .map(|a| Store::open(Path::new(&a[1])))
+        .transpose()?;
+    let previous = store
+        .as_ref()
+        .map(|s| s.load(base.as_str()))
+        .transpose()?
+        .flatten();
+    let credential = if let Some(c) = previous {
+        c
+    } else {
+        let verifier = secret();
+        let p: Value = http
+            .post(base.join("/device/start")?)
+            .json(&json!({"name":name,"code_challenge":challenge(&verifier)}))
             .send()
+            .await?
+            .error_for_status()?
+            .json()
             .await?;
-        if r.status().as_u16() == 409 {
-            continue;
+        println!(
+            "Pairing code: {}",
+            p["user_code"].as_str().context("missing code")?
+        );
+        let device_code = p["device_code"].as_str().context("missing device code")?;
+        let until = tokio::time::Instant::now() + Duration::from_secs(300);
+        let c = loop {
+            ensure!(tokio::time::Instant::now() < until, "pairing expired");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let r = http
+                .post(base.join("/device/poll")?)
+                .json(&json!({"device_code":device_code,"code_verifier":verifier}))
+                .send()
+                .await?;
+            if r.status().as_u16() == 409 {
+                continue;
+            }
+            let v: Value = r.error_for_status()?.json().await?;
+            break Credential {
+                relay: base.to_string(),
+                device_id: serde_json::from_value(v["device_id"].clone())?,
+                device_token: v["device_token"]
+                    .as_str()
+                    .context("missing device token")?
+                    .to_owned(),
+            };
+        };
+        if let Some(store) = &store {
+            store.save(&c)?;
         }
-        let v: Value = r.error_for_status()?.json().await?;
-        break v["device_token"]
-            .as_str()
-            .context("missing device token")?
-            .to_owned();
+        c
     };
     let mut u = base.join("/agent")?;
     u.set_scheme("ws")
         .map_err(|_| anyhow::anyhow!("invalid scheme"))?;
     let mut request = u.as_str().into_client_request()?;
-    let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", credential.device_token))?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
     let (mut socket, _) = connect_async(request).await?;
@@ -90,7 +113,11 @@ async fn main() -> Result<()> {
         anyhow::bail!("bad handshake")
     };
     ensure!(
-        serde_json::from_str::<Value>(&ready)?["status"] == "ready",
+        {
+            let v: Value = serde_json::from_str(&ready)?;
+            v["status"] == "ready"
+                && v["device_id"].as_str() == Some(credential.device_id.to_string().as_str())
+        },
         "relay did not confirm device"
     );
     println!("Device ready (isolated test agent)");

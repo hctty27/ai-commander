@@ -1,3 +1,4 @@
+use crate::db::Db;
 use crate::search::SEARCH_TOOLS;
 use crate::{
     process::PROCESS_TOOLS,
@@ -49,6 +50,8 @@ struct Inner {
     pairs: HashMap<String, Pending>,
     devices: HashMap<Uuid, Device>,
     audit: VecDeque<Audit>,
+    db: Option<Db>,
+    healthy: bool,
 }
 struct Pending {
     name: String,
@@ -73,7 +76,7 @@ struct Dispatch {
     job: Job,
     reply: oneshot::Sender<Value>,
 }
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Audit {
     time: u64,
     device: Option<Uuid>,
@@ -113,13 +116,23 @@ fn audit(i: &mut Inner, d: Option<Uuid>, event: &str, tool: Option<&str>, outcom
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    i.audit.push_back(Audit {
+    let event_record = Audit {
         time: t,
         device: d,
         event: event.into(),
         tool: tool.map(String::from),
         outcome: outcome.into(),
-    });
+    };
+    if let Some(db) = &i.db {
+        if db
+            .append_audit(&serde_json::to_string(&event_record).unwrap())
+            .is_err()
+        {
+            i.healthy = false;
+            eprintln!("Durable audit write failed; blocking new remote calls");
+        }
+    }
+    i.audit.push_back(event_record);
     while i.audit.len() > 2048 {
         i.audit.pop_front();
     }
@@ -136,8 +149,35 @@ impl Relay {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
                 audit: VecDeque::new(),
+                db: None,
+                healthy: true,
             })),
         })
+    }
+    pub fn persistent(owner_token: &str, path: &std::path::Path) -> Result<Self> {
+        let s = Self::new(owner_token)?;
+        let db = Db::open(path)?;
+        let devices = db.devices()?;
+        let events = db.recent_audit()?;
+        {
+            let mut i = s.inner.lock().unwrap();
+            for d in devices {
+                i.devices.insert(
+                    d.id,
+                    Device {
+                        name: d.name,
+                        token_hash: d.hash,
+                        revoked: d.revoked,
+                        conn: None,
+                    },
+                );
+            }
+            for row in events {
+                i.audit.push_back(serde_json::from_str(&row)?);
+            }
+            i.db = Some(db);
+        }
+        Ok(s)
     }
     fn owner(&self, h: &HeaderMap) -> bool {
         bearer(h).is_some_and(|t| bool::from(digest(t).ct_eq(&self.owner_hash)))
@@ -180,6 +220,9 @@ impl Relay {
         }
         let conn = {
             let mut i = self.inner.lock().unwrap();
+            if !i.healthy {
+                return fail("persistent state or audit unavailable");
+            }
             let c = i
                 .devices
                 .get(&device)
@@ -318,6 +361,18 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
     let pair = i.pairs.remove(&p.device_code).unwrap();
     let id = Uuid::new_v4();
     let tok = secret();
+    if !i.healthy {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "state unavailable");
+    }
+    if let Some(db) = &i.db {
+        if db.upsert(id, &pair.name, &digest(&tok), false).is_err() {
+            i.healthy = false;
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist paired device",
+            );
+        }
+    }
     i.devices.insert(
         id,
         Device {
@@ -335,6 +390,21 @@ async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> 
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     let mut i = s.inner.lock().unwrap();
+    let Some(prior) = i.devices.get(&p.device_id) else {
+        return status(StatusCode::NOT_FOUND, "unknown device");
+    };
+    if let Some(db) = &i.db {
+        if db
+            .upsert(p.device_id, &prior.name, &prior.token_hash, true)
+            .is_err()
+        {
+            i.healthy = false;
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist device revocation",
+            );
+        }
+    }
     let Some(d) = i.devices.get_mut(&p.device_id) else {
         return status(StatusCode::NOT_FOUND, "unknown device");
     };

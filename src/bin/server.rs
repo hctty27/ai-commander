@@ -12,7 +12,11 @@ async fn main() -> Result<()> {
         addr.ip().is_loopback(),
         "pre-production build is loopback-only"
     );
-    let s = Relay::new(&token)?;
+    let s = if let Some(path) = std::env::args().nth(2) {
+        Relay::persistent(&token, std::path::Path::new(&path))?
+    } else {
+        Relay::new(&token)?
+    };
     let listen = tokio::net::TcpListener::bind(addr).await?;
     println!("AI Commander isolated preview on {}", listen.local_addr()?);
     axum::serve(listen, s.router())

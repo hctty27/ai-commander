@@ -45,7 +45,8 @@ def call(name,arguments): return rpc('tools/call',{'name':name,'arguments':argum
 try:
   with tempfile.TemporaryDirectory(prefix='aic-test-') as td:
     root=pathlib.Path(td)/'allowed';root.mkdir();(root/'fixture.txt').write_text('AI Commander fixture\nsecond line\n');(pathlib.Path(td)/'outside.txt').write_text('not authorized');(root/'escape').symlink_to(pathlib.Path(td)/'outside.txt')
-    server=subprocess.Popen([str(BIN/'server'),'127.0.0.1:0'],env={**os.environ,'AIC_TEST_OWNER_TOKEN':secret},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    dbpath=str(pathlib.Path(td)/'relay.db'); statepath=str(pathlib.Path(td)/'agent-state')
+    server=subprocess.Popen([str(BIN/'server'),'127.0.0.1:0',dbpath],env={**os.environ,'AIC_TEST_OWNER_TOKEN':secret},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
     line=server.stdout.readline();match=re.search(r'127\.0\.0\.1:\d+',line);assert match,line;base='http://'+match.group(0)
     st,_,_=req('/mcp',{'jsonrpc':'2.0','id':1,'method':'tools/list'},None,True);check('unauthenticated MCP denied',st==401)
     verifier=secrets.token_urlsafe(32);challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
@@ -57,7 +58,8 @@ try:
     st,unconnected,_=req('/device/poll',{'device_code':p['device_code'],'code_verifier':verifier});assert st==200
     check('one-time pairing code cannot be replayed',req('/device/poll',{'device_code':p['device_code'],'code_verifier':verifier})[0]==404)
     check('device token cannot authenticate MCP owner',req('/mcp',{'jsonrpc':'2.0','id':1,'method':'tools/list'},unconnected['device_token'],True)[0]==401)
-    agent=subprocess.Popen([str(BIN/'agent'),base,str(root),'synthetic-agent','--allow-write','--allow-command',"printf 'approved command\\n'",'--allow-command','cat'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    agent_args=[str(BIN/'agent'),base,str(root),'synthetic-agent','--allow-write','--allow-command',"printf 'approved command\\n'",'--allow-command','cat','--state-dir',statepath]
+    agent=subprocess.Popen(agent_args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
     line=agent.stdout.readline();m=re.search(r'Pairing code: ([A-Z0-9]+)',line);assert m,line
     assert req('/device/approve',{'user_code':m.group(1)},secret)[0]==200
     line=agent.stdout.readline();assert 'Device ready' in line,line
@@ -96,12 +98,29 @@ try:
     check('search appears in agent session list',sid in call('list_searches',{'deviceId':device})['content'][0]['text'])
     check('stop search control accepted',not call('stop_search',{'deviceId':device,'sessionId':sid}).get('isError'))
     check('search path escape rejected',call('start_search',{'deviceId':device,'path':'..','pattern':'outside','searchType':'files'}).get('isError') is True)
+    check('agent credential private',(pathlib.Path(statepath)/'credential.json').stat().st_mode & 0o777==0o600)
+    check('database private',pathlib.Path(dbpath).stat().st_mode & 0o777==0o600)
+    agent.terminate();agent.wait(timeout=5);server.terminate();server.wait(timeout=5)
+    bind=base.removeprefix('http://');server=subprocess.Popen([str(BIN/'server'),bind,dbpath],env={**os.environ,'AIC_TEST_OWNER_TOKEN':secret},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    line=server.stdout.readline();assert 'isolated preview' in line,line
+    session=None;protocol='2025-11-25'
+    check('pairing identity survives relay restart',any(d['id']==device and d['status']=='offline' for d in req('/devices',None,secret)[1]))
+    agent=subprocess.Popen(agent_args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    line=agent.stdout.readline();check('agent reconnects with saved device credential without pairing','Device ready' in line)
+    rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'smoke-client','version':'1.0'}})
+    req('/mcp',{'jsonrpc':'2.0','method':'notifications/initialized'},secret,True)
+    check('MCP roundtrip works across both process restarts',call('read_file',a)['content'][0]['text']=='AI Commander fixture\nsecond line')
     check('revocation requires owner',req('/device/revoke',{'device_id':device})[0]==401)
     check('owner revokes device',req('/device/revoke',{'device_id':device},secret)[0]==200)
     agent.wait(timeout=15);check('revocation terminates transport',agent.returncode==0)
     check('revoked device inaccessible',call('read_file',a).get('isError') is True)
     audit=req('/audit',None,secret)[1];check('audit contains completed read and revocation',any(x['event']=='tool_call' and x['outcome']=='completed' for x in audit) and any(x['event']=='device_revoke' for x in audit))
     auditj=json.dumps(audit);check('audit does not expose file content or credentials','AI Commander fixture' not in auditj and secret not in auditj and unconnected['device_token'] not in auditj)
+    server.terminate();server.wait(timeout=5)
+    server=subprocess.Popen([str(BIN/'server'),bind,dbpath],env={**os.environ,'AIC_TEST_OWNER_TOKEN':secret},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    line=server.stdout.readline();assert 'isolated preview' in line,line
+    check('revocation survives SQLite restart',not any(d['id']==device for d in req('/devices',None,secret)[1]))
+    agent=subprocess.Popen(agent_args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True);agent.wait(timeout=15);check('revoked saved credential cannot reconnect',agent.returncode!=0 and 'Pairing code' not in agent.stdout.read())
 finally:
   for p in (agent,server):
     if p and p.poll() is None:
