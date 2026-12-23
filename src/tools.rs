@@ -133,6 +133,14 @@ impl Executor {
         self.replace_bytes(path, content.as_bytes())
     }
     fn replace_bytes(&self, path: &Path, content: &[u8]) -> Result<()> {
+        self.replace_bytes_with_permissions(path, content, None)
+    }
+    fn replace_bytes_with_permissions(
+        &self,
+        path: &Path,
+        content: &[u8],
+        permissions: Option<cap_std::fs::Permissions>,
+    ) -> Result<()> {
         ensure!(
             content.len() as u64 <= MAX_BYTES,
             "file exceeds 1 MiB preview limit"
@@ -153,6 +161,17 @@ impl Executor {
         let mut f = self.dir.open_with(&tmp, &opts)?;
         let result = (|| -> Result<()> {
             f.write_all(content)?;
+            if let Some(permissions) = permissions {
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::PermissionsExt;
+                    f.set_permissions(cap_std::fs::Permissions::from_mode(
+                        permissions.mode() & 0o777,
+                    ))?;
+                }
+                #[cfg(not(unix))]
+                f.set_permissions(permissions)?;
+            }
             f.sync_all()?;
             drop(f);
             self.dir.rename(&tmp, &self.dir, path)?;
@@ -263,20 +282,32 @@ impl Executor {
                     m.is_file() && !m.file_type().is_symlink(),
                     "not a regular file"
                 );
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ensure!(
+                    !documents::is_special(&ext),
+                    "structured document editing is not yet supported; original document left unchanged"
+                );
                 let old = a["old_string"]
                     .as_str()
                     .context("missing old_string; structured range not yet ported")?;
                 let new = a["new_string"].as_str().context("missing new_string")?;
                 ensure!(!old.is_empty(), "old_string must not be empty");
                 let text = self.raw_text(path)?;
-                let n = text.matches(old).count();
-                let expect = a["expected_replacements"].as_u64().unwrap_or(1);
-                ensure!(
-                    expect > 0 && n as u64 == expect,
-                    "expected {expect} exact replacements; found {n}; no changes made"
-                );
-                self.replace(&p, &text.replace(old, new))?;
-                Ok(format!("Successfully applied {n} edit(s) to {path}"))
+                let expect = if a["expected_replacements"].is_null() {
+                    1
+                } else {
+                    a["expected_replacements"]
+                        .as_u64()
+                        .context("expected_replacements must be a positive integer")?
+                };
+                let (updated, preview) =
+                    crate::edit::plan(&text, old, new, expect, MAX_BYTES as usize)?;
+                self.replace_bytes_with_permissions(&p, updated.as_bytes(), Some(m.permissions()))?;
+                Ok(preview)
             }
             _ => bail!("unsupported write tool"),
         }

@@ -22,3 +22,5 @@ Scope: the user wants Desktop Commander rewritten as AI Commander in Rust, refer
 - [ ] Complete parity checklist, test release/permissions/data durability, request user approval for actual deployment and separate domain if needed. Keep server changes away from Huawei password vault/monitoring until specifically approved.
 
 Current milestone uses only test owner bearer authentication, loopback. Private database path and state must be 0700 directories, files 0600. Use `cargo build --locked`, `python3 tests/smoke.py`, `cargo test --locked` in fresh checkout. CI also builds x86_64 Linux static agent and checks for no ELF interpreter. See `docs/upstream-parity.md` for status and references.
+
+Text edit parity checkpoint: v0.3.9 line-ending normalization, nonoverlap counts, successful preview, fuzzy diagnostic/no mutation and permission preservation completed with seven matching upstream-reference fixtures. Next port Excel range/whole sheet and DOCX text editing while preserving workbook/document structures, then remaining URL and search/process behavior. UI edit metadata and refused-write status difference are tracked in the parity inventory.

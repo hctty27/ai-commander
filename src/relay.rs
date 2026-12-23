@@ -1127,7 +1127,7 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "edit_block",
-            "Exact text replacement if locally enabled",
+            "Exact text replacement with line-ending preservation, preview and diagnostic fuzzy suggestions if locally enabled",
             edit,
             vec!["file_path", "old_string", "new_string"],
         ),
