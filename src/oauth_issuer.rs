@@ -3,6 +3,7 @@
 //! bounded; optional private SQLite preserves hashed issued grants. Pending
 //! consent and codes are deliberately reset on restart. Never expose publicly.
 use crate::{
+    cimd::{CimdPolicy, FetchError},
     oauth_db::{AuthDb, RegisteredClient, SavedToken},
     wire::{digest, secret},
 };
@@ -360,6 +361,7 @@ pub struct AuthorizationServer {
     resource: String,
     dcr: bool,
     https_redirects: Vec<String>,
+    cimd: Option<CimdPolicy>,
     owner_subject: String,
     owner_hash: Hash,
     introspection_auth_hash: Hash,
@@ -409,19 +411,25 @@ fn valid_redirect(raw: &str, application_type: &str, https_redirects: &[String])
             && u.as_str() == raw
     })
 }
-fn registered(c: &RegisteredClient, https_redirects: &[String]) -> Result<Client> {
+fn registered(
+    c: &RegisteredClient,
+    https_redirects: &[String],
+    cimd: Option<&CimdPolicy>,
+) -> Result<Client> {
     ensure!(
         !c.id.is_empty()
-            && urlsafe(&c.id)
-            && c.id.len() <= 128
+            && (urlsafe(&c.id) && c.id.len() <= 128
+                || cimd.is_some_and(|policy| policy.allows(&c.id)))
             && !c.name.is_empty()
             && c.name.len() <= 128
             && !c.name.chars().any(char::is_control)
             && !c.redirects.is_empty()
             && c.redirects.len() <= 8
-            && c.redirects
-                .iter()
-                .all(|r| valid_redirect(r, &c.application_type, https_redirects)),
+            && c.redirects.iter().all(|r| if urlsafe(&c.id) {
+                valid_redirect(r, &c.application_type, https_redirects)
+            } else {
+                cimd.is_some_and(|p| p.valid_redirect(&c.id, r, &c.application_type))
+            }),
         "invalid registered client"
     );
     let exact: Vec<oxide_auth::primitives::registrar::RegisteredUrl> = c
@@ -482,6 +490,7 @@ impl AuthorizationServer {
                     .all(|v| valid_redirect(v, "web", &https_redirects)),
             "invalid allowlisted HTTPS callback"
         );
+        let cimd = CimdPolicy::from_env(&issuer, &resource)?;
         let mut registrar = ClientMap::new();
         registrar.register_client(Client::public(
             &client_id,
@@ -527,10 +536,14 @@ impl AuthorizationServer {
                 let db = AuthDb::open(std::path::Path::new(&path), &identity)?;
                 for record in db.load_clients(MAX_CLIENTS - 1)? {
                     ensure!(
-                        dcr,
-                        "registered dynamic clients require explicitly enabled registration preview"
+                        if urlsafe(&record.id) {
+                            dcr
+                        } else {
+                            cimd.as_ref().is_some_and(|p| p.allows(&record.id))
+                        },
+                        "registered dynamic clients require explicitly enabled registration policy"
                     );
-                    let c = registered(&record, &https_redirects)?;
+                    let c = registered(&record, &https_redirects, cimd.as_ref())?;
                     ensure!(
                         !clients.contains_key(&record.id),
                         "duplicate registered client ID"
@@ -556,6 +569,7 @@ impl AuthorizationServer {
             resource,
             dcr,
             https_redirects,
+            cimd,
             owner_subject,
             owner_hash: digest(&format!("Bearer {owner}")),
             introspection_auth_hash,
@@ -711,6 +725,9 @@ async fn metadata(State(s): State<AuthorizationServer>) -> Response {
     if s.dcr {
         value["registration_endpoint"] = json!(format!("{}/register", s.issuer))
     }
+    if s.cimd.is_some() {
+        value["client_id_metadata_document_supported"] = json!(true)
+    }
     response(StatusCode::OK, value)
 }
 #[derive(Deserialize)]
@@ -765,7 +782,7 @@ async fn register_client(
         application_type,
         issued: Utc::now().timestamp(),
     };
-    let Ok(registration) = registered(&client, &s.https_redirects) else {
+    let Ok(registration) = registered(&client, &s.https_redirects, None) else {
         return error(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
     };
     let mut i = s.inner.lock().unwrap();
@@ -794,6 +811,92 @@ async fn register_client(
     )
 }
 
+fn invalidate_client(s: &AuthorizationServer, id: &str) -> std::result::Result<(), ()> {
+    let mut i = s.inner.lock().unwrap();
+    i.pending.retain(|_, p| p.client_id != id);
+    i.codes.entries.retain(|_, g| g.client_id != id);
+    let tokens = &mut i.tokens;
+    let old = tokens.access.len() + tokens.refresh.len();
+    tokens.access.retain(|_, v| v.grant.client_id != id);
+    tokens.refresh.retain(|_, v| v.grant.client_id != id);
+    if old != tokens.access.len() + tokens.refresh.len() {
+        tokens.persist()?
+    }
+    Ok(())
+}
+async fn ensure_cimd_client(
+    s: &AuthorizationServer,
+    id: &str,
+) -> std::result::Result<(), Response> {
+    if !id.starts_with("https://") && !id.starts_with("http://") {
+        return Ok(());
+    }
+    let Some(policy) = s.cimd.as_ref().filter(|p| p.allows(id)) else {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_client"));
+    };
+    let record = match policy.fetch(id).await {
+        Ok(v) => v,
+        Err(FetchError::Transient) => {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+            ));
+        }
+        Err(FetchError::Invalid) => {
+            if invalidate_client(s, id).is_err() {
+                return Err(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_storage_unavailable",
+                ));
+            }
+            return Err(error(StatusCode::BAD_REQUEST, "invalid_client"));
+        }
+    };
+    let mut i = s.inner.lock().unwrap();
+    if let Some(existing) = i.clients.get(id) {
+        if existing.name == record.name
+            && existing.redirects == record.redirects
+            && existing.application_type == record.application_type
+        {
+            return Ok(());
+        }
+        // A changed security-sensitive document is not silently accepted.
+        // Revoke observed old grants and require operator re-onboarding.
+        drop(i);
+        if invalidate_client(s, id).is_err() {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            ));
+        }
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_client"));
+    }
+    if i.clients.len() >= MAX_CLIENTS {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "registration_capacity",
+        ));
+    }
+    if !i.tokens.healthy {
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_storage_unavailable",
+        ));
+    }
+    let client = registered(&record, &s.https_redirects, Some(policy))
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_client"))?;
+    if let Some(db) = &i.tokens.db {
+        db.save_client(&record).map_err(|_| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            )
+        })?;
+    }
+    i.registrar.register_client(client);
+    i.clients.insert(id.into(), record);
+    Ok(())
+}
 async fn prepare_consent(
     State(s): State<AuthorizationServer>,
     RawQuery(query): RawQuery,
@@ -829,6 +932,9 @@ async fn prepare_consent(
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
+        return r;
     }
     let mut i = s.inner.lock().unwrap();
     let Some(client) = i
@@ -1164,6 +1270,9 @@ async fn decide_inner(s: AuthorizationServer, p: Consent) -> Response {
     let Some(pending) = pending.filter(|p| p.deadline > Instant::now()) else {
         return error(StatusCode::BAD_REQUEST, "invalid_consent");
     };
+    if let Err(r) = ensure_cimd_client(&s, &pending.client_id).await {
+        return r;
+    }
     let Ok(req) = Request::builder()
         .uri(format!("/authorize?{}", pending.query))
         .body(Body::empty())
@@ -1222,6 +1331,9 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
     };
     if h.contains_key(header::AUTHORIZATION) || getp(&p, "resource") != s.resource {
         return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
+    }
+    if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
+        return r;
     }
     let Some(client) = s
         .inner

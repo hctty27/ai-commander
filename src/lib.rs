@@ -1,5 +1,6 @@
 pub mod agent_state;
 pub mod calls;
+mod cimd;
 pub mod db;
 pub mod documents;
 pub mod history;
