@@ -36,17 +36,24 @@ jobs:
       - run: rustup toolchain install 1.91.1 --profile minimal
       - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent
+      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       - run: file target/x86_64-unknown-linux-musl/release/agent && ! readelf -l target/x86_64-unknown-linux-musl/release/agent | grep -q INTERP
-      - run: cd target/x86_64-unknown-linux-musl/release && sha256sum agent > SHA256SUMS
+      - run: file target/x86_64-unknown-linux-musl/release/server && ! readelf -l target/x86_64-unknown-linux-musl/release/server | grep -q INTERP
+      - run: cd target/x86_64-unknown-linux-musl/release && sha256sum agent > SHA256SUMS && sha256sum server > SERVER-SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: agent-linux-x86_64-musl-preview
           path: |
             target/x86_64-unknown-linux-musl/release/agent
             target/x86_64-unknown-linux-musl/release/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-x86_64-musl-preview
+          path: |
+            target/x86_64-unknown-linux-musl/release/server
+            target/x86_64-unknown-linux-musl/release/SERVER-SHA256SUMS
   legacy-centos7:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

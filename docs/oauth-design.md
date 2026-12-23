@@ -76,3 +76,42 @@ Document `client_id` must exactly equal the requested/fetched URL. Public client
 The relay and standalone issuer now support real TLS listeners with the maintained Axum Server/Rustls transport. Supply both `AIC_TLS_CERT` (PEM certificate chain) and `AIC_TLS_KEY` (private PEM key, owner-only permissions, regular non-symlink file), or the process refuses partial configuration. Both HTTPS and WSS serve the same loopback address; the TLS listener does not accept cleartext HTTP. In combined mode the configured issuer and MCP resource must be canonical HTTPS on that listener, and plaintext introspection is rejected. A generated test CA can be supplied with `AIC_TLS_CA`: HTTPS client and WSS client use only the explicit CA bundle and verify the TLS hostname/IP SAN; no verification bypass or protocol fallback. With no custom CA normal trusted roots are used. The agent stores the exact relay URL (including HTTPS scheme), and a saved credential's WSS reconnect independently authenticates the server before sending its bearer. The older separate loopback HTTP preview remains solely for isolated compatibility tests, not a public deployment mode.
 
 HTTPS OIDC uses distinct `__Secure-` login flow and `__Host-` browser session cookies, with Secure, HttpOnly, SameSite=Lax; plaintext-mode cookie names are rejected on the secure listener. Management and MCP/issuer remain credential-separated. Conventional Rustls TLS (ring provider) is not a post-quantum certification; the older Linux/agent target still needs real compatibility validation. Only synthetic local certificates and identity were used, with no production public domain or actual Google/email configuration. Real certificates, TLS termination and actual remote-client interoperability remain release gates.
+
+## Named HTTPS combined deployment candidate (staged, not published)
+
+Milestones 37–41 add a deliberately separate `AIC_NAMED_HTTPS_MODE=production-candidate` path, launched as a dedicated non-root user on a fixed literal loopback socket. It requires a real Google OIDC issuer, a canonical named HTTPS origin, TLS cert/key, independent persistent private relay and OAuth SQLite databases, a verified stable Google subject (not merely an email address), and matching resource/internal introspection settings. Neither legacy test bearer nor mock provider is permitted. The synthetic `fixture` mode is restricted to localhost, explicitly trusted test CA and signed loopback mock provider. The provider session, exact Origin/Host, CSRF, device identity, resource and client grant remain distinct.
+
+Illustrative **configuration schema**, not real credentials or an authorization to deploy:
+
+```text
+AIC_NAMED_HTTPS_MODE=production-candidate
+AIC_NAMED_LOOPBACK_PROXY=1
+AIC_AUTH_ISSUER=https://<approved-hostname>
+AIC_AUTH_RESOURCE=https://<approved-hostname>/mcp
+AIC_OAUTH_ISSUER=https://<approved-hostname>
+AIC_OAUTH_RESOURCE=https://<approved-hostname>/mcp
+AIC_OAUTH_INTROSPECTION_URL=https://<approved-hostname>/introspect
+AIC_OIDC_ISSUER=https://accounts.google.com
+AIC_OIDC_CLIENT_ID=<authorized-Google-OAuth-web-client>
+AIC_OIDC_CLIENT_SECRET=<private-Google-OAuth-client-secret>
+AIC_OIDC_OWNER_SUBJECT=<verified-Google-sub>
+AIC_AUTH_OWNER_SUBJECT=<the-same-Google-sub>
+AIC_OAUTH_OWNER_SUBJECT=<the-same-Google-sub>
+AIC_AUTH_INTROSPECTION_ID=<internal-confidential-id>
+AIC_AUTH_INTROSPECTION_SECRET=<independent-random-secret>
+AIC_OAUTH_CLIENT_ID=<same-internal-confidential-id>
+AIC_OAUTH_CLIENT_SECRET=<same-internal-random-secret>
+AIC_AUTH_CLIENT_ID=<explicit-registered-public-client-id>
+AIC_AUTH_REDIRECT=<exact-registered-public-client-callback>
+AIC_AUTH_DB=<absolute-private-directory>/oauth.sqlite
+AIC_TLS_CERT=<publicly-trusted-PEM-chain>
+AIC_TLS_KEY=<owner-only-private-PEM-key>
+```
+
+Launch syntax: `server 127.0.0.1:<fixed-internal-port> <absolute-private-directory>/relay.sqlite`. Register the exact public `https://<approved-hostname>/signin/callback` in the Google application. Keep secrets outside source, logs and artifacts. Persistent files and their directories belong to the dedicated non-root account. The canonical origin, provider, verified owner and client identities bind the stored databases; never copy a test DB into this environment.
+
+Explicitly enable `AIC_NAMED_DCR=1` only for public PKCE clients intended to register: native localhost exact callbacks, and web callbacks only by exact `AIC_NAMED_DCR_HTTPS_REDIRECTS` JSON array. Use `AIC_NAMED_CIMD_URLS` for the exact allowed public HTTPS metadata documents. No arbitrary callback domains or metadata fetching; clients must support public `none` authentication. A client requiring private key JWT is not automatically supported. The official Python MCP SDK 1.29.0 passed actual discovery, DCR, browser consent, PKCE exchange, MCP initialization/list/read, refresh and role isolation on the synthetic TLS fixture. Real external client metadata, provider/account authorization and access across a public edge are separate tests.
+
+For a co-located Cloudflare Tunnel, a dedicated connector in the same network namespace as the loopback relay can target `https://127.0.0.1:<fixed-internal-port>` with origin server name and HTTP Host set to the exact approved hostname, origin TLS verification enabled, and no host port or router port published. Public TLS on the Cloudflare edge is not a substitute for verifying origin TLS: the relay's own pinned loopback introspection connection uses normal trusted roots in production-candidate mode. A publicly trusted origin certificate for that hostname is needed; do not use a self-signed certificate or disable validation. Separate application and connector lifecycles from existing unrelated services. This topology was exercised with a synthetic local TLS forwarder; no real Tunnel, Google account or public DNS was configured.
+
+Before any public trial, obtain separate authorization for the hostname, host and provider application; validate direct Google discovery/token/JWKS egress on the chosen host, confirm no test flags/tokens or data, verify cert validity, same-origin metadata and role separation, confirm a genuine user-owned device on a disposable authorized root, and connect an actual supported external MCP client. Store encrypted backups of both databases together and test isolated restore; revoked credentials must remain revoked. A production-wide authorization or a Cloudflare Access browser login in front of every MCP endpoint is not assumed: it can interfere with clients' own OAuth discovery or WSS.

@@ -61,6 +61,21 @@ For a generated unit, choose a prefix composed of ASCII letters, digits, slash, 
 
 - If a service was created, stop/disable it and remove the unit through the user's local service manager first. The installer does not touch systemd.
 - Uninstall while stopped: `"$prefix/agent" uninstall`. This only removes the executable that matches the private installation checksum. It refuses while the device-state lock is held, and never recursively deletes the installation folder, the credential, or unrelated files. **Uninstall does not revoke server authorization.** Use the dashboard if the authorization should end. If necessary, the original verified artifact can invoke `./agent uninstall --prefix "$prefix"`.
-- To reinstall the exact same artifact and local policy after uninstall, repeat the original install command with `--reinstall`. It refuses policy or checksum changes, or an existing replacement executable, and keeps the prior credential. An intentional upgrade/reconfiguration is a separate operation; this preview does not silently replace a running device or reuse authorization with changed policy.
+- To reinstall the exact same artifact and local policy after uninstall, repeat the original install command with `--reinstall`. It refuses policy or checksum changes, or an existing replacement executable, and keeps the prior credential. An intentional upgrade is a separate operation below; reconfiguration is not an upgrade and cannot silently widen authorization.
 
-Secure externally reachable server hosting, actual external MCP client acceptance and verified upgrade/reconfiguration remain release gates. The named HTTPS/WSS transport was exercised with an isolated DNS:localhost certificate, including explicit opt-in, certificate mismatch, credential origin mismatch, and reconnect; no live public server was exposed.
+## Explicit local upgrade of an existing installation
+
+Stop the installed device first. Obtain the new private build and its independently supplied checksum, verify it exactly as above, then execute **the new artifact**, not the old installed executable:
+
+```sh
+sha256sum -c SHA256SUMS
+chmod u+x ./agent
+./agent upgrade --prefix "$prefix" --sha256 "$(awk '{print $1}' SHA256SUMS)"
+"$prefix/agent" remote
+```
+
+No new root, relay, name, or permission flags are accepted. Upgrade verifies the running replacement artifact, existing private launch policy and installed binary, and takes the same exclusive state lock as the live device. Only the executable and launch checksum change; credentials, device identity, preferences, history, local authorization and unrelated files are retained. It does not start the device or contact the relay. An identical verified digest is a no-op.
+
+Before replacing either file, upgrade writes and fsyncs a private recovery record containing the exact old policy and the intended new checksum. The executable and config are replaced using individually fsynced atomic renames, then verified before the record is removed. These are **recoverable**, not a single multi-file atomic transaction: if interrupted, ordinary lifecycle commands from the upgraded implementation refuse the outstanding record. Retry the exact same verified new artifact and command. The three ordered durable states (neither replacement, binary replaced, both replaced) can complete; unrelated or modified files, checksums, policies, symlinks, multiple hard links or inconsistent states are rejected. Do not edit or remove the journal to force recovery. Preserve the same artifact until the upgrade finishes. No automatic rollback or automatic downloads are performed, and the local account must still trust the new code independently of its checksum.
+
+Secure externally reachable server hosting and actual external client/account acceptance remain release gates. The named HTTPS/WSS transport was exercised with an isolated DNS:localhost certificate, including explicit opt-in, certificate mismatch, credential origin mismatch, and reconnect; no live public server was exposed.

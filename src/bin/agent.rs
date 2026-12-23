@@ -92,6 +92,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("install") => install::install(&args[2..]),
+        Some("upgrade") => install::upgrade(&args[2..]),
         Some("remote") => {
             if args.get(2).is_some_and(|a| a == "--logout")
                 || args.get(4).is_some_and(|a| a == "--logout")

@@ -15,9 +15,10 @@ use std::{
 const BINARY: &str = "agent";
 const CONFIG: &str = "launch.json";
 const STATE: &str = "state";
+const UPGRADE: &str = ".upgrade.json";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--reinstall]\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,7 +107,12 @@ fn open_private(p: &Path) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(p)?;
-    private(&f.metadata()?, false)?;
+    let metadata = f.metadata()?;
+    private(&metadata, false)?;
+    ensure!(
+        metadata.nlink() == 1,
+        "installation file must have a single link"
+    );
     Ok(f)
 }
 fn validate_digest(value: &str) -> Result<String> {
@@ -326,6 +332,11 @@ pub fn install(args: &[String]) -> Result<()> {
             "reinstall requires exactly the same verified artifact and local authorization"
         );
         let _lock = lock_state(&prefix, &old, false)?;
+        ensure_idle_upgrade(&prefix)?;
+        ensure!(
+            get_config(&prefix)? == old,
+            "launch configuration changed before lock"
+        );
         ensure!(
             matches!(fs::symlink_metadata(prefix.join(BINARY)),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound),
             "reinstall requires a previously removed executable"
@@ -367,6 +378,218 @@ pub fn install(args: &[String]) -> Result<()> {
     );
     Ok(())
 }
+// Upgrades need two separately durable replacements. Publish a private
+// recovery record first; normal lifecycle operations refuse it. Retrying the
+// same independently verified artifact completes any authorized partial state.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpgradeJournal {
+    old: Launch,
+    new_sha256: String,
+}
+fn journal_exists(prefix: &Path) -> Result<bool> {
+    match fs::symlink_metadata(prefix.join(UPGRADE)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn ensure_idle_upgrade(prefix: &Path) -> Result<()> {
+    ensure!(
+        !journal_exists(prefix)?,
+        "interrupted upgrade: retry upgrade with the same verified artifact before other lifecycle operations"
+    );
+    Ok(())
+}
+fn read_journal(prefix: &Path) -> Result<UpgradeJournal> {
+    let mut buf = Vec::new();
+    open_private(&prefix.join(UPGRADE))?
+        .take(MAX_CONFIG + 1025)
+        .read_to_end(&mut buf)?;
+    ensure!(
+        buf.len() as u64 <= MAX_CONFIG + 1024,
+        "upgrade journal exceeds size bound"
+    );
+    let journal: UpgradeJournal = serde_json::from_slice(&buf)?;
+    validate_config(&journal.old, prefix)?;
+    ensure!(
+        validate_digest(&journal.new_sha256)? == journal.new_sha256
+            && journal.new_sha256 != journal.old.sha256,
+        "invalid upgrade journal digest"
+    );
+    Ok(journal)
+}
+fn same_inode(p: &Path, f: &File) -> Result<()> {
+    let path = fs::symlink_metadata(p)?;
+    let opened = f.metadata()?;
+    private(&path, false)?;
+    ensure!(
+        path.nlink() == 1
+            && opened.nlink() == 1
+            && path.dev() == opened.dev()
+            && path.ino() == opened.ino(),
+        "installation file changed during operation"
+    );
+    Ok(())
+}
+fn replace_verified(
+    prefix: &Path,
+    filename: &str,
+    old: Option<&File>,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let temp = prefix.join(format!(".upgrade-{}.tmp", uuid::Uuid::new_v4()));
+    let dest = prefix.join(filename);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        if let Some(old) = old {
+            same_inode(&dest, old)?;
+        } else {
+            ensure!(!journal_exists(prefix)?, "upgrade journal already exists");
+        }
+        fs::rename(&temp, &dest)?;
+        File::open(prefix)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+pub fn upgrade(args: &[String]) -> Result<()> {
+    nonroot()?;
+    let (mut prefix, mut digest) = (None, None);
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let slot = match flag.as_str() {
+            "--prefix" => &mut prefix,
+            "--sha256" => &mut digest,
+            _ => anyhow::bail!("unknown upgrade option {flag}"),
+        };
+        ensure!(slot.is_none(), "duplicate {flag}");
+        *slot = Some(iter.next().context("missing upgrade option value")?.clone());
+    }
+    let prefix = prefix_path(Path::new(&prefix.context("missing --prefix")?))?;
+    let digest = validate_digest(&digest.context("missing --sha256")?)?;
+    let mut source = File::open("/proc/self/exe")?;
+    ensure!(
+        copy_hash(&mut source, None)? == digest,
+        "artifact checksum mismatch; nothing upgraded"
+    );
+    let initial = get_config(&prefix)?;
+    let _lock = lock_state(&prefix, &initial, false)?;
+    let current = get_config(&prefix)?;
+    ensure!(
+        current == initial,
+        "launch configuration changed before lock"
+    );
+    let journal_path = prefix.join(UPGRADE);
+    let mut installed = open_private(&prefix.join(BINARY))?;
+    ensure!(
+        installed.metadata()?.permissions().mode() & 0o100 != 0,
+        "installed executable is not executable"
+    );
+    let installed_digest = copy_hash(&mut installed, None)?;
+    let journal = if journal_exists(&prefix)? {
+        let journal = read_journal(&prefix)?;
+        ensure!(
+            journal.new_sha256 == digest,
+            "interrupted upgrade requires the same verified artifact"
+        );
+        journal
+    } else {
+        ensure!(
+            installed_digest == current.sha256,
+            "installed executable checksum mismatch"
+        );
+        if current.sha256 == digest {
+            println!("Verified agent already at requested checksum; no changes.");
+            return Ok(());
+        }
+        let journal = UpgradeJournal {
+            old: current.clone(),
+            new_sha256: digest.clone(),
+        };
+        let bytes = serde_json::to_vec(&journal)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_CONFIG + 1024,
+            "upgrade journal exceeds size bound"
+        );
+        // Ensure the replacement launch policy fits before publishing a journal.
+        let mut new = current.clone();
+        new.sha256 = digest.clone();
+        ensure!(
+            serde_json::to_vec_pretty(&new)?.len() as u64 <= MAX_CONFIG,
+            "launch configuration too large"
+        );
+        replace_verified(&prefix, UPGRADE, None, 0o600, |out| {
+            out.write_all(&bytes)?;
+            Ok(())
+        })?;
+        journal
+    };
+    let mut next = journal.old.clone();
+    next.sha256 = digest.clone();
+    validate_config(&next, &prefix)?;
+    ensure!(
+        current == journal.old || current == next,
+        "upgrade journal policy does not match stored configuration"
+    );
+    // Only the three ordered states are recoverable; refuse a manually
+    // replaced or reverted unexpected executable/configuration.
+    ensure!(
+        (current == journal.old && installed_digest == journal.old.sha256)
+            || installed_digest == next.sha256,
+        "unexpected installed checksum during upgrade"
+    );
+    if installed_digest != next.sha256 {
+        replace_verified(&prefix, BINARY, Some(&installed), 0o700, |out| {
+            ensure!(
+                copy_hash(&mut source, Some(out))? == digest,
+                "artifact changed before copy"
+            );
+            Ok(())
+        })?;
+    }
+    if current != next {
+        let old = open_private(&prefix.join(CONFIG))?;
+        ensure!(
+            get_config(&prefix)? == current,
+            "launch configuration changed during upgrade"
+        );
+        let bytes = serde_json::to_vec_pretty(&next)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_CONFIG,
+            "launch configuration too large"
+        );
+        replace_verified(&prefix, CONFIG, Some(&old), 0o600, |out| {
+            out.write_all(&bytes)?;
+            Ok(())
+        })?;
+    }
+    ensure!(
+        get_config(&prefix)? == next,
+        "final upgraded configuration mismatch"
+    );
+    verify_binary(&prefix, &next)?;
+    let receipt = open_private(&journal_path)?;
+    same_inode(&journal_path, &receipt)?;
+    fs::remove_file(&journal_path)?;
+    File::open(&prefix)?.sync_all()?;
+    println!(
+        "Verified agent upgraded. Local authorization and state retained. No device was started."
+    );
+    Ok(())
+}
+
 fn selected_prefix(args: &[String]) -> Result<PathBuf> {
     match args {
         [] => prefix_path(
@@ -384,6 +607,11 @@ pub fn remote(args: &[String]) -> Result<Remote> {
     let cfg = get_config(&prefix)?;
     // Hold state lock through verification AND the entire running device.
     let store = lock_state(&prefix, &cfg, false)?;
+    ensure_idle_upgrade(&prefix)?;
+    ensure!(
+        get_config(&prefix)? == cfg,
+        "launch configuration changed before lock"
+    );
     let bin = verify_binary(&prefix, &cfg)?;
     let running = File::open("/proc/self/exe")?.metadata()?;
     let installed = bin.metadata()?;
@@ -401,6 +629,11 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     let prefix = selected_prefix(args)?;
     let cfg = get_config(&prefix)?;
     let _lock = lock_state(&prefix, &cfg, false)?;
+    ensure_idle_upgrade(&prefix)?;
+    ensure!(
+        get_config(&prefix)? == cfg,
+        "launch configuration changed before lock"
+    );
     let path = prefix.join(BINARY);
     match fs::symlink_metadata(&path) {
         Ok(_) => {
@@ -429,9 +662,11 @@ pub fn service(args: &[String]) -> Result<()> {
     nonroot()?;
     let prefix = selected_prefix(args)?;
     let cfg = get_config(&prefix)?;
+    ensure_idle_upgrade(&prefix)?;
     let binary = unit_arg(text_path(&prefix.join(BINARY))?)?;
     let dir = unit_arg(text_path(&prefix)?)?;
     verify_binary(&prefix, &cfg)?;
+    ensure_idle_upgrade(&prefix)?;
     println!(
         "[Unit]\nDescription=AI Commander independent device agent\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={binary} remote --prefix {dir}\nRestart=no\nUMask=0077\nNoNewPrivileges=true\nKillMode=control-group\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target"
     );

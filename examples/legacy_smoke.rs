@@ -4,9 +4,10 @@ use ai_commander::wire::secret;
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, header::HeaderMap};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
@@ -796,6 +797,88 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     check("agent exits cleanly", exited)?;
+    let new_artifact = root.join("upgrade-artifact");
+    fs::copy(&args[2], &new_artifact)?;
+    fs::set_permissions(&new_artifact, fs::Permissions::from_mode(0o700))?;
+    // An actual executable with different bytes; ELF permits trailing data.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&new_artifact)?
+        .write_all(b"isolated legacy upgrade identity")?;
+    let new_digest = format!("{:x}", Sha256::digest(fs::read(&new_artifact)?));
+    let old_credential = fs::read(state.join("credential.json"))?;
+    let launch = installed.join("launch.json");
+    let mut expected: Value = serde_json::from_slice(&fs::read(&launch)?)?;
+    expected["sha256"] = json!(new_digest);
+    let wrong = Command::new(&new_artifact)
+        .arg("upgrade")
+        .arg("--prefix")
+        .arg(&installed)
+        .arg("--sha256")
+        .arg("0".repeat(64))
+        .output()?;
+    check(
+        "legacy verified upgrade rejects wrong independent checksum",
+        !wrong.status.success() && !installed.join(".upgrade.json").exists(),
+    )?;
+    let upgrade = Command::new(&new_artifact)
+        .arg("upgrade")
+        .arg("--prefix")
+        .arg(&installed)
+        .arg("--sha256")
+        .arg(&new_digest)
+        .output()?;
+    check(
+        "legacy actual static upgrade retains exact policy and local credential",
+        upgrade.status.success()
+            && format!("{:x}", Sha256::digest(fs::read(&installed_bin)?)) == new_digest
+            && serde_json::from_slice::<Value>(&fs::read(&launch)?)? == expected
+            && fs::read(state.join("credential.json"))? == old_credential
+            && !installed.join(".upgrade.json").exists(),
+    )?;
+    let mut upgraded_agent = Process(
+        Command::new(&installed_bin)
+            .arg("remote")
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    check(
+        "legacy upgraded installed binary reconnects without pairing",
+        read_line(&mut upgraded_agent)?.contains("Device ready"),
+    )?;
+    let mut upgraded_online = false;
+    for _ in 0..100 {
+        if let Ok((200, _, devices)) = h.request("/devices", None, true, false).await {
+            if devices.as_array().is_some_and(|v| {
+                v.iter()
+                    .any(|d| d["id"] == device && d["status"] == "online")
+            }) {
+                upgraded_online = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    check(
+        "legacy upgraded real device retains identity and file capability",
+        upgraded_online
+            && h.call("read_file", json!({"deviceId":device,"path":"fixture.txt"}))
+                .await?["content"][0]["text"]
+                == "[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\nlegacy fixture\nsecond line",
+    )?;
+    check(
+        "legacy upgraded device shutdown accepted",
+        h.call("shutdown", json!({"deviceId":device})).await?["isError"] != true,
+    )?;
+    let mut exited = false;
+    for _ in 0..100 {
+        if let Some(exit) = upgraded_agent.0.try_wait()? {
+            exited = exit.success();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    check("legacy upgraded agent exits cleanly", exited)?;
     let removed = Command::new(&installed_bin).arg("uninstall").output()?;
     check(
         "legacy uninstall removes verified executable only and retains credential",

@@ -1,5 +1,5 @@
 """Real local installation and installed agent lifecycle; synthetic files only."""
-import hashlib, json, os, pathlib, re, secrets, socket, subprocess, tempfile, time, urllib.error, urllib.request
+import hashlib, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, time, urllib.error, urllib.request
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 SOURCE=BIN/'agent'
 owner=secrets.token_urlsafe(32)
@@ -138,6 +138,13 @@ with tempfile.TemporaryDirectory(prefix='aic-install-') as td:
         check('only individually approved command executes',not result.get('isError') and 'installed proof' in result['content'][0]['text'])
         check('default read-only installed capability cannot write',call('write_file',{'deviceId':device,'path':'denied.txt','content':'bad'}).get('isError') and not (root/'denied.txt').exists())
         check('default command policy denies unapproved command',call('start_process',{'deviceId':device,'command':'echo denied'}).get('isError'))
+        upgraded=lab/'new-static-artifact';shutil.copyfile(SOURCE,upgraded);upgraded.chmod(0o700)
+        # ELF loader ignores trailing fixture bytes. Different verified binary identity, same test implementation.
+        with upgraded.open('ab') as f:f.write(b'AI Commander synthetic upgrade identity')
+        upgrade_digest=sha(upgraded)
+        def upgrade(exe=upgraded,d=upgrade_digest,*extra):return run(exe,'upgrade','--prefix',str(prefix),'--sha256',d,*extra)
+        r=upgrade()
+        check('upgrade refuses during running device state lock',r.returncode!=0 and 'another process' in r.stderr and sha(installed)==digest and not (prefix/'.upgrade.json').exists())
         r=run(SOURCE,'uninstall','--prefix',str(prefix))
         check('uninstall refuses during running device state lock',r.returncode!=0 and 'another process' in r.stderr and installed.exists())
         agent.terminate();agent.wait(timeout=10);poll(lambda:not device_online(device))
@@ -149,6 +156,49 @@ with tempfile.TemporaryDirectory(prefix='aic-install-') as td:
         agent.wait(timeout=15);check('dashboard disconnect stopped installed remote',agent.returncode==0 and not device_online(device))
         keep=prefix/'user-note';keep.write_text('untouched')
         cred=(state/'credential.json').read_bytes()
+        journal=prefix/'.upgrade.json'
+        def persisted():return {p.name:p.read_bytes() for p in state.iterdir() if p.is_file()}
+        before=persisted()
+        old_cfg=json.loads(launch.read_text());old_cfg.setdefault('allow_remote_https',False)
+        new_cfg={**old_cfg,'sha256':upgrade_digest}
+        def write_journal(old,new):
+            journal.write_text(json.dumps({'old':old,'new_sha256':new}));journal.chmod(0o600)
+        def set_binary(src):
+            temp=prefix/'fixture-replacement';shutil.copyfile(src,temp);temp.chmod(0o700);temp.replace(installed)
+        r=upgrade(upgraded,'0'*64)
+        check('upgrade requires independent new artifact checksum before changing state',r.returncode!=0 and not journal.exists() and sha(installed)==digest and persisted()==before)
+        check('upgrade does not allow new permission flags',upgrade(upgraded,upgrade_digest,'--allow-write').returncode!=0 and sha(installed)==digest)
+        link=prefix/'hardlink-fixture';os.link(installed,link)
+        check('upgrade refuses multiply linked installed executable',upgrade().returncode!=0 and sha(installed)==digest and not journal.exists());link.unlink()
+        journal.symlink_to(keep)
+        check('upgrade refuses symlink journal without changing target',upgrade().returncode!=0 and keep.read_text()=='untouched');journal.unlink()
+        r=upgrade()
+        check('actual stopped upgrade only changes verified executable and launch checksum',r.returncode==0 and sha(installed)==upgrade_digest and json.loads(launch.read_text())==new_cfg and persisted()==before and keep.read_text()=='untouched' and not journal.exists() and not device_online(device))
+        check('verified upgraded artifacts retain private modes',installed.stat().st_mode&0o777==0o700 and launch.stat().st_mode&0o777==0o600)
+        r=upgrade()
+        check('same verified artifact upgrade is idempotent',r.returncode==0 and 'already' in r.stdout and persisted()==before)
+        agent,alog,_=start(installed,['remote'],'Device ready',{'PATH':'/nonexistent'});poll(lambda:device_online(device))
+        check('upgraded agent reconnects same identity and reads same real file','Pairing code:' not in alog.read_text() and call('read_file',{'deviceId':device,'path':'fixture.txt'})['content'][0]['text'].endswith('one\ntwo'))
+        check('upgraded read-only and command gates remain unchanged',call('write_file',{'deviceId':device,'path':'denied.txt','content':'bad'}).get('isError') and call('start_process',{'deviceId':device,'command':'echo denied'}).get('isError'))
+        agent.terminate();agent.wait(timeout=10);poll(lambda:not device_online(device));before=persisted()
+        # Model the durable states left after power loss between fsynced renames.
+        # No fake server/state or results: the next upgrade really completes each one.
+        write_journal(new_cfg,digest)
+        check('journal blocks ordinary installed lifecycle before recovery',all(run(installed,*args).returncode!=0 for args in [('remote',),('remote','--logout'),('uninstall',),('service',)]) and persisted()==before)
+        check('interrupted upgrade requires same verified target',upgrade().returncode!=0 and journal.exists() and sha(installed)==upgrade_digest)
+        r=upgrade(SOURCE,digest)
+        check('journal-only interrupted state resumes to verified target',r.returncode==0 and sha(installed)==digest and json.loads(launch.read_text())==old_cfg and not journal.exists() and persisted()==before)
+        write_journal(old_cfg,upgrade_digest);set_binary(upgraded)
+        r=upgrade()
+        check('interruption after binary replacement resumes config update',r.returncode==0 and sha(installed)==upgrade_digest and json.loads(launch.read_text())==new_cfg and not journal.exists() and persisted()==before)
+        write_journal(new_cfg,digest);set_binary(SOURCE);launch.write_text(json.dumps(old_cfg))
+        r=upgrade(SOURCE,digest)
+        check('interruption after both replacements completes journal cleanup',r.returncode==0 and sha(installed)==digest and json.loads(launch.read_text())==old_cfg and not journal.exists() and persisted()==before)
+        write_journal({**old_cfg,'allow_write':True},upgrade_digest)
+        check('edited recovery policy cannot expand local authorization',upgrade().returncode!=0 and sha(installed)==digest and json.loads(launch.read_text())==old_cfg and journal.exists());journal.unlink()
+        write_journal(old_cfg,upgrade_digest);launch.write_text(json.dumps(new_cfg))
+        check('out-of-order state refuses rather than trusts inconsistent checksum',upgrade().returncode!=0 and sha(installed)==digest and journal.exists());launch.write_text(json.dumps(old_cfg));journal.unlink()
+        check('all recovery tests preserved original credential and unrelated file',(state/'credential.json').read_bytes()==cred and persisted()==before and keep.read_text()=='untouched')
         r=run(installed,'uninstall')
         check('uninstall removes only verified executable and keeps state/authorization',r.returncode==0 and not installed.exists() and keep.read_text()=='untouched' and launch.exists() and (state/'credential.json').read_bytes()==cred and any(d['id']==device for d in req('/devices')[1]))
         r=run(SOURCE,*install_args(extra=['--reinstall','--allow-write']))
