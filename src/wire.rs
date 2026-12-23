@@ -20,6 +20,20 @@ pub fn digest(s: &str) -> [u8; 32] {
 pub fn challenge(s: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest(s))
 }
+// Device self-revocation is separate from owner administration and MCP.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfRevoke {
+    pub device_id: Uuid,
+    pub request_id: Uuid,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfRevokeReceipt {
+    pub device_id: Uuid,
+    pub request_id: Uuid,
+    pub revoked: bool,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,

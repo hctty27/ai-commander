@@ -319,6 +319,7 @@ impl Relay {
             .route("/device/approve", post(approve))
             .route("/device/poll", post(poll))
             .route("/device/revoke", post(revoke))
+            .route("/device/self-revoke", post(self_revoke))
             .route("/review/decision", post(review_decision))
             .route("/agent", get(agent))
             .route("/devices", get(devices))
@@ -858,6 +859,84 @@ async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> 
     );
     Json(json!({"revoked":true})).into_response()
 }
+async fn self_revoke(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Json(p): Json<crate::wire::SelfRevoke>,
+) -> Response {
+    // Accept only the device's own bearer, even for idempotent confirmation
+    // after an earlier durable revocation. No owner or OAuth credential path.
+    let Some(token) = bearer(&h).filter(|v| {
+        v.len() == 43
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) else {
+        return status(StatusCode::UNAUTHORIZED, "device credential required");
+    };
+    let hash = digest(token);
+    let mut i = s.inner.lock().unwrap();
+    if !i
+        .devices
+        .get(&p.device_id)
+        .is_some_and(|d| bool::from(hash.ct_eq(&d.token_hash)))
+    {
+        return status(StatusCode::UNAUTHORIZED, "device credential required");
+    }
+    if !i.healthy {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device revocation storage unavailable",
+        );
+    }
+    let Some(db) = &i.db else {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device self-logout requires persistent relay state",
+        );
+    };
+    let record = Audit {
+        time: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        device: Some(p.device_id),
+        event: "device_self_revoke".into(),
+        tool: None,
+        outcome: "completed".into(),
+    };
+    let changed = match db.revoke_self(p.device_id, &hash, &serde_json::to_string(&record).unwrap())
+    {
+        Ok(changed) => changed,
+        Err(_) => {
+            i.healthy = false;
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist device revocation",
+            );
+        }
+    };
+    let device = i.devices.get_mut(&p.device_id).expect("checked device");
+    device.revoked = true;
+    if let Some(c) = device.conn.take() {
+        let _ = c.stop.send(ConnectionStop::Revoked);
+    }
+    if changed {
+        i.audit.push_back(record);
+        while i.audit.len() > 2048 {
+            i.audit.pop_front();
+        }
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(crate::wire::SelfRevokeReceipt {
+            device_id: p.device_id,
+            request_id: p.request_id,
+            revoked: true,
+        }),
+    )
+        .into_response()
+}
+
 async fn review_decision(
     State(s): State<Relay>,
     h: HeaderMap,

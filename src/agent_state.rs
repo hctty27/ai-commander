@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Eq, PartialEq)]
 pub struct Credential {
     pub relay: String,
     pub device_id: Uuid,
@@ -136,7 +136,7 @@ impl Store {
         );
         Ok(Self { dir, _lock: lock })
     }
-    pub fn load(&self, relay: &str) -> Result<Option<Credential>> {
+    fn credential_file(&self, relay: &str) -> Result<Option<(Credential, fs::Metadata)>> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -146,15 +146,59 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        private(&file.metadata()?, false)?;
+        let metadata = file.metadata()?;
+        private(&metadata, false)?;
+        ensure!(
+            metadata.nlink() == 1,
+            "credential file must not be hard-linked"
+        );
         let mut buf = vec![];
-        file.take(8192).read_to_end(&mut buf)?;
+        file.take(8193).read_to_end(&mut buf)?;
+        ensure!(buf.len() <= 8192, "stored credential exceeds size limit");
         let c: Credential = serde_json::from_slice(&buf).context("invalid stored credential")?;
         ensure!(
             c.relay == relay,
             "credential bound to another relay; separate state directory needed"
         );
-        Ok(Some(c))
+        ensure!(
+            c.device_token.len() == 43
+                && c.device_token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid stored device credential"
+        );
+        Ok(Some((c, metadata)))
+    }
+    pub fn load(&self, relay: &str) -> Result<Option<Credential>> {
+        Ok(self.credential_file(relay)?.map(|(c, _)| c))
+    }
+    /// Called only after the matching revocation receipt. Refuse to remove a
+    /// substituted credential, even if the server revoked the earlier one.
+    /// The private directory and exclusive state lock exclude other agents;
+    /// they are not a defence against arbitrary same-user OS changes.
+    pub fn remove_confirmed(&self, expected: &Credential) -> Result<()> {
+        let Some((current, metadata)) = self.credential_file(&expected.relay)? else {
+            anyhow::bail!("confirmed revocation but local credential no longer present");
+        };
+        ensure!(
+            &current == expected,
+            "confirmed revocation but local credential changed"
+        );
+        let dir = File::open(&self.dir)?;
+        private(&dir.metadata()?, true)?;
+        let path = self.dir.join("credential.json");
+        let now = fs::symlink_metadata(&path)?;
+        private(&now, false)?;
+        ensure!(
+            now.dev() == metadata.dev() && now.ino() == metadata.ino() && now.nlink() == 1,
+            "confirmed revocation but credential path changed"
+        );
+        // Neither this operation nor a retry follows symlinks or removes any
+        // other state. Directory sync makes successful removal durable.
+        fs::remove_file(path)?;
+        dir.sync_all()
+            .context("server revoked device; local credential removal sync failed")?;
+        Ok(())
     }
     pub fn save(&self, c: &Credential) -> Result<()> {
         let p = self.dir.join(format!(".credential-{}.tmp", Uuid::new_v4()));

@@ -17,7 +17,7 @@ const CONFIG: &str = "launch.json";
 const STATE: &str = "state";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--reinstall]\n  installed-agent remote [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--reinstall]\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

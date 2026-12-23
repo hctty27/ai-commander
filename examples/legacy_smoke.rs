@@ -804,6 +804,28 @@ async fn main() -> Result<()> {
             && state.join("credential.json").exists()
             && installed.join("launch.json").exists(),
     )?;
+    let logout = Command::new(&args[2])
+        .arg("logout")
+        .arg(&h.base)
+        .arg(&allowed)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    check(
+        "legacy confirmed self-logout after uninstall clears only the device credential",
+        logout.status.success()
+            && !state.join("credential.json").exists()
+            && installed.join("launch.json").exists()
+            && state.is_dir(),
+    )?;
+    check(
+        "legacy confirmed revoked device absent from owner list",
+        h.request("/devices", None, true, false)
+            .await?
+            .2
+            .as_array()
+            .is_some_and(|v| !v.iter().any(|d| d["id"] == device)),
+    )?;
     println!("PASS isolated legacy integration completed");
     Ok(())
 }

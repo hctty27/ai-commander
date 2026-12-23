@@ -119,6 +119,29 @@ impl Db {
         self.conn.execute("INSERT INTO devices(id,name,token_hash,revoked) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name, token_hash=excluded.token_hash, revoked=excluded.revoked",params![id.to_string(),name,hash.as_slice(),revoked])?;
         Ok(())
     }
+    /// A self-logout confirmation is issued only after durable revocation and
+    /// its first audit record commit in the same transaction. A repeat with
+    /// the exact original digest confirms the existing revoked row.
+    pub(crate) fn revoke_self(&self, id: Uuid, hash: &[u8; 32], event: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE devices SET revoked=1 WHERE id=?1 AND token_hash=?2 AND revoked=0",
+            params![id.to_string(), hash.as_slice()],
+        )?;
+        ensure!(changed <= 1, "unexpected self-revocation update count");
+        if changed == 1 {
+            tx.execute("INSERT INTO audit(event_json) VALUES(?1)", [event])?;
+        } else {
+            let revoked: bool = tx.query_row(
+                "SELECT revoked FROM devices WHERE id=?1 AND token_hash=?2",
+                params![id.to_string(), hash.as_slice()],
+                |r| r.get(0),
+            )?;
+            ensure!(revoked, "self-revocation identity not confirmed in storage");
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
     pub fn append_audit(&self, event: &str) -> Result<()> {
         self.conn
             .execute("INSERT INTO audit(event_json) VALUES(?1)", [event])?;

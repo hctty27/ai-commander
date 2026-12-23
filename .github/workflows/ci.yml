@@ -21,6 +21,7 @@ jobs:
       - run: python3 tests/tls_transport.py
       - run: python3 tests/reconnect.py
       - run: python3 tests/install.py
+      - run: python3 tests/logout.py
       - run: AIC_TEST_CJK=1 cargo +1.91.1 test --locked
       - run: cargo +1.91.1 build --locked --features url-fixture --bin agent
       - run: AIC_TEST_CJK=1 AIC_RUN_URL_FIXTURE=1 python3 tests/smoke.py

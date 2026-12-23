@@ -477,6 +477,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=8),lambda cid:call('get_tool_result',{'call_id':cid},id=9))
             check('proxy WSS reuses existing exact-origin device credential and actual MCP file read',st==200 and 'named secure fixture' in b['result']['content'][0]['text'])
             device.terminate();device.wait(timeout=5)
+            p={'device_id':d['id'],'request_id':str(__import__('uuid').uuid4())}
+            check('named proxy rejects OAuth access token and browser cookie for device self-revoke',req(issuer+'/device/self-revoke',obj=p,headers={'Authorization':'Bearer '+access})[0]==401 and req(issuer+'/device/self-revoke',obj=p,headers={'Cookie':sess})[0]==401)
+            r=subprocess.run([str(BIN/'agent'),'logout',issuer,str(named_files),'--state-dir',str(nstate),'--allow-remote-https'],env={**os.environ,'AIC_TLS_CA':str(ca_cert)},capture_output=True,timeout=10)
+            check('named proxy actual confirmed device logout clears local credential',r.returncode==0 and not (nstate/'credential.json').exists())
+            st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=10),lambda cid:call('get_tool_result',{'call_id':cid},id=11))
+            check('named MCP authorization stays valid but revoked device cannot be used',mcp(access)[0]==200 and st==200 and b['result'].get('isError') is True)
         finally:
             proxy.shutdown();proxy.server_close()
     finally:

@@ -168,6 +168,20 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
         server=launch('server',[addr,str(db)],bad_env,'HTTPS/WSS')
         agent=launch('agent',narg,agent_env,'Device ready')
         check('named HTTPS reconnect keeps device identity',any(x['id']==nd['id'] and x['status']=='online' for x in req(named+'/devices',context=context)[1]))
+        agent.terminate();agent.wait(timeout=5)
+        secret_file=nstate/'credential.json';original=secret_file.read_bytes()
+        logout_args=['logout',named,str(files),'--state-dir',str(nstate)]
+        check('named logout requires explicit remote opt-in',reject(logout_args,b'--allow-remote-https') and secret_file.read_bytes()==original)
+        logout_args.append('--allow-remote-https')
+        check('named logout wrong trust anchor retains credential',reject(logout_args,b'not confirmed',{'AIC_TLS_CA':str(wrong_ca)}) and secret_file.read_bytes()==original)
+        server.terminate();server.wait(timeout=5)
+        server=launch('server',[addr,str(db)],env,'HTTPS/WSS')
+        check('named logout IP-only SAN mismatch retains credential',reject(logout_args,b'not confirmed') and secret_file.read_bytes()==original)
+        server.terminate();server.wait(timeout=5)
+        server=launch('server',[addr,str(db)],bad_env,'HTTPS/WSS')
+        r=subprocess.run([str(BIN/'agent'),*logout_args],env={**os.environ,**agent_env},capture_output=True,timeout=10)
+        check('actual named TLS logout revokes device and removes credential',r.returncode==0 and not secret_file.exists() and not any(x['id']==nd['id'] for x in req(named+'/devices',context=context)[1]))
+
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)

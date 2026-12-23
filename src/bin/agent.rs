@@ -24,7 +24,7 @@ use tokio_tungstenite::{
     },
 };
 const USAGE: &str = "Usage: agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME [--state-dir PRIVATE_DIR] [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]...
-Defaults to read-only and no commands; state must be outside the authorized root.";
+Defaults to read-only and no commands; state must be outside the authorized root.\n  agent logout BASE_URL AUTHORIZED_ROOT --state-dir PRIVATE_DIR [--allow-remote-https]";
 #[derive(Debug, Default)]
 struct LocalOptions {
     state: Option<PathBuf>,
@@ -93,8 +93,52 @@ fn main() -> Result<()> {
         }
         Some("install") => install::install(&args[2..]),
         Some("remote") => {
-            let r = install::remote(&args[2..])?;
-            run(r.args, Some(r.store))
+            if args.get(2).is_some_and(|a| a == "--logout")
+                || args.get(4).is_some_and(|a| a == "--logout")
+            {
+                let local = match &args[2..] {
+                    [flag] if flag == "--logout" => vec![],
+                    [flag, pflag, prefix] if flag == "--logout" && pflag == "--prefix" => {
+                        vec![pflag.clone(), prefix.clone()]
+                    }
+                    [pflag, prefix, flag] if pflag == "--prefix" && flag == "--logout" => {
+                        vec![pflag.clone(), prefix.clone()]
+                    }
+                    _ => anyhow::bail!("expected remote --logout [--prefix ABS]"),
+                };
+                let r = install::remote(&local)?;
+                let options = LocalOptions::parse(&r.args[4..])?;
+                let base = validate_relay(&r.args[1], options.allow_remote_https)?;
+                confirmed_logout(base, r.store)
+            } else {
+                let r = install::remote(&args[2..])?;
+                run(r.args, Some(r.store))
+            }
+        }
+        Some("logout") => {
+            ensure!(
+                unsafe { libc::geteuid() } != 0,
+                "logout as the dedicated non-root device user"
+            );
+            let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
+            ensure!(
+                !options.allow_write && options.commands.is_empty(),
+                "logout accepts only state path and remote HTTPS opt-in"
+            );
+            let base = validate_relay(
+                args.get(2).context("missing exact relay origin")?,
+                options.allow_remote_https,
+            )?;
+            let root = Path::new(args.get(3).context("missing authorized root")?);
+            let state = options
+                .state
+                .context("logout requires existing --state-dir")?;
+            ensure!(
+                std::fs::symlink_metadata(&state)?.is_dir(),
+                "logout requires existing private device state"
+            );
+            let store = Arc::new(Store::open_for_root(&state, root)?);
+            confirmed_logout(base, store)
         }
         Some("service") => install::service(&args[2..]),
         Some("uninstall") => install::uninstall(&args[2..]),
@@ -140,6 +184,63 @@ fn validate_relay(raw: &str, allow_remote_https: bool) -> Result<Url> {
         "explicit TLS CA requires HTTPS; no plaintext fallback"
     );
     Ok(base)
+}
+#[tokio::main]
+async fn confirmed_logout(base: Url, store: Arc<Store>) -> Result<()> {
+    let Some(credential) = store.load(base.as_str())? else {
+        println!("No saved device credential; no remote logout requested.");
+        return Ok(());
+    };
+    let client = ai_commander::tls::http_builder(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5)),
+    )?
+    .build()?;
+    let request = ai_commander::wire::SelfRevoke {
+        device_id: credential.device_id,
+        request_id: uuid::Uuid::new_v4(),
+    };
+    let mut response = client
+        .post(base.join("/device/self-revoke")?)
+        .bearer_auth(&credential.device_token)
+        .json(&request)
+        .send()
+        .await
+        .context("remote logout not confirmed; local credential retained")?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "remote logout not confirmed (HTTP {}); local credential retained",
+        response.status()
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("remote logout not confirmed; local credential retained")?
+    {
+        ensure!(
+            bytes.len() + chunk.len() <= 4096,
+            "invalid logout receipt size; local credential retained"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let receipt: ai_commander::wire::SelfRevokeReceipt = serde_json::from_slice(&bytes)
+        .context("invalid logout receipt; local credential retained")?;
+    ensure!(
+        receipt.revoked
+            && receipt.device_id == request.device_id
+            && receipt.request_id == request.request_id,
+        "remote logout receipt mismatch; local credential retained"
+    );
+    store.remove_confirmed(&credential).context(
+        "server confirmed device revocation; local cleanup failed, inspect state before retry",
+    )?;
+    println!(
+        "Device authorization revoked; saved credential removed. Other local state retained. Pair again only on an explicit next start."
+    );
+    Ok(())
 }
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
