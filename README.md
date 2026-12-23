@@ -16,6 +16,7 @@ Rust toolchain 1.91.1 or newer.
 cargo build --locked
 python3 tests/smoke.py
 python3 tests/oauth_resource.py
+python3 tests/oauth_issuer.py
 ```
 
 The smoke test creates a synthetic local fixture, uses fresh random credentials, starts separate server and agent processes, exercises real authenticated Streamable HTTP MCP using the official rmcp SDK (file reads and writes, search sessions, owned process sessions), tests request denial and revocation, restarts both processes to verify stable device identity and durable revocation, then terminates them. Never use production files or credentials. No server outside localhost is contacted by this test.
@@ -24,6 +25,6 @@ The smoke test creates a synthetic local fixture, uses fresh random credentials,
 
 Complete every original tool in the parity inventory, including rich file handling and UI, auth and process permissions; differential tests against the frozen upstream for behavior; real ChatGPT/Claude/Codex connection, actual target old Linux kernel test (not merely a container), permissions and review, rollback/restore and independent security review. No public deployment until those gates pass.
 
-Latest local validation: 101 baseline MCP/dashboard integration assertions plus 31 OAuth resource integration assertions, and one Rust unit test. The embedded local dashboard supports pairing verification, online/offline device status, disconnect/revoke, endpoint instructions and exact-call review. Start the loopback server with a generated test owner credential and visit its printed localhost address; the credential is held in page memory only. This is not a production login or a visually certified original UI. Production security and complete behavioral parity remain release gates.
+Latest local validation: 172 integration assertions (101 MCP/dashboard, 31 OAuth resource, 40 independent OAuth issuer) and three Rust unit tests. The embedded local dashboard supports pairing verification, online/offline device status, disconnect/revoke, endpoint instructions and exact-call review. Start the loopback server with a generated test owner credential and visit its printed localhost address; the credential is held in page memory only. This is not a production login or a visually certified original UI. Production security and complete behavioral parity remain release gates.
 
-The OAuth protected-resource preview is configurable for RFC 7662 introspection: see [OAuth design](docs/oauth-design.md). It does not yet issue tokens or provide a production identity provider. In OAuth mode the local owner credential cannot access MCP; OAuth access tokens cannot administer the dashboard; device credentials are separate. Only an isolated test issuer has been exercised.
+The OAuth protected-resource preview is configurable for RFC 7662 introspection: see [OAuth design](docs/oauth-design.md). The separate local-only Oxide Auth issuer now issues and rotates resource-bound tokens after explicit owner consent; no production identity provider or browser login yet. In OAuth mode the local owner credential cannot access MCP; OAuth access tokens cannot administer the dashboard; device credentials are separate. Both an isolated mock issuer and the actual new Rust issuer have been exercised with real MCP calls.
