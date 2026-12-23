@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{Cursor, Write},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -98,7 +98,7 @@ fn xml_replace(xml: &str, old: &str, new: &str) -> String {
     let i = old.as_ptr() as usize - xml.as_ptr() as usize;
     format!("{}{}{}", &xml[..i], new, &xml[i + old.len()..])
 }
-fn worksheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>, sheet: &str) -> Result<String> {
+fn worksheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>, sheet: &str) -> Result<Option<String>> {
     let xml = read_xml(archive, "xl/workbook.xml")?;
     ensure!(validate_xml(&xml)? == b"workbook", "invalid workbook root");
     let mut id = None;
@@ -113,7 +113,9 @@ fn worksheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>, sheet: &str) -> Resul
             );
         }
     }
-    let id = id.context("worksheet not found; creating new sheet is not yet supported")?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
     let rels = read_xml(archive, "xl/_rels/workbook.xml.rels")?;
     ensure!(
         validate_xml(&rels)? == b"Relationships",
@@ -148,7 +150,7 @@ fn worksheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>, sheet: &str) -> Resul
             target = Some(p);
         }
     }
-    target.context("worksheet relationship missing")
+    Ok(Some(target.context("worksheet relationship missing")?))
 }
 fn xml_text(s: &str) -> Result<String> {
     ensure!(
@@ -220,6 +222,7 @@ fn patch_sheet(
     xml: &str,
     changes: &BTreeMap<(u32, u32), Value>,
     calc_chain: bool,
+    whole: bool,
 ) -> Result<String> {
     ensure!(validate_xml(xml)? == b"worksheet", "invalid worksheet XML");
     let data = slices(xml, Some(b"sheetData"))?;
@@ -230,9 +233,10 @@ fn patch_sheet(
         let (start, end) = range(attr(&attrs, "ref").context("missing merge reference")?)?;
         let end = end.unwrap_or(start);
         ensure!(
-            !changes
-                .keys()
-                .any(|&(r, c)| r >= start.0 && r <= end.0 && c >= start.1 && c <= end.1),
+            !whole
+                && !changes
+                    .keys()
+                    .any(|&(r, c)| r >= start.0 && r <= end.0 && c >= start.1 && c <= end.1),
             "editing merged cells may change other cells; refused"
         );
     }
@@ -270,7 +274,15 @@ fn patch_sheet(
             ensure!(cells_seen <= 100000, "worksheet exceeds preview cell limit");
         }
         let mut matching = changes.range((r, 0)..=(r, u32::MAX)).peekable();
-        if matching.peek().is_none() {
+        if whole {
+            for (&c, raw_cell) in cells.iter_mut() {
+                if !changes.contains_key(&(r, c)) {
+                    let cleared = new_cell((r, c), Some(raw_cell), &Value::Null, calc_chain)?;
+                    *raw_cell = cleared;
+                }
+            }
+        }
+        if !whole && matching.peek().is_none() {
             rows.insert(r, raw.to_owned());
             continue;
         }
@@ -332,17 +344,179 @@ fn patch_sheet(
     Ok(result)
 }
 
+// Insert a child into a validated, unprefixed XML element without changing its other children.
+fn append_child(xml: &str, tag: &str, child: &str) -> Result<String> {
+    let parts = slices(xml, Some(tag.as_bytes()))?;
+    ensure!(
+        parts.len() == 1,
+        "missing or ambiguous package XML element {tag}"
+    );
+    let original = parts[0];
+    let inner = body_inner(original)?;
+    let replacement = format!(
+        "{}{inner}{child}</{tag}>",
+        open_tag(tag, &attributes(original, tag)?)
+    );
+    let result = xml_replace(xml, original, &replacement);
+    validate_xml(&result)?;
+    Ok(result)
+}
+
+const EMPTY_SHEET: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1"/><sheetData/></worksheet>"#;
+const WORKSHEET_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+const WORKSHEET_CT: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+
+fn new_sheet(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    names: &[String],
+    name: &str,
+) -> Result<(String, BTreeMap<String, String>)> {
+    ensure!(
+        !name.is_empty()
+            && name.encode_utf16().count() <= 31
+            && !name.eq_ignore_ascii_case("History")
+            && !name.starts_with("'")
+            && !name.ends_with("'")
+            && !name
+                .chars()
+                .any(|c| matches!(c, '[' | ']' | '*' | '?' | ':' | '/' | '\\') || c.is_control()),
+        "invalid worksheet name"
+    );
+    let escaped = xml_text(name)?;
+    let workbook = read_xml(archive, "xl/workbook.xml")?;
+    let rels = read_xml(archive, "xl/_rels/workbook.xml.rels")?;
+    let types = read_xml(archive, "[Content_Types].xml")?;
+    ensure!(
+        validate_xml(&workbook)? == b"workbook"
+            && validate_xml(&rels)? == b"Relationships"
+            && validate_xml(&types)? == b"Types",
+        "invalid XLSX package roots"
+    );
+    let mut used_names = HashSet::new();
+    let mut used_sheet_ids = HashSet::new();
+    let mut used_sheet_rels = HashSet::new();
+    let mut max_sheet = 0u32;
+    for f in slices(&workbook, Some(b"sheet"))? {
+        let a = attributes(f, "sheet")?;
+        let n = attr(&a, "name")
+            .context("missing worksheet name")?
+            .to_lowercase();
+        ensure!(used_names.insert(n), "duplicate worksheet name");
+        let id: u32 = attr(&a, "sheetId").context("missing sheet ID")?.parse()?;
+        ensure!(
+            id > 0 && used_sheet_ids.insert(id),
+            "duplicate or invalid sheet ID"
+        );
+        max_sheet = max_sheet.max(id);
+        ensure!(
+            used_sheet_rels.insert(
+                attr(&a, "r:id")
+                    .context("missing sheet relationship")?
+                    .to_owned()
+            ),
+            "duplicate sheet relationship"
+        );
+    }
+    ensure!(
+        !used_names.contains(&name.to_lowercase()),
+        "worksheet name conflicts with an existing sheet"
+    );
+    let sheet_id = max_sheet.checked_add(1).context("sheet ID overflow")?;
+    let mut rel_ids = HashSet::new();
+    let mut used_targets = HashSet::new();
+    for f in slices(&rels, Some(b"Relationship"))? {
+        let a = attributes(f, "Relationship")?;
+        let id = attr(&a, "Id").context("missing relationship ID")?;
+        ensure!(rel_ids.insert(id.to_owned()), "duplicate relationship ID");
+        let t = attr(&a, "Target").context("missing relationship target")?;
+        let p = t
+            .strip_prefix('/')
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("xl/{t}"));
+        if attr(&a, "Type") == Some(WORKSHEET_REL) {
+            ensure!(
+                attr(&a, "TargetMode").is_none_or(|v| v == "Internal")
+                    && p.starts_with("xl/worksheets/")
+                    && p.ends_with(".xml")
+                    && p.split('/').all(|s| !s.is_empty()
+                        && s != "."
+                        && s != ".."
+                        && !s.contains(['\\', ':', '%', '?', '#'])),
+                "unsafe worksheet relationship target"
+            );
+        }
+        used_targets.insert(p.to_lowercase());
+    }
+    ensure!(
+        used_sheet_rels.is_subset(&rel_ids),
+        "existing sheet relationship missing"
+    );
+    let mut overrides = HashSet::new();
+    for f in slices(&types, Some(b"Override"))? {
+        let a = attributes(f, "Override")?;
+        let p = attr(&a, "PartName").context("missing content type part")?;
+        ensure!(
+            overrides.insert(p.to_lowercase()),
+            "duplicate content type part"
+        );
+    }
+    let rel_id = (1..=4096)
+        .map(|n| format!("rId{n}"))
+        .find(|id| !rel_ids.contains(id))
+        .context("no free worksheet relationship ID")?;
+    let sheet_path = (1..=4096)
+        .map(|n| format!("xl/worksheets/sheet{n}.xml"))
+        .find(|p| {
+            !names.iter().any(|n| n.eq_ignore_ascii_case(p))
+                && !used_targets.contains(&p.to_lowercase())
+                && !overrides.contains(&format!("/{}", p.to_lowercase()))
+        })
+        .context("no free worksheet package part")?;
+    let sheet_tag = format!(
+        r#"<sheet name="{escaped}" sheetId="{sheet_id}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="{rel_id}"/>"#
+    );
+    let rel_tag = format!(
+        r#"<Relationship Id="{rel_id}" Type="{WORKSHEET_REL}" Target="{}"/>"#,
+        sheet_path.strip_prefix("xl/").unwrap()
+    );
+    let type_tag = format!(r#"<Override PartName="/{sheet_path}" ContentType="{WORKSHEET_CT}"/>"#);
+    let replacements = BTreeMap::from([
+        (
+            "xl/workbook.xml".into(),
+            append_child(&workbook, "sheets", &sheet_tag)?,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels".into(),
+            append_child(&rels, "Relationships", &rel_tag)?,
+        ),
+        (
+            "[Content_Types].xml".into(),
+            append_child(&types, "Types", &type_tag)?,
+        ),
+    ]);
+    Ok((sheet_path, replacements))
+}
+
 pub(crate) fn edit(bytes: &[u8], spec: &str, content: &Value, max_bytes: usize) -> Result<Vec<u8>> {
     let (sheet, cells) = spec
         .split_once('!')
-        .context("range editing requires Sheet!A1 or Sheet!A1:C10; whole-sheet editing pending")?;
-    let sheet = if sheet.len() >= 2 && sheet.starts_with('\'') && sheet.ends_with('\'') {
-        sheet[1..sheet.len() - 1].replace("''", "'")
-    } else {
-        sheet.to_owned()
-    };
+        .map(|(s, c)| (s, Some(c)))
+        .unwrap_or((spec, None));
+    let whole = cells.is_none();
+    let sheet =
+        if cells.is_some() && sheet.len() >= 2 && sheet.starts_with("'") && sheet.ends_with("'") {
+            sheet[1..sheet.len() - 1].replace("''", "'")
+        } else {
+            sheet.to_owned()
+        };
     ensure!(!sheet.is_empty(), "worksheet name required");
-    let (start, end) = range(cells)?;
+    let (start, end) = if let Some(cells) = cells {
+        range(cells)?
+    } else {
+        ((1, 1), None)
+    };
     let content = if let Some(s) = content.as_str() {
         serde_json::from_str::<Value>(s).context("invalid JSON range content")?
     } else {
@@ -396,31 +570,56 @@ pub(crate) fn edit(bytes: &[u8], spec: &str, content: &Value, max_bytes: usize) 
             changes.insert(p, v.clone());
         }
     }
-    ensure!(!changes.is_empty(), "empty range content");
+    // An empty 2D array clears an entire sheet. For a range it's a no-op
+    // (and on a missing sheet it still creates the sheet, as in ExcelJS).
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let names = archive_parts(&mut archive)?;
-    let sheet = worksheet_path(&mut archive, &sheet)?;
-    let xml = read_xml(&mut archive, &sheet)?;
+    let mut names = archive_parts(&mut archive)?;
+    let existing = worksheet_path(&mut archive, &sheet)?;
+    let (sheet_path, mut replacements, is_new) = match existing {
+        Some(path) => (path, BTreeMap::new(), false),
+        None => {
+            let (path, parts) = new_sheet(&mut archive, &names, &sheet)?;
+            (path, parts, true)
+        }
+    };
+    let xml = if is_new {
+        EMPTY_SHEET.to_owned()
+    } else {
+        read_xml(&mut archive, &sheet_path)?
+    };
     let updated = patch_sheet(
         &xml,
         &changes,
         names.iter().any(|n| n == "xl/calcChain.xml"),
+        whole,
     )?;
+    if !is_new && !whole && changes.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    replacements.insert(sheet_path.clone(), updated);
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     writer.set_raw_comment(archive.comment().to_vec().into_boxed_slice());
     for i in 0..archive.len() {
         let f = archive.by_index(i)?;
-        if f.name() == sheet {
+        if let Some(xml) = replacements.get(f.name()) {
             let mut opt =
                 SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
             if let Some(mode) = f.unix_mode() {
                 opt = opt.unix_permissions(mode & 0o777);
             }
-            writer.start_file(&sheet, opt)?;
-            writer.write_all(updated.as_bytes())?;
+            writer.start_file(f.name(), opt)?;
+            writer.write_all(xml.as_bytes())?;
         } else {
             writer.raw_copy_file(f)?;
         }
+    }
+    if is_new {
+        writer.start_file(
+            &sheet_path,
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        )?;
+        writer.write_all(replacements[&sheet_path].as_bytes())?;
+        names.push(sheet_path.clone());
     }
     let result = writer.finish()?.into_inner();
     ensure!(
@@ -432,9 +631,15 @@ pub(crate) fn edit(bytes: &[u8], spec: &str, content: &Value, max_bytes: usize) 
         archive_parts(&mut check)? == names,
         "workbook package membership changed"
     );
+    for (name, xml) in replacements {
+        ensure!(
+            read_xml(&mut check, &name)? == xml,
+            "workbook edit did not roundtrip"
+        );
+    }
     ensure!(
-        read_xml(&mut check, &sheet)? == updated,
-        "worksheet edit did not roundtrip"
+        worksheet_path(&mut check, &sheet)?.as_deref() == Some(sheet_path.as_str()),
+        "worksheet relationship did not roundtrip"
     );
     Ok(result)
 }

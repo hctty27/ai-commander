@@ -30,3 +30,5 @@ DOCX checkpoint: original pretty XML read via nonzero offset and exact edit, ord
 DOCX default outline and creation/rewrite checkpoint completed: direct upstream outline snapshots and five package members match; append and invalid writes are rejected. Next focus Excel range and whole-sheet rewrite with preserved formulas/styles/other sheets, then the other file/process/legacy compatibility gaps.
 
 XLSX range checkpoint: existing sheet cell ranges and anchors, reversed ranges, typed updates and formulas, untouched workbook parts/style preserved; original ExcelJS reference and reload verification. Next implement whole-sheet replacement and new sheet insertion, then Excel write_file rewrite/append and precise read metadata. Keep unsupported complex values and formats explicit.
+
+XLSX whole-sheet and new worksheet checkpoint: original ExcelJS fixture/reload, styled blank preservation and safe relationship/content-type updates, empty sheet clears and creation. Next port Excel write_file rewrite/append incl multi-sheet 2D/JSON (preserve existing sheet data/metadata when appending, create new workbook when missing), then exact original read/info metadata.

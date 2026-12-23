@@ -308,8 +308,49 @@ try:
     if os.environ.get('AIC_EXCEL_TEST_EXPORT'):
         pathlib.Path(os.environ['AIC_EXCEL_TEST_EXPORT']).write_bytes(xfile.read_bytes())
     prev=xfile.read_bytes()
-    for spec,content in [('My Sheet!A1:A1',[[1,2]]),('My Sheet!A7',[[5]]),('My Sheet!XFE1',[[1]]),('Missing!A1',[[1]]),('My Sheet!A1',[[{'richText':[]}]]),('My Sheet!A1',[1])]:
+    for spec,content in [('My Sheet!A1:A1',[[1,2]]),('My Sheet!A7',[[5]]),('My Sheet!XFE1',[[1]]),('Invalid/Name!A1',[[1]]),('My Sheet!A1',[[{'richText':[]}]]),('My Sheet!A1',[1])]:
         check('unsafe/invalid XLSX range safely refused '+spec,xedit(spec,content).get('isError') and xfile.read_bytes()==prev)
+    # Real upstream whole-sheet edits and new worksheet creation.
+    sx=json.loads((pathlib.Path(__file__).parent/'excel_sheet_fixture.json').read_text())
+    sfile=root/'sheets.xlsx';sfile.write_bytes(base64.b64decode(sx['initial']));sfile.chmod(0o640)
+    def sedits(spec,content):
+        return call('edit_block',{'deviceId':device,'file_path':'sheets.xlsx','range':spec,'content':content})
+    def sparts():
+        with zipfile.ZipFile(sfile) as z:return {n:z.read(n) for n in z.namelist()}
+    original=sparts()
+    for e in sx['edits']:
+        check('XLSX whole/new sheet edit '+e['range'],not sedits(e['range'],e['content']).get('isError'))
+    edited=sparts()
+    check('new worksheet adds two parts without changing other worksheet or styles','xl/worksheets/sheet4.xml' in edited and 'xl/worksheets/sheet5.xml' in edited and edited['xl/worksheets/sheet2.xml']==original['xl/worksheets/sheet2.xml'] and edited['xl/styles.xml']==original['xl/styles.xml'] and sfile.stat().st_mode & 0o777==0o640)
+    workbook=ET.fromstring(edited['xl/workbook.xml'])
+    sheet_names=[el.get('name') for el in workbook.iter(rel+'sheet')]
+    check('new worksheet list matches actual upstream order',sheet_names==sx['expected']['names'])
+    shared=[''.join(t.text or '' for t in n.iter(rel+'t')) for n in ET.fromstring(edited['xl/sharedStrings.xml']).findall(rel+'si')]
+    for idx,name in enumerate(sheet_names,1):
+        vals=cells(edited[f'xl/worksheets/sheet{idx}.xml'])
+        check('whole-sheet result matches upstream '+name,all(vals.get(k)==v for k,v in sx['expected']['cells'][name].items()))
+    def styled(xml,ref):return next(c.get('s') for c in ET.fromstring(xml).iter(rel+'c') if c.get('r')==ref)
+    check('whole-sheet clear preserves existing styled cells',styled(edited['xl/worksheets/sheet1.xml'],'B2')==styled(original['xl/worksheets/sheet1.xml'],'B2') and styled(edited['xl/worksheets/sheet1.xml'],'E5')==styled(original['xl/worksheets/sheet1.xml'],'E5') and styled(edited['xl/worksheets/sheet3.xml'],'C3')==styled(original['xl/worksheets/sheet3.xml'],'C3'))
+    prev=sfile.read_bytes()
+    check('invalid new sheet name leaves package byte-identical',sedits('Bad/Name',[[1]]).get('isError') and sfile.read_bytes()==prev)
+    check('case-insensitive duplicate new sheet refused without mutation',sedits('existing',[[1]]).get('isError') and sfile.read_bytes()==prev)
+    merged_before=xfile.read_bytes()
+    check('whole sheet with merged cells rejected without mutation',xedit('My Sheet',[[1]]).get('isError') and xfile.read_bytes()==merged_before)
+    # Malformed relationship paths must not be followed or overwritten.
+    badrel=root/'badrelation.xlsx'
+    relns='{http://schemas.openxmlformats.org/package/2006/relationships}'
+    relroot=ET.fromstring(original['xl/_rels/workbook.xml.rels'])
+    for node in relroot.findall(relns+'Relationship'):
+        if node.get('Type','').endswith('/worksheet'):
+            node.set('Target','worksheets/../worksheets/sheet1.xml');break
+    # Keep root namespace unprefixed like actual OPC, and leave all other original parts unchanged.
+    ET.register_namespace('',relns[1:-1])
+    with zipfile.ZipFile(badrel,'w',compression=zipfile.ZIP_DEFLATED) as z:
+        for n,v in original.items():z.writestr(n,ET.tostring(relroot) if n=='xl/_rels/workbook.xml.rels' else v)
+    bad_before=badrel.read_bytes()
+    check('unsafe worksheet relationship rejected during new sheet creation',call('edit_block',{'deviceId':device,'file_path':'badrelation.xlsx','range':'New','content':[[1]]}).get('isError') and badrel.read_bytes()==bad_before)
+    check('reserved Excel worksheet name safely refused',sedits('History',[[1]]).get('isError') and sfile.read_bytes()==prev)
+    if os.environ.get('AIC_EXCEL_SHEET_EXPORT'):pathlib.Path(os.environ['AIC_EXCEL_SHEET_EXPORT']).write_bytes(sfile.read_bytes())
     (root/'pixel.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII='));img=call('read_file',{'deviceId':device,'path':'pixel.png'});check('image returned as MCP image content',img['content'][0]['type']=='image' and img['content'][0]['mimeType']=='image/png')
     multi=call('read_multiple_files',{'deviceId':device,'paths':['fixture.txt','trimmed.pdf','pixel.png']});check('multiple formats returned in one MCP request',any(x['type']=='image' for x in multi['content']) and any('second page' in x.get('text','') for x in multi['content']))
 
