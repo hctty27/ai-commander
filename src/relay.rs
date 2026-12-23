@@ -1155,7 +1155,7 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "read_file",
-            "Read UTF-8 text in allowed directory",
+            "Read allowed local files or public HTTP(S) URL content when isUrl is true",
             read,
             vec!["path"],
         ),

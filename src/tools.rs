@@ -455,6 +455,10 @@ impl Executor {
                 if documents::is_special(&ext) {
                     let mut args = a.clone();
                     if matches!(ext.as_str(), "xlsx" | "xlsm") {
+                        if args["length"].is_null() {
+                            args["length"] =
+                                json!(self.read_limit.load(std::sync::atomic::Ordering::Relaxed));
+                        }
                         if let Ok(rel) = self.relative(path) {
                             args["path"] = json!(self.root.join(rel).to_string_lossy());
                         }

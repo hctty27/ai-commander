@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.91"
 license = "MIT"
 
+[features]
+# Deliberately absent from production/default builds; loopback-only test fixture.
+url-fixture = []
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }

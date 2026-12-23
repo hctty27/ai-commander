@@ -1,0 +1,46 @@
+{
+  "cases": [
+    {
+      "route": "/text",
+      "mime": "text/plain; charset=utf-8",
+      "body": "77u/5L2g5aW9DQpoZWxsbwo=",
+      "expected": "﻿你好\r\nhello\n",
+      "isImage": false
+    },
+    {
+      "route": "/html",
+      "mime": "text/html",
+      "body": "PGh0bWw+PHA+Zml4dHVyZTwvcD48L2h0bWw+",
+      "expected": "<html><p>fixture</p></html>",
+      "isImage": false
+    },
+    {
+      "route": "/json",
+      "mime": "application/json",
+      "body": "eyJhIjoxLCJiIjoi5L2g5aW9In0=",
+      "expected": "{\"a\":1,\"b\":\"你好\"}",
+      "isImage": false
+    },
+    {
+      "route": "/svg",
+      "mime": "image/svg+xml",
+      "body": "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxyZWN0IHdpZHRoPSIxIiBoZWlnaHQ9IjEiLz48L3N2Zz4=",
+      "expected": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>",
+      "isImage": false
+    },
+    {
+      "route": "/png",
+      "mime": "image/png",
+      "body": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII=",
+      "expected": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII=",
+      "isImage": true
+    },
+    {
+      "route": "/redirect",
+      "mime": "text/plain; charset=utf-8",
+      "body": "77u/5L2g5aW9DQpoZWxsbwo=",
+      "expected": "﻿你好\r\nhello\n",
+      "isImage": false
+    }
+  ]
+}

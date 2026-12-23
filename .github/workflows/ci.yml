@@ -18,6 +18,8 @@ jobs:
       - run: python3 tests/cimd.py
       - run: python3 tests/tls_transport.py
       - run: cargo +1.91.1 test --locked
+      - run: cargo +1.91.1 build --locked --features url-fixture --bin agent
+      - run: AIC_RUN_URL_FIXTURE=1 python3 tests/smoke.py
   static-linux:
     runs-on: ubuntu-latest
     steps:

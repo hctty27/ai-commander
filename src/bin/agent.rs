@@ -151,6 +151,9 @@ async fn main() -> Result<()> {
                         "ping" => ai_commander::wire::ok("pong"),
                         "shutdown" => ai_commander::wire::ok("Remote agent shutdown requested"),
                         name if HISTORY_TOOLS.contains(&name) => history.call(name, &job.args),
+                        "read_file" if job.args["isUrl"].as_bool().unwrap_or(false) => {
+                            ai_commander::url_read::read(&job.args).await
+                        }
                         _ => root.invoke(&job.tool, &job.args),
                     },
                 };

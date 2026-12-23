@@ -79,6 +79,52 @@ try:
     st,unconnected,_=req('/device/poll',{'device_code':p['device_code'],'code_verifier':verifier});assert st==200
     check('one-time pairing code cannot be replayed',req('/device/poll',{'device_code':p['device_code'],'code_verifier':verifier})[0]==404)
     check('device token cannot authenticate MCP owner',req('/mcp',{'jsonrpc':'2.0','id':1,'method':'tools/list'},unconnected['device_token'],True)[0]==401)
+    # The separately built fixture feature is never present in the default agent.
+    import http.server, threading
+    url_fixture=json.loads((pathlib.Path(__file__).parent/'url_read_fixture.json').read_text())
+    url_routes={c['route']:c for c in url_fixture['cases']}
+    url_seen=[]
+    url_pdf=None
+    class UrlFixture(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def do_GET(self):
+            url_seen.append((self.path,dict(self.headers)))
+            try:
+                if self.path in ('/redirect','/outside','/loop'):
+                    locations={'/redirect':'/text','/outside':sentinel_base+'/outside-target','/loop':'/loop'}
+                    self.send_response(302);self.send_header('Location',locations[self.path]);self.end_headers();return
+                if self.path=='/missing':
+                    self.send_response(404);self.end_headers();return
+                if self.path=='/declared-large':
+                    self.send_response(200);self.send_header('Content-Type','text/plain');self.send_header('Content-Length','1048577');self.end_headers();return
+                if self.path=='/large':
+                    self.send_response(200);self.send_header('Content-Type','text/plain');self.end_headers();self.wfile.write(b'x'*1048577);return
+                if self.path=='/slow':
+                    self.send_response(200);self.send_header('Content-Type','text/plain');self.end_headers();time.sleep(6);self.wfile.write(b'slow');return
+                if self.path=='/gzip':
+                    self.send_response(200);self.send_header('Content-Type','text/plain');self.send_header('Content-Encoding','gzip');self.end_headers();return
+                if self.path=='/fake-png':mime='image/png';body=b'not an image'
+                elif self.path=='/binary':mime='application/octet-stream';body=b'\x00\xff'
+                elif self.path=='/fixture.pdf' and url_pdf is not None:mime='application/pdf';body=url_pdf
+                elif self.path in url_routes:
+                    route=url_routes[self.path];mime=route['mime'];body=base64.b64decode(route['body'])
+                else:self.send_response(404);self.end_headers();return
+                self.send_response(200);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+            except (BrokenPipeError,ConnectionResetError):pass
+    sentinel_seen=[]
+    class SentinelFixture(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def do_GET(self):
+            sentinel_seen.append(self.path);self.send_response(200);self.end_headers();self.wfile.write(b'not authorized')
+    sentinel_server=http.server.ThreadingHTTPServer(('127.0.0.1',0),SentinelFixture)
+    threading.Thread(target=sentinel_server.serve_forever,daemon=True).start()
+    sentinel_base='http://127.0.0.1:'+str(sentinel_server.server_port)
+    os.environ['HTTP_PROXY']=sentinel_base;os.environ['HTTPS_PROXY']=sentinel_base;os.environ['ALL_PROXY']=sentinel_base;os.environ['NO_PROXY']=''
+    fixture_server=http.server.ThreadingHTTPServer(('127.0.0.1',0),UrlFixture)
+    threading.Thread(target=fixture_server.serve_forever,daemon=True).start()
+    fixture_base='http://127.0.0.1:'+str(fixture_server.server_port)
+    os.environ['AIC_URL_FIXTURE_ORIGIN']=fixture_base+'/'
+    positive_url_fixture=os.environ.get('AIC_RUN_URL_FIXTURE')=='1'
     agent_args=[str(BIN/'agent'),base,str(root),'synthetic-agent','--allow-write','--allow-command',"printf 'approved command\\n'",'--allow-command','cat','--state-dir',statepath]
     agent=subprocess.Popen(agent_args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
     line=agent.stdout.readline();m=re.search(r'Pairing code: ([A-Z0-9]+)',line);assert m,line
@@ -92,6 +138,22 @@ try:
     res=call('read_file',{**a,'offset':-1,'length':0});check('negative offset matches tail',res['content'][0]['text']=='second line')
     for path in ('../outside.txt',str(pathlib.Path(td)/'outside.txt'),'escape'):
         check('path escape rejected: '+pathlib.Path(path).name,call('read_file',{**a,'path':path}).get('isError') is True)
+    def urlcall(url):
+        return call('read_file',{'deviceId':device,'path':url,'isUrl':True,'offset':3,'length':1})
+    for bad in ['file:///etc/passwd','http://169.254.169.254/latest/meta-data/','http://2130706433/','http://[::1]/','http://localhost/','http://a.internal/','http://user@public.example.com/','http://public.example.com:8080/']:
+        check('unsafe URL refused '+bad,urlcall(bad).get('isError') is True)
+    check('unsafe URL requests never reached local fixture',not url_seen)
+    if not positive_url_fixture:
+        check('default agent ignores fixture env and blocks loopback',urlcall(fixture_base+'/text').get('isError') is True and not url_seen)
+    else:
+        for case in url_fixture['cases']:
+            ans=urlcall(fixture_base+case['route'])
+            item=next((x for x in ans['content'] if x['type']=='image'),{}) if case['isImage'] else ans['content'][0]
+            check('URL actual upstream reference '+case['route'],not ans.get('isError') and (item.get('data')==case['expected'] and ans['content'][0]['text'].startswith('Image file: ') if case['isImage'] else item['text']==case['expected']))
+        for route in ['/outside','/loop','/missing','/declared-large','/large','/gzip','/fake-png','/binary','/slow']:
+            check('URL fixture safety refusal '+route,urlcall(fixture_base+route).get('isError') is True)
+        check('cross-origin redirect and configured network proxy never contacted sentinel',not sentinel_seen)
+        check('URL fixture never receives owner/device Authorization or Cookie',all(not any(k.lower() in ('authorization','cookie','proxy-authorization') for k in headers) for path,headers in url_seen))
     check('wrong/offline device rejected',call('read_file',{**a,'deviceId':unconnected['device_id']}).get('isError') is True)
     check('create directory via MCP',not call('create_directory',{'deviceId':device,'path':'sub'}).get('isError'))
     check('write file via MCP',not call('write_file',{'deviceId':device,'path':'sub/new.txt','content':'hello'}).get('isError'))
@@ -192,6 +254,12 @@ try:
     pdftext='\n'.join(['first page']*47+['second page'])
     check('write basic PDF through MCP',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','content':pdftext}).get('isError'))
     pdfr=call('read_file',{'deviceId':device,'path':'preview.pdf','offset':1,'length':1});check('PDF read extracts page text',not pdfr.get('isError') and 'second page' in pdfr['content'][0]['text'])
+    if positive_url_fixture:
+        url_pdf=(root/'preview.pdf').read_bytes()
+        before=len(url_seen)
+        ans=urlcall(fixture_base+'/fixture.pdf')
+        check('URL PDF parsed from fetched bytes without second fetch',not ans.get('isError') and 'first page' in ans['content'][0]['text'] and len(url_seen)==before+1)
+
     check('PDF page deletion writes separate output',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','outputPath':'trimmed.pdf','content':[{'type':'delete','pageIndex':0}]}).get('isError'))
     text=call('read_file',{'deviceId':device,'path':'trimmed.pdf'})['content'][0]['text'];check('PDF deletion preserved remaining content','second page' in text and 'first page' not in text)
     check('PDF cannot delete all pages',call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','content':[{'type':'delete','pageIndex':0}]}).get('isError') is True)

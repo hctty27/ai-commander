@@ -67,7 +67,7 @@ fn private_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x3fff && s[1] & 0xf000 == 0)
         || (s[0] == 0x2620 && s[1] == 0x4f && s[2] == 0x8000)
 }
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => !private_v4(v),
         IpAddr::V6(v) => !private_v6(v),
