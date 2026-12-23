@@ -15,7 +15,11 @@ jobs:
       - run: python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/aic-pdf"
       - run: python3 tests/oauth_resource.py
       - run: python3 tests/oauth_issuer.py
-      - run: python3 tests/oidc_login.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: AIC_RUN_SDK_OAUTH=1 python3 tests/oidc_login.py
       - run: python3 tests/oauth_registration.py
       - run: python3 tests/cimd.py
       - run: python3 tests/tls_transport.py

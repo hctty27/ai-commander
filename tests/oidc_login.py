@@ -476,6 +476,15 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
             st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=8),lambda cid:call('get_tool_result',{'call_id':cid},id=9))
             check('proxy WSS reuses existing exact-origin device credential and actual MCP file read',st==200 and 'named secure fixture' in b['result']['content'][0]['text'])
+            if os.environ.get('AIC_RUN_SDK_OAUTH')=='1':
+                import asyncio
+                from sdk_oauth import exercise
+                st,b,h=req(issuer+'/signin/dashboard')
+                target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+                flow=h['Set-Cookie'].split(';')[0];code=secrets.token_urlsafe(32);requests[code]=params
+                st,b,h=callback(issuer+'/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':code}),flow);assert st==303
+                sess=session_cookie(h);csrf=req(issuer+'/admin/session',headers={'Cookie':sess})[1]['csrf']
+                asyncio.run(exercise(issuer,resource,'http://localhost:'+str(port())+'/callback',ca_cert,d['id'],sess,csrf,req,decide,mcp,check))
             device.terminate();device.wait(timeout=5)
             p={'device_id':d['id'],'request_id':str(__import__('uuid').uuid4())}
             check('named proxy rejects OAuth access token and browser cookie for device self-revoke',req(issuer+'/device/self-revoke',obj=p,headers={'Authorization':'Bearer '+access})[0]==401 and req(issuer+'/device/self-revoke',obj=p,headers={'Cookie':sess})[0]==401)
