@@ -307,6 +307,60 @@ try:
     check('PDF write_file rewrite creates readable PDF',not call('write_file',{'deviceId':device,'path':'written.pdf','content':'PDF write_file text'}).get('isError') and pdf_pages('written.pdf')[1]==['PDF write_file text'])
     original_written=(root/'written.pdf').read_bytes()
     check('PDF write_file append refuses without corruption',call('write_file',{'deviceId':device,'path':'written.pdf','content':'extra','mode':'append'}).get('isError') is True and (root/'written.pdf').read_bytes()==original_written)
+    # Resource stress fixtures are entirely synthetic: valid small PDF
+    # streams, expanded incrementally in the generator to avoid host allocation.
+    import zlib
+    def pdf_stream_fixture(expanded_mib, object_stream=False):
+        comp=zlib.compressobj(level=9); parts=[]
+        chunk=b' '*(1024*1024)
+        if object_stream: parts.append(comp.compress(b'7 0 << /Type /Example >>'))
+        else: parts.append(comp.compress(b'BT /F1 12 Tf (bounded PDF) Tj ET\n'))
+        for _ in range(expanded_mib):parts.append(comp.compress(chunk))
+        parts.append(comp.flush());compressed=b''.join(parts)
+        def stream(data,extra=b''):
+            return b'<< /Length '+str(len(data)).encode()+b' '+extra+b' >>\nstream\n'+data+b'\nendstream'
+        objs=[b'<< /Type /Catalog /Pages 2 0 R >>',
+              b'<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 500 700] >>',
+              b'<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 4 0 R >> >> >>',
+              b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+              stream(b'BT /F1 12 Tf (bounded PDF) Tj ET') if object_stream else stream(compressed,b'/Filter /FlateDecode')]
+        if object_stream: objs.append(stream(compressed,b'/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode'))
+        out=bytearray(b'%PDF-1.5\n');offs=[0]
+        for j,obj in enumerate(objs,1):
+            offs.append(len(out));out.extend(str(j).encode()+b' 0 obj\n'+obj+b'\nendobj\n')
+        xref=len(out);out.extend(f'xref\n0 {len(offs)}\n0000000000 65535 f \n'.encode())
+        for off in offs[1:]:out.extend(f'{off:010d} 00000 n \n'.encode())
+        out.extend(f'trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+        assert len(out)<1024*1024
+        return bytes(out)
+    (root/'bounded.pdf').write_bytes(pdf_stream_fixture(1))
+    check('bounded compressed PDF parses through isolated worker',pdf_pages('bounded.pdf')[1]==['bounded PDF'])
+    (root/'large-stream.pdf').write_bytes(pdf_stream_fixture(300))
+    (root/'large-object.pdf').write_bytes(pdf_stream_fixture(300,True))
+    started=time.monotonic()
+    res=call('read_file',{'deviceId':device,'path':'large-stream.pdf'})
+    check('expanded PDF content rejected within worker deadline',res.get('isError') is True and 'PDF worker' in res['content'][0]['text'] and time.monotonic()-started<10)
+    check('device still online and readable after worker memory limit',call('read_file',{'deviceId':device,'path':'fixture.txt'}).get('isError') is not True)
+    info=call('get_file_info',{'deviceId':device,'path':'large-object.pdf'})['content'][0]['text']
+    check('excessive PDF object stream cannot exhaust metadata worker',json.loads(info.split('metadata: ',1)[1])=={'isPdf':True})
+    check('PDF oversized object stream import refuses atomically',call('write_pdf',{'deviceId':device,'path':'nested.pdf','content':[{'type':'insert','pageIndex':0,'sourcePdfPath':'large-object.pdf'}]}).get('isError') is True and main_pdf.read_bytes()==original_pdf)
+    check('PDF oversized object stream target mutation refuses atomically',call('write_pdf',{'deviceId':device,'path':'large-object.pdf','outputPath':'resource-stress-out.pdf','content':[{'type':'insert','pageIndex':0,'markdown':'test'}]}).get('isError') is True and not (root/'resource-stress-out.pdf').exists())
+    if positive_url_fixture:
+        url_pdf=(root/'large-stream.pdf').read_bytes();before=len(url_seen)
+        res=urlcall(fixture_base+'/fixture.pdf')
+        check('URL PDF high expansion fails inside worker after one download',res.get('isError') is True and len(url_seen)==before+1)
+    check('valid PDF still readable after worker failures',pdf_pages('nested.pdf')[1]==['Alpha','Beta','Gamma'])
+    # Only direct child processes of our synthetic test agent are inspected.
+    children=set()
+    for task in pathlib.Path(f'/proc/{agent.pid}/task').iterdir():
+        try: children.update((task/'children').read_text().split())
+        except FileNotFoundError:pass
+    worker_children=[]
+    for pid in children:
+        try:
+            if b'--internal-pdf-worker' in pathlib.Path(f'/proc/{pid}/cmdline').read_bytes():worker_children.append(pid)
+        except FileNotFoundError:pass
+    check('terminated PDF workers are reaped',not worker_children)
     main_pdf.chmod(0o640)
     check('PDF successful in-place edit retains permissions',not call('write_pdf',{'deviceId':device,'path':'nested.pdf','content':[{'type':'delete','pageIndexes':[0]}]}).get('isError') and main_pdf.stat().st_mode&0o777==0o640)
 

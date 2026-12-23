@@ -13,8 +13,18 @@ use tokio_tungstenite::{
     connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
+fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some(ai_commander::pdf_worker::MODE) {
+        ensure!(
+            std::env::args().count() == 2,
+            "invalid internal worker arguments"
+        );
+        return ai_commander::pdf_worker::entry();
+    }
+    run()
+}
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let base = Url::parse(
         args.get(1)

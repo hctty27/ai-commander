@@ -1,0 +1,416 @@
+// Keep untrusted PDF parsing out of the long-lived agent. Only bounded,
+// already-authorized bytes enter this internal mode, never paths or credentials.
+// Resource/process isolation, not a complete sandbox against native code execution.
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+
+const MIB: usize = 1024 * 1024;
+const MAX_INPUT: usize = 7 * MIB;
+const MAX_OUTPUT: usize = 2 * MIB;
+pub const MODE: &str = "--internal-pdf-worker";
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+enum Request {
+    Read {
+        pdf: String,
+        offset: i64,
+        length: u64,
+    },
+    Metadata {
+        pdf: String,
+    },
+    Modify {
+        pdf: String,
+        operations: Vec<Value>,
+        sources: Vec<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", deny_unknown_fields)]
+enum Response {
+    Ok { result: Value },
+    Error { message: String },
+}
+
+fn encode(bytes: &[u8]) -> Result<String> {
+    ensure!(bytes.len() <= MIB, "PDF input exceeds preview limit");
+    Ok(STANDARD.encode(bytes))
+}
+fn decode(encoded: &str) -> Result<Vec<u8>> {
+    ensure!(
+        encoded.len() <= MIB.div_ceil(3) * 4,
+        "encoded PDF exceeds preview limit"
+    );
+    let bytes = STANDARD.decode(encoded)?;
+    ensure!(bytes.len() <= MIB, "PDF input exceeds preview limit");
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn limits() -> std::io::Result<()> {
+    // Applied in the child before exec, then again before reading input when
+    // directly invoked. No ambient privilege elevation, dumps or file output.
+    for (resource, current, max) in [
+        (libc::RLIMIT_AS, 256 * MIB as u64, 256 * MIB as u64),
+        (libc::RLIMIT_CPU, 3, 4),
+        (libc::RLIMIT_CORE, 0, 0),
+        (libc::RLIMIT_FSIZE, 0, 0),
+        (libc::RLIMIT_NOFILE, 32, 32),
+        (libc::RLIMIT_NPROC, 0, 0),
+    ] {
+        // Preserve an already stricter inherited limit.
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let max = inherited.rlim_max.min(max as libc::rlim_t);
+        let current = inherited.rlim_cur.min(current as libc::rlim_t).min(max);
+        let r = libc::rlimit {
+            rlim_cur: current,
+            rlim_max: max,
+        };
+        if unsafe { libc::setrlimit(resource, &r) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn execute(request: Request) -> Result<Value> {
+    match request {
+        Request::Read {
+            pdf,
+            offset,
+            length,
+        } => crate::documents::pdf_read_local(
+            &decode(&pdf)?,
+            &json!({"offset":offset,"length":length}),
+        ),
+        Request::Metadata { pdf } => crate::documents::pdf_metadata_local(&decode(&pdf)?),
+        Request::Modify {
+            pdf,
+            operations,
+            sources,
+        } => {
+            ensure!(
+                operations.len() <= 100 && sources.len() <= 100,
+                "too many PDF operations"
+            );
+            let pdf = decode(&pdf)?;
+            let mut input_size = pdf.len();
+            let mut decoded = Vec::with_capacity(sources.len());
+            for source in sources {
+                let bytes = decode(&source)?;
+                input_size += bytes.len();
+                ensure!(
+                    input_size <= 4 * MIB,
+                    "total PDF input exceeds preview limit"
+                );
+                decoded.push(bytes);
+            }
+            let bytes = crate::documents::modify_pdf_local(&pdf, &operations, |index| {
+                // The parent replaces authorized source paths with opaque indices.
+                let index = index.parse::<usize>()?;
+                decoded
+                    .get(index)
+                    .cloned()
+                    .context("invalid PDF source index")
+            })?;
+            Ok(json!(encode(&bytes)?))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn entry() -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "PDF worker must be non-root"
+    );
+    limits()?;
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take((MAX_INPUT + 1) as u64)
+        .read_to_end(&mut input)?;
+    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
+    let response = match serde_json::from_slice::<Request>(&input)
+        .context("invalid PDF worker request")
+        .and_then(execute)
+    {
+        Ok(result) => Response::Ok { result },
+        Err(e) => Response::Error {
+            message: format!("{e:#}").chars().take(1024).collect(),
+        },
+    };
+    let encoded = serde_json::to_vec(&response)?;
+    ensure!(encoded.len() <= MAX_OUTPUT, "PDF worker output limit");
+    std::io::stdout().lock().write_all(&encoded)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn entry() -> Result<()> {
+    bail!("PDF worker isolation requires Linux in this preview")
+}
+
+#[cfg(target_os = "linux")]
+fn run(request: Request) -> Result<Value> {
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "PDF worker must be non-root"
+    );
+    let input = serde_json::to_vec(&request)?;
+    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
+    // Only the same installed executable is launched, not user-supplied paths.
+    // The child does not inherit the relay token, environment or working directory.
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg(MODE)
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // setrlimit/prctl are async-signal-safe Linux syscalls; no allocation in pre_exec.
+    unsafe {
+        cmd.pre_exec(limits);
+    }
+    let until = Instant::now() + Duration::from_secs(6);
+    let output = transfer_child(
+        WorkerChild(cmd.spawn().context("start bounded PDF worker")?),
+        &input,
+        until,
+    )?;
+    match serde_json::from_slice::<Response>(&output).context("invalid PDF worker response")? {
+        Response::Ok { result } => Ok(result),
+        Response::Error { message } => bail!("{message}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WorkerChild(std::process::Child);
+#[cfg(target_os = "linux")]
+impl Drop for WorkerChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+// No user-supplied executable reaches this helper: production callers create
+// only the same agent's internal worker. Unit tests use a harmless local sleep.
+#[cfg(target_os = "linux")]
+fn transfer_child(
+    mut child: WorkerChild,
+    input: &[u8],
+    until: std::time::Instant,
+) -> Result<Vec<u8>> {
+    use std::{
+        os::fd::AsRawFd,
+        time::{Duration, Instant},
+    };
+    let mut writer = Some(child.0.stdin.take().context("PDF worker stdin")?);
+    let mut reader = child.0.stdout.take().context("PDF worker stdout")?;
+    // Drive both pipes nonblocking, so neither an input stall nor a full output
+    // pipe can bypass the wall deadline. The guard always kills/reaps on errors.
+    for fd in [writer.as_ref().unwrap().as_raw_fd(), reader.as_raw_fd()] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        ensure!(
+            flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+            "configure PDF worker pipes"
+        );
+    }
+    let mut sent = 0;
+    let mut output = Vec::new();
+    let mut eof = false;
+    let mut block = [0u8; 32 * 1024];
+    let mut status = None;
+    while Instant::now() < until {
+        if let Some(w) = writer.as_mut() {
+            match w.write(&input[sent..(sent + block.len()).min(input.len())]) {
+                Ok(n) => {
+                    sent += n;
+                    if sent == input.len() {
+                        writer = None;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                    writer = None;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !eof {
+            match reader.read(&mut block) {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    ensure!(output.len() + n <= MAX_OUTPUT, "PDF worker output limit");
+                    output.extend_from_slice(&block[..n]);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if status.is_none() {
+            status = child.0.try_wait()?;
+        }
+        if eof && status.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let status = status
+        .filter(|_| eof)
+        .context("PDF worker exceeded wall time limit")?;
+    ensure!(
+        status.success() && sent == input.len(),
+        "PDF worker terminated (invalid PDF or resource limit)"
+    );
+    Ok(output)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn stalled_child_has_wall_deadline_and_is_reaped() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let start = Instant::now();
+        let input = vec![0u8; MIB];
+        let result = transfer_child(
+            WorkerChild(child),
+            &input,
+            start + Duration::from_millis(150),
+        );
+        assert!(result.unwrap_err().to_string().contains("wall time limit"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run(_: Request) -> Result<Value> {
+    bail!("PDF worker isolation requires Linux in this preview")
+}
+
+pub fn read(bytes: &[u8], args: &Value) -> Result<Value> {
+    let mut result = run(Request::Read {
+        pdf: encode(bytes)?,
+        offset: args["offset"].as_i64().unwrap_or(0),
+        length: args["length"].as_u64().unwrap_or(1000),
+    })?;
+    // Keep the user path in the parent; only substitute the display header.
+    let summary = result["content"][0]["text"]
+        .as_str()
+        .context("missing PDF summary")?;
+    let suffix = summary
+        .strip_prefix("PDF file: URL")
+        .context("invalid PDF summary")?;
+    let path = args["path"].as_str().unwrap_or("URL");
+    ensure!(path.len() <= 8192, "PDF path display limit");
+    result["content"][0]["text"] = json!(format!("PDF file: {path}{suffix}"));
+    Ok(result)
+}
+
+pub fn metadata(bytes: &[u8]) -> Result<Value> {
+    run(Request::Metadata {
+        pdf: encode(bytes)?,
+    })
+}
+
+pub fn modify(
+    bytes: &[u8],
+    ops: &[Value],
+    read_source: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    ensure!(ops.len() <= 100, "too many PDF operations");
+    let mut total = bytes.len();
+    let mut operations = Vec::new();
+    let mut sources = Vec::new();
+    for op in ops {
+        match op["type"].as_str() {
+            Some("delete") => {
+                operations.push(json!({"type":"delete","pageIndexes":op["pageIndexes"]}))
+            }
+            Some("insert") => {
+                let md = op["markdown"].as_str();
+                let src = op["sourcePdfPath"].as_str();
+                ensure!(
+                    md.is_some() != src.is_some(),
+                    "insert requires exactly one markdown or sourcePdfPath"
+                );
+                let mut item = json!({"type":"insert","pageIndex":op["pageIndex"]});
+                if let Some(md) = md {
+                    ensure!(md.len() <= 100_000, "PDF markdown input limit");
+                    item["markdown"] = json!(md);
+                } else if let Some(src) = src {
+                    let data = read_source(src)?;
+                    total = total
+                        .checked_add(data.len())
+                        .context("PDF input size overflow")?;
+                    ensure!(total <= 4 * MIB, "total PDF input exceeds preview limit");
+                    item["sourcePdfPath"] = json!(sources.len().to_string());
+                    sources.push(encode(&data)?);
+                }
+                operations.push(item);
+            }
+            _ => bail!("unsupported PDF operation"),
+        }
+    }
+    let result = run(Request::Modify {
+        pdf: encode(bytes)?,
+        operations,
+        sources,
+    })?;
+    let bytes = decode(result.as_str().context("invalid PDF worker output")?)?;
+    ensure!(
+        bytes.starts_with(b"%PDF-"),
+        "invalid PDF worker output signature"
+    );
+    Ok(bytes)
+}

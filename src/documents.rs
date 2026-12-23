@@ -188,7 +188,7 @@ fn page_index(index: &Value, count: usize, allow_end: bool) -> Result<usize> {
     );
     Ok(normalized as usize)
 }
-pub fn modify_pdf(
+pub(crate) fn modify_pdf_local(
     bytes: &[u8],
     ops: &[Value],
     read_source: impl Fn(&str) -> Result<Vec<u8>>,
@@ -302,12 +302,12 @@ fn pdf_info(doc: &Document, count: usize) -> Value {
     }
     meta
 }
-pub fn pdf_metadata(bytes: &[u8]) -> Result<Value> {
+pub(crate) fn pdf_metadata_local(bytes: &[u8]) -> Result<Value> {
     let mut doc = checked_pdf(bytes)?;
     let (_, pages) = flatten_pages(&mut doc)?;
     Ok(pdf_info(&doc, pages.len()))
 }
-fn pdf_read(bytes: &[u8], a: &Value) -> Result<Value> {
+pub(crate) fn pdf_read_local(bytes: &[u8], a: &Value) -> Result<Value> {
     let mut doc = checked_pdf(bytes)?;
     let (_, pages) = flatten_pages(&mut doc)?;
     let (start, end) = bounds(
@@ -436,7 +436,7 @@ fn excel_read(bytes: &[u8], a: &Value) -> Result<Value> {
 pub fn read_special(ext: &str, bytes: &[u8], a: &Value) -> Result<Value> {
     ensure!(bytes.len() <= LIMIT, "file too large");
     match ext {
-        "pdf" => pdf_read(bytes, a),
+        "pdf" => crate::pdf_worker::read(bytes, a),
         "docx" => docx_read(bytes, a),
         "xlsx" | "xlsm" => crate::excel_read::read(bytes, a),
         "xls" => excel_read(bytes, a),

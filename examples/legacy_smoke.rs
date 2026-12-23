@@ -270,6 +270,36 @@ async fn main() -> Result<()> {
             && fs::read_to_string(allowed.join("created.txt"))? == "legacy write",
     )?;
     check(
+        "legacy PDF generation",
+        h.call(
+            "write_pdf",
+            json!({"deviceId":device,"path":"legacy.pdf","content":"legacy PDF"}),
+        )
+        .await?["isError"]
+            != true,
+    )?;
+    let pdf = h
+        .call("read_file", json!({"deviceId":device,"path":"legacy.pdf"}))
+        .await?;
+    check(
+        "legacy resource-limited PDF worker read",
+        pdf["content"][1]["text"] == "<!-- Page: 1 -->\nlegacy PDF",
+    )?;
+    check(
+        "legacy resource-limited PDF worker modifies pages",
+        h.call("write_pdf",json!({"deviceId":device,"path":"legacy.pdf","content":[{"type":"insert","pageIndex":1,"markdown":"inserted PDF"}]})).await?["isError"] != true,
+    )?;
+    let pdf = h
+        .call(
+            "read_file",
+            json!({"deviceId":device,"path":"legacy.pdf","offset":1}),
+        )
+        .await?;
+    check(
+        "legacy PDF worker read after page edit",
+        pdf["content"][1]["text"] == "<!-- Page: 2 -->\ninserted PDF",
+    )?;
+    check(
         "outside path denied",
         h.call(
             "read_file",

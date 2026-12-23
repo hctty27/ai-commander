@@ -220,7 +220,7 @@ impl Executor {
                     let ops = content
                         .as_array()
                         .context("PDF content must be string or operations")?;
-                    documents::modify_pdf(&self.raw_bytes(path)?, ops, |source| {
+                    crate::pdf_worker::modify(&self.raw_bytes(path)?, ops, |source| {
                         self.raw_bytes(source)
                     })?
                 };
@@ -633,7 +633,7 @@ impl Executor {
                     let (metadata, file_type) = if ext == "pdf" {
                         (
                             self.raw_bytes(path)
-                                .and_then(|b| documents::pdf_metadata(&b))
+                                .and_then(|b| crate::pdf_worker::metadata(&b))
                                 .unwrap_or_else(|_| json!({"isPdf":true})),
                             "binary",
                         )
