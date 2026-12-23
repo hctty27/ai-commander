@@ -240,7 +240,7 @@ fn format_response(mime: &str, body: &[u8], url: &Url) -> Result<Value> {
     match mime {
         "application/pdf" => {
             ensure!(body.starts_with(b"%PDF-"), "PDF signature mismatch");
-            documents::read_special("pdf", body, &json!({}))
+            documents::read_special("pdf", body, &json!({"path":url.path()}))
         }
         "image/png" => image_response("png", mime, body, url),
         "image/jpeg" => image_response("jpeg", mime, body, url),

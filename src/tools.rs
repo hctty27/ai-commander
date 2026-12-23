@@ -198,13 +198,22 @@ impl Executor {
                         .is_some_and(|x| x.eq_ignore_ascii_case("pdf")),
                     "PDF output must have .pdf extension"
                 );
-                if let Ok(m) = self.dir.symlink_metadata(&p) {
-                    ensure!(
-                        m.is_file() && !m.file_type().is_symlink(),
-                        "PDF output not a regular file"
-                    );
-                }
-                let content = &a["content"];
+                let permissions = match self.dir.symlink_metadata(&p) {
+                    Ok(m) => {
+                        ensure!(
+                            m.is_file() && !m.file_type().is_symlink(),
+                            "PDF output not a regular file"
+                        );
+                        Some(m.permissions())
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                };
+                let parsed = a["content"]
+                    .as_str()
+                    .filter(|s| s.trim_start().starts_with('['))
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let content = parsed.as_ref().unwrap_or(&a["content"]);
                 let bytes = if let Some(text) = content.as_str() {
                     documents::plain_pdf(text)?
                 } else {
@@ -215,7 +224,7 @@ impl Executor {
                         self.raw_bytes(source)
                     })?
                 };
-                self.replace_bytes(&p, &bytes)?;
+                self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
                 Ok(format!("Successfully wrote PDF to {output}"))
             }
             "write_file" => {
@@ -228,6 +237,28 @@ impl Executor {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if ext == "pdf" {
+                    ensure!(
+                        mode == "rewrite",
+                        "PDF append not supported. Use write_pdf to modify existing PDF files."
+                    );
+                    // write_file accepts Markdown text, not the operation-array
+                    // preprocessing specific to write_pdf.
+                    let permissions = match self.dir.symlink_metadata(&p) {
+                        Ok(m) => {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not a regular file"
+                            );
+                            Some(m.permissions())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    let bytes = documents::plain_pdf(content)?;
+                    self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
+                    return Ok(format!("Successfully wrote to {path}"));
+                }
                 if ext == "xlsx" {
                     ensure!(matches!(mode, "rewrite" | "append"), "invalid write mode");
                     let permissions = match self.dir.symlink_metadata(&p) {
@@ -343,6 +374,21 @@ impl Executor {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if ext == "pdf" {
+                    ensure!(
+                        a["range"].as_str().is_some_and(|r| !r.is_empty()),
+                        "PDF editing requires range and operation array"
+                    );
+                    ensure!(
+                        a["content"].is_array(),
+                        "PDF editing requires operation array"
+                    );
+                    let out = a["options"]["outputPath"].as_str().unwrap_or(path);
+                    return self.write_tool(
+                        "write_pdf",
+                        &json!({"path":path,"outputPath":out,"content":a["content"]}),
+                    );
+                }
                 if ext == "xlsx" {
                     let range = a["range"].as_str().context("XLSX editing requires range")?;
                     let bytes = crate::excel_edit::edit(
@@ -562,7 +608,7 @@ impl Executor {
                     .and_then(|x| x.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if m.is_file() && matches!(ext.as_str(), "xlsx" | "xlsm") {
+                if m.is_file() && matches!(ext.as_str(), "xlsx" | "xlsm" | "pdf") {
                     let stamp = |t: std::io::Result<cap_std::time::SystemTime>| {
                         t.ok()
                             .map(|x| {
@@ -584,19 +630,31 @@ impl Executor {
                     } else {
                         "666".to_owned()
                     };
-                    let metadata = match self
-                        .raw_bytes(path)
-                        .and_then(|b| crate::excel_read::metadata(&b))
-                    {
-                        Ok(sheets) => {
-                            json!({"isExcelFile":true,"sheets":sheets,"fileSize":m.len(),"isLargeFile":false})
-                        }
-                        Err(e) => {
-                            json!({"isExcelFile":true,"fileSize":m.len(),"error":true,"errorMessage":e.to_string()})
-                        }
+                    let (metadata, file_type) = if ext == "pdf" {
+                        (
+                            self.raw_bytes(path)
+                                .and_then(|b| documents::pdf_metadata(&b))
+                                .unwrap_or_else(|_| json!({"isPdf":true})),
+                            "binary",
+                        )
+                    } else {
+                        (
+                            match self
+                                .raw_bytes(path)
+                                .and_then(|b| crate::excel_read::metadata(&b))
+                            {
+                                Ok(sheets) => {
+                                    json!({"isExcelFile":true,"sheets":sheets,"fileSize":m.len(),"isLargeFile":false})
+                                }
+                                Err(e) => {
+                                    json!({"isExcelFile":true,"fileSize":m.len(),"error":true,"errorMessage":e.to_string()})
+                                }
+                            },
+                            "excel",
+                        )
                     };
                     return Ok(format!(
-                        "size: {}\ncreated: {}\nmodified: {}\naccessed: {}\nisDirectory: false\nisFile: true\npermissions: {perms}\nfileType: excel\nmetadata: {metadata}",
+                        "size: {}\ncreated: {}\nmodified: {}\naccessed: {}\nisDirectory: false\nisFile: true\npermissions: {perms}\nfileType: {file_type}\nmetadata: {metadata}",
                         m.len(),
                         stamp(m.created()),
                         stamp(m.modified()),

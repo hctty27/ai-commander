@@ -253,20 +253,62 @@ try:
     check('record local support outcome',not call('report_remote_support_outcome',{'support_case_id':sc,'outcome':'resolved','resolution':'Synthetic test confirmed device connectivity','attempted_article_ids':['device-offline']}).get('isError'))
     pdftext='\n'.join(['first page']*47+['second page'])
     check('write basic PDF through MCP',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','content':pdftext}).get('isError'))
-    pdfr=call('read_file',{'deviceId':device,'path':'preview.pdf','offset':1,'length':1});check('PDF read extracts page text',not pdfr.get('isError') and 'second page' in pdfr['content'][0]['text'])
+    pdfr=call('read_file',{'deviceId':device,'path':'preview.pdf','offset':1,'length':1});check('PDF read extracts page text',not pdfr.get('isError') and any('second page' in x.get('text','') for x in pdfr['content']))
     if positive_url_fixture:
         url_pdf=(root/'preview.pdf').read_bytes()
         before=len(url_seen)
         ans=urlcall(fixture_base+'/fixture.pdf')
-        check('URL PDF parsed from fetched bytes without second fetch',not ans.get('isError') and 'first page' in ans['content'][0]['text'] and len(url_seen)==before+1)
+        check('URL PDF parsed from fetched bytes without second fetch',not ans.get('isError') and any('first page' in x.get('text','') for x in ans['content']) and len(url_seen)==before+1)
 
-    check('PDF page deletion writes separate output',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','outputPath':'trimmed.pdf','content':[{'type':'delete','pageIndex':0}]}).get('isError'))
-    text=call('read_file',{'deviceId':device,'path':'trimmed.pdf'})['content'][0]['text'];check('PDF deletion preserved remaining content','second page' in text and 'first page' not in text)
-    check('PDF cannot delete all pages',call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','content':[{'type':'delete','pageIndex':0}]}).get('isError') is True)
+    check('PDF page deletion writes separate output',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','outputPath':'trimmed.pdf','content':[{'type':'delete','pageIndexes':[0]}]}).get('isError'))
+    text='\n'.join(x.get('text','') for x in call('read_file',{'deviceId':device,'path':'trimmed.pdf'})['content']);check('PDF deletion preserved remaining content','second page' in text and 'first page' not in text)
+    check('PDF cannot delete all pages',call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','content':[{'type':'delete','pageIndexes':[0]}]}).get('isError') is True)
     check('insert generated PDF page into existing document',not call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'inserted.pdf','content':[{'type':'insert','pageIndex':0,'markdown':'inserted page'}]}).get('isError'))
-    ins=call('read_file',{'deviceId':device,'path':'inserted.pdf','length':1});check('inserted PDF page text is in expected order','inserted page' in ins['content'][0]['text'])
+    ins=call('read_file',{'deviceId':device,'path':'inserted.pdf','length':1});check('inserted PDF page text is in expected order',any('inserted page' in x.get('text','') for x in ins['content']))
     check('import existing PDF page',not call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'imported.pdf','content':[{'type':'insert','pageIndex':0,'sourcePdfPath':'trimmed.pdf'}]}).get('isError'))
     check('PDF import source cannot escape allowed directory',call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'escaped.pdf','content':[{'type':'insert','pageIndex':0,'sourcePdfPath':'../outside.txt'}]}).get('isError') is True)
+
+    # Actual upstream pdf-lib + PdfFileHandler reference: nested page tree, inherited media/crop/rotation/resources.
+    pdf_fixture=json.loads((pathlib.Path(__file__).parent/'pdf_page_fixture.json').read_text())
+    main_pdf=root/'nested.pdf';source_pdf=root/'source.pdf'
+    main_pdf.write_bytes(base64.b64decode(pdf_fixture['main']));source_pdf.write_bytes(base64.b64decode(pdf_fixture['source']))
+    original_pdf=main_pdf.read_bytes()
+    def pdf_pages(file,extra=None):
+        r=call('read_file',{'deviceId':device,'path':file,**(extra or {})})
+        assert not r.get('isError'),r
+        return r['content'][0]['text'],[x['text'].split(' -->\n',1)[1].strip() for x in r['content'][1:] if x['type']=='text']
+    summary,pages=pdf_pages('nested.pdf')
+    check('nested PDF reads inherited fonts/page text and original metadata',pages==pdf_fixture['original']['pages'] and summary=='PDF file: nested.pdf, Author: Test Author, Title: Destination (3 pages) \n')
+    check('PDF negative offset ignores length',pdf_pages('nested.pdf',{'offset':-2,'length':1})[1]==pdf_fixture['original']['pages'][-2:])
+    check('PDF length zero is metadata only',pdf_pages('nested.pdf',{'length':0})[1]==[])
+    check('PDF offset past end is metadata only',pdf_pages('nested.pdf',{'offset':99})[1]==[])
+    info=call('get_file_info',{'deviceId':device,'path':'nested.pdf'})['content'][0]['text']
+    check('PDF get_file_info includes author title page count',json.loads(info.split('metadata: ',1)[1])=={'isPdf':True,'title':'Destination','author':'Test Author','totalPages':3})
+    for i,c in enumerate(pdf_fixture['cases']):
+        out=f'pdf-case-{i}.pdf'
+        ops=c['ops'] if i!=1 else json.dumps(c['ops'])
+        r=call('write_pdf',{'deviceId':device,'path':'nested.pdf','outputPath':out,'content':ops})
+        check(f'PDF upstream nested operation {i+1} succeeds',not r.get('isError'))
+        sm,pg=pdf_pages(out)
+        check(f'PDF upstream nested operation {i+1} retains text/order and metadata',pg==c['expected']['pages'] and f"({len(pg)} pages)" in sm and 'Title: Destination' in sm and 'Author: Test Author' in sm)
+        if os.environ.get('AIC_PDF_REFERENCE_OUTPUT'):
+            pathlib.Path(os.environ['AIC_PDF_REFERENCE_OUTPUT'],out).write_bytes((root/out).read_bytes())
+    check('PDF separate writes leave original exact bytes',main_pdf.read_bytes()==original_pdf)
+    for ops in [[{'type':'delete','pageIndexes':[0,99]}],[{'type':'delete','pageIndexes':[-4]}],[{'type':'insert','pageIndex':-4,'sourcePdfPath':'source.pdf'}],[{'type':'delete','pageIndexes':[0]},{'type':'insert','pageIndex':9,'sourcePdfPath':'source.pdf'}]]:
+        check('invalid PDF operation refuses entire write',call('write_pdf',{'deviceId':device,'path':'nested.pdf','content':ops}).get('isError') is True and main_pdf.read_bytes()==original_pdf)
+    broken=root/'bad-tree.pdf'
+    broken.write_bytes(original_pdf.replace(b'/Count 3',b'/Count 4',1))
+    check('PDF rejects inconsistent nested page count without writing output',call('write_pdf',{'deviceId':device,'path':'bad-tree.pdf','outputPath':'bad-output.pdf','content':[{'type':'delete','pageIndexes':[0]}]}).get('isError') is True and not (root/'bad-output.pdf').exists())
+    # Same-length edit preserves xref offsets, but introduces a repeated page.
+    broken.write_bytes(original_pdf.replace(b'5 0 R 7 0 R 9 0 R',b'5 0 R 5 0 R 9 0 R',1))
+    check('PDF rejects repeated page references',call('read_file',{'deviceId':device,'path':'bad-tree.pdf'}).get('isError') is True)
+    check('PDF edit_block page operations use separate output',not call('edit_block',{'deviceId':device,'file_path':'nested.pdf','range':'pages','content':[{'type':'delete','pageIndexes':[1]}],'options':{'outputPath':'range.pdf'}}).get('isError') and pdf_pages('range.pdf')[1]==['Alpha','Gamma'] and main_pdf.read_bytes()==original_pdf)
+    check('PDF edit_block rejects out-of-root destination',call('edit_block',{'deviceId':device,'file_path':'nested.pdf','range':'pages','content':[{'type':'delete','pageIndexes':[1]}],'options':{'outputPath':'../escape.pdf'}}).get('isError') is True)
+    check('PDF write_file rewrite creates readable PDF',not call('write_file',{'deviceId':device,'path':'written.pdf','content':'PDF write_file text'}).get('isError') and pdf_pages('written.pdf')[1]==['PDF write_file text'])
+    original_written=(root/'written.pdf').read_bytes()
+    check('PDF write_file append refuses without corruption',call('write_file',{'deviceId':device,'path':'written.pdf','content':'extra','mode':'append'}).get('isError') is True and (root/'written.pdf').read_bytes()==original_written)
+    main_pdf.chmod(0o640)
+    check('PDF successful in-place edit retains permissions',not call('write_pdf',{'deviceId':device,'path':'nested.pdf','content':[{'type':'delete','pageIndexes':[0]}]}).get('isError') and main_pdf.stat().st_mode&0o777==0o640)
 
     with zipfile.ZipFile(root/'test.docx','w') as z:z.writestr('word/document.xml','<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>DOCX fixture</w:t></w:r></w:p></w:body></w:document>')
     check('DOCX text read','DOCX fixture' in call('read_file',{'deviceId':device,'path':'test.docx'})['content'][0]['text'])

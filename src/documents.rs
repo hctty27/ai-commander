@@ -62,70 +62,159 @@ pub fn plain_pdf(text: &str) -> Result<Vec<u8>> {
     doc.save_to(&mut bytes)?;
     Ok(bytes)
 }
-fn flat_pages(doc: &Document) -> Result<(lopdf::ObjectId, Vec<Object>)> {
-    let root = doc.catalog()?.get(b"Pages")?.as_reference()?;
-    let d = doc.get_dictionary(root)?;
-    let kids = d.get(b"Kids")?.as_array()?.clone();
-    ensure!(
-        kids.len() == doc.get_pages().len()
-            && kids.iter().all(|o| o
-                .as_reference()
-                .ok()
-                .and_then(|id| doc.get_dictionary(id).ok())
-                .and_then(|x| x.get(b"Type").ok())
-                .and_then(|t| t.as_name().ok())
-                == Some(b"Page")),
-        "preview insertion supports flat page trees only"
-    );
-    Ok((root, kids))
-}
-fn insert_pdf(doc: &mut Document, source: &[u8], idx: usize) -> Result<()> {
-    let (main_root, mut kids) = flat_pages(doc)?;
-    ensure!(idx <= kids.len(), "PDF insert index out of bounds");
-    let mut src = Document::load_mem(source)?;
-    ensure!(!src.is_encrypted(), "encrypted source PDFs unsupported");
-    src.renumber_objects_with(doc.max_id + 1);
-    let (src_root, src_kids) = flat_pages(&src)?;
-    let inherit = src.get_dictionary(src_root)?.clone();
-    for r in &src_kids {
-        let d = src.get_dictionary_mut(r.as_reference()?)?;
-        for key in [b"Resources".as_slice(), b"MediaBox", b"CropBox", b"Rotate"] {
-            if d.get(key).is_err() {
-                if let Ok(v) = inherit.get(key) {
-                    d.set(key, v.clone());
-                }
+// Materialize inherited attributes before moving leaves. Never let an
+// imported page acquire a different destination's font, crop or rotation.
+const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+const MAX_PAGES: usize = 100;
+fn flatten_pages(doc: &mut Document) -> Result<(lopdf::ObjectId, Vec<Object>)> {
+    use lopdf::{Dictionary, ObjectId};
+    fn walk(
+        doc: &Document,
+        id: ObjectId,
+        parent: Option<ObjectId>,
+        depth: usize,
+        inherit: &Dictionary,
+        seen: &mut std::collections::HashSet<ObjectId>,
+        leaves: &mut Vec<(ObjectId, Dictionary)>,
+    ) -> Result<()> {
+        ensure!(
+            depth <= 32 && seen.len() < 1000 && seen.insert(id),
+            "invalid or excessive PDF page tree"
+        );
+        let d = doc.get_dictionary(id)?;
+        if let Some(parent) = parent {
+            ensure!(
+                d.get(b"Parent")?.as_reference()? == parent,
+                "inconsistent PDF page parent"
+            );
+        }
+        let mut attrs = inherit.clone();
+        for k in INHERITED {
+            if let Ok(v) = d.get(k) {
+                attrs.set(k, v.clone());
             }
         }
-        d.set("Parent", main_root);
+        match d.get(b"Type")?.as_name()? {
+            b"Pages" => {
+                let kids = doc.dereference(d.get(b"Kids")?)?.1.as_array()?;
+                let before = leaves.len();
+                for kid in kids {
+                    walk(
+                        doc,
+                        kid.as_reference()?,
+                        Some(id),
+                        depth + 1,
+                        &attrs,
+                        seen,
+                        leaves,
+                    )?;
+                }
+                ensure!(
+                    d.get(b"Count")?.as_i64()? == (leaves.len() - before) as i64,
+                    "inconsistent PDF page count"
+                );
+            }
+            b"Page" => {
+                ensure!(leaves.len() < MAX_PAGES, "PDF preview page limit");
+                ensure!(attrs.get(b"MediaBox").is_ok(), "PDF page missing MediaBox");
+                if attrs.get(b"CropBox").is_err() {
+                    attrs.set("CropBox", attrs.get(b"MediaBox")?.clone());
+                }
+                if attrs.get(b"Resources").is_err() {
+                    attrs.set("Resources", Dictionary::new());
+                }
+                if attrs.get(b"Rotate").is_err() {
+                    attrs.set("Rotate", 0);
+                }
+                leaves.push((id, attrs));
+            }
+            _ => bail!("invalid PDF page tree node"),
+        }
+        Ok(())
     }
-    doc.max_id = doc.max_id.max(src.max_id);
-    doc.objects.extend(src.objects);
-    kids.splice(idx..idx, src_kids);
-    let root = doc.get_dictionary_mut(main_root)?;
-    root.set("Count", kids.len() as i64);
-    root.set("Kids", kids);
+    let root = doc.catalog()?.get(b"Pages")?.as_reference()?;
+    let mut leaves = vec![];
+    walk(
+        doc,
+        root,
+        None,
+        0,
+        &Dictionary::new(),
+        &mut Default::default(),
+        &mut leaves,
+    )?;
+    ensure!(!leaves.is_empty(), "PDF contains no pages");
+    let mut kids = vec![];
+    for (id, attrs) in leaves {
+        let d = doc.get_dictionary_mut(id)?;
+        for k in INHERITED {
+            d.set(k, attrs.get(k)?.clone());
+        }
+        d.set("Parent", root);
+        kids.push(Object::Reference(id));
+    }
+    set_pages(doc, root, &kids)?;
+    Ok((root, kids))
+}
+fn set_pages(doc: &mut Document, root: lopdf::ObjectId, kids: &[Object]) -> Result<()> {
+    ensure!(kids.len() <= MAX_PAGES, "PDF preview page limit");
+    let d = doc.get_dictionary_mut(root)?;
+    d.set("Count", kids.len() as i64);
+    d.set("Kids", kids.to_vec());
     Ok(())
+}
+fn checked_pdf(bytes: &[u8]) -> Result<Document> {
+    ensure!(bytes.len() <= LIMIT, "PDF exceeds preview size limit");
+    let doc = Document::load_mem(bytes)?;
+    ensure!(!doc.is_encrypted(), "encrypted PDF unsupported");
+    ensure!(
+        doc.objects.len() <= 10_000 && doc.max_id < 1_000_000,
+        "PDF object limit"
+    );
+    Ok(doc)
+}
+fn page_index(index: &Value, count: usize, allow_end: bool) -> Result<usize> {
+    let index = index.as_i64().context("integer page index required")?;
+    let normalized = if index < 0 {
+        (count as i64)
+            .checked_add(index)
+            .context("invalid page index")?
+    } else {
+        index
+    };
+    ensure!(
+        normalized >= 0 && (normalized < count as i64 || allow_end && normalized == count as i64),
+        "invalid page index"
+    );
+    Ok(normalized as usize)
 }
 pub fn modify_pdf(
     bytes: &[u8],
     ops: &[Value],
     read_source: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    let mut doc = Document::load_mem(bytes)?;
-    ensure!(!doc.is_encrypted(), "encrypted PDF unsupported");
+    let mut doc = checked_pdf(bytes)?;
     ensure!(ops.len() <= 100, "too many PDF operations");
+    let (root, mut kids) = flatten_pages(&mut doc)?;
+    let mut total_input = bytes.len();
     for op in ops {
-        let idx = op["pageIndex"].as_u64().context("pageIndex required")?;
-        let count = doc.get_pages().len();
         match op["type"].as_str() {
             Some("delete") => {
-                ensure!(
-                    count > 1 && idx < count as u64,
-                    "page index out of bounds or cannot delete all pages"
-                );
-                doc.delete_pages(&[(idx + 1) as u32]);
+                let indices = op["pageIndexes"]
+                    .as_array()
+                    .context("pageIndexes array required")?;
+                ensure!(indices.len() <= MAX_PAGES, "too many page indices");
+                let mut idx = std::collections::BTreeSet::new();
+                for i in indices {
+                    idx.insert(page_index(i, kids.len(), false)?);
+                }
+                ensure!(idx.len() < kids.len(), "cannot delete all pages");
+                for i in idx.into_iter().rev() {
+                    kids.remove(i);
+                }
             }
             Some("insert") => {
+                let idx = page_index(&op["pageIndex"], kids.len(), true)?;
                 let md = op["markdown"].as_str();
                 let src = op["sourcePdfPath"].as_str();
                 ensure!(
@@ -137,10 +226,41 @@ pub fn modify_pdf(
                 } else {
                     read_source(src.unwrap())?
                 };
-                insert_pdf(&mut doc, &imported, idx as usize)?;
+                total_input = total_input
+                    .checked_add(imported.len())
+                    .context("PDF size overflow")?;
+                ensure!(
+                    total_input <= 4 * LIMIT,
+                    "total PDF input exceeds preview limit"
+                );
+                let mut src = checked_pdf(&imported)?;
+                // Validate before renumbering, which itself traverses the page tree.
+                flatten_pages(&mut src)?;
+                src.renumber_objects_with(
+                    doc.max_id
+                        .checked_add(1)
+                        .context("PDF object number overflow")?,
+                );
+                let (_, src_kids) = flatten_pages(&mut src)?;
+                ensure!(
+                    kids.len() + src_kids.len() <= MAX_PAGES,
+                    "PDF preview page limit"
+                );
+                for r in &src_kids {
+                    src.get_dictionary_mut(r.as_reference()?)?
+                        .set("Parent", root);
+                }
+                ensure!(
+                    doc.objects.len() + src.objects.len() <= 20_000,
+                    "total PDF object limit"
+                );
+                doc.max_id = doc.max_id.max(src.max_id);
+                doc.objects.extend(src.objects);
+                kids.splice(idx..idx, src_kids);
             }
             _ => bail!("unsupported PDF operation"),
         }
+        set_pages(&mut doc, root, &kids)?;
     }
     doc.prune_objects();
     let mut out = vec![];
@@ -164,30 +284,56 @@ fn bounds(len: usize, off: i64, take: u64) -> (usize, usize) {
     };
     (start, end)
 }
+fn pdf_info(doc: &Document, count: usize) -> Value {
+    let info = doc
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|v| doc.dereference(v).ok())
+        .and_then(|(_, v)| v.as_dict().ok());
+    let mut meta = json!({"isPdf":true,"totalPages":count});
+    for (key, name) in [(b"Author".as_slice(), "author"), (b"Title", "title")] {
+        if let Some(value) = info
+            .and_then(|d| d.get(key).ok())
+            .and_then(|v| lopdf::decode_text_string(v).ok())
+        {
+            meta[name] = json!(value);
+        }
+    }
+    meta
+}
+pub fn pdf_metadata(bytes: &[u8]) -> Result<Value> {
+    let mut doc = checked_pdf(bytes)?;
+    let (_, pages) = flatten_pages(&mut doc)?;
+    Ok(pdf_info(&doc, pages.len()))
+}
 fn pdf_read(bytes: &[u8], a: &Value) -> Result<Value> {
-    let doc = Document::load_mem(bytes)?;
-    ensure!(
-        !doc.is_encrypted(),
-        "encrypted PDF is unsupported in preview"
-    );
-    let pages = doc.get_pages();
-    ensure!(pages.len() <= 100, "PDF preview page limit");
+    let mut doc = checked_pdf(bytes)?;
+    let (_, pages) = flatten_pages(&mut doc)?;
     let (start, end) = bounds(
         pages.len(),
         a["offset"].as_i64().unwrap_or(0),
         a["length"].as_u64().unwrap_or(1000),
     );
-    let mut text = String::new();
-    for i in start..end {
-        let p = pages.keys().nth(i).copied().context("page unavailable")?;
-        let t = doc.extract_text(&[p])?;
-        text.push_str(&format!("<!-- Page: {p} -->\n{t}\n"));
-        ensure!(
-            text.len() <= LIMIT,
-            "extracted PDF exceeds preview text limit"
-        );
+    let meta = pdf_info(&doc, pages.len());
+    let mut summary = format!("PDF file: {}", a["path"].as_str().unwrap_or("URL"));
+    for (key, label) in [("author", "Author"), ("title", "Title")] {
+        if let Some(v) = meta[key].as_str().filter(|v| !v.is_empty()) {
+            summary.push_str(&format!(", {label}: {v}"));
+        }
     }
-    Ok(ok(text))
+    summary.push_str(&format!(" ({} pages) \n", pages.len()));
+    let mut content = vec![json!({"type":"text","text":summary})];
+    let mut total = summary.len();
+    for i in start..end {
+        let p = (i + 1) as u32;
+        let t = doc.extract_text(&[p])?;
+        let text = format!("<!-- Page: {p} -->\n{}", t.trim_end_matches('\n'));
+        total += text.len();
+        ensure!(total <= 700_000, "extracted PDF exceeds preview text limit");
+        content.push(json!({"type":"text","text":text}));
+    }
+    Ok(json!({"content":content}))
 }
 fn docx_read(bytes: &[u8], a: &Value) -> Result<Value> {
     let offset = a["offset"].as_i64().unwrap_or(0);
