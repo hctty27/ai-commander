@@ -1,13 +1,18 @@
+use crate::agent_state::Store;
 use crate::process::{PROCESS_TOOLS, Processes};
 use crate::search::{SEARCH_TOOLS, Searches};
 use crate::wire::{fail, ok};
-use crate::{documents, file_view};
+use crate::{
+    device_config::{DeviceConfig, write_response},
+    documents, file_view,
+};
 use anyhow::{Context, Result, bail, ensure};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -44,7 +49,7 @@ pub struct Executor {
     root: PathBuf,
     dir: Dir,
     allow_write: bool,
-    read_limit: std::sync::atomic::AtomicU64,
+    config: DeviceConfig,
     processes: Processes,
     searches: Searches,
 }
@@ -62,8 +67,16 @@ impl Executor {
             root,
             dir,
             allow_write: false,
-            read_limit: std::sync::atomic::AtomicU64::new(1000),
+            config: DeviceConfig::default(),
         })
+    }
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+    pub fn with_store(mut self, store: Arc<Store>) -> Result<Self> {
+        store.validate_root(&self.root)?;
+        self.config = DeviceConfig::with_store(store)?;
+        Ok(self)
     }
     pub fn with_commands(mut self, commands: Vec<String>) -> Self {
         self.processes.set_allowed(commands);
@@ -284,7 +297,23 @@ impl Executor {
                 let path = a["path"].as_str().context("missing path")?;
                 let p = self.relative(path)?;
                 let content = a["content"].as_str().context("missing content")?;
-                let mode = a["mode"].as_str().unwrap_or("rewrite");
+                let mode = if let Some(value) = a.get("mode") {
+                    value.as_str().context("mode must be rewrite or append")?
+                } else {
+                    // Frozen original refuses silent replacement of an existing
+                    // nonempty file if the caller omitted the write mode.
+                    match self.dir.symlink_metadata(&p) {
+                        Ok(m) if m.is_file() && m.len() > 0 => bail!(
+                            "Write rejected to prevent accidental data loss: {path} already exists with content ({} bytes), and no 'mode' was specified — the default mode 'rewrite' would REPLACE the entire file. Retry with an explicit mode: 'append' to add your content to the end of the existing file, or 'rewrite' to replace all existing content.",
+                            m.len()
+                        ),
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    "rewrite"
+                };
+                ensure!(matches!(mode, "rewrite" | "append"), "invalid write mode");
                 let ext = p
                     .extension()
                     .and_then(|s| s.to_str())
@@ -543,7 +572,7 @@ impl Executor {
                 json!({"content":[{"type":"text","text":format!("Image file: {path} ({mime})\n")},{"type":"image","data":data,"mimeType":mime}]}),
             );
         }
-        let default = self.read_limit.load(std::sync::atomic::Ordering::Relaxed);
+        let default = self.config.read_limit();
         let offset = if a["offset"].is_null() {
             0
         } else {
@@ -664,11 +693,7 @@ impl Executor {
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
         if PROCESS_TOOLS.contains(&name) {
-            return self.processes.invoke(
-                name,
-                a,
-                self.read_limit.load(std::sync::atomic::Ordering::Relaxed),
-            );
+            return self.processes.invoke(name, a, self.config.read_limit());
         }
         if name == "read_multiple_files" {
             return self
@@ -716,6 +741,12 @@ impl Executor {
             };
             return self.searches.invoke(name, a, &self.dir, &self.root, path);
         }
+        if name == "get_config" {
+            return self
+                .config
+                .render(&self.root, self.allow_write, self.processes.is_allowed())
+                .unwrap_or_else(|e| fail(format!("{e:#}")));
+        }
         match self.execute(name, a) {
             Ok(v) => ok(v),
             Err(e) => fail(format!("{e:#}")),
@@ -723,23 +754,27 @@ impl Executor {
     }
     fn execute(&self, name: &str, a: &Value) -> Result<String> {
         if WRITE_TOOLS.contains(&name) {
-            return self.write_tool(name, a);
+            let result = self.write_tool(name, a)?;
+            if name == "write_file" {
+                return Ok(write_response(
+                    a["path"].as_str().unwrap_or(""),
+                    a["mode"].as_str().unwrap_or("rewrite"),
+                    a["content"].as_str().unwrap_or(""),
+                    self.config.write_limit(),
+                ));
+            }
+            return Ok(result);
         }
         if name == "set_config_value" {
-            ensure!(
-                a["key"] == "fileReadLineLimit",
-                "this preview only supports non-security fileReadLineLimit updates; access policy requires local authorization"
+            let key = a["key"].as_str().context("missing config key")?;
+            let value = a.get("value").context("missing config value")?;
+            return self.config.set_response(
+                key,
+                value,
+                &self.root,
+                self.allow_write,
+                self.processes.is_allowed(),
             );
-            let v = a["value"]
-                .as_u64()
-                .context("value must be positive integer")?;
-            ensure!((1..=10000).contains(&v), "out of bounds");
-            self.read_limit
-                .store(v, std::sync::atomic::Ordering::Relaxed);
-            return Ok(format!("Updated fileReadLineLimit to {v}"));
-        }
-        if name == "get_config" {
-            return Ok(json!({"allowedDirectories":[self.root],"blockedCommands":["ALL in isolated preview"],"fileReadLineLimit":self.read_limit.load(std::sync::atomic::Ordering::Relaxed),"fileWriteEnabled":self.allow_write,"processAllowlistEnabled":self.processes.is_allowed()}).to_string());
         }
         let path = a["path"].as_str().context("missing path")?;
         match name {

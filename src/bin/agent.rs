@@ -8,11 +8,62 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
+const USAGE: &str = "Usage: agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME [--state-dir PRIVATE_DIR] [--allow-write] [--allow-command EXACT_COMMAND]...
+Defaults to read-only and no commands; state must be outside the authorized root.";
+#[derive(Debug, Default)]
+struct LocalOptions {
+    state: Option<PathBuf>,
+    allow_write: bool,
+    commands: Vec<String>,
+}
+impl LocalOptions {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "--allow-write" => {
+                    ensure!(!options.allow_write, "duplicate --allow-write");
+                    options.allow_write = true;
+                }
+                "--allow-command" => {
+                    let value = args
+                        .next()
+                        .context("--allow-command requires an exact command")?;
+                    ensure!(
+                        !value.is_empty() && value.len() <= 8192 && !value.contains('\0'),
+                        "invalid exact command"
+                    );
+                    ensure!(
+                        options.commands.len() < 128,
+                        "at most 128 locally approved commands"
+                    );
+                    options.commands.push(value.to_owned());
+                }
+                "--state-dir" => {
+                    ensure!(options.state.is_none(), "duplicate --state-dir");
+                    let v = args.next().context("--state-dir requires a path")?;
+                    ensure!(
+                        !v.is_empty() && !v.starts_with("--"),
+                        "invalid private state directory"
+                    );
+                    options.state = Some(PathBuf::from(v));
+                }
+                _ => anyhow::bail!("unknown option {flag}"),
+            }
+        }
+        Ok(options)
+    }
+}
 fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some(ai_commander::pdf_worker::MODE) {
         ensure!(
@@ -20,6 +71,10 @@ fn main() -> Result<()> {
             "invalid internal worker arguments"
         );
         return ai_commander::pdf_worker::entry();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--help") {
+        println!("{USAGE}");
+        return Ok(());
     }
     run()
 }
@@ -48,15 +103,26 @@ async fn run() -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "run test agent as a dedicated non-root user"
     );
-    let root = Executor::new(Path::new(args.get(2).context("missing test root")?))?
-        .with_write(args.iter().skip(4).any(|s| s == "--allow-write"));
-    let commands = args
-        .windows(2)
-        .filter(|a| a[0] == "--allow-command")
-        .map(|a| a[1].clone())
-        .collect();
-    let root = root.with_commands(commands);
+    let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
+    let root = Executor::new(Path::new(args.get(2).context("missing authorized root")?))?
+        .with_write(options.allow_write)
+        .with_commands(options.commands);
     let name = args.get(3).context("missing device name")?;
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
+        "invalid device name"
+    );
+    let store = options
+        .state
+        .as_ref()
+        .map(|p| Store::open_for_root(p, root.root_path()))
+        .transpose()?
+        .map(Arc::new);
+    let root = if let Some(store) = &store {
+        root.with_store(Arc::clone(store))?
+    } else {
+        root
+    };
     let http = ai_commander::tls::http_builder(
         reqwest::Client::builder()
             .no_proxy()
@@ -64,12 +130,7 @@ async fn run() -> Result<()> {
             .timeout(Duration::from_secs(5)),
     )?
     .build()?;
-    let store = args
-        .windows(2)
-        .find(|a| a[0] == "--state-dir")
-        .map(|a| Store::open(Path::new(&a[1])))
-        .transpose()?;
-    let mut history = History::open(store.as_ref().map(Store::history_file))?;
+    let mut history = History::open(store.as_ref().map(|s| s.history_file()))?;
     let previous = store
         .as_ref()
         .map(|s| s.load(base.as_str()))
@@ -180,4 +241,31 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod local_options_tests {
+    use super::*;
+    #[test]
+    fn consumes_command_as_value_and_does_not_reinterpret_flag() {
+        let args = ["--allow-command", "--allow-write"].map(String::from);
+        let p = LocalOptions::parse(&args).unwrap();
+        assert!(!p.allow_write);
+        assert_eq!(p.commands, vec!["--allow-write"]);
+    }
+    #[test]
+    fn rejects_duplicate_and_missing_or_unknown_options() {
+        for args in [
+            vec!["--allow-write", "--allow-write"],
+            vec!["--state-dir"],
+            vec!["--allow-command"],
+            vec!["--bogus"],
+            vec!["--state-dir", "--allow-write"],
+        ] {
+            assert!(
+                LocalOptions::parse(&args.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+    }
 }

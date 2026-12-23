@@ -133,6 +133,19 @@ try:
     wait_cmd="sleep 3; printf 'later\\n'"
     prompt_cmd="printf '>>> '; IFS= read -r v; printf 'answer:%s\\n>>> ' \"$v\"; IFS= read -r v"
     ring_cmd="i=0; while [ \"$i\" -lt 34000 ]; do printf 'line-%05d\\n' \"$i\"; i=$((i+1)); done; printf 'TAIL-MARK\\n'"
+    # Reject invalid local startup before any device pairing/credential access.
+    overlap=root/'inside-state'
+    refused=subprocess.run([str(BIN/'agent'),base,str(root),'overlap','--state-dir',str(overlap)],capture_output=True,text=True,timeout=5)
+    check('agent refuses state directory inside authorized root before creating it',refused.returncode!=0 and 'must not overlap' in refused.stderr and not overlap.exists())
+    denied=subprocess.run([str(BIN/'agent'),base,str(root),'unknown-option','--unsupported'],capture_output=True,text=True,timeout=5)
+    check('local agent refuses unknown option before pairing',denied.returncode!=0 and 'unknown option' in denied.stderr and 'Pairing code' not in denied.stdout)
+    badstate=pathlib.Path(td)/'bad-state';badstate.mkdir(mode=0o700)
+    badprefs=badstate/'preferences.json';badprefs.write_text('{"fileReadLineLimit":1000,"fileWriteLineLimit":50,"allowedDirectories":["/"]}');badprefs.chmod(0o600)
+    rejected=subprocess.run([str(BIN/'agent'),base,str(root),'bad-config','--state-dir',str(badstate)],capture_output=True,text=True,timeout=5)
+    check('preference file rejects unexpected security key before pairing',rejected.returncode!=0 and 'invalid device preference file' in rejected.stderr and 'Pairing code' not in rejected.stdout)
+    badprefs.unlink();os.mkfifo(badprefs,0o600)
+    rejected=subprocess.run([str(BIN/'agent'),base,str(root),'fifo-config','--state-dir',str(badstate)],capture_output=True,text=True,timeout=5)
+    check('preference FIFO fails closed without blocking or pairing',rejected.returncode!=0 and 'private and owned' in rejected.stderr and 'Pairing code' not in rejected.stdout)
     agent_args=[str(BIN/'agent'),base,str(root),'synthetic-agent','--allow-write','--state-dir',statepath]
     for command in [approved_cmd,slow_cmd,lines_cmd,open_cmd,utf8_cmd,wait_cmd,prompt_cmd,ring_cmd,'cat','sleep 4']:
         agent_args += ['--allow-command',command]
@@ -194,6 +207,8 @@ try:
     check('wrong/offline device rejected',call('read_file',{**a,'deviceId':unconnected['device_id']}).get('isError') is True)
     check('create directory via MCP',not call('create_directory',{'deviceId':device,'path':'sub'}).get('isError'))
     check('write file via MCP',not call('write_file',{'deviceId':device,'path':'sub/new.txt','content':'hello'}).get('isError'))
+    omitted=call('write_file',{'deviceId':device,'path':'sub/new.txt','content':'do not overwrite'})
+    check('omitted write mode refuses existing content without mutation',omitted.get('isError') is True and 'prevent accidental data loss' in omitted['content'][0]['text'] and (root/'sub/new.txt').read_text()=='hello')
     check('append via MCP',not call('write_file',{'deviceId':device,'path':'sub/new.txt','content':' world','mode':'append'}).get('isError'))
     check('exact edit via MCP',not call('edit_block',{'deviceId':device,'file_path':'sub/new.txt','old_string':'world','new_string':'Rust'}).get('isError'))
     check('mismatched edit refused',call('edit_block',{'deviceId':device,'file_path':'sub/new.txt','old_string':'hello','new_string':'bad','expected_replacements':2}).get('isError') is True)
@@ -247,6 +262,33 @@ try:
     check('repeat result query returns same execution without rerun',call('get_tool_result',{'call_id':callid})['structuredContent']['result']==status['result'])
     check('system process list shows own agent process',f'PID: {agent.pid},' in call('list_processes',{'deviceId':device})['content'][0]['text'])
     check('cannot kill unowned agent PID',call('kill_process',{'deviceId':device,'pid':agent.pid}).get('isError') is True)
+    cfg=call('get_config',{'deviceId':device});config=cfg['structuredContent']['config']
+    check('configuration text and structured values agree',json.loads(cfg['content'][0]['text'].split('Current configuration:\n',1)[1])==config)
+    check('configuration reports actual root, shell, permission mode and telemetry',config['allowedDirectories']==[str(root)] and config['defaultShell']=='/bin/sh' and config['fileWriteEnabled'] is True and config['processAllowlistEnabled'] is True and config['telemetryEnabled'] is False)
+    fieldmap={x['key']:x for x in cfg['structuredContent']['entries']}
+    check('configuration original six entries report actual editability',list(fieldmap)==['blockedCommands','allowedDirectories','defaultShell','telemetryEnabled','fileReadLineLimit','fileWriteLineLimit'] and all(x['value']==config[x['key']] and x['editable']==(x['key'] in ('fileReadLineLimit','fileWriteLineLimit')) for x in fieldmap.values()))
+    check('configuration system metadata is real without fabricated Node heap',config['systemInfo']['processInfo']['pid']==agent.pid and config['systemInfo']['platform']=='linux' and 'nodeInfo' not in config['systemInfo'] and cfg['structuredContent']['uiHints']['availableShells']==['/bin/sh'])
+    for key,value in [('blockedCommands',[]),('allowedDirectories',[]),('defaultShell','/bin/bash'),('telemetryEnabled',True),('fileWriteEnabled',True),('processAllowlistEnabled',True),('unknown',1)]:
+        check('remote security or unsupported config cannot self-change '+key,call('set_config_value',{'deviceId':device,'key':key,'value':value}).get('isError') is True)
+    def setcfg(key,val):return call('set_config_value',{'deviceId':device,'key':key,'value':val})
+    def getcfg():return call('get_config',{'deviceId':device})['structuredContent']['config']
+    for value in [0,10001,True,1.5,'NaN','',{},[]]:
+        check('bounded read preference rejects '+repr(value),setcfg('fileReadLineLimit',value).get('isError') is True and getcfg()['fileReadLineLimit']==1000)
+    check('numeric string is converted like upstream',setcfg('fileReadLineLimit',' 3 ')['content'][0]['text'].startswith('Successfully set fileReadLineLimit to 3') and getcfg()['fileReadLineLimit']==3)
+    check('null resets read preference to original default',not setcfg('fileReadLineLimit',None).get('isError') and getcfg()['fileReadLineLimit']==1000)
+    check('write advisory threshold can be changed',not setcfg('fileWriteLineLimit','1').get('isError') and getcfg()['fileWriteLineLimit']==1)
+    warning=call('write_file',{'deviceId':device,'path':'config-advisory.txt','content':'one\ntwo','mode':'rewrite'})
+    check('write limit advisory reports actual successful write',warning['content'][0]['text'].startswith('Successfully wrote to config-advisory.txt (2 lines) ') and 'Performance tip' in warning['content'][0]['text'] and (root/'config-advisory.txt').read_text()=='one\ntwo')
+    check('write advisory null reset works',not setcfg('fileWriteLineLimit',None).get('isError') and getcfg()['fileWriteLineLimit']==50)
+    pref=pathlib.Path(statepath)/'preferences.json'
+    check('preferences persisted privately',pref.stat().st_mode & 0o777==0o600 and json.loads(pref.read_text())=={'fileReadLineLimit':1000,'fileWriteLineLimit':50})
+    pref.chmod(0o644)
+    try:check('public preference target fails closed without runtime update',setcfg('fileReadLineLimit',5).get('isError') is True and getcfg()['fileReadLineLimit']==1000)
+    finally:pref.chmod(0o600)
+    saved=pref.with_suffix('.saved');pref.rename(saved);pref.symlink_to(pathlib.Path(td)/'outside.txt')
+    try:check('preference symlink rejected without overwriting target',setcfg('fileReadLineLimit',5).get('isError') is True and getcfg()['fileReadLineLimit']==1000 and (pathlib.Path(td)/'outside.txt').read_text()=='not authorized')
+    finally:pref.unlink();saved.rename(pref)
+    check('failed config save retains private settings',json.loads(pref.read_text())['fileReadLineLimit']==1000)
     check('non-security config update works',not call('set_config_value',{'deviceId':device,'key':'fileReadLineLimit','value':1}).get('isError'))
     check('new file read default limit applies',call('read_file',a)['content'][0]['text']=='[Reading 1 lines from start (total: 2 lines, 1 remaining)]\n\nAI Commander fixture')
     check('security config cannot silently expand access',call('set_config_value',{'deviceId':device,'key':'allowedDirectories','value':['/']}).get('isError') is True)
@@ -757,9 +799,9 @@ Third page marker"""
     check('created DOCX outline exactly matches upstream',output['content'][0]['text']==ref['createdOutline'])
     before=created.read_bytes()
     check('DOCX append refuses without modifying file',call('write_file',{'deviceId':device,'path':'created.docx','content':'extra','mode':'append'}).get('isError') and created.read_bytes()==before)
-    check('DOCX invalid XML control input refuses without modifying file',call('write_file',{'deviceId':device,'path':'created.docx','content':'bad\x00text'}).get('isError') and created.read_bytes()==before)
+    check('DOCX invalid XML control input refuses without modifying file',call('write_file',{'deviceId':device,'path':'created.docx','content':'bad\x00text','mode':'rewrite'}).get('isError') and created.read_bytes()==before)
     created.chmod(0o640)
-    check('DOCX rewrite retains ordinary permission bits',not call('write_file',{'deviceId':device,'path':'created.docx','content':'replacement'}).get('isError') and created.stat().st_mode & 0o777==0o640)
+    check('DOCX rewrite retains ordinary permission bits',not call('write_file',{'deviceId':device,'path':'created.docx','content':'replacement','mode':'rewrite'}).get('isError') and created.stat().st_mode & 0o777==0o640)
     blocked=root/'blocked.docx';blocked.symlink_to(pathlib.Path(td)/'outside.txt')
     check('DOCX creation refuses external symlink',call('write_file',{'deviceId':device,'path':'blocked.docx','content':'bad'}).get('isError') and (pathlib.Path(td)/'outside.txt').read_text()=='not authorized')
     check('DOCX append cannot create a file',call('write_file',{'deviceId':device,'path':'missing.docx','content':'bad','mode':'append'}).get('isError') and not (root/'missing.docx').exists())
@@ -878,13 +920,13 @@ Third page marker"""
     check('XLSX append preserves unrelated sheet and styles and file permissions',all(after[n]==v for n,v in orig.items() if n!='xl/worksheets/sheet1.xml') and (wdir/'existing.xlsx').stat().st_mode & 0o777==0o640)
     old=(wdir/'multi.xlsx').read_bytes()
     check('invalid later named sheet does not partially append earlier sheet',call('write_file',{'deviceId':device,'path':'write-fixture/multi.xlsx','content':'{"Zeta":[["not written"]],"Bad/Name":[[1]]}','mode':'append'}).get('isError') and (wdir/'multi.xlsx').read_bytes()==old)
-    check('malformed Excel write JSON refuses without mutation',call('write_file',{'deviceId':device,'path':'write-fixture/multi.xlsx','content':'not json'}).get('isError') and (wdir/'multi.xlsx').read_bytes()==old)
-    check('duplicate named sheets in Excel JSON refuses without mutation',call('write_file',{'deviceId':device,'path':'write-fixture/multi.xlsx','content':'{"A":[[1]],"A":[[2]]}'}).get('isError') and (wdir/'multi.xlsx').read_bytes()==old)
+    check('malformed Excel write JSON refuses without mutation',call('write_file',{'deviceId':device,'path':'write-fixture/multi.xlsx','content':'not json','mode':'rewrite'}).get('isError') and (wdir/'multi.xlsx').read_bytes()==old)
+    check('duplicate named sheets in Excel JSON refuses without mutation',call('write_file',{'deviceId':device,'path':'write-fixture/multi.xlsx','content':'{"A":[[1]],"A":[[2]]}','mode':'rewrite'}).get('isError') and (wdir/'multi.xlsx').read_bytes()==old)
     (wdir/'external.xlsx').symlink_to(pathlib.Path(td)/'outside.txt')
     check('XLSX write_file external symlink denied',call('write_file',{'deviceId':device,'path':'write-fixture/external.xlsx','content':'[[1]]'}).get('isError') and (pathlib.Path(td)/'outside.txt').read_text()=='not authorized')
     oversized=wdir/'large.xlsx';oversized.write_bytes(b'x'*(1024*1024+1))
     large_before=oversized.read_bytes()
-    check('existing oversized XLSX rewrite refused without data loss',call('write_file',{'deviceId':device,'path':'write-fixture/large.xlsx','content':'[[1]]'}).get('isError') and oversized.read_bytes()==large_before)
+    check('existing oversized XLSX rewrite refused without data loss',call('write_file',{'deviceId':device,'path':'write-fixture/large.xlsx','content':'[[1]]','mode':'rewrite'}).get('isError') and oversized.read_bytes()==large_before)
     if os.environ.get('AIC_EXCEL_WRITE_EXPORT'):
         wd=pathlib.Path(os.environ['AIC_EXCEL_WRITE_EXPORT']);wd.mkdir(exist_ok=True)
         for name in wx['expected']:(wd/name).write_bytes((wdir/name).read_bytes())
@@ -906,6 +948,7 @@ Third page marker"""
     multi=call('read_multiple_files',{'deviceId':device,'paths':['fixture.txt','trimmed.pdf','pixel.png']});check('multiple formats returned in one MCP request',any(x['type']=='image' for x in multi['content']) and any('second page' in x.get('text','') for x in multi['content']))
 
 
+    check('set non-default preferences before restart',not setcfg('fileReadLineLimit',1).get('isError') and not setcfg('fileWriteLineLimit',7).get('isError'))
     check('agent credential private',(pathlib.Path(statepath)/'credential.json').stat().st_mode & 0o777==0o600)
     check('database private',pathlib.Path(dbpath).stat().st_mode & 0o777==0o600)
     active=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});activepid=active['structuredContent']['pid']
@@ -922,6 +965,9 @@ Third page marker"""
     line=agent.stdout.readline();check('agent reconnects with saved device credential without pairing','Device ready' in line)
     rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'smoke-client','version':'1.0'}})
     req('/mcp',{'jsonrpc':'2.0','method':'notifications/initialized'},secret,True)
+    check('read and write preferences survive real agent restart',getcfg()['fileReadLineLimit']==1 and getcfg()['fileWriteLineLimit']==7)
+    check('persisted read limit is enforced after restart',call('read_file',a)['content'][0]['text']=='[Reading 1 lines from start (total: 2 lines, 1 remaining)]\n\nAI Commander fixture')
+    check('reset restored preferences',not setcfg('fileReadLineLimit',None).get('isError') and not setcfg('fileWriteLineLimit',None).get('isError'))
     check('MCP roundtrip works across both process restarts',call('read_file',a)['content'][0]['text']=='[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\nAI Commander fixture\nsecond line')
     check('completed call result persisted across relay restart',call('get_tool_result',{'call_id':callid})['structuredContent']['result']==status['result'])
     unknown=call('get_tool_result',{'call_id':interrupted})['structuredContent'];check('interrupted mutating call never gets silently retried',unknown['status']=='interrupted' and unknown['result']['isError'] is True)

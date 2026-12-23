@@ -10,7 +10,8 @@ fn main() -> Result<()> {
         return ai_commander::pdf_worker::entry();
     }
     let root = std::env::args().nth(1).context("fixture root")?;
-    let e = Executor::new(Path::new(&root))?;
+    let e = Executor::new(Path::new(&root))?
+        .with_write(std::env::args().nth(2).as_deref() == Some("--allow-write"));
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let cases: Vec<Value> = serde_json::from_str(&input)?;

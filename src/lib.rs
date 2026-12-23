@@ -2,6 +2,7 @@ pub mod agent_state;
 pub mod calls;
 mod cimd;
 pub mod db;
+mod device_config;
 pub mod documents;
 mod docx_edit;
 mod edit;

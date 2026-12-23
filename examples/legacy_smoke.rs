@@ -291,6 +291,44 @@ async fn main() -> Result<()> {
         "legacy UTF-16 BOM tail",
         utf["content"][0]["text"] == "[Reading last 1 lines (total: 2 lines)]\n\nworld",
     )?;
+    let config = h.call("get_config", json!({"deviceId":device})).await?;
+    check(
+        "legacy structured config and original limit",
+        config["structuredContent"]["config"]["fileReadLineLimit"] == 1000
+            && config["structuredContent"]["config"]["defaultShell"] == "/bin/sh",
+    )?;
+    let updated = h
+        .call(
+            "set_config_value",
+            json!({"deviceId":device,"key":"fileReadLineLimit","value":"1"}),
+        )
+        .await?;
+    let read = h
+        .call("read_file", json!({"deviceId":device,"path":"fixture.txt"}))
+        .await?;
+    check(
+        "legacy config persists real line-limit and governs read",
+        updated["isError"] != true
+            && read["content"][0]["text"]
+                == "[Reading 1 lines from start (total: 2 lines, 1 remaining)]\n\nlegacy fixture"
+            && root.join("agent-state/preferences.json").exists(),
+    )?;
+    let reset = h
+        .call(
+            "set_config_value",
+            json!({"deviceId":device,"key":"fileReadLineLimit","value":null}),
+        )
+        .await?;
+    check(
+        "legacy null resets and security scope stays immutable",
+        reset["isError"] != true
+            && h.call(
+                "set_config_value",
+                json!({"deviceId":device,"key":"allowedDirectories","value":["/"]}),
+            )
+            .await?["isError"]
+                == true,
+    )?;
     let start=h.call("start_search",json!({"deviceId":device,"path":"fixture.txt","pattern":"legacy","searchType":"content","contextLines":1,"maxResults":1})).await?;
     let session = start["structuredContent"]["sessionId"]
         .as_str()
