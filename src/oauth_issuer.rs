@@ -399,7 +399,21 @@ fn urlsafe(s: &str) -> bool {
 }
 fn valid_redirect(raw: &str, application_type: &str, https_redirects: &[String]) -> bool {
     if application_type == "native" {
-        return literal_local(raw, None).is_ok_and(|u| u.port().is_some() && u.as_str() == raw);
+        return Url::parse(raw).is_ok_and(|u| {
+            u.scheme() == "http"
+                && u.port().is_some()
+                && u.as_str() == raw
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+                && u.host_str().is_some_and(|h| {
+                    h == "localhost"
+                        || h.trim_matches(['[', ']'])
+                            .parse::<IpAddr>()
+                            .is_ok_and(|i| i.is_loopback())
+                })
+        });
     }
     if application_type != "web" || !https_redirects.iter().any(|v| v == raw) {
         return false;
@@ -495,30 +509,35 @@ impl AuthorizationServer {
                 && owner.as_ref().is_none_or(|o| o.len() >= 43 && o != &key),
             "use separate high entropy preview credentials"
         );
-        let dcr = match std::env::var("AIC_AUTH_DCR_LOCAL_PREVIEW") {
-            Ok(v) => {
-                ensure!(v == "1", "invalid local registration setting");
-                true
-            }
-            Err(std::env::VarError::NotPresent) => false,
-            Err(e) => return Err(e.into()),
+        let (dcr, https_redirects, cimd) = if let Some(named) = named {
+            (named.dcr, named.https_redirects.clone(), named.cimd.clone())
+        } else {
+            let dcr = match std::env::var("AIC_AUTH_DCR_LOCAL_PREVIEW") {
+                Ok(v) => {
+                    ensure!(v == "1", "invalid local registration setting");
+                    true
+                }
+                Err(std::env::VarError::NotPresent) => false,
+                Err(e) => return Err(e.into()),
+            };
+            let https_redirects = match std::env::var("AIC_AUTH_DCR_HTTPS_REDIRECTS") {
+                Ok(v) => {
+                    ensure!(dcr, "HTTPS callbacks require explicit registration preview");
+                    serde_json::from_str::<Vec<String>>(&v)?
+                }
+                Err(std::env::VarError::NotPresent) => vec![],
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(
+                https_redirects.len() <= 32
+                    && https_redirects
+                        .iter()
+                        .all(|v| valid_redirect(v, "web", &https_redirects)),
+                "invalid allowlisted HTTPS callback"
+            );
+            let cimd = CimdPolicy::from_env(&issuer, &resource)?;
+            (dcr, https_redirects, cimd)
         };
-        let https_redirects = match std::env::var("AIC_AUTH_DCR_HTTPS_REDIRECTS") {
-            Ok(v) => {
-                ensure!(dcr, "HTTPS callbacks require explicit registration preview");
-                serde_json::from_str::<Vec<String>>(&v)?
-            }
-            Err(std::env::VarError::NotPresent) => vec![],
-            Err(e) => return Err(e.into()),
-        };
-        ensure!(
-            https_redirects.len() <= 32
-                && https_redirects
-                    .iter()
-                    .all(|v| valid_redirect(v, "web", &https_redirects)),
-            "invalid allowlisted HTTPS callback"
-        );
-        let cimd = CimdPolicy::from_env(&issuer, &resource)?;
         let mut registrar = ClientMap::new();
         registrar.register_client(Client::public(
             &client_id,
@@ -815,7 +834,17 @@ async fn register_client(
     if h.contains_key(header::AUTHORIZATION) || p.software_statement.is_some() {
         return error(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     }
-    let application_type = p.application_type.unwrap_or_else(|| "native".into());
+    let application_type = p.application_type.unwrap_or_else(|| {
+        // OAuth web clients may omit the optional application_type field.
+        // Only infer web when all supplied redirects are HTTPS and still
+        // require the explicit exact allowlist before creating a client.
+        if !p.redirect_uris.is_empty() && p.redirect_uris.iter().all(|r| r.starts_with("https://"))
+        {
+            "web".into()
+        } else {
+            "native".into()
+        }
+    });
     if p.token_endpoint_auth_method
         .as_deref()
         .is_some_and(|v| v != "none")

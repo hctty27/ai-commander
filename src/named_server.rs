@@ -13,6 +13,9 @@ pub struct NamedServer {
     pub(crate) host: String,
     pub(crate) addr: SocketAddr,
     pub(crate) fixture: bool,
+    pub(crate) dcr: bool,
+    pub(crate) https_redirects: Vec<String>,
+    pub(crate) cimd: Option<crate::cimd::CimdPolicy>,
     db: PathBuf,
     binding: [u8; 32],
 }
@@ -90,6 +93,14 @@ impl NamedServer {
             crate::tls::configured()?,
             "named HTTPS server requires TLS certificate and private key"
         );
+        let proxy = match std::env::var("AIC_NAMED_LOOPBACK_PROXY") {
+            Ok(v) => {
+                ensure!(v == "1", "invalid named loopback proxy setting");
+                true
+            }
+            Err(std::env::VarError::NotPresent) => false,
+            Err(e) => return Err(e.into()),
+        };
         let origin = required("AIC_AUTH_ISSUER")?;
         let u = Url::parse(&origin)?;
         let Some(Host::Domain(host)) = u.host() else {
@@ -110,7 +121,7 @@ impl NamedServer {
                     && !l.ends_with('-')
                     && l.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
-                && u.port_or_known_default() == Some(addr.port()),
+                && (proxy || u.port_or_known_default() == Some(addr.port())),
             "named HTTPS requires exact canonical origin and matching listener port"
         );
         let provider = required("AIC_OIDC_ISSUER")?;
@@ -131,7 +142,29 @@ impl NamedServer {
                 "production candidate requires named HTTPS and Google OIDC"
             );
         }
+        let dcr = match std::env::var("AIC_NAMED_DCR") {
+            Ok(v) => {
+                ensure!(v == "1", "invalid named DCR setting");
+                true
+            }
+            Err(std::env::VarError::NotPresent) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let https_redirects = match std::env::var("AIC_NAMED_DCR_HTTPS_REDIRECTS") {
+            Ok(v) => {
+                ensure!(dcr, "named HTTPS callbacks require explicit named DCR");
+                serde_json::from_str::<Vec<String>>(&v)?
+            }
+            Err(std::env::VarError::NotPresent) => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(https_redirects.len() <= 32 && https_redirects.iter().all(|r| {
+            Url::parse(r).is_ok_and(|u| u.scheme()=="https" && matches!(u.host(),Some(Host::Domain(h)) if h.contains('.') && !h.ends_with('.') && !h.ends_with(".localhost") && !h.ends_with(".local"))
+                && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()
+                && u.as_str()==r && u.path()!="/")
+        }), "invalid named DCR HTTPS allowlist");
         let resource = format!("{origin}/mcp");
+        let cimd = crate::cimd::CimdPolicy::from_named_env(&origin, &resource, fixture, addr.ip())?;
         ensure!(
             required("AIC_AUTH_RESOURCE")? == resource
                 && required("AIC_OAUTH_RESOURCE")? == resource
@@ -174,6 +207,9 @@ impl NamedServer {
             host,
             addr,
             fixture,
+            dcr,
+            https_redirects,
+            cimd,
             db,
             binding,
         })

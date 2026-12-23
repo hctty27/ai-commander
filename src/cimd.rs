@@ -18,7 +18,7 @@ const MAX_URLS: usize = 32;
 pub(crate) struct CimdPolicy {
     urls: Vec<String>,
     mock: bool,
-    issuer_ip: IpAddr,
+    issuer_ip: Option<IpAddr>,
     concurrent: Arc<Semaphore>,
 }
 #[derive(Debug, PartialEq)]
@@ -33,6 +33,7 @@ struct Document {
     redirect_uris: Vec<String>,
     application_type: Option<String>,
     token_endpoint_auth_method: Option<String>,
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
     grant_types: Option<Vec<String>>,
     response_types: Option<Vec<String>>,
     scope: Option<String>,
@@ -103,30 +104,74 @@ impl CimdPolicy {
         let Some(raw) = public.or(mock) else {
             return Ok(None);
         };
-        let urls: Vec<String> = serde_json::from_str(&raw)?;
+        let issuer_ip = if is_mock {
+            let issuer_url = Url::parse(issuer)?;
+            Some(
+                issuer_url
+                    .host_str()
+                    .unwrap_or("")
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()?,
+            )
+        } else {
+            None
+        };
+        Self::policy(&raw, issuer, resource, issuer_ip).map(Some)
+    }
+    pub(crate) fn from_named_env(
+        issuer: &str,
+        resource: &str,
+        fixture: bool,
+        addr: IpAddr,
+    ) -> Result<Option<Self>> {
+        // The named fixture cannot fetch arbitrary public URLs, and the
+        // production candidate can never enable loopback metadata fetch.
+        let public = std::env::var("AIC_NAMED_CIMD_URLS");
+        let mock = std::env::var("AIC_NAMED_CIMD_FIXTURE_URLS");
+        if fixture {
+            ensure!(
+                matches!(public, Err(std::env::VarError::NotPresent)),
+                "named fixture refuses public CIMD"
+            );
+            match mock {
+                Ok(raw) => Self::policy(&raw, issuer, resource, Some(addr)).map(Some),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            ensure!(
+                matches!(mock, Err(std::env::VarError::NotPresent)),
+                "production candidate refuses fixture CIMD"
+            );
+            match public {
+                Ok(raw) => Self::policy(&raw, issuer, resource, None).map(Some),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+    fn policy(raw: &str, issuer: &str, resource: &str, issuer_ip: Option<IpAddr>) -> Result<Self> {
+        let urls: Vec<String> = serde_json::from_str(raw)?;
         ensure!(
-            !urls.is_empty() && urls.len() <= MAX_URLS,
+            !urls.is_empty()
+                && urls.len() <= MAX_URLS
+                && urls.iter().collect::<std::collections::HashSet<_>>().len() == urls.len(),
             "invalid CIMD URL allowlist"
         );
-        let issuer_url = Url::parse(issuer)?;
-        let issuer_ip = issuer_url
-            .host_str()
-            .unwrap_or("")
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()?;
         let s = Self {
             urls,
-            mock: is_mock,
+            mock: issuer_ip.is_some(),
             issuer_ip,
             concurrent: Arc::new(Semaphore::new(8)),
         };
+        let origin = Url::parse(issuer)?.origin();
         ensure!(
-            s.urls
-                .iter()
-                .all(|v| v != issuer && v != resource && s.url(v).is_some()),
+            s.urls.iter().all(|v| v != issuer
+                && v != resource
+                && s.url(v).is_some_and(|u| u.origin() != origin)),
             "invalid CIMD allowlisted URL"
         );
-        Ok(Some(s))
+        Ok(s)
     }
     fn url(&self, raw: &str) -> Option<Url> {
         let u = base_id(raw)?;
@@ -137,7 +182,7 @@ impl CimdPolicy {
                 .parse::<IpAddr>()
                 .ok()?;
             if u.scheme() != "http"
-                || ip != self.issuer_ip
+                || Some(ip) != self.issuer_ip
                 || !ip.is_loopback()
                 || u.port().is_none()
             {
@@ -252,11 +297,24 @@ impl CimdPolicy {
                 None => break,
             }
         }
-        let d: Document = serde_json::from_slice(&raw).map_err(|_| FetchError::Invalid)?;
+        self.decode(id, &raw)
+    }
+    fn decode(&self, id: &str, raw: &[u8]) -> Result<RegisteredClient, FetchError> {
+        if !self.allows(id) || raw.len() > MAX_DOCUMENT {
+            return Err(FetchError::Invalid);
+        }
+        let d: Document = serde_json::from_slice(raw).map_err(|_| FetchError::Invalid)?;
         let app = d.application_type.unwrap_or_else(|| "native".into());
+        // MCP SEP-3149: the plural array is the supported-method set,
+        // legacy singular is a preference during migration. This server
+        // implements only public PKCE clients, never assertion exchange.
+        let permits_none = match d.token_endpoint_auth_methods_supported.as_ref() {
+            Some(methods) => methods.len() <= 16 && methods.iter().any(|m| m == "none"),
+            None => d.token_endpoint_auth_method.as_deref() == Some("none"),
+        };
         if d.client_id != id
             || d.software_statement.is_some()
-            || d.token_endpoint_auth_method.as_deref() != Some("none")
+            || !permits_none
             || d.scope.as_deref().is_some_and(|v| v != "mcp:access")
             || d.grant_types.as_ref().is_none_or(|v| {
                 !v.iter().any(|x| x == "authorization_code")
@@ -327,6 +385,43 @@ mod tests {
         }
         assert!(public("8.8.8.8".parse().unwrap()));
         assert!(public("2606:4700:4700::1111".parse().unwrap()));
+    }
+    #[test]
+    fn named_public_cimd_supports_none_from_plural_metadata() {
+        // Synthetic shape matching the published ChatGPT CIMD transition.
+        // No external metadata request or assertion authentication.
+        let id = "https://client.example/oauth/client.json";
+        let callback = "https://client.example/connector_platform_oauth_redirect";
+        let p = CimdPolicy::policy(
+            &serde_json::to_string(&[id]).unwrap(),
+            "https://relay.example",
+            "https://relay.example/mcp",
+            None,
+        )
+        .unwrap();
+        let mut d = serde_json::json!({"client_id":id, "redirect_uris":[callback],
+            "client_name":"Synthetic public client", "token_endpoint_auth_method":"private_key_jwt",
+            "token_endpoint_auth_methods_supported":["none","private_key_jwt"],
+            "grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],
+            "response_types":["code"], "jwks_uri":"https://client.example/unused"});
+        let parsed = p.decode(id, &serde_json::to_vec(&d).unwrap()).unwrap();
+        assert_eq!(parsed.redirects, vec![callback]);
+        d["token_endpoint_auth_methods_supported"] = serde_json::json!(["private_key_jwt"]);
+        assert!(p.decode(id, &serde_json::to_vec(&d).unwrap()).is_err());
+        d["token_endpoint_auth_method"] = serde_json::json!("none");
+        assert!(p.decode(id, &serde_json::to_vec(&d).unwrap()).is_err());
+        d["token_endpoint_auth_methods_supported"] = serde_json::json!(["none"]);
+        d["redirect_uris"] = serde_json::json!(["https://other.example/callback"]);
+        assert!(p.decode(id, &serde_json::to_vec(&d).unwrap()).is_err());
+        assert!(
+            CimdPolicy::policy(
+                r#"["https://relay.example/client.json"]"#,
+                "https://relay.example",
+                "https://relay.example/mcp",
+                None
+            )
+            .is_err()
+        );
     }
     #[test]
     fn identifiers_reject_normalization_and_non_path() {

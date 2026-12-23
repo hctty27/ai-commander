@@ -12,7 +12,7 @@ issuer=f'http://127.0.0.1:{port()}';relay=f'http://127.0.0.1:{port()}';resource=
 redirect=f'http://127.0.0.1:{port()}/callback'
 owner=secrets.token_urlsafe(32);admin=secrets.token_urlsafe(32);introspection=secrets.token_urlsafe(32)
 client='mcp-client';oidc_client='synthetic-oidc';oidc_secret=secrets.token_urlsafe(32);oidc_subject='verified-owner-id'
-requests={};exchanges=0;mode='valid';procs=[]
+requests={};exchanges=0;mode='valid';procs=[];cimd_hits=[];cimd_mode='valid'
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self,*a):pass
     def send_json(self,data,status=200):
@@ -20,6 +20,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path=='/.well-known/openid-configuration':
             self.send_json({'issuer':provider,'authorization_endpoint':provider+'/auth','token_endpoint':provider+'/token','jwks_uri':('http://127.0.0.1:9/jwks' if mode=='bad-discovery' else provider+'/jwks'),'response_types_supported':['code'],'subject_types_supported':['public'],'id_token_signing_alg_values_supported':['RS256'],'token_endpoint_auth_methods_supported':['client_secret_basic'],'scopes_supported':['openid'],'code_challenge_methods_supported':['S256']})
+        elif self.path in ['/client.json','/redirect-client.json','/unlisted.json','/metadata-target']:
+            cimd_hits.append(self.path)
+            if self.path=='/redirect-client.json':
+                self.send_response(302);self.send_header('Location',provider+'/metadata-target');self.end_headers();return
+            doc={'client_id':provider+self.path,'client_name':'Synthetic metadata client','application_type':'native',
+                'redirect_uris':[redirect],'token_endpoint_auth_method':'private_key_jwt',
+                'token_endpoint_auth_methods_supported':['none','private_key_jwt'],
+                'grant_types':['authorization_code','refresh_token','urn:ietf:params:oauth:grant-type:jwt-bearer'],
+                'response_types':['code'],'jwks_uri':provider+'/metadata-target'}
+            if cimd_mode=='changed':doc['redirect_uris']=[redirect+'/changed']
+            if cimd_mode=='unsupported':doc['token_endpoint_auth_methods_supported']=['private_key_jwt']
+            self.send_json(doc)
         elif self.path=='/jwks':
             self.send_json({'keys':[{'kty':'RSA','kid':'fixture','use':'sig','alg':'RS256','n':b64(modulus),'e':'AQAB'}]})
         else:self.send_error(404)
@@ -291,9 +303,15 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('invalid named mode cannot fall through to test server',rejected({**named_env,'AIC_NAMED_HTTPS_MODE':'unknown'},part=b'invalid AIC_NAMED_HTTPS_MODE'))
 
         check('named fixture refuses non-local DNS name',rejected({**named_env,'AIC_AUTH_ISSUER':issuer.replace('localhost','fixture.invalid')},part=b'fixture requires localhost'))
+        check('named DCR callbacks without switch rejected',rejected({**named_env,'AIC_NAMED_DCR_HTTPS_REDIRECTS':'["https://client.example/cb"]'},part=b'require explicit named DCR'))
+        check('named DCR refuses unsafe HTTP callback allowlist',rejected({**named_env,'AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':'["http://client.example/cb"]'},part=b'invalid named DCR'))
+        check('named fixture refuses public CIMD configuration',rejected({**named_env,'AIC_NAMED_CIMD_URLS':'["https://client.example/doc.json"]'},part=b'fixture refuses public CIMD'))
+        check('production candidate refuses fixture CIMD before any provider discovery',rejected({**public_named,'AIC_OIDC_ISSUER':'https://accounts.google.com','AIC_NAMED_CIMD_FIXTURE_URLS':json.dumps([provider+'/client.json'])},part=b'production candidate refuses fixture CIMD'))
+        check('named fixture rejects remote or different-loopback CIMD document',rejected({**named_env,'AIC_NAMED_CIMD_FIXTURE_URLS':'["http://127.0.0.2:5555/doc.json"]'},part=b'invalid CIMD allowlisted URL'))
         check('named config failures leave no databases',not named_db.exists() and not named_auth.exists())
         named_proc=launch('server',[named_addr,str(named_db)],named_env,'named HTTPS loopback candidate')
         check('named server exposes exactly configured issuer metadata',req(issuer+'/.well-known/oauth-authorization-server')[1]['issuer']==issuer and req(issuer+'/.well-known/oauth-protected-resource/mcp')[1]['resource']==resource)
+        check('named mode registration mechanisms disabled by default','registration_endpoint' not in req(issuer+'/.well-known/oauth-authorization-server')[1] and 'client_id_metadata_document_supported' not in req(issuer+'/.well-known/oauth-authorization-server')[1] and req(issuer+'/register',obj={'redirect_uris':[redirect]})[0]==404)
         check('named server refuses foreign Host even with trusted TLS',req(issuer+'/admin/session',headers={'Host':'127.0.0.1:'+str(named_port)})[0]==400)
         check('named mode rejects prior owner bearers for admin and MCP',all(req(issuer+'/devices',headers={'Authorization':'Bearer '+token})[0]==401 and mcp(token)[0]==401 for token in [owner,admin]))
         st,b,h=req(issuer+'/signin/dashboard')
@@ -353,6 +371,114 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=6),lambda cid:call('get_tool_result',{'call_id':cid},id=7))
         check('named persisted device reconnects and retains exact identity',st==200 and 'named secure fixture' in b['result']['content'][0]['text'])
+        # Explicit named DCR and fixture-only CIMD, with a new browser
+        # session after restart. Existing grant and paired identity remain.
+        device.terminate();device.wait(timeout=5);named_proc.terminate();named_proc.wait(timeout=5)
+        web_cb='https://client.example/cb'
+        dynamic_env={**named_env,'AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps([web_cb]),
+            'AIC_NAMED_CIMD_FIXTURE_URLS':json.dumps([provider+'/client.json',provider+'/redirect-client.json'])}
+        named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
+        meta=req(issuer+'/.well-known/oauth-authorization-server')[1]
+        check('named registration and metadata advertised only by explicit opt-in',meta['registration_endpoint']==issuer+'/register' and meta['client_id_metadata_document_supported'] is True and meta['token_endpoint_auth_methods_supported']==['none'])
+        check('existing scoped named grant survives enabling registration',mcp(access)[0]==200)
+        st,b,h=req(issuer+'/signin/dashboard')
+        target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+        flow=h['Set-Cookie'].split(';')[0];code=secrets.token_urlsafe(32);requests[code]=params
+        st,b,h=callback(issuer+'/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':code}),flow);assert st==303
+        sess=session_cookie(h);csrf=req(issuer+'/admin/session',headers={'Cookie':sess})[1]['csrf']
+        def register(callback,**kw):
+            return req(issuer+'/register',obj={'redirect_uris':[callback],'token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code'],**kw})
+        st,b,h=register(web_cb)
+        check('named DCR web callback accepts exact allowlisted URI without application_type',st==201 and b['redirect_uris']==[web_cb] and b['application_type']=='web' and 'client_secret' not in b)
+        dynamic=b['client_id']
+        st,b,h=register('http://localhost:'+str(port())+'/callback',application_type='native')
+        check('named DCR native localhost exact callback accepts public client',st==201 and b['application_type']=='native')
+        other=b['client_id']
+        check('named DCR rejects nonallowlisted or altered web callbacks',register(web_cb+'/altered')[0]==400 and register('https://foreign.invalid/cb')[0]==400)
+        check('named DCR rejects external plaintext callbacks and confidential client mode',register('http://external.example/cb')[0]==400 and register(web_cb,token_endpoint_auth_method='private_key_jwt')[0]==400)
+        def dynamic_params(cid,cb):
+            v=secrets.token_urlsafe(32)
+            return {'response_type':'code','client_id':cid,'redirect_uri':cb,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(v)},v
+        def prepare(p):
+            return req(issuer+'/authorize?'+urllib.parse.urlencode(p),headers={'Cookie':sess,'Accept':'text/html'})
+        def dynamic_issue(cid,cb):
+            p,v=dynamic_params(cid,cb);st,b,h=prepare(p);assert st==200,(st,b)
+            consent=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+            st,b,h=decide(consent,csrf,sess);assert st in (302,303),(st,b)
+            q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+            assert h['Location'].split('?')[0]==cb and q['state']==[p['state']] and q['iss']==[issuer]
+            st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':cid,'redirect_uri':cb,'resource':resource,'code':q['code'][0],'code_verifier':v})
+            assert st==200,(st,b)
+            return b['access_token'],b['refresh_token']
+        def dynamic_refresh(cid,rt):
+            return req(issuer+'/token',form={'grant_type':'refresh_token','client_id':cid,'resource':resource,'refresh_token':rt})
+        p,v=dynamic_params(dynamic,web_cb+'/altered')
+        st,b,h=prepare(p);check('named DCR cannot authorize altered registered redirect',st==400 and 'Location' not in h)
+        dyn_access,dyn_refresh=dynamic_issue(dynamic,web_cb)
+        check('named DCR explicit signed owner consent produces scoped working MCP token',mcp(dyn_access)[0]==200 and req(issuer+'/devices',headers={'Authorization':'Bearer '+dyn_access})[0]==401)
+        check('named DCR different client cannot refresh grant',dynamic_refresh(other,dyn_refresh)[0]==400 and mcp(dyn_access)[0]==200)
+        st,b,h=dynamic_refresh(dynamic,dyn_refresh);dyn2,rt2=b['access_token'],b['refresh_token']
+        check('named DCR rotates refresh and invalidates old access token',st==200 and mcp(dyn_access)[0]==401 and mcp(dyn2)[0]==200)
+        cid=provider+'/client.json';count=len(cimd_hits)
+        p,v=dynamic_params(provider+'/unlisted.json',redirect);st,b,h=prepare(p)
+        check('named CIMD unknown document denied before network request',st==400 and len(cimd_hits)==count and 'Location' not in h)
+        p,v=dynamic_params(provider+'/redirect-client.json',redirect);st,b,h=prepare(p)
+        check('named CIMD never follows metadata redirect',st==400 and '/metadata-target' not in cimd_hits)
+        ca_access,ca_refresh=dynamic_issue(cid,redirect)
+        check('named CIMD plural public method accepted with old private-key preference',mcp(ca_access)[0]==200 and '/metadata-target' not in cimd_hits)
+        check('named CIMD rejects unsupported confidential JWT assertion form',req(issuer+'/token',form={'grant_type':'refresh_token','client_id':cid,'resource':resource,'refresh_token':ca_refresh,'client_assertion':'synthetic','client_assertion_type':'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'})[0]==400)
+        named_proc.terminate();named_proc.wait(timeout=5)
+        check('named runtime cannot silently reuse registration DB when policies disabled',rejected(named_env,part=b'registered dynamic clients require'))
+        named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
+        check('named DCR and CIMD grants survive restart with exact registration policies',mcp(dyn2)[0]==200 and mcp(ca_access)[0]==200)
+        st,b,h=dynamic_refresh(dynamic,rt2);new_dyn=b['access_token']
+        check('named DCR persisted client refresh succeeds',st==200 and mcp(new_dyn)[0]==200)
+        cimd_mode='unsupported'
+        check('named CIMD policy change rejects new refresh and revokes existing affected grant',dynamic_refresh(cid,ca_refresh)[0]==400 and mcp(ca_access)[0]==401 and mcp(new_dyn)[0]==200)
+        check('named DCR revoke works and leaves independent preexisting grant usable',req(issuer+'/revoke',form={'client_id':dynamic,'token':new_dyn})[0]==200 and mcp(new_dyn)[0]==401 and mcp(access)[0]==200)
+        # Separate loopback backend port behind a transparent local TLS
+        # forwarding fixture. No real Cloudflare or public interface used.
+        import select,socketserver
+        named_proc.terminate();named_proc.wait(timeout=5)
+        backend_port=port();backend_addr=f'127.0.0.1:{backend_port}'
+        check('different backend port still denied without explicit local proxy flag',rejected(dynamic_env,addr=backend_addr,part=b'matching listener port'))
+        check('invalid local proxy flag rejected before startup',rejected({**dynamic_env,'AIC_NAMED_LOOPBACK_PROXY':'0'},addr=backend_addr,part=b'invalid named loopback proxy'))
+        proxy_env={**dynamic_env,'AIC_NAMED_LOOPBACK_PROXY':'1'}
+        check('proxy opt-in never permits nonloopback listener',rejected(proxy_env,addr=f'0.0.0.0:{backend_port}',part=b'loopback listener'))
+        class Forwarder(socketserver.BaseRequestHandler):
+            def handle(self):
+                with self.server.mutex:self.server.accepted+=1
+                try:
+                    with socket.create_connection(('127.0.0.1',backend_port),timeout=5) as upstream:
+                        upstream.settimeout(20);self.request.settimeout(20)
+                        while True:
+                            readable,_,_=select.select([self.request,upstream],[],[],20)
+                            if not readable:return
+                            for source in readable:
+                                data=source.recv(65536)
+                                if not data:return
+                                (upstream if source is self.request else self.request).sendall(data)
+                except (OSError,ValueError):return
+        class TLSForwarder(socketserver.ThreadingTCPServer):
+            allow_reuse_address=True
+            daemon_threads=True
+        proxy=TLSForwarder(('127.0.0.1',named_port),Forwarder);proxy.accepted=0;proxy.mutex=threading.Lock()
+        proxy_thread=threading.Thread(target=proxy.serve_forever,daemon=True);proxy_thread.start()
+        try:
+            named_proc=launch('server',[backend_addr,str(named_db)],proxy_env,'named HTTPS loopback candidate')
+            meta=req(issuer+'/.well-known/oauth-authorization-server')[1]
+            check('proxy configuration advertises unchanged public issuer and resource, not backend port',meta['issuer']==issuer and meta['token_endpoint']==issuer+'/token' and req(issuer+'/.well-known/oauth-protected-resource/mcp')[1]['resource']==resource)
+            before=proxy.accepted
+            check('actual OAuth introspection works through proxy without proxying confidential backchannel',mcp(access)[0]==200 and proxy.accepted==before+1)
+            backend=f'https://localhost:{backend_port}'
+            check('backend Host mismatch cannot be replaced by untrusted forwarded header',req(backend+'/admin/session',headers={'X-Forwarded-Host':f'localhost:{named_port}','X-Forwarded-Proto':'https'})[0]==400)
+            device=launch('agent',[issuer,str(named_files),'named-secure-agent','--state-dir',str(nstate),'--allow-remote-https'],{'AIC_TLS_CA':str(ca_cert)},'Device ready')
+            req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+            st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=8),lambda cid:call('get_tool_result',{'call_id':cid},id=9))
+            check('proxy WSS reuses existing exact-origin device credential and actual MCP file read',st==200 and 'named secure fixture' in b['result']['content'][0]['text'])
+            device.terminate();device.wait(timeout=5)
+        finally:
+            proxy.shutdown();proxy.server_close()
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)

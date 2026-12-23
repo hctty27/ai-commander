@@ -24,6 +24,8 @@ pub struct OAuthResource {
     issuer: String,
     metadata_url: String,
     introspection_url: Url,
+    transport_url: Url,
+    transport_host: Option<HeaderValue>,
     client_id: String,
     client_secret: String,
     owner_subject: String,
@@ -179,6 +181,8 @@ impl OAuthResource {
             .no_proxy()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(6));
+        let mut transport_url = introspection_url.clone();
+        let mut transport_host = None;
         if let Some(named) = named {
             ensure!(
                 !test
@@ -189,7 +193,16 @@ impl OAuthResource {
             );
             // Keep HTTPS/SNI/Host unchanged, but do not send confidential
             // introspection credentials through public DNS or a reverse proxy.
-            builder = builder.resolve(&named.host, named.addr);
+            // An explicitly configured local proxy can use a different
+            // origin port. SNI stays the exact DNS name and HTTP Host remains
+            // the canonical public authority, not the backend socket.
+            transport_url
+                .set_port(Some(named.addr.port()))
+                .map_err(|_| anyhow::anyhow!("cannot select named loopback introspection port"))?;
+            transport_host = Some(HeaderValue::from_str(
+                issuer.split_once("://").context("invalid issuer origin")?.1,
+            )?);
+            builder = builder.resolve(&named.host, named.addr).http1_only();
         }
         let client = crate::tls::http_builder(builder)?.build()?;
         Ok(Some(Self {
@@ -198,6 +211,8 @@ impl OAuthResource {
             issuer,
             metadata_url: metadata.to_string(),
             introspection_url,
+            transport_url,
+            transport_host,
             client_id,
             client_secret,
             owner_subject,
@@ -274,14 +289,15 @@ impl OAuthResource {
     async fn inspect(&self, token: &str) -> Decision {
         // Do not log credentials or responses, use redirects or inherited proxy
         // settings. No token caching: revocation takes effect on the next request.
-        let mut response = match self
+        let mut request = self
             .client
-            .post(self.introspection_url.clone())
+            .post(self.transport_url.clone())
             .basic_auth(&self.client_id, Some(&self.client_secret))
-            .form(&[("token", token), ("token_type_hint", "access_token")])
-            .send()
-            .await
-        {
+            .form(&[("token", token), ("token_type_hint", "access_token")]);
+        if let Some(host) = &self.transport_host {
+            request = request.header(header::HOST, host.clone());
+        }
+        let mut response = match request.send().await {
             Ok(r) if r.status().is_success() => r,
             _ => return Decision::Unavailable,
         };
