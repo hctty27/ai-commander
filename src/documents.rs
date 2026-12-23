@@ -258,11 +258,23 @@ pub(crate) fn modify_pdf_local(
                     "insert requires exactly one markdown or sourcePdfPath"
                 );
                 let imported = if let Some(md) = md {
-                    crate::pdf_markdown::generate(
+                    let ids = op["imageSources"]
+                        .as_array()
+                        .context("missing authorized PDF image sources")?;
+                    ensure!(
+                        ids.len() <= crate::pdf_markdown_images::MAX_IMAGES,
+                        "PDF image source limit"
+                    );
+                    let assets = ids
+                        .iter()
+                        .map(|id| read_source(id.as_str().context("invalid image source index")?))
+                        .collect::<Result<Vec<_>>>()?;
+                    crate::pdf_markdown::generate_with_assets(
                         md,
                         options,
                         Some(original_layout),
                         &op["pdfOptions"],
+                        &assets,
                     )?
                 } else {
                     read_source(src.unwrap())?

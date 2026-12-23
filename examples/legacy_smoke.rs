@@ -359,6 +359,38 @@ async fn main() -> Result<()> {
     }
     // Frozen synthetic original PDF image fixture, first page only.
     use base64::{Engine, engine::general_purpose::STANDARD};
+    let assets: Value = serde_json::from_str(include_str!("../tests/pdf_markdown_assets.json"))?;
+    fs::write(
+        allowed.join("legacy-local.png"),
+        STANDARD.decode(assets["alpha_png"].as_str().context("legacy PNG fixture")?)?,
+    )?;
+    let md=h.call("write_pdf",json!({"deviceId":device,"path":"legacy-local-image.pdf","content":"Before image\n\n![图像](legacy-local.png)\n\nAfter image"})).await?;
+    check(
+        "legacy native Markdown authorized local PNG generation",
+        md["isError"] != true,
+    )?;
+    let img = h
+        .call(
+            "read_file",
+            json!({"deviceId":device,"path":"legacy-local-image.pdf"}),
+        )
+        .await?;
+    check(
+        "legacy generated PNG has actual WebP image and text",
+        img["content"][1]["type"] == "image"
+            && img["content"][1]["mimeType"] == "image/webp"
+            && STANDARD
+                .decode(
+                    img["content"][1]["data"]
+                        .as_str()
+                        .context("legacy WebP bytes")?,
+                )?
+                .starts_with(b"RIFF")
+            && img["content"][2]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Before image") && t.contains("After image")),
+    )?;
+    check("legacy denies out-of-root Markdown image",h.call("write_pdf",json!({"deviceId":device,"path":"legacy-local-image.pdf","content":"![bad](../outside.png)"})).await?["isError"]==true)?;
     let reference: Value = serde_json::from_str(include_str!("../tests/pdf_images_fixture.json"))?;
     fs::write(
         allowed.join("embedded-images.pdf"),

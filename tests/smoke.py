@@ -408,6 +408,46 @@ Third page marker"""
             block=res['content'][idx];idx+=1
             assert block['type']=='text' and block['text'].strip()==f"<!-- Page: {page['page']} -->\n{page['text']}".strip(),block
         check(label,idx==len(res['content']))
+    # Native Markdown image generation from synthetic, explicitly authorized local bytes.
+    assets=json.loads((pathlib.Path(__file__).parent/'pdf_markdown_assets.json').read_text())
+    asset_root=root/'pdf assets';asset_root.mkdir()
+    (asset_root/'red alpha.png').write_bytes(base64.b64decode(assets['alpha_png']))
+    (asset_root/'blue.jpg').write_bytes(base64.b64decode(assets['blue_jpeg']))
+    (asset_root/'图像.png').write_bytes(base64.b64decode(assets['alpha_png']))
+    (asset_root/'bad.png').write_bytes(b'\x89PNG\r\n\x1a\nmalformed')
+    (asset_root/'bad.jpg').write_bytes(b'\xff\xd8\xffbad')
+    import struct,zlib
+    ihdr=struct.pack('>IIBBBBB',5000,1,8,2,0,0,0)
+    def png_chunk(typ,data):return struct.pack('>I',len(data))+typ+data+struct.pack('>I',zlib.crc32(typ+data))
+    (asset_root/'oversized.png').write_bytes(b'\x89PNG\r\n\x1a\n'+png_chunk(b'IHDR',ihdr)+png_chunk(b'IDAT',zlib.compress(b'\x00'))+png_chunk(b'IEND',b''))
+
+    outside_asset=root.parent/'outside-image.png';outside_asset.write_bytes(base64.b64decode(assets['alpha_png']))
+    (asset_root/'escape.png').symlink_to(outside_asset)
+    (asset_root/'escape-dir').symlink_to(root.parent,target_is_directory=True)
+    asset_md="Before image\n\n![Alpha](red%20alpha.png)\n\nBetween images\n\n![Blue](blue.jpg)\n\nAfter image\n\n<div class=\"page-break\"></div>\n\nSecond page\n\n![Blue again][blue]\n\n[blue]: blue.jpg"
+    asset_opts={'basedir':'pdf assets','pdf_options':{'printBackground':False}}
+    check('write_pdf generates genuine authorized local PNG/JPEG images',not call('write_pdf',{'deviceId':device,'path':'markdown-images.pdf','content':asset_md,'options':asset_opts}).get('isError'))
+    native_imgs=call('read_file',{'deviceId':device,'path':'markdown-images.pdf'})
+    check_pdf_images('native generated PDF emits PNG alpha and JPEG WebP blocks in page order',native_imgs,[{'page':1,'text':'Before image\nBetween images\nAfter image','images':[{'width':32,'height':24,'mime':'image/webp'},{'width':36,'height':26,'mime':'image/webp'}]},{'page':2,'text':'Second page','images':[{'width':36,'height':26,'mime':'image/webp'}]}])
+    check('Markdown image reference picture survives write_file path relative to allowed root',not call('write_file',{'deviceId':device,'path':'markdown-write-file.pdf','content':'![Blue](pdf%20assets/blue.jpg)'}).get('isError'))
+    check_pdf_images('write_file produced actual image',call('read_file',{'deviceId':device,'path':'markdown-write-file.pdf'}),[{'page':1,'text':'','images':[{'width':36,'height':26,'mime':'image/webp'}]}])
+    check('UTF-8 image path and invisible Chinese alt load without font dependence',not call('write_pdf',{'deviceId':device,'path':'unicode-image-name.pdf','content':'![图像](图像.png)','options':asset_opts}).get('isError'))
+    check_pdf_images('UTF-8 image reference produces actual picture',call('read_file',{'deviceId':device,'path':'unicode-image-name.pdf'}),[{'page':1,'text':'','images':[{'width':32,'height':24,'mime':'image/webp'}]}])
+    check('Markdown image insertion succeeds using caller basedir',not call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'markdown-img-insert.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'Inserted image\n\n![Alpha](red%20alpha.png)'}],'options':asset_opts}).get('isError'))
+    check_pdf_images('inserted Markdown picture survives import',call('read_file',{'deviceId':device,'path':'markdown-img-insert.pdf','offset':1,'length':1}),[{'page':2,'text':'Inserted image','images':[{'width':32,'height':24,'mime':'image/webp'}]}])
+    check('pageRanges retains only selected Markdown pictures',not call('write_pdf',{'deviceId':device,'path':'markdown-img-selected.pdf','content':asset_md,'options':{'basedir':'pdf assets','pdf_options':{'pageRanges':'2'}}}).get('isError'))
+    check_pdf_images('selected image page has genuine selected image only',call('read_file',{'deviceId':device,'path':'markdown-img-selected.pdf'}),[{'page':1,'text':'Second page','images':[{'width':36,'height':26,'mime':'image/webp'}]}])
+    saved=(root/'markdown-images.pdf').read_bytes()
+    refs=['missing.png','bad.png','bad.jpg','oversized.png','escape.png','escape-dir/outside-image.png','../outside-image.png','%2e%2e/outside-image.png','file:///etc/passwd','http://127.0.0.1/a.png','//127.0.0.1/a.png','data:image/png;base64,AA==','%252e%252e/outside-image.png','red%20alpha.png?ignored=1']
+    for ref in refs:
+        check('unsafe or invalid Markdown image refuses atomic overwrite',call('write_pdf',{'deviceId':device,'path':'markdown-images.pdf','content':f'![bad]({ref})','options':asset_opts}).get('isError') is True and (root/'markdown-images.pdf').read_bytes()==saved)
+    check('caller basedir cannot leave authorized root',call('write_pdf',{'deviceId':device,'path':'markdown-images.pdf','content':'![bad](outside-image.png)','options':{'basedir':str(root.parent)}}).get('isError') is True and (root/'markdown-images.pdf').read_bytes()==saved)
+    check('front matter basedir cannot override caller authorization',not call('write_pdf',{'deviceId':device,'path':'front-img.pdf','content':'---\nbasedir: ../\n---\n![Blue](blue.jpg)','options':asset_opts}).get('isError'))
+    too_many='\n\n'.join(f'![image {i}](asset{i}.png)' for i in range(17))
+    check('excessive Markdown image reference list refused before reads',call('write_pdf',{'deviceId':device,'path':'markdown-images.pdf','content':too_many,'options':asset_opts}).get('isError') is True)
+    if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
+        for file in ['markdown-images.pdf','markdown-img-insert.pdf','markdown-img-selected.pdf']:
+            pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],file).write_bytes((root/file).read_bytes())
     for i,c in enumerate(img_fixture['cases']):
         res=call('read_file',{'deviceId':device,'path':'images.pdf',**c['args']})
         check_pdf_images(f'actual upstream PDF image order and WebP dimensions case {i+1}',res,c['expected'])

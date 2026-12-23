@@ -15,9 +15,15 @@ pub const MODE: &str = "--internal-pdf-worker";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum Request {
+    CollectImages {
+        markdown: String,
+        options: Value,
+        insert: Value,
+    },
     Generate {
         markdown: String,
         options: Value,
+        assets: Vec<String>,
     },
     Read {
         pdf: String,
@@ -95,9 +101,34 @@ fn limits() -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn execute(request: Request) -> Result<Value> {
     match request {
-        Request::Generate { markdown, options } => Ok(json!(encode(
-            &crate::pdf_markdown::generate(&markdown, &options, None, &Value::Null)?
+        Request::CollectImages {
+            markdown,
+            options,
+            insert,
+        } => Ok(json!(crate::pdf_markdown_images::references(
+            &markdown, &options, &insert
         )?)),
+        Request::Generate {
+            markdown,
+            options,
+            assets,
+        } => {
+            ensure!(
+                assets.len() <= crate::pdf_markdown_images::MAX_IMAGES,
+                "PDF image count limit"
+            );
+            let decoded = assets
+                .iter()
+                .map(|v| decode(v))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(json!(encode(&crate::pdf_markdown::generate_with_assets(
+                &markdown,
+                &options,
+                None,
+                &Value::Null,
+                &decoded
+            )?)?))
+        }
         Request::Read {
             pdf,
             offset,
@@ -372,11 +403,48 @@ pub fn metadata(bytes: &[u8]) -> Result<Value> {
     })
 }
 
-pub fn generate(markdown: &str, options: &Value) -> Result<Vec<u8>> {
+fn collect_images(markdown: &str, options: &Value, insert: &Value) -> Result<Vec<String>> {
     ensure!(markdown.len() <= 100_000, "PDF markdown input limit");
+    // Fast path for documents with no possible Markdown image syntax. The
+    // renderer still checks its parsed reference count against supplied bytes.
+    if !markdown.contains("![") {
+        return Ok(vec![]);
+    }
+    let result = run(Request::CollectImages {
+        markdown: markdown.to_owned(),
+        options: options.clone(),
+        insert: insert.clone(),
+    })?;
+    let paths: Vec<String> =
+        serde_json::from_value(result).context("invalid PDF image reference response")?;
+    ensure!(
+        paths.len() <= crate::pdf_markdown_images::MAX_IMAGES,
+        "PDF image reference limit"
+    );
+    Ok(paths)
+}
+pub fn generate(
+    markdown: &str,
+    options: &Value,
+    read_image: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let mut assets = Vec::new();
+    let mut total = 0usize;
+    for reference in collect_images(markdown, options, &Value::Null)? {
+        let bytes = read_image(&reference)?;
+        total = total
+            .checked_add(bytes.len())
+            .context("PDF asset byte overflow")?;
+        ensure!(
+            total <= crate::pdf_markdown_images::MAX_ASSET_BYTES,
+            "PDF asset byte limit"
+        );
+        assets.push(encode(&bytes)?);
+    }
     let result = run(Request::Generate {
         markdown: markdown.to_owned(),
         options: options.clone(),
+        assets,
     })?;
     decode(result.as_str().context("invalid PDF worker output")?)
 }
@@ -386,11 +454,13 @@ pub fn modify(
     ops: &[Value],
     options: &Value,
     read_source: impl Fn(&str) -> Result<Vec<u8>>,
+    read_image: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     ensure!(ops.len() <= 100, "too many PDF operations");
     let mut total = bytes.len();
     let mut operations = Vec::new();
     let mut sources = Vec::new();
+    let mut image_count = 0usize;
     for op in ops {
         match op["type"].as_str() {
             Some("delete") => {
@@ -408,6 +478,22 @@ pub fn modify(
                     ensure!(md.len() <= 100_000, "PDF markdown input limit");
                     item["markdown"] = json!(md);
                     item["pdfOptions"] = op["pdfOptions"].clone();
+                    let mut ids = Vec::new();
+                    for reference in collect_images(md, options, &op["pdfOptions"])? {
+                        image_count += 1;
+                        ensure!(
+                            image_count <= crate::pdf_markdown_images::MAX_IMAGES,
+                            "PDF insert total image asset limit"
+                        );
+                        let data = read_image(&reference)?;
+                        total = total
+                            .checked_add(data.len())
+                            .context("PDF input size overflow")?;
+                        ensure!(total <= 4 * MIB, "total PDF input exceeds preview limit");
+                        ids.push(sources.len().to_string());
+                        sources.push(encode(&data)?);
+                    }
+                    item["imageSources"] = json!(ids);
                 } else if let Some(src) = src {
                     let data = read_source(src)?;
                     total = total

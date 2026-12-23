@@ -14,6 +14,7 @@ pub mod oauth_resource;
 mod oidc_login;
 mod pdf_images;
 mod pdf_markdown;
+mod pdf_markdown_images;
 mod pdf_render_options;
 mod pdf_unicode;
 pub mod pdf_worker;

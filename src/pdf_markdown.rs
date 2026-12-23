@@ -1,5 +1,6 @@
 // Bounded native PDF layout. Markdown is parsed into styled content, never
 // evaluated as HTML, JavaScript, a local pathname or a remote resource.
+use crate::pdf_markdown_images::{Images, parser_options};
 use crate::pdf_render_options;
 use crate::pdf_unicode::{Fonts, cjk_break, needs_font};
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +9,7 @@ use lopdf::{
     content::{Content, Operation},
     dictionary,
 };
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, Parser, Tag, TagEnd};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -331,6 +332,7 @@ fn wrap(line: &Line, size: f32, max: f32, fonts: &Fonts) -> Vec<Line> {
 
 struct Render {
     fonts: Fonts,
+    images: Images,
     print_background: bool,
     layout: Layout,
     y: f32,
@@ -338,9 +340,10 @@ struct Render {
     ops: Vec<Operation>,
 }
 impl Render {
-    fn new(layout: Layout, fonts: Fonts, print_background: bool) -> Self {
+    fn new(layout: Layout, fonts: Fonts, images: Images, print_background: bool) -> Self {
         Self {
             fonts,
+            images,
             print_background,
             layout,
             y: layout.h - layout.m[0],
@@ -448,6 +451,35 @@ impl Render {
             x += w;
         }
     }
+    fn image(&mut self, reference: &str, indent: f32) -> Result<()> {
+        let (name, pixels_w, pixels_h) = self.images.geometry(reference)?;
+        let width = pixels_w as f32 * 0.75;
+        let height = pixels_h as f32 * 0.75;
+        let max_w = self.layout.w - self.layout.m[1] - self.layout.m[3] - indent;
+        let max_h = self.layout.h - self.layout.m[0] - self.layout.m[2] - 3.5 * BASE;
+        ensure!(max_w > 0. && max_h > 0., "PDF page too small for image");
+        let ratio = (max_w / width).min(max_h / height).min(1.);
+        let (w, h) = (width * ratio, height * ratio);
+        self.room(h + 3.5 * BASE)?;
+        self.y -= BASE + h;
+        self.op("q", vec![]);
+        self.op(
+            "cm",
+            vec![
+                w.into(),
+                0.into(),
+                0.into(),
+                h.into(),
+                (self.layout.m[3] + indent).into(),
+                self.y.into(),
+            ],
+        );
+        self.op("Do", vec![Object::Name(name.into_bytes())]);
+        self.op("Q", vec![]);
+        // Standalone Markdown images occupy an HTML paragraph in the original.
+        self.y -= 2.5 * BASE;
+        Ok(())
+    }
     fn block(
         &mut self,
         content: &mut Line,
@@ -546,11 +578,21 @@ impl Render {
         Ok(())
     }
 }
+#[cfg(test)]
 pub(crate) fn generate(
     markdown: &str,
     options: &Value,
     inherited: Option<Layout>,
     insert: &Value,
+) -> Result<Vec<u8>> {
+    generate_with_assets(markdown, options, inherited, insert, &[])
+}
+pub(crate) fn generate_with_assets(
+    markdown: &str,
+    options: &Value,
+    inherited: Option<Layout>,
+    insert: &Value,
+    assets: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
     ensure!(markdown.len() <= 100_000, "PDF markdown input limit");
     // Do not evaluate scripts, stylesheets, or front matter. Unicode is
@@ -593,10 +635,25 @@ pub(crate) fn generate(
         h: physical_layout.h / scale,
         m: physical_layout.m.map(|v| v / scale),
     };
-    let parser_options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser_options = parser_options();
+    let images = Images::prepare(markdown, assets)?;
     let mut chars = BTreeSet::new();
+    let mut in_image = false;
     for e in Parser::new_ext(markdown, parser_options) {
+        match e {
+            Event::Start(Tag::Image { .. }) => {
+                in_image = true;
+                continue;
+            }
+            Event::End(TagEnd::Image) => {
+                in_image = false;
+                continue;
+            }
+            _ => {}
+        }
+        if in_image {
+            continue;
+        }
         if let Event::Text(t) | Event::Code(t) = e {
             ensure!(
                 t.chars()
@@ -609,7 +666,7 @@ pub(crate) fn generate(
             }
         }
     }
-    let mut r = Render::new(layout, Fonts::prepare(&chars)?, print_background);
+    let mut r = Render::new(layout, Fonts::prepare(&chars)?, images, print_background);
     let mut row = Line::new();
     let mut style = Style::default();
     let mut size = BASE;
@@ -624,7 +681,14 @@ pub(crate) fn generate(
     let mut emphasis_depth = 0usize;
     let mut heading = false;
     let indent = |lists: &Vec<Option<u64>>, quote: usize| (lists.len() * 14 + quote * 10) as f32;
+    let mut in_image = false;
     for e in Parser::new_ext(markdown, parser_options) {
+        if in_image {
+            if matches!(e, Event::End(TagEnd::Image)) {
+                in_image = false;
+            }
+            continue;
+        }
         match e {
             Event::Start(Tag::Heading { level, .. }) => {
                 r.block(&mut row, size, indent(&lists, quote), 4., code)?;
@@ -768,9 +832,15 @@ pub(crate) fn generate(
                     bail!("native PDF renderer does not execute raw HTML");
                 }
             }
-            Event::Start(Tag::Image { .. }) => bail!(
-                "Markdown image rendering requires explicit authorized image bytes; not yet supported"
-            ),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                ensure!(
+                    table.is_none(),
+                    "Markdown images inside tables are not supported yet"
+                );
+                r.block(&mut row, size, indent(&lists, quote), 0., code)?;
+                r.image(&dest_url, indent(&lists, quote))?;
+                in_image = true;
+            }
             _ => {}
         }
     }
@@ -803,7 +873,8 @@ pub(crate) fn generate(
         fonts.set(format!("F{i}"), id);
     }
     r.fonts.install(&mut doc, &mut fonts)?;
-    let resources = doc.add_object(dictionary! {"Font"=>fonts});
+    let xobjects = r.images.install(&mut doc, &r.pages)?;
+    let resources = doc.add_object(dictionary! {"Font"=>fonts,"XObject"=>xobjects});
     let mut pages = vec![];
     for mut operations in r.pages {
         if scale != 1. {

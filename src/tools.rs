@@ -129,6 +129,82 @@ impl Executor {
         ensure!(buf.len() as u64 <= MAX_BYTES, "file too large");
         Ok(buf)
     }
+    fn pdf_image(&self, reference: &str, options: &Value) -> Result<Vec<u8>> {
+        // Decode the Markdown URL path exactly once. Do not accept a network
+        // or file URL, query/fragment, control characters, or protocol-relative
+        // reference, even if its punctuation was percent-encoded.
+        let raw = reference.as_bytes();
+        let mut decoded = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        let digit = |v: u8| match v {
+            b'0'..=b'9' => Some(v - b'0'),
+            b'a'..=b'f' => Some(v - b'a' + 10),
+            b'A'..=b'F' => Some(v - b'A' + 10),
+            _ => None,
+        };
+        while i < raw.len() {
+            if raw[i] == b'%' {
+                ensure!(i + 2 < raw.len(), "invalid PDF image percent encoding");
+                let a = digit(raw[i + 1]).context("invalid PDF image percent encoding")?;
+                let b = digit(raw[i + 2]).context("invalid PDF image percent encoding")?;
+                decoded.push(a * 16 + b);
+                i += 3;
+            } else {
+                decoded.push(raw[i]);
+                i += 1;
+            }
+        }
+        let decoded = String::from_utf8(decoded).context("PDF image path is not UTF-8")?;
+        ensure!(
+            !decoded.is_empty()
+                && !decoded.starts_with("//")
+                && !decoded
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, ':' | '\\' | '?' | '#' | '%')),
+            "PDF images require local file paths"
+        );
+        // The original uses the caller's basedir before merging front matter.
+        // Resolve both via the agent capability directory; an absolute path
+        // must be within the authorized root, and relative paths cannot leave
+        // the explicitly selected base directory.
+        let p = self.relative(&decoded)?;
+        let base = match options.get("basedir") {
+            None | Some(Value::Null) => ".",
+            Some(v) => v.as_str().context("PDF basedir must be a path string")?,
+        };
+        let base = self.relative(base)?;
+        let base_dir = self
+            .dir
+            .open_dir(&base)
+            .context("PDF image basedir is not an authorized directory")?;
+        let (dir, path) = if Path::new(&decoded).is_absolute() {
+            (self.dir.try_clone()?, p)
+        } else {
+            (base_dir, p)
+        };
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = dir
+            .open_with(&path, &opts)
+            .context("cannot read authorized PDF image file")?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= MAX_BYTES,
+            "PDF image requires a regular file up to 1 MiB"
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_BYTES,
+            "PDF image file exceeds limit"
+        );
+        Ok(bytes)
+    }
     fn replace(&self, path: &Path, content: &str) -> Result<()> {
         self.replace_bytes(path, content.as_bytes())
     }
@@ -215,7 +291,9 @@ impl Executor {
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
                 let content = parsed.as_ref().unwrap_or(&a["content"]);
                 let bytes = if let Some(text) = content.as_str() {
-                    crate::pdf_worker::generate(text, &a["options"])?
+                    crate::pdf_worker::generate(text, &a["options"], |reference| {
+                        self.pdf_image(reference, &a["options"])
+                    })?
                 } else {
                     let ops = content
                         .as_array()
@@ -225,6 +303,7 @@ impl Executor {
                         ops,
                         &a["options"],
                         |source| self.raw_bytes(source),
+                        |reference| self.pdf_image(reference, &a["options"]),
                     )?
                 };
                 self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
@@ -258,7 +337,9 @@ impl Executor {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                         Err(e) => return Err(e.into()),
                     };
-                    let bytes = crate::pdf_worker::generate(content, &Value::Null)?;
+                    let bytes = crate::pdf_worker::generate(content, &Value::Null, |reference| {
+                        self.pdf_image(reference, &Value::Null)
+                    })?;
                     self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
                     return Ok(format!("Successfully wrote to {path}"));
                 }
