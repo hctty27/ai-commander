@@ -1,5 +1,6 @@
 """Synthetic OIDC provider with real RSA signatures; Rust RP + issuer + relay."""
-import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
+import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
+from tls_fixture import ca,leaf
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 def port():
@@ -85,7 +86,7 @@ def callback(cb,cookie):return req(cb,headers={'Cookie':cookie} if cookie else {
 def resume(loc,cookie):
     return req(issuer+loc,headers={'Cookie':cookie,'Accept':'text/html'})
 def session_cookie(h):
-    return next(v.split(';')[0] for v in h.get_all('Set-Cookie') if v.startswith('aic_oidc_session='))
+    return next(v.split(';')[0] for v in h.get_all('Set-Cookie') if v.startswith(('aic_oidc_session=','__Host-aic_oidc_session=')))
 def csrf_for(html):
     return re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',html).group(1)
 def decide(id,csrf,cookie,origin=None):
@@ -214,6 +215,44 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('verified dashboard can revoke paired device',req(issuer+'/device/revoke',obj={'device_id':d['id']},headers=admin_headers)[0]==200)
         st,b,h=req(issuer+'/signin/logout',form={'csrf':csrf,'consent_id':''},headers={**cookie_headers,'Origin':issuer})
         check('single logout invalidates management cookie',st==204 and req(issuer+'/devices',headers=cookie_headers)[0]==401 and not req(issuer+'/admin/session',headers=cookie_headers)[1]['authenticated'])
+        # TLS combined mode: secure browser cookies and actual RFC7662
+        # backchannel over HTTPS, still with isolated test OIDC provider.
+        for proc in reversed(procs):
+            if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
+        issuer=f'https://127.0.0.1:{port()}';relay=issuer;resource=issuer+'/mcp'
+        ca_cert,ca_key=ca(pathlib.Path(td),'oidc-ca')
+        cert,tls_key=leaf(pathlib.Path(td),ca_cert,ca_key,'oidc-leaf')
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect(),urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca_cert))))
+        tls_env={**combined_env,'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
+        tls_env.pop('AIC_OAUTH_MOCK_LOOPBACK')
+        plaintext={k:v for k,v in tls_env.items() if not k.startswith('AIC_TLS_')}
+        r=subprocess.run([str(BIN/'server'),issuer.removeprefix('https://')],env={**os.environ,**plaintext},capture_output=True,timeout=10)
+        check('HTTPS combined issuer cannot start with plaintext listener',r.returncode!=0)
+        tls_process=launch('server',[issuer.removeprefix('https://')],tls_env,'HTTPS/WSS')
+        st,b,h=req(issuer+'/.well-known/oauth-protected-resource/mcp')
+        check('combined TLS discovery advertises HTTPS resource and issuer',st==200 and b['resource']==resource and b['authorization_servers']==[issuer])
+        st,b,h=req(issuer+'/signin/dashboard')
+        target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+        flow=h['Set-Cookie'].split(';')[0]
+        check('TLS login flow cookie uses Secure prefix and flag',flow.startswith('__Secure-aic_oidc_flow=') and '; Secure' in h['Set-Cookie'] and 'HttpOnly' in h['Set-Cookie'])
+        code=secrets.token_urlsafe(32);requests[code]=params
+        cb=issuer+'/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':code})
+        check('OIDC callback URI is HTTPS',params['redirect_uri']==issuer+'/signin/callback')
+        st,b,h=callback(cb,flow);assert st==303,(st,b);sess=session_cookie(h);session_header=next(v for v in h.get_all('Set-Cookie') if v.startswith('__Host-aic_oidc_session='))
+        check('HTTPS verified browser session is Host-prefixed Secure HttpOnly',st==303 and sess.startswith('__Host-') and '; Secure' in session_header and 'HttpOnly' in session_header and 'Path=/' in session_header and 'Domain=' not in session_header)
+        old_name='aic_oidc_session='+sess.split('=',1)[1]
+        check('plaintext-mode cookie name does not authenticate TLS management',req(issuer+'/devices',headers={'Cookie':old_name})[0]==401)
+        st,b,h=req(issuer+'/admin/session',headers={'Cookie':sess});csrf=b['csrf']
+        check('TLS browser cookie authenticates same-origin management',st==200 and b['authenticated'])
+        p,v=(lambda verifier:({'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(verifier)},verifier))(secrets.token_urlsafe(32))
+        st,b,h=req(issuer+'/authorize?'+urllib.parse.urlencode(p),headers={'Cookie':sess,'Accept':'text/html'})
+        consent=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+        st,b,h=decide(consent,csrf,sess);q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+        check('HTTPS authorization redirect binds trusted HTTPS issuer',st in (302,303) and q['iss']==[issuer] and q['state']==[p['state']])
+        st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
+        check('issued OAuth token uses encrypted MCP and HTTPS introspection',st==200 and mcp(b['access_token'])[0]==200)
+        st,b,h=req(issuer+'/signin/logout',form={'csrf':csrf,'consent_id':''},headers={'Cookie':sess,'Origin':issuer})
+        check('TLS logout clears Secure session and invalidates cookie',st==204 and '__Host-aic_oidc_session=' in h['Set-Cookie'] and '; Secure' in h['Set-Cookie'] and 'Max-Age=0' in h['Set-Cookie'] and req(issuer+'/devices',headers={'Cookie':sess})[0]==401)
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)

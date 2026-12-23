@@ -123,6 +123,7 @@ pub struct OidcLogin {
     client_id: String,
     inner: Arc<Mutex<Inner>>,
     mock: bool,
+    secure_cookies: bool,
 }
 fn getenv(name: &str) -> Result<String> {
     let v = std::env::var(name).with_context(|| format!("missing {name}"))?;
@@ -150,12 +151,13 @@ fn cookie(h: &HeaderMap, name: &str) -> Option<String> {
     }
     found
 }
-pub fn expire_cookie(name: &str, path: &str) -> String {
-    format!("{name}=; Path={path}; HttpOnly; SameSite=Lax; Max-Age=0")
+fn new_cookie(name: &str, value: &str, path: &str, seconds: u32, secure: bool) -> String {
+    format!(
+        "{name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={seconds}{}",
+        if secure { "; Secure" } else { "" }
+    )
 }
-fn new_cookie(name: &str, value: &str, path: &str, seconds: u32) -> String {
-    format!("{name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={seconds}")
-}
+
 impl OidcLogin {
     pub async fn from_env(local_issuer: &str) -> Result<Option<Self>> {
         let issuer = match std::env::var("AIC_OIDC_ISSUER") {
@@ -260,7 +262,22 @@ impl OidcLogin {
             client_id,
             inner: Default::default(),
             mock,
+            secure_cookies: local_issuer.starts_with("https://"),
         }))
+    }
+    fn flow_cookie(&self) -> &'static str {
+        if self.secure_cookies {
+            "__Secure-aic_oidc_flow"
+        } else {
+            FLOW_COOKIE
+        }
+    }
+    fn session_cookie(&self) -> &'static str {
+        if self.secure_cookies {
+            "__Host-aic_oidc_session"
+        } else {
+            SESSION_COOKIE
+        }
     }
     pub fn is_mock(&self) -> bool {
         self.mock
@@ -279,7 +296,7 @@ impl OidcLogin {
         let browser = secret();
         let mut i = self.inner.lock().unwrap();
         i.flows.retain(|_, f| f.deadline > Instant::now());
-        if let Some(previous) = cookie(h, FLOW_COOKIE) {
+        if let Some(previous) = cookie(h, self.flow_cookie()) {
             let b = digest(&previous);
             i.flows.retain(|_, f| f.browser != b);
         }
@@ -296,11 +313,17 @@ impl OidcLogin {
         );
         Ok((
             url.to_string(),
-            new_cookie(FLOW_COOKIE, &browser, "/signin", 300),
+            new_cookie(
+                self.flow_cookie(),
+                &browser,
+                "/signin",
+                300,
+                self.secure_cookies,
+            ),
         ))
     }
     pub async fn finish(&self, h: &HeaderMap, state: &str, code: &str) -> Result<(String, String)> {
-        let browser = cookie(h, FLOW_COOKIE).context("missing login cookie")?;
+        let browser = cookie(h, self.flow_cookie()).context("missing login cookie")?;
         let key = digest(state);
         let flow = {
             let mut i = self.inner.lock().unwrap();
@@ -352,7 +375,7 @@ impl OidcLogin {
         let csrf = secret();
         let mut i = self.inner.lock().unwrap();
         i.sessions.retain(|_, s| s.deadline > Instant::now());
-        if let Some(old) = cookie(h, SESSION_COOKIE) {
+        if let Some(old) = cookie(h, self.session_cookie()) {
             i.sessions.remove(&digest(&old));
         }
         ensure!(i.sessions.len() < MAX, "too many sessions");
@@ -365,7 +388,13 @@ impl OidcLogin {
         );
         Ok((
             flow.consent,
-            new_cookie(SESSION_COOKIE, &session, "/", 1800),
+            new_cookie(
+                self.session_cookie(),
+                &session,
+                "/",
+                1800,
+                self.secure_cookies,
+            ),
         ))
     }
     pub(crate) fn is_browser_token(&self, token: &str) -> bool {
@@ -376,7 +405,7 @@ impl OidcLogin {
             .contains_key(&digest(token))
     }
     pub fn csrf(&self, h: &HeaderMap) -> Option<String> {
-        let token = cookie(h, SESSION_COOKIE)?;
+        let token = cookie(h, self.session_cookie())?;
         let i = self.inner.lock().unwrap();
         i.sessions
             .get(&digest(&token))
@@ -391,15 +420,15 @@ impl OidcLogin {
         if !self.valid_csrf(h, csrf) {
             return false;
         }
-        if let Some(s) = cookie(h, SESSION_COOKIE) {
+        if let Some(s) = cookie(h, self.session_cookie()) {
             self.inner.lock().unwrap().sessions.remove(&digest(&s));
         }
         true
     }
-    pub fn clear_flow_cookie() -> String {
-        expire_cookie(FLOW_COOKIE, "/signin")
+    pub fn clear_flow_cookie(&self) -> String {
+        new_cookie(self.flow_cookie(), "", "/signin", 0, self.secure_cookies)
     }
-    pub fn clear_session_cookie() -> String {
-        expire_cookie(SESSION_COOKIE, "/")
+    pub fn clear_session_cookie(&self) -> String {
+        new_cookie(self.session_cookie(), "", "/", 0, self.secure_cookies)
     }
 }

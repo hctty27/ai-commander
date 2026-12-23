@@ -10,7 +10,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 #[tokio::main]
@@ -21,13 +21,18 @@ async fn main() -> Result<()> {
             .context("agent BASE_URL TEST_ROOT DEVICE_NAME")?,
     )?;
     ensure!(
-        base.scheme() == "http"
+        matches!(base.scheme(), "http" | "https")
             && matches!(base.host_str(), Some("127.0.0.1" | "[::1]"))
             && base.username().is_empty()
             && base.password().is_none()
             && base.query().is_none()
-            && base.fragment().is_none(),
+            && base.fragment().is_none()
+            && base.path() == "/",
         "isolated preview accepts loopback only"
+    );
+    ensure!(
+        base.scheme() == "https" || !ai_commander::tls::explicit_ca(),
+        "explicit TLS CA requires HTTPS; no plaintext fallback"
     );
     ensure!(
         unsafe { libc::geteuid() } != 0,
@@ -42,11 +47,13 @@ async fn main() -> Result<()> {
         .collect();
     let root = root.with_commands(commands);
     let name = args.get(3).context("missing device name")?;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    let http = ai_commander::tls::http_builder(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5)),
+    )?
+    .build()?;
     let store = args
         .windows(2)
         .find(|a| a[0] == "--state-dir")
@@ -103,13 +110,23 @@ async fn main() -> Result<()> {
         c
     };
     let mut u = base.join("/agent")?;
-    u.set_scheme("ws")
-        .map_err(|_| anyhow::anyhow!("invalid scheme"))?;
+    u.set_scheme(if base.scheme() == "https" {
+        "wss"
+    } else {
+        "ws"
+    })
+    .map_err(|_| anyhow::anyhow!("invalid scheme"))?;
     let mut request = u.as_str().into_client_request()?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", credential.device_token))?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
-    let (mut socket, _) = connect_async(request).await?;
+    let (mut socket, _) = connect_async_tls_with_config(
+        request,
+        None,
+        false,
+        ai_commander::tls::websocket_connector()?,
+    )
+    .await?;
     let ready = socket.next().await.context("relay disconnected")??;
     let Message::Text(ready) = ready else {
         anyhow::bail!("bad handshake")

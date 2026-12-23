@@ -368,22 +368,25 @@ pub struct AuthorizationServer {
     oidc: Option<crate::oidc_login::OidcLogin>,
     shared_dashboard: bool,
 }
-fn literal_local(raw: &str, path: Option<&str>) -> Result<Url> {
+fn local_url(raw: &str, path: Option<&str>, scheme: &str) -> Result<Url> {
     let url = Url::parse(raw)?;
     let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
     ensure!(
-        url.scheme() == "http"
+        url.scheme() == scheme
             && host.parse::<IpAddr>().is_ok_and(|i| i.is_loopback())
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "authorization preview requires literal loopback HTTP URLs"
+        "authorization preview requires configured scheme and literal loopback URLs"
     );
     if let Some(path) = path {
         ensure!(url.path() == path, "incorrect preview URL path");
     }
     Ok(url)
+}
+fn literal_local(raw: &str, path: Option<&str>) -> Result<Url> {
+    local_url(raw, path, "http")
 }
 fn required(name: &str) -> Result<String> {
     let s = std::env::var(name).with_context(|| format!("missing {name}"))?;
@@ -447,10 +450,15 @@ impl AuthorizationServer {
             "authorization server is local preview only"
         );
         let issuer = required("AIC_AUTH_ISSUER")?;
-        literal_local(&issuer, Some("/"))?;
+        let scheme = if crate::tls::configured()? {
+            "https"
+        } else {
+            "http"
+        };
+        local_url(&issuer, Some("/"), scheme)?;
         ensure!(!issuer.ends_with('/'), "issuer must omit trailing slash");
         let resource = required("AIC_AUTH_RESOURCE")?;
-        let u = literal_local(&resource, Some("/mcp"))?;
+        let u = local_url(&resource, Some("/mcp"), scheme)?;
         ensure!(u.as_str() == resource, "resource must be canonical");
         let client_id = required("AIC_AUTH_CLIENT_ID")?;
         ensure!(urlsafe(&client_id), "invalid registered public client");
@@ -631,7 +639,15 @@ impl AuthorizationServer {
             .with_state(self)
     }
     pub fn check_bind(&self, addr: std::net::SocketAddr) -> Result<()> {
-        let expected = literal_local(&self.issuer, Some("/"))?;
+        let expected = local_url(
+            &self.issuer,
+            Some("/"),
+            if crate::tls::configured()? {
+                "https"
+            } else {
+                "http"
+            },
+        )?;
         ensure!(
             addr.ip().is_loopback() && expected.port_or_known_default() == Some(addr.port()),
             "issuer must identify bound loopback port"
@@ -651,7 +667,7 @@ async fn issuer_host_gate(
     next: Next,
 ) -> Response {
     let mut hosts = req.headers().get_all(header::HOST).iter();
-    let expected = s.issuer.strip_prefix("http://").expect("validated issuer");
+    let expected = s.issuer.split_once("://").expect("validated issuer").1;
     if hosts.next().and_then(|h| h.to_str().ok()) != Some(expected) || hosts.next().is_some() {
         return error(StatusCode::BAD_REQUEST, "invalid_host");
     }
@@ -1054,13 +1070,12 @@ async fn signin_callback(
         return error(StatusCode::UNAUTHORIZED, "identity_login_denied");
     }
     match oidc.finish(&h, getp(&p, "state"), getp(&p, "code")).await {
-        Ok((id, cookie)) if s.shared_dashboard && id == "__dashboard__" => redirect_to(
-            "/",
-            &[cookie, crate::oidc_login::OidcLogin::clear_flow_cookie()],
-        ),
+        Ok((id, cookie)) if s.shared_dashboard && id == "__dashboard__" => {
+            redirect_to("/", &[cookie, oidc.clear_flow_cookie()])
+        }
         Ok((id, cookie)) if pending_valid(&s, &id) => redirect_to(
             &format!("/authorize/resume?consent_id={id}"),
-            &[cookie, crate::oidc_login::OidcLogin::clear_flow_cookie()],
+            &[cookie, oidc.clear_flow_cookie()],
         ),
         _ => error(StatusCode::UNAUTHORIZED, "identity_login_denied"),
     }
@@ -1101,13 +1116,13 @@ async fn signout(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes
     if pending_valid(&s, id) {
         redirect_to(
             &format!("/authorize/resume?consent_id={id}"),
-            &[crate::oidc_login::OidcLogin::clear_session_cookie()],
+            &[oidc.clear_session_cookie()],
         )
     } else {
         let mut r = secure(StatusCode::NO_CONTENT.into_response());
         r.headers_mut().insert(
             header::SET_COOKIE,
-            HeaderValue::from_str(&crate::oidc_login::OidcLogin::clear_session_cookie()).unwrap(),
+            HeaderValue::from_str(&oidc.clear_session_cookie()).unwrap(),
         );
         r
     }

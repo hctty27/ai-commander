@@ -33,12 +33,5 @@ async fn main() -> Result<()> {
         Err(std::env::VarError::NotPresent) => s.with_oauth_resource(oauth).router(),
         Err(e) => return Err(e.into()),
     };
-    let listen = tokio::net::TcpListener::bind(addr).await?;
-    println!("AI Commander isolated preview on {}", listen.local_addr()?);
-    axum::serve(listen, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
+    ai_commander::tls::serve(router, addr, "AI Commander isolated preview on").await
 }

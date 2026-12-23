@@ -16,6 +16,7 @@ jobs:
       - run: python3 tests/oidc_login.py
       - run: python3 tests/oauth_registration.py
       - run: python3 tests/cimd.py
+      - run: python3 tests/tls_transport.py
       - run: cargo +1.91.1 test --locked
   static-linux:
     runs-on: ubuntu-latest

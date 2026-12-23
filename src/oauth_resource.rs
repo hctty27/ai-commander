@@ -126,6 +126,10 @@ impl OAuthResource {
             Err(std::env::VarError::NotPresent) => false,
             Err(e) => return Err(e.into()),
         };
+        ensure!(
+            !test || (!crate::tls::configured()? && !crate::tls::explicit_ca()),
+            "TLS configuration cannot use plaintext OAuth introspection"
+        );
         let issuer = required("AIC_OAUTH_ISSUER")?;
         let resource_url = checked_url(&resource, test)?;
         let issuer_url = checked_url(&issuer, test)?;
@@ -162,12 +166,14 @@ impl OAuthResource {
         );
         let mut metadata = resource_url.clone();
         metadata.set_path("/.well-known/oauth-protected-resource/mcp");
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(6))
-            .build()?;
+        let client = crate::tls::http_builder(
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(6)),
+        )?
+        .build()?;
         Ok(Some(Self {
             client,
             resource,

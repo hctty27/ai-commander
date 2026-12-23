@@ -12,5 +12,6 @@ pub mod process;
 pub mod relay;
 pub mod search;
 pub mod support;
+pub mod tls;
 pub mod tools;
 pub mod wire;
