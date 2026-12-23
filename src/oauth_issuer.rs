@@ -1,13 +1,18 @@
 //! Isolated single-owner authorization server preview. Oxide Auth implements
 //! the OAuth grant state machines and PKCE; storage and explicit consent are
-//! bounded, in-memory and deliberately reset on restart. Never expose publicly.
-use crate::wire::{digest, secret};
+//! bounded; optional private SQLite preserves hashed issued grants. Pending
+//! consent and codes are deliberately reset on restart. Never expose publicly.
+use crate::{
+    oauth_db::{AuthDb, SavedToken},
+    wire::{digest, secret},
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{FromRequest, RawQuery, State},
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -72,13 +77,97 @@ struct Stored {
     grant: Grant,
     family: Uuid,
 }
-#[derive(Default)]
 struct TokenStore {
     access: HashMap<Hash, Stored>,
     refresh: HashMap<Hash, Stored>,
     spent: HashMap<Hash, (Uuid, chrono::DateTime<Utc>)>,
+    db: Option<AuthDb>,
+    healthy: bool,
+}
+impl Default for TokenStore {
+    fn default() -> Self {
+        Self {
+            access: HashMap::new(),
+            refresh: HashMap::new(),
+            spent: HashMap::new(),
+            db: None,
+            healthy: true,
+        }
+    }
 }
 impl TokenStore {
+    fn persistent(db: AuthDb, template: Grant) -> Result<Self> {
+        let mut s = Self::default();
+        for record in db.load(MAX)? {
+            let until = chrono::DateTime::from_timestamp(record.expires, 0)
+                .context("invalid OAuth expiry")?;
+            let mut grant = template.clone();
+            grant.until = until;
+            match record.kind {
+                0 => {
+                    s.access.insert(
+                        record.hash,
+                        Stored {
+                            grant,
+                            family: record.family,
+                        },
+                    );
+                }
+                1 => {
+                    s.refresh.insert(
+                        record.hash,
+                        Stored {
+                            grant,
+                            family: record.family,
+                        },
+                    );
+                }
+                2 => {
+                    s.spent.insert(record.hash, (record.family, until));
+                }
+                _ => anyhow::bail!("invalid OAuth token type"),
+            }
+        }
+        s.db = Some(db);
+        s.prune();
+        Ok(s)
+    }
+    fn persist(&mut self) -> Result<(), ()> {
+        if !self.healthy {
+            return Err(());
+        }
+        if self.db.is_none() {
+            return Ok(());
+        }
+        let mut rows = Vec::new();
+        for (kind, map) in [(0, &self.access), (1, &self.refresh)] {
+            for (hash, stored) in map {
+                rows.push(SavedToken {
+                    kind,
+                    hash: *hash,
+                    family: stored.family,
+                    expires: stored.grant.until.timestamp(),
+                });
+            }
+        }
+        for (hash, (family, expires)) in &self.spent {
+            rows.push(SavedToken {
+                kind: 2,
+                hash: *hash,
+                family: *family,
+                expires: expires.timestamp(),
+            });
+        }
+        if self.db.as_mut().unwrap().save(&rows).is_err() {
+            self.healthy = false;
+            eprintln!(
+                "OAuth durable grant state write failed; denying all access tokens until operator checks storage"
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
     fn prune(&mut self) {
         let now = Utc::now();
         self.access.retain(|_, v| v.grant.until > now);
@@ -90,16 +179,23 @@ impl TokenStore {
         self.refresh.retain(|_, v| v.family != family);
         // Retain spent hashes until absolute expiry so replay cannot recreate a family.
     }
-    fn replay(&mut self, token: &str) -> bool {
+    fn replay(&mut self, token: &str) -> Result<bool, ()> {
+        if !self.healthy {
+            return Err(());
+        }
         self.prune();
         if let Some((family, _)) = self.spent.get(&digest(token)).copied() {
             self.remove_family(family);
-            true
+            self.persist()?;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
-    fn revoke(&mut self, token: &str) {
+    fn revoke(&mut self, token: &str) -> Result<(), ()> {
+        if !self.healthy {
+            return Err(());
+        }
         let h = digest(token);
         let family = self
             .access
@@ -108,8 +204,10 @@ impl TokenStore {
             .map(|v| v.family)
             .or_else(|| self.spent.get(&h).map(|v| v.0));
         if let Some(family) = family {
-            self.remove_family(family)
+            self.remove_family(family);
+            self.persist()?;
         }
+        Ok(())
     }
     fn mint(
         &mut self,
@@ -117,7 +215,8 @@ impl TokenStore {
         family: Uuid,
         expires: chrono::DateTime<Utc>,
     ) -> Result<IssuedToken, ()> {
-        if self.access.len() + self.refresh.len() + self.spent.len() >= MAX || expires <= Utc::now()
+        if self.access.len() + self.refresh.len() + self.spent.len() + 2 > MAX
+            || expires <= Utc::now()
         {
             return Err(());
         }
@@ -145,21 +244,31 @@ impl TokenStore {
 }
 impl Issuer for TokenStore {
     fn issue(&mut self, grant: Grant) -> Result<IssuedToken, ()> {
+        if !self.healthy {
+            return Err(());
+        }
         self.prune();
-        self.mint(
+        let result = self.mint(
             grant,
             Uuid::new_v4(),
             Utc::now() + Duration::hours(FAMILY_HOURS),
-        )
+        );
+        self.persist()?;
+        result
     }
     fn refresh(&mut self, refresh: &str, grant: Grant) -> Result<RefreshedToken, ()> {
+        if !self.healthy {
+            return Err(());
+        }
         self.prune();
         let h = digest(refresh);
         let old = self.refresh.remove(&h).ok_or(())?;
         // Rotate both tokens; old refresh reuse later revokes this entire family.
         self.remove_family(old.family);
         self.spent.insert(h, (old.family, old.grant.until));
-        let next = self.mint(grant, old.family, old.grant.until)?;
+        let next = self.mint(grant, old.family, old.grant.until);
+        self.persist()?;
+        let next = next?;
         Ok(RefreshedToken {
             token: next.token,
             refresh: next.refresh,
@@ -168,6 +277,9 @@ impl Issuer for TokenStore {
         })
     }
     fn recover_token<'a>(&'a self, token: &'a str) -> Result<Option<Grant>, ()> {
+        if !self.healthy {
+            return Err(());
+        }
         Ok(self
             .access
             .get(&digest(token))
@@ -175,6 +287,9 @@ impl Issuer for TokenStore {
             .map(|v| v.grant.clone()))
     }
     fn recover_refresh<'a>(&'a self, token: &'a str) -> Result<Option<Grant>, ()> {
+        if !self.healthy {
+            return Err(());
+        }
         Ok(self
             .refresh
             .get(&digest(token))
@@ -259,12 +374,36 @@ impl AuthorizationServer {
             ExactUrl::new(redirect.clone())?.into(),
             SCOPE.parse()?,
         ));
+        let tokens = match std::env::var_os("AIC_AUTH_DB") {
+            Some(path) => {
+                let identity = digest(&serde_json::to_string(&[
+                    &issuer,
+                    &resource,
+                    &client_id,
+                    &redirect,
+                    &owner_subject,
+                ])?);
+                let template = Grant {
+                    owner_id: owner_subject.clone(),
+                    client_id: client_id.clone(),
+                    scope: SCOPE.parse()?,
+                    redirect_uri: redirect.parse()?,
+                    until: Utc::now(),
+                    extensions: Default::default(),
+                };
+                TokenStore::persistent(
+                    AuthDb::open(std::path::Path::new(&path), &identity)?,
+                    template,
+                )?
+            }
+            None => TokenStore::default(),
+        };
         let introspection_auth_hash =
             digest(&format!("Basic {}", STANDARD.encode(format!("{id}:{key}"))));
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
                 codes: Default::default(),
-                tokens: Default::default(),
+                tokens,
                 pending: Default::default(),
                 registrar,
             })),
@@ -282,10 +421,16 @@ impl AuthorizationServer {
             .route("/.well-known/oauth-authorization-server", get(metadata))
             .route("/authorize", get(prepare_consent))
             .route("/authorize/decision", post(decide))
+            .route("/authorize/browser-decision", post(browser_decide))
+            .route("/assets/consent.css", get(consent_css))
             .route("/token", post(token))
             .route("/introspect", post(introspect))
             .route("/revoke", post(revoke))
             .layer(axum::extract::DefaultBodyLimit::max(16384))
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                issuer_host_gate,
+            ))
             .with_state(self)
     }
     pub fn check_bind(&self, addr: std::net::SocketAddr) -> Result<()> {
@@ -302,6 +447,18 @@ impl AuthorizationServer {
         ensure!(addr.ip() == host, "issuer and bound host mismatch");
         Ok(())
     }
+}
+async fn issuer_host_gate(
+    State(s): State<AuthorizationServer>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let expected = s.issuer.strip_prefix("http://").expect("validated issuer");
+    if hosts.next().and_then(|h| h.to_str().ok()) != Some(expected) || hosts.next().is_some() {
+        return error(StatusCode::BAD_REQUEST, "invalid_host");
+    }
+    next.run(req).await
 }
 fn response(status: StatusCode, value: Value) -> Response {
     secure((status, Json(value)).into_response())
@@ -375,6 +532,7 @@ async fn metadata(State(s): State<AuthorizationServer>) -> Response {
 async fn prepare_consent(
     State(s): State<AuthorizationServer>,
     RawQuery(query): RawQuery,
+    headers: HeaderMap,
 ) -> Response {
     let Some(query) = query else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -422,10 +580,101 @@ async fn prepare_consent(
             deadline: Instant::now() + StdDuration::from_secs(300),
         },
     );
+    drop(i);
+    if headers
+        .get(header::ACCEPT)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|x| x.trim().starts_with("text/html")))
+    {
+        return consent_page(&s, &id);
+    }
     response(
         StatusCode::OK,
         json!({"consent_id":id,"client_id":s.client_id,"redirect_uri":s.redirect,"resource":s.resource,"scope":SCOPE,"requires_owner_consent":true,"preview":true}),
     )
+}
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+fn consent_page(s: &AuthorizationServer, id: &str) -> Response {
+    let mut html = include_str!("../web/consent.html").to_owned();
+    for (key, value) in [
+        ("CLIENT", s.client_id.as_str()),
+        ("RESOURCE", s.resource.as_str()),
+        ("REDIRECT", s.redirect.as_str()),
+        ("SCOPE", SCOPE),
+        ("ID", id),
+    ] {
+        html = html.replace(&format!("{{{{{key}}}}}"), &html_escape(value));
+    }
+    let destination = Url::parse(&s.redirect)
+        .expect("validated URL")
+        .origin()
+        .ascii_serialization();
+    let csp = format!(
+        "default-src 'none'; style-src 'self'; form-action 'self' {destination}; frame-ancestors 'none'; base-uri 'none'"
+    );
+    let mut r = secure(
+        (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            html,
+        )
+            .into_response(),
+    );
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&csp).expect("validated origin"),
+    );
+    r
+}
+async fn consent_css() -> Response {
+    secure(
+        (
+            [
+                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            include_str!("../web/consent.css"),
+        )
+            .into_response(),
+    )
+}
+async fn browser_decide(
+    State(s): State<AuthorizationServer>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origins: Vec<_> = h.get_all(header::ORIGIN).iter().collect();
+    if origins.len() != 1 || origins[0].to_str().ok() != Some(s.issuer.as_str()) {
+        return error(StatusCode::FORBIDDEN, "invalid_origin");
+    }
+    let Some(p) = form(&h, &body) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !exactly(&p, &["consent_id", "credential", "decision"])
+        || !matches!(getp(&p, "decision"), "allow" | "deny")
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let presented = digest(&format!("Bearer {}", getp(&p, "credential")));
+    if !bool::from(presented.ct_eq(&s.owner_hash)) {
+        return error(StatusCode::UNAUTHORIZED, "owner_required");
+    }
+    decide_inner(
+        s,
+        Consent {
+            consent_id: getp(&p, "consent_id").into(),
+            allow: getp(&p, "decision") == "allow",
+        },
+    )
+    .await
 }
 #[derive(Deserialize)]
 struct Consent {
@@ -440,6 +689,9 @@ async fn decide(
     if !auth(&h, &s.owner_hash) {
         return error(StatusCode::UNAUTHORIZED, "owner_required");
     }
+    decide_inner(s, p).await
+}
+async fn decide_inner(s: AuthorizationServer, p: Consent) -> Response {
     let pending = {
         s.inner
             .lock()
@@ -548,14 +800,27 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         tokens,
         ..
     } = &mut *i;
-    if is_refresh {
-        if tokens.replay(getp(&p, "refresh_token")) {
-            return error(StatusCode::BAD_REQUEST, "invalid_grant");
+    if !tokens.healthy {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_storage_unavailable",
+        );
+    }
+    let result = if is_refresh {
+        match tokens.replay(getp(&p, "refresh_token")) {
+            Ok(true) => return error(StatusCode::BAD_REQUEST, "invalid_grant"),
+            Ok(false) => {}
+            Err(()) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_storage_unavailable",
+                );
+            }
         }
         let ep = Generic {
             registrar: &*registrar,
             authorizer: Vacant,
-            issuer: tokens,
+            issuer: &mut *tokens,
             solicitor: Vacant,
             scopes: Vacant,
             response: Vacant,
@@ -569,7 +834,7 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
             Generic {
                 registrar: &*registrar,
                 authorizer: codes,
-                issuer: tokens,
+                issuer: &mut *tokens,
                 solicitor: Vacant,
                 scopes: Vacant,
                 response: Vacant,
@@ -580,6 +845,14 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
             Ok(r) => secure(r.into_response()),
             Err(_) => error(StatusCode::BAD_REQUEST, "invalid_grant"),
         }
+    };
+    if !tokens.healthy {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_storage_unavailable",
+        )
+    } else {
+        result
     }
 }
 async fn introspect(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) -> Response {
@@ -593,6 +866,12 @@ async fn introspect(State(s): State<AuthorizationServer>, h: HeaderMap, body: By
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let i = s.inner.lock().unwrap();
+    if !i.tokens.healthy {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_storage_unavailable",
+        );
+    }
     match i.tokens.recover_token(getp(&p, "token")) {
         Ok(Some(g)) => response(
             StatusCode::OK,
@@ -612,7 +891,18 @@ async fn revoke(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes)
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    s.inner.lock().unwrap().tokens.revoke(getp(&p, "token"));
+    if s.inner
+        .lock()
+        .unwrap()
+        .tokens
+        .revoke(getp(&p, "token"))
+        .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_storage_unavailable",
+        );
+    }
     secure(StatusCode::OK.into_response())
 }
 

@@ -1,5 +1,5 @@
 """Actual Rust issuer + relay + agent; all identities and files synthetic."""
-import base64,hashlib,json,os,pathlib,re,secrets,socket,subprocess,tempfile,urllib.error,urllib.parse,urllib.request
+import base64,hashlib,json,os,pathlib,re,secrets,socket,sqlite3,subprocess,tempfile,urllib.error,urllib.parse,urllib.request
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 def port():
@@ -21,8 +21,8 @@ http=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
 def check(label,cond):
     assert cond,label
     print('PASS',label,flush=True)
-def req(url,*,form=None,obj=None,auth=None,mcp=False):
-    h={}
+def req(url,*,form=None,obj=None,auth=None,mcp=False,headers=None):
+    h=dict(headers or {})
     if auth:h['Authorization']=auth
     if mcp:h['Accept']='application/json, text/event-stream'
     if form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
@@ -83,6 +83,7 @@ try:
     launch('server',[relay.removeprefix('http://')],{'AIC_TEST_OWNER_TOKEN':admin,'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':'relay-introspector','AIC_OAUTH_CLIENT_SECRET':shared,'AIC_OAUTH_OWNER_SUBJECT':subject,'AIC_OAUTH_MOCK_LOOPBACK':'1'},'isolated preview')
     st,b,h=req(issuer+'/.well-known/oauth-authorization-server')
     check('actual issuer metadata discovery',st==200 and b['issuer']==issuer and b['token_endpoint']==issuer+'/token' and b['code_challenge_methods_supported']==['S256'])
+    check('issuer rejects foreign Host header',req(issuer+'/.well-known/oauth-authorization-server',headers={'Host':'untrusted.invalid'})[0]==400)
     p,verifier=request_params()
     for k,v in [('redirect_uri','http://127.0.0.1:9/wrong'),('client_id','unknown'),('resource','http://127.0.0.1:9/mcp'),('scope','mcp:admin'),('response_type','token'),('state',''),('code_challenge_method','plain'),('code_challenge','short')]:
         st,b,h=authorize({**p,k:v});check('no redirect on invalid authorization '+k,st==400 and h.get('Location') is None)
@@ -149,6 +150,68 @@ try:
         check('real authorization outage fails closed',init(old_access)[0]==503)
         auth_process=launch('auth_server',[issuer.removeprefix('http://')],env,'local OAuth authorization preview')
         check('preview restart revokes in-memory grants',init(old_access)[0]==401 and refresh(old_refresh)[0]==400)
+        # A browser request receives a real consent page, not JSON, and
+        # must explicitly authenticate and submit the exact one-time request.
+        p,v=request_params()
+        st,b,h=req(issuer+'/authorize?'+urllib.parse.urlencode(p),headers={'Accept':'text/html'})
+        html=b['raw'];browser_nonce=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',html).group(1)
+        check('browser receives exact authorization details and no credential',st==200 and h['Content-Type'].startswith('text/html') and resource in html and redirect in html and client in html and owner not in html)
+        check('consent HTML prevents embedding and caching',h['Cache-Control']=='no-store' and "frame-ancestors 'none'" in h['Content-Security-Policy'])
+        st,css,h=req(issuer+'/assets/consent.css')
+        check('embedded consent stylesheet is served',st==200 and h['Content-Type'].startswith('text/css') and 'no-store' in h['Cache-Control'])
+        browser_form={'consent_id':browser_nonce,'credential':owner,'decision':'allow'}
+        check('browser consent rejects wrong origin',req(issuer+'/authorize/browser-decision',form=browser_form,headers={'Origin':'http://127.0.0.1:9'})[0]==403)
+        check('browser consent rejects missing origin',req(issuer+'/authorize/browser-decision',form=browser_form)[0]==403)
+        check('browser consent rejects wrong credential',req(issuer+'/authorize/browser-decision',form={**browser_form,'credential':'wrong'},headers={'Origin':issuer})[0]==401)
+        st,b,h=req(issuer+'/authorize/browser-decision',form=browser_form,headers={'Origin':issuer})
+        returned=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+        check('explicit browser authorization redirects with correct state',st in (302,303) and returned['state']==[p['state']] and 'code' in returned)
+        check('browser consent can only be used once',req(issuer+'/authorize/browser-decision',form=browser_form,headers={'Origin':issuer})[0]==400)
+        st,b,_=exchange(returned['code'][0],v)
+        check('browser-granted OAuth code is redeemable',st==200 and init(b['access_token'])[0]==200)
+        # Move to a separate private SQLite-backed preview, preserve only issued
+        # grants and used refresh digests across restart.
+        auth_process.terminate();auth_process.wait(timeout=5)
+        dbpath=pathlib.Path(td)/'oauth.db'
+        persistent_env={**env,'AIC_AUTH_DB':str(dbpath)}
+        bad_dir=pathlib.Path(td)/'not-private';bad_dir.mkdir(mode=0o755)
+        bad=subprocess.run([str(BIN/'auth_server'),issuer.removeprefix('http://')],env={**os.environ,**persistent_env,'AIC_AUTH_DB':str(bad_dir/'oauth.db')},capture_output=True,timeout=5)
+        check('OAuth database rejects non-private directory',bad.returncode!=0 and b'private' in bad.stderr)
+        auth_process=launch('auth_server',[issuer.removeprefix('http://')],persistent_env,'local OAuth authorization preview')
+        check('OAuth database private mode',dbpath.stat().st_mode&0o777==0o600)
+        competing=subprocess.run([str(BIN/'auth_server'),issuer.removeprefix('http://')],env={**os.environ,**persistent_env},capture_output=True,timeout=5)
+        check('database refuses concurrent issuer process',competing.returncode!=0 and b'already used' in competing.stderr)
+        p,v=request_params();code=make_code(p)['code'][0];st,b,_=exchange(code,v);assert st==200
+        a1,r1=b['access_token'],b['refresh_token']
+        with sqlite3.connect(dbpath) as db:
+            hashes={bytes(v[0]) for v in db.execute('select hash from auth_tokens')}
+        check('persistent store contains hashed access and refresh only',hashlib.sha256(a1.encode()).digest() in hashes and hashlib.sha256(r1.encode()).digest() in hashes and a1.encode() not in dbpath.read_bytes() and r1.encode() not in dbpath.read_bytes())
+        p,v=request_params();unused_code=make_code(p)['code'][0]
+        auth_process.terminate();auth_process.wait(timeout=5)
+        changed=subprocess.run([str(BIN/'auth_server'),issuer.removeprefix('http://')],env={**os.environ,**persistent_env,'AIC_AUTH_OWNER_SUBJECT':'other-owner'},capture_output=True,timeout=5)
+        check('database bound to exact configured owner and resource identity',changed.returncode!=0 and b'different issuer' in changed.stderr)
+        auth_process=launch('auth_server',[issuer.removeprefix('http://')],persistent_env,'local OAuth authorization preview')
+        check('valid access persists across issuer restart',init(a1)[0]==200)
+        check('unredeemed authorization code invalidated on restart',exchange(unused_code,v)[0]==400)
+        st,b,_=refresh(r1);check('refresh works after restart',st==200)
+        a2,r2=b['access_token'],b['refresh_token']
+        auth_process.terminate();auth_process.wait(timeout=5)
+        auth_process=launch('auth_server',[issuer.removeprefix('http://')],persistent_env,'local OAuth authorization preview')
+        check('rotation survives restart',init(a1)[0]==401 and init(a2)[0]==200)
+        check('spent refresh replay survives restart',refresh(r1)[0]==400 and init(a2)[0]==401 and refresh(r2)[0]==400)
+        p,v=request_params();code=make_code(p)['code'][0];st,b,_=exchange(code,v);assert st==200
+        a3,r3=b['access_token'],b['refresh_token']
+        assert req(issuer+'/revoke',form={'client_id':client,'token':a3})[0]==200
+        auth_process.terminate();auth_process.wait(timeout=5)
+        auth_process=launch('auth_server',[issuer.removeprefix('http://')],persistent_env,'local OAuth authorization preview')
+        check('explicit family revocation survives restart',init(a3)[0]==401 and refresh(r3)[0]==400)
+        # Synthetic storage-error injection; must not acknowledge uncommitted
+        # rotation and must deny even previously valid tokens while unhealthy.
+        p,v=request_params();code=make_code(p)['code'][0];st,b,_=exchange(code,v);assert st==200
+        a4,r4=b['access_token'],b['refresh_token']
+        with sqlite3.connect(dbpath) as db:db.execute("CREATE TRIGGER test_failure BEFORE INSERT ON auth_tokens BEGIN SELECT RAISE(ABORT,'synthetic write failure'); END")
+        check('failed persistence cannot acknowledge token rotation',refresh(r4)[0]==503)
+        check('storage failure causes issuer and relay to fail closed',inspect(a4)[0]==503 and init(a4)[0]==503)
         agent.terminate();agent.wait(timeout=5)
 finally:
     for p in reversed(procs):

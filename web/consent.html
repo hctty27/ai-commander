@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorize · AI Commander</title><link rel="stylesheet" href="/assets/consent.css"></head>
+<body><main class="card">
+<div class="brand"><span class="mark">&gt;_</span> AI Commander <span class="badge">Local preview</span></div>
+<h1>Connect AI assistant</h1>
+<p class="intro">Review the requested access before authorizing the application.</p>
+<dl><dt>Application</dt><dd>{{CLIENT}}</dd><dt>Resource</dt><dd>{{RESOURCE}}</dd><dt>Return to</dt><dd>{{REDIRECT}}</dd><dt>Permission</dt><dd>Use the remote MCP tools on your authorized devices ({{SCOPE}}).</dd></dl>
+<div class="notice">This is an isolated local test. Use only the generated test owner credential. Google or email login is not yet enabled.</div>
+<form method="post" action="/authorize/browser-decision">
+<input type="hidden" name="consent_id" value="{{ID}}">
+<label for="credential">Local test owner credential</label><input id="credential" name="credential" type="password" autocomplete="off" required>
+<div class="actions"><button name="decision" value="deny" class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div>
+</form><p class="foot">This one-time request expires in five minutes. Authorization is still subject to device permissions.</p>
+</main></body></html>

@@ -3,6 +3,7 @@ pub mod calls;
 pub mod db;
 pub mod documents;
 pub mod history;
+mod oauth_db;
 pub mod oauth_issuer;
 pub mod oauth_resource;
 pub mod process;
