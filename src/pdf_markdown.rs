@@ -1,5 +1,6 @@
 // Bounded native PDF layout. Markdown is parsed into styled content, never
 // evaluated as HTML, JavaScript, a local pathname or a remote resource.
+use crate::pdf_unicode::{Fonts, cjk_break, needs_font};
 use anyhow::{Context, Result, bail, ensure};
 use lopdf::{
     Dictionary, Document, Object, Stream,
@@ -8,6 +9,7 @@ use lopdf::{
 };
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 mod metrics {
     include!("pdf_font_metrics.rs");
@@ -151,16 +153,22 @@ struct Style {
     code: bool,
     strike: bool,
     link: bool,
+    unicode: bool,
 }
 impl Style {
     fn font(self) -> usize {
-        if self.code {
+        if self.unicode {
+            if self.bold { 6 } else { 5 }
+        } else if self.code {
             4
         } else {
             usize::from(self.bold) + 2 * usize::from(self.italic)
         }
     }
-    fn width(self, c: char, size: f32) -> f32 {
+    fn width(self, c: char, size: f32, fonts: &Fonts) -> f32 {
+        if self.unicode {
+            return fonts.width(c, self.bold, size);
+        }
         if self.code {
             return size * 0.6;
         }
@@ -195,15 +203,20 @@ fn push(s: &mut Line, text: &str, style: Style) {
         });
     }
 }
-fn line_width(line: &Line, size: f32) -> f32 {
+fn line_width(line: &Line, size: f32, fonts: &Fonts) -> f32 {
     line.iter()
-        .map(|s| s.text.chars().map(|c| s.style.width(c, size)).sum::<f32>())
+        .map(|s| {
+            s.text
+                .chars()
+                .map(|c| s.style.width(c, size, fonts))
+                .sum::<f32>()
+        })
         .sum()
 }
 // Preserve inline style boundaries while wrapping at words (and split an
 // oversize unbroken token safely). Explicit line breaks survive, soft breaks
 // are normalized by the Markdown parser.
-fn wrap(line: &Line, size: f32, max: f32) -> Vec<Line> {
+fn wrap(line: &Line, size: f32, max: f32, fonts: &Fonts) -> Vec<Line> {
     let mut out = Vec::new();
     let mut row = Line::new();
     let mut word = Line::new();
@@ -217,8 +230,8 @@ fn wrap(line: &Line, size: f32, max: f32) -> Vec<Line> {
         if word.is_empty() {
             return;
         }
-        let sw = space.map(|s| s.width(' ', size)).unwrap_or(0.);
-        if !row.is_empty() && *rw + sw + line_width(word, size) > max {
+        let sw = space.map(|s| s.width(' ', size, fonts)).unwrap_or(0.);
+        if !row.is_empty() && *rw + sw + line_width(word, size, fonts) > max {
             out.push(std::mem::take(row));
             *rw = 0.;
             *space = None;
@@ -226,26 +239,26 @@ fn wrap(line: &Line, size: f32, max: f32) -> Vec<Line> {
         if !row.is_empty() {
             if let Some(s) = space.take() {
                 push(row, " ", s);
-                *rw += s.width(' ', size);
+                *rw += s.width(' ', size, fonts);
             }
         } else {
             *space = None;
         }
         for span in std::mem::take(word) {
             for c in span.text.chars() {
-                if !row.is_empty() && *rw + span.style.width(c, size) > max {
+                if !row.is_empty() && *rw + span.style.width(c, size, fonts) > max {
                     out.push(std::mem::take(row));
                     *rw = 0.;
                 }
                 let mut b = [0; 4];
                 push(row, c.encode_utf8(&mut b), span.style);
-                *rw += span.style.width(c, size);
+                *rw += span.style.width(c, size, fonts);
             }
         }
     };
     for s in line {
         for c in s.text.chars() {
-            if c == '\n' {
+            if c == '\n' || c == '\r' {
                 flush(
                     &mut word,
                     &mut row,
@@ -267,19 +280,38 @@ fn wrap(line: &Line, size: f32, max: f32) -> Vec<Line> {
                 if s.style.code {
                     let n = if c == '\t' { 4 } else { 1 };
                     for _ in 0..n {
-                        if row_width + s.style.width(' ', size) > max {
+                        if row_width + s.style.width(' ', size, fonts) > max {
                             out.push(std::mem::take(&mut row));
                             row_width = 0.;
                         }
                         push(&mut row, " ", s.style);
-                        row_width += s.style.width(' ', size);
+                        row_width += s.style.width(' ', size, fonts);
                     }
                 } else {
                     pending_space = Some(s.style);
                 }
             } else {
+                if cjk_break(c) && !s.style.code {
+                    // A CJK glyph is a wrapping opportunity, even without spaces.
+                    flush(
+                        &mut word,
+                        &mut row,
+                        &mut out,
+                        &mut pending_space,
+                        &mut row_width,
+                    );
+                }
                 let mut b = [0; 4];
                 push(&mut word, c.encode_utf8(&mut b), s.style);
+                if cjk_break(c) && !s.style.code {
+                    flush(
+                        &mut word,
+                        &mut row,
+                        &mut out,
+                        &mut pending_space,
+                        &mut row_width,
+                    );
+                }
             }
         }
     }
@@ -297,14 +329,16 @@ fn wrap(line: &Line, size: f32, max: f32) -> Vec<Line> {
 }
 
 struct Render {
+    fonts: Fonts,
     layout: Layout,
     y: f32,
     pages: Vec<Vec<Operation>>,
     ops: Vec<Operation>,
 }
 impl Render {
-    fn new(layout: Layout) -> Self {
+    fn new(layout: Layout, fonts: Fonts) -> Self {
         Self {
+            fonts,
             layout,
             y: layout.h - layout.m[0],
             pages: vec![],
@@ -350,7 +384,7 @@ impl Render {
             let w = span
                 .text
                 .chars()
-                .map(|c| span.style.width(c, size))
+                .map(|c| span.style.width(c, size, &self.fonts))
                 .sum::<f32>();
             if span.style.code {
                 self.rect(x, y - size * 0.23, w, size * 1.12, true);
@@ -370,17 +404,34 @@ impl Render {
             );
             self.op(
                 "Tm",
-                vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()],
+                vec![
+                    1.into(),
+                    0.into(),
+                    (if span.style.unicode && span.style.italic {
+                        0.20f32
+                    } else {
+                        0.
+                    })
+                    .into(),
+                    1.into(),
+                    x.into(),
+                    y.into(),
+                ],
             );
-            self.op(
-                "Tj",
-                vec![Object::string_literal(
+            let encoded = if span.style.unicode {
+                Object::String(
+                    self.fonts.encode(&span.text, span.style.bold),
+                    lopdf::StringFormat::Hexadecimal,
+                )
+            } else {
+                Object::string_literal(
                     span.text
                         .chars()
                         .map(|c| if c == '•' { 0x95 } else { c as u8 })
                         .collect::<Vec<_>>(),
-                )],
-            );
+                )
+            };
+            self.op("Tj", vec![encoded]);
             self.op("ET", vec![]);
             if span.style.strike {
                 self.rule(x, y + size * 0.3, x + w, y + size * 0.3, 0.35);
@@ -406,7 +457,12 @@ impl Render {
         let width = self.layout.w - self.layout.m[1] - x;
         ensure!(width >= 18., "Markdown nesting exceeds page width");
         let line_h = size * 1.6;
-        for row in wrap(content, size, width - if code { 8. } else { 0. }) {
+        for row in wrap(
+            content,
+            size,
+            width - if code { 8. } else { 0. },
+            &self.fonts,
+        ) {
             self.room(line_h)?;
             if code {
                 self.rect(x, self.y - line_h, width, line_h, true);
@@ -436,7 +492,7 @@ impl Render {
         let mut widths = vec![20_f32; n];
         for (_, row) in data.iter() {
             for (i, c) in row.iter().enumerate() {
-                widths[i] = widths[i].max(line_width(c, BASE) + 2. * BASE);
+                widths[i] = widths[i].max(line_width(c, BASE, &self.fonts) + 2. * BASE);
             }
         }
         let natural = widths.iter().sum::<f32>();
@@ -450,7 +506,7 @@ impl Render {
             let rows: Vec<_> = cells
                 .iter()
                 .zip(&widths)
-                .map(|(c, w)| wrap(c, BASE, *w - 2. * BASE + 0.02))
+                .map(|(c, w)| wrap(c, BASE, *w - 2. * BASE + 0.02, &self.fonts))
                 .collect();
             let h = rows.iter().map(Vec::len).max().unwrap_or(1) as f32 * BASE * 1.6 + BASE;
             self.room(h)?;
@@ -462,7 +518,7 @@ impl Render {
                 }
                 self.rect(x, self.y - h, width, h, false);
                 for (j, line) in lines.iter().enumerate() {
-                    let w = line_width(line, BASE);
+                    let w = line_width(line, BASE, &self.fonts);
                     let dx = match align[i] {
                         Alignment::Right => width - BASE - w,
                         Alignment::Center => (width - w) / 2.,
@@ -491,9 +547,14 @@ pub(crate) fn generate(
     insert: &Value,
 ) -> Result<Vec<u8>> {
     ensure!(markdown.len() <= 100_000, "PDF markdown input limit");
-    // Explicitly decline unsupported scripts, stylesheets, front matter and
-    // non-ASCII rather than resolve a path or silently produce false glyphs.
-    ensure!(markdown.chars().all(|c|c.is_ascii()&&(c=='\n'||c=='\r'||c=='\t'||!c.is_ascii_control())),"Unicode PDF fonts are not yet available in this build");
+    // Do not evaluate scripts, stylesheets, or front matter. Unicode is
+    // validated after Markdown parsing (including entity decoding).
+    ensure!(
+        markdown
+            .chars()
+            .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control()),
+        "PDF input contains control characters"
+    );
     ensure!(
         !markdown.starts_with("---\n") || !markdown[4..].contains("\n---"),
         "Markdown front matter not supported yet"
@@ -507,7 +568,23 @@ pub(crate) fn generate(
         }
     }
     let layout = Layout::resolved(inherited, options, insert)?;
-    let mut r = Render::new(layout);
+    let parser_options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut chars = BTreeSet::new();
+    for e in Parser::new_ext(markdown, parser_options) {
+        if let Event::Text(t) | Event::Code(t) = e {
+            ensure!(
+                t.chars()
+                    .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control()),
+                "PDF text contains control characters"
+            );
+            if t.chars().any(needs_font) {
+                chars.extend(t.chars().filter(|c| !matches!(c, '\n' | '\r' | '\t')));
+                chars.insert(' ');
+            }
+        }
+    }
+    let mut r = Render::new(layout, Fonts::prepare(&chars)?);
     let mut row = Line::new();
     let mut style = Style::default();
     let mut size = BASE;
@@ -522,10 +599,7 @@ pub(crate) fn generate(
     let mut emphasis_depth = 0usize;
     let mut heading = false;
     let indent = |lists: &Vec<Option<u64>>, quote: usize| (lists.len() * 14 + quote * 10) as f32;
-    for e in Parser::new_ext(
-        markdown,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    ) {
+    for e in Parser::new_ext(markdown, parser_options) {
         match e {
             Event::Start(Tag::Heading { level, .. }) => {
                 r.block(&mut row, size, indent(&lists, quote), 4., code)?;
@@ -630,18 +704,21 @@ pub(crate) fn generate(
                 r.y -= BASE;
             }
             Event::Text(t) => {
-                ensure!(
-                    t.chars().all(|c| c.is_ascii()
-                        && (c == '\n' || c == '\r' || c == '\t' || !c.is_ascii_control())),
-                    "Unicode PDF fonts are not yet available in this build"
+                push(
+                    &mut row,
+                    &t,
+                    Style {
+                        unicode: t.chars().any(needs_font),
+                        ..style
+                    },
                 );
-                push(&mut row, &t, style);
             }
             Event::Code(t) => push(
                 &mut row,
                 &t,
                 Style {
                     code: true,
+                    unicode: t.chars().any(needs_font),
                     ..style
                 },
             ),
@@ -676,7 +753,7 @@ pub(crate) fn generate(
     if !r.ops.is_empty() || r.pages.is_empty() {
         r.page()?;
     }
-    let mut doc = Document::with_version("1.5");
+    let mut doc = Document::with_version(if chars.is_empty() { "1.5" } else { "1.6" });
     let root = doc.new_object_id();
     let mut fonts = Dictionary::new();
     for (i, base) in [
@@ -692,6 +769,7 @@ pub(crate) fn generate(
         let id=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>*base,"Encoding"=>"WinAnsiEncoding"});
         fonts.set(format!("F{i}"), id);
     }
+    r.fonts.install(&mut doc, &mut fonts)?;
     let resources = doc.add_object(dictionary! {"Font"=>fonts});
     let mut pages = vec![];
     for operations in r.pages {
@@ -708,10 +786,16 @@ pub(crate) fn generate(
     doc.trailer.set("Root", catalog);
     if let Some(title) = options["document_title"].as_str() {
         ensure!(
-            title.is_ascii() && title.len() <= 1024,
+            title.len() <= 1024 && !title.chars().any(char::is_control),
             "unsupported PDF title"
         );
-        let info = doc.add_object(dictionary! {"Title"=>Object::string_literal(title)});
+        let mut encoded = vec![0xfe, 0xff];
+        for unit in title.encode_utf16() {
+            encoded.extend(unit.to_be_bytes());
+        }
+        let info = doc.add_object(
+            dictionary! {"Title"=>Object::String(encoded,lopdf::StringFormat::Hexadecimal)},
+        );
         doc.trailer.set("Info", info);
     }
     doc.compress();
@@ -764,9 +848,53 @@ mod tests {
             "<script>alert(1)</script>",
             "![img](file:///etc/passwd)",
             "---\ncss: remote\n---\nText",
-            "中文",
+            "مرحبا",
         ] {
             assert!(generate(s, &Value::Null, None, &Value::Null).is_err());
         }
+    }
+    #[test]
+    fn real_unicode_font_and_text() {
+        let data = generate(
+            "# 中文标题
+
+你好 Rust，繁體字。**重点内容**，*斜体*。
+
+别名：㶷𤈎，不不。
+
+| 项目 | 内容 |
+|---|---|
+| 城市 | 深圳 |",
+            &json!({"document_title":"中文文档"}),
+            None,
+            &Value::Null,
+        );
+        if std::env::var("AIC_TEST_CJK").as_deref() != Ok("1")
+            && !std::path::Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+                .exists()
+            && !std::path::Path::new("/usr/share/ai-commander/fonts/NotoSansCJKsc-Regular.otf")
+                .exists()
+        {
+            assert!(data.is_err());
+            return;
+        }
+        let bytes = data.unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        let text = doc.extract_text(&[1]).unwrap();
+        for fragment in [
+            "中文标题",
+            "你好 Rust，繁體字。",
+            "重点内容",
+            "斜体",
+            "㶷𤈎",
+            "不不",
+            "项目",
+            "内容",
+            "城市",
+            "深圳",
+        ] {
+            assert!(text.contains(fragment), "{text}");
+        }
+        assert!(bytes.len() < 256 * 1024);
     }
 }

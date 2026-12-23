@@ -186,6 +186,10 @@ pub(crate) fn modify_pdf_local(
                     "total PDF input exceeds preview limit"
                 );
                 let mut src = checked_pdf(&imported)?;
+                // Imported OpenType font streams require PDF 1.6 or later.
+                if src.version > doc.version {
+                    doc.version = src.version.clone();
+                }
                 // Validate before renumbering, which itself traverses the page tree.
                 flatten_pages(&mut src)?;
                 src.renumber_objects_with(

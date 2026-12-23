@@ -44,5 +44,22 @@ try{
  for(let i=0;i<4;i++)sameSize(a.getPage(i).getSize(),b.getPage(i).getSize());
  const text=(await h.read(insert)).metadata.pages.map(p=>p.text.trim());assert.deepEqual(text,['Alpha','Layout marker','Beta','Gamma']);
  assert.deepEqual((await h.read(path.join(rust,'layout-insert.pdf'))).metadata.pages.map(p=>p.text.trim()),text);
+ if(process.env.AIC_TEST_CJK==='1'){
+   const unicode='# 中文标题\n\n你好 Rust，繁體字。**重点内容**，*斜体*。\n\n别名：㶷𤈎，不不。\n\n| 项目 | 内容 |\n|---|---|\n| 城市 | 深圳 |\n\n<div class="page-break"></div>\n\n第二页内容';
+   const file=path.join(tmp,'unicode-original.pdf');await fs.writeFile(file,await parseMarkdownToPdf(unicode,{document_title:'中文文档'}));
+   const generated=path.join(rust,'unicode.pdf');
+   const ud=await PDFDocument.load(await fs.readFile(generated));assert.equal(ud.getTitle(),'中文文档');
+   const od=await PDFDocument.load(await fs.readFile(file));assert.equal(ud.getPageCount(),od.getPageCount());
+   for(const name of [file,generated]){
+     const result=await h.read(name);assert.equal(result.metadata?.isPdf,true);
+     const text=result.metadata.pages.map(p=>p.text).join(' ');
+     // Chromium's original PDF can select compatibility radicals. Normalize for
+     // comparison; distinguishable aliased scalars are verified separately against
+     // native ToUnicode and Poppler, not falsely claimed for the original.
+     for(const phrase of ['中文标题','你好 Rust','繁體字','重点内容','斜体','城市','深圳','第二页内容'])assert.ok(text.normalize('NFKC').replaceAll('⻚','页').includes(phrase),JSON.stringify({name,text}));
+   }
+   await fs.copyFile(file,path.join(rust,'unicode-original.pdf'));
+   console.log('PASS actual frozen Chromium and native CJK text/pagination through upstream PDF.js reader');
+ }
  console.log('PASS actual frozen Markdown/Chromium reference: letter landscape, formatted content and table text, first-page layout and scoped insert dimensions/order (not pixel-perfect CSS parity)');
 }finally{await fs.rm(tmp,{recursive:true,force:true});}

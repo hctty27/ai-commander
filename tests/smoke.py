@@ -260,8 +260,26 @@ try:
     if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
         pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],'rich.pdf').write_bytes((root/'rich.pdf').read_bytes())
     rich_before=(root/'rich.pdf').read_bytes()
-    for bad in ['<script>bad</script>','![file](file:///etc/passwd)','&copy;','中文']:
+    for bad in ['<script>bad</script>','![file](file:///etc/passwd)','&#x202e;','مرحبا']:
         check('unsupported Markdown content refuses atomic rewrite',call('write_pdf',{'deviceId':device,'path':'rich.pdf','content':bad}).get('isError') is True and (root/'rich.pdf').read_bytes()==rich_before)
+    if os.environ.get('AIC_TEST_CJK')=='1':
+        cjk_md="# 中文标题\n\n你好 Rust，繁體字。**重点内容**，*斜体*。\n\n别名：㶷𤈎，不不。\n\n| 项目 | 内容 |\n|---|---|\n| 城市 | 深圳 |\n\n<div class=\"page-break\"></div>\n\n第二页内容"
+        cjk_result=call('write_pdf',{'deviceId':device,'path':'unicode.pdf','content':cjk_md,'options':{'document_title':'中文文档'}})
+        check('generate actual Unicode Markdown fonts in isolated PDF worker',not cjk_result.get('isError'))
+        cjk_read=call('read_file',{'deviceId':device,'path':'unicode.pdf'})
+        cjk_text=' '.join(x.get('text','') for x in cjk_read['content'])
+        check('Unicode PDF extracts CJK and mixed ASCII with real ToUnicode',not cjk_read.get('isError') and all(v in cjk_text for v in ['中文标题','你好 Rust，繁體字。','重点内容','斜体','㶷𤈎','不不','城市','深圳','第二页内容','中文文档']))
+        check('Unicode metadata and pagination',call('read_file',{'deviceId':device,'path':'unicode.pdf','offset':1,'length':1})['content'][1]['text'].strip().endswith('第二页内容'))
+        check('Unicode PDF embeds real font subset, not entire font', (root/'unicode.pdf').stat().st_size<256*1024)
+        check('insert Chinese Markdown page into existing PDF',not call('write_pdf',{'deviceId':device,'path':'unicode.pdf','outputPath':'unicode-insert.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'插入中文页面'}]}).get('isError'))
+        check('inserted Chinese page extracts correctly after import',call('read_file',{'deviceId':device,'path':'unicode-insert.pdf','offset':1,'length':1})['content'][1]['text'].strip().endswith('插入中文页面'))
+        too_many=''.join(chr(0x4e00+i) for i in range(2050))
+        check('excessive Unicode glyph set refused before font subsetting',call('write_pdf',{'deviceId':device,'path':'unicode.pdf','content':too_many}).get('isError') is True)
+        check('font missing a supported-range glyph refuses instead of substituting',call('write_pdf',{'deviceId':device,'path':'unicode.pdf','content':'字形：\U0002FA1F'}).get('isError') is True)
+        check('shaping-dependent or missing glyph input fails atomically',call('write_pdf',{'deviceId':device,'path':'unicode.pdf','content':'unsupported: א ב'}).get('isError') is True and '第二页内容' in call('read_file',{'deviceId':device,'path':'unicode.pdf'})['content'][-1]['text'])
+        if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
+            for file in ['unicode.pdf','unicode-insert.pdf']:
+                pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],file).write_bytes((root/file).read_bytes())
     pdfr=call('read_file',{'deviceId':device,'path':'preview.pdf','offset':1,'length':1});check('PDF read extracts page text',not pdfr.get('isError') and any('second page' in x.get('text','') for x in pdfr['content']))
     if positive_url_fixture:
         url_pdf=(root/'preview.pdf').read_bytes()

@@ -2,6 +2,7 @@
 No filesystem from the host is mounted into the guest; no device credentials.
 """
 import gzip
+import os
 import pathlib
 import stat
 import sys
@@ -57,4 +58,15 @@ with gzip.open(output, "wb", compresslevel=5) as out:
     for name in ("server", "agent", "examples/legacy_smoke"):
         add("bin/" + pathlib.Path(name).name, stat.S_IFREG | 0o755,
             (binaries / name).read_bytes())
+    if os.environ.get("AIC_TEST_CJK") == "1":
+        for name in ("usr", "usr/share", "usr/share/fonts", "usr/share/fonts/opentype",
+                     "usr/share/fonts/opentype/noto", "usr/share/doc", "usr/share/doc/fonts-noto-cjk"):
+            add(name, stat.S_IFDIR | 0o755)
+        for name in ("usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                     "usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                     "usr/share/doc/fonts-noto-cjk/copyright"):
+            source = pathlib.Path("/") / name
+            if not source.is_file() or source.stat().st_size > 24 * 1024 * 1024:
+                raise RuntimeError("missing or oversized OFL test font/license: " + name)
+            add(name, stat.S_IFREG | 0o644, source.read_bytes())
     add("TRAILER!!!", 0)
