@@ -2,6 +2,7 @@
 No filesystem from the host is mounted into the guest; no device credentials.
 """
 import gzip
+import hashlib
 import os
 import pathlib
 import stat
@@ -58,6 +59,8 @@ with gzip.open(output, "wb", compresslevel=5) as out:
     for name in ("server", "agent", "examples/legacy_smoke"):
         add("bin/" + pathlib.Path(name).name, stat.S_IFREG | 0o755,
             (binaries / name).read_bytes())
+    # Independent checksum generated outside the guest, as with a published artifact.
+    add("bin/agent.sha256", stat.S_IFREG | 0o444, (hashlib.sha256((binaries / "agent").read_bytes()).hexdigest() + "\n").encode())
     if os.environ.get("AIC_TEST_CJK") == "1":
         for name in ("usr", "usr/share", "usr/share/fonts", "usr/share/fonts/opentype",
                      "usr/share/fonts/opentype/noto", "usr/share/doc", "usr/share/doc/fonts-noto-cjk"):

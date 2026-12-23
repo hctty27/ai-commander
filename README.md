@@ -8,6 +8,10 @@ The preview binds to loopback only and defaults to read-only. Test file writes r
 
 All 34 original remote tool names now have an executable preview implementation. This is surface coverage, **not complete feature parity**: see the exact outstanding behaviors in the parity inventory. The remote call journal retains bounded results separately from metadata-only audit; interrupted mutating calls are not automatically replayed. Review preparation never executes, and a one-time approval remains subject to local device policy.
 
+## Linux device install (local preview)
+
+The privately built static Linux artifact includes a SHA-256 manifest. The local Rust installer, installed foreground remote launch, optional generated systemd user unit, stop and safe uninstall are documented in [the device install guide](docs/device-install.md). It does not require installing Node.js or Rust on the target and does not deploy or start a public relay.
+
 ## Build & isolated end-to-end test
 
 Rust toolchain 1.91.1 or newer.
@@ -22,6 +26,7 @@ python3 tests/oauth_registration.py
 python3 tests/cimd.py
 python3 tests/tls_transport.py
 python3 tests/reconnect.py
+python3 tests/install.py
 ```
 
 The smoke test creates a synthetic local fixture, uses fresh random credentials, starts separate server and agent processes, exercises real authenticated Streamable HTTP MCP using the official rmcp SDK (file reads and writes, search sessions, owned process sessions), tests request denial and revocation, restarts both processes to verify stable device identity and durable revocation, then terminates them. Never use production files or credentials. No server outside localhost is contacted by this test.
@@ -30,7 +35,7 @@ The smoke test creates a synthetic local fixture, uses fresh random credentials,
 
 Complete every original tool in the parity inventory, including rich file handling and UI, auth and process permissions; differential tests against the frozen upstream for behavior; real ChatGPT/Claude/Codex connection, actual target old Linux kernel test (not merely a container), permissions and review, rollback/restore and independent security review. No public deployment until those gates pass.
 
-Latest local validation: 682 integration assertions (421 MCP/dashboard, 31 OAuth resource, 65 independent OAuth issuer, 65 OIDC/combined management login including secure cookies, 32 multi-client registration, 24 CIMD, 20 TLS/WSS and 24 reconnect) and 30 Rust unit tests. Static musl builds have passed actual signed CentOS 7 3.10 kernel guest tests, with and without the optional Unicode font data (44 and 43 assertions respectively). The embedded local dashboard supports pairing verification, online/offline device status, disconnect/revoke, endpoint instructions and exact-call review. The isolated test mode still uses a generated test owner credential. Combined mode (see OAuth design) requires OIDC and shares the authenticated browser session between the management page and OAuth consent: test bearer access is disabled for management, and mutating requests require same-origin CSRF. This is not a production login or a visually certified original UI. Production security and complete behavioral parity remain release gates.
+Latest local validation: 715 integration assertions (421 MCP/dashboard, 31 OAuth resource, 65 independent OAuth issuer, 65 OIDC/combined management login including secure cookies, 32 multi-client registration, 24 CIMD, 20 TLS/WSS, 24 reconnect and 33 installation) and 33 Rust unit tests. Static musl builds have passed actual signed CentOS 7 3.10 kernel guest tests, with and without the optional Unicode font data (48 and 47 assertions respectively). The embedded local dashboard supports pairing verification, online/offline device status, disconnect/revoke, endpoint instructions and exact-call review. The isolated test mode still uses a generated test owner credential. Combined mode (see OAuth design) requires OIDC and shares the authenticated browser session between the management page and OAuth consent: test bearer access is disabled for management, and mutating requests require same-origin CSRF. This is not a production login or a visually certified original UI. Production security and complete behavioral parity remain release gates.
 
 The OAuth protected-resource preview is configurable for RFC 7662 introspection: see [OAuth design](docs/oauth-design.md). The separate local-only Oxide Auth issuer issues and rotates resource-bound tokens after explicit owner consent. It now serves a browser consent page and optionally persists hashed grants in private SQLite; OIDC login is integrated for configured Google or an explicit local mock, and tested against the mock with signed RSA ID tokens; actual Google account credentials and public deployment remain untested. In OAuth mode the local owner credential cannot access MCP; OAuth access tokens cannot administer the dashboard; device credentials are separate. Both an isolated mock issuer and the actual new Rust issuer have been exercised with real MCP calls.
 

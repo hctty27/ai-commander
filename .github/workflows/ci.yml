@@ -20,6 +20,7 @@ jobs:
       - run: python3 tests/cimd.py
       - run: python3 tests/tls_transport.py
       - run: python3 tests/reconnect.py
+      - run: python3 tests/install.py
       - run: AIC_TEST_CJK=1 cargo +1.91.1 test --locked
       - run: cargo +1.91.1 build --locked --features url-fixture --bin agent
       - run: AIC_TEST_CJK=1 AIC_RUN_URL_FIXTURE=1 python3 tests/smoke.py
@@ -34,10 +35,13 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       - run: file target/x86_64-unknown-linux-musl/release/agent && ! readelf -l target/x86_64-unknown-linux-musl/release/agent | grep -q INTERP
+      - run: cd target/x86_64-unknown-linux-musl/release && sha256sum agent > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: agent-linux-x86_64-musl-preview
-          path: target/x86_64-unknown-linux-musl/release/agent
+          path: |
+            target/x86_64-unknown-linux-musl/release/agent
+            target/x86_64-unknown-linux-musl/release/SHA256SUMS
   legacy-centos7:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

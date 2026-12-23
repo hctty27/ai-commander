@@ -184,20 +184,67 @@ async fn main() -> Result<()> {
         .await?
         .0 == 401,
     )?;
+    let installed = root.join("installed-agent");
+    let state = installed.join("state");
+    let digest = fs::read_to_string(Path::new(&args[2]).with_file_name("agent.sha256"))?
+        .trim()
+        .to_owned();
+    let install_args = |prefix: &Path, digest: &str| -> Result<Vec<String>> {
+        Ok(vec![
+            "install".into(),
+            "--prefix".into(),
+            prefix.to_str().context("prefix")?.into(),
+            "--sha256".into(),
+            digest.into(),
+            "--relay".into(),
+            h.base.clone(),
+            "--root".into(),
+            allowed.to_str().context("root")?.into(),
+            "--name".into(),
+            "legacy-agent".into(),
+            "--allow-write".into(),
+            "--allow-command".into(),
+            "printf 'legacy command\\n'".into(),
+            "--allow-command".into(),
+            "cat".into(),
+        ])
+    };
+    let wrong = root.join("bad-install");
+    let bad = Command::new(&args[2])
+        .args(install_args(&wrong, &"0".repeat(64))?)
+        .output()?;
+    check(
+        "legacy incorrect SHA-256 rejected without creating installation",
+        !bad.status.success() && !wrong.exists(),
+    )?;
+    let setup = Command::new(&args[2])
+        .args(install_args(&installed, &digest)?)
+        .output()?;
+    ensure!(
+        setup.status.success(),
+        "legacy install failed: {}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let installed_bin = installed.join("agent");
+    check(
+        "legacy verified static install without Node or pairing side effect",
+        installed_bin.is_file()
+            && !state.join("credential.json").exists()
+            && fs::metadata(&installed_bin)?.permissions().mode() & 0o777 == 0o700
+            && fs::metadata(installed.join("launch.json"))?
+                .permissions()
+                .mode()
+                & 0o777
+                == 0o600,
+    )?;
+    let unit = Command::new(&installed_bin).arg("service").output()?;
+    check(
+        "legacy generated non-root service text without requiring systemd",
+        unit.status.success() && String::from_utf8_lossy(&unit.stdout).contains("Restart=no"),
+    )?;
     let mut agent = Process(
-        Command::new(&args[2])
-            .arg(&h.base)
-            .arg(&allowed)
-            .arg("legacy-agent")
-            .args([
-                "--allow-write",
-                "--allow-command",
-                "printf 'legacy command\\n'",
-                "--allow-command",
-                "cat",
-                "--state-dir",
-            ])
-            .arg(root.join("agent-state"))
+        Command::new(&installed_bin)
+            .arg("remote")
             .stdout(Stdio::piped())
             .spawn()?,
     );
@@ -313,7 +360,7 @@ async fn main() -> Result<()> {
         updated["isError"] != true
             && read["content"][0]["text"]
                 == "[Reading 1 lines from start (total: 2 lines, 1 remaining)]\n\nlegacy fixture"
-            && root.join("agent-state/preferences.json").exists(),
+            && state.join("preferences.json").exists(),
     )?;
     let reset = h
         .call(
@@ -651,7 +698,7 @@ async fn main() -> Result<()> {
     )?;
     check(
         "agent credential private",
-        fs::metadata(root.join("agent-state").join("credential.json"))?
+        fs::metadata(state.join("credential.json"))?
             .permissions()
             .mode()
             & 0o777
@@ -749,6 +796,14 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     check("agent exits cleanly", exited)?;
+    let removed = Command::new(&installed_bin).arg("uninstall").output()?;
+    check(
+        "legacy uninstall removes verified executable only and retains credential",
+        removed.status.success()
+            && !installed_bin.exists()
+            && state.join("credential.json").exists()
+            && installed.join("launch.json").exists(),
+    )?;
     println!("PASS isolated legacy integration completed");
     Ok(())
 }

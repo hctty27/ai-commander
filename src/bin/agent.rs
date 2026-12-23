@@ -70,27 +70,31 @@ impl LocalOptions {
         Ok(options)
     }
 }
+#[path = "agent/install.rs"]
+mod install;
 fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some(ai_commander::pdf_worker::MODE) {
-        ensure!(
-            std::env::args().count() == 2,
-            "invalid internal worker arguments"
-        );
-        return ai_commander::pdf_worker::entry();
-    }
-    if std::env::args().nth(1).as_deref() == Some("--help") {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    run()
-}
-#[tokio::main]
-async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let base = Url::parse(
-        args.get(1)
-            .context("agent BASE_URL TEST_ROOT DEVICE_NAME")?,
-    )?;
+    match args.get(1).map(String::as_str) {
+        Some(mode) if mode == ai_commander::pdf_worker::MODE => {
+            ensure!(args.len() == 2, "invalid internal worker arguments");
+            ai_commander::pdf_worker::entry()
+        }
+        Some("--help") => {
+            println!("{USAGE}\n\n{}", install::HELP);
+            Ok(())
+        }
+        Some("install") => install::install(&args[2..]),
+        Some("remote") => {
+            let r = install::remote(&args[2..])?;
+            run(r.args, Some(r.store))
+        }
+        Some("service") => install::service(&args[2..]),
+        Some("uninstall") => install::uninstall(&args[2..]),
+        _ => run(args, None),
+    }
+}
+fn validate_relay(raw: &str) -> Result<Url> {
+    let base = Url::parse(raw)?;
     ensure!(
         matches!(base.scheme(), "http" | "https")
             && matches!(base.host_str(), Some("127.0.0.1" | "[::1]"))
@@ -105,6 +109,21 @@ async fn run() -> Result<()> {
         base.scheme() == "https" || !ai_commander::tls::explicit_ca(),
         "explicit TLS CA requires HTTPS; no plaintext fallback"
     );
+    Ok(base)
+}
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
+        "invalid device name"
+    );
+    Ok(())
+}
+#[tokio::main]
+async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
+    let base = validate_relay(
+        args.get(1)
+            .context("agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME")?,
+    )?;
     ensure!(
         unsafe { libc::geteuid() } != 0,
         "run test agent as a dedicated non-root user"
@@ -114,16 +133,26 @@ async fn run() -> Result<()> {
         .with_write(options.allow_write)
         .with_commands(options.commands);
     let name = args.get(3).context("missing device name")?;
-    ensure!(
-        !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
-        "invalid device name"
-    );
-    let store = options
-        .state
-        .as_ref()
-        .map(|p| Store::open_for_root(p, root.root_path()))
-        .transpose()?
-        .map(Arc::new);
+    validate_name(name)?;
+    let store = if let Some(store) = preopened {
+        let expected = options
+            .state
+            .as_ref()
+            .context("missing installed state path")?
+            .canonicalize()?;
+        ensure!(
+            store.history_file().parent() == Some(expected.as_path()),
+            "installed state path mismatch"
+        );
+        Some(store)
+    } else {
+        options
+            .state
+            .as_ref()
+            .map(|p| Store::open_for_root(p, root.root_path()))
+            .transpose()?
+            .map(Arc::new)
+    };
     let root = if let Some(store) = &store {
         root.with_store(Arc::clone(store))?
     } else {

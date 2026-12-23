@@ -1,0 +1,63 @@
+# Linux x86_64 device installation (private preview)
+
+The independent Rust agent requires no Node.js, npm, Python, or Rust toolchain on the target. Static musl compatibility is tested separately with a real signed CentOS 7 3.10 kernel. This is still a local-preview install: it accepts an explicitly selected loopback relay, not a public Internet endpoint or the official Desktop Commander service. **Do not use these instructions to install on a production host until the remote deployment and client acceptance gates are complete.**
+
+## Obtain and verify the artifact
+
+Use the successful private GitHub Actions run for the intended commit, and download its `agent-linux-x86_64-musl-preview` artifact containing the executable and `SHA256SUMS`. Check the intended commit/run and verify the checksum before executing any file. A checksum detects a different artifact; it is not an independent publisher signature.
+
+From the extracted artifact directory, as the dedicated non-root account:
+
+```sh
+sha256sum -c SHA256SUMS
+chmod u+x ./agent
+mkdir -p "$HOME/.local/share" "$HOME/aic-allowed"
+prefix="$HOME/.local/share/ai-commander"
+digest="$(awk '{print $1}' SHA256SUMS)"
+
+./agent install --prefix "$prefix" --sha256 "$digest" \
+  --relay http://127.0.0.1:8765 \
+  --root "$HOME/aic-allowed" --name lab-device
+```
+
+The relay address is an example for a separately started local test relay. Supply its exact URL. The installation directory must not overlap the selected authorized filesystem root, in either direction; the prefix parent must exist. The installer refuses root, existing unrelated destinations, wrong checksums, and invalid paths. It copies the verified executable locally and creates a private launch configuration and state directory; it does **not** download another program, configure a service, start the agent, or pair with a service.
+
+By default remote access is read-only, with no approved shell commands. A person who locally installs the device can explicitly select `--allow-write` and repeat `--allow-command 'EXACT COMMAND'` for the exact commands they trust. These settings cannot be widened by remote `set_config_value`. Commands execute locally with the account's normal OS permissions, so use a narrowly scoped dedicated account and root. The same private state holds the device credential; never put it in an authorized file root or share it with an AI.
+
+## Pair and run in the foreground
+
+```sh
+"$prefix/agent" remote
+```
+
+On the first run the device prints a short pairing code. In the independent relay's authenticated device dashboard, verify the device name and the exact code before authorizing it. The executable reports `Device ready` after successful connection. On later runs it uses the saved credential instead of requiring a new pairing. A transient transport interruption triggers capped retry of the same credential; identity rejection, revocation, explicit device shutdown, and local termination stop it. Ctrl+C stops the agent, cleans up owned process and search sessions and preserves the device authorization.
+
+## Optional user-managed systemd unit
+
+After verifying the foreground device, stop it and generate the unit text:
+
+```sh
+"$prefix/agent" service
+```
+
+Review the generated unit. Only if a functioning systemd user manager is available and you intentionally want background operation:
+
+```sh
+mkdir -p "$HOME/.config/systemd/user"
+"$prefix/agent" service > "$HOME/.config/systemd/user/ai-commander.service"
+systemctl --user daemon-reload
+systemctl --user start ai-commander.service
+systemctl --user status ai-commander.service
+```
+
+For a generated unit, choose a prefix composed of ASCII letters, digits, slash, dot, underscore, hyphen or space; systemd rejects some other characters even in quoted executable paths. For another valid UTF-8 path, use foreground remote instead. The generated unit runs the verified installed executable as the current user, uses a restrictive umask and `NoNewPrivileges=true`, and deliberately sets `Restart=no` because the device itself reconnects after transient errors. It does not restart a revoked or explicitly stopped device. Do not enable startup persistently unless desired. If the user manager is unavailable on the old Linux distribution, use the foreground command; the device does not need systemd. Unit generation is exercised in the isolated tests; a generated quoted path with spaces was also independently parsed successfully by `systemd-analyze --user verify` under a disposable HOME and runtime directory. Actual systemd activation is not claimed. For a test private CA set the explicitly trusted `AIC_TLS_CA` in the local environment (or a separately reviewed systemd user environment). No credentials are written in the unit.
+
+## Stop, revoke, remove, and reinstall
+
+- Local Ctrl+C/SIGTERM, dashboard Disconnect, or a user service stop takes the device offline while retaining its local credential and server-side authorization.
+- Dashboard Revoke invalidates the device's authorization. A revoked credential is not automatically replaced.
+- If a service was created, stop/disable it and remove the unit through the user's local service manager first. The installer does not touch systemd.
+- Uninstall while stopped: `"$prefix/agent" uninstall`. This only removes the executable that matches the private installation checksum. It refuses while the device-state lock is held, and never recursively deletes the installation folder, the credential, or unrelated files. **Uninstall does not revoke server authorization.** Use the dashboard if the authorization should end. If necessary, the original verified artifact can invoke `./agent uninstall --prefix "$prefix"`.
+- To reinstall the exact same artifact and local policy after uninstall, repeat the original install command with `--reinstall`. It refuses policy or checksum changes, or an existing replacement executable, and keeps the prior credential. An intentional upgrade/reconfiguration is a separate operation; this preview does not silently replace a running device or reuse authorization with changed policy.
+
+Full client self-logout (server-confirmed revoke followed by local credential removal), externally reachable HTTPS, and real external MCP client acceptance remain release gates.
