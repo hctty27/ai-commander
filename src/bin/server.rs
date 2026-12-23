@@ -17,6 +17,7 @@ async fn main() -> Result<()> {
     } else {
         Relay::new(&token)?
     };
+    let s = s.with_oauth_resource(ai_commander::oauth_resource::OAuthResource::from_env()?);
     let listen = tokio::net::TcpListener::bind(addr).await?;
     println!("AI Commander isolated preview on {}", listen.local_addr()?);
     axum::serve(listen, s.router())

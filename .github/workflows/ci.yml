@@ -11,6 +11,7 @@ jobs:
       - run: cargo +1.91.1 fmt --check
       - run: cargo +1.91.1 build --locked
       - run: python3 tests/smoke.py
+      - run: python3 tests/oauth_resource.py
       - run: cargo +1.91.1 test --locked
   static-linux:
     runs-on: ubuntu-latest

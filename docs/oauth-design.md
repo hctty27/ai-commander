@@ -18,3 +18,21 @@ Reference: [MCP authorization 2026-07-28](https://modelcontextprotocol.io/specif
 3. Separate actual ChatGPT/Claude/Codex connector test using a user-approved test address and authentic OAuth flow, no real secrets/files. Report exact tested clients and versions.
 4. Actual old Linux kernel test on isolated VM/device. A musl artifact and CI container are not proof of kernel 3.10 compatibility.
 5. Only deploy after user approves target environment/domain and the tested permissions/security model. Current Huawei server runs password storage/monitoring; do not use it for first experimental deployment.
+
+## Protected-resource implementation milestone
+
+Server-side resource protection is now separately configurable; an authorization server must supply **RFC 7662 token introspection** with active, issuer, owner subject, exact resource audience, scope, expiry, and bearer token type. This is not a complete authorization server and does not provide Google/email login, code issuing or refresh rotation. The single-owner relay explicitly binds accepted identities to one configured subject. Separate credentials remain in the local test dashboard; these and registered device credentials cannot be used at the OAuth MCP endpoint or forwarded to the introspection service. OAuth mode does not accept the preview owner bearer at MCP. Introspection is performed on every MCP request (including existing sessions) with no redirects, proxy inheritance, token caching or credential logging. Fail closed on unavailable/malformed/oversized responses. Only the configured issuer origin may host the introspection endpoint.
+
+Configuration, only for protected-resource integration:
+
+| Variable | Meaning |
+|---|---|
+| AIC_OAUTH_RESOURCE | Canonical absolute HTTPS MCP URL ending in /mcp |
+| AIC_OAUTH_ISSUER | Trusted authorization server issuer |
+| AIC_OAUTH_INTROSPECTION_URL | HTTPS introspection endpoint on issuer origin |
+| AIC_OAUTH_CLIENT_ID | Registered confidential resource client, URL-safe ASCII |
+| AIC_OAUTH_CLIENT_SECRET | Secret from secure environment, URL-safe ASCII, at least 32 characters |
+| AIC_OAUTH_OWNER_SUBJECT | Exact authorized owner subject |
+| AIC_OAUTH_MOCK_LOOPBACK | Test fixture only; when set to 1, all three URLs must be literal loopback HTTP |
+
+Resource metadata: `/.well-known/oauth-protected-resource/mcp`; RFC 6750 challenges reference the exact metadata URL. Scope: `mcp:access`. The metadata route is disabled if OAuth is unconfigured. No authorization-server discovery is fabricated; it comes from the real issuer. The browser dashboard and relay still require local test auth; the service binds only to loopback. Do not publish the dashboard through a tunnel. Before production, complete the independent authorization server, owner login/consent, PKCE, registered redirects, refresh rotation and client interoperability; scope revocation and active-connection invalidation require explicit validation.

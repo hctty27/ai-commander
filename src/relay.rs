@@ -48,6 +48,7 @@ use uuid::Uuid;
 pub struct Relay {
     inner: Arc<Mutex<Inner>>,
     owner_hash: [u8; 32],
+    oauth: Option<crate::oauth_resource::OAuthResource>,
 }
 struct Inner {
     pairs: HashMap<String, Pending>,
@@ -124,10 +125,17 @@ fn status(s: StatusCode, msg: &str) -> Response {
     (s, Json(json!({"error":msg}))).into_response()
 }
 fn bearer(h: &HeaderMap) -> Option<&str> {
-    h.get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+    let mut values = h.get_all("authorization").iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty() {
+        Some(token)
+    } else {
+        None
+    }
 }
 fn audit(i: &mut Inner, d: Option<Uuid>, event: &str, tool: Option<&str>, outcome: &str) {
     let t = SystemTime::now()
@@ -163,6 +171,7 @@ impl Relay {
         );
         Ok(Self {
             owner_hash: digest(owner_token),
+            oauth: None,
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -213,6 +222,23 @@ impl Relay {
     fn owner(&self, h: &HeaderMap) -> bool {
         bearer(h).is_some_and(|t| bool::from(digest(t).ct_eq(&self.owner_hash)))
     }
+    fn known_device_token(&self, h: &HeaderMap) -> bool {
+        let Some(token) = bearer(h) else {
+            return false;
+        };
+        let hash = digest(token);
+        let i = self.inner.lock().unwrap();
+        i.devices
+            .values()
+            .any(|device| bool::from(hash.ct_eq(&device.token_hash)))
+    }
+    pub fn with_oauth_resource(
+        mut self,
+        resource: Option<crate::oauth_resource::OAuthResource>,
+    ) -> Self {
+        self.oauth = resource;
+        self
+    }
     pub fn router(self) -> Router {
         let service = StreamableHttpService::<Mcp, LocalSessionManager>::new(
             {
@@ -231,6 +257,11 @@ impl Relay {
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(oauth_metadata),
+            )
+            .route("/.well-known/oauth-protected-resource", get(oauth_metadata))
             .route("/device/verify", post(verify_pair))
             .route("/device/disconnect", post(disconnect_device))
             .route("/review/pending", get(pending_reviews))
@@ -610,7 +641,22 @@ async fn disconnect_device(
     }
     Json(s.dispatch(p.device_id, "shutdown".into(), json!({})).await).into_response()
 }
+async fn oauth_metadata(State(s): State<Relay>) -> Response {
+    match &s.oauth {
+        Some(oauth) => oauth.metadata(),
+        None => status(StatusCode::NOT_FOUND, "OAuth is not configured"),
+    }
+}
 async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Response {
+    if let Some(oauth) = &s.oauth {
+        if s.owner(req.headers()) || s.known_device_token(req.headers()) {
+            return oauth.invalid();
+        }
+        return match oauth.authorize(bearer(req.headers())).await {
+            Ok(()) => next.run(req).await,
+            Err(response) => response,
+        };
+    }
     if !s.owner(req.headers()) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
