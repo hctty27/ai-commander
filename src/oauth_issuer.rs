@@ -317,6 +317,7 @@ pub struct AuthorizationServer {
     owner_subject: String,
     owner_hash: Hash,
     introspection_auth_hash: Hash,
+    oidc: Option<crate::oidc_login::OidcLogin>,
 }
 fn literal_local(raw: &str, path: Option<&str>) -> Result<Url> {
     let url = Url::parse(raw)?;
@@ -376,13 +377,21 @@ impl AuthorizationServer {
         ));
         let tokens = match std::env::var_os("AIC_AUTH_DB") {
             Some(path) => {
-                let identity = digest(&serde_json::to_string(&[
-                    &issuer,
-                    &resource,
-                    &client_id,
-                    &redirect,
-                    &owner_subject,
-                ])?);
+                let mut binding = vec![
+                    issuer.clone(),
+                    resource.clone(),
+                    client_id.clone(),
+                    redirect.clone(),
+                    owner_subject.clone(),
+                ];
+                if let Ok(oidc_issuer) = std::env::var("AIC_OIDC_ISSUER") {
+                    binding.extend([
+                        oidc_issuer,
+                        required("AIC_OIDC_CLIENT_ID")?,
+                        required("AIC_OIDC_OWNER_SUBJECT")?,
+                    ]);
+                }
+                let identity = digest(&serde_json::to_string(&binding)?);
                 let template = Grant {
                     owner_id: owner_subject.clone(),
                     client_id: client_id.clone(),
@@ -414,7 +423,12 @@ impl AuthorizationServer {
             owner_subject,
             owner_hash: digest(&format!("Bearer {owner}")),
             introspection_auth_hash,
+            oidc: None,
         })
+    }
+    pub async fn configure_oidc(mut self) -> Result<Self> {
+        self.oidc = crate::oidc_login::OidcLogin::from_env(&self.issuer).await?;
+        Ok(self)
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -422,6 +436,10 @@ impl AuthorizationServer {
             .route("/authorize", get(prepare_consent))
             .route("/authorize/decision", post(decide))
             .route("/authorize/browser-decision", post(browser_decide))
+            .route("/authorize/resume", get(resume_consent))
+            .route("/signin/start", get(signin_start))
+            .route("/signin/callback", get(signin_callback))
+            .route("/signin/logout", post(signout))
             .route("/assets/consent.css", get(consent_css))
             .route("/token", post(token))
             .route("/introspect", post(introspect))
@@ -586,12 +604,128 @@ async fn prepare_consent(
         .and_then(|h| h.to_str().ok())
         .is_some_and(|v| v.split(',').any(|x| x.trim().starts_with("text/html")))
     {
-        return consent_page(&s, &id);
+        return consent_page(&s, &id, &headers);
     }
     response(
         StatusCode::OK,
         json!({"consent_id":id,"client_id":s.client_id,"redirect_uri":s.redirect,"resource":s.resource,"scope":SCOPE,"requires_owner_consent":true,"preview":true}),
     )
+}
+fn pending_valid(s: &AuthorizationServer, id: &str) -> bool {
+    s.inner
+        .lock()
+        .unwrap()
+        .pending
+        .get(&digest(id))
+        .is_some_and(|p| p.deadline > Instant::now())
+}
+fn query_params(raw: Option<String>) -> Option<HashMap<String, String>> {
+    parameters(raw?.as_bytes())
+}
+fn redirect_to(location: &str, cookies: &[String]) -> Response {
+    let Ok(location) = HeaderValue::from_str(location) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_redirect");
+    };
+    let mut r = secure(StatusCode::SEE_OTHER.into_response());
+    r.headers_mut().insert(header::LOCATION, location);
+    for cookie in cookies {
+        if let Ok(value) = HeaderValue::from_str(cookie) {
+            r.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    r
+}
+async fn signin_start(
+    State(s): State<AuthorizationServer>,
+    RawQuery(q): RawQuery,
+    h: HeaderMap,
+) -> Response {
+    let Some(oidc) = &s.oidc else {
+        return error(StatusCode::NOT_FOUND, "OIDC not configured");
+    };
+    let Some(p) = query_params(q) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let id = getp(&p, "consent_id");
+    if !exactly(&p, &["consent_id"]) || !pending_valid(&s, id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_consent");
+    }
+    match oidc.start(id, &h) {
+        Ok((url, cookie)) => redirect_to(&url, &[cookie]),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_login_unavailable",
+        ),
+    }
+}
+async fn signin_callback(
+    State(s): State<AuthorizationServer>,
+    RawQuery(q): RawQuery,
+    h: HeaderMap,
+) -> Response {
+    let Some(oidc) = &s.oidc else {
+        return error(StatusCode::NOT_FOUND, "OIDC not configured");
+    };
+    let Some(p) = query_params(q) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if p.contains_key("error") {
+        return error(StatusCode::UNAUTHORIZED, "identity_login_denied");
+    }
+    match oidc.finish(&h, getp(&p, "state"), getp(&p, "code")).await {
+        Ok((id, cookie)) if pending_valid(&s, &id) => redirect_to(
+            &format!("/authorize/resume?consent_id={id}"),
+            &[cookie, crate::oidc_login::OidcLogin::clear_flow_cookie()],
+        ),
+        _ => error(StatusCode::UNAUTHORIZED, "identity_login_denied"),
+    }
+}
+async fn resume_consent(
+    State(s): State<AuthorizationServer>,
+    RawQuery(q): RawQuery,
+    h: HeaderMap,
+) -> Response {
+    let Some(p) = query_params(q) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let id = getp(&p, "consent_id");
+    if !exactly(&p, &["consent_id"]) || !pending_valid(&s, id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_consent");
+    }
+    consent_page(&s, id, &h)
+}
+fn same_origin(s: &AuthorizationServer, h: &HeaderMap) -> bool {
+    let mut origins = h.get_all(header::ORIGIN).iter();
+    origins.next().and_then(|h| h.to_str().ok()) == Some(s.issuer.as_str())
+        && origins.next().is_none()
+}
+async fn signout(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) -> Response {
+    let Some(oidc) = &s.oidc else {
+        return error(StatusCode::NOT_FOUND, "OIDC not configured");
+    };
+    if !same_origin(&s, &h) {
+        return error(StatusCode::FORBIDDEN, "invalid_origin");
+    }
+    let Some(p) = form(&h, &body) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !exactly(&p, &["csrf", "consent_id"]) || !oidc.logout(&h, getp(&p, "csrf")) {
+        return error(StatusCode::FORBIDDEN, "invalid_session");
+    }
+    let id = getp(&p, "consent_id");
+    if pending_valid(&s, id) {
+        redirect_to(
+            &format!("/authorize/resume?consent_id={id}"),
+            &[crate::oidc_login::OidcLogin::clear_session_cookie()],
+        )
+    } else {
+        let mut r = secure(StatusCode::NO_CONTENT.into_response());
+        r.headers_mut().insert(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&crate::oidc_login::OidcLogin::clear_session_cookie()).unwrap(),
+        );
+        r
+    }
 }
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -600,7 +734,7 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-fn consent_page(s: &AuthorizationServer, id: &str) -> Response {
+fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Response {
     let mut html = include_str!("../web/consent.html").to_owned();
     for (key, value) in [
         ("CLIENT", s.client_id.as_str()),
@@ -611,6 +745,31 @@ fn consent_page(s: &AuthorizationServer, id: &str) -> Response {
     ] {
         html = html.replace(&format!("{{{{{key}}}}}"), &html_escape(value));
     }
+    let controls = if let Some(oidc) = &s.oidc {
+        if let Some(csrf) = oidc.csrf(headers) {
+            format!(
+                r#"<div class="notice">Verified owner account. Review the exact requested permissions.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><div class="actions"><button name="decision" value="deny" class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">Sign out</button></form>"#,
+                id = html_escape(id),
+                csrf = html_escape(&csrf)
+            )
+        } else {
+            let label = if oidc.is_mock() {
+                "Sign in with test identity provider"
+            } else {
+                "Sign in with Google"
+            };
+            format!(
+                r#"<div class="notice">Sign in to verify the owner account before approving access.</div><p><a class="primary sign-in" href="/signin/start?consent_id={}">{label}</a></p>"#,
+                html_escape(id)
+            )
+        }
+    } else {
+        format!(
+            r#"<div class="notice">This is an isolated local test. Use only the generated test owner credential. Google or email login is not enabled.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{}"><label for="credential">Local test owner credential</label><input id="credential" name="credential" type="password" autocomplete="off" required><div class="actions"><button name="decision" value="deny" class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form>"#,
+            html_escape(id)
+        )
+    };
+    html = html.replace("{{CONTROLS}}", &controls);
     let destination = Url::parse(&s.redirect)
         .expect("validated URL")
         .origin()
@@ -651,21 +810,29 @@ async fn browser_decide(
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let origins: Vec<_> = h.get_all(header::ORIGIN).iter().collect();
-    if origins.len() != 1 || origins[0].to_str().ok() != Some(s.issuer.as_str()) {
+    if !same_origin(&s, &h) {
         return error(StatusCode::FORBIDDEN, "invalid_origin");
     }
     let Some(p) = form(&h, &body) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    if !exactly(&p, &["consent_id", "credential", "decision"])
-        || !matches!(getp(&p, "decision"), "allow" | "deny")
-    {
+    if !matches!(getp(&p, "decision"), "allow" | "deny") {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let presented = digest(&format!("Bearer {}", getp(&p, "credential")));
-    if !bool::from(presented.ct_eq(&s.owner_hash)) {
-        return error(StatusCode::UNAUTHORIZED, "owner_required");
+    if let Some(oidc) = &s.oidc {
+        if !exactly(&p, &["consent_id", "csrf", "decision"])
+            || !oidc.valid_csrf(&h, getp(&p, "csrf"))
+        {
+            return error(StatusCode::FORBIDDEN, "invalid_session");
+        }
+    } else {
+        if !exactly(&p, &["consent_id", "credential", "decision"]) {
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        }
+        let presented = digest(&format!("Bearer {}", getp(&p, "credential")));
+        if !bool::from(presented.ct_eq(&s.owner_hash)) {
+            return error(StatusCode::UNAUTHORIZED, "owner_required");
+        }
     }
     decide_inner(
         s,
@@ -686,7 +853,7 @@ async fn decide(
     h: HeaderMap,
     Json(p): Json<Consent>,
 ) -> Response {
-    if !auth(&h, &s.owner_hash) {
+    if s.oidc.is_some() || !auth(&h, &s.owner_hash) {
         return error(StatusCode::UNAUTHORIZED, "owner_required");
     }
     decide_inner(s, p).await

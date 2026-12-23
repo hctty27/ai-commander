@@ -1,0 +1,398 @@
+//! OIDC relying party for the isolated authorization preview. A provider ID
+//! token is verified locally; provider credentials never become MCP tokens.
+use crate::wire::{digest, secret};
+use anyhow::{Context, Result, ensure};
+use axum::http::{HeaderMap, header};
+use openidconnect::{
+    AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenResponse,
+    core::{CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata},
+};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    net::IpAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use url::Url;
+
+const MAX: usize = 128;
+const FLOW_COOKIE: &str = "aic_oidc_flow";
+const SESSION_COOKIE: &str = "aic_oidc_session";
+type Client = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+type Hash = [u8; 32];
+
+#[derive(Clone)]
+struct GuardedHttp {
+    http: reqwest::Client,
+    mock_origin: Option<String>,
+}
+impl GuardedHttp {
+    fn allowed(&self, u: &Url) -> bool {
+        if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
+            return false;
+        }
+        if let Some(origin) = &self.mock_origin {
+            return u.origin().ascii_serialization() == *origin;
+        }
+        u.scheme() == "https"
+            && u.port_or_known_default() == Some(443)
+            && matches!(
+                u.host_str(),
+                Some("accounts.google.com" | "oauth2.googleapis.com" | "www.googleapis.com")
+            )
+    }
+}
+impl<'c> AsyncHttpClient<'c> for GuardedHttp {
+    type Error = io::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<HttpResponse, Self::Error>> + Send + 'c>>;
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            let url = Url::parse(&parts.uri.to_string()).map_err(io::Error::other)?;
+            if !self.allowed(&url) {
+                return Err(io::Error::other("OIDC endpoint not allowlisted"));
+            }
+            let mut r = self
+                .http
+                .request(parts.method, url)
+                .headers(parts.headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(|_| io::Error::other("OIDC transport failed"))?;
+            let status = r.status();
+            let headers = r.headers().clone();
+            let mut data = Vec::new();
+            loop {
+                match r
+                    .chunk()
+                    .await
+                    .map_err(|_| io::Error::other("OIDC transport failed"))?
+                {
+                    Some(chunk) if data.len() + chunk.len() <= 1024 * 1024 => {
+                        data.extend_from_slice(&chunk)
+                    }
+                    Some(_) => return Err(io::Error::other("OIDC response too large")),
+                    None => break,
+                }
+            }
+            let mut out = openidconnect::http::Response::builder()
+                .status(status)
+                .body(data)
+                .map_err(io::Error::other)?;
+            *out.headers_mut() = headers;
+            Ok(out)
+        })
+    }
+}
+struct LoginFlow {
+    browser: Hash,
+    consent: String,
+    nonce: Nonce,
+    verifier: PkceCodeVerifier,
+    deadline: Instant,
+}
+struct Session {
+    csrf: String,
+    deadline: Instant,
+}
+#[derive(Default)]
+struct Inner {
+    flows: HashMap<Hash, LoginFlow>,
+    sessions: HashMap<Hash, Session>,
+}
+#[derive(Clone)]
+pub struct OidcLogin {
+    client: Client,
+    transport: GuardedHttp,
+    owner_subject: String,
+    client_id: String,
+    inner: Arc<Mutex<Inner>>,
+    mock: bool,
+}
+fn getenv(name: &str) -> Result<String> {
+    let v = std::env::var(name).with_context(|| format!("missing {name}"))?;
+    ensure!(!v.is_empty() && v.len() < 4096, "invalid {name}");
+    Ok(v)
+}
+fn cookie(h: &HeaderMap, name: &str) -> Option<String> {
+    let mut found = None;
+    for raw in h.get_all(header::COOKIE).iter() {
+        for entry in raw.to_str().ok()?.split(';') {
+            if let Some((k, v)) = entry.trim().split_once('=') {
+                if k == name {
+                    if found.is_some()
+                        || v.len() != 43
+                        || !v
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                    {
+                        return None;
+                    }
+                    found = Some(v.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+pub fn expire_cookie(name: &str, path: &str) -> String {
+    format!("{name}=; Path={path}; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+fn new_cookie(name: &str, value: &str, path: &str, seconds: u32) -> String {
+    format!("{name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={seconds}")
+}
+impl OidcLogin {
+    pub async fn from_env(local_issuer: &str) -> Result<Option<Self>> {
+        let issuer = match std::env::var("AIC_OIDC_ISSUER") {
+            Ok(v) => v,
+            Err(std::env::VarError::NotPresent) => {
+                for key in [
+                    "AIC_OIDC_CLIENT_ID",
+                    "AIC_OIDC_CLIENT_SECRET",
+                    "AIC_OIDC_OWNER_SUBJECT",
+                    "AIC_OIDC_MOCK_LOOPBACK",
+                ] {
+                    ensure!(
+                        std::env::var_os(key).is_none(),
+                        "partial OIDC configuration"
+                    )
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mock = match std::env::var("AIC_OIDC_MOCK_LOOPBACK") {
+            Ok(v) => {
+                ensure!(v == "1", "invalid OIDC mock setting");
+                true
+            }
+            Err(std::env::VarError::NotPresent) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let u = Url::parse(&issuer)?;
+        ensure!(
+            u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none(),
+            "invalid OIDC issuer URL"
+        );
+        let mock_origin = if mock {
+            let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+            ensure!(
+                u.scheme() == "http" && host.parse::<IpAddr>().is_ok_and(|p| p.is_loopback()),
+                "mock OIDC issuer must be literal loopback"
+            );
+            Some(u.origin().ascii_serialization())
+        } else {
+            // Only the original Google identity provider is currently approved in
+            // this configuration. No arbitrary issuer or insecure HTTP fallback.
+            ensure!(
+                issuer == "https://accounts.google.com",
+                "only Google OIDC or explicit isolated mock is implemented"
+            );
+            None
+        };
+        let client_id = getenv("AIC_OIDC_CLIENT_ID")?;
+        let client_secret = getenv("AIC_OIDC_CLIENT_SECRET")?;
+        let owner_subject = getenv("AIC_OIDC_OWNER_SUBJECT")?;
+        let transport = GuardedHttp {
+            mock_origin,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(8))
+                .build()?,
+        };
+        let meta =
+            CoreProviderMetadata::discover_async(IssuerUrl::new(issuer.clone())?, &transport)
+                .await
+                .map_err(|_| anyhow::anyhow!("OIDC discovery failed"))?;
+        ensure!(
+            meta.issuer().as_str() == issuer
+                && transport.allowed(meta.authorization_endpoint().url())
+                && meta
+                    .token_endpoint()
+                    .is_some_and(|u| transport.allowed(u.url())),
+            "OIDC endpoint mismatch"
+        );
+        if !mock {
+            ensure!(
+                meta.authorization_endpoint().as_str()
+                    == "https://accounts.google.com/o/oauth2/v2/auth"
+                    && meta
+                        .token_endpoint()
+                        .is_some_and(|u| u.as_str() == "https://oauth2.googleapis.com/token"),
+                "unexpected Google authorization endpoints"
+            )
+        }
+        let client = CoreClient::from_provider_metadata(
+            meta,
+            ClientId::new(client_id.clone()),
+            Some(ClientSecret::new(client_secret)),
+        )
+        .set_redirect_uri(RedirectUrl::new(format!("{local_issuer}/signin/callback"))?);
+        let client = if mock {
+            client
+        } else {
+            client.set_auth_type(openidconnect::AuthType::RequestBody)
+        };
+        Ok(Some(Self {
+            client,
+            transport,
+            owner_subject,
+            client_id,
+            inner: Default::default(),
+            mock,
+        }))
+    }
+    pub fn is_mock(&self) -> bool {
+        self.mock
+    }
+    pub fn start(&self, consent: &str, h: &HeaderMap) -> Result<(String, String)> {
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let (url, state, nonce) = self
+            .client
+            .authorize_url(
+                CoreAuthenticationFlow::AuthorizationCode,
+                CsrfToken::new_random,
+                Nonce::new_random,
+            )
+            .set_pkce_challenge(challenge)
+            .url();
+        let browser = secret();
+        let mut i = self.inner.lock().unwrap();
+        i.flows.retain(|_, f| f.deadline > Instant::now());
+        if let Some(previous) = cookie(h, FLOW_COOKIE) {
+            let b = digest(&previous);
+            i.flows.retain(|_, f| f.browser != b);
+        }
+        ensure!(i.flows.len() < MAX, "too many OIDC transactions");
+        i.flows.insert(
+            digest(state.secret()),
+            LoginFlow {
+                browser: digest(&browser),
+                consent: consent.into(),
+                nonce,
+                verifier,
+                deadline: Instant::now() + Duration::from_secs(300),
+            },
+        );
+        Ok((
+            url.to_string(),
+            new_cookie(FLOW_COOKIE, &browser, "/signin", 300),
+        ))
+    }
+    pub async fn finish(&self, h: &HeaderMap, state: &str, code: &str) -> Result<(String, String)> {
+        let browser = cookie(h, FLOW_COOKIE).context("missing login cookie")?;
+        let key = digest(state);
+        let flow = {
+            let mut i = self.inner.lock().unwrap();
+            let f = i.flows.get(&key).context("unknown login transaction")?;
+            ensure!(
+                f.deadline > Instant::now() && bool::from(f.browser.ct_eq(&digest(&browser))),
+                "login state mismatch"
+            );
+            i.flows.remove(&key).unwrap()
+        };
+        ensure!(!code.is_empty() && code.len() < 4096, "missing login code");
+        let response = self
+            .client
+            .exchange_code(AuthorizationCode::new(code.into()))
+            .map_err(|_| anyhow::anyhow!("OIDC token endpoint unavailable"))?
+            .set_pkce_verifier(flow.verifier)
+            .request_async(&self.transport)
+            .await
+            .map_err(|_| anyhow::anyhow!("OIDC code exchange failed"))?;
+        let token = response.id_token().context("missing ID token")?;
+        let verifier = self
+            .client
+            .id_token_verifier()
+            .set_allowed_algs([CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256]);
+        let claims = token
+            .claims(&verifier, &flow.nonce)
+            .map_err(|_| anyhow::anyhow!("ID token rejected"))?;
+        ensure!(
+            claims.subject().as_str() == self.owner_subject
+                && claims.audiences().len() == 1
+                && claims.audiences()[0].as_str() == self.client_id,
+            "identity not authorized"
+        );
+        let now = chrono::Utc::now();
+        ensure!(
+            claims.issue_time() <= now + chrono::Duration::seconds(60)
+                && claims.issue_time() >= now - chrono::Duration::minutes(10),
+            "stale ID token"
+        );
+        if let Some(expected) = claims.access_token_hash() {
+            let actual = AccessTokenHash::from_token(
+                response.access_token(),
+                token.signing_alg()?,
+                token.signing_key(&verifier)?,
+            )?;
+            ensure!(actual == *expected, "access token hash mismatch")
+        }
+        let session = secret();
+        let csrf = secret();
+        let mut i = self.inner.lock().unwrap();
+        i.sessions.retain(|_, s| s.deadline > Instant::now());
+        if let Some(old) = cookie(h, SESSION_COOKIE) {
+            i.sessions.remove(&digest(&old));
+        }
+        ensure!(i.sessions.len() < MAX, "too many sessions");
+        i.sessions.insert(
+            digest(&session),
+            Session {
+                csrf,
+                deadline: Instant::now() + Duration::from_secs(1800),
+            },
+        );
+        Ok((
+            flow.consent,
+            new_cookie(SESSION_COOKIE, &session, "/", 1800),
+        ))
+    }
+    pub fn csrf(&self, h: &HeaderMap) -> Option<String> {
+        let token = cookie(h, SESSION_COOKIE)?;
+        let i = self.inner.lock().unwrap();
+        i.sessions
+            .get(&digest(&token))
+            .filter(|s| s.deadline > Instant::now())
+            .map(|s| s.csrf.clone())
+    }
+    pub fn valid_csrf(&self, h: &HeaderMap, value: &str) -> bool {
+        self.csrf(h)
+            .is_some_and(|expected| bool::from(digest(&expected).ct_eq(&digest(value))))
+    }
+    pub fn logout(&self, h: &HeaderMap, csrf: &str) -> bool {
+        if !self.valid_csrf(h, csrf) {
+            return false;
+        }
+        if let Some(s) = cookie(h, SESSION_COOKIE) {
+            self.inner.lock().unwrap().sessions.remove(&digest(&s));
+        }
+        true
+    }
+    pub fn clear_flow_cookie() -> String {
+        expire_cookie(FLOW_COOKIE, "/signin")
+    }
+    pub fn clear_session_cookie() -> String {
+        expire_cookie(SESSION_COOKIE, "/")
+    }
+}

@@ -32,6 +32,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 libc = "0.2"
 oxide-auth = "=0.6.1"
 oxide-auth-axum = "=0.6.0"
+openidconnect = "=4.0.1"
 url = "2"
 
 [profile.release]

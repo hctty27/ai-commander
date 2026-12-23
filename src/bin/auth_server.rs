@@ -2,7 +2,7 @@ use ai_commander::oauth_issuer::AuthorizationServer;
 use anyhow::Result;
 #[tokio::main]
 async fn main() -> Result<()> {
-    let s = AuthorizationServer::from_env()?;
+    let s = AuthorizationServer::from_env()?.configure_oidc().await?;
     let addr = std::env::args()
         .nth(1)
         .unwrap_or("127.0.0.1:8766".into())
