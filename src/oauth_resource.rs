@@ -73,6 +73,25 @@ fn checked_url(raw: &str, test: bool) -> Result<Url> {
 }
 
 impl OAuthResource {
+    pub(crate) fn matches_issuer(
+        &self,
+        issuer: &str,
+        resource: &str,
+        subject: &str,
+        introspection_hash: &[u8; 32],
+    ) -> bool {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use subtle::ConstantTimeEq;
+        let basic = crate::wire::digest(&format!(
+            "Basic {}",
+            STANDARD.encode(format!("{}:{}", self.client_id, self.client_secret))
+        ));
+        self.issuer == issuer
+            && self.resource == resource
+            && self.owner_subject == subject
+            && self.introspection_url.as_str() == format!("{issuer}/introspect")
+            && bool::from(basic.ct_eq(introspection_hash))
+    }
     pub fn from_env() -> Result<Option<Self>> {
         let resource = match std::env::var("AIC_OAUTH_RESOURCE") {
             Ok(v) => v,

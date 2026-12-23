@@ -368,6 +368,13 @@ impl OidcLogin {
             new_cookie(SESSION_COOKIE, &session, "/", 1800),
         ))
     }
+    pub(crate) fn is_browser_token(&self, token: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&digest(token))
+    }
     pub fn csrf(&self, h: &HeaderMap) -> Option<String> {
         let token = cookie(h, SESSION_COOKIE)?;
         let i = self.inner.lock().unwrap();

@@ -48,6 +48,7 @@ use uuid::Uuid;
 pub struct Relay {
     inner: Arc<Mutex<Inner>>,
     owner_hash: [u8; 32],
+    admin_session: Option<(String, crate::oidc_login::OidcLogin)>,
     oauth: Option<crate::oauth_resource::OAuthResource>,
 }
 struct Inner {
@@ -171,6 +172,7 @@ impl Relay {
         );
         Ok(Self {
             owner_hash: digest(owner_token),
+            admin_session: None,
             oauth: None,
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
@@ -222,6 +224,33 @@ impl Relay {
     fn owner(&self, h: &HeaderMap) -> bool {
         bearer(h).is_some_and(|t| bool::from(digest(t).ct_eq(&self.owner_hash)))
     }
+    pub(crate) fn with_admin_session(
+        mut self,
+        origin: String,
+        login: crate::oidc_login::OidcLogin,
+    ) -> Self {
+        self.admin_session = Some((origin, login));
+        self
+    }
+    fn admin_get(&self, h: &HeaderMap) -> bool {
+        if let Some((_, login)) = &self.admin_session {
+            login.csrf(h).is_some()
+        } else {
+            self.owner(h)
+        }
+    }
+    fn admin_post(&self, h: &HeaderMap) -> bool {
+        if let Some((origin, login)) = &self.admin_session {
+            let mut origins = h.get_all("origin").iter();
+            let mut csrf = h.get_all("x-aic-csrf").iter();
+            let exact = origins.next().and_then(|v| v.to_str().ok()) == Some(origin.as_str())
+                && origins.next().is_none();
+            let value = csrf.next().and_then(|v| v.to_str().ok());
+            exact && csrf.next().is_none() && value.is_some_and(|v| login.valid_csrf(h, v))
+        } else {
+            self.owner(h)
+        }
+    }
     fn known_device_token(&self, h: &HeaderMap) -> bool {
         let Some(token) = bearer(h) else {
             return false;
@@ -257,6 +286,7 @@ impl Relay {
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
+            .route("/admin/session", get(admin_session_status))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
                 get(oauth_metadata),
@@ -610,8 +640,25 @@ async fn dashboard_js() -> Response {
         include_str!("../web/dashboard.js"),
     )
 }
+async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response {
+    let value = if let Some((_, login)) = &s.admin_session {
+        match login.csrf(&h) {
+            Some(csrf) => {
+                json!({"mode":"oidc","authenticated":true,"csrf":csrf,"mock":login.is_mock()})
+            }
+            None => json!({"mode":"oidc","authenticated":false,"mock":login.is_mock()}),
+        }
+    } else {
+        json!({"mode":"local","authenticated":false})
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(value),
+    )
+        .into_response()
+}
 async fn verify_pair(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     let i = s.inner.lock().unwrap();
@@ -625,7 +672,7 @@ async fn verify_pair(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve
     Json(json!({"device_name":found.name,"user_code":found.user_code})).into_response()
 }
 async fn pending_reviews(State(s): State<Relay>, h: HeaderMap) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_get(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     let i = s.inner.lock().unwrap();
@@ -636,7 +683,7 @@ async fn disconnect_device(
     h: HeaderMap,
     Json(p): Json<Revoke>,
 ) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     Json(s.dispatch(p.device_id, "shutdown".into(), json!({})).await).into_response()
@@ -649,7 +696,12 @@ async fn oauth_metadata(State(s): State<Relay>) -> Response {
 }
 async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Response {
     if let Some(oauth) = &s.oauth {
-        if s.owner(req.headers()) || s.known_device_token(req.headers()) {
+        if s.owner(req.headers())
+            || s.known_device_token(req.headers())
+            || s.admin_session.as_ref().is_some_and(|(_, login)| {
+                bearer(req.headers()).is_some_and(|token| login.is_browser_token(token))
+            })
+        {
             return oauth.invalid();
         }
         return match oauth.authorize(bearer(req.headers())).await {
@@ -693,7 +745,7 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
     Json(json!({"device_code":dc,"user_code":uc,"expires_in":300,"interval":2})).into_response()
 }
 async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     let mut i = s.inner.lock().unwrap();
@@ -751,7 +803,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
     Json(json!({"device_id":id,"device_token":tok})).into_response()
 }
 async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     let mut i = s.inner.lock().unwrap();
@@ -791,7 +843,7 @@ async fn review_decision(
     h: HeaderMap,
     Json(d): Json<ReviewDecision>,
 ) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     let review = {
@@ -820,13 +872,13 @@ async fn review_decision(
     Json(result).into_response()
 }
 async fn devices(State(s): State<Relay>, h: HeaderMap) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_get(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     Json(s.list()).into_response()
 }
 async fn audit_list(State(s): State<Relay>, h: HeaderMap) -> Response {
-    if !s.owner(&h) {
+    if !s.admin_get(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     Json(json!(s.inner.lock().unwrap().audit)).into_response()

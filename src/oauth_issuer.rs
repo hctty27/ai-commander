@@ -318,6 +318,7 @@ pub struct AuthorizationServer {
     owner_hash: Hash,
     introspection_auth_hash: Hash,
     oidc: Option<crate::oidc_login::OidcLogin>,
+    shared_dashboard: bool,
 }
 fn literal_local(raw: &str, path: Option<&str>) -> Result<Url> {
     let url = Url::parse(raw)?;
@@ -424,11 +425,38 @@ impl AuthorizationServer {
             owner_hash: digest(&format!("Bearer {owner}")),
             introspection_auth_hash,
             oidc: None,
+            shared_dashboard: false,
         })
     }
     pub async fn configure_oidc(mut self) -> Result<Self> {
         self.oidc = crate::oidc_login::OidcLogin::from_env(&self.issuer).await?;
         Ok(self)
+    }
+    pub fn combined_router(
+        mut self,
+        relay: crate::relay::Relay,
+        oauth: crate::oauth_resource::OAuthResource,
+    ) -> Result<Router> {
+        let login = self
+            .oidc
+            .clone()
+            .context("combined mode requires verified OIDC login configuration")?;
+        ensure!(
+            self.resource == format!("{}/mcp", self.issuer)
+                && oauth.matches_issuer(
+                    &self.issuer,
+                    &self.resource,
+                    &self.owner_subject,
+                    &self.introspection_auth_hash
+                ),
+            "combined issuer and protected resource configuration mismatch"
+        );
+        self.shared_dashboard = true;
+        let relay = relay
+            .with_oauth_resource(Some(oauth))
+            .with_admin_session(self.issuer.clone(), login);
+        let merged = relay.router().merge(self.clone().router());
+        Ok(merged.layer(middleware::from_fn_with_state(self, issuer_host_gate)))
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -438,6 +466,7 @@ impl AuthorizationServer {
             .route("/authorize/browser-decision", post(browser_decide))
             .route("/authorize/resume", get(resume_consent))
             .route("/signin/start", get(signin_start))
+            .route("/signin/dashboard", get(signin_dashboard))
             .route("/signin/callback", get(signin_callback))
             .route("/signin/logout", post(signout))
             .route("/assets/consent.css", get(consent_css))
@@ -476,7 +505,7 @@ async fn issuer_host_gate(
     if hosts.next().and_then(|h| h.to_str().ok()) != Some(expected) || hosts.next().is_some() {
         return error(StatusCode::BAD_REQUEST, "invalid_host");
     }
-    next.run(req).await
+    secure(next.run(req).await)
 }
 fn response(status: StatusCode, value: Value) -> Response {
     secure((status, Json(value)).into_response())
@@ -658,6 +687,24 @@ async fn signin_start(
         ),
     }
 }
+async fn signin_dashboard(State(s): State<AuthorizationServer>, h: HeaderMap) -> Response {
+    if !s.shared_dashboard {
+        return error(StatusCode::NOT_FOUND, "dashboard login not configured");
+    }
+    let Some(oidc) = &s.oidc else {
+        return error(StatusCode::NOT_FOUND, "OIDC not configured");
+    };
+    if oidc.csrf(&h).is_some() {
+        return redirect_to("/", &[]);
+    }
+    match oidc.start("__dashboard__", &h) {
+        Ok((url, cookie)) => redirect_to(&url, &[cookie]),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_login_unavailable",
+        ),
+    }
+}
 async fn signin_callback(
     State(s): State<AuthorizationServer>,
     RawQuery(q): RawQuery,
@@ -673,6 +720,10 @@ async fn signin_callback(
         return error(StatusCode::UNAUTHORIZED, "identity_login_denied");
     }
     match oidc.finish(&h, getp(&p, "state"), getp(&p, "code")).await {
+        Ok((id, cookie)) if s.shared_dashboard && id == "__dashboard__" => redirect_to(
+            "/",
+            &[cookie, crate::oidc_login::OidcLogin::clear_flow_cookie()],
+        ),
         Ok((id, cookie)) if pending_valid(&s, &id) => redirect_to(
             &format!("/authorize/resume?consent_id={id}"),
             &[cookie, crate::oidc_login::OidcLogin::clear_flow_cookie()],

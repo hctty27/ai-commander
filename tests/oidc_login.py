@@ -88,8 +88,8 @@ def session_cookie(h):
     return next(v.split(';')[0] for v in h.get_all('Set-Cookie') if v.startswith('aic_oidc_session='))
 def csrf_for(html):
     return re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',html).group(1)
-def decide(id,csrf,cookie,origin=issuer):
-    return req(issuer+'/authorize/browser-decision',form={'consent_id':id,'csrf':csrf,'decision':'allow'},headers={'Cookie':cookie,'Origin':origin})
+def decide(id,csrf,cookie,origin=None):
+    return req(issuer+'/authorize/browser-decision',form={'consent_id':id,'csrf':csrf,'decision':'allow'},headers={'Cookie':cookie,'Origin':origin or issuer})
 def mcp(token):
     return req(resource,obj={'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'oidc-fixture','version':'1'}}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream'})
 
@@ -145,6 +145,75 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         st,b,h=req(issuer+'/signin/logout',form={'consent_id':id3,'csrf':csrf},headers={'Cookie':sess,'Origin':issuer})
         check('logout removes browser session',st==303 and 'Max-Age=0' in h['Set-Cookie'] and decide(id3,csrf,sess)[0]==403)
         check('browser logout does not disclose or forward provider token',mcp(access)[0]==200)
+        # Combined single-origin management and authorization. One verified
+        # browser session must handle both admin and MCP consent, while the
+        # MCP bearer token can never act as a management credential.
+        for proc in reversed(procs):
+            if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
+        issuer=f'http://127.0.0.1:{port()}';relay=issuer;resource=issuer+'/mcp'
+        combined_env={**env,'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_TEST_OWNER_TOKEN':admin,'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':'relay-introspector','AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':'local-owner','AIC_OAUTH_MOCK_LOOPBACK':'1','AIC_COMBINED_LOCAL_PREVIEW':'1'}
+        wrong={**combined_env,'AIC_OAUTH_OWNER_SUBJECT':'wrong-owner'}
+        r=subprocess.run([str(BIN/'server'),issuer.removeprefix('http://')],env={**os.environ,**wrong},capture_output=True,timeout=10)
+        check('combined mode refuses mismatched issuer and relay identity',r.returncode!=0 and b'configuration mismatch' in r.stderr)
+        missing={k:v for k,v in combined_env.items() if not k.startswith('AIC_OIDC_')}
+        r=subprocess.run([str(BIN/'server'),issuer.removeprefix('http://')],env={**os.environ,**missing},capture_output=True,timeout=10)
+        check('combined mode refuses missing verified login configuration',r.returncode!=0 and b'requires verified OIDC' in r.stderr)
+        launch('server',[issuer.removeprefix('http://')],combined_env,'isolated preview')
+        st,b,h=req(issuer+'/admin/session')
+        check('combined dashboard reports signed-out identity mode',st==200 and b=={'mode':'oidc','authenticated':False,'mock':True} and h['Cache-Control']=='no-store')
+        check('combined relay rejects foreign host',req(issuer+'/admin/session',headers={'Host':'untrusted.invalid'})[0]==400)
+        check('combined management denies anonymous and old test bearer',req(issuer+'/devices')[0]==401 and req(issuer+'/devices',headers={'Authorization':'Bearer '+admin})[0]==401)
+        st,b,h=req(issuer+'/signin/dashboard')
+        target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+        flow=h['Set-Cookie'].split(';')[0]
+        code=secrets.token_urlsafe(32);requests[code]=params
+        cb=issuer+'/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':code})
+        st,b,h=callback(cb,flow);sess=session_cookie(h)
+        check('dashboard login redirects to same-origin management UI',st==303 and h['Location']=='/')
+        st,b,h=req(issuer+'/admin/session',headers={'Cookie':sess});csrf=b['csrf']
+        check('same verified cookie authenticates management session',st==200 and b['authenticated'] and csrf)
+        check('verified cookie can read management devices',req(issuer+'/devices',headers={'Cookie':sess})[0]==200)
+        check('verified browser session cookie alone cannot use MCP',req(resource,obj={'jsonrpc':'2.0','id':1,'method':'tools/list'},headers={'Cookie':sess,'Accept':'application/json, text/event-stream'})[0]==401)
+        check('browser session ID rejected as MCP Bearer credential',mcp(sess.split('=',1)[1])[0]==401)
+        root=pathlib.Path(td)/'combined-fixtures';root.mkdir();(root/'fixture.txt').write_text('single origin fixture')
+        device=subprocess.Popen([str(BIN/'agent'),issuer,str(root),'combined-agent','--allow-write','--state-dir',str(pathlib.Path(td)/'agent-state')],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True);procs.append(device)
+        line=device.stdout.readline();match=re.search(r'Pairing code: ([A-Z0-9]+)',line);assert match,line
+        pair_code=match.group(1)
+        cookie_headers={'Cookie':sess}
+        admin_headers={**cookie_headers,'Origin':issuer,'X-AIC-CSRF':csrf}
+        check('cookie alone cannot approve device pairing',req(issuer+'/device/approve',obj={'user_code':pair_code},headers=cookie_headers)[0]==401)
+        check('wrong CSRF cannot verify or approve pairing',req(issuer+'/device/verify',obj={'user_code':pair_code},headers={**admin_headers,'X-AIC-CSRF':'wrong'})[0]==401)
+        check('cross-origin pairing denied even with correct CSRF',req(issuer+'/device/approve',obj={'user_code':pair_code},headers={**admin_headers,'Origin':'http://127.0.0.1:1'})[0]==401)
+        st,b,h=req(issuer+'/device/verify',obj={'user_code':pair_code},headers=admin_headers)
+        check('verified dashboard displays exact device identity',st==200 and b['device_name']=='combined-agent')
+        check('verified dashboard approves device pairing',req(issuer+'/device/approve',obj={'user_code':pair_code},headers=admin_headers)[0]==200)
+        line=device.stdout.readline();assert 'Device ready' in line,line
+        d=next(d for d in req(issuer+'/devices',headers=cookie_headers)[1] if d['device_name']=='combined-agent')
+        check('actual device appears online under same dashboard session',d['status']=='online')
+        v=secrets.token_urlsafe(32);p={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(v)}
+        st,b,h=req(issuer+'/authorize?'+urllib.parse.urlencode(p),headers={**cookie_headers,'Accept':'text/html'})
+        consent=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+        check('same dashboard session authorizes client without another sign-in',st==200 and 'Verified owner account' in b['raw'] and csrf_for(b['raw'])==csrf)
+        st,b,h=decide(consent,csrf,sess)
+        q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query);assert q['state']==[p['state']]
+        st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
+        access=b['access_token'];assert st==200
+        check('single-origin issuer token initializes protected MCP',mcp(access)[0]==200)
+        req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+        check('MCP access token cannot read management device list',req(issuer+'/devices',headers={'Authorization':'Bearer '+access})[0]==401)
+        def call(name,args,id=3):
+            return req(resource,obj={'jsonrpc':'2.0','id':id,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+        st,b,h=call('read_file',{'deviceId':d['id'],'path':'fixture.txt'})
+        check('single-origin OAuth token reads actual paired device file',st==200 and b['result']['content'][0]['text']=='single origin fixture')
+        st,b,h=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':d['id'],'path':'reviewed.txt','content':'approved once'},'client_error':'blocked in fixture','summary':'write test fixture'})
+        review=b['result']['structuredContent']['review_id']
+        check('dashboard sees pending review from authenticated MCP call',any(x['review_id']==review for x in req(issuer+'/review/pending',headers=cookie_headers)[1]))
+        check('MCP token cannot approve its own review',req(issuer+'/review/decision',obj={'review_id':review,'run':True},headers={'Authorization':'Bearer '+access})[0]==401 and not (root/'reviewed.txt').exists())
+        check('verified dashboard approves exact review via CSRF',req(issuer+'/review/decision',obj={'review_id':review,'run':True},headers=admin_headers)[0]==200 and (root/'reviewed.txt').read_text()=='approved once')
+        check('dashboard revoke requires CSRF',req(issuer+'/device/revoke',obj={'device_id':d['id']},headers=cookie_headers)[0]==401)
+        check('verified dashboard can revoke paired device',req(issuer+'/device/revoke',obj={'device_id':d['id']},headers=admin_headers)[0]==200)
+        st,b,h=req(issuer+'/signin/logout',form={'csrf':csrf,'consent_id':''},headers={**cookie_headers,'Origin':issuer})
+        check('single logout invalidates management cookie',st==204 and req(issuer+'/devices',headers=cookie_headers)[0]==401 and not req(issuer+'/admin/session',headers=cookie_headers)[1]['authenticated'])
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)
