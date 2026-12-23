@@ -228,6 +228,12 @@ impl Relay {
             .route_service("/mcp", service)
             .layer(middleware::from_fn_with_state(self.clone(), owner_gate));
         Router::new()
+            .route("/", get(dashboard))
+            .route("/assets/dashboard.css", get(dashboard_css))
+            .route("/assets/dashboard.js", get(dashboard_js))
+            .route("/device/verify", post(verify_pair))
+            .route("/device/disconnect", post(disconnect_device))
+            .route("/review/pending", get(pending_reviews))
             .route("/device/start", post(start))
             .route("/device/approve", post(approve))
             .route("/device/poll", post(poll))
@@ -541,6 +547,68 @@ impl Relay {
             fail("call executed but result could not be retained; do not retry automatically")
         }
     }
+}
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+fn web_asset(mime: &'static str, body: &'static str) -> Response {
+    (
+        [
+            ("content-type", mime),
+            ("cache-control", "no-store"),
+            ("content-security-policy", CSP),
+            ("x-content-type-options", "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+async fn dashboard() -> Response {
+    web_asset(
+        "text/html; charset=utf-8",
+        include_str!("../web/index.html"),
+    )
+}
+async fn dashboard_css() -> Response {
+    web_asset(
+        "text/css; charset=utf-8",
+        include_str!("../web/dashboard.css"),
+    )
+}
+async fn dashboard_js() -> Response {
+    web_asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../web/dashboard.js"),
+    )
+}
+async fn verify_pair(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -> Response {
+    if !s.owner(&h) {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    }
+    let i = s.inner.lock().unwrap();
+    let Some(found) = i
+        .pairs
+        .values()
+        .find(|pair| pair.user_code == p.user_code && pair.deadline > Instant::now())
+    else {
+        return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
+    };
+    Json(json!({"device_name":found.name,"user_code":found.user_code})).into_response()
+}
+async fn pending_reviews(State(s): State<Relay>, h: HeaderMap) -> Response {
+    if !s.owner(&h) {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    }
+    let i = s.inner.lock().unwrap();
+    Json(json!(i.reviews.iter().filter_map(|(id,r)|{let d=i.devices.get(&r.device)?;if d.revoked||r.deadline<=Instant::now(){return None}Some(json!({"review_id":id,"device_name":d.name,"device_id":r.device,"tool_name":r.tool,"arguments":r.args,"summary":r.summary}))}).collect::<Vec<_>>())).into_response()
+}
+async fn disconnect_device(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Json(p): Json<Revoke>,
+) -> Response {
+    if !s.owner(&h) {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    }
+    Json(s.dispatch(p.device_id, "shutdown".into(), json!({})).await).into_response()
 }
 async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Response {
     if !s.owner(req.headers()) {
