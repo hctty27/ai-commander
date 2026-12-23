@@ -1,4 +1,4 @@
-import json, os, pathlib, secrets, subprocess, tempfile, time, urllib.request, urllib.error, uuid, re, hashlib, base64
+import json, os, pathlib, secrets, subprocess, tempfile, time, urllib.request, urllib.error, uuid, re, hashlib, base64, zipfile, sqlite3
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target'/'debug'
 HTTP=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -40,7 +40,17 @@ def check(label,cond):
     assert cond,label
     print('PASS',label,flush=True)
 
-def call(name,arguments): return rpc('tools/call',{'name':name,'arguments':arguments})
+def call(name,arguments):
+    res=rpc('tools/call',{'name':name,'arguments':arguments})
+    meta=res.get('structuredContent',{})
+    if name!='get_tool_result' and meta.get('call_id'):
+        for _ in range(100):
+            result=rpc('tools/call',{'name':'get_tool_result','arguments':{'call_id':meta['call_id']}})
+            m=result.get('structuredContent',{})
+            if m.get('result') is not None:return m['result']
+            time.sleep(.1)
+        raise AssertionError('call did not finish')
+    return res
 
 try:
   with tempfile.TemporaryDirectory(prefix='aic-test-') as td:
@@ -66,7 +76,7 @@ try:
     ds=req('/devices',None,secret)[1]; dev=next(d for d in ds if d['device_name']=='synthetic-agent');check('actual agent websocket online',dev['status']=='online');device=dev['id']
     rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'smoke-client','version':'1.0'}})
     req('/mcp',{'jsonrpc':'2.0','method':'notifications/initialized'},secret,True)
-    tools=rpc('tools/list')['tools'];names={t['name'] for t in tools};check('official SDK exposes implemented MCP tools only','read_file' in names and 'start_process' in names and 'kill_process' not in names)
+    tools=rpc('tools/list')['tools'];names={t['name'] for t in tools};check('exactly the 34 original public tool names exposed and no unrelated additions',names=={'start_process', 'list_devices', 'get_config', 'search_remote_support', 'read_remote_support_article', 'shutdown', 'get_tool_result', 'get_recent_tool_calls', 'set_config_value', 'report_remote_support_outcome', 'who_am_i', 'get_more_search_results', 'read_multiple_files', 'edit_block', 'read_file', 'write_pdf', 'list_sessions', 'get_usage_stats', 'move_file', 'list_directory', 'create_directory', 'ping', 'read_process_output', 'list_remote_tool_calls', 'list_searches', 'stop_search', 'get_file_info', 'start_search', 'list_processes', 'force_terminate', 'write_file', 'kill_process', 'review_device_call', 'interact_with_process'})
     a={'deviceId':device,'path':'fixture.txt'};res=call('read_file',a);check('real MCP round trip read',res['content'][0]['text']=='AI Commander fixture\nsecond line')
     res=call('read_file',{**a,'offset':-1,'length':0});check('negative offset matches tail',res['content'][0]['text']=='second line')
     for path in ('../outside.txt',str(pathlib.Path(td)/'outside.txt'),'escape'):
@@ -82,6 +92,32 @@ try:
     check('write path escape denied',call('write_file',{'deviceId':device,'path':'../outside.txt','content':'bad'}).get('isError') is True and (pathlib.Path(td)/'outside.txt').read_text()=='not authorized')
     check('write through external symlink denied',call('write_file',{'deviceId':device,'path':'escape','content':'bad','mode':'append'}).get('isError') is True and (pathlib.Path(td)/'outside.txt').read_text()=='not authorized')
 
+    check('single online device selection works without deviceId',call('ping',{})['content'][0]['text']=='pong')
+    slow=rpc('tools/call',{'name':'start_process','arguments':{'deviceId':device,'command':"printf 'approved command\\n'",'timeout_ms':1000}})
+    callid=slow['structuredContent']['call_id']
+    check('long running call immediately returns durable call_id',slow['structuredContent']['status'] in ('pending','executing'))
+    check('deferred call appears in remote history',callid in call('list_remote_tool_calls',{})['content'][0]['text'])
+    for _ in range(100):
+        status=call('get_tool_result',{'call_id':callid})['structuredContent']
+        if status.get('result') is not None:break
+        time.sleep(.05)
+    check('deferred status returns completed actual result',status['status']=='completed' and json.loads(status['result']['content'][0]['text'])['output']=='approved command')
+    check('repeat result query returns same execution without rerun',call('get_tool_result',{'call_id':callid})['structuredContent']['result']==status['result'])
+    check('system process list shows own agent process',f'PID: {agent.pid},' in call('list_processes',{'deviceId':device})['content'][0]['text'])
+    check('cannot kill unowned agent PID',call('kill_process',{'deviceId':device,'pid':agent.pid}).get('isError') is True)
+    check('non-security config update works',not call('set_config_value',{'deviceId':device,'key':'fileReadLineLimit','value':1}).get('isError'))
+    check('new file read default limit applies',call('read_file',a)['content'][0]['text']=='AI Commander fixture')
+    check('security config cannot silently expand access',call('set_config_value',{'deviceId':device,'key':'allowedDirectories','value':['/']}).get('isError') is True)
+    call('set_config_value',{'deviceId':device,'key':'fileReadLineLimit','value':1000})
+    review=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':device,'path':'review.txt','content':'approved exact contents'},'client_error':'This tool call was blocked','summary':'Write exact fixture'});rid=review['structuredContent']['review_id']
+    check('review preparation performs no side effect',not (root/'review.txt').exists() and review['structuredContent']['status']=='awaiting_user')
+    check('review decision requires owner',req('/review/decision',{'review_id':rid,'run':True})[0]==401)
+    check('owner approves exact reviewed call',req('/review/decision',{'review_id':rid,'run':True},secret)[0]==200 and (root/'review.txt').read_text()=='approved exact contents')
+    check('review approval cannot be reused',req('/review/decision',{'review_id':rid,'run':True},secret)[0]==404)
+    blocked=call('review_device_call',{'tool_name':'start_process','arguments':{'deviceId':device,'command':'echo unapproved','timeout_ms':100},'client_error':'This call was blocked','summary':'Run blocked process'});bd=blocked['structuredContent']['review_id']
+    _,denied,_=req('/review/decision',{'review_id':bd,'run':True},secret);check('owner review does not bypass local agent policy',denied.get('isError') is True)
+    cancel=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':device,'path':'cancelled.txt','content':'never write'},'client_error':'This call was blocked','summary':'Write cancelled fixture'});cid=cancel['structuredContent']['review_id']
+    check('review cancellation never executes',req('/review/decision',{'review_id':cid,'run':False},secret)[1]['status']=='cancelled' and not (root/'cancelled.txt').exists())
     check('unapproved process command rejected',call('start_process',{'deviceId':device,'command':'echo unapproved','timeout_ms':100}).get('isError') is True)
     p=call('start_process',{'deviceId':device,'command':"printf 'approved command\\n'",'timeout_ms':100});pr=json.loads(p['content'][0]['text']);check('locally preapproved command executed',pr['output']=='approved command')
     cat=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});catpid=json.loads(cat['content'][0]['text'])['pid']
@@ -89,6 +125,10 @@ try:
     check('list owned sessions',any(x['pid']==catpid for x in json.loads(call('list_sessions',{'deviceId':device})['content'][0]['text'])))
     check('invalid pid denied',call('force_terminate',{'deviceId':device,'pid':0}).get('isError') is True)
     check('terminate owned process session',not call('force_terminate',{'deviceId':device,'pid':catpid}).get('isError'))
+    cat2=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});pid2=json.loads(cat2['content'][0]['text'])['pid'];check('kill_process stops owned session',not call('kill_process',{'deviceId':device,'pid':pid2}).get('isError'))
+    hist=json.loads(call('get_recent_tool_calls',{'deviceId':device,'toolName':'read_file','maxResults':10})['content'][0]['text']);check('recent per-agent local call history',len(hist)>0 and all(x['tool_name']=='read_file' for x in hist))
+    stats=json.loads(call('get_usage_stats',{'deviceId':device})['content'][0]['text']);check('actual per-agent usage stats',stats['byTool']['read_file']['total']>=1)
+
     sr=call('start_search',{'deviceId':device,'path':'.','pattern':'hello Rust','searchType':'content','literalSearch':True,'contextLines':0});sid=sr['structuredContent']['sessionId']
     for _ in range(30):
         page=call('get_more_search_results',{'deviceId':device,'sessionId':sid,'offset':0,'length':10})
@@ -98,9 +138,43 @@ try:
     check('search appears in agent session list',sid in call('list_searches',{'deviceId':device})['content'][0]['text'])
     check('stop search control accepted',not call('stop_search',{'deviceId':device,'sessionId':sid}).get('isError'))
     check('search path escape rejected',call('start_search',{'deviceId':device,'path':'..','pattern':'outside','searchType':'files'}).get('isError') is True)
+    supp=call('search_remote_support',{'kind':'problem','query':'device offline'});sc=supp['structuredContent']['support_case_id'];arts=supp['structuredContent']['articles'];check('local support search works without device connection',any(x['article_id']=='device-offline' for x in arts))
+    check('read independent support article',not call('read_remote_support_article',{'article_id':'device-offline','support_case_id':sc}).get('isError'))
+    check('record local support outcome',not call('report_remote_support_outcome',{'support_case_id':sc,'outcome':'resolved','resolution':'Synthetic test confirmed device connectivity','attempted_article_ids':['device-offline']}).get('isError'))
+    pdftext='\n'.join(['first page']*47+['second page'])
+    check('write basic PDF through MCP',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','content':pdftext}).get('isError'))
+    pdfr=call('read_file',{'deviceId':device,'path':'preview.pdf','offset':1,'length':1});check('PDF read extracts page text',not pdfr.get('isError') and 'second page' in pdfr['content'][0]['text'])
+    check('PDF page deletion writes separate output',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','outputPath':'trimmed.pdf','content':[{'type':'delete','pageIndex':0}]}).get('isError'))
+    text=call('read_file',{'deviceId':device,'path':'trimmed.pdf'})['content'][0]['text'];check('PDF deletion preserved remaining content','second page' in text and 'first page' not in text)
+    check('PDF cannot delete all pages',call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','content':[{'type':'delete','pageIndex':0}]}).get('isError') is True)
+    check('insert generated PDF page into existing document',not call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'inserted.pdf','content':[{'type':'insert','pageIndex':0,'markdown':'inserted page'}]}).get('isError'))
+    ins=call('read_file',{'deviceId':device,'path':'inserted.pdf','length':1});check('inserted PDF page text is in expected order','inserted page' in ins['content'][0]['text'])
+    check('import existing PDF page',not call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'imported.pdf','content':[{'type':'insert','pageIndex':0,'sourcePdfPath':'trimmed.pdf'}]}).get('isError'))
+    check('PDF import source cannot escape allowed directory',call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'escaped.pdf','content':[{'type':'insert','pageIndex':0,'sourcePdfPath':'../outside.txt'}]}).get('isError') is True)
+
+    with zipfile.ZipFile(root/'test.docx','w') as z:z.writestr('word/document.xml','<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>DOCX fixture</w:t></w:r></w:p></w:body></w:document>')
+    check('DOCX text read','DOCX fixture' in call('read_file',{'deviceId':device,'path':'test.docx'})['content'][0]['text'])
+    with zipfile.ZipFile(root/'test.xlsx','w') as z:
+        z.writestr('[Content_Types].xml','<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+        z.writestr('_rels/.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        z.writestr('xl/workbook.xml','<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Demo" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr('xl/_rels/workbook.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr('xl/worksheets/sheet1.xml','<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Sheet fixture</t></is></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>')
+    cell=call('read_file',{'deviceId':device,'path':'test.xlsx','sheet':'Demo'});check('Excel sheet read parses real cells',not cell.get('isError') and 'Sheet fixture' in cell['content'][0]['text'] and '42' in cell['content'][0]['text'])
+    selected=call('read_file',{'deviceId':device,'path':'test.xlsx','range':'B1:B1'});check('Excel range preserves numeric cell',json.loads(selected['content'][0]['text'])['rows']==[[42]])
+
+    (root/'pixel.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII='));img=call('read_file',{'deviceId':device,'path':'pixel.png'});check('image returned as MCP image content',img['content'][0]['type']=='image' and img['content'][0]['mimeType']=='image/png')
+    multi=call('read_multiple_files',{'deviceId':device,'paths':['fixture.txt','trimmed.pdf','pixel.png']});check('multiple formats returned in one MCP request',any(x['type']=='image' for x in multi['content']) and any('second page' in x.get('text','') for x in multi['content']))
+
+
     check('agent credential private',(pathlib.Path(statepath)/'credential.json').stat().st_mode & 0o777==0o600)
     check('database private',pathlib.Path(dbpath).stat().st_mode & 0o777==0o600)
-    agent.terminate();agent.wait(timeout=5);server.terminate();server.wait(timeout=5)
+    active=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});activepid=json.loads(active['content'][0]['text'])['pid']
+    check('shutdown affects only remote agent',not call('shutdown',{'deviceId':device}).get('isError'));agent.wait(timeout=10);check('agent exited cleanly on shutdown',agent.returncode==0)
+    check('shutdown cleans its owned running child',not pathlib.Path(f'/proc/{activepid}').exists())
+    server.terminate();server.wait(timeout=5)
+    interrupted=str(uuid.uuid4());record={'id':interrupted,'device':device,'tool':'write_file','created':int(time.time()),'status':'executing','deferred':True,'result':None}
+    with sqlite3.connect(dbpath) as d:d.execute('INSERT INTO remote_calls(id,created,status,record_json) VALUES(?,?,?,?)',(interrupted,record['created'],'executing',json.dumps(record)))
     bind=base.removeprefix('http://');server=subprocess.Popen([str(BIN/'server'),bind,dbpath],env={**os.environ,'AIC_TEST_OWNER_TOKEN':secret},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
     line=server.stdout.readline();assert 'isolated preview' in line,line
     session=None;protocol='2025-11-25'
@@ -110,6 +184,11 @@ try:
     rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'smoke-client','version':'1.0'}})
     req('/mcp',{'jsonrpc':'2.0','method':'notifications/initialized'},secret,True)
     check('MCP roundtrip works across both process restarts',call('read_file',a)['content'][0]['text']=='AI Commander fixture\nsecond line')
+    check('completed call result persisted across relay restart',call('get_tool_result',{'call_id':callid})['structuredContent']['result']==status['result'])
+    unknown=call('get_tool_result',{'call_id':interrupted})['structuredContent'];check('interrupted mutating call never gets silently retried',unknown['status']=='interrupted' and unknown['result']['isError'] is True)
+    check('local history survived agent restart',len(json.loads(call('get_recent_tool_calls',{'deviceId':device,'toolName':'write_file'})['content'][0]['text']))>=1)
+    check('support case survives relay restart',not call('read_remote_support_article',{'article_id':'device-offline','support_case_id':sc}).get('isError'))
+
     check('revocation requires owner',req('/device/revoke',{'device_id':device})[0]==401)
     check('owner revokes device',req('/device/revoke',{'device_id':device},secret)[0]==200)
     agent.wait(timeout=15);check('revocation terminates transport',agent.returncode==0)

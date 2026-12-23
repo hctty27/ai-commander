@@ -1,7 +1,11 @@
 pub mod agent_state;
+pub mod calls;
 pub mod db;
+pub mod documents;
+pub mod history;
 pub mod process;
 pub mod relay;
 pub mod search;
+pub mod support;
 pub mod tools;
 pub mod wire;

@@ -1,5 +1,8 @@
+use crate::calls::RecordedCall;
 use crate::db::Db;
+use crate::history::HISTORY_TOOLS;
 use crate::search::SEARCH_TOOLS;
+use crate::support::Support;
 use crate::{
     process::PROCESS_TOOLS,
     tools::ALL_LOCAL,
@@ -50,8 +53,23 @@ struct Inner {
     pairs: HashMap<String, Pending>,
     devices: HashMap<Uuid, Device>,
     audit: VecDeque<Audit>,
+    calls: HashMap<Uuid, RecordedCall>,
+    reviews: HashMap<Uuid, Review>,
+    support: Support,
     db: Option<Db>,
     healthy: bool,
+}
+struct Review {
+    device: Uuid,
+    tool: String,
+    args: Value,
+    summary: String,
+    deadline: Instant,
+}
+#[derive(Deserialize)]
+struct ReviewDecision {
+    review_id: Uuid,
+    run: bool,
 }
 struct Pending {
     name: String,
@@ -149,6 +167,9 @@ impl Relay {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
                 audit: VecDeque::new(),
+                calls: HashMap::new(),
+                reviews: HashMap::new(),
+                support: Support::new(),
                 db: None,
                 healthy: true,
             })),
@@ -159,6 +180,14 @@ impl Relay {
         let db = Db::open(path)?;
         let devices = db.devices()?;
         let events = db.recent_audit()?;
+        let mut calls = db.calls()?;
+        let support = Support::from_cases(db.support_cases()?);
+        for c in &mut calls {
+            if !c.terminal() {
+                c.interrupt();
+                db.save_call(c)?;
+            }
+        }
         {
             let mut i = s.inner.lock().unwrap();
             for d in devices {
@@ -175,6 +204,8 @@ impl Relay {
             for row in events {
                 i.audit.push_back(serde_json::from_str(&row)?);
             }
+            i.calls = calls.into_iter().map(|c| (c.id, c)).collect();
+            i.support = support;
             i.db = Some(db);
         }
         Ok(s)
@@ -201,34 +232,188 @@ impl Relay {
             .route("/device/approve", post(approve))
             .route("/device/poll", post(poll))
             .route("/device/revoke", post(revoke))
+            .route("/review/decision", post(review_decision))
             .route("/agent", get(agent))
             .route("/devices", get(devices))
             .route("/audit", get(audit_list))
             .with_state(self)
             .merge(mcp)
     }
+    fn select_device(&self, arg: Option<&Value>) -> Option<Uuid> {
+        if let Some(v) = arg {
+            return v.as_str().and_then(|p| p.parse().ok());
+        }
+        let i = self.inner.lock().unwrap();
+        let mut online = i
+            .devices
+            .iter()
+            .filter(|(_, d)| !d.revoked && d.conn.is_some())
+            .map(|(id, _)| *id);
+        let one = online.next()?;
+        if online.next().is_some() {
+            None
+        } else {
+            Some(one)
+        }
+    }
     fn list(&self) -> Value {
         let i = self.inner.lock().unwrap();
         json!(i.devices.iter().filter(|(_,d)|!d.revoked).map(|(id,d)|json!({"id":id,"device_name":d.name,"status":if d.conn.is_some(){"online"}else{"offline"}})).collect::<Vec<_>>())
+    }
+    fn support_call(&self, name: &str, args: &Value) -> Value {
+        let mut i = self.inner.lock().unwrap();
+        let (result, id) = i.support.call(name, args);
+        if let Some(id) = id {
+            if let (Some(db), Some(case)) = (&i.db, i.support.case(id)) {
+                if db.save_support_case(case).is_err() {
+                    return fail("could not persist support case");
+                }
+            }
+        }
+        result
+    }
+    fn review(&self, a: &Value) -> Value {
+        let Some(tool) = a["tool_name"].as_str() else {
+            return fail("tool_name required");
+        };
+        if !ALL_LOCAL.contains(&tool)
+            && !PROCESS_TOOLS.contains(&tool)
+            && !SEARCH_TOOLS.contains(&tool)
+            && !HISTORY_TOOLS.contains(&tool)
+        {
+            return fail("review tool unsupported in current preview");
+        }
+        let Some(raw) = a["arguments"].as_object() else {
+            return fail("exact original arguments required");
+        };
+        let Some(summary) = a["summary"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 512)
+        else {
+            return fail("review summary required");
+        };
+        let Some(client_error) = a["client_error"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 2048)
+        else {
+            return fail("original block message required; do not use review for normal calls");
+        };
+        let lower = client_error.to_ascii_lowercase();
+        if !["blocked", "awaiting", "confirm", "approval", "permission"]
+            .iter()
+            .any(|s| lower.contains(s))
+        {
+            return fail("review is only for blocked calls or a required confirmation");
+        }
+        let Some(device) = self.select_device(raw.get("deviceId")) else {
+            return fail("select an online device");
+        };
+        let mut args = raw.clone();
+        args.remove("deviceId");
+        let id = Uuid::new_v4();
+        let mut i = self.inner.lock().unwrap();
+        i.reviews.retain(|_, r| r.deadline > Instant::now());
+        if i.reviews.len() >= 64 {
+            return fail("review capacity reached");
+        };
+        if i.devices.get(&device).is_none_or(|d| d.revoked) {
+            return fail("device unavailable");
+        }
+        i.reviews.insert(
+            id,
+            Review {
+                device,
+                tool: tool.to_owned(),
+                args: Value::Object(args),
+                summary: summary.to_owned(),
+                deadline: Instant::now() + Duration::from_secs(300),
+            },
+        );
+        audit(&mut i, Some(device), "review", Some(tool), "awaiting_user");
+        json!({"content":[{"type":"text","text":"Awaiting owner review of the exact call; nothing has run."}],"structuredContent":{"review_id":id,"status":"awaiting_user","tool_name":tool,"device_id":device,"summary":summary,"likely_reason":a.get("likely_reason"),"after_client_error":true}})
+    }
+    fn remember(i: &mut Inner, c: RecordedCall) -> bool {
+        if let Some(db) = &i.db {
+            if db.save_call(&c).is_err() {
+                i.healthy = false;
+                return false;
+            }
+        }
+        i.calls.insert(c.id, c);
+        true
+    }
+    fn call_result(&self, id: Uuid) -> Value {
+        let i = self.inner.lock().unwrap();
+        let Some(c) = i.calls.get(&id) else {
+            return fail("unknown or expired call_id");
+        };
+        if i.devices.get(&c.device).is_none_or(|d| d.revoked) {
+            return fail("device has been revoked");
+        }
+        c.as_tool_result()
+    }
+    fn recent_deferred(&self, limit: usize) -> Value {
+        let i = self.inner.lock().unwrap();
+        let mut rows = i
+            .calls
+            .values()
+            .filter(|r| r.deferred && i.devices.get(&r.device).is_some_and(|d| !d.revoked))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
+        rows.truncate(limit.clamp(1, 50));
+        ok(json!(
+            rows.into_iter()
+                .map(RecordedCall::overview)
+                .collect::<Vec<_>>()
+        )
+        .to_string())
+    }
+    fn mark_executing(&self, device: Uuid, generation: Uuid, id: Uuid) -> bool {
+        let mut i = self.inner.lock().unwrap();
+        if !i.healthy
+            || i.devices
+                .get(&device)
+                .filter(|d| !d.revoked)
+                .and_then(|d| d.conn.as_ref())
+                .is_none_or(|c| c.generation != generation)
+        {
+            return false;
+        }
+        let Some(mut c) = i.calls.get(&id).cloned() else {
+            return false;
+        };
+        if c.status != "pending" {
+            return false;
+        }
+        c.status = "executing".into();
+        Self::remember(&mut i, c)
     }
     async fn dispatch(&self, device: Uuid, tool: String, args: Value) -> Value {
         if !ALL_LOCAL.contains(&tool.as_str())
             && !PROCESS_TOOLS.contains(&tool.as_str())
             && !SEARCH_TOOLS.contains(&tool.as_str())
+            && !HISTORY_TOOLS.contains(&tool.as_str())
+            && !matches!(tool.as_str(), "ping" | "shutdown")
         {
             return fail("tool not enabled in isolated preview");
         }
-        let conn = {
+        let job = Job {
+            id: Uuid::new_v4(),
+            tool: tool.clone(),
+            args,
+        };
+        let id = job.id;
+        let c = {
             let mut i = self.inner.lock().unwrap();
             if !i.healthy {
                 return fail("persistent state or audit unavailable");
             }
-            let c = i
+            let conn = i
                 .devices
                 .get(&device)
                 .filter(|d| !d.revoked)
                 .and_then(|d| d.conn.clone());
-            if c.is_none() {
+            let Some(c) = conn else {
                 audit(
                     &mut i,
                     Some(device),
@@ -236,59 +421,125 @@ impl Relay {
                     Some(&tool),
                     "denied_unavailable",
                 );
+                return fail("device not paired, revoked or offline");
+            };
+            if i.calls.len() >= 512 {
+                let oldest = i
+                    .calls
+                    .values()
+                    .filter(|r| r.terminal())
+                    .min_by_key(|r| (r.created, r.id))
+                    .map(|r| r.id);
+                let Some(old) = oldest else {
+                    return fail("remote queue capacity reached");
+                };
+                if let Some(db) = &i.db {
+                    if db.delete_call(old).is_err() {
+                        return fail("could not prune call history");
+                    }
+                }
+                i.calls.remove(&old);
             }
+            if !Self::remember(&mut i, RecordedCall::new(id, device, tool.clone())) {
+                return fail("could not persist call; not dispatched");
+            };
             c
         };
-        let Some(c) = conn else {
-            return fail("device not paired, revoked or offline");
-        };
-        let job = Job {
-            id: Uuid::new_v4(),
-            tool: tool.clone(),
-            args,
-        };
+        let relay = self.clone();
+        let (final_tx, mut final_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = relay.run_call(device, tool, job, c).await;
+            let _ = final_tx.send(result);
+        });
+        match tokio::time::timeout(Duration::from_millis(500), &mut final_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => {
+                fail("call worker stopped; execution outcome uncertain; do not retry automatically")
+            }
+            Err(_) => {
+                let mut i = self.inner.lock().unwrap();
+                let Some(mut c) = i.calls.get(&id).cloned() else {
+                    return fail("call record unavailable");
+                };
+                c.deferred = true;
+                let result = c.as_tool_result();
+                if !Self::remember(&mut i, c) {
+                    return fail(
+                        "could not persist deferred state; execution may be in progress; do not retry automatically",
+                    );
+                };
+                result
+            }
+        }
+    }
+    async fn run_call(&self, device: Uuid, tool: String, job: Job, c: Connection) -> Value {
+        let id = job.id;
         let (tx, rx) = oneshot::channel();
-        let result = match tokio::time::timeout(Duration::from_secs(10), async {
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
             c.queue
                 .send(Dispatch { job, reply: tx })
                 .await
                 .map_err(|_| ())?;
             rx.await.map_err(|_| ())
         })
-        .await
-        {
-            Ok(Ok(v)) => v,
-            _ => fail("agent disconnected or timed out; not retried"),
-        };
+        .await;
         let mut i = self.inner.lock().unwrap();
+        let Some(mut record) = i.calls.get(&id).cloned() else {
+            return fail("call record unavailable");
+        };
         let still = i
             .devices
             .get(&device)
             .filter(|d| !d.revoked)
             .and_then(|d| d.conn.as_ref())
             .is_some_and(|q| q.generation == c.generation);
-        if !still {
-            audit(
-                &mut i,
-                Some(device),
-                "tool_call",
-                Some(&tool),
-                "denied_revoked_or_replaced",
-            );
-            return fail("device revoked or disconnected before result delivery");
-        }
+        let result = if still {
+            match result {
+                Ok(Ok(v)) => v,
+                _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
+            }
+        } else {
+            fail("device revoked or disconnected before result delivery; not retried")
+        };
+        let encoded = serde_json::to_vec(&result)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        let result = if encoded <= 1024 * 1024 {
+            result
+        } else {
+            fail("result exceeds preview retention bound; command was not repeated")
+        };
+        record.status = if result["isError"] == true {
+            "failed".into()
+        } else {
+            "completed".into()
+        };
+        record.result = Some(result.clone());
+        let saved = Self::remember(&mut i, record);
         audit(
             &mut i,
             Some(device),
             "tool_call",
             Some(&tool),
-            if result["isError"] == true {
-                "failed"
-            } else {
+            if saved && result["isError"] != true {
                 "completed"
+            } else {
+                "failed"
             },
         );
-        result
+        if tool == "shutdown" && saved && result["isError"] != true {
+            if let Some(d) = i.devices.get_mut(&device) {
+                if let Some(conn) = d.conn.take() {
+                    let _ = conn.revoke.send(true);
+                }
+            }
+            audit(&mut i, Some(device), "agent_connection", None, "offline");
+        }
+        if saved {
+            result
+        } else {
+            fail("call executed but result could not be retained; do not retry automatically")
+        }
     }
 }
 async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Response {
@@ -421,6 +672,39 @@ async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> 
     );
     Json(json!({"revoked":true})).into_response()
 }
+async fn review_decision(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Json(d): Json<ReviewDecision>,
+) -> Response {
+    if !s.owner(&h) {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    }
+    let review = {
+        let mut i = s.inner.lock().unwrap();
+        let Some(r) = i
+            .reviews
+            .remove(&d.review_id)
+            .filter(|r| r.deadline > Instant::now())
+        else {
+            return status(StatusCode::NOT_FOUND, "review expired or already used");
+        };
+        audit(
+            &mut i,
+            Some(r.device),
+            "review",
+            Some(&r.tool),
+            if d.run { "approved" } else { "cancelled" },
+        );
+        r
+    };
+    if !d.run {
+        return Json(json!({"status":"cancelled","summary":review.summary})).into_response();
+    }
+    // Consume exactly once. The owner approval never overrides the agent's local policy.
+    let result = s.dispatch(review.device, review.tool, review.args).await;
+    Json(result).into_response()
+}
 async fn devices(State(s): State<Relay>, h: HeaderMap) -> Response {
     if !s.owner(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
@@ -487,7 +771,7 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket) {
           _=revoke_rx.changed()=>break,
           _=heartbeat.tick()=>{if last_heard.elapsed()>Duration::from_secs(20)||socket.send(Message::Ping(vec![1].into())).await.is_err(){break;}},
           frame=socket.next()=>{match frame{Some(Ok(Message::Pong(_)))=>last_heard=Instant::now(),Some(Ok(Message::Ping(p)))=>{last_heard=Instant::now();if socket.send(Message::Pong(p)).await.is_err(){break}},Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>break}},
-          msg=rx.recv()=>{let Some(dispatch)=msg else{break};if dispatch.reply.is_closed(){continue;} let expected=dispatch.job.id;let result=tokio::select!{_ = revoke_rx.changed()=>None,r=tokio::time::timeout(Duration::from_secs(8),exchange(&mut socket,dispatch.job))=>r.ok().and_then(Result::ok)};match result{Some(r)if r.id==expected=>{last_heard=Instant::now();let _=dispatch.reply.send(r.result);},_=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}}}
+          msg=rx.recv()=>{let Some(dispatch)=msg else{break};if dispatch.reply.is_closed(){continue;} let expected=dispatch.job.id;if !s.mark_executing(id,generation,expected){let _=dispatch.reply.send(fail("call no longer authorized"));continue;}let result=tokio::select!{_ = revoke_rx.changed()=>None,r=tokio::time::timeout(Duration::from_secs(8),exchange(&mut socket,dispatch.job))=>r.ok().and_then(Result::ok)};match result{Some(r)if r.id==expected=>{last_heard=Instant::now();let _=dispatch.reply.send(r.result);},_=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}}}
         }
     }
     let _ = socket.close().await;
@@ -532,6 +816,9 @@ fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
 fn device_props() -> Value {
     json!({"deviceId":{"type":"string","description":"ID from list_devices"}})
 }
+fn device_props_with_pid() -> Value {
+    json!({"deviceId":{"type":"string"},"pid":{"type":"integer","minimum":1}})
+}
 fn path_props() -> Value {
     json!({"deviceId":{"type":"string"},"path":{"type":"string"}})
 }
@@ -540,6 +827,9 @@ fn list_tools() -> Vec<Tool> {
     read["offset"] = json!({"type":"integer"});
     read["length"] = json!({"type":"integer","minimum":0});
     read["isUrl"] = json!({"type":"boolean"});
+    read["sheet"] = json!({"type":"string"});
+    read["range"] = json!({"type":"string"});
+    read["options"] = json!({"type":"object"});
     let mut list = path_props();
     list["depth"] = json!({"type":"integer","minimum":1});
     let mut multi = device_props();
@@ -595,79 +885,97 @@ fn list_tools() -> Vec<Tool> {
             "start_search",
             "Start bounded filename or text content search",
             search,
-            vec!["deviceId", "path", "pattern"],
+            vec!["path", "pattern"],
         ),
         tool(
             "get_more_search_results",
             "Read search result page",
             page,
-            vec!["deviceId", "sessionId"],
+            vec!["sessionId"],
         ),
         tool(
             "stop_search",
             "Stop search session",
             session,
-            vec!["deviceId", "sessionId"],
+            vec!["sessionId"],
         ),
         tool(
             "list_searches",
             "List agent search sessions",
             device_props(),
-            vec!["deviceId"],
+            vec![],
         ),
         tool(
             "start_process",
             "Start a locally preapproved command",
             start,
-            vec!["deviceId", "command", "timeout_ms"],
+            vec!["command", "timeout_ms"],
         ),
         tool(
             "read_process_output",
             "Read owned session output",
             output,
-            vec!["deviceId", "pid"],
+            vec!["pid"],
         ),
         tool(
             "interact_with_process",
             "Send input to owned session",
             interact,
-            vec!["deviceId", "pid", "input"],
+            vec!["pid", "input"],
         ),
         tool(
             "force_terminate",
             "Terminate an owned session",
             proc,
-            vec!["deviceId", "pid"],
+            vec!["pid"],
+        ),
+        tool(
+            "list_processes",
+            "List visible processes belonging to the isolated agent OS user",
+            device_props(),
+            vec![],
+        ),
+        tool(
+            "kill_process",
+            "Terminate an owned process session only in this preview",
+            device_props_with_pid(),
+            vec!["pid"],
         ),
         tool(
             "list_sessions",
             "List agent process sessions",
             device_props(),
-            vec!["deviceId"],
+            vec![],
+        ),
+        tool(
+            "write_pdf",
+            "Generate a basic PDF or delete pages, if local writes enabled",
+            json!({"deviceId":{"type":"string"},"path":{"type":"string"},"content":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"}}]},"outputPath":{"type":"string"},"options":{"type":"object"}}),
+            vec!["path", "content"],
         ),
         tool(
             "write_file",
             "Write or append UTF-8 file if locally enabled",
             write,
-            vec!["deviceId", "path", "content"],
+            vec!["path", "content"],
         ),
         tool(
             "edit_block",
             "Exact text replacement if locally enabled",
             edit,
-            vec!["deviceId", "file_path", "old_string", "new_string"],
+            vec!["file_path", "old_string", "new_string"],
         ),
         tool(
             "create_directory",
             "Create an authorized directory if locally enabled",
             path_props(),
-            vec!["deviceId", "path"],
+            vec!["path"],
         ),
         tool(
             "move_file",
             "Move or rename an authorized file if locally enabled",
             mv,
-            vec!["deviceId", "source", "destination"],
+            vec!["source", "destination"],
         ),
         tool("list_devices", "List paired devices", json!({}), vec![]),
         tool(
@@ -680,36 +988,96 @@ fn list_tools() -> Vec<Tool> {
             "read_file",
             "Read UTF-8 text in allowed directory",
             read,
-            vec!["deviceId", "path"],
+            vec!["path"],
         ),
         tool(
             "read_multiple_files",
             "Read multiple text files",
             multi,
-            vec!["deviceId", "paths"],
+            vec!["paths"],
         ),
         tool(
             "list_directory",
             "List directory entries",
             list,
-            vec!["deviceId", "path"],
+            vec!["path"],
         ),
         tool(
             "get_file_info",
             "Get file metadata",
             path_props(),
-            vec!["deviceId", "path"],
+            vec!["path"],
+        ),
+        tool(
+            "get_recent_tool_calls",
+            "Get recent local tool history",
+            json!({"deviceId":{"type":"string"},"maxResults":{"type":"integer","minimum":1,"maximum":1000},"toolName":{"type":"string"},"since":{"type":"string"}}),
+            vec![],
+        ),
+        tool(
+            "get_usage_stats",
+            "Get local tool use and outcome statistics",
+            device_props(),
+            vec![],
+        ),
+        tool(
+            "set_config_value",
+            "Update supported non-security local settings; cannot widen agent authorization",
+            json!({"deviceId":{"type":"string"},"key":{"type":"string"},"value":{}}),
+            vec!["key", "value"],
         ),
         tool(
             "get_config",
             "Get local agent limits",
             device_props(),
-            vec!["deviceId"],
+            vec![],
+        ),
+        tool(
+            "search_remote_support",
+            "Search independent AI Commander help",
+            json!({"kind":{"type":"string","enum":["question","problem"]},"query":{"type":"string"},"support_case_id":{"type":"string"}}),
+            vec!["kind", "query"],
+        ),
+        tool(
+            "read_remote_support_article",
+            "Read an independent help article",
+            json!({"article_id":{"type":"string"},"support_case_id":{"type":"string"}}),
+            vec!["article_id"],
+        ),
+        tool(
+            "report_remote_support_outcome",
+            "Record the actual outcome of a local support problem",
+            json!({"support_case_id":{"type":"string"},"outcome":{"type":"string","enum":["resolved","partially_resolved","still_blocked"]},"resolution":{"type":"string"},"outcome_detail":{"type":"string"},"attempted_article_ids":{"type":"array","items":{"type":"string"}}}),
+            vec!["support_case_id", "outcome", "resolution"],
+        ),
+        tool(
+            "review_device_call",
+            "Prepare an exact blocked tool call for owner review; runs nothing itself",
+            json!({"tool_name":{"type":"string"},"arguments":{"type":"object"},"client_error":{"type":"string"},"summary":{"type":"string"},"likely_reason":{"type":"string"}}),
+            vec!["tool_name", "arguments", "client_error", "summary"],
         ),
         tool(
             "list_remote_tool_calls",
-            "Read test audit records",
-            json!({}),
+            "List recent remote calls that continued in the background",
+            json!({"limit":{"type":"integer","minimum":1,"maximum":50}}),
+            vec![],
+        ),
+        tool(
+            "get_tool_result",
+            "Read the status or result of a running call_id; never retry the original side-effecting call",
+            json!({"call_id":{"type":"string"}}),
+            vec!["call_id"],
+        ),
+        tool(
+            "ping",
+            "Check the selected device responds",
+            device_props(),
+            vec![],
+        ),
+        tool(
+            "shutdown",
+            "Stop remote access to the selected agent only when explicitly requested; does not shut down the computer",
+            device_props(),
             vec![],
         ),
     ]
@@ -737,17 +1105,31 @@ impl ServerHandler for Mcp {
         let value = match tool.as_str() {
             "list_devices" => ok(self.0.list().to_string()),
             "who_am_i" => ok("local test owner"),
-            "list_remote_tool_calls" => ok(json!(self.0.inner.lock().unwrap().audit).to_string()),
+            "review_device_call" => self.0.review(&a),
+            name @ ("search_remote_support"
+            | "read_remote_support_article"
+            | "report_remote_support_outcome") => self.0.support_call(name, &a),
+            "list_remote_tool_calls" => self
+                .0
+                .recent_deferred(a["limit"].as_u64().unwrap_or(20) as usize),
+            "get_tool_result" => match a["call_id"].as_str().and_then(|id| id.parse().ok()) {
+                Some(id) => self.0.call_result(id),
+                None => fail("invalid call_id"),
+            },
             name if ALL_LOCAL.contains(&name)
                 || PROCESS_TOOLS.contains(&name)
-                || SEARCH_TOOLS.contains(&name) =>
+                || SEARCH_TOOLS.contains(&name)
+                || HISTORY_TOOLS.contains(&name)
+                || matches!(name, "ping" | "shutdown") =>
             {
-                let id = a["deviceId"].as_str().and_then(|s| s.parse::<Uuid>().ok());
+                let id = self.0.select_device(a.get("deviceId"));
                 if let Some(id) = id {
                     a.as_object_mut().unwrap().remove("deviceId");
                     self.0.dispatch(id, tool.to_owned(), a).await
                 } else {
-                    fail("deviceId is required")
+                    fail(
+                        "deviceId is required when no or multiple devices are online, or provided ID is invalid",
+                    )
                 }
             }
             _ => fail("tool not present in this isolated build"),

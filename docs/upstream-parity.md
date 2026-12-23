@@ -16,13 +16,13 @@ Statuses are not a release claim. `preview` means only the explicitly implemente
 | list_directory | preview | Depth, type, stable listing, preview metadata |
 | get_file_info | preview | Size, timestamps, type and format-specific details |
 | list_remote_tool_calls | preview | Own-device tool history and status; read-only audit excerpts |
-| get_tool_result | pending | Result retrieval, ownership and expiry |
+| get_tool_result | preview | Result retrieval, ownership and expiry |
 | start_search | preview | Filename/content async searches |
 | get_more_search_results | preview | Paged/session search results |
 | stop_search | preview | Cancellation |
 | list_searches | preview | Active search sessions |
 | write_file | preview | Rewrite/append, file formats, limits and permission |
-| write_pdf | pending | Markdown / page operations |
+| write_pdf | preview | Markdown / page operations |
 | edit_block | preview | Exact targeted edit, replacements/range, structured formats |
 | move_file | preview | Move or rename |
 | create_directory | preview | Authorized directory creation |
@@ -31,17 +31,17 @@ Statuses are not a release claim. `preview` means only the explicitly implemente
 | interact_with_process | preview | Input, prompt detection, timeout |
 | list_sessions | preview | Running session list |
 | force_terminate | preview | Terminate owned process session |
-| list_processes | pending | System process metadata |
-| kill_process | pending | Scope and validate PID, protect agent |
-| review_device_call | pending | Original local review / one-time approvals; no server bypass |
-| shutdown | pending | Graceful shutdown of selected authorized device |
-| ping | pending | Documented probe |
-| set_config_value | pending | Settings update, local security policy |
-| get_recent_tool_calls | pending | Recent tool history |
-| get_usage_stats | pending | Actual local usage statistics |
-| search_remote_support | pending | Equivalent support docs for our own service (not vendor-private support) |
-| read_remote_support_article | pending | Read matching support documentation |
-| report_remote_support_outcome | pending | Equivalent feedback flow |
+| list_processes | preview | System process metadata |
+| kill_process | preview | Scope and validate PID, protect agent |
+| review_device_call | preview | Original local review / one-time approvals; no server bypass |
+| shutdown | preview | Graceful shutdown of selected authorized device |
+| ping | preview | Documented probe |
+| set_config_value | preview | Settings update, local security policy |
+| get_recent_tool_calls | preview | Recent tool history |
+| get_usage_stats | preview | Actual local usage statistics |
+| search_remote_support | preview | Equivalent support docs for our own service (not vendor-private support) |
+| read_remote_support_article | preview | Read matching support documentation |
+| report_remote_support_outcome | preview | Equivalent feedback flow |
 
 Upstream npm local-only tools and frontend resources are additionally inventoried in `upstream-local-tools.txt` and `upstream-ui-resources.txt`. Original local tool implementations include feedback, prompt library and MCP app resources; preserve these when they are part of the documented remote experience, without adding unrelated functions.
 
@@ -68,3 +68,7 @@ Initial local isolated smoke test passed 20 assertions through actual separate r
 Second milestone: 39 end-to-end checks plus 1 Rust unit test passed. 21 tool names now have a local preview implementation. Text rewrite/append/exact edit/create/move work only after local opt-in; rich file formats, preservation semantics, original process review policy and full system process control remain pending. Process preview only executes exact locally preauthorized commands, and handles owned sessions; search supports bounded async filename/content matching, glob filters, paging and cancellation, not yet all original ripgrep/rich-document behaviors. No external listener, hosted OAuth, production persistence, UI, real old-kernel certification or deployment.
 
 Third milestone: 46 end-to-end checks and one unit test passed. SQLite and secret-file state survive actual relay and agent process restarts, preserve device ID, retain the audit and reject a revoked stored credential after restart. Database and credential modes 0600 validated. Production OAuth/TLS and UI are not yet implemented.
+
+Fourth milestone: all 34 original public tool names have a functioning local preview path, tested with real MCP calls. Includes durable deferred call IDs/outcomes, uncertain-call non-replay on restart, one-time owner review (still enforces local device policy), ping and shutdown, bounded local process listing and owned-session termination, local usage/history, non-security configuration subset, independent support case workflow, basic PDF generation/deletion/flat-page insertion/import, text PDF/DOCX/XLSX and image content read, typed Excel range and mixed-file reads. This does **not** mean full parity: full rich Markdown/CJK PDF, structured-format editing, URL reads, advanced search, arbitrary system process control under original approvals, complete config and OAuth/device scopes, original UI and actual target legacy kernel/client checks remain pending. Support articles are independent and never sent to vendor.
+
+Fourth milestone final local validation (2026-12-23): `cargo fmt --check`, `cargo build --locked`, **89 real integration assertions**, and 1 Rust unit test passed on modern Debian. Tool manifest exact-set test confirms all 34 public reference names and no unrelated tool additions. Tests cover 500 ms deferred calls, exact one-time review and cancellation, real owner-side result lookup, durable interrupted-call marker, process-group cleanup, history/support persistence, actual PDF generation/deletion/insertion/import, real XLSX range, DOCX text extraction, MCP image data, mixed-file response, restart and revocation. Latest static CI still needs checking; old Linux and host-specific client integration were not tested.

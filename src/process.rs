@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -17,11 +17,14 @@ pub const PROCESS_TOOLS: &[&str] = &[
     "interact_with_process",
     "force_terminate",
     "list_sessions",
+    "list_processes",
+    "kill_process",
 ];
 struct Session {
     child: Child,
     output: Arc<Mutex<Vec<u8>>>,
     cursor: usize,
+    exit: Option<ExitStatus>,
 }
 pub struct Processes {
     root: PathBuf,
@@ -49,6 +52,8 @@ impl Processes {
             "read_process_output" => self.read(a, false),
             "interact_with_process" => self.read(a, true),
             "force_terminate" => self.terminate(a),
+            "kill_process" => self.terminate(a),
+            "list_processes" => self.system_list(),
             _ => bail!("unsupported process tool"),
         }
     }
@@ -86,6 +91,7 @@ impl Processes {
                 child,
                 output,
                 cursor: 0,
+                exit: None,
             },
         );
         drop(sessions);
@@ -114,6 +120,7 @@ impl Processes {
         thread::sleep(Duration::from_millis(
             a["timeout_ms"].as_u64().unwrap_or(100).min(1000),
         ));
+        let status = completed_status(s)?;
         let out = s.output.lock().unwrap();
         let txt = String::from_utf8_lossy(&out);
         let lines = txt.lines().collect::<Vec<_>>();
@@ -130,18 +137,45 @@ impl Processes {
         let end = (start + a["length"].as_u64().unwrap_or(1000).clamp(1, 10000) as usize)
             .min(lines.len());
         let chunk = lines[start..end].join("\n");
-        s.cursor = end;
-        let status = s.child.try_wait()?;
+        s.cursor = if status.is_none() && end == lines.len() && !txt.ends_with('\n') {
+            end.saturating_sub(1)
+        } else {
+            end
+        };
+
         Ok(json!({"pid":pid,"output":chunk,"status":if status.is_some(){"completed"}else{"running"},"exitCode":status.and_then(|s|s.code()),"truncated":out.len()>=MAX_OUTPUT}).to_string())
     }
     fn list(&self) -> Result<String> {
         let mut m = self.sessions.lock().unwrap();
         let mut out = vec![];
         for (pid, s) in m.iter_mut() {
-            let st = s.child.try_wait()?;
+            let st = completed_status(s)?;
             out.push(json!({"pid":pid,"status":if st.is_some(){"completed"}else{"running"}}));
         }
         Ok(json!(out).to_string())
+    }
+    fn system_list(&self) -> Result<String> {
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let out = Command::new("/bin/ps")
+            .args(["-u", &uid, "-o", "pid=,pcpu=,pmem=,comm="])
+            .output()?;
+        ensure!(out.status.success(), "ps could not list processes");
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text
+            .lines()
+            .take(1000)
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let pid = f.next()?;
+                let cpu = f.next()?;
+                let mem = f.next()?;
+                let name = f.collect::<Vec<_>>().join(" ");
+                Some(format!(
+                    "PID: {pid}, Command: {name}, CPU: {cpu}, Memory: {mem}"
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
     fn terminate(&self, a: &Value) -> Result<String> {
         let pid = pid(a)?;
@@ -169,13 +203,41 @@ fn spawn_reader<R: Read + Send + 'static>(mut r: R, output: Arc<Mutex<Vec<u8>>>)
         }
     });
 }
+fn completed_status(s: &mut Session) -> Result<Option<ExitStatus>> {
+    if s.exit.is_some() {
+        return Ok(s.exit);
+    }
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let pid = s.child.id();
+    // WNOWAIT keeps the exited leader unreaped until its owned process group is cleaned up.
+    // The PID cannot be recycled before our wait, avoiding a PID-reuse signal.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    s.exit = Some(s.child.wait()?);
+    Ok(s.exit)
+}
 fn kill_owned(s: &mut Session) -> Result<()> {
-    if s.child.try_wait()?.is_none() {
+    if completed_status(s)?.is_none() {
         let pid = s.child.id() as i32;
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         };
-        let _ = s.child.wait();
+        s.exit = Some(s.child.wait()?);
     }
     Ok(())
 }

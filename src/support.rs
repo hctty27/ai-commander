@@ -1,0 +1,232 @@
+//! Independent local help and support workflow; never calls the upstream hosted service.
+use crate::wire::{fail, ok};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use uuid::Uuid;
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Case {
+    pub id: Uuid,
+    pub kind: String,
+    pub query: String,
+    pub viewed: Vec<String>,
+    pub outcome: Option<Value>,
+}
+struct Article {
+    id: &'static str,
+    title: &'static str,
+    summary: &'static str,
+    tags: &'static str,
+    text: &'static str,
+}
+const ARTICLES: &[Article] = &[
+    Article {
+        id: "pair-device",
+        title: "Pair a test device",
+        summary: "Start the Rust agent, match the device code and authorize it once.",
+        tags: "pair code connect device login 配对 验证码 连接 登录",
+        text: "The current development preview is loopback-only. Run server with a private database directory and random test owner token. Start agent with a dedicated test directory and --state-dir. Compare the displayed code to the requested device and approve via the owner-authenticated pairing endpoint. Authorization expires after five minutes. A stored valid credential resumes the same device on restart; revoked credentials never re-pair automatically. Use only synthetic fixtures; production OAuth and browser UI are not yet released.",
+    },
+    Article {
+        id: "device-offline",
+        title: "Troubleshoot an offline device",
+        summary: "Inspect agent process, relay connectivity and device status instead of re-pairing blindly.",
+        tags: "offline disconnected connection reconnect device network 在线 离线 无法 连接",
+        text: "Use list_devices to identify the intended device by ID. Check the local agent process and relay address. A stopped agent appears offline. Re-running with the same state directory should restore the same pairing if it has not been revoked. Do not clear credentials without reason. If a call timed out, check get_tool_result; never repeat a side-effecting command while execution may be uncertain.",
+    },
+    Article {
+        id: "call-result",
+        title: "Long-running MCP calls",
+        summary: "Use call_id to retrieve background call status or results.",
+        tags: "tool call result pending executing timeout request 超时 任务 查询 状态",
+        text: "If a tool returns a call_id, use get_tool_result with that exact ID. list_remote_tool_calls lists deferred calls; pending or executing means the operation is not finished. Interrupted means the outcome could be uncertain: inspect the actual state before deciding whether a new operation is safe. Results are bounded and retained in the private relay database.",
+    },
+    Article {
+        id: "permission-review",
+        title: "Permission errors and review",
+        summary: "Distinguish owner review from agent-local permissions.",
+        tags: "permission denied blocked review write shell approval 权限 审批 拒绝 命令",
+        text: "The preview defaults to read-only. File writes require the locally chosen --allow-write option; process starts require exact local --allow-command approval. review_device_call prepares the original blocked call for review without running it. Owner approval consumes the review exactly once and never bypasses the local agent policy. Cancel means nothing is executed. Do not widen directories or command rights through a remote request.",
+    },
+    Article {
+        id: "legacy-linux",
+        title: "Legacy Linux compatibility",
+        summary: "Static binaries avoid Node.js, but actual old kernel validation is still required.",
+        tags: "linux centos kernel glibc node js musl install old older 旧版 系统 安装",
+        text: "The x86-64 musl build does not need Node.js or a Rust installation on the target. Static linkage alone does not guarantee old Linux kernel compatibility; the project has not yet certified CentOS 7 on its actual kernel. Use an isolated target with synthetic fixtures and compare behavior before any production installation.",
+    },
+];
+const DOC: &str = "https://github.com/hctty27/ai-commander/blob/main/docs/help";
+pub struct Support {
+    cases: HashMap<Uuid, Case>,
+}
+impl Support {
+    pub fn new() -> Self {
+        Self {
+            cases: HashMap::new(),
+        }
+    }
+    pub fn from_cases(cases: Vec<Case>) -> Self {
+        Self {
+            cases: cases.into_iter().map(|c| (c.id, c)).collect(),
+        }
+    }
+    pub fn case(&self, id: Uuid) -> Option<&Case> {
+        self.cases.get(&id)
+    }
+    fn clean(s: &str, max: usize) -> String {
+        s.split_whitespace()
+            .map(|w| {
+                if w.contains('@')
+                    || w.contains("://")
+                    || w.starts_with('/')
+                    || w.contains('\\')
+                    || w.len() > 64
+                {
+                    "[redacted]"
+                } else {
+                    w
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(max)
+            .collect()
+    }
+    pub fn call(&mut self, name: &str, a: &Value) -> (Value, Option<Uuid>) {
+        match name {
+            "search_remote_support" => {
+                let kind = a["kind"].as_str().unwrap_or("");
+                if !matches!(kind, "question" | "problem") {
+                    return (fail("invalid support kind"), None);
+                }
+                let q = Self::clean(a["query"].as_str().unwrap_or(""), 200);
+                if q.is_empty() {
+                    return (fail("query required"), None);
+                }
+                let id = if let Some(s) = a["support_case_id"].as_str() {
+                    let Ok(id) = s.parse::<Uuid>() else {
+                        return (fail("invalid support_case_id"), None);
+                    };
+                    let Some(c) = self.cases.get_mut(&id) else {
+                        return (fail("unknown support_case_id"), None);
+                    };
+                    if c.kind != kind {
+                        return (fail("support kind mismatch"), None);
+                    }
+                    c.query = q.clone();
+                    id
+                } else {
+                    if self.cases.len() >= 512 {
+                        return (fail("support case retention limit"), None);
+                    }
+                    let id = Uuid::new_v4();
+                    self.cases.insert(
+                        id,
+                        Case {
+                            id,
+                            kind: kind.into(),
+                            query: q.clone(),
+                            viewed: vec![],
+                            outcome: None,
+                        },
+                    );
+                    id
+                };
+                let lower = q.to_lowercase();
+                let mut rows = ARTICLES
+                    .iter()
+                    .filter_map(|a| {
+                        let hay = format!("{} {} {}", a.title, a.tags, a.summary).to_lowercase();
+                        let score = lower
+                            .split_whitespace()
+                            .filter(|w| hay.contains(*w))
+                            .count();
+                        if score > 0 { Some((score, a)) } else { None }
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+                let articles=rows.into_iter().take(5).map(|(_,a)|json!({"article_id":a.id,"title":a.title,"summary":a.summary,"url":format!("{DOC}/{}.md",a.id)})).collect::<Vec<_>>();
+                (
+                    json!({"content":[{"type":"text","text":if articles.is_empty(){"No matching independent AI Commander help article".into()}else{json!(articles).to_string()}}],"structuredContent":{"support_case_id":id,"articles":articles}}),
+                    Some(id),
+                )
+            }
+            "read_remote_support_article" => {
+                let Some(article) = ARTICLES
+                    .iter()
+                    .find(|x| Some(x.id) == a["article_id"].as_str())
+                else {
+                    return (fail("unknown support article"), None);
+                };
+                let mut id = None;
+                if let Some(s) = a["support_case_id"].as_str() {
+                    let Ok(parsed) = s.parse::<Uuid>() else {
+                        return (fail("invalid support_case_id"), None);
+                    };
+                    let Some(c) = self.cases.get_mut(&parsed) else {
+                        return (fail("unknown support_case_id"), None);
+                    };
+                    if !c.viewed.contains(&article.id.to_owned()) {
+                        c.viewed.push(article.id.to_owned());
+                    }
+                    id = Some(parsed);
+                }
+                (
+                    json!({"content":[{"type":"text","text":article.text}],"structuredContent":{"article_id":article.id,"title":article.title,"url":format!("{DOC}/{}.md",article.id)}}),
+                    id,
+                )
+            }
+            "report_remote_support_outcome" => {
+                let Some(id) = a["support_case_id"].as_str().and_then(|s| s.parse().ok()) else {
+                    return (fail("invalid support_case_id"), None);
+                };
+                let Some(c) = self.cases.get_mut(&id) else {
+                    return (fail("unknown support case"), None);
+                };
+                if c.kind != "problem" {
+                    return (fail("outcome is only for an actual support problem"), None);
+                }
+                let outcome = a["outcome"].as_str().unwrap_or("");
+                if !matches!(outcome, "resolved" | "partially_resolved" | "still_blocked") {
+                    return (fail("invalid outcome"), None);
+                }
+                let resolution = Self::clean(a["resolution"].as_str().unwrap_or(""), 800);
+                if resolution.is_empty() {
+                    return (fail("resolution required"), None);
+                };
+                let detail = a["outcome_detail"].as_str().filter(|x| {
+                    matches!(
+                        *x,
+                        "instructions_failed"
+                            | "instructions_unclear"
+                            | "article_not_relevant"
+                            | "resolved_by_other_means"
+                            | "unknown"
+                    )
+                });
+                let ids = a["attempted_article_ids"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|id| ARTICLES.iter().any(|a| a.id == *id))
+                            .take(32)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                c.outcome = Some(
+                    json!({"outcome":outcome,"resolution":resolution,"outcome_detail":detail,"attempted_article_ids":ids}),
+                );
+                (
+                    ok(
+                        "Outcome recorded for the independent AI Commander project; no vendor service contacted",
+                    ),
+                    Some(id),
+                )
+            }
+            _ => (fail("unsupported support operation"), None),
+        }
+    }
+}

@@ -1,0 +1,3 @@
+# Pair a test device
+
+The current Rust preview is intentionally loopback-only. Run the relay with a random test owner credential and a private SQLite state directory. Start the Rust agent as a dedicated non-root account with a synthetic test directory and `--state-dir`. Verify the displayed code belongs to that exact process and approve once via the owner-authenticated pairing endpoint. Codes expire after five minutes, and PKCE prevents a different process from exchanging the code. A stored credential resumes the same device after restart. A revoked credential cannot reconnect. Public browser OAuth is not released.

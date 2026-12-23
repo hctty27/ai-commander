@@ -1,3 +1,4 @@
+use crate::documents;
 use crate::process::{PROCESS_TOOLS, Processes};
 use crate::search::{SEARCH_TOOLS, Searches};
 use crate::wire::{fail, ok};
@@ -20,14 +21,22 @@ pub const READ_ONLY: &[&str] = &[
     "get_file_info",
     "get_config",
 ];
-pub const WRITE_TOOLS: &[&str] = &["write_file", "edit_block", "create_directory", "move_file"];
+pub const WRITE_TOOLS: &[&str] = &[
+    "write_file",
+    "write_pdf",
+    "edit_block",
+    "create_directory",
+    "move_file",
+];
 pub const ALL_LOCAL: &[&str] = &[
     "read_file",
     "read_multiple_files",
     "list_directory",
     "get_file_info",
     "get_config",
+    "set_config_value",
     "write_file",
+    "write_pdf",
     "edit_block",
     "create_directory",
     "move_file",
@@ -36,6 +45,7 @@ pub struct Executor {
     root: PathBuf,
     dir: Dir,
     allow_write: bool,
+    read_limit: std::sync::atomic::AtomicU64,
     processes: Processes,
     searches: Searches,
 }
@@ -53,6 +63,7 @@ impl Executor {
             root,
             dir,
             allow_write: false,
+            read_limit: std::sync::atomic::AtomicU64::new(1000),
         })
     }
     pub fn with_commands(mut self, commands: Vec<String>) -> Self {
@@ -102,6 +113,9 @@ impl Executor {
         Ok(lines[start..end].join("\n"))
     }
     fn raw_text(&self, path: &str) -> Result<String> {
+        String::from_utf8(self.raw_bytes(path)?).context("preview supports UTF-8 text only")
+    }
+    fn raw_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let p = self.relative(path)?;
         let meta = self.dir.metadata(&p)?;
         ensure!(
@@ -113,9 +127,12 @@ impl Executor {
         let mut buf = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut buf)?;
         ensure!(buf.len() as u64 <= MAX_BYTES, "file too large");
-        String::from_utf8(buf).context("preview supports UTF-8 text only")
+        Ok(buf)
     }
     fn replace(&self, path: &Path, content: &str) -> Result<()> {
+        self.replace_bytes(path, content.as_bytes())
+    }
+    fn replace_bytes(&self, path: &Path, content: &[u8]) -> Result<()> {
         ensure!(
             content.len() as u64 <= MAX_BYTES,
             "file exceeds 1 MiB preview limit"
@@ -135,7 +152,7 @@ impl Executor {
         }
         let mut f = self.dir.open_with(&tmp, &opts)?;
         let result = (|| -> Result<()> {
-            f.write_all(content.as_bytes())?;
+            f.write_all(content)?;
             f.sync_all()?;
             drop(f);
             self.dir.rename(&tmp, &self.dir, path)?;
@@ -152,6 +169,36 @@ impl Executor {
             "file modification not enabled on this device"
         );
         match name {
+            "write_pdf" => {
+                let path = a["path"].as_str().context("missing path")?;
+                let output = a["outputPath"].as_str().unwrap_or(path);
+                let p = self.relative(output)?;
+                ensure!(
+                    p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("pdf")),
+                    "PDF output must have .pdf extension"
+                );
+                if let Ok(m) = self.dir.symlink_metadata(&p) {
+                    ensure!(
+                        m.is_file() && !m.file_type().is_symlink(),
+                        "PDF output not a regular file"
+                    );
+                }
+                let content = &a["content"];
+                let bytes = if let Some(text) = content.as_str() {
+                    documents::plain_pdf(text)?
+                } else {
+                    let ops = content
+                        .as_array()
+                        .context("PDF content must be string or operations")?;
+                    documents::modify_pdf(&self.raw_bytes(path)?, ops, |source| {
+                        self.raw_bytes(source)
+                    })?
+                };
+                self.replace_bytes(&p, &bytes)?;
+                Ok(format!("Successfully wrote PDF to {output}"))
+            }
             "write_file" => {
                 let path = a["path"].as_str().context("missing path")?;
                 let p = self.relative(path)?;
@@ -261,6 +308,50 @@ impl Executor {
         Ok(())
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
+        if name == "read_multiple_files" {
+            let Some(paths) = a["paths"].as_array() else {
+                return fail("paths must be an array");
+            };
+            if paths.len() > 10 {
+                return fail("preview limit 10 files");
+            };
+            let mut content = vec![];
+            for path in paths {
+                let Some(text) = path.as_str() else {
+                    return fail("path must be string");
+                };
+                content.push(json!({"type":"text","text":format!("File: {text}")}));
+                let result = self.invoke("read_file", &json!({"path":text}));
+                if let Some(items) = result["content"].as_array() {
+                    content.extend(items.iter().cloned());
+                }
+                if serde_json::to_vec(&content)
+                    .map(|b| b.len())
+                    .unwrap_or(usize::MAX)
+                    > 850_000
+                {
+                    return fail("aggregate file response exceeds preview limit");
+                }
+            }
+            return json!({"content":content});
+        }
+
+        if name == "read_file" && !a["isUrl"].as_bool().unwrap_or(false) {
+            if let Some(path) = a["path"].as_str() {
+                let ext = Path::new(path)
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if documents::is_special(&ext) {
+                    return self
+                        .raw_bytes(path)
+                        .and_then(|b| documents::read_special(&ext, &b, a))
+                        .unwrap_or_else(|e| fail(format!("{e:#}")));
+                }
+            }
+        }
+
         if SEARCH_TOOLS.contains(&name) {
             let path = if name == "start_search" {
                 match a["path"]
@@ -288,8 +379,21 @@ impl Executor {
         if WRITE_TOOLS.contains(&name) {
             return self.write_tool(name, a);
         }
+        if name == "set_config_value" {
+            ensure!(
+                a["key"] == "fileReadLineLimit",
+                "this preview only supports non-security fileReadLineLimit updates; access policy requires local authorization"
+            );
+            let v = a["value"]
+                .as_u64()
+                .context("value must be positive integer")?;
+            ensure!((1..=10000).contains(&v), "out of bounds");
+            self.read_limit
+                .store(v, std::sync::atomic::Ordering::Relaxed);
+            return Ok(format!("Updated fileReadLineLimit to {v}"));
+        }
         if name == "get_config" {
-            return Ok(json!({"allowedDirectories":[self.root],"blockedCommands":["ALL in isolated preview"],"fileReadLineLimit":1000,"fileWriteEnabled":self.allow_write,"processAllowlistEnabled":self.processes.is_allowed()}).to_string());
+            return Ok(json!({"allowedDirectories":[self.root],"blockedCommands":["ALL in isolated preview"],"fileReadLineLimit":self.read_limit.load(std::sync::atomic::Ordering::Relaxed),"fileWriteEnabled":self.allow_write,"processAllowlistEnabled":self.processes.is_allowed()}).to_string());
         }
         if name == "read_multiple_files" {
             let paths = a["paths"].as_array().context("paths must be an array")?;
@@ -315,7 +419,9 @@ impl Executor {
                 self.read(
                     path,
                     a["offset"].as_i64().unwrap_or(0),
-                    a["length"].as_u64().unwrap_or(1000),
+                    a["length"]
+                        .as_u64()
+                        .unwrap_or(self.read_limit.load(std::sync::atomic::Ordering::Relaxed)),
                 )
             }
             "list_directory" => {

@@ -6,6 +6,8 @@ A clean, independent Rust implementation of the Desktop Commander experience. Ta
 
 The preview binds to loopback only and defaults to read-only. Test file writes require explicit `--allow-write`; basic process calls require an exact locally preauthorized `--allow-command` value, and cannot manage arbitrary system processes. These are preview subsets, not full original permission/review semantics. Devices are paired with expiring one-time codes plus PKCE. Separate bearer scopes protect the test owner, the devices and the MCP tools. A test owner authorizes a device, and the agent uses only its own device credential. The server does not forward owner credentials to agents. Device revocation closes the authorized transport; audit records exclude credentials, file contents and arguments. SQLite persists device token hashes, revocations and metadata-only audit; the separate agent state directory persists its bound device credential in a 0600 file, with an exclusive lock. Test-only owner authorization and loopback transport remain. Production OAuth 2.1, metadata/discovery, resource audience restrictions, token rotation, TLS, UI and actual old-kernel/client interoperability are still pending.
 
+All 34 original remote tool names now have an executable preview implementation. This is surface coverage, **not complete feature parity**: see the exact outstanding behaviors in the parity inventory. The remote call journal retains bounded results separately from metadata-only audit; interrupted mutating calls are not automatically replayed. Review preparation never executes, and a one-time approval remains subject to local device policy.
+
 ## Build & isolated end-to-end test
 
 Rust toolchain 1.91.1 or newer.
@@ -20,3 +22,5 @@ The smoke test creates a synthetic local fixture, uses fresh random credentials,
 ## Release gate
 
 Complete every original tool in the parity inventory, including rich file handling and UI, auth and process permissions; differential tests against the frozen upstream for behavior; real ChatGPT/Claude/Codex connection, actual target old Linux kernel test (not merely a container), permissions and review, rollback/restore and independent security review. No public deployment until those gates pass.
+
+Latest local validation: 89 genuine MCP integration assertions plus one Rust unit test pass. Production security and complete behavioral parity remain release gates.

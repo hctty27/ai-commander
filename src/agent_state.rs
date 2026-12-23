@@ -30,6 +30,10 @@ fn private(m: &fs::Metadata, dir: bool) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub fn history_file(&self) -> PathBuf {
+        self.dir.join("tool-history.jsonl")
+    }
+
     pub fn open(p: &Path) -> Result<Self> {
         if !p.exists() {
             fs::DirBuilder::new().mode(0o700).create(p)?;

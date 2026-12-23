@@ -1,0 +1,198 @@
+use crate::wire::{fail, ok};
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub const HISTORY_TOOLS: &[&str] = &["get_recent_tool_calls", "get_usage_stats"];
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    timestamp: String,
+    tool_name: String,
+    arguments: Value,
+    output: Value,
+    success: bool,
+    duration_ms: u64,
+}
+pub struct History {
+    items: VecDeque<Record>,
+    file: Option<PathBuf>,
+}
+fn bounded(v: Value) -> Value {
+    if serde_json::to_vec(&v)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+        > 4096
+    {
+        json!({"omitted":"history payload exceeds 4096 bytes"})
+    } else {
+        v
+    }
+}
+fn redact(v: Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, v)| {
+                    let lower = k.to_ascii_lowercase();
+                    let secret = [
+                        "password",
+                        "token",
+                        "authorization",
+                        "secret",
+                        "api_key",
+                        "apikey",
+                        "private_key",
+                    ]
+                    .iter()
+                    .any(|s| lower.contains(s));
+                    (
+                        k,
+                        if secret {
+                            json!("[redacted]")
+                        } else {
+                            redact(v)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.into_iter().map(redact).collect()),
+        v => v,
+    }
+}
+impl History {
+    pub fn open(file: Option<PathBuf>) -> Result<Self> {
+        let mut items = VecDeque::new();
+        if let Some(path) = &file {
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+            {
+                Ok(f) => {
+                    let m = f.metadata()?;
+                    ensure!(
+                        m.uid() == unsafe { libc::geteuid() }
+                            && m.is_file()
+                            && m.permissions().mode() & 0o077 == 0
+                            && m.len() <= 12 * 1024 * 1024,
+                        "tool history file must be private and bounded"
+                    );
+                    let mut buf = vec![];
+                    f.take(12 * 1024 * 1024).read_to_end(&mut buf)?;
+                    for line in String::from_utf8(buf)?.lines() {
+                        items.push_back(serde_json::from_str(line)?);
+                        while items.len() > 1000 {
+                            items.pop_front();
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Self { items, file })
+    }
+    fn save(&self) -> Result<()> {
+        let Some(path) = &self.file else {
+            return Ok(());
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let tmp = dir.join(format!(".history-{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            for r in &self.items {
+                serde_json::to_writer(&mut f, r)?;
+                f.write_all(b"\n")?;
+            }
+            f.sync_all()?;
+            fs::rename(&tmp, path)?;
+            File::open(dir)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+    pub fn record(
+        &mut self,
+        name: &str,
+        args: &Value,
+        result: &Value,
+        elapsed: Duration,
+    ) -> Result<()> {
+        if HISTORY_TOOLS.contains(&name) {
+            return Ok(());
+        }
+        self.items.push_back(Record {
+            timestamp: Utc::now().to_rfc3339(),
+            tool_name: name.into(),
+            arguments: bounded(redact(args.clone())),
+            output: bounded(redact(result.clone())),
+            success: result["isError"] != true,
+            duration_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
+        });
+        while self.items.len() > 1000 {
+            self.items.pop_front();
+        }
+        self.save()
+    }
+    pub fn call(&self, name: &str, args: &Value) -> Value {
+        match name {
+            "get_recent_tool_calls" => {
+                let since = match args["since"]
+                    .as_str()
+                    .map(DateTime::parse_from_rfc3339)
+                    .transpose()
+                {
+                    Ok(s) => s,
+                    Err(_) => return fail("since must be RFC3339"),
+                };
+                let max = args["maxResults"].as_u64().unwrap_or(50).clamp(1, 1000) as usize;
+                let filter = args["toolName"].as_str();
+                let mut rows = self
+                    .items
+                    .iter()
+                    .rev()
+                    .filter(|r| {
+                        filter.is_none_or(|f| f == r.tool_name)
+                            && since.as_ref().is_none_or(|start| {
+                                DateTime::parse_from_rfc3339(&r.timestamp)
+                                    .is_ok_and(|d| d >= *start)
+                            })
+                    })
+                    .take(max)
+                    .collect::<Vec<_>>();
+                rows.reverse();
+                ok(json!(rows).to_string())
+            }
+            "get_usage_stats" => {
+                let mut tools: HashMap<&str, (u64, u64, u64)> = HashMap::new();
+                for r in &self.items {
+                    let e = tools.entry(&r.tool_name).or_default();
+                    e.0 += 1;
+                    e.1 += r.success as u64;
+                    e.2 += r.duration_ms;
+                }
+                let rows=tools.into_iter().map(|(n,(count,success,duration))|(n,json!({"total":count,"success":success,"failure":count-success,"averageDurationMs":duration as f64/count as f64}))).collect::<HashMap<_,_>>();
+                ok(json!({"totalToolCalls":self.items.len(),"byTool":rows}).to_string())
+            }
+            _ => fail("unknown history tool"),
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use ai_commander::agent_state::{Credential, Store};
+use ai_commander::history::{HISTORY_TOOLS, History};
 use ai_commander::{
     tools::Executor,
     wire::{Job, Reply, challenge, secret},
@@ -51,6 +52,7 @@ async fn main() -> Result<()> {
         .find(|a| a[0] == "--state-dir")
         .map(|a| Store::open(Path::new(&a[1])))
         .transpose()?;
+    let mut history = History::open(store.as_ref().map(Store::history_file))?;
     let previous = store
         .as_ref()
         .map(|s| s.load(base.as_str()))
@@ -125,10 +127,19 @@ async fn main() -> Result<()> {
         match m? {
             Message::Text(t) => {
                 let job: Job = serde_json::from_str(&t)?;
+                let started = std::time::Instant::now();
                 let r = Reply {
                     id: job.id,
-                    result: root.invoke(&job.tool, &job.args),
+                    result: match job.tool.as_str() {
+                        "ping" => ai_commander::wire::ok("pong"),
+                        "shutdown" => ai_commander::wire::ok("Remote agent shutdown requested"),
+                        name if HISTORY_TOOLS.contains(&name) => history.call(name, &job.args),
+                        _ => root.invoke(&job.tool, &job.args),
+                    },
                 };
+                if let Err(e) = history.record(&job.tool, &job.args, &r.result, started.elapsed()) {
+                    eprintln!("Local history could not be persisted: {e}");
+                }
                 socket
                     .send(Message::Text(serde_json::to_string(&r)?.into()))
                     .await?
