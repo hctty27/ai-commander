@@ -453,9 +453,15 @@ impl Executor {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if documents::is_special(&ext) {
+                    let mut args = a.clone();
+                    if matches!(ext.as_str(), "xlsx" | "xlsm") {
+                        if let Ok(rel) = self.relative(path) {
+                            args["path"] = json!(self.root.join(rel).to_string_lossy());
+                        }
+                    }
                     return self
                         .raw_bytes(path)
-                        .and_then(|b| documents::read_special(&ext, &b, a))
+                        .and_then(|b| documents::read_special(&ext, &b, &args))
                         .unwrap_or_else(|e| fail(format!("{e:#}")));
                 }
             }
@@ -546,7 +552,53 @@ impl Executor {
             }
             "get_file_info" => {
                 let p = self.relative(path)?;
-                let m = self.dir.metadata(p)?;
+                let m = self.dir.metadata(&p)?;
+                let ext = p
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if m.is_file() && matches!(ext.as_str(), "xlsx" | "xlsm") {
+                    let stamp = |t: std::io::Result<cap_std::time::SystemTime>| {
+                        t.ok()
+                            .map(|x| {
+                                json!(
+                                    chrono::DateTime::<chrono::Utc>::from(x.into_std())
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                                )
+                            })
+                            .unwrap_or(Value::Null)
+                    };
+                    #[cfg(unix)]
+                    let perms = {
+                        use cap_std::fs::PermissionsExt;
+                        format!("{:03o}", m.permissions().mode() & 0o777)
+                    };
+                    #[cfg(not(unix))]
+                    let perms = if m.permissions().readonly() {
+                        "444".to_owned()
+                    } else {
+                        "666".to_owned()
+                    };
+                    let metadata = match self
+                        .raw_bytes(path)
+                        .and_then(|b| crate::excel_read::metadata(&b))
+                    {
+                        Ok(sheets) => {
+                            json!({"isExcelFile":true,"sheets":sheets,"fileSize":m.len(),"isLargeFile":false})
+                        }
+                        Err(e) => {
+                            json!({"isExcelFile":true,"fileSize":m.len(),"error":true,"errorMessage":e.to_string()})
+                        }
+                    };
+                    return Ok(format!(
+                        "size: {}\ncreated: {}\nmodified: {}\naccessed: {}\nisDirectory: false\nisFile: true\npermissions: {perms}\nfileType: excel\nmetadata: {metadata}",
+                        m.len(),
+                        stamp(m.created()),
+                        stamp(m.modified()),
+                        stamp(m.accessed())
+                    ));
+                }
                 Ok(
                     json!({"size":m.len(),"isDirectory":m.is_dir(),"isFile":m.is_file()})
                         .to_string(),

@@ -712,7 +712,7 @@ impl<'de> serde::Deserialize<'de> for WorkbookInput {
         deserializer.deserialize_any(InputVisitor)
     }
 }
-fn workbook_sheets(bytes: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn workbook_sheets(bytes: &[u8]) -> Result<Vec<String>> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     archive_parts(&mut archive)?;
     let xml = read_xml(&mut archive, "xl/workbook.xml")?;
@@ -730,11 +730,19 @@ fn workbook_sheets(bytes: &[u8]) -> Result<Vec<String>> {
     }
     Ok(names)
 }
-fn last_data_row(bytes: &[u8], name: &str) -> Result<u32> {
+pub(crate) type Position = (u32, u32);
+pub(crate) struct SheetLayout {
+    pub(crate) last: Position,
+    pub(crate) merges: Vec<(Position, Position)>,
+}
+pub(crate) fn layout(bytes: &[u8], name: &str) -> Result<SheetLayout> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     archive_parts(&mut archive)?;
     let Some(path) = worksheet_path(&mut archive, name)? else {
-        return Ok(0);
+        return Ok(SheetLayout {
+            last: (0, 0),
+            merges: vec![],
+        });
     };
     let xml = read_xml(&mut archive, &path)?;
     ensure!(
@@ -743,8 +751,10 @@ fn last_data_row(bytes: &[u8], name: &str) -> Result<u32> {
     );
     let data = slices(&xml, Some(b"sheetData"))?;
     ensure!(data.len() == 1, "worksheet sheetData missing or ambiguous");
-    let mut last = 0;
+    let mut last = (0, 0);
+    let mut max = (0, 0);
     let mut populated = HashSet::new();
+    let mut seen = HashSet::new();
     for row in slices(body_inner(data[0])?, None)? {
         let a = attributes(row, "row")?;
         let r: u32 = attr(&a, "r").context("row reference required")?.parse()?;
@@ -752,7 +762,11 @@ fn last_data_row(bytes: &[u8], name: &str) -> Result<u32> {
         for c in slices(body_inner(row)?, None)? {
             let attrs = attributes(c, "c")?;
             let p = cell(attr(&attrs, "r").context("cell reference required")?)?;
-            ensure!(p.0 == r, "mislocated worksheet cell");
+            ensure!(
+                p.0 == r && seen.insert(p),
+                "mislocated or duplicate worksheet cell"
+            );
+            max = (max.0.max(p.0), max.1.max(p.1));
             let mut has_value = false;
             for child in slices(body_inner(c)?, None)? {
                 let tag = child
@@ -760,29 +774,41 @@ fn last_data_row(bytes: &[u8], name: &str) -> Result<u32> {
                     .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
                     .next()
                     .unwrap_or("");
-                // A formula without cached result or an explicitly empty string
-                // is still a populated cell. A styled blank is not.
                 if matches!(tag, "f" | "is") || (tag == "v" && !body_inner(child)?.is_empty()) {
                     has_value = true;
                 }
             }
             if has_value {
                 populated.insert(p);
-                last = last.max(r);
+                last = (last.0.max(p.0), last.1.max(p.1));
             }
         }
     }
-    // ExcelJS exposes Merge values. Respect occupied merged ranges so an
-    // append cannot accidentally touch materialized merged continuation rows.
+    // Guard the allocating calamine reader before handing it a sparse worksheet.
+    ensure!(
+        (max.0 as u64) * (max.1 as u64) <= 100000,
+        "worksheet physical extent exceeds preview cell limit"
+    );
+    let mut merges = Vec::new();
     for m in slices(&xml, Some(b"mergeCell"))? {
         let a = attributes(m, "mergeCell")?;
         let (p, end) = range(attr(&a, "ref").context("missing merge reference")?)?;
+        let end = end.unwrap_or(p);
         if populated.contains(&p) {
-            last = last.max(end.unwrap_or(p).0);
+            last = (last.0.max(end.0), last.1.max(end.1));
+            merges.push((p, end));
         }
     }
-    Ok(last)
+    ensure!(
+        (last.0 as u64) * (last.1 as u64) <= 100000,
+        "worksheet data extent exceeds preview cell limit"
+    );
+    Ok(SheetLayout { last, merges })
 }
+fn last_data_row(bytes: &[u8], name: &str) -> Result<u32> {
+    Ok(layout(bytes, name)?.last.0)
+}
+
 fn empty_workbook() -> Result<Vec<u8>> {
     const TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#;
     const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;

@@ -267,7 +267,7 @@ try:
         z.writestr('xl/_rels/workbook.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
         z.writestr('xl/worksheets/sheet1.xml','<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Sheet fixture</t></is></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>')
     cell=call('read_file',{'deviceId':device,'path':'test.xlsx','sheet':'Demo'});check('Excel sheet read parses real cells',not cell.get('isError') and 'Sheet fixture' in cell['content'][0]['text'] and '42' in cell['content'][0]['text'])
-    selected=call('read_file',{'deviceId':device,'path':'test.xlsx','range':'B1:B1'});check('Excel range preserves numeric cell',json.loads(selected['content'][0]['text'])['rows']==[[42]])
+    selected=call('read_file',{'deviceId':device,'path':'test.xlsx','range':'B1:B1'});check('Excel range preserves numeric cell',json.loads(selected['content'][0]['text'].split('\n\n')[-1])==[[42]])
 
     # Original ExcelJS-produced workbook and expected typed range edits.
     import xml.etree.ElementTree as ET
@@ -385,6 +385,21 @@ try:
     if os.environ.get('AIC_EXCEL_WRITE_EXPORT'):
         wd=pathlib.Path(os.environ['AIC_EXCEL_WRITE_EXPORT']);wd.mkdir(exist_ok=True)
         for name in wx['expected']:(wd/name).write_bytes((wdir/name).read_bytes())
+    # Exact upstream ExcelJS read pagination, types, sheet selection and metadata.
+    rx=json.loads((pathlib.Path(__file__).parent/'excel_read_fixture.json').read_text())
+    rfile=root/'read-original.xlsx';rfile.write_bytes(base64.b64decode(rx['initial']));rfile.chmod(0o640)
+    for i,case in enumerate(rx['cases']):
+        result=call('read_file',{'deviceId':device,'path':'read-original.xlsx',**case['args']})
+        actual=result['content'][0]['text'].replace(str(rfile),'<FILE>')
+        if actual!=case['expected']:print('DIFFERENTIAL read',i,repr(actual),repr(case['expected']),flush=True)
+        check('Excel read exact upstream case '+str(i),not result.get('isError') and actual==case['expected'])
+    info=call('get_file_info',{'deviceId':device,'path':'read-original.xlsx'})
+    infotext=info['content'][0]['text']
+    metadata=json.loads(infotext.split('metadata: ')[-1])
+    check('Excel file info matches upstream actual worksheet dimensions',metadata['sheets']==rx['sheets'] and metadata['fileSize']==rfile.stat().st_size and metadata['isExcelFile'] and not metadata['isLargeFile'])
+    check('Excel file info reports actual permission and timestamps','permissions: 640' in infotext and 'modified: "' in infotext and 'fileType: excel' in infotext)
+    check('Excel read invalid index denied',call('read_file',{'deviceId':device,'path':'read-original.xlsx','sheet':'99'}).get('isError'))
+    check('Excel read excessive requested slice denied',call('read_file',{'deviceId':device,'path':'read-original.xlsx','range':'A1:XFD100'}).get('isError'))
     (root/'pixel.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII='));img=call('read_file',{'deviceId':device,'path':'pixel.png'});check('image returned as MCP image content',img['content'][0]['type']=='image' and img['content'][0]['mimeType']=='image/png')
     multi=call('read_multiple_files',{'deviceId':device,'paths':['fixture.txt','trimmed.pdf','pixel.png']});check('multiple formats returned in one MCP request',any(x['type']=='image' for x in multi['content']) and any('second page' in x.get('text','') for x in multi['content']))
 

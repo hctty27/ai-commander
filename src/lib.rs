@@ -6,6 +6,7 @@ pub mod documents;
 mod docx_edit;
 mod edit;
 mod excel_edit;
+mod excel_read;
 pub mod history;
 mod oauth_db;
 pub mod oauth_issuer;

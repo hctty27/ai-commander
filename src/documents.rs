@@ -292,7 +292,8 @@ pub fn read_special(ext: &str, bytes: &[u8], a: &Value) -> Result<Value> {
     match ext {
         "pdf" => pdf_read(bytes, a),
         "docx" => docx_read(bytes, a),
-        "xlsx" | "xls" | "xlsm" => excel_read(bytes, a),
+        "xlsx" | "xlsm" => crate::excel_read::read(bytes, a),
+        "xls" => excel_read(bytes, a),
         "png" | "jpg" | "jpeg" | "gif" | "webp" => {
             let mime = match ext {
                 "png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => "image/png",
