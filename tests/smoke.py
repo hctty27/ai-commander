@@ -202,6 +202,42 @@ try:
 
     with zipfile.ZipFile(root/'test.docx','w') as z:z.writestr('word/document.xml','<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>DOCX fixture</w:t></w:r></w:p></w:body></w:document>')
     check('DOCX text read','DOCX fixture' in call('read_file',{'deviceId':device,'path':'test.docx'})['content'][0]['text'])
+    # Upstream DOCX editable view and numbered header/footer selection.
+    doc=root/'edit.docx'
+    ns='http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+    main=f'<w:document xmlns:w="{ns}"><w:body><w:p><w:r><w:t>你好 &amp; world</w:t></w:r></w:p><w:p><w:r><w:t>same</w:t></w:r></w:p><w:p><w:r><w:t>same</w:t></w:r></w:p></w:body></w:document>'
+    header=lambda v:f'<w:hdr xmlns:w="{ns}"><w:p><w:r><w:t>{v}</w:t></w:r></w:p></w:hdr>'
+    footer=f'<w:ftr xmlns:w="{ns}"><w:p><w:r><w:t>footer label</w:t></w:r></w:p></w:ftr>'
+    parts={'word/document.xml':main.encode(),'word/header10.xml':header('header label').encode(),'word/header2.xml':header('header label').encode(),'word/footer1.xml':footer.encode(),'word/media/image.bin':b'\x00\xfffixture','word/styles.xml':b'<styles/>'}
+    with zipfile.ZipFile(doc,'w',compression=zipfile.ZIP_DEFLATED) as z:
+        for n,b in parts.items():z.writestr(n,b)
+    doc.chmod(0o640)
+    def docedit(old,new,count=1):
+        return call('edit_block',{'deviceId':device,'file_path':'edit.docx','old_string':old,'new_string':new,'expected_replacements':count})
+    def contents():
+        with zipfile.ZipFile(doc) as z:return {n:z.read(n) for n in z.namelist()}
+    raw=call('read_file',{'deviceId':device,'path':'edit.docx','offset':1,'length':4})
+    check('DOCX raw XML offset shows original editable indentation',raw['content'][0]['text']=='[DOCX XML: lines 1-4 of 19 (14 remaining)]\n  <w:body>\n    <w:p>\n      <w:r>\n        <w:t>你好 &amp; world</w:t>')
+    out=docedit('        <w:t>你好 &amp; world</w:t>','        <w:t>你好 Rust</w:t>')
+    check('DOCX exact XML edit and localized characters',not out.get('isError') and contents()['word/document.xml']==main.replace('你好 &amp; world','你好 Rust').encode())
+    check('DOCX preserves other ZIP part contents and ordinary permission bits',all(contents()[k]==v for k,v in parts.items() if k!='word/document.xml') and doc.stat().st_mode & 0o777==0o640)
+    before=doc.read_bytes()
+    out=docedit('same','bad')
+    check('DOCX ambiguous count refuses without changing archive',out.get('isError') and 'found 2' in out['content'][0]['text'] and doc.read_bytes()==before)
+    out=docedit('same','different',2)
+    check('DOCX expected multiple occurrences replaced',not out.get('isError') and contents()['word/document.xml'].count(b'different')==2)
+    out=docedit('header label','header changed')
+    check('DOCX numbered header search chooses header2 before header10',not out.get('isError') and b'header changed' in contents()['word/header2.xml'] and contents()['word/header10.xml']==parts['word/header10.xml'])
+    out=docedit('footer label','footer changed')
+    check('DOCX footer fallback works',not out.get('isError') and b'footer changed' in contents()['word/footer1.xml'])
+    before=doc.read_bytes()
+    check('DOCX invalid XML edit refuses without corrupting package',docedit('</w:body>','</w:wrong>').get('isError') and doc.read_bytes()==before)
+    check('DOCX malformed entity rejected without writing',docedit('你好 Rust','你好 &oops;').get('isError') and doc.read_bytes()==before)
+    check('DOCX missing search refuses without mutation',docedit('missing fixture','bad').get('isError') and doc.read_bytes()==before)
+    corrupt=root/'corrupt.docx'
+    with zipfile.ZipFile(corrupt,'w') as z:z.writestr('word/document.xml',main);z.writestr('../escape.txt','no extraction')
+    before=corrupt.read_bytes()
+    check('DOCX unsafe ZIP names refused before editing',call('edit_block',{'deviceId':device,'file_path':'corrupt.docx','old_string':'same','new_string':'bad','expected_replacements':2}).get('isError') and corrupt.read_bytes()==before)
     with zipfile.ZipFile(root/'test.xlsx','w') as z:
         z.writestr('[Content_Types].xml','<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
         z.writestr('_rels/.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')

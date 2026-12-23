@@ -3,6 +3,7 @@ pub mod calls;
 mod cimd;
 pub mod db;
 pub mod documents;
+mod docx_edit;
 mod edit;
 pub mod history;
 mod oauth_db;

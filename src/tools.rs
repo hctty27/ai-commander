@@ -288,7 +288,7 @@ impl Executor {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 ensure!(
-                    !documents::is_special(&ext),
+                    ext == "docx" || !documents::is_special(&ext),
                     "structured document editing is not yet supported; original document left unchanged"
                 );
                 let old = a["old_string"]
@@ -296,7 +296,6 @@ impl Executor {
                     .context("missing old_string; structured range not yet ported")?;
                 let new = a["new_string"].as_str().context("missing new_string")?;
                 ensure!(!old.is_empty(), "old_string must not be empty");
-                let text = self.raw_text(path)?;
                 let expect = if a["expected_replacements"].is_null() {
                     1
                 } else {
@@ -304,6 +303,18 @@ impl Executor {
                         .as_u64()
                         .context("expected_replacements must be a positive integer")?
                 };
+                if ext == "docx" {
+                    let (updated, count) = crate::docx_edit::edit(
+                        &self.raw_bytes(path)?,
+                        old,
+                        new,
+                        expect,
+                        MAX_BYTES as usize,
+                    )?;
+                    self.replace_bytes_with_permissions(&p, &updated, Some(m.permissions()))?;
+                    return Ok(format!("Successfully applied {count} edit(s) to {path}"));
+                }
+                let text = self.raw_text(path)?;
                 let (updated, preview) =
                     crate::edit::plan(&text, old, new, expect, MAX_BYTES as usize)?;
                 self.replace_bytes_with_permissions(&p, updated.as_bytes(), Some(m.permissions()))?;

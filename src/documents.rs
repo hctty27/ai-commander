@@ -190,6 +190,14 @@ fn pdf_read(bytes: &[u8], a: &Value) -> Result<Value> {
     Ok(ok(text))
 }
 fn docx_read(bytes: &[u8], a: &Value) -> Result<Value> {
+    let offset = a["offset"].as_i64().unwrap_or(0);
+    if offset != 0 {
+        return Ok(ok(crate::docx_edit::raw_read(
+            bytes,
+            offset,
+            a["length"].as_u64(),
+        )?));
+    }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let entry = archive.by_name("word/document.xml")?;
     ensure!(
