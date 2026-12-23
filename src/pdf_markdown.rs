@@ -1,0 +1,772 @@
+// Bounded native PDF layout. Markdown is parsed into styled content, never
+// evaluated as HTML, JavaScript, a local pathname or a remote resource.
+use anyhow::{Context, Result, bail, ensure};
+use lopdf::{
+    Dictionary, Document, Object, Stream,
+    content::{Content, Operation},
+    dictionary,
+};
+use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use serde_json::Value;
+
+mod metrics {
+    include!("pdf_font_metrics.rs");
+}
+const MAX_PAGES: usize = 100;
+const BASE: f32 = 8.25;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Layout {
+    w: f32,
+    h: f32,
+    m: [f32; 4],
+}
+impl Layout {
+    fn default_a4() -> Self {
+        Self {
+            w: 595.28,
+            h: 841.89,
+            m: [30., 40., 30., 20.].map(|x| x * 72. / 25.4),
+        }
+    }
+    pub fn from_page(doc: &Document, page: &Dictionary) -> Result<Self> {
+        let rect = |key: &[u8]| -> Result<[f32; 4]> {
+            let a = doc.dereference(page.get(key)?)?.1.as_array()?;
+            ensure!(a.len() == 4, "invalid PDF page box");
+            let mut r = [0.; 4];
+            for (i, v) in a.iter().enumerate() {
+                r[i] = v.as_float()?;
+            }
+            Ok(r)
+        };
+        let b = rect(b"MediaBox")?;
+        let c = rect(b"CropBox")?;
+        let mut m = [b[3] - c[3], b[2] - c[2], c[1] - b[1], c[0] - b[0]];
+        if m.iter().all(|v| v.abs() < 0.001) {
+            m = [72.; 4];
+        }
+        Ok(Self {
+            w: b[2] - b[0],
+            h: b[3] - b[1],
+            m,
+        })
+    }
+    fn resolved(inherited: Option<Self>, opts: &Value, insert: &Value) -> Result<Self> {
+        let mut l = inherited.unwrap_or_else(Self::default_a4);
+        // Match source precedence: inherited first, then call, then operation.
+        let p = &opts["pdf_options"];
+        let get = |k: &str| {
+            if insert.get(k).is_some() {
+                &insert[k]
+            } else {
+                &p[k]
+            }
+        };
+        if !p.is_null() {
+            ensure!(p.is_object(), "pdf_options must be object");
+        }
+        if !insert.is_null() {
+            ensure!(insert.is_object(), "pdfOptions must be object");
+        }
+        if let Some(format) = get("format").as_str() {
+            let (w, h) = match format.to_ascii_lowercase().as_str() {
+                "letter" => (612., 792.),
+                "legal" => (612., 1008.),
+                "tabloid" => (792., 1224.),
+                "ledger" => (1224., 792.),
+                "a0" => (2383.94, 3370.39),
+                "a1" => (1683.78, 2383.94),
+                "a2" => (1190.55, 1683.78),
+                "a3" => (841.89, 1190.55),
+                "a4" => (595.28, 841.89),
+                "a5" => (419.53, 595.28),
+                "a6" => (297.64, 419.53),
+                _ => bail!("unsupported PDF page format"),
+            };
+            l.w = w;
+            l.h = h;
+        } else if inherited.is_some() || p.get("format").is_some() || insert.get("format").is_some()
+        {
+            if !get("width").is_null() {
+                l.w = length(get("width"))?;
+            }
+            if !get("height").is_null() {
+                l.h = length(get("height"))?;
+            }
+        } // upstream defaults format A4, which takes precedence over width/height
+        if get("landscape").as_bool() == Some(true) {
+            std::mem::swap(&mut l.w, &mut l.h);
+        }
+        if let Some(m) = get("margin").as_object() {
+            l.m = [0.; 4];
+            for (i, k) in ["top", "right", "bottom", "left"].iter().enumerate() {
+                if let Some(v) = m.get(*k) {
+                    l.m[i] = length(v)?;
+                }
+            }
+        } else if !get("margin").is_null() {
+            // Puppeteer expects a margin object, not CSS shorthand.
+            bail!("PDF margin must be an object");
+        }
+        ensure!(
+            l.w.is_finite()
+                && l.h.is_finite()
+                && (72. ..=3400.).contains(&l.w)
+                && (72. ..=3400.).contains(&l.h),
+            "invalid PDF page dimensions"
+        );
+        ensure!(
+            l.m.iter().all(|v| v.is_finite() && *v >= 0.)
+                && l.w - l.m[1] - l.m[3] >= 36.
+                && l.h - l.m[0] - l.m[2] >= 36.,
+            "invalid PDF page margins"
+        );
+        Ok(l)
+    }
+}
+fn length(v: &Value) -> Result<f32> {
+    let x = if let Some(n) = v.as_f64() {
+        n as f32 * 0.75
+    } else {
+        let s = v.as_str().context("invalid PDF length")?.trim();
+        let (number, scale) = if let Some(n) = s.strip_suffix("mm") {
+            (n, 72. / 25.4)
+        } else if let Some(n) = s.strip_suffix("cm") {
+            (n, 72. / 2.54)
+        } else if let Some(n) = s.strip_suffix("in") {
+            (n, 72.)
+        } else if let Some(n) = s.strip_suffix("px") {
+            (n, 0.75)
+        } else {
+            (s, 0.75)
+        };
+        number.trim().parse::<f32>()? * scale
+    };
+    ensure!(x.is_finite() && x >= 0., "invalid PDF length");
+    Ok(x)
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Style {
+    bold: bool,
+    italic: bool,
+    code: bool,
+    strike: bool,
+    link: bool,
+}
+impl Style {
+    fn font(self) -> usize {
+        if self.code {
+            4
+        } else {
+            usize::from(self.bold) + 2 * usize::from(self.italic)
+        }
+    }
+    fn width(self, c: char, size: f32) -> f32 {
+        if self.code {
+            return size * 0.6;
+        }
+        if c == '•' {
+            return size * 0.35;
+        }
+        let a = match self.font() {
+            0 => &metrics::REGULAR,
+            1 => &metrics::BOLD,
+            2 => &metrics::ITALIC,
+            _ => &metrics::BOLD_ITALIC,
+        };
+        a[(c as usize).saturating_sub(32).min(94)] as f32 * size / 1000.
+    }
+}
+#[derive(Clone, Default)]
+struct Span {
+    text: String,
+    style: Style,
+}
+type Line = Vec<Span>;
+fn push(s: &mut Line, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = s.last_mut().filter(|v| v.style == style) {
+        last.text.push_str(text);
+    } else {
+        s.push(Span {
+            text: text.into(),
+            style,
+        });
+    }
+}
+fn line_width(line: &Line, size: f32) -> f32 {
+    line.iter()
+        .map(|s| s.text.chars().map(|c| s.style.width(c, size)).sum::<f32>())
+        .sum()
+}
+// Preserve inline style boundaries while wrapping at words (and split an
+// oversize unbroken token safely). Explicit line breaks survive, soft breaks
+// are normalized by the Markdown parser.
+fn wrap(line: &Line, size: f32, max: f32) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut row = Line::new();
+    let mut word = Line::new();
+    let mut pending_space: Option<Style> = None;
+    let mut row_width = 0.;
+    let flush = |word: &mut Line,
+                 row: &mut Line,
+                 out: &mut Vec<Line>,
+                 space: &mut Option<Style>,
+                 rw: &mut f32| {
+        if word.is_empty() {
+            return;
+        }
+        let sw = space.map(|s| s.width(' ', size)).unwrap_or(0.);
+        if !row.is_empty() && *rw + sw + line_width(word, size) > max {
+            out.push(std::mem::take(row));
+            *rw = 0.;
+            *space = None;
+        }
+        if !row.is_empty() {
+            if let Some(s) = space.take() {
+                push(row, " ", s);
+                *rw += s.width(' ', size);
+            }
+        } else {
+            *space = None;
+        }
+        for span in std::mem::take(word) {
+            for c in span.text.chars() {
+                if !row.is_empty() && *rw + span.style.width(c, size) > max {
+                    out.push(std::mem::take(row));
+                    *rw = 0.;
+                }
+                let mut b = [0; 4];
+                push(row, c.encode_utf8(&mut b), span.style);
+                *rw += span.style.width(c, size);
+            }
+        }
+    };
+    for s in line {
+        for c in s.text.chars() {
+            if c == '\n' {
+                flush(
+                    &mut word,
+                    &mut row,
+                    &mut out,
+                    &mut pending_space,
+                    &mut row_width,
+                );
+                out.push(std::mem::take(&mut row));
+                row_width = 0.;
+                pending_space = None;
+            } else if c == ' ' || c == '\t' {
+                flush(
+                    &mut word,
+                    &mut row,
+                    &mut out,
+                    &mut pending_space,
+                    &mut row_width,
+                );
+                if s.style.code {
+                    let n = if c == '\t' { 4 } else { 1 };
+                    for _ in 0..n {
+                        if row_width + s.style.width(' ', size) > max {
+                            out.push(std::mem::take(&mut row));
+                            row_width = 0.;
+                        }
+                        push(&mut row, " ", s.style);
+                        row_width += s.style.width(' ', size);
+                    }
+                } else {
+                    pending_space = Some(s.style);
+                }
+            } else {
+                let mut b = [0; 4];
+                push(&mut word, c.encode_utf8(&mut b), s.style);
+            }
+        }
+    }
+    flush(
+        &mut word,
+        &mut row,
+        &mut out,
+        &mut pending_space,
+        &mut row_width,
+    );
+    if !row.is_empty() || out.is_empty() {
+        out.push(row);
+    }
+    out
+}
+
+struct Render {
+    layout: Layout,
+    y: f32,
+    pages: Vec<Vec<Operation>>,
+    ops: Vec<Operation>,
+}
+impl Render {
+    fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            y: layout.h - layout.m[0],
+            pages: vec![],
+            ops: vec![],
+        }
+    }
+    fn page(&mut self) -> Result<()> {
+        ensure!(self.pages.len() < MAX_PAGES, "PDF preview page limit");
+        self.pages.push(std::mem::take(&mut self.ops));
+        self.y = self.layout.h - self.layout.m[0];
+        Ok(())
+    }
+    fn room(&mut self, h: f32) -> Result<()> {
+        ensure!(
+            h <= self.layout.h - self.layout.m[0] - self.layout.m[2],
+            "PDF content does not fit page"
+        );
+        if self.y - h < self.layout.m[2] && !self.ops.is_empty() {
+            self.page()?;
+        }
+        Ok(())
+    }
+    fn op(&mut self, name: &str, v: Vec<Object>) {
+        self.ops.push(Operation::new(name, v));
+    }
+    fn rule(&mut self, x: f32, y: f32, x2: f32, y2: f32, gray: f32) {
+        self.op("G", vec![gray.into()]);
+        self.op("w", vec![0.5.into()]);
+        self.op("m", vec![x.into(), y.into()]);
+        self.op("l", vec![x2.into(), y2.into()]);
+        self.op("S", vec![]);
+    }
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: bool) {
+        self.op(if fill { "g" } else { "G" }, vec![0.94.into()]);
+        self.op("re", vec![x.into(), y.into(), w.into(), h.into()]);
+        self.op(if fill { "f" } else { "S" }, vec![]);
+    }
+    fn draw(&mut self, line: &Line, mut x: f32, y: f32, size: f32) {
+        for span in line {
+            if span.text.is_empty() {
+                continue;
+            }
+            let w = span
+                .text
+                .chars()
+                .map(|c| span.style.width(c, size))
+                .sum::<f32>();
+            if span.style.code {
+                self.rect(x, y - size * 0.23, w, size * 1.12, true);
+            }
+            if span.style.link {
+                self.op("rg", vec![0.05.into(), 0.25.into(), 0.65.into()]);
+            } else {
+                self.op("g", vec![0.07.into()]);
+            }
+            self.op("BT", vec![]);
+            self.op(
+                "Tf",
+                vec![
+                    format!("F{}", span.style.font()).as_str().into(),
+                    size.into(),
+                ],
+            );
+            self.op(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()],
+            );
+            self.op(
+                "Tj",
+                vec![Object::string_literal(
+                    span.text
+                        .chars()
+                        .map(|c| if c == '•' { 0x95 } else { c as u8 })
+                        .collect::<Vec<_>>(),
+                )],
+            );
+            self.op("ET", vec![]);
+            if span.style.strike {
+                self.rule(x, y + size * 0.3, x + w, y + size * 0.3, 0.35);
+            }
+            if span.style.link {
+                self.rule(x, y - 1., x + w, y - 1., 0.4);
+            }
+            x += w;
+        }
+    }
+    fn block(
+        &mut self,
+        content: &mut Line,
+        size: f32,
+        indent: f32,
+        after: f32,
+        code: bool,
+    ) -> Result<()> {
+        if content.is_empty() {
+            return Ok(());
+        }
+        let x = self.layout.m[3] + indent;
+        let width = self.layout.w - self.layout.m[1] - x;
+        ensure!(width >= 18., "Markdown nesting exceeds page width");
+        let line_h = size * 1.6;
+        for row in wrap(content, size, width - if code { 8. } else { 0. }) {
+            self.room(line_h)?;
+            if code {
+                self.rect(x, self.y - line_h, width, line_h, true);
+            }
+            self.draw(
+                &row,
+                x + if code { 4. } else { 0. },
+                self.y - size,
+                line_h / 1.6,
+            );
+            self.y -= line_h;
+        }
+        self.y -= after;
+        content.clear();
+        Ok(())
+    }
+    fn table(&mut self, data: &mut Vec<(bool, Vec<Line>)>, align: &[Alignment]) -> Result<()> {
+        let n = align.len();
+        ensure!(
+            (1..=16).contains(&n) && data.iter().all(|(_, r)| r.len() == n),
+            "invalid Markdown table"
+        );
+        let available = self.layout.w - self.layout.m[1] - self.layout.m[3];
+        ensure!(available >= 20. * n as f32, "table is too wide for page");
+        // Like HTML's intrinsic table sizing, small tables only occupy their
+        // natural width. Long columns share the available page width.
+        let mut widths = vec![20_f32; n];
+        for (_, row) in data.iter() {
+            for (i, c) in row.iter().enumerate() {
+                widths[i] = widths[i].max(line_width(c, BASE) + 2. * BASE);
+            }
+        }
+        let natural = widths.iter().sum::<f32>();
+        if natural > available {
+            let fraction = (available - 20. * n as f32) / (natural - 20. * n as f32);
+            for w in &mut widths {
+                *w = 20. + (*w - 20.) * fraction;
+            }
+        }
+        for (row_index, (head, cells)) in data.iter().enumerate() {
+            let rows: Vec<_> = cells
+                .iter()
+                .zip(&widths)
+                .map(|(c, w)| wrap(c, BASE, *w - 2. * BASE + 0.02))
+                .collect();
+            let h = rows.iter().map(Vec::len).max().unwrap_or(1) as f32 * BASE * 1.6 + BASE;
+            self.room(h)?;
+            let mut x = self.layout.m[3];
+            for (i, lines) in rows.iter().enumerate() {
+                let width = widths[i];
+                if row_index % 2 == 1 && !*head {
+                    self.rect(x, self.y - h, width, h, true);
+                }
+                self.rect(x, self.y - h, width, h, false);
+                for (j, line) in lines.iter().enumerate() {
+                    let w = line_width(line, BASE);
+                    let dx = match align[i] {
+                        Alignment::Right => width - BASE - w,
+                        Alignment::Center => (width - w) / 2.,
+                        Alignment::None if *head => (width - w) / 2.,
+                        _ => BASE,
+                    };
+                    self.draw(
+                        line,
+                        x + dx,
+                        self.y - BASE * 1.5 - (j as f32) * BASE * 1.6,
+                        BASE,
+                    );
+                }
+                x += width;
+            }
+            self.y -= h;
+        }
+        data.clear();
+        Ok(())
+    }
+}
+pub(crate) fn generate(
+    markdown: &str,
+    options: &Value,
+    inherited: Option<Layout>,
+    insert: &Value,
+) -> Result<Vec<u8>> {
+    ensure!(markdown.len() <= 100_000, "PDF markdown input limit");
+    // Explicitly decline unsupported scripts, stylesheets, front matter and
+    // non-ASCII rather than resolve a path or silently produce false glyphs.
+    ensure!(markdown.chars().all(|c|c.is_ascii()&&(c=='\n'||c=='\r'||c=='\t'||!c.is_ascii_control())),"Unicode PDF fonts are not yet available in this build");
+    ensure!(
+        !markdown.starts_with("---\n") || !markdown[4..].contains("\n---"),
+        "Markdown front matter not supported yet"
+    );
+    for k in ["css", "stylesheet", "script", "marked_extensions"] {
+        if let Some(v) = options.get(k) {
+            ensure!(
+                v.is_null() || v.as_str() == Some("") || v.as_array().is_some_and(Vec::is_empty),
+                "PDF custom {k} not supported by native renderer"
+            );
+        }
+    }
+    let layout = Layout::resolved(inherited, options, insert)?;
+    let mut r = Render::new(layout);
+    let mut row = Line::new();
+    let mut style = Style::default();
+    let mut size = BASE;
+    let mut lists: Vec<Option<u64>> = vec![];
+    let mut quote = 0usize;
+    let mut code = false;
+    let mut table: Option<Vec<Alignment>> = None;
+    let mut cells = Vec::new();
+    let mut table_data = Vec::new();
+    let mut head = false;
+    let mut strong_depth = 0usize;
+    let mut emphasis_depth = 0usize;
+    let mut heading = false;
+    let indent = |lists: &Vec<Option<u64>>, quote: usize| (lists.len() * 14 + quote * 10) as f32;
+    for e in Parser::new_ext(
+        markdown,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    ) {
+        match e {
+            Event::Start(Tag::Heading { level, .. }) => {
+                r.block(&mut row, size, indent(&lists, quote), 4., code)?;
+                size = match level as u8 {
+                    1 => 16.5,
+                    2 => 12.4,
+                    3 => 10.,
+                    _ => BASE,
+                };
+                style.bold = true;
+                heading = true;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                r.block(&mut row, size, indent(&lists, quote), 4., false)?;
+                size = BASE;
+                style.bold = false;
+                heading = false;
+            }
+            Event::End(TagEnd::Paragraph) => {
+                r.block(&mut row, size, indent(&lists, quote), BASE, false)?;
+            }
+            Event::Start(Tag::List(n)) => {
+                r.block(&mut row, size, indent(&lists, quote), 2., code)?;
+                lists.push(n);
+                ensure!(lists.len() <= 8, "Markdown list nesting limit");
+            }
+            Event::End(TagEnd::List(_)) => {
+                r.block(&mut row, size, indent(&lists, quote), 2., code)?;
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                r.block(&mut row, size, indent(&lists, quote), 2., code)?;
+                let marker = match lists.last_mut() {
+                    Some(Some(n)) => {
+                        let marker = format!("{}. ", *n);
+                        *n = n.saturating_add(1);
+                        marker
+                    }
+                    _ => "• ".to_string(),
+                };
+                push(&mut row, &marker, style);
+            }
+            Event::End(TagEnd::Item) => r.block(&mut row, size, indent(&lists, quote), 2., code)?,
+            Event::Start(Tag::BlockQuote(_)) => {
+                quote += 1;
+                style.italic = true;
+                ensure!(quote <= 8, "Markdown quote nesting limit");
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                r.block(&mut row, size, indent(&lists, quote), 4., code)?;
+                quote = quote.saturating_sub(1);
+                style.italic = quote > 0;
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                r.block(&mut row, size, indent(&lists, quote), 4., false)?;
+                code = true;
+                style.code = true;
+                size = BASE * 1.2;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                r.block(&mut row, size, indent(&lists, quote), 4., true)?;
+                code = false;
+                style.code = false;
+                size = BASE;
+            }
+            Event::Start(Tag::Strong) => {
+                strong_depth += 1;
+                style.bold = true;
+            }
+            Event::End(TagEnd::Strong) => {
+                strong_depth = strong_depth.saturating_sub(1);
+                style.bold = head || heading || strong_depth > 0;
+            }
+            Event::Start(Tag::Emphasis) => {
+                emphasis_depth += 1;
+                style.italic = true;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                emphasis_depth = emphasis_depth.saturating_sub(1);
+                style.italic = quote > 0 || emphasis_depth > 0;
+            }
+            Event::Start(Tag::Strikethrough) => style.strike = true,
+            Event::End(TagEnd::Strikethrough) => style.strike = false,
+            Event::Start(Tag::Link { .. }) => style.link = true,
+            Event::End(TagEnd::Link) => style.link = false,
+            Event::Start(Tag::Table(a)) => {
+                r.block(&mut row, size, indent(&lists, quote), 4., false)?;
+                table = Some(a);
+            }
+            Event::Start(Tag::TableHead) => {
+                head = true;
+                style.bold = true;
+            }
+            Event::End(TagEnd::TableCell) => cells.push(std::mem::take(&mut row)),
+            Event::End(TagEnd::TableHead) | Event::End(TagEnd::TableRow) => {
+                table_data.push((head, std::mem::take(&mut cells)));
+                head = false;
+                style.bold = false;
+            }
+            Event::End(TagEnd::Table) => {
+                r.table(&mut table_data, &table.take().context("invalid table")?)?;
+                r.y -= BASE;
+            }
+            Event::Text(t) => {
+                ensure!(
+                    t.chars().all(|c| c.is_ascii()
+                        && (c == '\n' || c == '\r' || c == '\t' || !c.is_ascii_control())),
+                    "Unicode PDF fonts are not yet available in this build"
+                );
+                push(&mut row, &t, style);
+            }
+            Event::Code(t) => push(
+                &mut row,
+                &t,
+                Style {
+                    code: true,
+                    ..style
+                },
+            ),
+            Event::SoftBreak => push(&mut row, " ", style),
+            Event::HardBreak => push(&mut row, "\n", style),
+            Event::TaskListMarker(checked) => {
+                push(&mut row, if checked { "[x] " } else { "[ ] " }, style)
+            }
+            Event::Rule => {
+                r.block(&mut row, size, indent(&lists, quote), 4., code)?;
+                r.room(8.)?;
+                r.rule(layout.m[3], r.y - 4., layout.w - layout.m[1], r.y - 4., 0.7);
+                r.y -= 8.;
+            }
+            Event::Html(h) | Event::InlineHtml(h) => {
+                if h.trim() == "<div class=\"page-break\"></div>" {
+                    r.block(&mut row, size, indent(&lists, quote), 4., code)?;
+                    if !r.ops.is_empty() {
+                        r.page()?;
+                    }
+                } else {
+                    bail!("native PDF renderer does not execute raw HTML");
+                }
+            }
+            Event::Start(Tag::Image { .. }) => bail!(
+                "Markdown image rendering requires explicit authorized image bytes; not yet supported"
+            ),
+            _ => {}
+        }
+    }
+    r.block(&mut row, size, indent(&lists, quote), 0., code)?;
+    if !r.ops.is_empty() || r.pages.is_empty() {
+        r.page()?;
+    }
+    let mut doc = Document::with_version("1.5");
+    let root = doc.new_object_id();
+    let mut fonts = Dictionary::new();
+    for (i, base) in [
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Helvetica-BoldOblique",
+        "Courier",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>*base,"Encoding"=>"WinAnsiEncoding"});
+        fonts.set(format!("F{i}"), id);
+    }
+    let resources = doc.add_object(dictionary! {"Font"=>fonts});
+    let mut pages = vec![];
+    for operations in r.pages {
+        let stream = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations }.encode()?,
+        ));
+        pages.push(Object::Reference(doc.add_object(
+            dictionary! {"Type"=>"Page","Parent"=>root,"Resources"=>resources,"Contents"=>stream},
+        )));
+    }
+    doc.objects.insert(root,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>pages.clone(),"Count"=>pages.len() as i64,"MediaBox"=>vec![0.into(),0.into(),layout.w.into(),layout.h.into()]}));
+    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>root});
+    doc.trailer.set("Root", catalog);
+    if let Some(title) = options["document_title"].as_str() {
+        ensure!(
+            title.is_ascii() && title.len() <= 1024,
+            "unsupported PDF title"
+        );
+        let info = doc.add_object(dictionary! {"Title"=>Object::string_literal(title)});
+        doc.trailer.set("Info", info);
+    }
+    doc.compress();
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 1024 * 1024,
+        "PDF output exceeds preview limit"
+    );
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn geometry_and_priority() {
+        let a = Layout::resolved(None, &Value::Null, &Value::Null).unwrap();
+        assert!((a.w - 595.28).abs() < 0.1);
+        let b = Layout::resolved(
+            Some(Layout {
+                w: 500.,
+                h: 700.,
+                m: [72.; 4],
+            }),
+            &json!({"pdf_options":{"width":"6in","margin":{"left":"1in"}}}),
+            &json!({"height":"8in"}),
+        )
+        .unwrap();
+        assert_eq!((b.w, b.h, b.m), (432., 576., [0., 0., 0., 72.]));
+        assert!(
+            Layout::resolved(
+                None,
+                &json!({"pdf_options":{"margin":{"left":"100in"}}}),
+                &Value::Null
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn rich_markdown_and_safe_declines() {
+        let data=generate("# Heading\n\n**Bold** and *italic* with `code`.\n\n| A | B |\n|---|---|\n| One | Two |",&Value::Null,None,&Value::Null).unwrap();
+        let doc = Document::load_mem(&data).unwrap();
+        let text = doc.extract_text(&[1]).unwrap();
+        for s in ["Heading", "Bold", "italic", "code", "One", "Two"] {
+            assert!(text.contains(s), "{text}");
+        }
+        for s in [
+            "<script>alert(1)</script>",
+            "![img](file:///etc/passwd)",
+            "---\ncss: remote\n---\nText",
+            "中文",
+        ] {
+            assert!(generate(s, &Value::Null, None, &Value::Null).is_err());
+        }
+    }
+}

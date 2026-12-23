@@ -13,6 +13,7 @@ pub mod oauth_issuer;
 pub mod oauth_resource;
 mod oidc_login;
 mod pdf_images;
+mod pdf_markdown;
 pub mod pdf_worker;
 pub mod process;
 pub mod relay;

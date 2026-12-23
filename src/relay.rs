@@ -1118,7 +1118,7 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "write_pdf",
-            "Generate a basic PDF or modify PDF pages with insert/delete operations, if local writes enabled",
+            "Render native Markdown PDF or modify PDF pages with insert/delete operations, if local writes enabled",
             json!({"deviceId":{"type":"string"},"path":{"type":"string"},"content":{"oneOf":[{"type":"string"},{"type":"array","maxItems":100,"items":{"oneOf":[{"type":"object","properties":{"type":{"const":"insert"},"pageIndex":{"type":"integer"},"markdown":{"type":"string"},"sourcePdfPath":{"type":"string"},"pdfOptions":{"type":"object"}},"required":["type","pageIndex"],"oneOf":[{"required":["markdown"]},{"required":["sourcePdfPath"]}]},{"type":"object","properties":{"type":{"const":"delete"},"pageIndexes":{"type":"array","items":{"type":"integer"}}},"required":["type","pageIndexes"]}]}}]},"outputPath":{"type":"string"},"options":{"type":"object"}}),
             vec!["path", "content"],
         ),

@@ -1,67 +1,11 @@
 use crate::wire::ok;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use lopdf::{
-    Document, Object, Stream,
-    content::{Content, Operation},
-    dictionary,
-};
+use lopdf::{Document, Object};
 use serde_json::{Value, json};
 use std::io::Cursor;
 const LIMIT: usize = 1024 * 1024;
 
-pub fn plain_pdf(text: &str) -> Result<Vec<u8>> {
-    ensure!(
-        text.is_ascii() && text.len() <= 100_000,
-        "PDF preview accepts ASCII text up to 100 KB; rich Markdown/CJK rendering is pending"
-    );
-    let mut doc = Document::with_version("1.5");
-    let pages_id = doc.new_object_id();
-    let font=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"});
-    let mut lines = vec![];
-    for line in text.lines() {
-        if line.is_empty() {
-            lines.push(String::new())
-        } else {
-            for b in line.as_bytes().chunks(85) {
-                lines.push(String::from_utf8(b.to_vec())?);
-            }
-        }
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    let mut children = vec![];
-    for page in lines.chunks(47) {
-        let mut ops = vec![
-            Operation::new("BT", vec![]),
-            Operation::new("Tf", vec!["F1".into(), 12.into()]),
-            Operation::new("Td", vec![50.into(), 780.into()]),
-            Operation::new("TL", vec![15.into()]),
-        ];
-        for (i, l) in page.iter().enumerate() {
-            if i > 0 {
-                ops.push(Operation::new("T*", vec![]));
-            }
-            ops.push(Operation::new(
-                "Tj",
-                vec![Object::string_literal(l.as_str())],
-            ));
-        }
-        ops.push(Operation::new("ET", vec![]));
-        let content = Content { operations: ops };
-        let stream = doc.add_object(Stream::new(dictionary! {}, content.encode()?));
-        let id=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages_id,"Contents"=>stream,"Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}});
-        children.push(Object::Reference(id));
-    }
-    doc.objects.insert(pages_id,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>children.clone(),"Count"=>children.len() as i64,"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()]}));
-    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages_id});
-    doc.trailer.set("Root", catalog);
-    doc.compress();
-    let mut bytes = vec![];
-    doc.save_to(&mut bytes)?;
-    Ok(bytes)
-}
 // Materialize inherited attributes before moving leaves. Never let an
 // imported page acquire a different destination's font, crop or rotation.
 const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
@@ -191,11 +135,14 @@ fn page_index(index: &Value, count: usize, allow_end: bool) -> Result<usize> {
 pub(crate) fn modify_pdf_local(
     bytes: &[u8],
     ops: &[Value],
+    options: &Value,
     read_source: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let mut doc = checked_pdf(bytes)?;
     ensure!(ops.len() <= 100, "too many PDF operations");
     let (root, mut kids) = flatten_pages(&mut doc)?;
+    let first = doc.get_dictionary(kids[0].as_reference()?)?;
+    let original_layout = crate::pdf_markdown::Layout::from_page(&doc, first)?;
     let mut total_input = bytes.len();
     for op in ops {
         match op["type"].as_str() {
@@ -222,7 +169,12 @@ pub(crate) fn modify_pdf_local(
                     "insert requires exactly one markdown or sourcePdfPath"
                 );
                 let imported = if let Some(md) = md {
-                    plain_pdf(md)?
+                    crate::pdf_markdown::generate(
+                        md,
+                        options,
+                        Some(original_layout),
+                        &op["pdfOptions"],
+                    )?
                 } else {
                     read_source(src.unwrap())?
                 };

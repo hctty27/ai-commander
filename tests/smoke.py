@@ -251,8 +251,17 @@ try:
     supp=call('search_remote_support',{'kind':'problem','query':'device offline'});sc=supp['structuredContent']['support_case_id'];arts=supp['structuredContent']['articles'];check('local support search works without device connection',any(x['article_id']=='device-offline' for x in arts))
     check('read independent support article',not call('read_remote_support_article',{'article_id':'device-offline','support_case_id':sc}).get('isError'))
     check('record local support outcome',not call('report_remote_support_outcome',{'support_case_id':sc,'outcome':'resolved','resolution':'Synthetic test confirmed device connectivity','attempted_article_ids':['device-offline']}).get('isError'))
-    pdftext='\n'.join(['first page']*47+['second page'])
+    pdftext='first page\n\n<div class="page-break"></div>\n\nsecond page'
     check('write basic PDF through MCP',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','content':pdftext}).get('isError'))
+    rich_md="# Heading\n\n**Bold** and *italic* with `code`.\n\n- First\n- Second\n\n| A | B |\n|---|---|\n| One | Two |"
+    check('native Markdown PDF renders formatted blocks and table',not call('write_pdf',{'deviceId':device,'path':'rich.pdf','content':rich_md,'options':{'pdf_options':{'format':'letter','landscape':True,'margin':{'top':'12mm','bottom':'14mm','left':'15mm','right':'16mm'}}}}).get('isError'))
+    rich_text=' '.join(x.get('text','') for x in call('read_file',{'deviceId':device,'path':'rich.pdf'})['content'])
+    check('Markdown text preserved without markup syntax',all(v in rich_text for v in ['Heading','Bold','italic','code','First','Second','One','Two']) and '**Bold**' not in rich_text and '| A | B |' not in rich_text)
+    if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
+        pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],'rich.pdf').write_bytes((root/'rich.pdf').read_bytes())
+    rich_before=(root/'rich.pdf').read_bytes()
+    for bad in ['<script>bad</script>','![file](file:///etc/passwd)','&copy;','中文']:
+        check('unsupported Markdown content refuses atomic rewrite',call('write_pdf',{'deviceId':device,'path':'rich.pdf','content':bad}).get('isError') is True and (root/'rich.pdf').read_bytes()==rich_before)
     pdfr=call('read_file',{'deviceId':device,'path':'preview.pdf','offset':1,'length':1});check('PDF read extracts page text',not pdfr.get('isError') and any('second page' in x.get('text','') for x in pdfr['content']))
     if positive_url_fixture:
         url_pdf=(root/'preview.pdf').read_bytes()
@@ -293,6 +302,10 @@ try:
         check(f'PDF upstream nested operation {i+1} retains text/order and metadata',pg==c['expected']['pages'] and f"({len(pg)} pages)" in sm and 'Title: Destination' in sm and 'Author: Test Author' in sm)
         if os.environ.get('AIC_PDF_REFERENCE_OUTPUT'):
             pathlib.Path(os.environ['AIC_PDF_REFERENCE_OUTPUT'],out).write_bytes((root/out).read_bytes())
+    check('insert Markdown with first-page layout and scoped override',not call('write_pdf',{'deviceId':device,'path':'nested.pdf','outputPath':'layout-insert.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'Layout marker','pdfOptions':{'height':'8in'}}],'options':{'pdf_options':{'width':'6in'}}}).get('isError'))
+    check('insert Markdown text retains original order',pdf_pages('layout-insert.pdf')[1]==['Alpha','Layout marker','Beta','Gamma'])
+    if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
+        pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],'layout-insert.pdf').write_bytes((root/'layout-insert.pdf').read_bytes())
     check('PDF separate writes leave original exact bytes',main_pdf.read_bytes()==original_pdf)
     for ops in [[{'type':'delete','pageIndexes':[0,99]}],[{'type':'delete','pageIndexes':[-4]}],[{'type':'insert','pageIndex':-4,'sourcePdfPath':'source.pdf'}],[{'type':'delete','pageIndexes':[0]},{'type':'insert','pageIndex':9,'sourcePdfPath':'source.pdf'}]]:
         check('invalid PDF operation refuses entire write',call('write_pdf',{'deviceId':device,'path':'nested.pdf','content':ops}).get('isError') is True and main_pdf.read_bytes()==original_pdf)

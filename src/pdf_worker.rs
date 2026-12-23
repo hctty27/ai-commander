@@ -15,6 +15,10 @@ pub const MODE: &str = "--internal-pdf-worker";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum Request {
+    Generate {
+        markdown: String,
+        options: Value,
+    },
     Read {
         pdf: String,
         offset: i64,
@@ -26,6 +30,7 @@ enum Request {
     Modify {
         pdf: String,
         operations: Vec<Value>,
+        options: Value,
         sources: Vec<String>,
     },
 }
@@ -90,6 +95,9 @@ fn limits() -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn execute(request: Request) -> Result<Value> {
     match request {
+        Request::Generate { markdown, options } => Ok(json!(encode(
+            &crate::pdf_markdown::generate(&markdown, &options, None, &Value::Null)?
+        )?)),
         Request::Read {
             pdf,
             offset,
@@ -102,6 +110,7 @@ fn execute(request: Request) -> Result<Value> {
         Request::Modify {
             pdf,
             operations,
+            options,
             sources,
         } => {
             ensure!(
@@ -120,7 +129,7 @@ fn execute(request: Request) -> Result<Value> {
                 );
                 decoded.push(bytes);
             }
-            let bytes = crate::documents::modify_pdf_local(&pdf, &operations, |index| {
+            let bytes = crate::documents::modify_pdf_local(&pdf, &operations, &options, |index| {
                 // The parent replaces authorized source paths with opaque indices.
                 let index = index.parse::<usize>()?;
                 decoded
@@ -363,9 +372,19 @@ pub fn metadata(bytes: &[u8]) -> Result<Value> {
     })
 }
 
+pub fn generate(markdown: &str, options: &Value) -> Result<Vec<u8>> {
+    ensure!(markdown.len() <= 100_000, "PDF markdown input limit");
+    let result = run(Request::Generate {
+        markdown: markdown.to_owned(),
+        options: options.clone(),
+    })?;
+    decode(result.as_str().context("invalid PDF worker output")?)
+}
+
 pub fn modify(
     bytes: &[u8],
     ops: &[Value],
+    options: &Value,
     read_source: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     ensure!(ops.len() <= 100, "too many PDF operations");
@@ -388,6 +407,7 @@ pub fn modify(
                 if let Some(md) = md {
                     ensure!(md.len() <= 100_000, "PDF markdown input limit");
                     item["markdown"] = json!(md);
+                    item["pdfOptions"] = op["pdfOptions"].clone();
                 } else if let Some(src) = src {
                     let data = read_source(src)?;
                     total = total
@@ -405,6 +425,7 @@ pub fn modify(
     let result = run(Request::Modify {
         pdf: encode(bytes)?,
         operations,
+        options: options.clone(),
         sources,
     })?;
     let bytes = decode(result.as_str().context("invalid PDF worker output")?)?;

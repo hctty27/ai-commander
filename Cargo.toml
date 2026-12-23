@@ -20,6 +20,7 @@ rand = "0.8"
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 globset = "0.4"
+pulldown-cmark = { version = "=0.13.4", default-features = false }
 lopdf = { version = "0.38", default-features = false }
 flate2 = "1"
 image = { version = "=0.25.9", default-features = false, features = ["jpeg"] }

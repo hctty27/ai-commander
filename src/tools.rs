@@ -215,14 +215,17 @@ impl Executor {
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
                 let content = parsed.as_ref().unwrap_or(&a["content"]);
                 let bytes = if let Some(text) = content.as_str() {
-                    documents::plain_pdf(text)?
+                    crate::pdf_worker::generate(text, &a["options"])?
                 } else {
                     let ops = content
                         .as_array()
                         .context("PDF content must be string or operations")?;
-                    crate::pdf_worker::modify(&self.raw_bytes(path)?, ops, |source| {
-                        self.raw_bytes(source)
-                    })?
+                    crate::pdf_worker::modify(
+                        &self.raw_bytes(path)?,
+                        ops,
+                        &a["options"],
+                        |source| self.raw_bytes(source),
+                    )?
                 };
                 self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
                 Ok(format!("Successfully wrote PDF to {output}"))
@@ -255,7 +258,7 @@ impl Executor {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                         Err(e) => return Err(e.into()),
                     };
-                    let bytes = documents::plain_pdf(content)?;
+                    let bytes = crate::pdf_worker::generate(content, &Value::Null)?;
                     self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
                     return Ok(format!("Successfully wrote to {path}"));
                 }
@@ -386,7 +389,7 @@ impl Executor {
                     let out = a["options"]["outputPath"].as_str().unwrap_or(path);
                     return self.write_tool(
                         "write_pdf",
-                        &json!({"path":path,"outputPath":out,"content":a["content"]}),
+                        &json!({"path":path,"outputPath":out,"content":a["content"],"options":a["options"]}),
                     );
                 }
                 if ext == "xlsx" {

@@ -299,6 +299,11 @@ async fn main() -> Result<()> {
         "legacy PDF worker read after page edit",
         pdf["content"][1]["text"] == "<!-- Page: 2 -->\ninserted PDF",
     )?;
+    check(
+        "legacy native Markdown PDF layout",
+        h.call("write_pdf",json!({"deviceId":device,"path":"legacy-md.pdf","content":"# Heading\n\n**Bold** and *italic*.\n\n| A | B |\n|---|---|\n| One | Two |","options":{"pdf_options":{"format":"letter","landscape":true}}})).await?["isError"] != true
+        && h.call("read_file",json!({"deviceId":device,"path":"legacy-md.pdf"})).await?["content"][1]["text"].as_str().is_some_and(|s| ["Heading","Bold","italic","One","Two"].iter().all(|v| s.contains(v))),
+    )?;
     // Frozen synthetic original PDF image fixture, first page only.
     use base64::{Engine, engine::general_purpose::STANDARD};
     let reference: Value = serde_json::from_str(include_str!("../tests/pdf_images_fixture.json"))?;
