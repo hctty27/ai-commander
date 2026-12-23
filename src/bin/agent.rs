@@ -31,7 +31,14 @@ async fn main() -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "run test agent as a dedicated non-root user"
     );
-    let root = Executor::new(Path::new(args.get(2).context("missing test root")?))?;
+    let root = Executor::new(Path::new(args.get(2).context("missing test root")?))?
+        .with_write(args.iter().skip(4).any(|s| s == "--allow-write"));
+    let commands = args
+        .windows(2)
+        .filter(|a| a[0] == "--allow-command")
+        .map(|a| a[1].clone())
+        .collect();
+    let root = root.with_commands(commands);
     let name = args.get(3).context("missing device name")?;
     let http = reqwest::Client::builder()
         .no_proxy()
@@ -86,7 +93,7 @@ async fn main() -> Result<()> {
         serde_json::from_str::<Value>(&ready)?["status"] == "ready",
         "relay did not confirm device"
     );
-    println!("Device ready (read-only test agent)");
+    println!("Device ready (isolated test agent)");
     while let Some(m) = socket.next().await {
         match m? {
             Message::Text(t) => {

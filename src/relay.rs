@@ -1,5 +1,7 @@
+use crate::search::SEARCH_TOOLS;
 use crate::{
-    tools::READ_ONLY,
+    process::PROCESS_TOOLS,
+    tools::ALL_LOCAL,
     wire::{Job, Reply, challenge, digest, fail, ok, secret},
 };
 use anyhow::{Result, ensure};
@@ -170,8 +172,11 @@ impl Relay {
         json!(i.devices.iter().filter(|(_,d)|!d.revoked).map(|(id,d)|json!({"id":id,"device_name":d.name,"status":if d.conn.is_some(){"online"}else{"offline"}})).collect::<Vec<_>>())
     }
     async fn dispatch(&self, device: Uuid, tool: String, args: Value) -> Value {
-        if !READ_ONLY.contains(&tool.as_str()) {
-            return fail("tool not enabled in isolated read-only preview");
+        if !ALL_LOCAL.contains(&tool.as_str())
+            && !PROCESS_TOOLS.contains(&tool.as_str())
+            && !SEARCH_TOOLS.contains(&tool.as_str())
+        {
+            return fail("tool not enabled in isolated preview");
         }
         let conn = {
             let mut i = self.inner.lock().unwrap();
@@ -412,7 +417,7 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket) {
           _=revoke_rx.changed()=>break,
           _=heartbeat.tick()=>{if last_heard.elapsed()>Duration::from_secs(20)||socket.send(Message::Ping(vec![1].into())).await.is_err(){break;}},
           frame=socket.next()=>{match frame{Some(Ok(Message::Pong(_)))=>last_heard=Instant::now(),Some(Ok(Message::Ping(p)))=>{last_heard=Instant::now();if socket.send(Message::Pong(p)).await.is_err(){break}},Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>break}},
-          msg=rx.recv()=>{let Some(dispatch)=msg else{break};let expected=dispatch.job.id;let result=tokio::select!{_ = revoke_rx.changed()=>None,r=tokio::time::timeout(Duration::from_secs(8),exchange(&mut socket,dispatch.job))=>r.ok().and_then(Result::ok)};match result{Some(r)if r.id==expected=>{last_heard=Instant::now();let _=dispatch.reply.send(r.result);},_=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}}}
+          msg=rx.recv()=>{let Some(dispatch)=msg else{break};if dispatch.reply.is_closed(){continue;} let expected=dispatch.job.id;let result=tokio::select!{_ = revoke_rx.changed()=>None,r=tokio::time::timeout(Duration::from_secs(8),exchange(&mut socket,dispatch.job))=>r.ok().and_then(Result::ok)};match result{Some(r)if r.id==expected=>{last_heard=Instant::now();let _=dispatch.reply.send(r.result);},_=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}}}
         }
     }
     let _ = socket.close().await;
@@ -469,7 +474,131 @@ fn list_tools() -> Vec<Tool> {
     list["depth"] = json!({"type":"integer","minimum":1});
     let mut multi = device_props();
     multi["paths"] = json!({"type":"array","items":{"type":"string"}});
+    let mut write = path_props();
+    write["content"] = json!({"type":"string"});
+    write["mode"] = json!({"type":"string","enum":["rewrite","append"]});
+    let mut edit = device_props();
+    edit["file_path"] = json!({"type":"string"});
+    edit["old_string"] = json!({"type":"string"});
+    edit["new_string"] = json!({"type":"string"});
+    edit["expected_replacements"] = json!({"type":"integer","minimum":1});
+    let mut mv = device_props();
+    mv["source"] = json!({"type":"string"});
+    mv["destination"] = json!({"type":"string"});
+    let mut start = device_props();
+    start["command"] = json!({"type":"string"});
+    start["timeout_ms"] = json!({"type":"integer","minimum":0});
+    start["shell"] = json!({"type":"string"});
+    let mut proc = device_props();
+    proc["pid"] = json!({"type":"integer","minimum":1});
+    let mut output = proc.clone();
+    output["offset"] = json!({"type":"integer"});
+    output["length"] = json!({"type":"integer"});
+    output["timeout_ms"] = json!({"type":"integer"});
+    let mut interact = proc.clone();
+    interact["input"] = json!({"type":"string"});
+    interact["timeout_ms"] = json!({"type":"integer"});
+    let mut search = path_props();
+    search["pattern"] = json!({"type":"string"});
+    search["searchType"] = json!({"type":"string","enum":["files","content"]});
+    for k in ["filePattern"] {
+        search[k] = json!({"type":"string"});
+    }
+    for k in [
+        "ignoreCase",
+        "includeHidden",
+        "literalSearch",
+        "earlyTermination",
+    ] {
+        search[k] = json!({"type":"boolean"});
+    }
+    for k in ["maxResults", "contextLines", "timeout_ms"] {
+        search[k] = json!({"type":"integer","minimum":0});
+    }
+    let mut session = device_props();
+    session["sessionId"] = json!({"type":"string"});
+    let mut page = session.clone();
+    page["offset"] = json!({"type":"integer"});
+    page["length"] = json!({"type":"integer","minimum":1});
     vec![
+        tool(
+            "start_search",
+            "Start bounded filename or text content search",
+            search,
+            vec!["deviceId", "path", "pattern"],
+        ),
+        tool(
+            "get_more_search_results",
+            "Read search result page",
+            page,
+            vec!["deviceId", "sessionId"],
+        ),
+        tool(
+            "stop_search",
+            "Stop search session",
+            session,
+            vec!["deviceId", "sessionId"],
+        ),
+        tool(
+            "list_searches",
+            "List agent search sessions",
+            device_props(),
+            vec!["deviceId"],
+        ),
+        tool(
+            "start_process",
+            "Start a locally preapproved command",
+            start,
+            vec!["deviceId", "command", "timeout_ms"],
+        ),
+        tool(
+            "read_process_output",
+            "Read owned session output",
+            output,
+            vec!["deviceId", "pid"],
+        ),
+        tool(
+            "interact_with_process",
+            "Send input to owned session",
+            interact,
+            vec!["deviceId", "pid", "input"],
+        ),
+        tool(
+            "force_terminate",
+            "Terminate an owned session",
+            proc,
+            vec!["deviceId", "pid"],
+        ),
+        tool(
+            "list_sessions",
+            "List agent process sessions",
+            device_props(),
+            vec!["deviceId"],
+        ),
+        tool(
+            "write_file",
+            "Write or append UTF-8 file if locally enabled",
+            write,
+            vec!["deviceId", "path", "content"],
+        ),
+        tool(
+            "edit_block",
+            "Exact text replacement if locally enabled",
+            edit,
+            vec!["deviceId", "file_path", "old_string", "new_string"],
+        ),
+        tool(
+            "create_directory",
+            "Create an authorized directory if locally enabled",
+            path_props(),
+            vec!["deviceId", "path"],
+        ),
+        tool(
+            "move_file",
+            "Move or rename an authorized file if locally enabled",
+            mv,
+            vec!["deviceId", "source", "destination"],
+        ),
         tool("list_devices", "List paired devices", json!({}), vec![]),
         tool(
             "who_am_i",
@@ -539,7 +668,10 @@ impl ServerHandler for Mcp {
             "list_devices" => ok(self.0.list().to_string()),
             "who_am_i" => ok("local test owner"),
             "list_remote_tool_calls" => ok(json!(self.0.inner.lock().unwrap().audit).to_string()),
-            name if READ_ONLY.contains(&name) => {
+            name if ALL_LOCAL.contains(&name)
+                || PROCESS_TOOLS.contains(&name)
+                || SEARCH_TOOLS.contains(&name) =>
+            {
                 let id = a["deviceId"].as_str().and_then(|s| s.parse::<Uuid>().ok());
                 if let Some(id) = id {
                     a.as_object_mut().unwrap().remove("deviceId");

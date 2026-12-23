@@ -17,20 +17,20 @@ Statuses are not a release claim. `preview` means only the explicitly implemente
 | get_file_info | preview | Size, timestamps, type and format-specific details |
 | list_remote_tool_calls | preview | Own-device tool history and status; read-only audit excerpts |
 | get_tool_result | pending | Result retrieval, ownership and expiry |
-| start_search | pending | Filename/content async searches |
-| get_more_search_results | pending | Paged/session search results |
-| stop_search | pending | Cancellation |
-| list_searches | pending | Active search sessions |
-| write_file | pending | Rewrite/append, file formats, limits and permission |
+| start_search | preview | Filename/content async searches |
+| get_more_search_results | preview | Paged/session search results |
+| stop_search | preview | Cancellation |
+| list_searches | preview | Active search sessions |
+| write_file | preview | Rewrite/append, file formats, limits and permission |
 | write_pdf | pending | Markdown / page operations |
-| edit_block | pending | Exact targeted edit, replacements/range, structured formats |
-| move_file | pending | Move or rename |
-| create_directory | pending | Authorized directory creation |
-| start_process | pending | Shell session, timeout, original local review/blocklist |
-| read_process_output | pending | Pid, output offset/tail, length, timeout |
-| interact_with_process | pending | Input, prompt detection, timeout |
-| list_sessions | pending | Running session list |
-| force_terminate | pending | Terminate owned process session |
+| edit_block | preview | Exact targeted edit, replacements/range, structured formats |
+| move_file | preview | Move or rename |
+| create_directory | preview | Authorized directory creation |
+| start_process | preview | Shell session, timeout, original local review/blocklist |
+| read_process_output | preview | Pid, output offset/tail, length, timeout |
+| interact_with_process | preview | Input, prompt detection, timeout |
+| list_sessions | preview | Running session list |
+| force_terminate | preview | Terminate owned process session |
 | list_processes | pending | System process metadata |
 | kill_process | pending | Scope and validate PID, protect agent |
 | review_device_call | pending | Original local review / one-time approvals; no server bypass |
@@ -63,4 +63,6 @@ A separate agent process with a synthetic fixture pairs using PKCE, authenticate
 
 ## Milestone 2026-12-23
 
-Local isolated smoke test passed 20 assertions through actual separate relay and agent processes (Rust 1.91.1, Debian 13 modern kernel). Authenticated official Rust SDK MCP round-trip read of a fixture, negative-offset tail, unauthorized owner / token scope, wrong verifier, one-time code replay, traversal and external symlink denial, offline-device denial, revocation and transport close, and secret-free audit. No hosted ChatGPT OAuth or CentOS 7 VM test yet; no production deployment.
+Initial local isolated smoke test passed 20 assertions through actual separate relay and agent processes (Rust 1.91.1, Debian 13 modern kernel). Authenticated official Rust SDK MCP round-trip read of a fixture, negative-offset tail, unauthorized owner / token scope, wrong verifier, one-time code replay, traversal and external symlink denial, offline-device denial, revocation and transport close, and secret-free audit. No hosted ChatGPT OAuth or CentOS 7 VM test yet; no production deployment.
+
+Second milestone: 39 end-to-end checks plus 1 Rust unit test passed. 21 tool names now have a local preview implementation. Text rewrite/append/exact edit/create/move work only after local opt-in; rich file formats, preservation semantics, original process review policy and full system process control remain pending. Process preview only executes exact locally preauthorized commands, and handles owned sessions; search supports bounded async filename/content matching, glob filters, paging and cancellation, not yet all original ripgrep/rich-document behaviors. No external listener, hosted OAuth, production persistence, UI, real old-kernel certification or deployment.

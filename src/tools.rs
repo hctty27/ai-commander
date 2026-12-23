@@ -1,9 +1,14 @@
+use crate::process::{PROCESS_TOOLS, Processes};
+use crate::search::{SEARCH_TOOLS, Searches};
 use crate::wire::{fail, ok};
 use anyhow::{Context, Result, bail, ensure};
-use cap_std::{ambient_authority, fs::Dir};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
 use serde_json::{Value, json};
 use std::{
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -15,9 +20,24 @@ pub const READ_ONLY: &[&str] = &[
     "get_file_info",
     "get_config",
 ];
+pub const WRITE_TOOLS: &[&str] = &["write_file", "edit_block", "create_directory", "move_file"];
+pub const ALL_LOCAL: &[&str] = &[
+    "read_file",
+    "read_multiple_files",
+    "list_directory",
+    "get_file_info",
+    "get_config",
+    "write_file",
+    "edit_block",
+    "create_directory",
+    "move_file",
+];
 pub struct Executor {
     root: PathBuf,
     dir: Dir,
+    allow_write: bool,
+    processes: Processes,
+    searches: Searches,
 }
 impl Executor {
     pub fn new(root: &Path) -> Result<Self> {
@@ -27,7 +47,21 @@ impl Executor {
             "preview requires a dedicated directory"
         );
         let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
-        Ok(Self { root, dir })
+        Ok(Self {
+            processes: Processes::new(root.clone()),
+            searches: Searches::new(),
+            root,
+            dir,
+            allow_write: false,
+        })
+    }
+    pub fn with_commands(mut self, commands: Vec<String>) -> Self {
+        self.processes.set_allowed(commands);
+        self
+    }
+    pub fn with_write(mut self, enabled: bool) -> Self {
+        self.allow_write = enabled;
+        self
     }
     fn relative(&self, p: &str) -> Result<PathBuf> {
         let p = Path::new(p);
@@ -51,18 +85,7 @@ impl Executor {
         })
     }
     fn read(&self, path: &str, offset: i64, length: u64) -> Result<String> {
-        let p = self.relative(path)?;
-        let meta = self.dir.metadata(&p)?;
-        ensure!(
-            meta.is_file() && meta.len() <= MAX_BYTES,
-            "requires a regular text file at most 1 MiB"
-        );
-        let file = self.dir.open(&p)?;
-        ensure!(file.metadata()?.is_file(), "not a regular file");
-        let mut buf = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut buf)?;
-        ensure!(buf.len() as u64 <= MAX_BYTES, "file too large");
-        let text = String::from_utf8(buf).context("preview supports UTF-8 text only")?;
+        let text = self.raw_text(path)?;
         let lines: Vec<_> = text.lines().collect();
         let start = if offset < 0 {
             lines
@@ -77,6 +100,139 @@ impl Executor {
             (start + length.min(10000) as usize).min(lines.len())
         };
         Ok(lines[start..end].join("\n"))
+    }
+    fn raw_text(&self, path: &str) -> Result<String> {
+        let p = self.relative(path)?;
+        let meta = self.dir.metadata(&p)?;
+        ensure!(
+            meta.is_file() && meta.len() <= MAX_BYTES,
+            "requires a regular text file at most 1 MiB"
+        );
+        let file = self.dir.open(&p)?;
+        ensure!(file.metadata()?.is_file(), "not a regular file");
+        let mut buf = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut buf)?;
+        ensure!(buf.len() as u64 <= MAX_BYTES, "file too large");
+        String::from_utf8(buf).context("preview supports UTF-8 text only")
+    }
+    fn replace(&self, path: &Path, content: &str) -> Result<()> {
+        ensure!(
+            content.len() as u64 <= MAX_BYTES,
+            "file exceeds 1 MiB preview limit"
+        );
+        ensure!(path.file_name().is_some(), "path must identify a file");
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let tmp = parent.join(format!(".ai-commander-{}.tmp", uuid::Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = self.dir.open_with(&tmp, &opts)?;
+        let result = (|| -> Result<()> {
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            self.dir.rename(&tmp, &self.dir, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.dir.remove_file(&tmp);
+        }
+        result
+    }
+    fn write_tool(&self, name: &str, a: &Value) -> Result<String> {
+        ensure!(
+            self.allow_write,
+            "file modification not enabled on this device"
+        );
+        match name {
+            "write_file" => {
+                let path = a["path"].as_str().context("missing path")?;
+                let p = self.relative(path)?;
+                let content = a["content"].as_str().context("missing content")?;
+                let mode = a["mode"].as_str().unwrap_or("rewrite");
+                let text = match mode {
+                    "rewrite" => {
+                        if let Ok(m) = self.dir.symlink_metadata(&p) {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not a regular file"
+                            );
+                        }
+                        content.to_owned()
+                    }
+                    "append" => match self.dir.symlink_metadata(&p) {
+                        Ok(m) => {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not a regular file"
+                            );
+                            let mut text = self.raw_text(path)?;
+                            text.push_str(content);
+                            text
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => content.to_owned(),
+                        Err(e) => return Err(e.into()),
+                    },
+                    _ => bail!("invalid write mode"),
+                };
+                self.replace(&p, &text)?;
+                Ok(format!("Successfully wrote to {path}"))
+            }
+            "create_directory" => {
+                let path = a["path"].as_str().context("missing path")?;
+                let p = self.relative(path)?;
+                self.dir.create_dir_all(p)?;
+                Ok(format!("Successfully created directory: {path}"))
+            }
+            "move_file" => {
+                let from = a["source"].as_str().context("missing source")?;
+                let to = a["destination"].as_str().context("missing destination")?;
+                let f = self.relative(from)?;
+                let t = self.relative(to)?;
+                ensure!(
+                    f.file_name().is_some() && t.file_name().is_some(),
+                    "cannot move root"
+                );
+                match self.dir.symlink_metadata(&t) {
+                    Ok(_) => bail!("destination exists; preview does not overwrite"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                self.dir.rename(f, &self.dir, t)?;
+                Ok(format!("Successfully moved {from} to {to}"))
+            }
+            "edit_block" => {
+                let path = a["file_path"].as_str().context("missing file_path")?;
+                let p = self.relative(path)?;
+                let m = self.dir.symlink_metadata(&p)?;
+                ensure!(
+                    m.is_file() && !m.file_type().is_symlink(),
+                    "not a regular file"
+                );
+                let old = a["old_string"]
+                    .as_str()
+                    .context("missing old_string; structured range not yet ported")?;
+                let new = a["new_string"].as_str().context("missing new_string")?;
+                ensure!(!old.is_empty(), "old_string must not be empty");
+                let text = self.raw_text(path)?;
+                let n = text.matches(old).count();
+                let expect = a["expected_replacements"].as_u64().unwrap_or(1);
+                ensure!(
+                    expect > 0 && n as u64 == expect,
+                    "expected {expect} exact replacements; found {n}; no changes made"
+                );
+                self.replace(&p, &text.replace(old, new))?;
+                Ok(format!("Successfully applied {n} edit(s) to {path}"))
+            }
+            _ => bail!("unsupported write tool"),
+        }
     }
     fn walk(&self, base: &Path, p: &Path, depth: u64, out: &mut Vec<String>) -> Result<()> {
         for e in self.dir.read_dir(p)? {
@@ -105,14 +261,35 @@ impl Executor {
         Ok(())
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
+        if SEARCH_TOOLS.contains(&name) {
+            let path = if name == "start_search" {
+                match a["path"]
+                    .as_str()
+                    .context("missing path")
+                    .and_then(|p| self.relative(p))
+                {
+                    Ok(p) => Some(p),
+                    Err(e) => return fail(e.to_string()),
+                }
+            } else {
+                None
+            };
+            return self.searches.invoke(name, a, &self.dir, path);
+        }
         match self.execute(name, a) {
             Ok(v) => ok(v),
             Err(e) => fail(format!("{e:#}")),
         }
     }
     fn execute(&self, name: &str, a: &Value) -> Result<String> {
+        if PROCESS_TOOLS.contains(&name) {
+            return self.processes.invoke(name, a);
+        }
+        if WRITE_TOOLS.contains(&name) {
+            return self.write_tool(name, a);
+        }
         if name == "get_config" {
-            return Ok(json!({"allowedDirectories":[self.root],"blockedCommands":["ALL in isolated preview"],"fileReadLineLimit":1000}).to_string());
+            return Ok(json!({"allowedDirectories":[self.root],"blockedCommands":["ALL in isolated preview"],"fileReadLineLimit":1000,"fileWriteEnabled":self.allow_write,"processAllowlistEnabled":self.processes.is_allowed()}).to_string());
         }
         if name == "read_multiple_files" {
             let paths = a["paths"].as_array().context("paths must be an array")?;
@@ -162,5 +339,23 @@ impl Executor {
             }
             _ => bail!("tool not implemented in read-only preview"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_device_read_only() {
+        let root = std::env::temp_dir().join(format!("aic-readonly-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let ex = Executor::new(&root).unwrap();
+        assert_eq!(
+            ex.invoke("write_file", &json!({"path":"test.txt","content":"bad"}))["isError"],
+            true
+        );
+        assert!(!root.join("test.txt").exists());
+        drop(ex);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
