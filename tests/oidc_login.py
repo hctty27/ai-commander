@@ -1,4 +1,5 @@
 """Synthetic OIDC provider with real RSA signatures; Rust RP + issuer + relay."""
+from mcp_result import completed
 import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from tls_fixture import ca,leaf
 
@@ -205,6 +206,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         def call(name,args,id=3):
             return req(resource,obj={'jsonrpc':'2.0','id':id,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         st,b,h=call('read_file',{'deviceId':d['id'],'path':'fixture.txt'})
+        st,b,h=completed((st,b,h),lambda cid:call('get_tool_result',{'call_id':cid},id=4))
         check('single-origin OAuth token reads actual paired device file',st==200 and b['result']['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nsingle origin fixture')
         st,b,h=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':d['id'],'path':'reviewed.txt','content':'approved once'},'client_error':'blocked in fixture','summary':'write test fixture'})
         review=b['result']['structuredContent']['review_id']

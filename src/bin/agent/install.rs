@@ -17,7 +17,7 @@ const CONFIG: &str = "launch.json";
 const STATE: &str = "state";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-command EXACT_COMMAND]... [--reinstall]\n  installed-agent remote [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Preview accepts loopback only.";
+pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--reinstall]\n  installed-agent remote [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +28,8 @@ struct Launch {
     name: String,
     sha256: String,
     allow_write: bool,
+    #[serde(default)]
+    allow_remote_https: bool,
     commands: Vec<String>,
 }
 pub struct Remote {
@@ -145,7 +147,7 @@ fn validate_config(config: &Launch, prefix: &Path) -> Result<()> {
         "unsupported launch configuration version"
     );
     ensure!(
-        validate_relay(&config.relay)?.as_str() == config.relay,
+        validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
         "relay must use canonical URL"
     );
     ensure!(
@@ -170,6 +172,9 @@ impl Launch {
         ];
         if self.allow_write {
             flags.push("--allow-write".into());
+        }
+        if self.allow_remote_https {
+            flags.push("--allow-remote-https".into());
         }
         for command in &self.commands {
             flags.push("--allow-command".into());
@@ -261,7 +266,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
-            "--allow-write" => local.push(flag.clone()),
+            "--allow-write" | "--allow-remote-https" => local.push(flag.clone()),
             "--allow-command" => {
                 local.push(flag.clone());
                 local.push(iter.next().context("missing exact command")?.clone());
@@ -292,11 +297,13 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     let opts = LocalOptions::parse(&local)?;
     let cfg = Launch {
         version: 1,
-        relay: validate_relay(&relay.context("missing --relay")?)?.to_string(),
+        relay: validate_relay(&relay.context("missing --relay")?, opts.allow_remote_https)?
+            .to_string(),
         root: canonical_root(Path::new(&root.context("missing --root")?))?,
         name: name.context("missing --name")?,
         sha256: validate_digest(&sha.context("missing --sha256")?)?,
         allow_write: opts.allow_write,
+        allow_remote_https: opts.allow_remote_https,
         commands: opts.commands,
     };
     validate_config(&cfg, &prefix)?;

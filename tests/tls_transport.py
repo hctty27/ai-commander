@@ -135,6 +135,39 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
         agent=launch('agent',args,agent_env,'Device ready')
         check('trusted WSS reconnect preserves existing device identity',next(x for x in req(base+'/devices',context=context)[1] if x['id']==d['id'])['status']=='online')
         check('encrypted file read works after service and agent reconnect',read_encrypted_once(d['id'])['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nencrypted Rust agent fixture')
+        # A named HTTPS origin is separately authorized locally. The fixture
+        # uses DNS:localhost and binds only to 127.0.0.1.
+        agent.terminate();agent.wait(timeout=5);server.terminate();server.wait(timeout=5)
+        named='https://localhost:'+addr.split(':')[-1]
+        server=launch('server',[addr,str(db)],bad_env,'HTTPS/WSS')
+        check('named HTTPS fixture certificate validates DNS SAN',req(named+'/',context=context)[0]==200)
+        nstate=root/'named-state'
+        narg=[named,str(files),'named-agent','--state-dir',str(nstate)]
+        def reject(args,expected,extra_env={}):
+            r=subprocess.run([str(BIN/'agent'),*args],env={**os.environ,**agent_env,**extra_env},capture_output=True,timeout=10)
+            return r.returncode!=0 and b'Pairing code' not in r.stdout and expected in r.stderr
+        check('named HTTPS refused without explicit local opt-in',reject(narg,b'--allow-remote-https') and not nstate.exists())
+        check('command value cannot grant remote opt-in',reject(narg+['--allow-command','--allow-remote-https'],b'--allow-remote-https') and not nstate.exists())
+        check('named HTTP refused even with explicit opt-in',reject(['http://'+named.removeprefix('https://'),*narg[1:],'--allow-remote-https'],b'HTTPS') and not nstate.exists())
+        for variant in [named+'/../',named+'?x=1',named+'#x',named.replace('localhost','LOCALHOST'),named.replace('localhost','user@localhost'),named.replace('localhost','192.0.2.1')]:
+            check('noncanonical or unsafe named origin refused: '+variant,reject([variant,*narg[1:],'--allow-remote-https'],b'relay') and not nstate.exists())
+        check('credential cannot cross from literal IP to named origin',reject([named,*args[1:],'--allow-remote-https'],b'credential bound to another relay'))
+        narg.append('--allow-remote-https')
+        check('named origin refuses wrong CA before pairing',reject(narg,b'request',{'AIC_TLS_CA':str(wrong_ca)}))
+        agent=launch('agent',narg,agent_env,'Pairing code:')
+        pair=re.search(r'Pairing code: ([A-Z0-9]+)',agent.first_line).group(1)
+        assert req(named+'/device/approve',obj={'user_code':pair},context=context)[0]==200
+        assert 'Device ready' in agent.stdout.readline()
+        nd=next(x for x in req(named+'/devices',context=context)[1] if x['device_name']=='named-agent')
+        check('locally opted-in named HTTPS pairs and becomes online over WSS',nd['status']=='online')
+        agent.terminate();agent.wait(timeout=5);server.terminate();server.wait(timeout=5)
+        server=launch('server',[addr,str(db)],env,'HTTPS/WSS')
+        r=subprocess.run([str(BIN/'agent'),*narg],env={**os.environ,**agent_env},capture_output=True,timeout=10)
+        check('named saved credential WSS rejects IP-only SAN',r.returncode!=0 and b'Device ready' not in r.stdout and b'Pairing code' not in r.stdout)
+        server.terminate();server.wait(timeout=5)
+        server=launch('server',[addr,str(db)],bad_env,'HTTPS/WSS')
+        agent=launch('agent',narg,agent_env,'Device ready')
+        check('named HTTPS reconnect keeps device identity',any(x['id']==nd['id'] and x['status']=='online' for x in req(named+'/devices',context=context)[1]))
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)

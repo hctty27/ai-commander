@@ -98,6 +98,8 @@ with tempfile.TemporaryDirectory(prefix='aic-install-') as td:
         check('exact binary installed with private directory and modes',sha(installed)==digest and prefix.stat().st_mode&0o777==0o700 and installed.stat().st_mode&0o777==0o700 and (prefix/'launch.json').stat().st_mode&0o777==0o600 and state.stat().st_mode&0o777==0o700)
         config=json.loads((prefix/'launch.json').read_text())
         check('exact command argument is not interpreted as permission',config['commands']==[command,'--allow-write'] and config['allow_write'] is False)
+        check('local install defaults remote HTTPS opt-in off',config['allow_remote_https'] is False)
+        legacy=config.copy();legacy.pop('allow_remote_https');(prefix/'launch.json').write_text(json.dumps(legacy))
         r=run(installed,'service')
         check('unsafe systemd executable path refuses unit but leaves foreground installation intact',r.returncode!=0 and 'service-safe prefix' in r.stderr and installed.exists())
         service_prefix=lab/'service safe'
@@ -106,6 +108,15 @@ with tempfile.TemporaryDirectory(prefix='aic-install-') as td:
         r=run(service_prefix/'agent','service')
         check('systemd unit text quotes executable path and does not auto restart revoked process',r.returncode==0 and ('ExecStart="'+str(service_prefix/'agent')+'" remote --prefix "'+str(service_prefix)+'"') in r.stdout and 'Restart=no' in r.stdout and 'NoNewPrivileges=true' in r.stdout and 'KillMode=control-group' in r.stdout)
         check('service-safe fixture can be removed locally',run(service_prefix/'agent','uninstall').returncode==0)
+        named_prefix=lab/'named-prefix'
+        named_args=install_args(named_prefix)
+        named_args[named_args.index('--relay')+1]='https://localhost:8443'
+        r=run(SOURCE,*named_args)
+        check('named installer refuses before creation without opt-in',r.returncode!=0 and not named_prefix.exists())
+        r=run(SOURCE,*named_args,'--allow-remote-https')
+        named_cfg=json.loads((named_prefix/'launch.json').read_text())
+        check('named installer persists explicitly opted-in HTTPS origin without pairing',r.returncode==0 and named_cfg['allow_remote_https'] is True and named_cfg['relay']=='https://localhost:8443/' and not (named_prefix/'state'/'credential.json').exists())
+        check('named HTTPS installation can be removed without network',run(named_prefix/'agent','uninstall').returncode==0)
         r=run(SOURCE,'remote','--prefix',str(prefix))
         check('remote requires actual installed executable inode',r.returncode!=0 and 'installed executable' in r.stderr and not (state/'credential.json').exists())
         launch=prefix/'launch.json';launch.chmod(0o644)

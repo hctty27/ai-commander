@@ -1,4 +1,5 @@
 """Actual Rust issuer + relay + agent; all identities and files synthetic."""
+from mcp_result import completed
 import base64,hashlib,json,os,pathlib,re,secrets,socket,sqlite3,subprocess,tempfile,time,urllib.error,urllib.parse,urllib.request
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
@@ -124,6 +125,7 @@ try:
         line=agent.stdout.readline();assert 'Device ready' in line,line
         d=next(d for d in req(relay+'/devices',auth='Bearer '+admin)[1] if d['device_name']=='issuer-agent')
         st,b,_=mcp(access,'tools/call',params={'name':'read_file','arguments':{'deviceId':d['id'],'path':'fixture.txt'}})
+        st,b,_=completed((st,b,_),lambda cid:mcp(access,'tools/call',id=5,params={'name':'get_tool_result','arguments':{'call_id':cid}}))
         check('end-to-end issued token reads file through real paired Rust agent',st==200 and b['result']['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nindependent authorization fixture')
         check('access token denied dashboard owner endpoint',req(relay+'/devices',auth='Bearer '+access)[0]==401)
         check('refresh cannot expand scope',refresh(rt,scope='mcp:admin')[0]==400)

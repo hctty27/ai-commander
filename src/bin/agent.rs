@@ -23,12 +23,13 @@ use tokio_tungstenite::{
         protocol::{WebSocketConfig, frame::CloseFrame},
     },
 };
-const USAGE: &str = "Usage: agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME [--state-dir PRIVATE_DIR] [--allow-write] [--allow-command EXACT_COMMAND]...
+const USAGE: &str = "Usage: agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME [--state-dir PRIVATE_DIR] [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]...
 Defaults to read-only and no commands; state must be outside the authorized root.";
 #[derive(Debug, Default)]
 struct LocalOptions {
     state: Option<PathBuf>,
     allow_write: bool,
+    allow_remote_https: bool,
     commands: Vec<String>,
 }
 impl LocalOptions {
@@ -40,6 +41,13 @@ impl LocalOptions {
                 "--allow-write" => {
                     ensure!(!options.allow_write, "duplicate --allow-write");
                     options.allow_write = true;
+                }
+                "--allow-remote-https" => {
+                    ensure!(
+                        !options.allow_remote_https,
+                        "duplicate --allow-remote-https"
+                    );
+                    options.allow_remote_https = true;
                 }
                 "--allow-command" => {
                     let value = args
@@ -93,18 +101,40 @@ fn main() -> Result<()> {
         _ => run(args, None),
     }
 }
-fn validate_relay(raw: &str) -> Result<Url> {
+fn validate_relay(raw: &str, allow_remote_https: bool) -> Result<Url> {
     let base = Url::parse(raw)?;
     ensure!(
         matches!(base.scheme(), "http" | "https")
-            && matches!(base.host_str(), Some("127.0.0.1" | "[::1]"))
             && base.username().is_empty()
             && base.password().is_none()
             && base.query().is_none()
             && base.fragment().is_none()
             && base.path() == "/",
-        "isolated preview accepts loopback only"
+        "relay must be an HTTP(S) origin without credentials, path, query or fragment"
     );
+    ensure!(
+        raw == base.as_str() || raw == base.as_str().trim_end_matches('/'),
+        "relay requires an exact canonical HTTP(S) origin"
+    );
+    if !matches!(base.host_str(), Some("127.0.0.1" | "[::1]")) {
+        ensure!(
+            allow_remote_https && base.scheme() == "https",
+            "non-loopback relay requires explicit --allow-remote-https and HTTPS"
+        );
+        let host = base.host_str().context("missing relay hostname")?;
+        ensure!(
+            host.len() <= 253
+                && host.parse::<std::net::IpAddr>().is_err()
+                && host.split('.').all(|label| !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+            "remote relay requires a canonical DNS hostname"
+        );
+    }
     ensure!(
         base.scheme() == "https" || !ai_commander::tls::explicit_ca(),
         "explicit TLS CA requires HTTPS; no plaintext fallback"
@@ -120,15 +150,16 @@ fn validate_name(name: &str) -> Result<()> {
 }
 #[tokio::main]
 async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
+    let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
     let base = validate_relay(
         args.get(1)
             .context("agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME")?,
+        options.allow_remote_https,
     )?;
     ensure!(
         unsafe { libc::geteuid() } != 0,
         "run test agent as a dedicated non-root user"
     );
-    let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
     let root = Executor::new(Path::new(args.get(2).context("missing authorized root")?))?
         .with_write(options.allow_write)
         .with_commands(options.commands);
@@ -592,11 +623,15 @@ mod local_options_tests {
         let p = LocalOptions::parse(&args).unwrap();
         assert!(!p.allow_write);
         assert_eq!(p.commands, vec!["--allow-write"]);
+        let args = ["--allow-command", "--allow-remote-https"].map(String::from);
+        let p = LocalOptions::parse(&args).unwrap();
+        assert!(!p.allow_remote_https);
     }
     #[test]
     fn rejects_duplicate_and_missing_or_unknown_options() {
         for args in [
             vec!["--allow-write", "--allow-write"],
+            vec!["--allow-remote-https", "--allow-remote-https"],
             vec!["--state-dir"],
             vec!["--allow-command"],
             vec!["--bogus"],

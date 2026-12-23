@@ -1,4 +1,5 @@
 """Real HTTP protected-resource tests; mock authorization server only."""
+from mcp_result import completed
 import base64, hashlib, http.server, http.client, json, os, pathlib, re, secrets, subprocess, threading, time, tempfile
 import urllib.parse, urllib.request, urllib.error
 
@@ -149,6 +150,7 @@ try:
     devices=req('/devices',owner)[1]
     device=next(x for x in devices if x['device_name']=='oauth-real-agent')
     st,b,_=req('/mcp',accepted,{'jsonrpc':'2.0','id':4,'method':'tools/call','params':{'name':'read_file','arguments':{'deviceId':device['id'],'path':'proof.txt'}}},sid)
+    st,b,_=completed((st,b,_),lambda cid:req('/mcp',accepted,{'jsonrpc':'2.0','id':5,'method':'tools/call','params':{'name':'get_tool_result','arguments':{'call_id':cid}}},sid))
     check('OAuth caller reads actual synthetic file through paired Rust agent',st==200 and b['result']['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nOAuth synthetic file')
     revoked=True
     st,b,h=req('/mcp',accepted,{'jsonrpc':'2.0','id':3,'method':'tools/list'},sid)
