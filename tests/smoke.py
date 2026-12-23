@@ -307,6 +307,75 @@ try:
     check('PDF write_file rewrite creates readable PDF',not call('write_file',{'deviceId':device,'path':'written.pdf','content':'PDF write_file text'}).get('isError') and pdf_pages('written.pdf')[1]==['PDF write_file text'])
     original_written=(root/'written.pdf').read_bytes()
     check('PDF write_file append refuses without corruption',call('write_file',{'deviceId':device,'path':'written.pdf','content':'extra','mode':'append'}).get('isError') is True and (root/'written.pdf').read_bytes()==original_written)
+    # Real original pdf.js/unpdf + sharp WebP reference with nested form,
+    # inherited resources, repeated external images, PNG prediction, JPEG,
+    # soft alpha, max dimension resizing, and page selection.
+    img_fixture=json.loads((pathlib.Path(__file__).parent/'pdf_images_fixture.json').read_text())
+    img_pdf=root/'images.pdf';img_pdf.write_bytes(base64.b64decode(img_fixture['initial']))
+    def webp_dimensions(data):
+        b=base64.b64decode(data,validate=True)
+        assert b[:4]==b'RIFF' and b[8:12]==b'WEBP'
+        off=12
+        while off+8<=len(b):
+            typ=b[off:off+4];n=int.from_bytes(b[off+4:off+8],'little');d=b[off+8:off+8+n]
+            assert len(d)==n
+            if typ==b'VP8X':return (int.from_bytes(d[4:7],'little')+1,int.from_bytes(d[7:10],'little')+1)
+            if typ==b'VP8 ' and d[3:6]==b'\x9d\x01\x2a':
+                return (int.from_bytes(d[6:8],'little')&0x3fff,int.from_bytes(d[8:10],'little')&0x3fff)
+            if typ==b'VP8L' and d[0]==0x2f:
+                bits=int.from_bytes(d[1:5],'little');return ((bits&0x3fff)+1,((bits>>14)&0x3fff)+1)
+            off+=8+n+(n&1)
+        raise AssertionError('missing WebP image bitstream')
+    def check_pdf_images(label,res,expected):
+        assert not res.get('isError'),res
+        idx=1
+        for page in expected:
+            for img in page['images']:
+                block=res['content'][idx];idx+=1
+                assert block['type']=='image' and block['mimeType']==img['mime'],block
+                assert webp_dimensions(block['data'])==(img['width'],img['height']),(label,img,webp_dimensions(block['data']))
+            block=res['content'][idx];idx+=1
+            assert block['type']=='text' and block['text'].strip()==f"<!-- Page: {page['page']} -->\n{page['text']}".strip(),block
+        check(label,idx==len(res['content']))
+    for i,c in enumerate(img_fixture['cases']):
+        res=call('read_file',{'deviceId':device,'path':'images.pdf',**c['args']})
+        check_pdf_images(f'actual upstream PDF image order and WebP dimensions case {i+1}',res,c['expected'])
+        if os.environ.get('AIC_PDF_IMAGE_OUTPUT'):
+            pathlib.Path(os.environ['AIC_PDF_IMAGE_OUTPUT'],f'pdf-images-{i}.json').write_text(json.dumps(res))
+    check('import PDF containing nested image XObjects',not call('write_pdf',{'deviceId':device,'path':'trimmed.pdf','outputPath':'imported-images.pdf','content':[{'type':'insert','pageIndex':1,'sourcePdfPath':'images.pdf'}]}).get('isError'))
+    check_pdf_images('imported PDF retains painted image resources and shifted page numbers',call('read_file',{'deviceId':device,'path':'imported-images.pdf','offset':1,'length':1}),[{**img_fixture['cases'][0]['expected'][0],'page':2}])
+    if positive_url_fixture:
+        url_pdf=img_pdf.read_bytes();before=len(url_seen)
+        res=urlcall(fixture_base+'/fixture.pdf')
+        check_pdf_images('URL PDF emits same image blocks as local PDF',res,img_fixture['cases'][0]['expected'])
+        check('URL images read from one PDF download',len(url_seen)==before+1)
+    # Unsupported/malformed image is explicitly noted, never synthesized.
+    import zlib
+    def bad_image_pdf(width, compressed, cycle=False):
+        def stream(data, extra=b''):
+            return b'<< /Length '+str(len(data)).encode()+b' '+extra+b' >>\nstream\n'+data+b'\nendstream'
+        objs=[b'<< /Type /Catalog /Pages 2 0 R >>',
+              b'<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 500 700] >>',
+              b'<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 4 0 R >> /XObject << /Im 6 0 R >> >> >>',
+              b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+              stream(b'BT /F1 12 Tf (surviving text) Tj ET q 50 0 0 50 0 0 cm /Im Do Q'),
+              stream(b'/Im Do', b'/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /XObject << /Im 6 0 R >> >>') if cycle else stream(compressed,f'/Type /XObject /Subtype /Image /Width {width} /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode'.encode())]
+        out=bytearray(b'%PDF-1.5\n');offs=[0]
+        for j,obj in enumerate(objs,1):
+            offs.append(len(out));out.extend(str(j).encode()+b' 0 obj\n'+obj+b'\nendobj\n')
+        xref=len(out);out.extend(f'xref\n0 {len(offs)}\n0000000000 65535 f \n'.encode())
+        for off in offs[1:]:out.extend(f'{off:010d} 00000 n \n'.encode())
+        out.extend(f'trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+        return bytes(out)
+    comp=zlib.compressobj(level=9);chunks=[]
+    for _ in range(20):chunks.append(comp.compress(b'X'*(1024*1024)))
+    chunks.append(comp.flush());expanded=b''.join(chunks)
+    for label, data in [('bounded image expansion',bad_image_pdf(32,expanded)),('oversized image dimensions',bad_image_pdf(50000,zlib.compress(b'abc'))),('malformed image sample length',bad_image_pdf(32,zlib.compress(b'abc'))),('cyclic image form',bad_image_pdf(32,b'',True))]:
+        (root/'bad-image.pdf').write_bytes(data)
+        res=call('read_file',{'deviceId':device,'path':'bad-image.pdf'})
+        check(label+' preserves text and explicitly omits invalid image',not res.get('isError') and len(res['content'])==2 and 'surviving text' in res['content'][1]['text'] and 'PDF image extraction incomplete' in res['content'][1]['text'])
+    check_pdf_images('valid image PDF remains readable after malformed images',call('read_file',{'deviceId':device,'path':'images.pdf','offset':1,'length':1}),img_fixture['cases'][1]['expected'])
+
     # Resource stress fixtures are entirely synthetic: valid small PDF
     # streams, expanded incrementally in the generator to avoid host allocation.
     import zlib

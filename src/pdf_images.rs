@@ -1,0 +1,480 @@
+// Extract painted PDF image XObjects, not page screenshots. Run only inside the
+// already resource-limited PDF worker. Preserve paint order, including forms.
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::read::ZlibDecoder;
+use image::{DynamicImage, ImageBuffer, ImageFormat, ImageReader, Limits, imageops::FilterType};
+use image_webp::{ColorType, EncoderParams, WebPEncoder};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, content::Content};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{Cursor, Read},
+};
+
+const MAX_DIM: u32 = 4096;
+const MAX_PIXELS: usize = 2_000_000;
+const MAX_TOTAL_PIXELS: usize = 8_000_000;
+const MAX_IMAGES: usize = 32;
+const MAX_OPS: usize = 20_000;
+const MAX_CONTENT: usize = 1024 * 1024;
+const WEBP_DIM: u32 = 1200;
+
+pub(crate) struct Extraction {
+    images: usize,
+    pixels: usize,
+    operations: usize,
+    output_bytes: usize,
+    // Same image can appear multiple times; preserve each paint occurrence
+    // while avoiding repeated decode/encode work. Cache only small WebP payloads.
+    cache: HashMap<ObjectId, String>,
+}
+impl Extraction {
+    pub(crate) fn new() -> Self {
+        Self {
+            images: 0,
+            pixels: 0,
+            operations: 0,
+            output_bytes: 0,
+            cache: HashMap::new(),
+        }
+    }
+    pub(crate) fn page(&mut self, doc: &Document, page: ObjectId) -> (Vec<Value>, Vec<String>) {
+        let mut images = Vec::new();
+        let mut notes = Vec::new();
+        let result = (|| -> Result<()> {
+            let resources =
+                resolve(doc, doc.get_dictionary(page)?.get(b"Resources")?)?.as_dict()?;
+            // No XObject resource means no external painted image to extract.
+            // Original unpdf intentionally skips inline image operators.
+            if resources.get(b"XObject").is_err() {
+                return Ok(());
+            }
+            let mut content = Vec::new();
+            for id in doc.get_page_contents(page) {
+                let stream = doc.get_object(id)?.as_stream()?;
+                let available = MAX_CONTENT.saturating_sub(content.len());
+                let bytes = bounded_stream(stream, available)?;
+                content.extend_from_slice(&bytes);
+                ensure!(content.len() < MAX_CONTENT, "PDF page operator limit");
+                content.push(b'\n');
+            }
+            self.walk(
+                doc,
+                resources,
+                &content,
+                0,
+                &mut HashSet::new(),
+                &mut images,
+                &mut notes,
+            )
+        })();
+        if let Err(e) = result {
+            note(&mut notes, e.to_string());
+        }
+        (images, notes)
+    }
+    fn walk(
+        &mut self,
+        doc: &Document,
+        resources: &Dictionary,
+        bytes: &[u8],
+        depth: usize,
+        active: &mut HashSet<ObjectId>,
+        images: &mut Vec<Value>,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        ensure!(depth <= 8, "PDF form recursion limit");
+        let content = Content::decode(bytes)?;
+        self.operations = self
+            .operations
+            .checked_add(content.operations.len())
+            .context("PDF operator count")?;
+        ensure!(self.operations <= MAX_OPS, "PDF image operator limit");
+        for op in content.operations {
+            if op.operator != "Do" {
+                continue;
+            } // original unpdf does not expose inline image operators
+            let r = (|| -> Result<()> {
+                let key = op
+                    .operands
+                    .first()
+                    .context("missing PDF XObject name")?
+                    .as_name()?;
+                let xobjects = resolve(doc, resources.get(b"XObject")?)?.as_dict()?;
+                let object = xobjects.get(key)?;
+                let id = object.as_reference()?;
+                let stream = resolve(doc, object)?.as_stream()?;
+                match stream.dict.get(b"Subtype")?.as_name()? {
+                    b"Image" => {
+                        ensure!(self.images < MAX_IMAGES, "PDF image count limit");
+                        self.images += 1;
+                        let data = if let Some(data) = self.cache.get(&id) {
+                            data.clone()
+                        } else {
+                            let (w, h, _) = image_geometry(doc, stream)?;
+                            self.pixels += (w as usize) * (h as usize);
+                            ensure!(
+                                self.pixels <= MAX_TOTAL_PIXELS,
+                                "PDF total image pixel limit"
+                            );
+                            let image = decode_image(doc, stream)?;
+                            let data = encode_webp(image)?;
+                            let data = STANDARD.encode(data);
+                            ensure!(data.len() <= 400_000, "PDF image output limit");
+                            self.cache.insert(id, data.clone());
+                            data
+                        };
+                        self.output_bytes += data.len();
+                        ensure!(
+                            self.output_bytes <= 500_000,
+                            "PDF image aggregate output limit"
+                        );
+                        images.push(json!({"type":"image","mimeType":"image/webp","data":data}));
+                    }
+                    b"Form" => {
+                        ensure!(active.insert(id), "PDF form reference cycle");
+                        let result = (|| {
+                            let nested = match stream.dict.get(b"Resources") {
+                                Ok(r) => resolve(doc, r)?.as_dict()?,
+                                Err(_) => resources,
+                            };
+                            let raw = bounded_stream(stream, MAX_CONTENT)?;
+                            self.walk(doc, nested, &raw, depth + 1, active, images, notes)
+                        })();
+                        active.remove(&id);
+                        result?;
+                    }
+                    _ => {} // not a painted image
+                }
+                Ok(())
+            })();
+            if let Err(e) = r {
+                // Keep text and successfully decoded images; don't invent a
+                // substitute image or silently claim unsupported colors match.
+                note(notes, e.to_string());
+                if self.images >= MAX_IMAGES
+                    || self.output_bytes > 500_000
+                    || self.operations > MAX_OPS
+                    || self.pixels > MAX_TOTAL_PIXELS
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn note(notes: &mut Vec<String>, text: String) {
+    if notes.len() < 8 {
+        let text: String = text.chars().take(160).collect();
+        if !notes.contains(&text) {
+            notes.push(text);
+        }
+    }
+}
+fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Result<&'a Object> {
+    Ok(doc.dereference(object)?.1)
+}
+fn get<'a>(doc: &'a Document, stream: &'a Stream, key: &[u8]) -> Result<&'a Object> {
+    resolve(doc, stream.dict.get(key)?)
+}
+fn bounded_flate(bytes: &[u8], cap: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    ZlibDecoder::new(bytes)
+        .take((cap + 1) as u64)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= cap, "PDF image/content expansion limit");
+    Ok(data)
+}
+fn bounded_stream(stream: &Stream, cap: usize) -> Result<Vec<u8>> {
+    if stream.dict.get(b"Filter").is_err() {
+        ensure!(stream.content.len() <= cap, "PDF content expansion limit");
+        return Ok(stream.content.clone());
+    }
+    match stream.filters()?.as_slice() {
+        [b"FlateDecode"] | [b"Fl"] => bounded_flate(&stream.content, cap),
+        _ => bail!("unsupported PDF image/content filter"),
+    }
+}
+
+fn image_geometry(doc: &Document, stream: &Stream) -> Result<(u32, u32, usize)> {
+    let w = u32::try_from(get(doc, stream, b"Width")?.as_i64()?)?;
+    let h = u32::try_from(get(doc, stream, b"Height")?.as_i64()?)?;
+    ensure!(
+        w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM && (w as usize) * (h as usize) <= MAX_PIXELS,
+        "PDF image dimensions/pixel limit"
+    );
+    ensure!(
+        get(doc, stream, b"BitsPerComponent")?.as_i64()? == 8,
+        "unsupported PDF image bit depth"
+    );
+    let n = match get(doc, stream, b"ColorSpace")?.as_name()? {
+        b"DeviceGray" | b"G" => 1,
+        b"DeviceRGB" | b"RGB" => 3,
+        _ => bail!("unsupported PDF image color space"),
+    };
+    ensure!(
+        !matches!(stream.dict.get(b"ImageMask"), Ok(Object::Boolean(true))),
+        "unsupported PDF image stencil mask"
+    );
+    ensure!(
+        stream.dict.get(b"Mask").is_err(),
+        "unsupported PDF image color-key/explicit mask"
+    );
+    Ok((w, h, n))
+}
+
+fn decode_samples(doc: &Document, stream: &Stream, w: u32, h: u32, n: usize) -> Result<Vec<u8>> {
+    let row = w as usize * n;
+    let expected = row * h as usize;
+    let filters = if stream.dict.get(b"Filter").is_ok() {
+        stream.filters()?
+    } else {
+        vec![]
+    };
+    let mut data = match filters.as_slice() {
+        [b"DCTDecode"] | [b"DCT"] => {
+            ensure!(
+                stream.dict.get(b"DecodeParms").is_err(),
+                "unsupported PDF JPEG decode parameters"
+            );
+            let mut reader =
+                ImageReader::with_format(Cursor::new(&stream.content), ImageFormat::Jpeg);
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_DIM);
+            limits.max_image_height = Some(MAX_DIM);
+            limits.max_alloc = Some(32 * 1024 * 1024);
+            reader.limits(limits);
+            let img = reader.decode()?;
+            ensure!(
+                img.width() == w && img.height() == h,
+                "PDF JPEG size mismatch"
+            );
+            if n == 1 {
+                ensure!(img.color().channel_count() == 1, "PDF JPEG color mismatch");
+                img.into_luma8().into_raw()
+            } else {
+                ensure!(img.color().channel_count() == 3, "PDF JPEG color mismatch");
+                img.into_rgb8().into_raw()
+            }
+        }
+        [] | [b"FlateDecode"] | [b"Fl"] => {
+            let params = match stream.dict.get(b"DecodeParms") {
+                Ok(v) => {
+                    let val = resolve(doc, v)?;
+                    match val {
+                        Object::Null => None,
+                        Object::Array(a) if a.len() == 1 => match resolve(doc, &a[0])? {
+                            Object::Null => None,
+                            x => Some(x.as_dict()?),
+                        },
+                        _ => Some(val.as_dict()?),
+                    }
+                }
+                Err(_) => None,
+            };
+            let param = |k: &[u8], default: i64| -> Result<i64> {
+                if let Some(v) = params.and_then(|p| p.get(k).ok()) {
+                    Ok(resolve(doc, v)?.as_i64()?)
+                } else {
+                    Ok(default)
+                }
+            };
+            let pred = param(b"Predictor", 1)?;
+            if pred != 1 {
+                ensure!(
+                    param(b"Colors", 1)? == n as i64
+                        && param(b"Columns", 1)? == w as i64
+                        && param(b"BitsPerComponent", 8)? == 8,
+                    "PDF image predictor geometry mismatch"
+                );
+            }
+            let cap = if (10..=15).contains(&pred) {
+                expected + h as usize
+            } else {
+                expected
+            };
+            let raw = if filters.is_empty() {
+                ensure!(
+                    pred == 1 && stream.content.len() == expected,
+                    "invalid uncompressed image samples"
+                );
+                stream.content.clone()
+            } else {
+                bounded_flate(&stream.content, cap)?
+            };
+            ensure!(raw.len() == cap, "PDF image sample length mismatch");
+            match pred {
+                1 => raw,
+                2 => {
+                    let mut data = raw;
+                    for line in data.chunks_exact_mut(row) {
+                        for i in n..row {
+                            line[i] = line[i].wrapping_add(line[i - n]);
+                        }
+                    }
+                    data
+                }
+                10..=15 => png_predictor(&raw, row, h as usize, n, pred)?,
+                _ => bail!("unsupported PDF image predictor"),
+            }
+        }
+        _ => bail!("unsupported PDF image filter"),
+    };
+    ensure!(data.len() == expected, "PDF image sample length mismatch");
+    // Standard linear default or inverse sample mapping. Other Decode mappings
+    // and ICC/indexed/CMYK color conversions are not claimed by this preview.
+    if let Ok(decode) = stream.dict.get(b"Decode") {
+        let pairs = resolve(doc, decode)?.as_array()?;
+        ensure!(pairs.len() == n * 2, "invalid PDF image decode array");
+        let num = |o: &Object| match o {
+            Object::Integer(x) => Some(*x as f64),
+            Object::Real(x) => Some(*x as f64),
+            _ => None,
+        };
+        let mut reverse = vec![false; n];
+        for (i, pair) in pairs.chunks_exact(2).enumerate() {
+            match (num(resolve(doc, &pair[0])?), num(resolve(doc, &pair[1])?)) {
+                (Some(0.0), Some(1.0)) => {}
+                (Some(1.0), Some(0.0)) => reverse[i] = true,
+                _ => bail!("unsupported PDF image decode array"),
+            }
+        }
+        for pixel in data.chunks_exact_mut(n) {
+            for (v, rev) in pixel.iter_mut().zip(&reverse) {
+                if *rev {
+                    *v = 255 - *v;
+                }
+            }
+        }
+    }
+    Ok(data)
+}
+
+fn png_predictor(raw: &[u8], row: usize, h: usize, bpp: usize, pred: i64) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; row * h];
+    for (y, line) in raw.chunks_exact(row + 1).enumerate() {
+        let filter = line[0];
+        ensure!(
+            filter <= 4 && (pred == 15 || filter == (pred - 10) as u8),
+            "invalid PDF PNG predictor row"
+        );
+        for x in 0..row {
+            let left = if x >= bpp { out[y * row + x - bpp] } else { 0 };
+            let up = if y > 0 { out[(y - 1) * row + x] } else { 0 };
+            let ul = if y > 0 && x >= bpp {
+                out[(y - 1) * row + x - bpp]
+            } else {
+                0
+            };
+            let predictor = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left as u16 + up as u16) / 2) as u8,
+                4 => {
+                    let p = left as i32 + up as i32 - ul as i32;
+                    let (a, b, c) = (
+                        (p - left as i32).abs(),
+                        (p - up as i32).abs(),
+                        (p - ul as i32).abs(),
+                    );
+                    if a <= b && a <= c {
+                        left
+                    } else if b <= c {
+                        up
+                    } else {
+                        ul
+                    }
+                }
+                _ => unreachable!(),
+            };
+            out[y * row + x] = line[x + 1].wrapping_add(predictor);
+        }
+    }
+    Ok(out)
+}
+fn decode_image(doc: &Document, stream: &Stream) -> Result<DynamicImage> {
+    let (w, h, n) = image_geometry(doc, stream)?;
+    let data = decode_samples(doc, stream, w, h, n)?;
+    if let Ok(mask) = stream.dict.get(b"SMask") {
+        // /None explicitly means no soft mask.
+        let mask = resolve(doc, mask)?;
+        if !matches!(mask,Object::Name(name) if name==b"None") {
+            let mask = mask.as_stream()?;
+            let (mw, mh, mn) = image_geometry(doc, mask)?;
+            ensure!(
+                mw == w
+                    && mh == h
+                    && mn == 1
+                    && mask.dict.get(b"SMask").is_err()
+                    && mask.dict.get(b"Matte").is_err(),
+                "unsupported PDF soft mask geometry or matte"
+            );
+            let alpha = decode_samples(doc, mask, w, h, 1)?;
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for (pixel, a) in data.chunks_exact(n).zip(alpha) {
+                if n == 1 {
+                    rgba.extend_from_slice(&[pixel[0]; 3]);
+                } else {
+                    rgba.extend_from_slice(pixel);
+                }
+                rgba.push(a);
+            }
+            return Ok(DynamicImage::ImageRgba8(
+                ImageBuffer::from_raw(w, h, rgba).context("invalid PDF RGBA samples")?,
+            ));
+        }
+    }
+    if n == 1 {
+        Ok(DynamicImage::ImageLuma8(
+            ImageBuffer::from_raw(w, h, data).context("invalid PDF grayscale samples")?,
+        ))
+    } else {
+        Ok(DynamicImage::ImageRgb8(
+            ImageBuffer::from_raw(w, h, data).context("invalid PDF RGB samples")?,
+        ))
+    }
+}
+fn encode_webp(mut img: DynamicImage) -> Result<Vec<u8>> {
+    let (w, h) = (img.width(), img.height());
+    if w > WEBP_DIM || h > WEBP_DIM {
+        let scale = f64::from(WEBP_DIM) / f64::from(w.max(h));
+        let tw = (f64::from(w) * scale).round().max(1.0) as u32;
+        let th = (f64::from(h) * scale).round().max(1.0) as u32;
+        img = img.resize_exact(tw, th, FilterType::Lanczos3);
+    }
+    let mut bytes = Vec::new();
+    let mut enc = WebPEncoder::new(&mut bytes);
+    let mut params = EncoderParams::default();
+    params.use_lossy = true;
+    params.lossy_quality = 85;
+    enc.set_params(params);
+    let (w, h) = (img.width(), img.height());
+    match img {
+        DynamicImage::ImageLuma8(data) => enc.encode(&data, w, h, ColorType::L8)?,
+        DynamicImage::ImageRgb8(data) => enc.encode(&data, w, h, ColorType::Rgb8)?,
+        DynamicImage::ImageRgba8(data) => enc.encode(&data, w, h, ColorType::Rgba8)?,
+        _ => bail!("unsupported PDF image output type"),
+    }
+    ensure!(bytes.len() <= 300_000, "PDF encoded WebP limit");
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pdf_png_predictors_and_invalid_filter_are_checked() {
+        // Each row encodes [10,20,30], [15,25,35], [20,30,40],
+        // [25,35,45], [30,40,50], using filter 0/1/2/3/4.
+        let raw = [
+            0, 10, 20, 30, 1, 15, 10, 10, 2, 5, 5, 5, 3, 15, 8, 8, 4, 5, 5, 5,
+        ];
+        let expected = [10, 20, 30, 15, 25, 35, 20, 30, 40, 25, 35, 45, 30, 40, 50];
+        assert_eq!(png_predictor(&raw, 3, 5, 1, 15).unwrap(), expected);
+        assert!(png_predictor(&raw, 3, 5, 1, 10).is_err());
+        assert!(png_predictor(&[5, 1, 2, 3], 3, 1, 1, 15).is_err());
+    }
+}

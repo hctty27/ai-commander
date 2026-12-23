@@ -299,6 +299,38 @@ async fn main() -> Result<()> {
         "legacy PDF worker read after page edit",
         pdf["content"][1]["text"] == "<!-- Page: 2 -->\ninserted PDF",
     )?;
+    // Frozen synthetic original PDF image fixture, first page only.
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let reference: Value = serde_json::from_str(include_str!("../tests/pdf_images_fixture.json"))?;
+    fs::write(
+        allowed.join("embedded-images.pdf"),
+        STANDARD.decode(reference["initial"].as_str().context("PDF image fixture")?)?,
+    )?;
+    let images = h
+        .call(
+            "read_file",
+            json!({"deviceId":device,"path":"embedded-images.pdf","length":1}),
+        )
+        .await?;
+    let blocks = images["content"].as_array().context("PDF image blocks")?;
+    check(
+        "legacy PDF worker emits four genuine WebP images",
+        blocks
+            .iter()
+            .filter(|b| {
+                b["type"] == "image"
+                    && b["mimeType"] == "image/webp"
+                    && b["data"]
+                        .as_str()
+                        .and_then(|s| STANDARD.decode(s).ok())
+                        .is_some_and(|v| v.starts_with(b"RIFF") && v.get(8..12) == Some(b"WEBP"))
+            })
+            .count()
+            == 4
+            && blocks
+                .last()
+                .is_some_and(|x| x["text"] == "<!-- Page: 1 -->\nImages first page"),
+    )?;
     check(
         "outside path denied",
         h.call(

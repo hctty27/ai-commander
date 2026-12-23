@@ -325,12 +325,34 @@ pub(crate) fn pdf_read_local(bytes: &[u8], a: &Value) -> Result<Value> {
     summary.push_str(&format!(" ({} pages) \n", pages.len()));
     let mut content = vec![json!({"type":"text","text":summary})];
     let mut total = summary.len();
+    let mut extractor = crate::pdf_images::Extraction::new();
     for i in start..end {
         let p = (i + 1) as u32;
         let t = doc.extract_text(&[p])?;
-        let text = format!("<!-- Page: {p} -->\n{}", t.trim_end_matches('\n'));
+        let (images, notes) = extractor.page(&doc, pages[i].as_reference()?);
+        for image in images {
+            total += image["data"]
+                .as_str()
+                .context("PDF image block missing data")?
+                .len();
+            ensure!(
+                total <= 700_000,
+                "extracted PDF exceeds preview response limit"
+            );
+            content.push(image);
+        }
+        let mut text = format!("<!-- Page: {p} -->\n{}", t.trim_end_matches('\n'));
+        if !notes.is_empty() {
+            text.push_str(&format!(
+                "\n[PDF image extraction incomplete: {}]",
+                notes.join("; ")
+            ));
+        }
         total += text.len();
-        ensure!(total <= 700_000, "extracted PDF exceeds preview text limit");
+        ensure!(
+            total <= 700_000,
+            "extracted PDF exceeds preview response limit"
+        );
         content.push(json!({"type":"text","text":text}));
     }
     Ok(json!({"content":content}))
