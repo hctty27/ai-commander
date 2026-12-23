@@ -5,6 +5,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+// Private WebSocket application close codes; no new MCP tools.
+pub const CLOSE_REVOKED: u16 = 4001;
+pub const CLOSE_SHUTDOWN: u16 = 4002;
+pub const CLOSE_DUPLICATE: u16 = 4003;
 pub fn secret() -> String {
     let mut b = [0u8; 32];
     OsRng.fill_bytes(&mut b);

@@ -612,6 +612,29 @@ impl Processes {
     pub fn set_allowed(&mut self, allowed: Vec<String>) {
         self.allowed = allowed
     }
+    /// Discard sessions from a closed transport. Keep the same authorized
+    /// command set and capability root. Do not reconnect if a child could not
+    /// be confirmed terminated; retain its ownership for Drop's final attempt.
+    pub fn disconnect(&self) -> Result<()> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut failure = None;
+        for session in sessions {
+            if let Err(e) = session.stop(false) {
+                failure = Some(e);
+            }
+        }
+        if let Some(e) = failure {
+            return Err(e.context("owned process termination unconfirmed; reconnect refused"));
+        }
+        self.sessions.lock().unwrap().clear();
+        Ok(())
+    }
     pub fn is_allowed(&self) -> bool {
         !self.allowed.is_empty()
     }

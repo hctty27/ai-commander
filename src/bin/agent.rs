@@ -2,20 +2,26 @@ use ai_commander::agent_state::{Credential, Store};
 use ai_commander::history::{HISTORY_TOOLS, History};
 use ai_commander::{
     tools::Executor,
-    wire::{Job, Reply, challenge, secret},
+    wire::{CLOSE_DUPLICATE, CLOSE_REVOKED, CLOSE_SHUTDOWN, Job, Reply, challenge, secret},
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio_tungstenite::{
     connect_async_tls_with_config,
-    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+    tungstenite::{
+        Error as WsError, Message,
+        client::IntoClientRequest,
+        http::HeaderValue,
+        protocol::{WebSocketConfig, frame::CloseFrame},
+    },
 };
 const USAGE: &str = "Usage: agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME [--state-dir PRIVATE_DIR] [--allow-write] [--allow-command EXACT_COMMAND]...
 Defaults to read-only and no commands; state must be outside the authorized root.";
@@ -187,65 +193,370 @@ async fn run() -> Result<()> {
         "ws"
     })
     .map_err(|_| anyhow::anyhow!("invalid scheme"))?;
+    let connector = ai_commander::tls::websocket_connector()?;
+    let mut signals = LocalStop::new()?;
+    let mut ever_ready = false;
+    let mut seen = SeenJobs::default();
+    let mut retry = Duration::from_secs(1);
+    let mut conflicts_since: Option<tokio::time::Instant> = None;
+    loop {
+        let mut ready = false;
+        let result = once(
+            &u,
+            &credential,
+            connector.clone(),
+            &root,
+            &mut history,
+            &mut seen,
+            &mut ready,
+            &mut signals,
+        )
+        .await;
+        if ready {
+            // No previous process/search handles survive transport loss.
+            // A failure to confirm cleanup is terminal rather than unsafe reuse.
+            root.disconnect()?;
+            ever_ready = true;
+            retry = Duration::from_secs(1);
+            conflicts_since = None;
+        }
+        let next = result?;
+        match next {
+            Next::Stop => break,
+            Next::Denied if ever_ready => {
+                eprintln!("Device authorization ended; agent stopped");
+                break;
+            }
+            Next::Denied => {
+                anyhow::bail!("device authorization rejected; never pairing automatically")
+            }
+            Next::Conflict if !ever_ready => {
+                anyhow::bail!("device already connected; refusing duplicate session")
+            }
+            Next::Conflict => {
+                let since = conflicts_since.get_or_insert_with(tokio::time::Instant::now);
+                // A previous generation may be waiting for its heartbeat to
+                // expire. Never evict it or accept a job while conflict exists.
+                ensure!(
+                    since.elapsed() < Duration::from_secs(30),
+                    "device remains connected elsewhere; refusing duplicate session"
+                );
+            }
+            Next::Retry => {}
+        }
+        eprintln!(
+            "Relay temporarily unavailable; retrying existing device in {}s",
+            retry.as_secs()
+        );
+        tokio::select! {
+            biased;
+            _=signals.wait()=>break,
+            _=tokio::time::sleep(retry)=>{}
+        }
+        retry = (retry * 2).min(Duration::from_secs(10));
+    }
+    Ok(())
+}
+// Larger than the relay's entire retained journal (512 calls). The
+// authoritative relay never replays old jobs; this is defense in depth
+// across connection generations without imposing a lifetime call quota.
+const MAX_JOB_IDS: usize = 8192;
+#[derive(Default)]
+struct SeenJobs {
+    ids: HashSet<uuid::Uuid>,
+    order: VecDeque<uuid::Uuid>,
+}
+impl SeenJobs {
+    fn accept(&mut self, id: uuid::Uuid) -> bool {
+        if !self.ids.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > MAX_JOB_IDS {
+            if let Some(expired) = self.order.pop_front() {
+                self.ids.remove(&expired);
+            }
+        }
+        true
+    }
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Next {
+    Retry,
+    Conflict,
+    Denied,
+    Stop,
+}
+struct LocalStop {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+}
+impl LocalStop {
+    fn new() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            int: signal(SignalKind::interrupt())?,
+        })
+    }
+    async fn wait(&mut self) {
+        tokio::select! {_=self.term.recv()=>{},_=self.int.recv()=>{}}
+    }
+}
+fn classify_error(error: WsError) -> Result<Next> {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+    match error {
+        WsError::Http(response) => match response.status().as_u16() {
+            401 | 403 => Ok(Next::Denied),
+            409 => Ok(Next::Conflict),
+            429 | 502 | 503 | 504 => Ok(Next::Retry),
+            status => {
+                anyhow::bail!("relay WebSocket authentication/setup rejected (HTTP {status})")
+            }
+        },
+        WsError::Io(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::NotConnected
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(Next::Retry)
+        }
+        WsError::ConnectionClosed
+        | WsError::AlreadyClosed
+        | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Ok(Next::Retry),
+        // TLS certificate/hostname errors, web protocol errors, unexpected
+        // responses and policy violations fail closed rather than looping.
+        _ => anyhow::bail!("relay WebSocket identity or protocol validation failed"),
+    }
+}
+fn classify_close(frame: Option<CloseFrame>) -> Result<Next> {
+    match frame.map(|f| u16::from(f.code)) {
+        Some(CLOSE_REVOKED) => Ok(Next::Denied),
+        Some(CLOSE_SHUTDOWN) => Ok(Next::Stop),
+        Some(CLOSE_DUPLICATE) => Ok(Next::Conflict),
+        None | Some(1000 | 1001 | 1006 | 1011 | 1012 | 1013) => Ok(Next::Retry),
+        _ => anyhow::bail!("relay closed the WebSocket for an unexpected policy/protocol reason"),
+    }
+}
+async fn once(
+    u: &Url,
+    credential: &Credential,
+    connector: Option<tokio_tungstenite::Connector>,
+    root: &Executor,
+    history: &mut History,
+    seen: &mut SeenJobs,
+    ready: &mut bool,
+    signals: &mut LocalStop,
+) -> Result<Next> {
     let mut request = u.as_str().into_client_request()?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", credential.device_token))?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
-    let (mut socket, _) = connect_async_tls_with_config(
-        request,
-        None,
-        false,
-        ai_commander::tls::websocket_connector()?,
-    )
-    .await?;
-    let ready = socket.next().await.context("relay disconnected")??;
-    let Message::Text(ready) = ready else {
-        anyhow::bail!("bad handshake")
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(2 * 1024 * 1024))
+        .max_frame_size(Some(2 * 1024 * 1024));
+    let connection = tokio::select! {
+        biased;
+        _=signals.wait()=>return Ok(Next::Stop),
+        result=tokio::time::timeout(CONNECT_TIMEOUT,connect_async_tls_with_config(request,Some(config),false,connector))=>result,
     };
+    let (mut socket, _) = match connection {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => return classify_error(e),
+        Err(_) => return Ok(Next::Retry),
+    };
+    let handshake = tokio::select! {
+        biased;
+        _=signals.wait()=>return Ok(Next::Stop),
+        result=tokio::time::timeout(CONNECT_TIMEOUT,socket.next())=>result,
+    };
+    let frame = match handshake {
+        Ok(Some(Ok(frame))) => frame,
+        Ok(Some(Err(e))) => return classify_error(e),
+        _ => return Ok(Next::Retry),
+    };
+    let text = match frame {
+        Message::Text(t) => t,
+        Message::Close(c) => return classify_close(c),
+        _ => anyhow::bail!("invalid relay ready handshake"),
+    };
+    let v: Value = serde_json::from_str(&text).context("invalid relay ready message")?;
     ensure!(
-        {
-            let v: Value = serde_json::from_str(&ready)?;
-            v["status"] == "ready"
-                && v["device_id"].as_str() == Some(credential.device_id.to_string().as_str())
-        },
-        "relay did not confirm device"
+        v["status"] == "ready"
+            && v["device_id"].as_str() == Some(credential.device_id.to_string().as_str()),
+        "relay did not confirm device identity"
     );
+    *ready = true;
     println!("Device ready (isolated test agent)");
-    while let Some(m) = socket.next().await {
-        match m? {
+    let mut stopping = false;
+    loop {
+        let timeout = if stopping {
+            Duration::from_secs(8)
+        } else {
+            HEARTBEAT_TIMEOUT
+        };
+        let frame = tokio::select! {
+            biased;
+            _=signals.wait()=>return Ok(Next::Stop),
+            frame=tokio::time::timeout(timeout,socket.next())=>frame,
+        };
+        let message = match frame {
+            Ok(Some(Ok(m))) => m,
+            Ok(Some(Err(e))) => {
+                return if stopping {
+                    Ok(Next::Stop)
+                } else {
+                    classify_error(e)
+                };
+            }
+            _ => return Ok(if stopping { Next::Stop } else { Next::Retry }),
+        };
+        match message {
+            Message::Text(_t) if stopping => return Ok(Next::Stop),
             Message::Text(t) => {
-                let job: Job = serde_json::from_str(&t)?;
+                let job: Job = serde_json::from_str(&t).context("invalid relay job")?;
                 let started = std::time::Instant::now();
-                let r = Reply {
-                    id: job.id,
-                    result: match job.tool.as_str() {
+                let duplicate = !seen.accept(job.id);
+                let result = if duplicate {
+                    ai_commander::wire::fail("duplicate job ID; not executed again")
+                } else {
+                    match job.tool.as_str() {
                         "ping" => ai_commander::wire::ok("pong"),
-                        "shutdown" => ai_commander::wire::ok("Remote agent shutdown requested"),
+                        "shutdown" => {
+                            stopping = true;
+                            ai_commander::wire::ok("Remote agent shutdown requested")
+                        }
                         name if HISTORY_TOOLS.contains(&name) => history.call(name, &job.args),
                         "read_file" if job.args["isUrl"].as_bool().unwrap_or(false) => {
                             ai_commander::url_read::read(&job.args).await
                         }
                         _ => root.invoke(&job.tool, &job.args),
-                    },
+                    }
                 };
+                let r = Reply { id: job.id, result };
                 if let Err(e) = history.record(&job.tool, &job.args, &r.result, started.elapsed()) {
                     eprintln!("Local history could not be persisted: {e}");
                 }
-                socket
-                    .send(Message::Text(serde_json::to_string(&r)?.into()))
-                    .await?
+                // No automatic resubmission after a write may have executed.
+                match tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    socket.send(Message::Text(serde_json::to_string(&r)?.into())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return if stopping {
+                            Ok(Next::Stop)
+                        } else {
+                            classify_error(e)
+                        };
+                    }
+                    Err(_) => return Ok(if stopping { Next::Stop } else { Next::Retry }),
+                }
             }
-            Message::Ping(p) => socket.send(Message::Pong(p)).await?,
-            Message::Close(_) => break,
-            _ => {}
+            Message::Ping(p) => {
+                match tokio::time::timeout(CONNECT_TIMEOUT, socket.send(Message::Pong(p))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return if stopping {
+                            Ok(Next::Stop)
+                        } else {
+                            classify_error(e)
+                        };
+                    }
+                    Err(_) => return Ok(if stopping { Next::Stop } else { Next::Retry }),
+                }
+            }
+            Message::Pong(_) => {}
+            Message::Close(c) => {
+                return if stopping {
+                    Ok(Next::Stop)
+                } else {
+                    classify_close(c)
+                };
+            }
+            _ => anyhow::bail!("unexpected relay WebSocket frame"),
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod local_options_tests {
     use super::*;
+    #[test]
+    fn bounded_dedupe_does_not_reexecute_recent_id() {
+        let mut ids = SeenJobs::default();
+        let first = uuid::Uuid::new_v4();
+        assert!(ids.accept(first));
+        assert!(!ids.accept(first));
+        for _ in 0..MAX_JOB_IDS {
+            assert!(ids.accept(uuid::Uuid::new_v4()));
+        }
+        assert_eq!(ids.ids.len(), MAX_JOB_IDS);
+        assert_eq!(ids.order.len(), MAX_JOB_IDS);
+        let last = *ids.order.back().unwrap();
+        assert!(!ids.accept(last));
+    }
+    #[test]
+    fn retry_only_transient_and_terminal_auth_policy() {
+        use std::io::{Error, ErrorKind};
+        use tokio_tungstenite::tungstenite::{http::Response, protocol::frame::coding::CloseCode};
+        assert_eq!(
+            classify_error(WsError::Io(Error::from(ErrorKind::ConnectionRefused))).unwrap(),
+            Next::Retry
+        );
+        assert!(classify_error(WsError::Io(Error::from(ErrorKind::InvalidData))).is_err());
+        for (code, expected) in [
+            (401, Next::Denied),
+            (403, Next::Denied),
+            (409, Next::Conflict),
+            (503, Next::Retry),
+        ] {
+            let response = Response::builder().status(code).body(None).unwrap();
+            assert_eq!(
+                classify_error(WsError::Http(response.into())).unwrap(),
+                expected
+            );
+        }
+        for (code, expected) in [
+            (CLOSE_REVOKED, Next::Denied),
+            (CLOSE_SHUTDOWN, Next::Stop),
+            (CLOSE_DUPLICATE, Next::Conflict),
+            (1001, Next::Retry),
+        ] {
+            assert_eq!(
+                classify_close(Some(CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: "".into()
+                }))
+                .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            classify_close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "".into()
+            }))
+            .is_err()
+        );
+    }
     #[test]
     fn consumes_command_as_value_and_does_not_reinterpret_flag() {
         let args = ["--allow-command", "--allow-write"].map(String::from);

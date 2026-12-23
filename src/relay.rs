@@ -6,7 +6,10 @@ use crate::support::Support;
 use crate::{
     process::PROCESS_TOOLS,
     tools::ALL_LOCAL,
-    wire::{Job, Reply, challenge, digest, fail, ok, secret},
+    wire::{
+        CLOSE_DUPLICATE, CLOSE_REVOKED, CLOSE_SHUTDOWN, Job, Reply, challenge, digest, fail, ok,
+        secret,
+    },
 };
 use anyhow::{Result, ensure};
 use axum::{
@@ -14,7 +17,7 @@ use axum::{
     extract::Request,
     extract::{
         State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -90,7 +93,13 @@ struct Device {
 struct Connection {
     generation: Uuid,
     queue: mpsc::Sender<Dispatch>,
-    revoke: watch::Sender<bool>,
+    stop: watch::Sender<ConnectionStop>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectionStop {
+    Running,
+    Revoked,
+    Shutdown,
 }
 struct Dispatch {
     job: Job,
@@ -597,7 +606,7 @@ impl Relay {
         if tool == "shutdown" && saved && result["isError"] != true {
             if let Some(d) = i.devices.get_mut(&device) {
                 if let Some(conn) = d.conn.take() {
-                    let _ = conn.revoke.send(true);
+                    let _ = conn.stop.send(ConnectionStop::Shutdown);
                 }
             }
             audit(&mut i, Some(device), "agent_connection", None, "offline");
@@ -827,7 +836,7 @@ async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> 
     };
     d.revoked = true;
     if let Some(c) = d.conn.take() {
-        let _ = c.revoke.send(true);
+        let _ = c.stop.send(ConnectionStop::Revoked);
     }
     audit(
         &mut i,
@@ -890,35 +899,66 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
     let sha = digest(token);
     let id = {
         let i = s.inner.lock().unwrap();
-        i.devices
+        if !i.healthy {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persistent relay state unavailable",
+            );
+        }
+        let Some((id, d)) = i
+            .devices
             .iter()
             .find(|(_, d)| !d.revoked && bool::from(d.token_hash.ct_eq(&sha)))
-            .map(|(id, _)| *id)
-    };
-    let Some(id) = id else {
-        return status(StatusCode::UNAUTHORIZED, "unknown or revoked device token");
+        else {
+            return status(StatusCode::UNAUTHORIZED, "unknown or revoked device token");
+        };
+        // Do not evict an authenticated live connection: the HTTP check is
+        // repeated after upgrade to handle simultaneous duplicate handshakes.
+        if d.conn.is_some() {
+            return status(StatusCode::CONFLICT, "device already connected");
+        }
+        *id
     };
     ws.max_message_size(2 * 1024 * 1024)
         .on_upgrade(move |socket| agent_conn(s, id, socket))
 }
+async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        socket.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
+}
 async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket) {
     let generation = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<Dispatch>(16);
-    let (revoke_tx, mut revoke_rx) = watch::channel(false);
-    {
+    let (stop_tx, mut stop_rx) = watch::channel(ConnectionStop::Running);
+    let reject = {
         let mut i = s.inner.lock().unwrap();
-        let Some(d) = i.devices.get_mut(&id).filter(|d| !d.revoked) else {
-            return;
-        };
-        if d.conn.is_some() {
-            return;
+        if !i.healthy {
+            Some((1013, "relay state unavailable"))
+        } else {
+            match i.devices.get_mut(&id).filter(|d| !d.revoked) {
+                None => Some((CLOSE_REVOKED, "device revoked")),
+                Some(d) if d.conn.is_some() => Some((CLOSE_DUPLICATE, "device already connected")),
+                Some(d) => {
+                    d.conn = Some(Connection {
+                        generation,
+                        queue: tx,
+                        stop: stop_tx,
+                    });
+                    audit(&mut i, Some(id), "agent_connection", None, "online");
+                    None
+                }
+            }
         }
-        d.conn = Some(Connection {
-            generation,
-            queue: tx,
-            revoke: revoke_tx,
-        });
-        audit(&mut i, Some(id), "agent_connection", None, "online");
+    };
+    if let Some((code, reason)) = reject {
+        send_agent_close(&mut socket, code, reason).await;
+        return;
     }
     if socket
         .send(Message::Text(
@@ -934,13 +974,57 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket) {
     let mut last_heard = Instant::now();
     loop {
         tokio::select! {
-          _=revoke_rx.changed()=>break,
-          _=heartbeat.tick()=>{if last_heard.elapsed()>Duration::from_secs(20)||socket.send(Message::Ping(vec![1].into())).await.is_err(){break;}},
-          frame=socket.next()=>{match frame{Some(Ok(Message::Pong(_)))=>last_heard=Instant::now(),Some(Ok(Message::Ping(p)))=>{last_heard=Instant::now();if socket.send(Message::Pong(p)).await.is_err(){break}},Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>break}},
-          msg=rx.recv()=>{let Some(dispatch)=msg else{break};if dispatch.reply.is_closed(){continue;} let expected=dispatch.job.id;if !s.mark_executing(id,generation,expected){let _=dispatch.reply.send(fail("call no longer authorized"));continue;}let result=tokio::select!{_ = revoke_rx.changed()=>None,r=tokio::time::timeout(Duration::from_secs(8),exchange(&mut socket,dispatch.job))=>r.ok().and_then(Result::ok)};match result{Some(r)if r.id==expected=>{last_heard=Instant::now();let _=dispatch.reply.send(r.result);},_=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}}}
+            biased;
+            _=stop_rx.changed()=>break,
+            frame=socket.next()=>match frame {
+                Some(Ok(Message::Pong(_)))=>last_heard=Instant::now(),
+                Some(Ok(Message::Ping(p)))=>{last_heard=Instant::now();if socket.send(Message::Pong(p)).await.is_err(){break;}},
+                _=>break,
+            },
+            _=heartbeat.tick()=>{
+                if last_heard.elapsed()>Duration::from_secs(20)||socket.send(Message::Ping(vec![1].into())).await.is_err(){break;}
+            },
+            msg=rx.recv()=>{
+                let Some(dispatch)=msg else{break;};
+                if dispatch.reply.is_closed(){continue;}
+                let expected=dispatch.job.id;
+                let shutdown=dispatch.job.tool=="shutdown";
+                if !s.mark_executing(id,generation,expected){let _=dispatch.reply.send(fail("call no longer authorized"));continue;}
+                let result=tokio::select! {
+                    biased;
+                    _=stop_rx.changed()=>None,
+                    r=tokio::time::timeout(Duration::from_secs(8),exchange(&mut socket,dispatch.job))=>r.ok().and_then(Result::ok)
+                };
+                match result {
+                    Some(r) if r.id==expected=>{
+                        last_heard=Instant::now();
+                        let stopping=shutdown && r.result["isError"]!=true;
+                        let _=dispatch.reply.send(r.result);
+                        if stopping {
+                            // Wait for run_call to persist the result and set
+                            // Shutdown (or for concurrent revocation). Never
+                            // take another queued job after an accepted shutdown.
+                            let _=tokio::time::timeout(Duration::from_secs(5),stop_rx.changed()).await;
+                            break;
+                        }
+                    }
+                    _=>{let _=dispatch.reply.send(fail("agent call failed or revoked"));break;}
+                }
+            }
         }
     }
-    let _ = socket.close().await;
+    let terminal = *stop_rx.borrow();
+    match terminal {
+        ConnectionStop::Revoked => {
+            send_agent_close(&mut socket, CLOSE_REVOKED, "device revoked").await
+        }
+        ConnectionStop::Shutdown => {
+            send_agent_close(&mut socket, CLOSE_SHUTDOWN, "device shutdown").await
+        }
+        ConnectionStop::Running => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
+        }
+    }
     disconnect(&s, id, generation);
 }
 async fn exchange(socket: &mut WebSocket, job: Job) -> Result<Reply> {

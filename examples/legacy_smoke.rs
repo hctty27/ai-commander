@@ -193,6 +193,8 @@ async fn main() -> Result<()> {
                 "--allow-write",
                 "--allow-command",
                 "printf 'legacy command\\n'",
+                "--allow-command",
+                "cat",
                 "--state-dir",
             ])
             .arg(root.join("agent-state"))
@@ -654,6 +656,85 @@ async fn main() -> Result<()> {
             .mode()
             & 0o777
             == 0o600,
+    )?;
+    let active = h
+        .call(
+            "start_process",
+            json!({"deviceId":device,"command":"cat","timeout_ms":100}),
+        )
+        .await?;
+    let active_pid = active["structuredContent"]["pid"]
+        .as_u64()
+        .context("legacy active process")?;
+    let agent_pid = agent.0.id();
+    server.0.kill()?;
+    server.0.wait()?;
+    for _ in 0..120 {
+        if !Path::new(&format!("/proc/{active_pid}")).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    check(
+        "legacy agent survives relay outage and cleans old owned process",
+        agent.0.try_wait()?.is_none() && !Path::new(&format!("/proc/{active_pid}")).exists(),
+    )?;
+    server = Process(
+        Command::new(&args[1])
+            .arg(h.base.trim_start_matches("http://"))
+            .arg(root.join("relay.db"))
+            .env("AIC_TEST_OWNER_TOKEN", &h.token)
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    ensure!(
+        read_line(&mut server)?.contains("isolated preview"),
+        "legacy relay restart"
+    );
+    let mut online = false;
+    for _ in 0..150 {
+        if let Ok((200, _, devices)) = h.request("/devices", None, true, false).await {
+            if devices.as_array().is_some_and(|v| {
+                v.iter()
+                    .any(|d| d["id"] == device && d["status"] == "online")
+            }) {
+                online = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    check(
+        "legacy automatic reconnect same device and same process",
+        online && agent.0.id() == agent_pid && agent.0.try_wait()?.is_none(),
+    )?;
+    h.session = None;
+    let hello=h.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy-reconnect","version":"1.0"}})).await?;
+    h.protocol = hello["protocolVersion"]
+        .as_str()
+        .context("legacy reconnect protocol")?
+        .to_owned();
+    h.request(
+        "/mcp",
+        Some(json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+        true,
+        true,
+    )
+    .await?;
+    check(
+        "legacy real file read works after automatic reconnect",
+        h.call("read_file", json!({"deviceId":device,"path":"fixture.txt"}))
+            .await?["content"][0]["text"]
+            == "[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\nlegacy fixture\nsecond line",
+    )?;
+    check(
+        "legacy previous generation process ID no longer usable",
+        h.call(
+            "read_process_output",
+            json!({"deviceId":device,"pid":active_pid}),
+        )
+        .await?["isError"]
+            == true,
     )?;
     check(
         "shutdown accepted",

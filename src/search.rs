@@ -298,6 +298,36 @@ impl Searches {
             sessions: Mutex::new(HashMap::new()),
         }
     }
+    /// Cancel every worker from the disconnected generation and wait for
+    /// bounded completion; no stale search IDs can cross a reconnect.
+    pub fn disconnect(&self) -> Result<()> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for s in &sessions {
+            s.cancel.store(true, Ordering::Release);
+            s.changed.notify_all();
+        }
+        let until = Instant::now() + Duration::from_secs(4);
+        for s in &sessions {
+            let state = s.state.lock().unwrap();
+            let remaining = until.saturating_duration_since(Instant::now());
+            let (state, _) = s
+                .changed
+                .wait_timeout_while(state, remaining, |v| v.outcome.is_none())
+                .unwrap();
+            ensure!(
+                state.outcome.is_some(),
+                "search worker termination unconfirmed; reconnect refused"
+            );
+        }
+        self.sessions.lock().unwrap().clear();
+        Ok(())
+    }
     pub fn invoke(
         &self,
         name: &str,

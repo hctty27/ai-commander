@@ -107,6 +107,19 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
         check('HTTPS MCP read through encrypted WSS agent',read_encrypted_once(d['id'])['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nencrypted Rust agent fixture')
         deferred,cid=encrypted_once('start_process',{'deviceId':d['id'],'command':deferred_command,'timeout_ms':1500})
         check('encrypted deferred call polls exact durable ID without repeating command',bool(cid) and deferred['structuredContent']['status']=='finished' and 'encrypted deferred command' in deferred['content'][0]['text'])
+        old_pid=agent.pid
+        server.kill();server.wait(timeout=5)
+        time.sleep(.25)
+        check('encrypted agent survives abrupt relay outage',agent.poll() is None)
+        server=launch('server',[addr,str(db)],env,'HTTPS/WSS')
+        for _ in range(300):
+            if any(x['id']==d['id'] and x['status']=='online' for x in req(base+'/devices',context=context)[1]):break
+            time.sleep(.05)
+        else:raise AssertionError('automatic WSS reconnect never became online')
+        check('automatic WSS reconnect preserves same live process and identity',agent.pid==old_pid and agent.poll() is None)
+        assert mcp(owner,'initialize',params={'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'tls-fixture','version':'1'}})[0]==200
+        mcp(owner,'notifications/initialized',id=None)
+        check('encrypted file read works after automatic WSS reconnect',read_encrypted_once(d['id'])['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nencrypted Rust agent fixture')
         # Device grant remains on disk. Restart with a leaf signed by the same
         # trusted CA but for a different host; WSS must independently verify.
         agent.terminate();agent.wait(timeout=5);server.terminate();server.wait(timeout=5)

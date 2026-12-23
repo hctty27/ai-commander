@@ -70,6 +70,13 @@ impl Executor {
             config: DeviceConfig::default(),
         })
     }
+    pub fn disconnect(&self) -> Result<()> {
+        // Attempt both cleanups even if one fails. Preserve the authorized
+        // directory capability and preference instance across connections.
+        let search = self.searches.disconnect();
+        let process = self.processes.disconnect();
+        search.and(process)
+    }
     pub fn root_path(&self) -> &Path {
         &self.root
     }
