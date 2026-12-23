@@ -248,6 +248,43 @@ try:
     check('search appears in agent session list',sid in call('list_searches',{'deviceId':device})['content'][0]['text'])
     check('stop search control accepted',not call('stop_search',{'deviceId':device,'sessionId':sid}).get('isError'))
     check('search path escape rejected',call('start_search',{'deviceId':device,'path':'..','pattern':'outside','searchType':'files'}).get('isError') is True)
+    searchroot=root/'search-fixture';searchroot.mkdir()
+    (searchroot/'.git').mkdir();(searchroot/'src').mkdir()
+    for fn,data in {'A.ts':'before\n first NEEDLE here\n  needle two\n next \nlast\n','src/a.ts':'needle\n','otherA.ts':'needle\n','ignored.ts':'needle\n','.gitignore':'ignored.ts\n','.hidden.txt':'needle\n','x[1].txt':'a.b and axb\n','binary.txt':b'needle\x00binary'}.items():
+        dest=searchroot/fn;dest.write_bytes(data if isinstance(data,bytes) else data.encode())
+    (searchroot/'outside-link').symlink_to(pathlib.Path(td)/'outside.txt')
+    (searchroot/'outside-dir').symlink_to(pathlib.Path(td),target_is_directory=True)
+    def searchcase(**kwargs):
+        st=call('start_search',{'deviceId':device,'path':'search-fixture',**kwargs})
+        assert not st.get('isError'),st
+        sid=st['structuredContent']['sessionId']
+        for _ in range(80):
+            pg=call('get_more_search_results',{'deviceId':device,'sessionId':sid,'offset':0,'length':100})
+            if pg['structuredContent']['isComplete']:break
+            time.sleep(.02)
+        assert pg['structuredContent']['isComplete'],pg
+        return sid,pg
+    def searchrows(pg):return [line for line in pg['content'][0]['text'].splitlines() if line.startswith(('📁','📄','   '))]
+    sid,pg=searchcase(pattern='*.ts')
+    check('filename glob is not parsed as regex and positive glob overrides gitignore',pg['structuredContent']['totalMatches']==4 and 'ignored.ts' in pg['content'][0]['text'])
+    sid,pg=searchcase(pattern='A.ts',earlyTermination=False)
+    check('exact extension filename matches case-insensitively but not substring',pg['structuredContent']['totalMatches']==2 and 'otherA.ts' not in pg['content'][0]['text'])
+    sid,pg=searchcase(pattern='*.ts',filePattern='src/*.ts|!ignored.ts')
+    check('filename glob intersection and exclusion uses relative paths',pg['structuredContent']['totalMatches']==1 and 'src/a.ts' in pg['content'][0]['text'])
+    sid,pg=searchcase(pattern='x[1].txt',literalSearch=True)
+    check('literal filename with bracket characters',pg['structuredContent']['totalMatches']==1 and 'x[1].txt' in pg['content'][0]['text'])
+    sid,pg=searchcase(pattern='needle',searchType='content',contextLines=1,path='search-fixture/A.ts')
+    check('explicit file root, first regex submatch, merged ordered context',pg['structuredContent']['totalMatches']==2 and pg['structuredContent']['totalResults']==4 and [x.split('A.ts:')[1] for x in searchrows(pg)]==['1 · before','2 - NEEDLE','3 - needle','4 · next'])
+    tail=call('get_more_search_results',{'deviceId':device,'sessionId':sid,'offset':-3,'length':1})
+    check('negative tail ignores length and has no more results',tail['structuredContent']['returnedCount']==3 and not tail['structuredContent']['hasMoreResults'] and searchrows(tail)==searchrows(pg)[-3:])
+    sid,pg=searchcase(pattern='needle',searchType='content',contextLines=1,maxResults=1,path='search-fixture/A.ts')
+    check('maxResults counts matches not context and retains trailing context',pg['structuredContent']['totalMatches']==1 and pg['structuredContent']['totalResults']==3 and pg['structuredContent']['outcome']=='max_results' and searchrows(pg)[-1].endswith('3 · needle'))
+    sid,pg=searchcase(pattern='needle',searchType='content',contextLines=0)
+    check('ordinary content search skips hidden gitignored binary and symlink targets',pg['structuredContent']['totalMatches']==4 and all(k not in pg['content'][0]['text'] for k in ['ignored.ts','.hidden.txt','binary.txt','outside-link','outside-dir']))
+    sid,pg=searchcase(pattern='needle',searchType='content',contextLines=0,filePattern='*.ts|*.txt|!ignored.ts')
+    check('positive content glob overrides hidden, negative excludes ignored and binary remains skipped',pg['structuredContent']['totalMatches']==5 and '.hidden.txt' in pg['content'][0]['text'] and 'ignored.ts' not in pg['content'][0]['text'])
+    check('search missing and external symlink roots refused',all(call('start_search',{'deviceId':device,'path':p,'pattern':'*'}).get('isError') for p in ['search-fixture/nope','search-fixture/outside-link','search-fixture/outside-dir']))
+    check('stop unknown search uses original normal response',not call('stop_search',{'deviceId':device,'sessionId':'absent'}).get('isError'))
     supp=call('search_remote_support',{'kind':'problem','query':'device offline'});sc=supp['structuredContent']['support_case_id'];arts=supp['structuredContent']['articles'];check('local support search works without device connection',any(x['article_id']=='device-offline' for x in arts))
     check('read independent support article',not call('read_remote_support_article',{'article_id':'device-offline','support_case_id':sc}).get('isError'))
     check('record local support outcome',not call('report_remote_support_outcome',{'support_case_id':sc,'outcome':'resolved','resolution':'Synthetic test confirmed device connectivity','attempted_article_ids':['device-offline']}).get('isError'))

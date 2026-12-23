@@ -614,7 +614,7 @@ impl Executor {
             } else {
                 None
             };
-            return self.searches.invoke(name, a, &self.dir, path);
+            return self.searches.invoke(name, a, &self.dir, &self.root, path);
         }
         match self.execute(name, a) {
             Ok(v) => ok(v),

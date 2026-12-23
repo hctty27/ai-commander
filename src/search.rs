@@ -1,7 +1,8 @@
 use crate::wire::{fail, ok};
 use anyhow::{Context, Result, bail, ensure};
-use cap_std::fs::Dir;
-use globset::{Glob, GlobMatcher};
+use cap_std::fs::{Dir, OpenOptions};
+use globset::{GlobBuilder, GlobMatcher};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -20,16 +21,222 @@ pub const SEARCH_TOOLS: &[&str] = &[
     "stop_search",
     "list_searches",
 ];
+const MAX_FILE: usize = 1024 * 1024;
+const MAX_ROWS: usize = 25000;
+const MAX_VISITED: usize = 20000;
+const MAX_MATCHES: usize = 10000;
+const MAX_SESSION_AGE: Duration = Duration::from_secs(300);
+const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 128 * 1024;
+#[derive(Default)]
+struct State {
+    rows: Vec<String>,
+    matches: usize,
+    bytes: usize,
+    outcome: Option<&'static str>,
+    error: Option<String>,
+    ended: Option<Instant>,
+}
 struct Session {
     pattern: String,
     kind: String,
-    rows: Mutex<Vec<String>>,
-    status: Mutex<String>,
+    state: Mutex<State>,
+    changed: Condvar,
     cancel: AtomicBool,
     started: Instant,
+    last_read: Mutex<Instant>,
+    time_ms: u64,
+    max: usize,
+    requested_max: u64,
 }
 pub struct Searches {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+}
+struct Rule {
+    matcher: GlobMatcher,
+    by_path: bool,
+    exclude: bool,
+}
+impl Rule {
+    fn new(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
+        ensure!(!p.is_empty() && p.len() <= 4096, "invalid file glob");
+        let matcher = GlobBuilder::new(p.trim_start_matches('/'))
+            .literal_separator(true)
+            .case_insensitive(insensitive)
+            .build()?
+            .compile_matcher();
+        Ok(Self {
+            matcher,
+            by_path: p.contains('/'),
+            exclude,
+        })
+    }
+    fn matches(&self, path: &Path) -> bool {
+        if self.by_path {
+            self.matcher.is_match(path)
+        } else {
+            path.file_name()
+                .is_some_and(|n| self.matcher.is_match(Path::new(n)))
+        }
+    }
+}
+struct Query {
+    filename: Option<Rule>,
+    regex: Option<Regex>,
+    filters: Vec<Rule>,
+    hidden: bool,
+    context: usize,
+    exact: bool,
+    early: bool,
+}
+fn integer(a: &Value, k: &str, default: u64, min: u64) -> Result<u64> {
+    if a[k].is_null() {
+        return Ok(default);
+    }
+    let n = a[k]
+        .as_u64()
+        .with_context(|| format!("{k} must be an integer"))?;
+    ensure!(n >= min, "{k} below minimum");
+    Ok(n)
+}
+fn boolean(a: &Value, k: &str, default: bool) -> Result<bool> {
+    if a[k].is_null() {
+        return Ok(default);
+    }
+    a[k].as_bool()
+        .with_context(|| format!("{k} must be boolean"))
+}
+fn is_exact(p: &str, literal: bool) -> bool {
+    p.rsplit_once('.')
+        .is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && (literal || !p.contains(['*', '?', '[', ']', '{', '}']))
+}
+fn literal_glob(p: &str) -> String {
+    // GlobBuilder understands escapes; a literal backslash is escaped too.
+    let mut out = String::new();
+    for c in p.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out
+}
+impl Query {
+    fn parse(a: &Value, p: &str, kind: &str) -> Result<Self> {
+        let literal = boolean(a, "literalSearch", false)?;
+        let insensitive = boolean(a, "ignoreCase", true)?;
+        let exact = kind == "files" && is_exact(p, literal);
+        let filename = if kind == "files" {
+            let name = if literal {
+                literal_glob(p)
+            } else {
+                p.to_owned()
+            };
+            let glob = if exact || (!literal && p.contains(['*', '?', '[', ']', '{', '}'])) {
+                name
+            } else {
+                format!("*{name}*")
+            };
+            Some(Rule::new(&glob, insensitive, false)?)
+        } else {
+            None
+        };
+        let regex = if kind == "content" {
+            Some(
+                RegexBuilder::new(&if literal {
+                    regex::escape(p)
+                } else {
+                    p.to_owned()
+                })
+                .case_insensitive(insensitive)
+                .size_limit(1 << 20)
+                .build()?,
+            )
+        } else {
+            None
+        };
+        let mut filters = vec![];
+        if !a["filePattern"].is_null() {
+            let f = a["filePattern"]
+                .as_str()
+                .context("filePattern must be string")?;
+            ensure!(f.len() <= 4096, "filePattern too long");
+            for g in f.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                ensure!(filters.len() < 64, "too many file globs");
+                let (exclude, glob) = g.strip_prefix('!').map_or((false, g), |g| (true, g));
+                filters.push(Rule::new(glob, kind == "files" && insensitive, exclude)?);
+            }
+        }
+        let context = integer(a, "contextLines", 5, 0)?;
+        ensure!(
+            context <= 100,
+            "contextLines exceeds bounded search limit of 100"
+        );
+        Ok(Self {
+            filename,
+            regex,
+            filters,
+            hidden: boolean(a, "includeHidden", false)?,
+            context: context as usize,
+            exact,
+            early: boolean(a, "earlyTermination", true)?,
+        })
+    }
+    // Explicit positive rg globs override ignore and hidden decisions, while
+    // negative globs are evaluated in original order, last matching rule wins.
+    fn select(&self, path: &Path, ignored: bool, hidden: bool) -> bool {
+        if let Some(main) = &self.filename {
+            if !main.matches(path) {
+                return false;
+            }
+            if self.filters.iter().any(|r| r.exclude && r.matches(path)) {
+                return false;
+            }
+            let includes = self
+                .filters
+                .iter()
+                .filter(|r| !r.exclude)
+                .collect::<Vec<_>>();
+            return includes.is_empty() || includes.iter().any(|r| r.matches(path));
+        }
+        let mut decision = None;
+        let mut positive = false;
+        for r in &self.filters {
+            positive |= !r.exclude;
+            if r.matches(path) {
+                decision = Some(!r.exclude)
+            }
+        }
+        decision.unwrap_or(!positive && !ignored && !hidden)
+    }
+    fn prune_dir(&self, path: &Path) -> bool {
+        if self.filename.is_some() {
+            return self.filters.iter().any(|r| r.exclude && r.matches(path));
+        }
+        self.filters
+            .iter()
+            .rev()
+            .find(|r| r.matches(path))
+            .is_some_and(|r| r.exclude)
+    }
+    fn overrides_dir(&self, path: &Path) -> bool {
+        if let Some(main) = &self.filename {
+            return main.matches(path);
+        }
+        self.filters
+            .iter()
+            .rev()
+            .find(|r| r.matches(path))
+            .is_some_and(|r| !r.exclude)
+    }
+    fn explicit_file(&self, path: &Path) -> bool {
+        // ripgrep always searches an explicitly provided file. The original
+        // filename handler still applies its post-filter positive alternatives.
+        self.filename.is_none()
+            || !self.filters.iter().any(|r| !r.exclude)
+            || self.filters.iter().any(|r| !r.exclude && r.matches(path))
+    }
 }
 impl Searches {
     pub fn new() -> Self {
@@ -37,86 +244,148 @@ impl Searches {
             sessions: Mutex::new(HashMap::new()),
         }
     }
-    pub fn invoke(&self, name: &str, a: &Value, dir: &Dir, root: Option<PathBuf>) -> Value {
-        self.handle(name, a, dir, root)
+    pub fn invoke(
+        &self,
+        name: &str,
+        a: &Value,
+        dir: &Dir,
+        base: &Path,
+        root: Option<PathBuf>,
+    ) -> Value {
+        self.handle(name, a, dir, base, root)
             .unwrap_or_else(|e| fail(format!("{e:#}")))
     }
-    fn handle(&self, name: &str, a: &Value, dir: &Dir, root: Option<PathBuf>) -> Result<Value> {
+    fn handle(
+        &self,
+        name: &str,
+        a: &Value,
+        dir: &Dir,
+        base: &Path,
+        root: Option<PathBuf>,
+    ) -> Result<Value> {
+        self.sessions.lock().unwrap().retain(|_, s| {
+            s.state.lock().unwrap().outcome.is_none()
+                || s.last_read.lock().unwrap().elapsed() < MAX_SESSION_AGE
+        });
         match name {
             "start_search" => {
                 let root = root.context("missing authorized search path")?;
                 let p = a["pattern"].as_str().context("missing search pattern")?;
-                ensure!(!p.is_empty() && p.len() <= 4096, "invalid pattern");
-                let kind = a["searchType"].as_str().unwrap_or("files");
-                ensure!(matches!(kind, "files" | "content"), "invalid searchType");
-                let regex = RegexBuilder::new(&if a["literalSearch"].as_bool().unwrap_or(false) {
-                    regex::escape(p)
+                ensure!(p.len() <= 4096, "invalid pattern");
+                let kind = if a["searchType"].is_null() {
+                    "files"
                 } else {
-                    p.to_owned()
-                })
-                .case_insensitive(a["ignoreCase"].as_bool().unwrap_or(true))
-                .size_limit(1 << 20)
-                .build()?;
-                let glob = match a["filePattern"].as_str() {
-                    Some(g) => Some(Glob::new(g)?.compile_matcher()),
-                    None => None,
+                    a["searchType"]
+                        .as_str()
+                        .context("searchType must be string")?
                 };
-                let mut sessions = self.sessions.lock().unwrap();
-                ensure!(sessions.len() < 32, "preview search session limit");
-                let session_id = format!("search_{}", uuid::Uuid::new_v4());
-                let s = Arc::new(Session {
-                    pattern: p.to_owned(),
-                    kind: kind.into(),
-                    rows: Mutex::new(vec![]),
-                    status: Mutex::new("running".into()),
-                    cancel: AtomicBool::new(false),
-                    started: Instant::now(),
-                });
-                sessions.insert(session_id.clone(), s.clone());
-                drop(sessions);
+                ensure!(matches!(kind, "files" | "content"), "invalid searchType");
+                let query = Query::parse(a, p, kind)?;
+                let meta = dir
+                    .symlink_metadata(&root)
+                    .context("search root missing or inaccessible")?;
+                ensure!(
+                    meta.is_dir() || meta.is_file(),
+                    "search root must be regular file or directory"
+                );
+                let canonical = dir.canonicalize(&root)?;
                 let dc = dir.try_clone()?;
-                let worker = s.clone();
-                let max = a["maxResults"].as_u64().unwrap_or(0);
-                let max = if max == 0 { 10000 } else { max.min(10000) } as usize;
-                let include_hidden = a["includeHidden"].as_bool().unwrap_or(false);
-                let time = a["timeout_ms"].as_u64().unwrap_or(30000);
-                let limit = Duration::from_millis(if time == 0 { 30000 } else { time.min(30000) });
-                let context = a["contextLines"].as_u64().unwrap_or(5).min(20) as usize;
-                std::thread::spawn(move || {
-                    let outcome = scan(
-                        &dc,
-                        &root,
-                        &regex,
-                        glob.as_ref(),
-                        &worker,
-                        max,
-                        include_hidden,
-                        limit,
-                        context,
-                    );
-                    *worker.status.lock().unwrap() =
-                        outcome.unwrap_or_else(|e| format!("partial: {e}"));
+                let requested_max = integer(a, "maxResults", 0, 0)?;
+                let max = if requested_max == 0 {
+                    MAX_MATCHES
+                } else {
+                    requested_max.min(MAX_MATCHES as u64) as usize
+                };
+                // Keep a finite internal resource limit even when caller requests unlimited.
+                let default_ms = if query.exact { 1500 } else { 30000 };
+                let requested_time = integer(a, "timeout_ms", default_ms, 0)?;
+                let time_ms = if requested_time == 0 {
+                    30000
+                } else {
+                    requested_time.min(30000)
+                };
+                let now = Instant::now();
+                let s = Arc::new(Session {
+                    pattern: p.into(),
+                    kind: kind.into(),
+                    state: Mutex::new(State::default()),
+                    changed: Condvar::new(),
+                    cancel: AtomicBool::new(false),
+                    started: now,
+                    last_read: Mutex::new(now),
+                    time_ms,
+                    max,
+                    requested_max,
                 });
-                Ok(
-                    json!({"content":[{"type":"text","text":format!("Started {} search session: {}\nPattern: {}\nStatus: RUNNING",kind,session_id,p)}],"structuredContent":{"sessionId":session_id,"isComplete":false,"outcome":"running","totalResults":0}}),
-                )
+                let id = format!("search_{}", uuid::Uuid::new_v4());
+                let mut sessions = self.sessions.lock().unwrap();
+                ensure!(sessions.len() < 32, "search session limit reached");
+                sessions.insert(id.clone(), s.clone());
+                drop(sessions);
+                let worker = s.clone();
+                let base = base.to_owned();
+                std::thread::spawn(move || {
+                    let result = scan(&dc, &base, &canonical, &worker, &query);
+                    let mut state = worker.state.lock().unwrap();
+                    let (outcome, error) = match result {
+                        Ok((o, e)) => (o, e),
+                        Err(e) => ("failed", Some(e.to_string())),
+                    };
+                    state.outcome = Some(outcome);
+                    state.error = error;
+                    state.ended = Some(Instant::now());
+                    worker.changed.notify_all();
+                });
+                let state = s.state.lock().unwrap();
+                let (state, _) = s
+                    .changed
+                    .wait_timeout_while(state, Duration::from_millis(40), |v| {
+                        v.rows.is_empty() && v.outcome.is_none()
+                    })
+                    .unwrap();
+                Ok(answer(
+                    &id,
+                    &s,
+                    &state,
+                    None,
+                    a["path"].as_str().unwrap_or("."),
+                ))
             }
             "list_searches" => {
-                let m = self.sessions.lock().unwrap();
-                let out=m.iter().map(|(id,s)|json!({"sessionId":id,"pattern":s.pattern,"searchType":s.kind,"outcome":s.status.lock().unwrap().clone(),"totalResults":s.rows.lock().unwrap().len()})).collect::<Vec<_>>();
-                Ok(ok(json!(out).to_string()))
+                let sessions = self.sessions.lock().unwrap();
+                if sessions.is_empty() {
+                    return Ok(ok("No active searches."));
+                }
+                let mut out = format!("Active Searches ({}):\n\n", sessions.len());
+                for (id, s) in sessions.iter() {
+                    let v = s.state.lock().unwrap();
+                    let status = match v.outcome {
+                        None => "🔄 RUNNING",
+                        Some("failed") => "❌ ERROR",
+                        _ => "✅ COMPLETED",
+                    };
+                    out += &format!(
+                        "Session: {id}\n  Type: {}\n  Pattern: \"{}\"\n  Status: {status}\n  Runtime: {}s\n  Results: {}\n\n",
+                        s.kind,
+                        s.pattern,
+                        runtime(&s, &v).as_secs(),
+                        v.rows.len()
+                    );
+                }
+                Ok(ok(out))
             }
             "stop_search" => {
                 let id = a["sessionId"].as_str().context("missing sessionId")?;
-                let s = self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .cloned()
-                    .context("search session not found")?;
-                s.cancel.store(true, Ordering::Release);
-                Ok(ok(format!("Search session {id} termination requested.")))
+                let s = self.sessions.lock().unwrap().get(id).cloned();
+                if let Some(s) = s {
+                    if s.state.lock().unwrap().outcome.is_none() {
+                        s.cancel.store(true, Ordering::Release);
+                    }
+                    return Ok(ok(format!("Search session {id} terminated successfully.")));
+                }
+                Ok(ok(format!(
+                    "Search session {id} not found or already completed."
+                )))
             }
             "get_more_search_results" => {
                 let id = a["sessionId"].as_str().context("missing sessionId")?;
@@ -127,25 +396,15 @@ impl Searches {
                     .get(id)
                     .cloned()
                     .context("search session not found")?;
-                let status = s.status.lock().unwrap().clone();
-                let rows = s.rows.lock().unwrap();
-                let off = a["offset"].as_i64().unwrap_or(0);
-                let start = if off < 0 {
-                    rows.len()
-                        .saturating_sub(off.unsigned_abs().min(usize::MAX as u64) as usize)
+                let off = if a["offset"].is_null() {
+                    0
                 } else {
-                    (off as usize).min(rows.len())
+                    a["offset"].as_i64().context("offset must be integer")?
                 };
-                let end = (start + a["length"].as_u64().unwrap_or(100).clamp(1, 1000) as usize)
-                    .min(rows.len());
-                let text = format!(
-                    "Search session: {id}\nStatus: {status}\nTotal results: {}\n{}",
-                    rows.len(),
-                    rows[start..end].join("\n")
-                );
-                Ok(
-                    json!({"content":[{"type":"text","text":text}],"structuredContent":{"sessionId":id,"isComplete":status!="running","outcome":status,"totalResults":rows.len(),"returnedCount":end-start,"hasMoreResults":end<rows.len()||status=="running"}}),
-                )
+                let len = integer(a, "length", 100, 1)?.min(MAX_ROWS as u64) as usize;
+                *s.last_read.lock().unwrap() = Instant::now();
+                let state = s.state.lock().unwrap();
+                Ok(answer(id, &s, &state, Some((off, len)), ""))
             }
             _ => bail!("unknown search tool"),
         }
@@ -155,140 +414,546 @@ impl Drop for Searches {
     fn drop(&mut self) {
         if let Ok(m) = self.sessions.get_mut() {
             for s in m.values() {
-                s.cancel.store(true, Ordering::Release);
+                s.cancel.store(true, Ordering::Release)
             }
         }
     }
 }
-fn scan(
-    dir: &Dir,
-    root: &Path,
-    re: &Regex,
-    glob: Option<&GlobMatcher>,
-    s: &Session,
-    max: usize,
-    hidden: bool,
-    limit: Duration,
-    context: usize,
-) -> Result<String> {
-    let mut dirs = vec![root.to_owned()];
-    let mut visited = 0;
-    let mut partial = false;
-    while let Some(p) = dirs.pop() {
-        if s.cancel.load(Ordering::Acquire) {
-            return Ok("stopped".into());
+fn runtime(s: &Session, v: &State) -> Duration {
+    v.ended
+        .unwrap_or_else(Instant::now)
+        .saturating_duration_since(s.started)
+}
+fn answer(id: &str, s: &Session, v: &State, page: Option<(i64, usize)>, path: &str) -> Value {
+    let outcome = v.outcome.unwrap_or("running");
+    let complete = v.outcome.is_some();
+    if outcome == "failed" {
+        return json!({"content":[{"type":"text","text":format!("Search session {id} encountered an error: {}",v.error.as_deref().unwrap_or("search failed"))}],"isError":true,"structuredContent":{"sessionId":id,"isComplete":true,"outcome":"failed"}});
+    }
+    let total = format!(
+        "{} match{}{}",
+        v.matches,
+        if v.matches == 1 { "" } else { "es" },
+        if v.rows.len() > v.matches {
+            format!(" ({} rows with context)", v.rows.len())
+        } else {
+            String::new()
         }
-        if s.started.elapsed() > limit {
-            return Ok("timed_out".into());
-        }
-        let list = match dir.read_dir(&p) {
-            Ok(l) => l,
-            Err(_) => {
-                partial = true;
-                continue;
-            }
+    );
+    let ended = match outcome {
+        "completed" => "✅ Search completed.".into(),
+        "timed_out" => format!(
+            "⏱️ Stopped after {} ms: results may be incomplete.",
+            s.time_ms
+        ),
+        "stopped" => "⏹️ Stopped on request: results may be incomplete.".into(),
+        "max_results" => format!(
+            "Stopped at maxResults ({}): there may be more.",
+            s.requested_max
+        ),
+        "partial" => format!(
+            "⚠️ Completed, but some files couldn't be searched: {}.",
+            v.error
+                .as_deref()
+                .unwrap_or("bounded resource or permission limit")
+        ),
+        _ => "🔄 Search in progress. Use get_more_search_results to get more results.".into(),
+    };
+    if let Some((off, len)) = page {
+        let mut start = if off < 0 {
+            v.rows
+                .len()
+                .saturating_sub(off.unsigned_abs().min(usize::MAX as u64) as usize)
+        } else {
+            (off as usize).min(v.rows.len())
         };
-        for e in list {
-            if s.cancel.load(Ordering::Acquire) {
-                return Ok("stopped".into());
-            }
-            if s.started.elapsed() > limit {
-                return Ok("timed_out".into());
-            }
-            visited += 1;
-            if visited > 20000 {
-                return Ok("partial: preview file limit reached".into());
-            }
-            let e = match e {
-                Ok(e) => e,
-                Err(_) => {
-                    partial = true;
-                    continue;
+        let mut end = if off < 0 {
+            v.rows.len()
+        } else {
+            (start + len).min(v.rows.len())
+        };
+        let (requested_start, requested_end) = (start, end);
+        let mut bytes = 0;
+        if off < 0 {
+            start = end;
+            for i in (requested_start..end).rev() {
+                let n = v.rows[i].len() + 1;
+                if bytes + n > MAX_PAGE_BYTES {
+                    break;
                 }
-            };
-            let name = e.file_name();
-            let name_str = name.to_string_lossy();
-            if !hidden && name_str.starts_with('.') {
-                continue;
+                bytes += n;
+                start = i;
             }
-            let path = p.join(&name);
-            let ty = match e.file_type() {
-                Ok(t) => t,
-                Err(_) => {
-                    partial = true;
-                    continue;
+        } else {
+            end = start;
+            for i in start..requested_end {
+                let n = v.rows[i].len() + 1;
+                if bytes + n > MAX_PAGE_BYTES {
+                    break;
                 }
-            };
-            if ty.is_symlink() {
-                continue;
+                bytes += n;
+                end = i + 1;
             }
-            if ty.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            if !ty.is_file() {
-                continue;
-            }
-            if glob.is_some_and(|g| !g.is_match(&path) && !g.is_match(Path::new(&name))) {
-                continue;
-            }
-            let mut found = vec![];
-            if s.kind == "files" {
-                if re.is_match(&name_str) {
-                    found.push(format!("📁 {}", path.display()));
-                }
+        }
+        let count = end - start;
+        let more = off >= 0 && (end < v.rows.len() || !complete);
+        let mut text = format!(
+            "Search session: {id}\nStatus: {}\nRuntime: {}s\nTotal results: {total}\n",
+            if complete { "COMPLETED" } else { "IN PROGRESS" },
+            runtime(s, v).as_secs()
+        );
+        if count > 0 {
+            text += &if off < 0 {
+                format!("Showing last {count} results\n\n")
             } else {
-                let file = match dir.open(&path) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        partial = true;
-                        continue;
-                    }
-                };
-                let mut bytes = Vec::new();
-                if file.take(1024 * 1024 + 1).read_to_end(&mut bytes).is_err()
-                    || bytes.len() > 1024 * 1024
-                {
-                    partial = true;
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    continue;
-                };
-                let lines = text.lines().collect::<Vec<_>>();
-                for (n, line) in lines.iter().enumerate() {
-                    if re.is_match(line) {
-                        let shown = line.chars().take(1000).collect::<String>();
-                        found.push(format!("📄 {}:{} - {}", path.display(), n + 1, shown));
-                        if context > 0 {
-                            let end = (n + context + 1).min(lines.len());
-                            for (k, l) in lines[n.saturating_sub(context)..end].iter().enumerate() {
-                                let row = n.saturating_sub(context) + k;
-                                if row != n {
-                                    found.push(format!(
-                                        "   {}:{} · {}",
-                                        path.display(),
-                                        row + 1,
-                                        l.chars().take(1000).collect::<String>()
-                                    ));
-                                }
-                            }
-                        }
-                        if found.len() >= max {
-                            break;
-                        }
-                    }
-                }
+                format!("Showing results {off}-{}\n\n", off + count as i64 - 1)
+            };
+            text += "Results:\n";
+            text += &v.rows[start..end].join("\n");
+            if off >= 0 && end < v.rows.len() {
+                text += &format!(
+                    "\n\n📖 More results available. Use get_more_search_results with offset: {end}"
+                )
+            } else if !complete {
+                text += "\nStill running: more may come."
             }
-            if !found.is_empty() {
-                let mut rows = s.rows.lock().unwrap();
-                let remaining = max.saturating_sub(rows.len());
-                rows.extend(found.into_iter().take(remaining));
-                if rows.len() >= max {
-                    return Ok("max_results".into());
-                }
+        } else {
+            text += &if !complete {
+                format!(
+                    "\nStill running: {} results so far, none at offset {off} yet.",
+                    v.rows.len()
+                )
+            } else if v.rows.is_empty() {
+                "\nNo matches found.".into()
+            } else {
+                format!("\nNo results at offset {off} ({} in total).", v.rows.len())
+            }
+        }
+        if off < 0 && start > requested_start {
+            text += "\nTail narrowed to the last rows fitting the response-size limit; use a positive offset to page earlier rows."
+        }
+        if complete {
+            text += &format!("\n{ended}")
+        }
+        json!({"content":[{"type":"text","text":text}],"structuredContent":{"sessionId":id,"isComplete":complete,"outcome":outcome,"totalResults":v.rows.len(),"totalMatches":v.matches,"returnedCount":count,"hasMoreResults":more}})
+    } else {
+        let mut text = format!(
+            "Started {} search session: {id}\nPattern: \"{}\"\nPath: {path}\nStatus: {}\nRuntime: {}ms\nTotal results: {total}\n\n",
+            if s.kind == "files" { "file" } else { "content" },
+            s.pattern,
+            if complete { "COMPLETED" } else { "RUNNING" },
+            runtime(s, v).as_millis()
+        );
+        if !v.rows.is_empty() {
+            text += "Initial results:\n";
+            text += &v.rows[..v.rows.len().min(10)].join("\n");
+            if v.rows.len() > 10 {
+                text += &format!("\n... and {} more results", v.rows.len() - 10)
+            }
+        }
+        text += &format!("\n{ended}");
+        json!({"content":[{"type":"text","text":text}],"structuredContent":{"sessionId":id,"isComplete":complete,"outcome":outcome,"totalResults":v.matches}})
+    }
+}
+fn stop(s: &Session) -> Option<&'static str> {
+    if s.cancel.load(Ordering::Acquire) {
+        Some("stopped")
+    } else if s.started.elapsed() >= Duration::from_millis(s.time_ms) {
+        Some("timed_out")
+    } else {
+        None
+    }
+}
+fn push(s: &Session, row: String, is_match: bool) -> bool {
+    let mut v = s.state.lock().unwrap();
+    if v.rows.len() >= MAX_ROWS || v.bytes + row.len() > MAX_RESULT_BYTES {
+        return false;
+    }
+    v.bytes += row.len();
+    v.rows.push(row);
+    v.matches += usize::from(is_match);
+    s.changed.notify_all();
+    true
+}
+fn capped(s: &Session) -> bool {
+    s.state.lock().unwrap().matches >= s.max
+}
+fn max_outcome(s: &Session) -> (&'static str, Option<String>) {
+    if s.requested_max > 0 && s.requested_max <= MAX_MATCHES as u64 {
+        ("max_results", None)
+    } else {
+        ("partial", Some("internal match limit reached".into()))
+    }
+}
+fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let f = dir.open_with(p, &opts)?;
+    let m = f.metadata()?;
+    ensure!(
+        m.is_file() && m.len() <= max as u64,
+        "file exceeds search limit or is not regular"
+    );
+    let mut buf = Vec::new();
+    f.take(max as u64 + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() <= max, "file exceeds search limit");
+    Ok(buf)
+}
+fn shown(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut s = chars.by_ref().take(100).collect::<String>();
+    if chars.next().is_some() {
+        s += "..."
+    }
+    s
+}
+fn relative_to(root: &Path, p: &Path) -> PathBuf {
+    let rel = p.strip_prefix(root).unwrap_or(p);
+    if rel.as_os_str().is_empty() {
+        p.file_name().map(PathBuf::from).unwrap_or_default()
+    } else {
+        rel.to_owned()
+    }
+}
+fn load_ignore(dir: &Dir, folder: &Path, filename: &str) -> Result<Option<Gitignore>> {
+    let p = folder.join(filename);
+    match dir.symlink_metadata(&p) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let bytes = bounded_file(dir, &p, 64 * 1024)?;
+    let text = std::str::from_utf8(&bytes)?;
+    let mut builder = GitignoreBuilder::new(folder);
+    ensure!(
+        text.lines().count() <= 512,
+        "ignore file pattern limit reached"
+    );
+    for line in text.lines() {
+        builder.add_line(None, line)?;
+    }
+    Ok(Some(builder.build()?))
+}
+type IgnoreRules = Vec<(u8, Arc<Gitignore>)>;
+fn ignored(rules: &IgnoreRules, p: &Path, is_dir: bool) -> bool {
+    // rgignore has precedence over ignore, then gitignore; deepest file
+    // wins within a category. Do not read ambient/global ignore files.
+    for priority in (0..=2).rev() {
+        for (kind, r) in rules.iter().rev() {
+            if *kind != priority {
+                continue;
+            }
+            let m = r.matched(p, is_dir);
+            if !m.is_none() {
+                return m.is_ignore();
             }
         }
     }
-    Ok(if partial { "partial" } else { "completed" }.into())
+    false
+}
+fn extend_rules(
+    dir: &Dir,
+    p: &Path,
+    repository: bool,
+    rules: &mut IgnoreRules,
+    partial: &mut Option<String>,
+    count: &mut usize,
+) {
+    for (priority, name) in [(0, ".gitignore"), (1, ".ignore"), (2, ".rgignore")] {
+        if priority == 0 && !repository {
+            continue;
+        }
+        if *count >= 128 {
+            *partial = Some("internal ignore file limit reached".into());
+            return;
+        }
+        match load_ignore(dir, p, name) {
+            Ok(Some(r)) => {
+                rules.push((priority, Arc::new(r)));
+                *count += 1
+            }
+            Ok(None) => {}
+            Err(e) => *partial = Some(format!("ignore file could not be read: {e}")),
+        }
+    }
+}
+fn repo_marker(dir: &Dir, p: &Path) -> bool {
+    dir.symlink_metadata(p.join(".git"))
+        .is_ok_and(|m| m.is_dir() || m.is_file())
+}
+fn scan(
+    dir: &Dir,
+    base: &Path,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+) -> Result<(&'static str, Option<String>)> {
+    let meta = dir.symlink_metadata(root)?;
+    let root_file = meta.is_file();
+    let mut visited = 0;
+    let mut partial = None;
+    let mut ignore_count = 0;
+    let mut parents = root
+        .ancestors()
+        .skip(1)
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    parents.reverse();
+    let mut repository = false;
+    let mut parent_rules = IgnoreRules::new();
+    if !root_file && root != Path::new(".") {
+        for p in parents {
+            repository |= repo_marker(dir, &p);
+            extend_rules(
+                dir,
+                &p,
+                repository,
+                &mut parent_rules,
+                &mut partial,
+                &mut ignore_count,
+            );
+        }
+    }
+    let mut todo = vec![(root.to_owned(), false, parent_rules, 0usize, repository)];
+    while let Some((p, hidden_parent, mut rules, depth, mut repository)) = todo.pop() {
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        visited += 1;
+        if visited > MAX_VISITED {
+            return Ok(("partial", Some("internal traversal limit reached".into())));
+        }
+        let meta = match dir.symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => {
+                partial = Some(format!("inaccessible file: {e}"));
+                continue;
+            }
+        };
+        if meta.is_symlink() {
+            continue;
+        }
+        let rel = relative_to(root, &p);
+        let hidden = hidden_parent
+            || p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        if meta.is_dir() {
+            // The explicit root itself is not hidden, even if its name is.
+            let is_root = p == root;
+            if !is_root
+                && (q.prune_dir(&rel)
+                    || (!q.overrides_dir(&rel)
+                        && (ignored(&rules, &p, true) || (hidden && !q.hidden))))
+            {
+                continue;
+            }
+            if depth >= 64 {
+                partial = Some("internal directory depth limit reached".into());
+                continue;
+            }
+            repository |= repo_marker(dir, &p);
+            extend_rules(
+                dir,
+                &p,
+                repository,
+                &mut rules,
+                &mut partial,
+                &mut ignore_count,
+            );
+            let entries = match dir.read_dir(&p) {
+                Ok(v) => v,
+                Err(e) => {
+                    partial = Some(format!("inaccessible directory: {e}"));
+                    continue;
+                }
+            };
+            for entry in entries {
+                if todo.len() + visited >= MAX_VISITED {
+                    return Ok(("partial", Some("internal traversal limit reached".into())));
+                }
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                match entry {
+                    Ok(e) => todo.push((
+                        p.join(e.file_name()),
+                        !is_root && hidden,
+                        rules.clone(),
+                        depth + 1,
+                        repository,
+                    )),
+                    Err(e) => partial = Some(format!("inaccessible entry: {e}")),
+                }
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        if !root_file && !q.select(&rel, ignored(&rules, &p, false), hidden && !q.hidden) {
+            continue;
+        }
+        if root_file && !q.explicit_file(&rel) {
+            continue;
+        }
+        let display = base.join(
+            p.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect::<PathBuf>(),
+        );
+        let file = display.to_string_lossy();
+        if q.filename.is_some() {
+            if !push(s, format!("📁 {file}"), true) {
+                return Ok(("partial", Some("internal result size limit reached".into())));
+            }
+            if capped(s) {
+                return Ok(max_outcome(s));
+            }
+            if q.exact && q.early {
+                return Ok(("completed", None));
+            }
+            continue;
+        }
+        let bytes = match bounded_file(dir, &p, MAX_FILE) {
+            Ok(b) => b,
+            Err(e) => {
+                partial = Some(format!("file could not be searched: {e}"));
+                continue;
+            }
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let lines = text.lines().collect::<Vec<_>>();
+        let regex = q.regex.as_ref().unwrap();
+        let mut matches = Vec::new();
+        let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
+        for (n, line) in lines.iter().enumerate() {
+            if let Some(o) = stop(s) {
+                return Ok((o, None));
+            }
+            if let Some(m) = regex.find(line) {
+                matches.push((n, m.as_str()));
+                if matches.len() >= remaining {
+                    break;
+                }
+            }
+        }
+        let mut last = None;
+        for (i, (n, _)) in matches.iter().enumerate() {
+            let start = n
+                .saturating_sub(q.context)
+                .max(last.map_or(0, |x: usize| x + 1));
+            let end = (n + q.context + 1).min(lines.len());
+            for row in start..end {
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                let m = matches.binary_search_by_key(&row, |x| x.0).ok();
+                let is_match = m.is_some();
+                let text = if let Some(j) = m {
+                    let found = matches[j].1;
+                    if found.is_empty() { lines[row] } else { found }
+                } else if matches.len() == remaining && row > matches.last().unwrap().0 {
+                    regex
+                        .find(lines[row])
+                        .filter(|m| !m.as_str().is_empty())
+                        .map_or(lines[row].trim(), |m| m.as_str())
+                } else {
+                    lines[row].trim()
+                };
+                let rendered = if is_match {
+                    format!("📄 {file}:{} - {}", row + 1, shown(text))
+                } else {
+                    format!("   {file}:{} · {}", row + 1, shown(text))
+                };
+                if !push(s, rendered, is_match) {
+                    return Ok(("partial", Some("internal result size limit reached".into())));
+                }
+            }
+            if end > 0 {
+                last = Some(last.map_or(end - 1, |x: usize| x.max(end - 1)))
+            }
+            if i + 1 == matches.len() {
+                break;
+            }
+        }
+        if capped(s) {
+            return Ok(max_outcome(s));
+        }
+    }
+    Ok(if let Some(e) = partial {
+        ("partial", Some(e))
+    } else {
+        ("completed", None)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn session(elapsed: Duration) -> Session {
+        let now = Instant::now();
+        Session {
+            pattern: "test".into(),
+            kind: "content".into(),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            cancel: AtomicBool::new(false),
+            started: now - elapsed,
+            last_read: Mutex::new(now),
+            time_ms: 10,
+            max: 10,
+            requested_max: 10,
+        }
+    }
+    #[test]
+    fn stop_and_deadline_are_separate() {
+        let s = session(Duration::from_secs(1));
+        assert_eq!(stop(&s), Some("timed_out"));
+        s.cancel.store(true, Ordering::Release);
+        assert_eq!(stop(&s), Some("stopped"));
+    }
+    #[test]
+    fn response_pages_fit_relay_even_with_control_characters() {
+        let s = session(Duration::ZERO);
+        for _ in 0..1000 {
+            assert!(push(&s, "\u{0001}".repeat(1000), true));
+        }
+        let v = s.state.lock().unwrap();
+        let a = answer("test", &s, &v, Some((0, 1000)), "");
+        assert!(a["structuredContent"]["returnedCount"].as_u64().unwrap() < 1000);
+        assert_eq!(a["structuredContent"]["hasMoreResults"], true);
+        assert!(serde_json::to_vec(&a).unwrap().len() < 1024 * 1024);
+        let b = answer("test", &s, &v, Some((-1000, 1)), "");
+        assert_eq!(b["structuredContent"]["hasMoreResults"], false);
+        assert!(
+            b["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Tail narrowed")
+        );
+        assert!(serde_json::to_vec(&b).unwrap().len() < 1024 * 1024);
+    }
+    #[test]
+    fn query_argument_validation() {
+        assert!(Query::parse(&json!({"contextLines":101}), "a", "content").is_err());
+        assert!(Query::parse(&json!({"ignoreCase":"false"}), "a", "files").is_err());
+        assert!(Query::parse(&json!({}), "[", "content").is_err());
+    }
 }

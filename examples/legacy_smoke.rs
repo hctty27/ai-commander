@@ -259,6 +259,42 @@ async fn main() -> Result<()> {
         "actual MCP file read",
         val["content"][0]["text"] == "legacy fixture\nsecond line",
     )?;
+    let start=h.call("start_search",json!({"deviceId":device,"path":"fixture.txt","pattern":"legacy","searchType":"content","contextLines":1,"maxResults":1})).await?;
+    let session = start["structuredContent"]["sessionId"]
+        .as_str()
+        .context("legacy search session missing")?;
+    let mut page = Value::Null;
+    for _ in 0..50 {
+        page = h
+            .call(
+                "get_more_search_results",
+                json!({"deviceId":device,"sessionId":session,"offset":-2,"length":1}),
+            )
+            .await?;
+        if page["structuredContent"]["isComplete"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    check(
+        "legacy native search match and trailing context",
+        page["structuredContent"]["outcome"] == "max_results"
+            && page["structuredContent"]["totalMatches"] == 1
+            && page["structuredContent"]["totalResults"] == 2
+            && page["structuredContent"]["returnedCount"] == 2
+            && page["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("1 - legacy") && t.contains("2 · second line")),
+    )?;
+    check(
+        "legacy native search refuses outside symlink",
+        h.call(
+            "start_search",
+            json!({"deviceId":device,"path":"escape","pattern":"*"}),
+        )
+        .await?["isError"]
+            == true,
+    )?;
     check(
         "actual MCP file write",
         h.call(
