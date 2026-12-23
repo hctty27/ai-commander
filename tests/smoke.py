@@ -125,7 +125,17 @@ try:
     fixture_base='http://127.0.0.1:'+str(fixture_server.server_port)
     os.environ['AIC_URL_FIXTURE_ORIGIN']=fixture_base+'/'
     positive_url_fixture=os.environ.get('AIC_RUN_URL_FIXTURE')=='1'
-    agent_args=[str(BIN/'agent'),base,str(root),'synthetic-agent','--allow-write','--allow-command',"printf 'approved command\\n'",'--allow-command','cat','--state-dir',statepath]
+    approved_cmd="printf 'approved command\\n'"
+    slow_cmd="sleep 0.8; printf 'approved command\\n'"
+    lines_cmd="printf 'one\\ntwo\\nthree\\n'"
+    open_cmd="printf 'prompt>'; sleep 1; printf ' appended\\nnext\\n'"
+    utf8_cmd="printf '\\344'; sleep 0.05; printf '\\275\\240\\n'"
+    wait_cmd="sleep 3; printf 'later\\n'"
+    prompt_cmd="printf '>>> '; IFS= read -r v; printf 'answer:%s\\n>>> ' \"$v\"; IFS= read -r v"
+    ring_cmd="i=0; while [ \"$i\" -lt 34000 ]; do printf 'line-%05d\\n' \"$i\"; i=$((i+1)); done; printf 'TAIL-MARK\\n'"
+    agent_args=[str(BIN/'agent'),base,str(root),'synthetic-agent','--allow-write','--state-dir',statepath]
+    for command in [approved_cmd,slow_cmd,lines_cmd,open_cmd,utf8_cmd,wait_cmd,prompt_cmd,ring_cmd,'cat','sleep 4']:
+        agent_args += ['--allow-command',command]
     agent=subprocess.Popen(agent_args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
     line=agent.stdout.readline();m=re.search(r'Pairing code: ([A-Z0-9]+)',line);assert m,line
     assert req('/device/approve',{'user_code':m.group(1)},secret)[0]==200
@@ -198,7 +208,7 @@ try:
     check('write through external symlink denied',call('write_file',{'deviceId':device,'path':'escape','content':'bad','mode':'append'}).get('isError') is True and (pathlib.Path(td)/'outside.txt').read_text()=='not authorized')
 
     check('single online device selection works without deviceId',call('ping',{})['content'][0]['text']=='pong')
-    slow=rpc('tools/call',{'name':'start_process','arguments':{'deviceId':device,'command':"printf 'approved command\\n'",'timeout_ms':1000}})
+    slow=rpc('tools/call',{'name':'start_process','arguments':{'deviceId':device,'command':slow_cmd,'timeout_ms':1000}})
     callid=slow['structuredContent']['call_id']
     check('long running call immediately returns durable call_id',slow['structuredContent']['status'] in ('pending','executing'))
     check('deferred call appears in remote history',callid in call('list_remote_tool_calls',{})['content'][0]['text'])
@@ -206,7 +216,7 @@ try:
         status=call('get_tool_result',{'call_id':callid})['structuredContent']
         if status.get('result') is not None:break
         time.sleep(.05)
-    check('deferred status returns completed actual result',status['status']=='completed' and json.loads(status['result']['content'][0]['text'])['output']=='approved command')
+    check('deferred status returns completed actual result',status['status']=='completed' and status['result']['structuredContent']['status']=='finished' and 'Initial output:\napproved command' in status['result']['content'][0]['text'])
     check('repeat result query returns same execution without rerun',call('get_tool_result',{'call_id':callid})['structuredContent']['result']==status['result'])
     check('system process list shows own agent process',f'PID: {agent.pid},' in call('list_processes',{'deviceId':device})['content'][0]['text'])
     check('cannot kill unowned agent PID',call('kill_process',{'deviceId':device,'pid':agent.pid}).get('isError') is True)
@@ -229,13 +239,49 @@ try:
     check('review cancellation never executes',req('/review/decision',{'review_id':cid,'run':False},secret)[1]['status']=='cancelled' and not (root/'cancelled.txt').exists())
     check('dashboard cancelled review disappears',all(r['review_id']!=cid for r in req('/review/pending',token=secret)[1]))
     check('unapproved process command rejected',call('start_process',{'deviceId':device,'command':'echo unapproved','timeout_ms':100}).get('isError') is True)
-    p=call('start_process',{'deviceId':device,'command':"printf 'approved command\\n'",'timeout_ms':100});pr=json.loads(p['content'][0]['text']);check('locally preapproved command executed',pr['output']=='approved command')
-    cat=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});catpid=json.loads(cat['content'][0]['text'])['pid']
-    echo=call('interact_with_process',{'deviceId':device,'pid':catpid,'input':'test-session','timeout_ms':100});check('interactive process session returns output',json.loads(echo['content'][0]['text'])['output']=='test-session')
-    check('list owned sessions',any(x['pid']==catpid for x in json.loads(call('list_sessions',{'deviceId':device})['content'][0]['text'])))
+    p=call('start_process',{'deviceId':device,'command':approved_cmd,'timeout_ms':100});check('locally preapproved command executed',p['structuredContent']['status']=='finished' and 'Initial output:\napproved command' in p['content'][0]['text'])
+    cat=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});catpid=cat['structuredContent']['pid']
+    echo=call('interact_with_process',{'deviceId':device,'pid':catpid,'input':'test-session','timeout_ms':100});check('interactive process session returns output','Output:\ntest-session' in echo['content'][0]['text'])
+    check('list owned sessions',any(x['pid']==catpid for x in call('list_sessions',{'deviceId':device})['structuredContent']['sessions']))
     check('invalid pid denied',call('force_terminate',{'deviceId':device,'pid':0}).get('isError') is True)
     check('terminate owned process session',not call('force_terminate',{'deviceId':device,'pid':catpid}).get('isError'))
-    cat2=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});pid2=json.loads(cat2['content'][0]['text'])['pid'];check('kill_process stops owned session',not call('kill_process',{'deviceId':device,'pid':pid2}).get('isError'))
+    cat2=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});pid2=cat2['structuredContent']['pid'];check('kill_process stops owned session',not call('kill_process',{'deviceId':device,'pid':pid2}).get('isError'))
+    def psstart(command,timeout=1000): return call('start_process',{'deviceId':device,'command':command,'timeout_ms':timeout})
+    def psread(pid,offset=0,length=100,timeout=0): return call('read_process_output',{'deviceId':device,'pid':pid,'offset':offset,'length':length,'timeout_ms':timeout})['content'][0]['text']
+    def psterm(pid): return call('force_terminate',{'deviceId':device,'pid':pid})
+    completed=psstart(lines_cmd);pid=completed['structuredContent']['pid']
+    check('terminal start returns original text and structured status','Initial output:\none\ntwo\nthree' in completed['content'][0]['text'] and completed['structuredContent']['status']=='finished' and not completed['structuredContent']['waitCapped'])
+    tail=psread(pid,-2,1);absolute=psread(pid,1,1)
+    check('terminal tail respects length and absolute offset does not alter cursor','Reading last 1 lines (total: 3 lines)' in tail and '\n\ntwo\n' in tail and '\n\ntwo\n' in absolute)
+    first=psread(pid,0,1);again=psread(pid,2,1);rest=psread(pid)
+    check('terminal initial output did not consume cursor and absolute reads do not move it','\n\none\n' in first and '\n\nthree\n' in again and '\n\ntwo\nthree\n' in rest)
+    check('terminal completed session retains exit code and exhausted cursor','No output in requested range' in psread(pid) and 'exit code 0' in psread(pid))
+    openp=psstart(open_cmd,100)['structuredContent']['pid']
+    check('terminal partial open line visible only once','\n\nprompt>' in psread(openp) and 'No output in requested range' in psread(openp))
+    time.sleep(1.1)
+    check('terminal appended unfinished line returned without losing new bytes','prompt> appended\nnext' in psread(openp))
+    utf=psstart(utf8_cmd);check('terminal split UTF8 bytes decode into real character','你' in utf['content'][0]['text'] and '�' not in utf['content'][0]['text'])
+    cat=psstart('cat',100)['structuredContent']['pid']
+    no_wait=call('interact_with_process',{'deviceId':device,'pid':cat,'input':'no-wait-echo','wait_for_prompt':False})
+    check('terminal no-wait input returns no claimed output',no_wait['structuredContent']['status']=='running' and no_wait['structuredContent']['shownLines']==0 and 'Input sent' in no_wait['content'][0]['text'])
+    check('terminal no-wait response available on later read','no-wait-echo' in psread(cat,timeout=200))
+    check('terminal active-only session enumeration',any(x['pid']==cat for x in call('list_sessions',{'deviceId':device})['structuredContent']['sessions']) and all(x['pid']!=pid for x in call('list_sessions',{'deviceId':device})['structuredContent']['sessions']))
+    check('terminal force terminate confirms owned process stopped',not psterm(cat).get('isError') and not pathlib.Path(f'/proc/{cat}').exists())
+    check('terminal terminated output retained with real signal','signal SIGTERM' in psread(cat) and 'No output in requested range' in psread(cat))
+    prompt=psstart(prompt_cmd)['structuredContent'];p=prompt['pid']
+    check('terminal prompt state is detected from actual process output',prompt['status']=='waiting_for_input')
+    reply=call('interact_with_process',{'deviceId':device,'pid':p,'input':'value','timeout_ms':1000})
+    check('terminal prompt interaction actual output',reply['structuredContent']['status']=='waiting_for_input' and 'answer:value' in reply['content'][0]['text'])
+    psterm(p)
+    capped=psstart(wait_cmd,5000);check('terminal wait ceiling reports active process not false timeout',capped['structuredContent']['status']=='running' and capped['structuredContent']['waitCapped'] and capped['structuredContent']['waitLimitMs']==2000)
+    psterm(capped['structuredContent']['pid'])
+    sleeper=psstart('sleep 4',20)['structuredContent']['pid'];now=time.monotonic()
+    blocked=call('interact_with_process',{'deviceId':device,'pid':sleeper,'input':'x'*65536,'wait_for_prompt':False})
+    check('terminal blocked stdin fails quickly and explicitly reports uncertain partial write',blocked.get('isError') and 'do not retry automatically' in blocked['content'][0]['text'] and time.monotonic()-now<3)
+    psterm(sleeper)
+    ring=psstart(ring_cmd,2000);rp=ring['structuredContent']['pid']
+    rt=psread(rp,-1,1,0)
+    check('terminal retained buffer evicts old lines and keeps newest output','TAIL-MARK' in rt and 'earliest lines were evicted' in rt)
     hist=json.loads(call('get_recent_tool_calls',{'deviceId':device,'toolName':'read_file','maxResults':10})['content'][0]['text']);check('recent per-agent local call history',len(hist)>0 and all(x['tool_name']=='read_file' for x in hist))
     stats=json.loads(call('get_usage_stats',{'deviceId':device})['content'][0]['text']);check('actual per-agent usage stats',stats['byTool']['read_file']['total']>=1)
 
@@ -836,7 +882,7 @@ Third page marker"""
 
     check('agent credential private',(pathlib.Path(statepath)/'credential.json').stat().st_mode & 0o777==0o600)
     check('database private',pathlib.Path(dbpath).stat().st_mode & 0o777==0o600)
-    active=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});activepid=json.loads(active['content'][0]['text'])['pid']
+    active=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});activepid=active['structuredContent']['pid']
     check('shutdown affects only remote agent',not call('shutdown',{'deviceId':device}).get('isError'));agent.wait(timeout=10);check('agent exited cleanly on shutdown',agent.returncode==0)
     check('shutdown cleans its owned running child',not pathlib.Path(f'/proc/{activepid}').exists())
     server.terminate();server.wait(timeout=5)

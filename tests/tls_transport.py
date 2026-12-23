@@ -40,6 +40,30 @@ def mcp(token,method,id=1,params=None):
     if id is not None:p['id']=id
     if params is not None:p['params']=params
     return req(base+'/mcp',obj=p,token=token,context=context,mcp=True)
+
+def encrypted_once(name,arguments):
+    # The real relay may defer any tool call if the response exceeds its 500 ms
+    # immediate window. Poll the same durable call ID, never repeat execution.
+    st,b,h=mcp(owner,'tools/call',params={'name':name,'arguments':arguments})
+    assert st==200 and 'result' in b,(st,b)
+    result=b['result']
+    cid=result.get('structuredContent',{}).get('call_id')
+    if cid:
+        for _ in range(100):
+            st,b,_=mcp(owner,'tools/call',params={'name':'get_tool_result','arguments':{'call_id':cid}})
+            assert st==200 and 'result' in b,(st,b)
+            state=b['result'].get('structuredContent',{})
+            if state.get('result') is not None:
+                assert state['status']=='completed',state
+                result=state['result']
+                break
+            time.sleep(.05)
+        else:raise AssertionError('encrypted deferred read did not finish')
+    assert not result.get('isError'),result
+    return result,cid
+
+def read_encrypted_once(device_id):
+    return encrypted_once('read_file',{'deviceId':device_id,'path':'fixture.txt'})[0]
 with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
     root=pathlib.Path(td);ca_cert,ca_key=ca(root);cert,key=leaf(root,ca_cert,ca_key)
     wrong_ca,_=ca(root,'wrong-ca')
@@ -49,7 +73,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
     state=root/'agent-state'
     env={'AIC_TEST_OWNER_TOKEN':owner,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(key)}
     agent_env={'AIC_TLS_CA':str(ca_cert)}
-    args=[base,str(files),'TLS-agent','--state-dir',str(state)]
+    deferred_command="sleep 0.8; printf 'encrypted deferred command\\n'"
+    args=[base,str(files),'TLS-agent','--state-dir',str(state),'--allow-command',deferred_command]
     try:
         incomplete={**os.environ,'AIC_TEST_OWNER_TOKEN':owner,'AIC_TLS_CERT':str(cert)};incomplete.pop('AIC_TLS_KEY',None)
         r=subprocess.run([str(BIN/'server'),'127.0.0.1:0'],env=incomplete,capture_output=True,timeout=6)
@@ -79,8 +104,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
         check('actual Rust agent is online over WSS after HTTPS pairing',d['status']=='online')
         assert mcp(owner,'initialize',params={'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'tls-fixture','version':'1'}})[0]==200
         mcp(owner,'notifications/initialized',id=None)
-        st,b,h=mcp(owner,'tools/call',params={'name':'read_file','arguments':{'deviceId':d['id'],'path':'fixture.txt'}})
-        check('HTTPS MCP read through encrypted WSS agent',st==200 and b['result']['content'][0]['text']=='encrypted Rust agent fixture')
+        check('HTTPS MCP read through encrypted WSS agent',read_encrypted_once(d['id'])['content'][0]['text']=='encrypted Rust agent fixture')
+        deferred,cid=encrypted_once('start_process',{'deviceId':d['id'],'command':deferred_command,'timeout_ms':1500})
+        check('encrypted deferred call polls exact durable ID without repeating command',bool(cid) and deferred['structuredContent']['status']=='finished' and 'encrypted deferred command' in deferred['content'][0]['text'])
         # Device grant remains on disk. Restart with a leaf signed by the same
         # trusted CA but for a different host; WSS must independently verify.
         agent.terminate();agent.wait(timeout=5);server.terminate();server.wait(timeout=5)
@@ -95,8 +121,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
         check('saved credential WSS reconnect rejects wrong trust anchor',r.returncode!=0 and b'Device ready' not in r.stdout and b'Pairing code' not in r.stdout)
         agent=launch('agent',args,agent_env,'Device ready')
         check('trusted WSS reconnect preserves existing device identity',next(x for x in req(base+'/devices',context=context)[1] if x['id']==d['id'])['status']=='online')
-        st,b,h=mcp(owner,'tools/call',params={'name':'read_file','arguments':{'deviceId':d['id'],'path':'fixture.txt'}})
-        check('encrypted file read works after service and agent reconnect',st==200 and b['result']['content'][0]['text']=='encrypted Rust agent fixture')
+        check('encrypted file read works after service and agent reconnect',read_encrypted_once(d['id'])['content'][0]['text']=='encrypted Rust agent fixture')
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)

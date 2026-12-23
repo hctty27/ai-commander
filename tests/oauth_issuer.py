@@ -1,5 +1,5 @@
 """Actual Rust issuer + relay + agent; all identities and files synthetic."""
-import base64,hashlib,json,os,pathlib,re,secrets,socket,sqlite3,subprocess,tempfile,urllib.error,urllib.parse,urllib.request
+import base64,hashlib,json,os,pathlib,re,secrets,socket,sqlite3,subprocess,tempfile,time,urllib.error,urllib.parse,urllib.request
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 def port():
@@ -206,7 +206,18 @@ try:
         assert req(issuer+'/revoke',form={'client_id':client,'token':a3})[0]==200
         auth_process.terminate();auth_process.wait(timeout=5)
         auth_process=launch('auth_server',[issuer.removeprefix('http://')],persistent_env,'local OAuth authorization preview')
-        check('explicit family revocation survives restart',init(a3)[0]==401 and refresh(r3)[0]==400)
+        # The issuer may restart while the relay still holds a closed HTTP
+        # connection. Fail-closed 503 is acceptable only as a transient network
+        # denial; prove persistent storage independently and require exact 401
+        # once the connection recovers. Never retry a token mutation.
+        st,detail,_=inspect(a3)
+        assert st==200 and detail.get('active') is False,(st,detail)
+        st=init(a3)[0]
+        for _ in range(10):
+            if st!=503:break
+            time.sleep(.05);st=init(a3)[0]
+        refresh_status=refresh(r3)[0]
+        check('explicit family revocation survives restart',st==401 and refresh_status==400)
         # Synthetic storage-error injection; must not acknowledge uncommitted
         # rotation and must deny even previously valid tokens while unhealthy.
         p,v=request_params();code=make_code(p)['code'][0];st,b,_=exchange(code,v);assert st==200

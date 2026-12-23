@@ -541,11 +541,41 @@ async fn main() -> Result<()> {
             json!({"deviceId":device,"command":"printf 'legacy command\\n'","timeout_ms":1000}),
         )
         .await?;
-    let p: Value =
-        serde_json::from_str(r["content"][0]["text"].as_str().context("command output")?)?;
+    let p = r["structuredContent"]["pid"]
+        .as_u64()
+        .context("legacy process pid")?;
     check(
         "approved actual process output",
-        p["output"] == "legacy command",
+        r["structuredContent"]["status"] == "finished"
+            && r["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Initial output:\nlegacy command")),
+    )?;
+    let page = h
+        .call(
+            "read_process_output",
+            json!({"deviceId":device,"pid":p,"offset":0,"length":1,"timeout_ms":0}),
+        )
+        .await?;
+    check(
+        "legacy terminal initial output does not consume cursor",
+        page["content"][0]["text"].as_str().is_some_and(|s| {
+            s.contains("Reading 1 new lines")
+                && s.contains("legacy command")
+                && s.contains("exit code 0")
+        }),
+    )?;
+    let empty = h
+        .call(
+            "read_process_output",
+            json!({"deviceId":device,"pid":p,"offset":0,"length":1,"timeout_ms":0}),
+        )
+        .await?;
+    check(
+        "legacy completed terminal retains exhausted cursor and exit",
+        empty["content"][0]["text"].as_str().is_some_and(|s| {
+            s.contains("No output in requested range") && s.contains("exit code 0")
+        }),
     )?;
     check(
         "agent credential private",

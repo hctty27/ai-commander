@@ -1,16 +1,30 @@
+use crate::wire::{fail, ok};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
-    os::unix::process::CommandExt,
+    os::{
+        fd::AsRawFd,
+        unix::process::{CommandExt, ExitStatusExt},
+    },
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 const MAX_OUTPUT: usize = 1024 * 1024;
+const MAX_LINES: usize = 32768;
+const MAX_LINE: usize = 32 * 1024;
+const MAX_PAGE: usize = 128 * 1024;
+const MAX_WAIT_MS: u64 = 2000; // relay has a 10s request ceiling, keep device responsive.
+const MAX_ACTIVE: usize = 16;
+const MAX_COMPLETED: usize = 32;
+const COMPLETED_AGE: Duration = Duration::from_secs(300);
 pub const PROCESS_TOOLS: &[&str] = &[
     "start_process",
     "read_process_output",
@@ -20,17 +34,573 @@ pub const PROCESS_TOOLS: &[&str] = &[
     "list_processes",
     "kill_process",
 ];
-struct Session {
-    child: Child,
-    output: Arc<Mutex<Vec<u8>>>,
+
+#[derive(Default)]
+struct StreamTail {
+    text: String,
+    bytes: u64,
+    order: u64,
+}
+struct Buffer {
+    lines: VecDeque<String>,
+    bytes: usize,
+    evicted_lines: usize,
+    evicted_bytes: u64,
     cursor: usize,
-    exit: Option<ExitStatus>,
+    last_open: Option<String>,
+    streams: [StreamTail; 2],
+    order: u64,
+    readers: usize,
+    read_error: bool,
+    split_lines: usize,
+}
+impl Default for Buffer {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::from([String::new()]),
+            bytes: 0,
+            evicted_lines: 0,
+            evicted_bytes: 0,
+            cursor: 0,
+            last_open: None,
+            streams: Default::default(),
+            order: 0,
+            readers: 2,
+            read_error: false,
+            split_lines: 0,
+        }
+    }
+}
+struct Page {
+    text: String,
+    total: usize,
+    from: usize,
+    count: usize,
+    remaining: usize,
+    shortened: bool,
+}
+#[derive(Clone, Copy)]
+struct Snapshot {
+    bytes: u64,
+    streams: [u64; 2],
+}
+fn prefix_boundary(s: &str, limit: usize) -> usize {
+    let mut n = s.len().min(limit);
+    while !s.is_char_boundary(n) {
+        n -= 1
+    }
+    n
+}
+fn suffix_boundary(s: &str, limit: usize) -> usize {
+    let mut n = s.len().saturating_sub(limit);
+    while !s.is_char_boundary(n) {
+        n += 1
+    }
+    n
+}
+impl Buffer {
+    fn append(&mut self, stream: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.order = self.order.saturating_add(1);
+        let tail = &mut self.streams[stream];
+        tail.bytes = tail.bytes.saturating_add(text.len() as u64);
+        tail.order = self.order;
+        tail.text.push_str(text);
+        let at = suffix_boundary(&tail.text, 4096);
+        if at > 0 {
+            tail.text.drain(..at);
+        }
+        for ch in text.chars() {
+            if ch == '\n' {
+                self.lines.push_back(String::new());
+                self.bytes += 1;
+            } else {
+                if self.lines.back().unwrap().len() + ch.len_utf8() > MAX_LINE {
+                    self.lines.push_back(String::new());
+                    self.bytes += 1;
+                    self.split_lines += 1;
+                }
+                self.lines.back_mut().unwrap().push(ch);
+                self.bytes += ch.len_utf8();
+            }
+        }
+        while (self.bytes > MAX_OUTPUT || self.lines.len() > MAX_LINES) && self.lines.len() > 1 {
+            let n = self.lines.pop_front().unwrap().len() + 1;
+            self.bytes -= n;
+            self.evicted_bytes = self.evicted_bytes.saturating_add(n as u64);
+            self.evicted_lines = self.evicted_lines.saturating_add(1);
+            if self.cursor == 0 {
+                self.last_open = None
+            } else {
+                self.cursor -= 1
+            }
+        }
+    }
+    fn total(&self) -> usize {
+        self.lines.len() - usize::from(self.lines.back().is_some_and(String::is_empty))
+    }
+    fn open_index(&self) -> usize {
+        self.lines.len() - 1
+    }
+    fn open_unread(&self) -> bool {
+        let open = self.lines.back().unwrap();
+        !open.is_empty()
+            && (self.cursor != self.open_index() || self.last_open.as_ref() != Some(open))
+    }
+    fn unread(&self) -> bool {
+        self.open_index() > self.cursor || self.open_unread()
+    }
+    fn page(&mut self, offset: i64, length: usize) -> Page {
+        let total = self.total();
+        let readable = if offset == 0 {
+            if self.open_unread() {
+                self.lines.len()
+            } else {
+                self.open_index()
+            }
+        } else {
+            total
+        };
+        let from = if offset < 0 {
+            total.saturating_sub(offset.unsigned_abs().min(usize::MAX as u64) as usize)
+        } else if offset == 0 {
+            self.cursor
+        } else {
+            (offset as usize).min(total)
+        };
+        let desired = from.saturating_add(length).min(readable);
+        let mut text = String::new();
+        let mut count = 0;
+        for line in self
+            .lines
+            .iter()
+            .skip(from)
+            .take(desired.saturating_sub(from))
+        {
+            let needed = line.len() + usize::from(count > 0);
+            if text.len() + needed > MAX_PAGE {
+                break;
+            }
+            if count > 0 {
+                text.push('\n')
+            }
+            text.push_str(line);
+            count += 1;
+        }
+        let end = from + count;
+        if offset == 0 {
+            if end == self.lines.len() {
+                self.last_open = self.lines.back().cloned();
+            }
+            self.cursor = end.min(self.open_index());
+        }
+        Page {
+            text,
+            total,
+            from,
+            count,
+            remaining: readable.saturating_sub(end),
+            shortened: end < desired,
+        }
+    }
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            bytes: self.evicted_bytes.saturating_add(self.bytes as u64),
+            streams: [self.streams[0].bytes, self.streams[1].bytes],
+        }
+    }
+    fn since(&self, snap: Snapshot) -> (String, bool) {
+        let clipped = snap.bytes < self.evicted_bytes;
+        let mut offset = snap
+            .bytes
+            .saturating_sub(self.evicted_bytes)
+            .min(self.bytes as u64) as usize;
+        let mut out = String::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let sep = i + 1 < self.lines.len();
+            let len = line.len() + usize::from(sep);
+            if offset >= len {
+                offset -= len;
+                continue;
+            }
+            let start = offset.min(line.len());
+            let mut start = start;
+            while !line.is_char_boundary(start) {
+                start += 1
+            }
+            out.push_str(&line[start..]);
+            if sep {
+                out.push('\n')
+            }
+            offset = 0;
+        }
+        (out, clipped)
+    }
+    fn prompt(&self, since: Option<Snapshot>) -> bool {
+        let latest = self
+            .streams
+            .iter()
+            .filter(|t| t.bytes > 0)
+            .map(|t| t.order)
+            .max()
+            .unwrap_or(0);
+        self.streams.iter().enumerate().any(|(i, t)| {
+            if t.order != latest || t.bytes == 0 {
+                return false;
+            }
+            let text = if let Some(s) = since {
+                let n = t
+                    .bytes
+                    .saturating_sub(s.streams[i])
+                    .min(t.text.len() as u64) as usize;
+                &t.text[suffix_boundary(&t.text, n)..]
+            } else {
+                &t.text
+            };
+            is_prompt(text)
+        })
+    }
+}
+fn is_prompt(text: &str) -> bool {
+    let last = text.rsplit('\n').next().unwrap_or("");
+    if last.is_empty() {
+        return false;
+    }
+    if [">>> ", "julia> ", "mysql> ", "redis> ", "$ ", "# ", "% "]
+        .iter()
+        .any(|p| last.ends_with(p))
+    {
+        return true;
+    }
+    let mut rest = last;
+    let prompts = [
+        ">>> ", "... ", "julia> ", "mysql> ", "redis> ", "    -> ", "=# ", "-# ", ">> ", "> ",
+        "| ", "+ ", "$ ", "# ", "% ",
+    ];
+    let mut found = false;
+    while !rest.is_empty() {
+        let Some(p) = prompts.iter().find(|p| rest.starts_with(**p)) else {
+            return false;
+        };
+        rest = &rest[p.len()..];
+        found = true;
+    }
+    found
+}
+struct Output {
+    buffer: Mutex<Buffer>,
+    changed: Condvar,
+    closing: AtomicBool,
+}
+impl Output {
+    fn new() -> Self {
+        Self {
+            buffer: Mutex::new(Buffer::default()),
+            changed: Condvar::new(),
+            closing: AtomicBool::new(false),
+        }
+    }
+    fn drain_wait(&self) {
+        let b = self.buffer.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(b, Duration::from_millis(150), |b| b.readers > 0)
+            .unwrap();
+    }
+}
+#[derive(Clone, Copy)]
+struct End {
+    status: ExitStatus,
+    at: Instant,
+}
+struct ChildState {
+    child: Child,
+    end: Option<End>,
+}
+struct Session {
+    pid: u32,
+    child: Mutex<ChildState>,
+    output: Arc<Output>,
+    started: Instant,
+    interaction: Mutex<()>,
 }
 pub struct Processes {
     root: PathBuf,
     allowed: Vec<String>,
-    sessions: Mutex<HashMap<u32, Session>>,
+    sessions: Mutex<HashMap<u32, Arc<Session>>>,
 }
+
+fn integer(args: &Value, key: &str, default: u64, max: u64) -> Result<u64> {
+    if args[key].is_null() {
+        return Ok(default);
+    }
+    let n = args[key]
+        .as_u64()
+        .with_context(|| format!("{key} must be a non-negative integer"))?;
+    ensure!(n <= max, "{key} exceeds limit");
+    Ok(n)
+}
+fn boolean(args: &Value, key: &str, default: bool) -> Result<bool> {
+    if args[key].is_null() {
+        return Ok(default);
+    }
+    args[key]
+        .as_bool()
+        .with_context(|| format!("{key} must be boolean"))
+}
+fn wait_fields(capped: bool) -> Value {
+    if capped {
+        json!({"waitCapped":true,"waitLimitMs":MAX_WAIT_MS})
+    } else {
+        json!({"waitCapped":false})
+    }
+}
+fn pid(a: &Value) -> Result<u32> {
+    let p = a["pid"].as_u64().context("invalid PID")?;
+    ensure!(p > 0 && p <= i32::MAX as u64, "invalid PID");
+    Ok(p as u32)
+}
+fn response(text: String, facts: Value) -> Value {
+    json!({"content":[{"type":"text","text":text}],"structuredContent":facts})
+}
+fn timing(begin: Instant, verbose: bool) -> String {
+    if verbose {
+        format!("\n\n📊 Timing: {}ms", begin.elapsed().as_millis())
+    } else {
+        String::new()
+    }
+}
+fn nonblocking(fd: i32) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+fn decode_chunk(pending: &mut Vec<u8>, bytes: &[u8], end: bool) -> String {
+    pending.extend_from_slice(bytes);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < pending.len() {
+        match std::str::from_utf8(&pending[i..]) {
+            Ok(s) => {
+                out.push_str(s);
+                i = pending.len()
+            }
+            Err(e) => {
+                let n = e.valid_up_to();
+                if n > 0 {
+                    out.push_str(std::str::from_utf8(&pending[i..i + n]).unwrap());
+                    i += n
+                }
+                if let Some(n) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    i += n
+                } else if end {
+                    out.push('\u{FFFD}');
+                    i = pending.len()
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    pending.drain(..i);
+    out
+}
+fn spawn_reader<R: Read + Send + 'static>(mut r: R, output: Arc<Output>, stream: usize) {
+    thread::spawn(move || {
+        let mut bytes = [0u8; 4096];
+        let mut pending = Vec::new();
+        let mut closing_at = None;
+        let mut error = false;
+        loop {
+            if output.closing.load(Ordering::Acquire) {
+                let at = *closing_at.get_or_insert_with(Instant::now);
+                if at.elapsed() >= Duration::from_millis(100) {
+                    break;
+                }
+            }
+            match r.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let decoded = decode_chunk(&mut pending, &bytes[..n], false);
+                    if !decoded.is_empty() {
+                        output.buffer.lock().unwrap().append(stream, &decoded);
+                        output.changed.notify_all()
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if closing_at.is_some() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    error = true;
+                    break;
+                }
+            }
+        }
+        let last = decode_chunk(&mut pending, &[], true);
+        let mut b = output.buffer.lock().unwrap();
+        b.append(stream, &last);
+        b.readers = b.readers.saturating_sub(1);
+        b.read_error |= error;
+        drop(b);
+        output.changed.notify_all()
+    });
+}
+impl Session {
+    fn refresh(&self) -> Result<Option<End>> {
+        let mut c = self.child.lock().unwrap();
+        if c.end.is_some() {
+            return Ok(c.end);
+        }
+        let pid = self.pid;
+        // WNOWAIT reserves the exited leader's PID until the owned group
+        // is cleaned up. Never signal an arbitrary PID or an already-reaped group.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe { info.si_pid() } == 0 {
+            return Ok(None);
+        }
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        let end = End {
+            status: c.child.wait()?,
+            at: Instant::now(),
+        };
+        c.end = Some(end);
+        self.output.closing.store(true, Ordering::Release);
+        self.output.changed.notify_all();
+        Ok(Some(end))
+    }
+    fn stop(&self, grace: bool) -> Result<bool> {
+        let _io = self.interaction.lock().unwrap();
+        if self.refresh()?.is_some() {
+            return Ok(false);
+        }
+        {
+            let c = self.child.lock().unwrap();
+            if c.end.is_none() {
+                let sig = if grace { libc::SIGTERM } else { libc::SIGKILL };
+                let rc = unsafe { libc::kill(-(self.pid as i32), sig) };
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(if grace { 250 } else { 0 });
+        while Instant::now() < deadline {
+            if self.refresh()?.is_some() {
+                self.output.drain_wait();
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(5))
+        }
+        {
+            let c = self.child.lock().unwrap();
+            if c.end.is_none() {
+                let rc = unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
+        // Never block forever waiting for a process stuck in uninterruptible I/O.
+        let hard_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if self.refresh()?.is_some() {
+                self.output.drain_wait();
+                return Ok(true);
+            }
+            if Instant::now() >= hard_deadline {
+                bail!(
+                    "process termination not confirmed after SIGKILL; session retained for follow-up"
+                )
+            }
+            thread::sleep(Duration::from_millis(5))
+        }
+    }
+    fn wait(&self, timeout: u64, until: impl Fn(&Buffer) -> bool) -> Result<(Option<End>, bool)> {
+        let deadline = Instant::now() + Duration::from_millis(timeout.min(MAX_WAIT_MS));
+        loop {
+            if let Some(end) = self.refresh()? {
+                self.output.drain_wait();
+                return Ok((Some(end), false));
+            }
+            let b = self.output.buffer.lock().unwrap();
+            if until(&b) {
+                return Ok((None, false));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok((None, timeout > MAX_WAIT_MS));
+            }
+            let _ = self
+                .output
+                .changed
+                .wait_timeout(b, remaining.min(Duration::from_millis(25)))
+                .unwrap();
+        }
+    }
+    fn send(&self, input: &str) -> Result<()> {
+        ensure!(input.len() <= 65536, "input too large");
+        ensure!(self.refresh()?.is_none(), "process has already exited");
+        let mut bytes = input.as_bytes().to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n')
+        }
+        let mut c = self.child.lock().unwrap();
+        let stdin = c.child.stdin.as_mut().context("process stdin closed")?;
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut sent = 0usize;
+        while sent < bytes.len() {
+            if Instant::now() >= deadline {
+                bail!(
+                    "process input write deadline reached after {sent}/{} bytes; outcome may be partial, do not retry automatically",
+                    bytes.len()
+                )
+            }
+            match stdin.write(&bytes[sent..]) {
+                Ok(0) => bail!(
+                    "process stdin closed after {sent}/{} bytes; do not retry automatically",
+                    bytes.len()
+                ),
+                Ok(n) => sent += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => bail!(
+                    "process input failed after {sent}/{} bytes: {e}; do not retry automatically",
+                    bytes.len()
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Processes {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -40,128 +610,363 @@ impl Processes {
         }
     }
     pub fn set_allowed(&mut self, allowed: Vec<String>) {
-        self.allowed = allowed;
+        self.allowed = allowed
     }
     pub fn is_allowed(&self) -> bool {
         !self.allowed.is_empty()
     }
-    pub fn invoke(&self, name: &str, a: &Value) -> Result<String> {
+    pub fn invoke(&self, name: &str, a: &Value, default_limit: u64) -> Value {
+        self.handle(name, a, default_limit)
+            .unwrap_or_else(|e| fail(format!("{e:#}")))
+    }
+    fn handle(&self, name: &str, a: &Value, default_limit: u64) -> Result<Value> {
+        self.cleanup()?;
         match name {
-            "start_process" => self.start(a),
+            "start_process" => self.start(a, default_limit),
+            "read_process_output" => self.read(a, default_limit),
+            "interact_with_process" => self.interact(a, default_limit),
             "list_sessions" => self.list(),
-            "read_process_output" => self.read(a, false),
-            "interact_with_process" => self.read(a, true),
-            "force_terminate" => self.terminate(a),
-            "kill_process" => self.terminate(a),
+            "force_terminate" | "kill_process" => self.terminate(a, name),
             "list_processes" => self.system_list(),
             _ => bail!("unsupported process tool"),
         }
     }
-    fn start(&self, a: &Value) -> Result<String> {
+    fn sessions_snapshot(&self) -> Vec<Arc<Session>> {
+        self.sessions.lock().unwrap().values().cloned().collect()
+    }
+    fn cleanup(&self) -> Result<()> {
+        let mut ended = vec![];
+        for s in self.sessions_snapshot() {
+            if let Some(end) = s.refresh()? {
+                ended.push((s.pid, end.at, s));
+            }
+        }
+        ended.sort_by_key(|(_, at, _)| *at);
+        let extra = ended.len().saturating_sub(MAX_COMPLETED);
+        let mut m = self.sessions.lock().unwrap();
+        for (i, (pid, at, s)) in ended.into_iter().enumerate() {
+            if (i < extra || at.elapsed() >= COMPLETED_AGE)
+                && m.get(&pid).is_some_and(|current| Arc::ptr_eq(current, &s))
+            {
+                m.remove(&pid);
+            }
+        }
+        Ok(())
+    }
+    fn owned(&self, id: u32) -> Result<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .with_context(|| format!("No session found for PID {id}"))
+    }
+    fn start(&self, a: &Value, limit: u64) -> Result<Value> {
+        let begin = Instant::now();
         let cmd = a["command"].as_str().context("missing command")?;
+        ensure!(cmd.len() <= 65536, "command too large");
         ensure!(
             self.allowed.iter().any(|c| c == cmd),
             "command not approved in the local preview allowlist"
         );
         ensure!(
-            a["shell"]
-                .as_str()
-                .is_none_or(|s| s == "/bin/sh" || s == "sh"),
+            cmd.trim() != "node:local",
+            "node:local requires the original Node runtime and is not supported in this Rust preview"
+        );
+        let shell = a["shell"].as_str().unwrap_or("/bin/sh");
+        ensure!(
+            shell == "/bin/sh" || shell == "sh",
             "only /bin/sh supported in preview"
         );
-        let mut sessions = self.sessions.lock().unwrap();
-        ensure!(sessions.len() < 16, "session limit reached");
+        let timeout = integer(a, "timeout_ms", 1000, u64::MAX)?;
+        let verbose = boolean(a, "verbose_timing", false)?;
+        let mut m = self.sessions.lock().unwrap();
+        let active = m
+            .values()
+            .filter(|s| s.child.lock().unwrap().end.is_none())
+            .count();
+        ensure!(active < MAX_ACTIVE, "active session limit reached");
         let mut child = Command::new("/bin/sh")
             .args(["-c", cmd])
             .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .env("LANG", "C.UTF-8")
+            .env("TERM", "dumb")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()?;
-        let pid = child.id();
-        let output = Arc::new(Mutex::new(vec![]));
-        let stdout = child.stdout.take().context("missing output pipe")?;
-        let stderr = child.stderr.take().context("missing error pipe")?;
-        spawn_reader(stdout, output.clone());
-        spawn_reader(stderr, output.clone());
-        sessions.insert(
-            pid,
-            Session {
-                child,
-                output,
-                cursor: 0,
-                exit: None,
-            },
-        );
-        drop(sessions);
-        thread::sleep(Duration::from_millis(
-            a["timeout_ms"].as_u64().unwrap_or(100).min(1000),
-        ));
-        self.read(&json!({"pid":pid}), false)
-    }
-    fn read(&self, a: &Value, interact: bool) -> Result<String> {
-        let pid = pid(a)?;
-        let mut sessions = self.sessions.lock().unwrap();
-        let s = sessions.get_mut(&pid).context("not an owned session")?;
-        if interact {
-            let input = a["input"].as_str().context("missing input")?;
-            ensure!(input.len() <= 65536, "input too large");
-            let mut bytes = input.as_bytes().to_vec();
-            if !bytes.ends_with(b"\n") {
-                bytes.push(b'\n');
+        let id = child.id();
+        let output = Arc::new(Output::new());
+        let setup = (|| -> Result<_> {
+            let stdout = child.stdout.take().context("missing stdout")?;
+            let stderr = child.stderr.take().context("missing stderr")?;
+            let stdin = child.stdin.as_ref().context("missing stdin")?;
+            nonblocking(stdout.as_raw_fd())?;
+            nonblocking(stderr.as_raw_fd())?;
+            nonblocking(stdin.as_raw_fd())?;
+            Ok((stdout, stderr))
+        })();
+        let (stdout, stderr) = match setup {
+            Ok(t) => t,
+            Err(e) => {
+                unsafe {
+                    libc::kill(-(id as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                return Err(e);
             }
-            s.child
-                .stdin
-                .as_mut()
-                .context("process stdin closed")?
-                .write_all(&bytes)?;
+        };
+        let s = Arc::new(Session {
+            pid: id,
+            child: Mutex::new(ChildState { child, end: None }),
+            output: output.clone(),
+            started: begin,
+            interaction: Mutex::new(()),
+        });
+        m.insert(id, s.clone());
+        drop(m);
+        spawn_reader(stdout, output.clone(), 0);
+        spawn_reader(stderr, output, 1);
+        // Reap an exited command even when the client never polls again.
+        // The weak reference cannot keep an abandoned session alive.
+        let weak = Arc::downgrade(&s);
+        thread::spawn(move || {
+            loop {
+                let Some(session) = weak.upgrade() else { break };
+                if session.refresh().is_ok_and(|end| end.is_some()) {
+                    break;
+                }
+                drop(session);
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (end, capped) = s.wait(timeout, |b| b.prompt(None))?;
+        let b = s.output.buffer.lock().unwrap();
+        let (all, clipped) = b.since(Snapshot {
+            bytes: 0,
+            streams: [0, 0],
+        });
+        let (shown, total, shown_lines, short) = limit_text(&all, limit as usize);
+        let state = if end.is_some() {
+            "finished"
+        } else if b.prompt(None) {
+            "waiting_for_input"
+        } else {
+            "running"
+        };
+        let status = if end.is_some() {
+            format!("\n✅ Process {id} has finished execution")
+        } else if state == "waiting_for_input" {
+            format!("\n🔄 Process {id} is waiting for input.")
+        } else {
+            "\n⏳ Process is running. Use read_process_output to get more output.".into()
+        };
+        let mut text = format!(
+            "Process started with PID {id} (shell: /bin/sh)\nInitial output:\n{shown}{status}"
+        );
+        if clipped || short {
+            text += &format!(
+                "\n⚠️ Output truncated: showing {shown_lines} of {total} retained lines. Use read_process_output with offset/length."
+            )
         }
-        thread::sleep(Duration::from_millis(
-            a["timeout_ms"].as_u64().unwrap_or(100).min(1000),
-        ));
-        let status = completed_status(s)?;
-        let out = s.output.lock().unwrap();
-        let txt = String::from_utf8_lossy(&out);
-        let lines = txt.lines().collect::<Vec<_>>();
-        let offset = a["offset"].as_i64().unwrap_or(0);
-        let start = if offset < 0 {
-            lines
-                .len()
-                .saturating_sub(offset.unsigned_abs().min(usize::MAX as u64) as usize)
+        text += &buffer_warning(&b);
+        text += &timing(begin, verbose);
+        let mut facts = json!({"pid":id,"shell":"/bin/sh","status":state});
+        facts
+            .as_object_mut()
+            .unwrap()
+            .extend(wait_fields(capped).as_object().unwrap().clone());
+        Ok(response(text, facts))
+    }
+    fn read(&self, a: &Value, default_limit: u64) -> Result<Value> {
+        let begin = Instant::now();
+        let id = pid(a)?;
+        let s = self.owned(id)?;
+        let timeout = integer(a, "timeout_ms", 5000, u64::MAX)?;
+        let offset = if a["offset"].is_null() {
+            0
+        } else {
+            a["offset"].as_i64().context("offset must be an integer")?
+        };
+        let length = integer(a, "length", default_limit, 10000)? as usize;
+        let verbose = boolean(a, "verbose_timing", false)?;
+        let end = if offset == 0 {
+            s.wait(timeout, |b| b.unread())?.0
+        } else {
+            s.refresh()?
+        };
+        if end.is_some() {
+            s.output.drain_wait()
+        }
+        let mut b = s.output.buffer.lock().unwrap();
+        let p = b.page(offset, length);
+        let mut text = if offset < 0 {
+            format!(
+                "[Reading last {} lines (total: {} lines)]",
+                p.count, p.total
+            )
+        } else if offset == 0 && p.remaining == 0 {
+            format!("[Reading {} new lines (total: {} lines)]", p.count, p.total)
         } else if offset == 0 {
-            s.cursor.min(lines.len())
+            format!(
+                "[Reading {} new lines from line {} (total: {} lines, {} remaining)]",
+                p.count, p.from, p.total, p.remaining
+            )
         } else {
-            (offset as usize).min(lines.len())
+            format!(
+                "[Reading {} lines from line {} (total: {} lines, {} remaining)]",
+                p.count, p.from, p.total, p.remaining
+            )
         };
-        let end = (start + a["length"].as_u64().unwrap_or(1000).clamp(1, 10000) as usize)
-            .min(lines.len());
-        let chunk = lines[start..end].join("\n");
-        s.cursor = if status.is_none() && end == lines.len() && !txt.ends_with('\n') {
-            end.saturating_sub(1)
-        } else {
-            end
-        };
-
-        Ok(json!({"pid":pid,"output":chunk,"status":if status.is_some(){"completed"}else{"running"},"exitCode":status.and_then(|s|s.code()),"truncated":out.len()>=MAX_OUTPUT}).to_string())
-    }
-    fn list(&self) -> Result<String> {
-        let mut m = self.sessions.lock().unwrap();
-        let mut out = vec![];
-        for (pid, s) in m.iter_mut() {
-            let st = completed_status(s)?;
-            out.push(json!({"pid":pid,"status":if st.is_some(){"completed"}else{"running"}}));
+        text += &buffer_warning(&b);
+        if p.shortened {
+            text += "\n[WARNING: response-size limit; read the remaining lines with offset/length.]"
         }
-        Ok(json!(out).to_string())
+        text += "\n\n";
+        text += if p.text.is_empty() {
+            "(No output in requested range)"
+        } else {
+            &p.text
+        };
+        if let Some(end) = end {
+            text += &format!(
+                "\n✅ Process completed with {} (runtime: {:.2}s)",
+                ending(end.status),
+                end.at.saturating_duration_since(s.started).as_secs_f64()
+            )
+        } else if b.prompt(None) {
+            text += &format!("\n🔄 Process {id} is waiting for input.")
+        }
+        text += &timing(begin, verbose);
+        Ok(ok(text))
     }
-    fn system_list(&self) -> Result<String> {
+    fn interact(&self, a: &Value, limit: u64) -> Result<Value> {
+        let begin = Instant::now();
+        let id = pid(a)?;
+        let s = self.owned(id)?;
+        let input = a["input"].as_str().context("missing input")?;
+        let wait = boolean(a, "wait_for_prompt", true)?;
+        let timeout = integer(a, "timeout_ms", 8000, u64::MAX)?;
+        let verbose = boolean(a, "verbose_timing", false)?;
+        let _io = s.interaction.lock().unwrap();
+        let snap = s.output.buffer.lock().unwrap().snapshot();
+        s.send(input)?;
+        if !wait {
+            return Ok(response(
+                format!(
+                    "✅ Input sent to process {id}. Use read_process_output to get the response.{}",
+                    timing(begin, verbose)
+                ),
+                json!({"pid":id,"status":"running","truncated":false,"shownLines":0,"totalLines":0}),
+            ));
+        }
+        let (end, capped) = s.wait(timeout, |b| b.prompt(Some(snap)))?;
+        let b = s.output.buffer.lock().unwrap();
+        let (raw, clipped) = b.since(snap);
+        // No guessing at arbitrary echo removal: pipe programs may legitimately
+        // print the exact input as their answer. Preserve all actual output.
+        let (shown, total, shown_lines, short) =
+            limit_text(raw.trim_end_matches('\n'), limit as usize);
+        let prompt = b.prompt(Some(snap));
+        let state = if end.is_some() {
+            "finished"
+        } else if prompt {
+            "waiting_for_input"
+        } else if capped {
+            "running"
+        } else {
+            "timeout"
+        };
+        let mut text = if shown.trim().is_empty() {
+            format!("✅ Input executed in process {id}.\n📭 (No output produced)")
+        } else {
+            format!("✅ Input executed in process {id}:\n\n📤 Output:\n{shown}")
+        };
+        let sep = if shown.trim().is_empty() && (end.is_some() || prompt) {
+            "\n"
+        } else {
+            "\n\n\n"
+        };
+        if end.is_some() {
+            text += &format!("{sep}✅ Process {id} has finished execution")
+        } else if prompt {
+            text += &format!("{sep}🔄 Process {id} is waiting for input")
+        } else if capped {
+            text += &format!("{sep}⏱️ Response may be incomplete (wait ceiling reached)")
+        } else {
+            text += &format!("{sep}⏱️ Response may be incomplete (timeout reached)")
+        }
+        if clipped || short {
+            text += &format!(
+                "\n\n⚠️ Output truncated: showing {shown_lines} of {total} retained lines. Use read_process_output with offset/length."
+            )
+        }
+        text += &buffer_warning(&b);
+        text += &timing(begin, verbose);
+        let mut facts = json!({"pid":id,"status":state,"truncated":clipped||short,"shownLines":shown_lines,"totalLines":total});
+        facts
+            .as_object_mut()
+            .unwrap()
+            .extend(wait_fields(capped).as_object().unwrap().clone());
+        Ok(response(text, facts))
+    }
+    fn list(&self) -> Result<Value> {
+        let mut entries = vec![];
+        let mut rows = vec![];
+        for s in self.sessions_snapshot() {
+            if s.refresh()?.is_some() {
+                continue;
+            }
+            let blocked = s.output.buffer.lock().unwrap().prompt(None);
+            let runtime = s.started.elapsed().as_millis();
+            entries.push(
+                json!({"pid":s.pid,"type":"process","isBlocked":blocked,"runtimeMs":runtime}),
+            );
+            rows.push(format!(
+                "PID: {}, Blocked: {blocked}, Runtime: {}s",
+                s.pid,
+                (runtime + 500) / 1000
+            ));
+        }
+        Ok(response(
+            if rows.is_empty() {
+                "No active sessions".into()
+            } else {
+                rows.join("\n")
+            },
+            json!({"sessions":entries}),
+        ))
+    }
+    fn terminate(&self, a: &Value, name: &str) -> Result<Value> {
+        let id = pid(a)?;
+        let s = self.sessions.lock().unwrap().get(&id).cloned();
+        if name == "kill_process" && s.is_none() {
+            bail!("not an owned session")
+        }
+        let Some(s) = s else {
+            return Ok(ok(format!("No active session found for PID {id}")));
+        };
+        if s.stop(true)? {
+            Ok(ok(if name == "force_terminate" {
+                format!("Successfully initiated termination of session {id}")
+            } else {
+                format!("Process {id} terminated")
+            }))
+        } else {
+            Ok(ok(format!("No active session found for PID {id}")))
+        }
+    }
+    fn system_list(&self) -> Result<Value> {
         let uid = unsafe { libc::geteuid() }.to_string();
         let out = Command::new("/bin/ps")
             .args(["-u", &uid, "-o", "pid=,pcpu=,pmem=,comm="])
             .output()?;
         ensure!(out.status.success(), "ps could not list processes");
-        let text = String::from_utf8_lossy(&out.stdout);
-        Ok(text
+        Ok(ok(String::from_utf8_lossy(&out.stdout)
             .lines()
             .take(1000)
             .filter_map(|l| {
@@ -175,78 +980,134 @@ impl Processes {
                 ))
             })
             .collect::<Vec<_>>()
-            .join("\n"))
-    }
-    fn terminate(&self, a: &Value) -> Result<String> {
-        let pid = pid(a)?;
-        let mut m = self.sessions.lock().unwrap();
-        let mut s = m.remove(&pid).context("not an owned session")?;
-        kill_owned(&mut s)?;
-        Ok(format!("Process {pid} terminated"))
+            .join("\n")))
     }
 }
-fn pid(a: &Value) -> Result<u32> {
-    let p = a["pid"].as_u64().context("invalid PID")?;
-    ensure!(p > 0 && p <= i32::MAX as u64, "invalid PID");
-    Ok(p as u32)
-}
-fn spawn_reader<R: Read + Send + 'static>(mut r: R, output: Arc<Mutex<Vec<u8>>>) {
-    thread::spawn(move || {
-        let mut b = [0; 4096];
-        while let Ok(n) = r.read(&mut b) {
-            if n == 0 {
-                break;
-            }
-            let mut out = output.lock().unwrap();
-            let room = MAX_OUTPUT.saturating_sub(out.len());
-            out.extend_from_slice(&b[..n.min(room)]);
-        }
-    });
-}
-fn completed_status(s: &mut Session) -> Result<Option<ExitStatus>> {
-    if s.exit.is_some() {
-        return Ok(s.exit);
-    }
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let pid = s.child.id();
-    // WNOWAIT keeps the exited leader unreaped until its owned process group is cleaned up.
-    // The PID cannot be recycled before our wait, avoiding a PID-reuse signal.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+fn buffer_warning(b: &Buffer) -> String {
+    let mut text = String::new();
+    if b.evicted_lines > 0 {
+        text += &format!(
+            "\n[WARNING: output exceeded the bounded buffer; the {} earliest lines were evicted. Line numbers refer to retained output.]",
+            b.evicted_lines
         )
-    };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error().into());
     }
-    if unsafe { info.si_pid() } == 0 {
-        return Ok(None);
+    if b.split_lines > 0 {
+        text += "\n[WARNING: long output lines were split at the per-line limit.]"
     }
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+    if b.read_error {
+        text += "\n[WARNING: an output pipe could not be fully read.]"
     }
-    s.exit = Some(s.child.wait()?);
-    Ok(s.exit)
+    text
 }
-fn kill_owned(s: &mut Session) -> Result<()> {
-    if completed_status(s)?.is_none() {
-        let pid = s.child.id() as i32;
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+fn ending(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        format!("exit code {code}")
+    } else {
+        let sig = status.signal().unwrap_or(0);
+        let name = match sig {
+            libc::SIGTERM => "SIGTERM",
+            libc::SIGKILL => "SIGKILL",
+            libc::SIGINT => "SIGINT",
+            libc::SIGHUP => "SIGHUP",
+            libc::SIGPIPE => "SIGPIPE",
+            libc::SIGSEGV => "SIGSEGV",
+            _ => return format!("signal {sig}"),
         };
-        s.exit = Some(s.child.wait()?);
+        format!("signal {name}")
     }
-    Ok(())
+}
+fn limit_text(s: &str, length: usize) -> (String, usize, usize, bool) {
+    let total = if s.trim().is_empty() {
+        0
+    } else {
+        s.lines().count()
+    };
+    let mut end = 0;
+    let mut count = 0;
+    for line in s.split_inclusive('\n') {
+        if count >= length || end + line.len() > MAX_PAGE {
+            break;
+        }
+        end += line.len();
+        count += 1;
+    }
+    if end == 0 && length > 0 && !s.is_empty() {
+        end = prefix_boundary(s, MAX_PAGE);
+        count = usize::from(end > 0)
+    }
+    (s[..end].to_owned(), total, count.min(total), end < s.len())
 }
 impl Drop for Processes {
     fn drop(&mut self) {
         if let Ok(m) = self.sessions.get_mut() {
-            for s in m.values_mut() {
-                let _ = kill_owned(s);
+            for s in m.values() {
+                let _ = s.stop(false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cursor_keeps_open_line_and_tail_does_not_consume() {
+        let mut b = Buffer::default();
+        b.append(0, "one\ntwo\nprompt>");
+        assert_eq!(b.page(-2, 1).text, "two");
+        assert_eq!(b.page(1, 1).text, "two");
+        assert_eq!(b.page(0, 3).text, "one\ntwo\nprompt>");
+        assert_eq!(b.page(0, 3).count, 0);
+        let snap = b.snapshot();
+        b.append(0, " appended\nnext\n");
+        assert_eq!(b.since(snap).0, " appended\nnext\n");
+        assert_eq!(b.page(0, 3).text, "prompt> appended\nnext");
+        assert!(!b.unread());
+    }
+    #[test]
+    fn utf8_decoder_preserves_split_characters_and_replaces_invalid() {
+        let mut p = vec![];
+        assert_eq!(decode_chunk(&mut p, &[0xe4], false), "");
+        assert_eq!(decode_chunk(&mut p, &[0xbd, 0xa0, 0xf0, 0x9f], false), "你");
+        assert_eq!(decode_chunk(&mut p, &[0x98, 0x80, 0xff], false), "😀�");
+        assert!(p.is_empty());
+        assert_eq!(decode_chunk(&mut p, &[0xe4], true), "�");
+    }
+    #[test]
+    fn bounded_ring_keeps_newest_and_pages_fit_json() {
+        let mut b = Buffer::default();
+        let line = format!("{}\n", "\u{1}".repeat(1000));
+        for _ in 0..1100 {
+            b.append(0, &line)
+        }
+        b.append(0, "newest\n");
+        assert!(b.bytes <= MAX_OUTPUT && b.evicted_lines > 0);
+        let p = b.page(-1, 1);
+        assert_eq!(p.text, "newest");
+        assert_eq!(p.count, 1);
+        let p = b.page(0, 10000);
+        assert!(p.shortened);
+        assert!(p.remaining > 0);
+        assert!(serde_json::to_vec(&p.text).unwrap().len() < 1024 * 1024);
+        let before = b.snapshot();
+        b.append(0, &"你".repeat(MAX_LINE));
+        assert!(b.split_lines > 0 && b.bytes <= MAX_OUTPUT);
+        assert!(!b.since(before).0.is_empty());
+    }
+    #[test]
+    fn prompt_detection_only_current_stream_and_no_guess_of_completion() {
+        let mut b = Buffer::default();
+        b.append(1, ">>> ");
+        assert!(b.prompt(None));
+        let snap = b.snapshot();
+        assert!(!b.prompt(Some(snap)));
+        b.append(0, "Program error: still running\n");
+        assert!(!b.prompt(None));
+        b.append(0, "a | b | ");
+        assert!(!b.prompt(None));
+        b.append(1, ">>> ");
+        assert!(b.prompt(None));
+        assert!(!is_prompt("prompt>"));
+        assert!(is_prompt("bash-5.2$ "));
     }
 }

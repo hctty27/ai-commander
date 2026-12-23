@@ -547,6 +547,13 @@ impl Executor {
         Ok(())
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
+        if PROCESS_TOOLS.contains(&name) {
+            return self.processes.invoke(
+                name,
+                a,
+                self.read_limit.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
         if name == "read_multiple_files" {
             let Some(paths) = a["paths"].as_array() else {
                 return fail("paths must be an array");
@@ -622,9 +629,6 @@ impl Executor {
         }
     }
     fn execute(&self, name: &str, a: &Value) -> Result<String> {
-        if PROCESS_TOOLS.contains(&name) {
-            return self.processes.invoke(name, a);
-        }
         if WRITE_TOOLS.contains(&name) {
             return self.write_tool(name, a);
         }
