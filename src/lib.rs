@@ -7,6 +7,7 @@ mod docx_edit;
 mod edit;
 mod excel_edit;
 mod excel_read;
+mod file_view;
 pub mod history;
 mod oauth_db;
 pub mod oauth_issuer;

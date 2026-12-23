@@ -149,7 +149,7 @@ try:
     devices=req('/devices',owner)[1]
     device=next(x for x in devices if x['device_name']=='oauth-real-agent')
     st,b,_=req('/mcp',accepted,{'jsonrpc':'2.0','id':4,'method':'tools/call','params':{'name':'read_file','arguments':{'deviceId':device['id'],'path':'proof.txt'}}},sid)
-    check('OAuth caller reads actual synthetic file through paired Rust agent',st==200 and b['result']['content'][0]['text']=='OAuth synthetic file')
+    check('OAuth caller reads actual synthetic file through paired Rust agent',st==200 and b['result']['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nOAuth synthetic file')
     revoked=True
     st,b,h=req('/mcp',accepted,{'jsonrpc':'2.0','id':3,'method':'tools/list'},sid)
     check('token revocation blocks previously initialized MCP client next request',st==401 and 'invalid_token' in h.get('WWW-Authenticate',''))

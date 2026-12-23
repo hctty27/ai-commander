@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
         check('actual Rust agent is online over WSS after HTTPS pairing',d['status']=='online')
         assert mcp(owner,'initialize',params={'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'tls-fixture','version':'1'}})[0]==200
         mcp(owner,'notifications/initialized',id=None)
-        check('HTTPS MCP read through encrypted WSS agent',read_encrypted_once(d['id'])['content'][0]['text']=='encrypted Rust agent fixture')
+        check('HTTPS MCP read through encrypted WSS agent',read_encrypted_once(d['id'])['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nencrypted Rust agent fixture')
         deferred,cid=encrypted_once('start_process',{'deviceId':d['id'],'command':deferred_command,'timeout_ms':1500})
         check('encrypted deferred call polls exact durable ID without repeating command',bool(cid) and deferred['structuredContent']['status']=='finished' and 'encrypted deferred command' in deferred['content'][0]['text'])
         # Device grant remains on disk. Restart with a leaf signed by the same
@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tls-') as td:
         check('saved credential WSS reconnect rejects wrong trust anchor',r.returncode!=0 and b'Device ready' not in r.stdout and b'Pairing code' not in r.stdout)
         agent=launch('agent',args,agent_env,'Device ready')
         check('trusted WSS reconnect preserves existing device identity',next(x for x in req(base+'/devices',context=context)[1] if x['id']==d['id'])['status']=='online')
-        check('encrypted file read works after service and agent reconnect',read_encrypted_once(d['id'])['content'][0]['text']=='encrypted Rust agent fixture')
+        check('encrypted file read works after service and agent reconnect',read_encrypted_once(d['id'])['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nencrypted Rust agent fixture')
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)

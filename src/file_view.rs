@@ -1,0 +1,551 @@
+// Frozen upstream local read/list/get_file_info view semantics, with bounded
+// capability-relative file access. No external processes or ambient paths.
+use anyhow::{Result, bail, ensure};
+use cap_std::fs::{Dir, File, Metadata, OpenOptions};
+use serde_json::{Value, json};
+use std::{
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+const META_SCAN: u64 = 10 * 1024 * 1024;
+const PAGE_BYTES: usize = 128 * 1024;
+const SAMPLE: usize = 515;
+const MAX_ENTRIES: usize = 1000;
+const MAX_COUNT: usize = 10000;
+pub(crate) fn open_regular(dir: &Dir, p: &Path) -> Result<File> {
+    // Resolve within the directory capability, then forbid a last-component
+    // symlink race and blocking device/FIFO opens. An internal symlink may
+    // resolve to an authorized regular file; an external target cannot.
+    let actual = dir.canonicalize(p)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    ensure!(dir.metadata(&actual)?.is_file(), "requires a regular file");
+    let f = dir.open_with(&actual, &opts)?;
+    ensure!(f.metadata()?.is_file(), "requires a regular file");
+    Ok(f)
+}
+pub(crate) fn bytes(dir: &Dir, p: &Path, max: u64) -> Result<Vec<u8>> {
+    let f = open_regular(dir, p)?;
+    ensure!(f.metadata()?.len() <= max, "file exceeds bounded read size");
+    let mut data = Vec::new();
+    f.take(max + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= max, "file exceeds bounded read size");
+    Ok(data)
+}
+pub(crate) fn extension(p: &Path) -> String {
+    p.extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+pub(crate) fn image_mime(ext: &str, ui: bool) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" if ui => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+fn sample(f: &mut File) -> Result<Vec<u8>> {
+    let mut b = vec![];
+    f.seek(SeekFrom::Start(0))?;
+    f.take(SAMPLE as u64).read_to_end(&mut b)?;
+    Ok(b)
+}
+// Similar bounded signature/control-byte/UTF8 detection to the upstream's
+// isbinaryfile dependency. The rare protobuf heuristic is intentionally not
+// used as a proof of binary format.
+fn binary(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    for bom in [
+        &[0xef, 0xbb, 0xbf][..],
+        &[0, 0, 0xfe, 0xff],
+        &[0xff, 0xfe],
+        &[0xfe, 0xff],
+        &[0x84, 0x31, 0x95, 0x33],
+    ] {
+        if buf.starts_with(bom) {
+            return false;
+        }
+    }
+    if buf.starts_with(b"%PDF-") {
+        return true;
+    }
+    let scan = buf.len().min(512);
+    let mut i = 0;
+    let mut suspect = 0;
+    while i < scan {
+        let b = buf[i];
+        if b == 0 {
+            return true;
+        }
+        if (7..=14).contains(&b) || (32..=127).contains(&b) {
+            i += 1;
+            continue;
+        }
+        let width = if (0xc0..=0xdf).contains(&b) {
+            2
+        } else if (0xe0..=0xef).contains(&b) {
+            3
+        } else if (0xf0..=0xf7).contains(&b) {
+            4
+        } else {
+            1
+        };
+        if width > 1
+            && i + width <= buf.len()
+            && buf[i + 1..i + width]
+                .iter()
+                .all(|x| (0x80..=0xbf).contains(x))
+        {
+            i += width;
+            continue;
+        }
+        suspect += 1;
+        i += 1;
+    }
+    suspect * 100 > scan * 10
+}
+#[derive(Clone, Copy)]
+enum Encoding {
+    Utf8,
+    Utf16Le,
+}
+fn encoding(s: &[u8]) -> Encoding {
+    if s.starts_with(&[0xff, 0xfe]) {
+        Encoding::Utf16Le
+    } else {
+        Encoding::Utf8
+    }
+}
+fn decode(bytes: &[u8], enc: Encoding, initial: bool) -> String {
+    match enc {
+        Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+        Encoding::Utf16Le => {
+            let bytes = if initial && bytes.starts_with(&[0xff, 0xfe]) {
+                &bytes[2..]
+            } else {
+                bytes
+            };
+            let units = bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16_lossy(&units)
+        }
+    }
+}
+struct Lines<'a> {
+    rest: &'a str,
+}
+impl<'a> Lines<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { rest: s }
+    }
+}
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let s = self.rest;
+        if let Some(i) = s.bytes().position(|b| b == b'\n' || b == b'\r') {
+            let width = if s.as_bytes()[i] == b'\r' && s.as_bytes().get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            self.rest = &s[i + width..];
+            Some(&s[..i])
+        } else {
+            self.rest = "";
+            Some(s)
+        }
+    }
+}
+fn total_lines(f: &mut File, size: u64, enc: Encoding) -> Result<Option<usize>> {
+    if size >= META_SCAN {
+        return Ok(None);
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut b = Vec::new();
+    f.take(META_SCAN + 1).read_to_end(&mut b)?;
+    ensure!(
+        b.len() as u64 <= META_SCAN,
+        "file grew past line-count bound"
+    );
+    Ok(Some(Lines::new(&decode(&b, enc, true)).count()))
+}
+pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result<String> {
+    ensure!(
+        length <= 10000 && offset.unsigned_abs() <= usize::MAX as u64,
+        "text pagination argument exceeds bound"
+    );
+    if offset < 0 {
+        ensure!(offset.unsigned_abs() <= 10000, "tail line limit is 10000")
+    }
+    let mut f = open_regular(dir, p)?;
+    let size = f.metadata()?.len();
+    let s = sample(&mut f)?;
+    if binary(&s) {
+        let filename = p.file_name().unwrap_or_default().to_string_lossy();
+        return Ok(format!(
+            "Cannot read binary file as text: {filename}\n\nUse start_process + interact_with_process to analyze binary files with appropriate tools (Node.js or Python libraries, command-line utilities, etc.).\n\nThe read_file tool only handles text files, images, and Excel files."
+        ));
+    }
+    let enc = encoding(&s);
+    let mut start = if offset < 0 {
+        size.saturating_sub(META_SCAN)
+    } else {
+        0
+    };
+    if matches!(enc, Encoding::Utf16Le) && start % 2 != 0 {
+        start += 1
+    }
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![];
+    (&mut f).take(META_SCAN).read_to_end(&mut buf)?;
+    ensure!(
+        f.metadata()?.len() == size,
+        "file size changed during bounded read; read again explicitly"
+    );
+    let complete = size <= META_SCAN && start == 0 && (buf.len() as u64) == size;
+    let decoded = decode(&buf, enc, start == 0);
+    let mut scan = decoded.as_str();
+    if start > 0 {
+        let Some(i) = scan.bytes().position(|b| b == b'\r' || b == b'\n') else {
+            bail!("tail scan limit reached before a complete line")
+        };
+        let width = if scan.as_bytes()[i] == b'\r' && scan.as_bytes().get(i + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        };
+        scan = &scan[i + width..];
+    }
+    if offset >= 0 && !complete && !scan.ends_with(['\r', '\n']) {
+        scan = scan.rfind(['\r', '\n']).map_or("", |i| &scan[..=i]);
+    }
+    let count = Lines::new(scan).count();
+    let total = if complete && size < META_SCAN {
+        Some(count)
+    } else {
+        None
+    };
+    let (first, n) = if offset < 0 {
+        let requested = offset.unsigned_abs() as usize;
+        ensure!(
+            start == 0 || count >= requested,
+            "tail scan limit reached before requested lines"
+        );
+        (count.saturating_sub(requested), requested.min(count))
+    } else {
+        let first = (offset as usize).min(count);
+        let n = (length as usize).min(count - first);
+        ensure!(
+            complete || length == 0 || (offset as usize).saturating_add(length as usize) <= count,
+            "text scan limit reached before requested range"
+        );
+        (first, n)
+    };
+    let mut text = String::new();
+    for (i, line) in Lines::new(scan).skip(first).take(n).enumerate() {
+        ensure!(
+            text.len() + line.len() + usize::from(i > 0) <= PAGE_BYTES,
+            "text page exceeds response limit; request fewer lines"
+        );
+        if i > 0 {
+            text.push('\n')
+        }
+        text.push_str(line)
+    }
+    let status = if offset < 0 {
+        if let Some(total) = total {
+            format!("[Reading last {n} lines (total: {total} lines)]")
+        } else {
+            format!("[Reading last {n} lines]")
+        }
+    } else {
+        let pos = if offset == 0 {
+            "start".to_owned()
+        } else {
+            format!("line {offset}")
+        };
+        if let Some(total) = total {
+            format!(
+                "[Reading {n} lines from {pos} (total: {total} lines, {} remaining)]",
+                total.saturating_sub((offset as usize).saturating_add(n))
+            )
+        } else {
+            format!("[Reading {n} lines from {pos}]")
+        }
+    };
+    Ok(format!("{status}\n\n{text}"))
+}
+fn stamp(t: std::io::Result<cap_std::time::SystemTime>) -> String {
+    t.ok()
+        .map(|x| {
+            json!(
+                chrono::DateTime::<chrono::Utc>::from(x.into_std())
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            )
+            .to_string()
+        })
+        .unwrap_or("null".into())
+}
+fn created(m: &Metadata) -> String {
+    if let Ok(t) = m.created() {
+        return stamp(Ok(t));
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        if let Some(t) = chrono::DateTime::<chrono::Utc>::from_timestamp(
+            m.ctime(),
+            m.ctime_nsec().clamp(0, 999999999) as u32,
+        ) {
+            return json!(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).to_string();
+        }
+    }
+    "null".into()
+}
+pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
+    let m = dir.metadata(p)?;
+    let ext = extension(p);
+    let mut extra = String::new();
+    let kind = if m.is_dir() {
+        "directory"
+    } else if !m.is_file() {
+        "text"
+    } else if ext == "docx" {
+        "docx"
+    } else if ext == "pdf" {
+        let meta = bytes(dir, p, 1024 * 1024)
+            .and_then(|b| crate::pdf_worker::metadata(&b))
+            .unwrap_or(json!({"isPdf":true}));
+        extra += "\nisPdf: true\ntotalPages: ";
+        extra += &meta
+            .get("totalPages")
+            .map(Value::to_string)
+            .unwrap_or("undefined".into());
+        for k in ["title", "author"] {
+            if let Some(v) = meta[k].as_str().filter(|s| !s.is_empty()) {
+                extra += &format!("\n{k}: {v}")
+            }
+        }
+        "binary"
+    } else if matches!(ext.as_str(), "xlsx" | "xlsm" | "xls") {
+        let sheets = if ext == "xls" {
+            Err(anyhow::anyhow!(
+                "binary XLS workbook metadata is not supported by the original ExcelJS reader"
+            ))
+        } else {
+            bytes(dir, p, 1024 * 1024).and_then(|b| crate::pdf_worker::excel_metadata(&b))
+        };
+        match sheets {
+            Ok(sheets) => {
+                if sheets.is_empty() {
+                    extra += "\nsheets: []"
+                } else {
+                    extra += "\nsheets: \n";
+                    extra += &sheets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            format!(
+                                "  [{i}] {{ name: {}, rowCount: {}, colCount: {} }}",
+                                s["name"].as_str().unwrap_or(""),
+                                s["rowCount"],
+                                s["colCount"]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                extra += "\nisExcelFile: true";
+            }
+            Err(e) => extra += &format!("\nerrorMessage: {e}"),
+        }
+        "excel"
+    } else if image_mime(&ext, false).is_some() {
+        extra += "\nisImage: true";
+        "image"
+    } else {
+        match open_regular(dir, p).and_then(|mut f| {
+            let sample = sample(&mut f)?;
+            Ok((f, sample))
+        }) {
+            Ok((_, s)) if binary(&s) => {
+                extra += "\nisBinary: true";
+                "binary"
+            }
+            Ok((mut f, s)) => {
+                if let Ok(Some(n)) = total_lines(&mut f, m.len(), encoding(&s)) {
+                    extra += &format!(
+                        "\nlineCount: {n}\nlastLine: {}\nappendPosition: {n}",
+                        n as i64 - 1
+                    )
+                }
+                "text"
+            }
+            Err(_) => "text",
+        }
+    };
+    #[cfg(unix)]
+    let permissions = {
+        use cap_std::fs::PermissionsExt;
+        let mode = m.permissions().mode() & 0o777;
+        if m.is_file() && matches!(ext.as_str(), "pdf" | "docx") {
+            format!("{mode:o}")
+        } else {
+            format!("{mode:03o}")
+        }
+    };
+    #[cfg(not(unix))]
+    let permissions = if m.permissions().readonly() {
+        "444"
+    } else {
+        "666"
+    }
+    .to_string();
+    // Handler getInfo takes timestamps before content scanning. Access-time
+    // updates from classification need not be guessed from the OS clock.
+    Ok(format!(
+        "size: {}\ncreated: {}\nmodified: {}\naccessed: {}\nisDirectory: {}\nisFile: {}\npermissions: {permissions}\nfileType: {kind}{extra}",
+        m.len(),
+        created(&m),
+        stamp(m.modified()),
+        stamp(m.accessed()),
+        m.is_dir(),
+        m.is_file()
+    ))
+}
+pub(crate) fn list(dir: &Dir, p: &Path, depth: u64) -> Result<String> {
+    if let Ok(m) = dir.metadata(p) {
+        if m.is_file() {
+            return Ok(format!(
+                "[FILE] {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+    }
+    let mut rows = Vec::new();
+    walk(dir, p, Path::new(""), depth.min(5), true, &mut rows)?;
+    Ok(rows.join("\n"))
+}
+fn walk(
+    dir: &Dir,
+    p: &Path,
+    display: &Path,
+    depth: u64,
+    top: bool,
+    rows: &mut Vec<String>,
+) -> Result<()> {
+    if depth == 0 {
+        return Ok(());
+    }
+    let label = if display.as_os_str().is_empty() {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        display.to_string_lossy().into_owned()
+    };
+    let entries = match dir.read_dir(p) {
+        Ok(e) => e,
+        Err(e) => {
+            rows.push(if e.kind()==std::io::ErrorKind::NotFound{format!("[NOT_FOUND] {label} — path does not exist")}else{format!("[DENIED] {label} — not accessible (permission denied, cloud-only file, or Full Disk Access not granted)")});
+            return Ok(());
+        }
+    };
+    let mut names = Vec::new();
+    for e in entries.take(MAX_COUNT + 1) {
+        let e = e?;
+        names.push(e.file_name())
+    }
+    let overflow = names.len() > MAX_COUNT;
+    names.truncate(MAX_COUNT);
+    names.sort();
+    let total = names.len();
+    let take = if top {
+        total.min(MAX_ENTRIES)
+    } else {
+        total.min(100)
+    };
+    for name in names.into_iter().take(take) {
+        if rows.len() >= MAX_ENTRIES {
+            rows.push("[WARNING] directory listing reached bounded result limit".into());
+            return Ok(());
+        }
+        let full = p.join(&name);
+        let rel = display.join(&name);
+        // Capability metadata may follow an internal symlink, never an external
+        // one. Do not recurse into a target that cannot be safely resolved.
+        let directory = dir.metadata(&full).is_ok_and(|m| m.is_dir());
+        rows.push(format!(
+            "{} {}",
+            if directory { "[DIR]" } else { "[FILE]" },
+            rel.display()
+        ));
+        if directory && depth > 1 {
+            if let Ok(actual) = dir.canonicalize(&full) {
+                walk(dir, &actual, &rel, depth - 1, false, rows)?
+            }
+        }
+        if rows.len() > MAX_ENTRIES {
+            return Ok(());
+        }
+    }
+    if total > take {
+        rows.push(format!(
+            "[WARNING] {label}: {} items hidden (showing first {take} of {total} total)",
+            total - take
+        ))
+    }
+    if overflow {
+        rows.push(format!(
+            "[WARNING] {label}: directory count exceeded bounded scan limit"
+        ))
+    }
+    Ok(())
+}
+pub(crate) fn preview_type(path: &Path, directory: bool, image: bool) -> &'static str {
+    if directory {
+        return "directory";
+    }
+    if image {
+        return "image";
+    }
+    let ext = extension(path);
+    match ext.as_str() {
+        "md" | "markdown" | "mdx" => "markdown",
+        "html" | "htm" => "html",
+        "txt" | "text" | "log" | "json" | "yaml" | "yml" | "toml" | "ini" | "xml" | "css"
+        | "scss" | "less" | "js" | "cjs" | "mjs" | "ts" | "jsx" | "tsx" | "sh" | "bash" | "zsh"
+        | "py" | "rb" | "java" | "go" | "rs" | "sql" | "srt" | "vtt" => "text",
+        _ => {
+            if path.file_name().is_some_and(|n| {
+                matches!(
+                    n.to_string_lossy().to_ascii_lowercase().as_str(),
+                    ".env" | ".gitignore" | ".gitattributes" | "dockerfile" | "makefile"
+                )
+            }) {
+                "text"
+            } else {
+                "unsupported"
+            }
+        }
+    }
+}

@@ -205,7 +205,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         def call(name,args,id=3):
             return req(resource,obj={'jsonrpc':'2.0','id':id,'method':'tools/call','params':{'name':name,'arguments':args}},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         st,b,h=call('read_file',{'deviceId':d['id'],'path':'fixture.txt'})
-        check('single-origin OAuth token reads actual paired device file',st==200 and b['result']['content'][0]['text']=='single origin fixture')
+        check('single-origin OAuth token reads actual paired device file',st==200 and b['result']['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nsingle origin fixture')
         st,b,h=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':d['id'],'path':'reviewed.txt','content':'approved once'},'client_error':'blocked in fixture','summary':'write test fixture'})
         review=b['result']['structuredContent']['review_id']
         check('dashboard sees pending review from authenticated MCP call',any(x['review_id']==review for x in req(issuer+'/review/pending',headers=cookie_headers)[1]))

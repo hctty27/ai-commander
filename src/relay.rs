@@ -996,8 +996,10 @@ fn list_tools() -> Vec<Tool> {
     read["sheet"] = json!({"type":"string"});
     read["range"] = json!({"type":"string"});
     read["options"] = json!({"type":"object"});
+    read["origin"] = json!({"type":"string","enum":["ui","llm"]});
     let mut list = path_props();
-    list["depth"] = json!({"type":"integer","minimum":1});
+    list["depth"] = json!({"type":"integer","minimum":0});
+    list["origin"] = json!({"type":"string","enum":["ui","llm"]});
     let mut multi = device_props();
     multi["paths"] = json!({"type":"array","items":{"type":"string"}});
     let mut write = path_props();

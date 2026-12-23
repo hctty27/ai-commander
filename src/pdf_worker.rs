@@ -15,6 +15,9 @@ pub const MODE: &str = "--internal-pdf-worker";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum Request {
+    ExcelMetadata {
+        bytes: String,
+    },
     OfficeSearch {
         format: String,
         bytes: String,
@@ -108,6 +111,9 @@ fn limits() -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn execute(request: Request) -> Result<Value> {
     match request {
+        Request::ExcelMetadata { bytes } => {
+            Ok(json!(crate::excel_read::metadata(&decode(&bytes)?)?))
+        }
         Request::OfficeSearch {
             format,
             bytes,
@@ -500,6 +506,12 @@ pub fn read(bytes: &[u8], args: &Value) -> Result<Value> {
     Ok(result)
 }
 
+pub(crate) fn excel_metadata(bytes: &[u8]) -> Result<Vec<Value>> {
+    let result = run(Request::ExcelMetadata {
+        bytes: encode(bytes)?,
+    })?;
+    serde_json::from_value(result).context("invalid Excel metadata worker response")
+}
 pub fn metadata(bytes: &[u8]) -> Result<Value> {
     run(Request::Metadata {
         pdf: encode(bytes)?,

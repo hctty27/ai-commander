@@ -140,6 +140,12 @@ async fn main() -> Result<()> {
     let allowed = root.join("allowed");
     fs::create_dir(&allowed)?;
     fs::write(allowed.join("fixture.txt"), "legacy fixture\nsecond line\n")?;
+    let utf16 = [0xff, 0xfe]
+        .into_iter()
+        .chain("你好\r\nworld".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect::<Vec<_>>();
+    fs::write(allowed.join("utf16.txt"), utf16)?;
+
     fs::write(root.join("outside.txt"), "not authorized")?;
     std::os::unix::fs::symlink(root.join("outside.txt"), allowed.join("escape"))?;
     let owner = secret();
@@ -257,7 +263,33 @@ async fn main() -> Result<()> {
         .await?;
     check(
         "actual MCP file read",
-        val["content"][0]["text"] == "legacy fixture\nsecond line",
+        val["content"][0]["text"]
+            == "[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\nlegacy fixture\nsecond line",
+    )?;
+    let info = h
+        .call(
+            "get_file_info",
+            json!({"deviceId":device,"path":"fixture.txt"}),
+        )
+        .await?;
+    let info = info["content"][0]["text"]
+        .as_str()
+        .context("legacy metadata text")?;
+    check(
+        "legacy metadata line count and actual type",
+        info.contains("lineCount: 2")
+            && info.contains("appendPosition: 2")
+            && info.contains("fileType: text"),
+    )?;
+    let utf = h
+        .call(
+            "read_file",
+            json!({"deviceId":device,"path":"utf16.txt","offset":-1,"length":0}),
+        )
+        .await?;
+    check(
+        "legacy UTF-16 BOM tail",
+        utf["content"][0]["text"] == "[Reading last 1 lines (total: 2 lines)]\n\nworld",
     )?;
     let start=h.call("start_search",json!({"deviceId":device,"path":"fixture.txt","pattern":"legacy","searchType":"content","contextLines":1,"maxResults":1})).await?;
     let session = start["structuredContent"]["sessionId"]

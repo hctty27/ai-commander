@@ -1,7 +1,7 @@
-use crate::documents;
 use crate::process::{PROCESS_TOOLS, Processes};
 use crate::search::{SEARCH_TOOLS, Searches};
 use crate::wire::{fail, ok};
+use crate::{documents, file_view};
 use anyhow::{Context, Result, bail, ensure};
 use cap_std::{
     ambient_authority,
@@ -13,7 +13,6 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 const MAX_BYTES: u64 = 1024 * 1024;
-const MAX_ENTRIES: usize = 1000;
 pub const READ_ONLY: &[&str] = &[
     "read_file",
     "read_multiple_files",
@@ -95,39 +94,11 @@ impl Executor {
             rel.to_owned()
         })
     }
-    fn read(&self, path: &str, offset: i64, length: u64) -> Result<String> {
-        let text = self.raw_text(path)?;
-        let lines: Vec<_> = text.lines().collect();
-        let start = if offset < 0 {
-            lines
-                .len()
-                .saturating_sub(offset.unsigned_abs().min(usize::MAX as u64) as usize)
-        } else {
-            (offset as usize).min(lines.len())
-        };
-        let end = if offset < 0 {
-            lines.len()
-        } else {
-            (start + length.min(10000) as usize).min(lines.len())
-        };
-        Ok(lines[start..end].join("\n"))
-    }
     fn raw_text(&self, path: &str) -> Result<String> {
         String::from_utf8(self.raw_bytes(path)?).context("preview supports UTF-8 text only")
     }
     fn raw_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let p = self.relative(path)?;
-        let meta = self.dir.metadata(&p)?;
-        ensure!(
-            meta.is_file() && meta.len() <= MAX_BYTES,
-            "requires a regular text file at most 1 MiB"
-        );
-        let file = self.dir.open(&p)?;
-        ensure!(file.metadata()?.is_file(), "not a regular file");
-        let mut buf = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut buf)?;
-        ensure!(buf.len() as u64 <= MAX_BYTES, "file too large");
-        Ok(buf)
+        file_view::bytes(&self.dir, &self.relative(path)?, MAX_BYTES)
     }
     fn pdf_image(&self, reference: &str, options: &Value) -> Result<Vec<u8>> {
         // Decode the Markdown URL path exactly once. Do not accept a network
@@ -520,31 +491,176 @@ impl Executor {
             _ => bail!("unsupported write tool"),
         }
     }
-    fn walk(&self, base: &Path, p: &Path, depth: u64, out: &mut Vec<String>) -> Result<()> {
-        for e in self.dir.read_dir(p)? {
-            if out.len() >= MAX_ENTRIES {
-                break;
+    fn ui_metadata(&self, p: &Path, directory: bool, image: bool) -> Value {
+        let full = self.root.join(
+            p.components()
+                .filter(|c| !matches!(c, Component::CurDir))
+                .collect::<PathBuf>(),
+        );
+        json!({"fileName":full.file_name().unwrap_or_default().to_string_lossy(),"filePath":full.to_string_lossy(),"fileType":file_view::preview_type(&full,directory,image)})
+    }
+    fn read_local(&self, a: &Value) -> Result<Value> {
+        let path = a["path"].as_str().context("missing path")?;
+        let p = self.relative(path)?;
+        let ui = a["origin"].as_str() == Some("ui");
+        if self.dir.metadata(&p)?.is_dir() {
+            let listing = file_view::list(&self.dir, &p, 2)?;
+            let mut result = ok(if ui {
+                listing
+            } else {
+                format!(
+                    "This is a directory, not a file. Use the list_directory tool instead of read_file for directories.\n\n{listing}"
+                )
+            });
+            if ui {
+                result["structuredContent"] = self.ui_metadata(&p, true, false)
             }
-            let e = e?;
-            let path = p.join(e.file_name());
-            let ty = e.file_type()?;
-            let rel = path.strip_prefix(base).unwrap_or(&path);
-            out.push(format!(
-                "{} {}",
-                if ty.is_dir() {
-                    "[DIR]"
-                } else if ty.is_symlink() {
-                    "[LINK]"
-                } else {
-                    "[FILE]"
-                },
-                rel.display()
-            ));
-            if ty.is_dir() && !ty.is_symlink() && depth > 1 {
-                self.walk(base, &path, depth - 1, out)?
-            }
+            return Ok(result);
         }
-        Ok(())
+        let ext = file_view::extension(&p);
+        if let Some(mime) = file_view::image_mime(&ext, ui) {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let bytes = file_view::bytes(&self.dir, &p, 700000)?;
+            let valid = match ext.as_str() {
+                "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8]),
+                "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+                "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+                "bmp" => bytes.starts_with(b"BM"),
+                "svg" => std::str::from_utf8(&bytes).is_ok_and(|s| s.contains("<svg")),
+                _ => false,
+            };
+            ensure!(valid, "image signature mismatch");
+            let data = STANDARD.encode(&bytes);
+            if ui {
+                let mut info = self.ui_metadata(&p, false, true);
+                info["mimeType"] = json!(mime);
+                return Ok(
+                    json!({"content":[{"type":"text","text":data}],"structuredContent":info}),
+                );
+            }
+            return Ok(
+                json!({"content":[{"type":"text","text":format!("Image file: {path} ({mime})\n")},{"type":"image","data":data,"mimeType":mime}]}),
+            );
+        }
+        let default = self.read_limit.load(std::sync::atomic::Ordering::Relaxed);
+        let offset = if a["offset"].is_null() {
+            0
+        } else {
+            a["offset"].as_i64().context("offset must be integer")?
+        };
+        let length = if a["length"].is_null() {
+            default
+        } else {
+            a["length"]
+                .as_u64()
+                .context("length must be a non-negative integer")?
+        };
+        let mut result = if documents::is_special(&ext) {
+            let mut args = a.clone();
+            if matches!(ext.as_str(), "xlsx" | "xlsm") {
+                args["length"] = json!(length);
+                args["path"] = json!(self.root.join(&p).to_string_lossy());
+            }
+            documents::read_special(&ext, &self.raw_bytes(path)?, &args)?
+        } else {
+            ok(file_view::text_read(&self.dir, &p, offset, length)?)
+        };
+        if ui && !result["isError"].as_bool().unwrap_or(false) {
+            result["structuredContent"] = self.ui_metadata(&p, false, false)
+        }
+        Ok(result)
+    }
+    fn read_multi(&self, a: &Value) -> Result<Value> {
+        let paths = a["paths"].as_array().context("paths must be an array")?;
+        ensure!(paths.len() <= 10, "preview limit 10 files");
+        let mut summary = vec![];
+        let mut items = vec![];
+        for path in paths {
+            let path = path.as_str().context("path must be string")?;
+            let result = self.read_local(&json!({"path":path,"length":1000}));
+            let result = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    summary.push(format!("{path}: Error - {e:#}"));
+                    continue;
+                }
+            };
+            if result["isError"] == true {
+                summary.push(format!(
+                    "{path}: Error - {}",
+                    result["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or("read failed")
+                ));
+                continue;
+            }
+            let mut file_items = result["content"]
+                .as_array()
+                .context("missing file result")?
+                .clone();
+            let header = format!("\n--- {path} contents: ---\n");
+            let ext = file_view::extension(Path::new(path));
+            if ext == "pdf"
+                && file_items
+                    .first()
+                    .and_then(|v| v["text"].as_str())
+                    .is_some_and(|s| s.starts_with("PDF file:"))
+            {
+                file_items.remove(0);
+                let n = file_items
+                    .iter()
+                    .filter(|v| {
+                        v["text"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("<!-- Page: "))
+                    })
+                    .count();
+                summary.push(format!("{path}: PDF file with {n} pages"));
+                items.push(json!({"type":"text","text":header}));
+                for mut v in file_items {
+                    if let Some(t) = v["text"].as_str() {
+                        if t.starts_with("<!-- Page: ") {
+                            if let Some((_, text)) = t.split_once(" -->\n") {
+                                v["text"] = json!(text)
+                            }
+                        }
+                    }
+                    items.push(v)
+                }
+            } else if let Some(img) = file_items.iter().find(|v| v["type"] == "image") {
+                summary.push(format!(
+                    "{path}: {} (image)",
+                    img["mimeType"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream")
+                ));
+                items.push(json!({"type":"text","text":header}));
+                items.push(img.clone());
+            } else {
+                let text = file_items
+                    .first()
+                    .and_then(|v| v["text"].as_str())
+                    .unwrap_or("");
+                let mime = if matches!(ext.as_str(), "xlsx" | "xlsm" | "xls") {
+                    "application/json"
+                } else {
+                    "text/plain"
+                };
+                summary.push(format!("{path}: {mime} (text)"));
+                items.push(json!({"type":"text","text":format!("{header}{text}")}));
+            }
+            ensure!(
+                serde_json::to_vec(&items)?.len() <= 800000,
+                "aggregate file response exceeds preview limit"
+            );
+        }
+        items.insert(0, json!({"type":"text","text":summary.join("\n")}));
+        ensure!(
+            serde_json::to_vec(&items)?.len() <= 850000,
+            "aggregate file response exceeds preview limit"
+        );
+        Ok(json!({"content":items}))
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
         if PROCESS_TOOLS.contains(&name) {
@@ -555,57 +671,34 @@ impl Executor {
             );
         }
         if name == "read_multiple_files" {
-            let Some(paths) = a["paths"].as_array() else {
-                return fail("paths must be an array");
-            };
-            if paths.len() > 10 {
-                return fail("preview limit 10 files");
-            };
-            let mut content = vec![];
-            for path in paths {
-                let Some(text) = path.as_str() else {
-                    return fail("path must be string");
-                };
-                content.push(json!({"type":"text","text":format!("File: {text}")}));
-                let result = self.invoke("read_file", &json!({"path":text}));
-                if let Some(items) = result["content"].as_array() {
-                    content.extend(items.iter().cloned());
-                }
-                if serde_json::to_vec(&content)
-                    .map(|b| b.len())
-                    .unwrap_or(usize::MAX)
-                    > 850_000
-                {
-                    return fail("aggregate file response exceeds preview limit");
-                }
-            }
-            return json!({"content":content});
+            return self
+                .read_multi(a)
+                .unwrap_or_else(|e| fail(format!("{e:#}")));
         }
-
         if name == "read_file" && !a["isUrl"].as_bool().unwrap_or(false) {
-            if let Some(path) = a["path"].as_str() {
-                let ext = Path::new(path)
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if documents::is_special(&ext) {
-                    let mut args = a.clone();
-                    if matches!(ext.as_str(), "xlsx" | "xlsm") {
-                        if args["length"].is_null() {
-                            args["length"] =
-                                json!(self.read_limit.load(std::sync::atomic::Ordering::Relaxed));
-                        }
-                        if let Ok(rel) = self.relative(path) {
-                            args["path"] = json!(self.root.join(rel).to_string_lossy());
-                        }
-                    }
-                    return self
-                        .raw_bytes(path)
-                        .and_then(|b| documents::read_special(&ext, &b, &args))
-                        .unwrap_or_else(|e| fail(format!("{e:#}")));
+            return self
+                .read_local(a)
+                .unwrap_or_else(|e| fail(format!("{e:#}")));
+        }
+        if name == "list_directory" {
+            return (|| -> Result<Value> {
+                let path = a["path"].as_str().context("missing path")?;
+                let p = self.relative(path)?;
+                let depth = if a["depth"].is_null() {
+                    2
+                } else {
+                    a["depth"]
+                        .as_u64()
+                        .context("depth must be a non-negative integer")?
+                };
+                let text = file_view::list(&self.dir, &p, depth)?;
+                let mut result = ok(text);
+                if a["origin"].as_str() == Some("ui") {
+                    result["structuredContent"] = self.ui_metadata(&p, true, false)
                 }
-            }
+                Ok(result)
+            })()
+            .unwrap_or_else(|e| fail(format!("{e:#}")));
         }
 
         if SEARCH_TOOLS.contains(&name) {
@@ -648,112 +741,10 @@ impl Executor {
         if name == "get_config" {
             return Ok(json!({"allowedDirectories":[self.root],"blockedCommands":["ALL in isolated preview"],"fileReadLineLimit":self.read_limit.load(std::sync::atomic::Ordering::Relaxed),"fileWriteEnabled":self.allow_write,"processAllowlistEnabled":self.processes.is_allowed()}).to_string());
         }
-        if name == "read_multiple_files" {
-            let paths = a["paths"].as_array().context("paths must be an array")?;
-            ensure!(paths.len() <= 10, "preview limit 10 files");
-            let mut results = vec![];
-            for p in paths {
-                let p = p.as_str().context("path must be string")?;
-                results.push(format!(
-                    "{p}:\n{}",
-                    self.read(p, 0, 1000)
-                        .unwrap_or_else(|e| format!("Error: {e}"))
-                ));
-            }
-            return Ok(results.join("\n\n"));
-        }
         let path = a["path"].as_str().context("missing path")?;
         match name {
-            "read_file" => {
-                ensure!(
-                    !a["isUrl"].as_bool().unwrap_or(false),
-                    "URL reads not yet ported"
-                );
-                self.read(
-                    path,
-                    a["offset"].as_i64().unwrap_or(0),
-                    a["length"]
-                        .as_u64()
-                        .unwrap_or(self.read_limit.load(std::sync::atomic::Ordering::Relaxed)),
-                )
-            }
-            "list_directory" => {
-                let p = self.relative(path)?;
-                let mut out = vec![];
-                self.walk(
-                    &p,
-                    &p,
-                    a["depth"].as_u64().unwrap_or(2).clamp(1, 5),
-                    &mut out,
-                )?;
-                Ok(out.join("\n"))
-            }
-            "get_file_info" => {
-                let p = self.relative(path)?;
-                let m = self.dir.metadata(&p)?;
-                let ext = p
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if m.is_file() && matches!(ext.as_str(), "xlsx" | "xlsm" | "pdf") {
-                    let stamp = |t: std::io::Result<cap_std::time::SystemTime>| {
-                        t.ok()
-                            .map(|x| {
-                                json!(
-                                    chrono::DateTime::<chrono::Utc>::from(x.into_std())
-                                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                                )
-                            })
-                            .unwrap_or(Value::Null)
-                    };
-                    #[cfg(unix)]
-                    let perms = {
-                        use cap_std::fs::PermissionsExt;
-                        format!("{:03o}", m.permissions().mode() & 0o777)
-                    };
-                    #[cfg(not(unix))]
-                    let perms = if m.permissions().readonly() {
-                        "444".to_owned()
-                    } else {
-                        "666".to_owned()
-                    };
-                    let (metadata, file_type) = if ext == "pdf" {
-                        (
-                            self.raw_bytes(path)
-                                .and_then(|b| crate::pdf_worker::metadata(&b))
-                                .unwrap_or_else(|_| json!({"isPdf":true})),
-                            "binary",
-                        )
-                    } else {
-                        (
-                            match self
-                                .raw_bytes(path)
-                                .and_then(|b| crate::excel_read::metadata(&b))
-                            {
-                                Ok(sheets) => {
-                                    json!({"isExcelFile":true,"sheets":sheets,"fileSize":m.len(),"isLargeFile":false})
-                                }
-                                Err(e) => {
-                                    json!({"isExcelFile":true,"fileSize":m.len(),"error":true,"errorMessage":e.to_string()})
-                                }
-                            },
-                            "excel",
-                        )
-                    };
-                    return Ok(format!(
-                        "size: {}\ncreated: {}\nmodified: {}\naccessed: {}\nisDirectory: false\nisFile: true\npermissions: {perms}\nfileType: {file_type}\nmetadata: {metadata}",
-                        m.len(),
-                        stamp(m.created()),
-                        stamp(m.modified()),
-                        stamp(m.accessed())
-                    ));
-                }
-                Ok(
-                    json!({"size":m.len(),"isDirectory":m.is_dir(),"isFile":m.is_file()})
-                        .to_string(),
-                )
-            }
+            "read_file" => bail!("URL reads must be handled by the agent transport"),
+            "get_file_info" => file_view::info(&self.dir, &self.relative(path)?),
             _ => bail!("tool not implemented in read-only preview"),
         }
     }

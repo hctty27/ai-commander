@@ -144,10 +144,37 @@ try:
     rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'smoke-client','version':'1.0'}})
     req('/mcp',{'jsonrpc':'2.0','method':'notifications/initialized'},secret,True)
     tools=rpc('tools/list')['tools'];names={t['name'] for t in tools};check('exactly the 34 original public tool names exposed and no unrelated additions',names=={'start_process', 'list_devices', 'get_config', 'search_remote_support', 'read_remote_support_article', 'shutdown', 'get_tool_result', 'get_recent_tool_calls', 'set_config_value', 'report_remote_support_outcome', 'who_am_i', 'get_more_search_results', 'read_multiple_files', 'edit_block', 'read_file', 'write_pdf', 'list_sessions', 'get_usage_stats', 'move_file', 'list_directory', 'create_directory', 'ping', 'read_process_output', 'list_remote_tool_calls', 'list_searches', 'stop_search', 'get_file_info', 'start_search', 'list_processes', 'force_terminate', 'write_file', 'kill_process', 'review_device_call', 'interact_with_process'})
-    a={'deviceId':device,'path':'fixture.txt'};res=call('read_file',a);check('real MCP round trip read',res['content'][0]['text']=='AI Commander fixture\nsecond line')
-    res=call('read_file',{**a,'offset':-1,'length':0});check('negative offset matches tail',res['content'][0]['text']=='second line')
+    a={'deviceId':device,'path':'fixture.txt'};res=call('read_file',a);check('real MCP round trip read',res['content'][0]['text']=='[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\nAI Commander fixture\nsecond line')
+    res=call('read_file',{**a,'offset':-1,'length':0});check('negative offset matches tail',res['content'][0]['text']=='[Reading last 1 lines (total: 2 lines)]\n\nsecond line')
     for path in ('../outside.txt',str(pathlib.Path(td)/'outside.txt'),'escape'):
         check('path escape rejected: '+pathlib.Path(path).name,call('read_file',{**a,'path':path}).get('isError') is True)
+    view=root/'view';view.mkdir();(view/'mixed.txt').write_bytes('one\r\ntwo\rthree\n\n四'.encode());(view/'mixed.txt').chmod(0o640)
+    (view/'utf16.txt').write_bytes(b'\xff\xfe'+'你好\r\n世界'.encode('utf-16-le'))
+    (view/'binary.bin').write_bytes(b'\x00\x01\xff\x00');(view/'empty.txt').touch()
+    (view/'dir').mkdir();(view/'dir'/'child.txt').write_text('child')
+    os.mkfifo(view/'fifo');(view/'escape').symlink_to(pathlib.Path(td)/'outside.txt')
+    def vr(name,**kw):return call('read_file',{'deviceId':device,'path':'view/'+name,**kw})
+    def vi(name):return call('get_file_info',{'deviceId':device,'path':'view/'+name})
+    def vl(name,**kw):return call('list_directory',{'deviceId':device,'path':'view/'+name,**kw})
+    check('CR LF and CRLF pagination normalized',vr('mixed.txt',offset=1,length=2)['content'][0]['text']=='[Reading 2 lines from line 1 (total: 5 lines, 2 remaining)]\n\ntwo\nthree')
+    check('UTF16LE file uses BOM and preserves Chinese',vr('utf16.txt')['content'][0]['text']=='[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\n你好\n世界')
+    check('zero length returns status without content',vr('mixed.txt',length=0)['content'][0]['text']=='[Reading 0 lines from start (total: 5 lines, 5 remaining)]\n\n')
+    check('binary does not emit raw bytes',vr('binary.bin')['content'][0]['text'].startswith('Cannot read binary file as text: binary.bin'))
+    check('metadata real permissions and line count',all(x in vi('mixed.txt')['content'][0]['text'] for x in ['permissions: 640','lineCount: 5','lastLine: 4','appendPosition: 5','fileType: text','created: "','modified: "','accessed: "']))
+    check('metadata reports binary file',all(x in vi('binary.bin')['content'][0]['text'] for x in ['isBinary: true','fileType: binary']))
+    check('metadata and read refuse external symlink',vi('escape').get('isError') is True and vr('escape').get('isError') is True)
+    started=time.monotonic();check('FIFO never blocks or returns file contents',vr('fifo').get('isError') is True and time.monotonic()-started<2)
+    check('directory metadata identifies directory','fileType: directory' in vi('dir')['content'][0]['text'])
+    check('single file directory list',vl('mixed.txt')['content'][0]['text']=='[FILE] mixed.txt')
+    check('depth zero directory list empty',vl('dir',depth=0)['content'][0]['text']=='')
+    check('directory read returns original hint',vr('dir')['content'][0]['text'].startswith('This is a directory, not a file.'))
+    check('UI directory metadata and no model hint',vr('dir',origin='ui')['structuredContent']['fileType']=='directory' and vr('dir',origin='ui')['content'][0]['text']=='[FILE] child.txt')
+    check('UI text preview includes resolved path',vr('mixed.txt',origin='ui')['structuredContent']['filePath']==str(view/'mixed.txt'))
+    with (view/'large.txt').open('wb') as f:f.write(b'first\n');f.write(b'0123456789\n'*1000000);f.write(b'last\n')
+    check('large file metadata does not invent total lines','lineCount:' not in vi('large.txt')['content'][0]['text'])
+    check('large file head is bounded with no total',vr('large.txt',length=1)['content'][0]['text']=='[Reading 1 lines from start]\n\nfirst')
+    check('large file tail is bounded with no total',vr('large.txt',offset=-1,length=0)['content'][0]['text']=='[Reading last 1 lines]\n\nlast')
+    check('missing file listing reports not found','[NOT_FOUND] missing' in vl('missing')['content'][0]['text'])
     def urlcall(url):
         return call('read_file',{'deviceId':device,'path':url,'isUrl':True,'offset':3,'length':1})
     for bad in ['file:///etc/passwd','http://169.254.169.254/latest/meta-data/','http://2130706433/','http://[::1]/','http://localhost/','http://a.internal/','http://user@public.example.com/','http://public.example.com:8080/']:
@@ -221,7 +248,7 @@ try:
     check('system process list shows own agent process',f'PID: {agent.pid},' in call('list_processes',{'deviceId':device})['content'][0]['text'])
     check('cannot kill unowned agent PID',call('kill_process',{'deviceId':device,'pid':agent.pid}).get('isError') is True)
     check('non-security config update works',not call('set_config_value',{'deviceId':device,'key':'fileReadLineLimit','value':1}).get('isError'))
-    check('new file read default limit applies',call('read_file',a)['content'][0]['text']=='AI Commander fixture')
+    check('new file read default limit applies',call('read_file',a)['content'][0]['text']=='[Reading 1 lines from start (total: 2 lines, 1 remaining)]\n\nAI Commander fixture')
     check('security config cannot silently expand access',call('set_config_value',{'deviceId':device,'key':'allowedDirectories','value':['/']}).get('isError') is True)
     call('set_config_value',{'deviceId':device,'key':'fileReadLineLimit','value':1000})
     review=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':device,'path':'review.txt','content':'approved exact contents'},'client_error':'This tool call was blocked','summary':'Write exact fixture'});rid=review['structuredContent']['review_id']
@@ -363,7 +390,7 @@ try:
     sid,pg=searchcase(path='office-search/sales.xlsx',pattern='Needle',searchType='content',contextLines=0,maxResults=1)
     check('Office global match cap works inside worker',pg['structuredContent']['outcome']=='max_results' and pg['structuredContent']['totalMatches']==1)
     sid,pg=searchcase(path='office-search/broken.docx',pattern='Needle',searchType='content',contextLines=0)
-    check('malformed Office ZIP explicitly partial, agent remains usable',pg['structuredContent']['outcome']=='partial' and 'could not be searched' in pg['content'][0]['text'] and call('read_file',{'deviceId':device,'path':'moved.txt'})['content'][0]['text'].startswith('hello Rust'))
+    check('malformed Office ZIP explicitly partial, agent remains usable',pg['structuredContent']['outcome']=='partial' and 'could not be searched' in pg['content'][0]['text'] and call('read_file',{'deviceId':device,'path':'moved.txt'})['content'][0]['text'].split('\n\n',1)[-1].startswith('hello Rust'))
     sid,pg=searchcase(path='office-search/unsupported.xls',pattern='Needle',searchType='content',contextLines=0)
     check('unsupported binary workbook explicitly partial',pg['structuredContent']['outcome']=='partial' and 'binary workbook' in pg['content'][0]['text'])
     badzip=office/'huge.docx'
@@ -467,7 +494,7 @@ Third page marker"""
     check('PDF length zero is metadata only',pdf_pages('nested.pdf',{'length':0})[1]==[])
     check('PDF offset past end is metadata only',pdf_pages('nested.pdf',{'offset':99})[1]==[])
     info=call('get_file_info',{'deviceId':device,'path':'nested.pdf'})['content'][0]['text']
-    check('PDF get_file_info includes author title page count',json.loads(info.split('metadata: ',1)[1])=={'isPdf':True,'title':'Destination','author':'Test Author','totalPages':3})
+    check('PDF get_file_info includes author title page count',all(x in info for x in ['isPdf: true','totalPages: 3','title: Destination','author: Test Author']))
     for i,c in enumerate(pdf_fixture['cases']):
         out=f'pdf-case-{i}.pdf'
         ops=c['ops'] if i!=1 else json.dumps(c['ops'])
@@ -645,7 +672,7 @@ Third page marker"""
     malformed=small_obj.replace(b'\x78\xda',b'XX',1)
     (root/'malformed-object.pdf').write_bytes(malformed)
     malformed_info=call('get_file_info',{'deviceId':device,'path':'malformed-object.pdf'})['content'][0]['text']
-    check('recoverable parser object-stream skip yields safe metadata fallback',json.loads(malformed_info.split('metadata: ',1)[1])=={'isPdf':True})
+    check('recoverable parser object-stream skip yields safe metadata fallback','isPdf: true' in malformed_info and 'totalPages: undefined' in malformed_info and 'title:' not in malformed_info)
     check('recoverable parser skip refuses atomic PDF mutation',call('write_pdf',{'deviceId':device,'path':'malformed-object.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'no mutation'}]}).get('isError') is True and (root/'malformed-object.pdf').read_bytes()==malformed)
     (root/'large-stream.pdf').write_bytes(pdf_stream_fixture(300))
     (root/'large-object.pdf').write_bytes(pdf_stream_fixture(300,True))
@@ -654,7 +681,7 @@ Third page marker"""
     check('expanded PDF content rejected within worker deadline',res.get('isError') is True and 'PDF worker' in res['content'][0]['text'] and time.monotonic()-started<10)
     check('device still online and readable after worker memory limit',call('read_file',{'deviceId':device,'path':'fixture.txt'}).get('isError') is not True)
     info=call('get_file_info',{'deviceId':device,'path':'large-object.pdf'})['content'][0]['text']
-    check('excessive PDF object stream cannot exhaust metadata worker',json.loads(info.split('metadata: ',1)[1])=={'isPdf':True})
+    check('excessive PDF object stream cannot exhaust metadata worker','isPdf: true' in info and 'totalPages: undefined' in info and 'title:' not in info)
     check('PDF oversized object stream import refuses atomically',call('write_pdf',{'deviceId':device,'path':'nested.pdf','content':[{'type':'insert','pageIndex':0,'sourcePdfPath':'large-object.pdf'}]}).get('isError') is True and main_pdf.read_bytes()==original_pdf)
     check('PDF oversized object stream target mutation refuses atomically',call('write_pdf',{'deviceId':device,'path':'large-object.pdf','outputPath':'resource-stress-out.pdf','content':[{'type':'insert','pageIndex':0,'markdown':'test'}]}).get('isError') is True and not (root/'resource-stress-out.pdf').exists())
     if positive_url_fixture:
@@ -871,12 +898,11 @@ Third page marker"""
         check('Excel read exact upstream case '+str(i),not result.get('isError') and actual==case['expected'])
     info=call('get_file_info',{'deviceId':device,'path':'read-original.xlsx'})
     infotext=info['content'][0]['text']
-    metadata=json.loads(infotext.split('metadata: ')[-1])
-    check('Excel file info matches upstream actual worksheet dimensions',metadata['sheets']==rx['sheets'] and metadata['fileSize']==rfile.stat().st_size and metadata['isExcelFile'] and not metadata['isLargeFile'])
+    check('Excel file info matches upstream actual worksheet dimensions',all(f"  [{i}] {{ name: {t['name']}, rowCount: {t['rowCount']}, colCount: {t['colCount']} }}" in infotext for i,t in enumerate(rx['sheets'])) and f'size: {rfile.stat().st_size}' in infotext and 'isExcelFile: true' in infotext)
     check('Excel file info reports actual permission and timestamps','permissions: 640' in infotext and 'modified: "' in infotext and 'fileType: excel' in infotext)
     check('Excel read invalid index denied',call('read_file',{'deviceId':device,'path':'read-original.xlsx','sheet':'99'}).get('isError'))
     check('Excel read excessive requested slice denied',call('read_file',{'deviceId':device,'path':'read-original.xlsx','range':'A1:XFD100'}).get('isError'))
-    (root/'pixel.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII='));img=call('read_file',{'deviceId':device,'path':'pixel.png'});check('image returned as MCP image content',img['content'][0]['type']=='image' and img['content'][0]['mimeType']=='image/png')
+    (root/'pixel.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII='));img=call('read_file',{'deviceId':device,'path':'pixel.png'});check('image returned as MCP image content',img['content'][0]['text']=='Image file: pixel.png (image/png)\n' and img['content'][1]['type']=='image' and img['content'][1]['mimeType']=='image/png')
     multi=call('read_multiple_files',{'deviceId':device,'paths':['fixture.txt','trimmed.pdf','pixel.png']});check('multiple formats returned in one MCP request',any(x['type']=='image' for x in multi['content']) and any('second page' in x.get('text','') for x in multi['content']))
 
 
@@ -896,7 +922,7 @@ Third page marker"""
     line=agent.stdout.readline();check('agent reconnects with saved device credential without pairing','Device ready' in line)
     rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'smoke-client','version':'1.0'}})
     req('/mcp',{'jsonrpc':'2.0','method':'notifications/initialized'},secret,True)
-    check('MCP roundtrip works across both process restarts',call('read_file',a)['content'][0]['text']=='AI Commander fixture\nsecond line')
+    check('MCP roundtrip works across both process restarts',call('read_file',a)['content'][0]['text']=='[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\nAI Commander fixture\nsecond line')
     check('completed call result persisted across relay restart',call('get_tool_result',{'call_id':callid})['structuredContent']['result']==status['result'])
     unknown=call('get_tool_result',{'call_id':interrupted})['structuredContent'];check('interrupted mutating call never gets silently retried',unknown['status']=='interrupted' and unknown['result']['isError'] is True)
     check('local history survived agent restart',len(json.loads(call('get_recent_tool_calls',{'deviceId':device,'toolName':'write_file'})['content'][0]['text']))>=1)
