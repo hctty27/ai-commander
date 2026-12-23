@@ -522,6 +522,18 @@ pub(crate) fn edit(bytes: &[u8], spec: &str, content: &Value, max_bytes: usize) 
     } else {
         content.clone()
     };
+    edit_sheet(bytes, &sheet, start, end, whole, &content, max_bytes)
+}
+
+fn edit_sheet(
+    bytes: &[u8],
+    sheet: &str,
+    start: (u32, u32),
+    end: Option<(u32, u32)>,
+    whole: bool,
+    content: &Value,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     let rows = content
         .as_array()
         .context("Content must be a 2D array for range editing")?;
@@ -574,11 +586,11 @@ pub(crate) fn edit(bytes: &[u8], spec: &str, content: &Value, max_bytes: usize) 
     // (and on a missing sheet it still creates the sheet, as in ExcelJS).
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let mut names = archive_parts(&mut archive)?;
-    let existing = worksheet_path(&mut archive, &sheet)?;
+    let existing = worksheet_path(&mut archive, sheet)?;
     let (sheet_path, mut replacements, is_new) = match existing {
         Some(path) => (path, BTreeMap::new(), false),
         None => {
-            let (path, parts) = new_sheet(&mut archive, &names, &sheet)?;
+            let (path, parts) = new_sheet(&mut archive, &names, sheet)?;
             (path, parts, true)
         }
     };
@@ -638,8 +650,213 @@ pub(crate) fn edit(bytes: &[u8], spec: &str, content: &Value, max_bytes: usize) 
         );
     }
     ensure!(
-        worksheet_path(&mut check, &sheet)?.as_deref() == Some(sheet_path.as_str()),
+        worksheet_path(&mut check, sheet)?.as_deref() == Some(sheet_path.as_str()),
         "worksheet relationship did not roundtrip"
     );
     Ok(result)
+}
+
+// Ordered top-level JSON map: the original uses Object.entries, so preserve
+// sheet insertion order even though serde_json's default map is sorted.
+enum WorkbookInput {
+    Single(Vec<Value>),
+    Named(Vec<(String, Value)>),
+}
+impl<'de> serde::Deserialize<'de> for WorkbookInput {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct InputVisitor;
+        impl<'de> serde::de::Visitor<'de> for InputVisitor {
+            type Value = WorkbookInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("2D array or object with worksheet names")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut rows = Vec::new();
+                while let Some(v) = seq.next_element::<Value>()? {
+                    if rows.len() >= 10000 {
+                        return Err(serde::de::Error::custom("too many rows"));
+                    }
+                    rows.push(v);
+                }
+                Ok(WorkbookInput::Single(rows))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                let mut names = HashSet::new();
+                while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                    if entries.len() >= 32 || !names.insert(k.clone()) {
+                        return Err(serde::de::Error::custom(
+                            "duplicate or too many sheet names",
+                        ));
+                    }
+                    entries.push((k, v))
+                }
+                // JS Object.entries enumerates canonical uint32 index keys first.
+                entries.sort_by_key(|(s, _)| {
+                    s.parse::<u32>()
+                        .ok()
+                        .filter(|n| *n < u32::MAX && n.to_string() == *s)
+                        .unwrap_or(u32::MAX)
+                });
+                Ok(WorkbookInput::Named(entries))
+            }
+        }
+        deserializer.deserialize_any(InputVisitor)
+    }
+}
+fn workbook_sheets(bytes: &[u8]) -> Result<Vec<String>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    archive_parts(&mut archive)?;
+    let xml = read_xml(&mut archive, "xl/workbook.xml")?;
+    ensure!(validate_xml(&xml)? == b"workbook", "invalid workbook root");
+    let mut names = Vec::new();
+    let mut folded = HashSet::new();
+    for f in slices(&xml, Some(b"sheet"))? {
+        let attrs = attributes(f, "sheet")?;
+        let name = attr(&attrs, "name").context("missing worksheet name")?;
+        ensure!(
+            folded.insert(name.to_lowercase()),
+            "duplicate worksheet name"
+        );
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+fn last_data_row(bytes: &[u8], name: &str) -> Result<u32> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    archive_parts(&mut archive)?;
+    let Some(path) = worksheet_path(&mut archive, name)? else {
+        return Ok(0);
+    };
+    let xml = read_xml(&mut archive, &path)?;
+    ensure!(
+        validate_xml(&xml)? == b"worksheet",
+        "invalid worksheet root"
+    );
+    let data = slices(&xml, Some(b"sheetData"))?;
+    ensure!(data.len() == 1, "worksheet sheetData missing or ambiguous");
+    let mut last = 0;
+    let mut populated = HashSet::new();
+    for row in slices(body_inner(data[0])?, None)? {
+        let a = attributes(row, "row")?;
+        let r: u32 = attr(&a, "r").context("row reference required")?.parse()?;
+        ensure!((1..=1048576).contains(&r), "invalid worksheet row");
+        for c in slices(body_inner(row)?, None)? {
+            let attrs = attributes(c, "c")?;
+            let p = cell(attr(&attrs, "r").context("cell reference required")?)?;
+            ensure!(p.0 == r, "mislocated worksheet cell");
+            let mut has_value = false;
+            for child in slices(body_inner(c)?, None)? {
+                let tag = child
+                    .trim_start_matches('<')
+                    .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                    .next()
+                    .unwrap_or("");
+                // A formula without cached result or an explicitly empty string
+                // is still a populated cell. A styled blank is not.
+                if matches!(tag, "f" | "is") || (tag == "v" && !body_inner(child)?.is_empty()) {
+                    has_value = true;
+                }
+            }
+            if has_value {
+                populated.insert(p);
+                last = last.max(r);
+            }
+        }
+    }
+    // ExcelJS exposes Merge values. Respect occupied merged ranges so an
+    // append cannot accidentally touch materialized merged continuation rows.
+    for m in slices(&xml, Some(b"mergeCell"))? {
+        let a = attributes(m, "mergeCell")?;
+        let (p, end) = range(attr(&a, "ref").context("missing merge reference")?)?;
+        if populated.contains(&p) {
+            last = last.max(end.unwrap_or(p).0);
+        }
+    }
+    Ok(last)
+}
+fn empty_workbook() -> Result<Vec<u8>> {
+    const TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#;
+    const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    const BOOK: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets/><calcPr calcId="171027" fullCalcOnLoad="1"/></workbook>"#;
+    const BOOK_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#;
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, xml) in [
+        ("[Content_Types].xml", TYPES),
+        ("_rels/.rels", ROOT_RELS),
+        ("xl/workbook.xml", BOOK),
+        ("xl/_rels/workbook.xml.rels", BOOK_RELS),
+        ("xl/styles.xml", STYLES),
+    ] {
+        writer.start_file(name, options)?;
+        writer.write_all(xml.as_bytes())?;
+    }
+    Ok(writer.finish()?.into_inner())
+}
+pub(crate) fn write(existing: Option<&[u8]>, content: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    ensure!(
+        content.len() <= max_bytes,
+        "XLSX input exceeds preview limit"
+    );
+    let input: WorkbookInput = serde_json::from_str(content).context(
+        "Invalid content format. Expected JSON string with 2D array or object with sheet names.",
+    )?;
+    let mut bytes = match existing {
+        Some(b) => b.to_vec(),
+        None => empty_workbook()?,
+    };
+    let names = workbook_sheets(&bytes)?;
+    let sheets = match input {
+        WorkbookInput::Single(rows) => {
+            let name = if names.iter().any(|n| n == "Sheet1") {
+                "Sheet1".into()
+            } else {
+                names.first().cloned().unwrap_or("Sheet1".into())
+            };
+            vec![(name, Value::Array(rows))]
+        }
+        WorkbookInput::Named(sheets) => sheets,
+    };
+    // Apply in memory only; the caller performs one atomic file replacement
+    // after every named sheet has parsed and succeeded.
+    let mut total = 0usize;
+    for (name, data) in sheets {
+        let rows = data
+            .as_array()
+            .context("worksheet data must be a 2D array")?;
+        for row in rows {
+            let row = row.as_array().context("worksheet rows must be arrays")?;
+            total = total
+                .checked_add(row.len())
+                .context("cell count overflow")?;
+            ensure!(
+                total <= MAX_CELLS,
+                "workbook write exceeds preview cell limit"
+            );
+        }
+        let next = if existing.is_some() {
+            last_data_row(&bytes, &name)?
+                .checked_add(1)
+                .context("append row overflow")?
+        } else {
+            1
+        };
+        ensure!(
+            next <= 1048576 || rows.is_empty(),
+            "append exceeds Excel row limit"
+        );
+        bytes = edit_sheet(&bytes, &name, (next, 1), None, false, &data, max_bytes)?;
+    }
+    ensure!(bytes.len() <= max_bytes, "workbook exceeds size limit");
+    Ok(bytes)
 }

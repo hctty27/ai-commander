@@ -228,6 +228,33 @@ impl Executor {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if ext == "xlsx" {
+                    ensure!(matches!(mode, "rewrite" | "append"), "invalid write mode");
+                    let permissions = match self.dir.symlink_metadata(&p) {
+                        Ok(m) => {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not a regular file"
+                            );
+                            ensure!(
+                                m.len() <= MAX_BYTES,
+                                "existing XLSX exceeds preview size limit"
+                            );
+                            Some(m.permissions())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    let original = if mode == "append" && permissions.is_some() {
+                        Some(self.raw_bytes(path)?)
+                    } else {
+                        None
+                    };
+                    let bytes =
+                        crate::excel_edit::write(original.as_deref(), content, MAX_BYTES as usize)?;
+                    self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
+                    return Ok(format!("Successfully wrote to {path}"));
+                }
                 if ext == "docx" {
                     ensure!(
                         mode == "rewrite",

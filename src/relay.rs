@@ -1124,7 +1124,7 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "write_file",
-            "Write or append UTF-8 file if locally enabled",
+            "Write or append UTF-8 text or XLSX data, or rewrite DOCX, if locally enabled",
             write,
             vec!["path", "content"],
         ),
