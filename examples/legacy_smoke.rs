@@ -1,0 +1,341 @@
+// Integration harness for the isolated legacy-kernel VM. Synthetic data only.
+// Builds from existing dependencies and launches the actual relay and agent.
+use ai_commander::wire::secret;
+use anyhow::{Context, Result, ensure};
+use reqwest::{Client, header::HeaderMap};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn check(label: &str, condition: bool) -> Result<()> {
+    ensure!(condition, "{label}");
+    println!("PASS {label}");
+    Ok(())
+}
+fn read_line(c: &mut Process) -> Result<String> {
+    let mut line = String::new();
+    // Each launcher emits one line before waiting; no buffered future lines.
+    let out = c.0.stdout.as_mut().context("child stdout unavailable")?;
+    // Read exactly one line, so subsequent phase lines cannot be swallowed.
+    let mut reader = BufReader::with_capacity(1, out);
+    ensure!(reader.read_line(&mut line)? > 0, "child stopped: {line}");
+    Ok(line)
+}
+struct Harness {
+    client: Client,
+    base: String,
+    token: String,
+    session: Option<String>,
+    protocol: String,
+    seq: u64,
+}
+impl Harness {
+    async fn request(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        auth: bool,
+        mcp: bool,
+    ) -> Result<(u16, HeaderMap, Value)> {
+        let mut r = if let Some(body) = body {
+            self.client.post(format!("{}{path}", self.base)).json(&body)
+        } else {
+            self.client.get(format!("{}{path}", self.base))
+        };
+        if auth {
+            r = r.bearer_auth(&self.token);
+        }
+        if mcp {
+            r = r
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", &self.protocol);
+            if let Some(s) = &self.session {
+                r = r.header("Mcp-Session-Id", s);
+            }
+        }
+        let r = r.send().await?;
+        let status = r.status().as_u16();
+        let headers = r.headers().clone();
+        let content = r.text().await?;
+        let parsed = serde_json::from_str(&content).unwrap_or_else(|_| {
+            content
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+                .filter(|v| v.get("result").is_some() || v.get("error").is_some())
+                .last()
+                .unwrap_or(Value::Null)
+        });
+        Ok((status, headers, parsed))
+    }
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.seq += 1;
+        let (status, h, v) = self
+            .request(
+                "/mcp",
+                Some(json!({
+                    "jsonrpc":"2.0","id":self.seq,"method":method,"params":params
+                })),
+                true,
+                true,
+            )
+            .await?;
+        if let Some(s) = h.get("Mcp-Session-Id") {
+            self.session = Some(s.to_str()?.to_owned());
+        }
+        ensure!(
+            status == 200 && v.get("result").is_some(),
+            "MCP {method} failed ({status})"
+        );
+        Ok(v["result"].clone())
+    }
+    async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        let r = self
+            .rpc("tools/call", json!({"name":name,"arguments":args}))
+            .await?;
+        if let Some(id) = r["structuredContent"]["call_id"].as_str() {
+            for _ in 0..200 {
+                let p = self
+                    .rpc(
+                        "tools/call",
+                        json!({"name":"get_tool_result","arguments":{"call_id":id}}),
+                    )
+                    .await?;
+                if !p["structuredContent"]["result"].is_null() {
+                    return Ok(p["structuredContent"]["result"].clone());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            anyhow::bail!("deferred call did not finish");
+        }
+        Ok(r)
+    }
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    ensure!(
+        args.len() == 4,
+        "usage: legacy_smoke SERVER AGENT EMPTY_TEST_DIRECTORY"
+    );
+    ensure!(unsafe { libc::geteuid() } != 0, "test must run as non-root");
+    let root = Path::new(&args[3]);
+    ensure!(
+        root.is_absolute() && root.is_dir() && fs::read_dir(root)?.next().is_none(),
+        "provide an empty absolute test directory"
+    );
+    let allowed = root.join("allowed");
+    fs::create_dir(&allowed)?;
+    fs::write(allowed.join("fixture.txt"), "legacy fixture\nsecond line\n")?;
+    fs::write(root.join("outside.txt"), "not authorized")?;
+    std::os::unix::fs::symlink(root.join("outside.txt"), allowed.join("escape"))?;
+    let owner = secret();
+    let mut server = Process(
+        Command::new(&args[1])
+            .arg("127.0.0.1:0")
+            .arg(root.join("relay.db"))
+            .env("AIC_TEST_OWNER_TOKEN", &owner)
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let line = read_line(&mut server)?;
+    let addr = line
+        .split_whitespace()
+        .find(|s| s.starts_with("127.0.0.1:"))
+        .context("relay failed to listen")?;
+    let mut h = Harness {
+        client: Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(20))
+            .build()?,
+        base: format!("http://{addr}"),
+        token: owner,
+        session: None,
+        protocol: "2025-11-25".into(),
+        seq: 0,
+    };
+    check(
+        "unauthenticated MCP denied",
+        h.request(
+            "/mcp",
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+            false,
+            true,
+        )
+        .await?
+        .0 == 401,
+    )?;
+    let mut agent = Process(
+        Command::new(&args[2])
+            .arg(&h.base)
+            .arg(&allowed)
+            .arg("legacy-agent")
+            .args([
+                "--allow-write",
+                "--allow-command",
+                "printf 'legacy command\\n'",
+                "--state-dir",
+            ])
+            .arg(root.join("agent-state"))
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let line = read_line(&mut agent)?;
+    let code = line
+        .trim()
+        .strip_prefix("Pairing code: ")
+        .context("agent failed to start pairing")?;
+    check(
+        "pair approval requires owner",
+        h.request(
+            "/device/approve",
+            Some(json!({"user_code":code})),
+            false,
+            false,
+        )
+        .await?
+        .0 == 401,
+    )?;
+    check(
+        "actual agent paired",
+        h.request(
+            "/device/approve",
+            Some(json!({"user_code":code})),
+            true,
+            false,
+        )
+        .await?
+        .0 == 200,
+    )?;
+    check(
+        "agent websocket ready",
+        read_line(&mut agent)?.contains("Device ready"),
+    )?;
+    let (_, _, devices) = h.request("/devices", None, true, false).await?;
+    let device = devices
+        .as_array()
+        .context("device list")?
+        .iter()
+        .find(|d| d["device_name"] == "legacy-agent" && d["status"] == "online")
+        .context("device offline")?["id"]
+        .clone();
+    let hello=h.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy-smoke","version":"1.0"}})).await?;
+    h.protocol = hello["protocolVersion"]
+        .as_str()
+        .context("protocol")?
+        .to_owned();
+    h.request(
+        "/mcp",
+        Some(json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+        true,
+        true,
+    )
+    .await?;
+    check(
+        "34 public MCP tools",
+        h.rpc("tools/list", json!({})).await?["tools"]
+            .as_array()
+            .context("tool list")?
+            .len()
+            == 34,
+    )?;
+    let val = h
+        .call("read_file", json!({"deviceId":device,"path":"fixture.txt"}))
+        .await?;
+    check(
+        "actual MCP file read",
+        val["content"][0]["text"] == "legacy fixture\nsecond line",
+    )?;
+    check(
+        "actual MCP file write",
+        h.call(
+            "write_file",
+            json!({"deviceId":device,"path":"created.txt","content":"legacy write"}),
+        )
+        .await?["isError"]
+            != true
+            && fs::read_to_string(allowed.join("created.txt"))? == "legacy write",
+    )?;
+    check(
+        "outside path denied",
+        h.call(
+            "read_file",
+            json!({"deviceId":device,"path":"../outside.txt"}),
+        )
+        .await?["isError"]
+            == true,
+    )?;
+    check(
+        "outside symlink denied",
+        h.call("read_file", json!({"deviceId":device,"path":"escape"}))
+            .await?["isError"]
+            == true,
+    )?;
+    check(
+        "outside write denied",
+        h.call(
+            "write_file",
+            json!({"deviceId":device,"path":"../outside.txt","content":"wrong"}),
+        )
+        .await?["isError"]
+            == true
+            && fs::read_to_string(root.join("outside.txt"))? == "not authorized",
+    )?;
+    check(
+        "unapproved command denied",
+        h.call(
+            "start_process",
+            json!({"deviceId":device,"command":"echo unapproved","timeout_ms":100}),
+        )
+        .await?["isError"]
+            == true,
+    )?;
+    let r = h
+        .call(
+            "start_process",
+            json!({"deviceId":device,"command":"printf 'legacy command\\n'","timeout_ms":1000}),
+        )
+        .await?;
+    let p: Value =
+        serde_json::from_str(r["content"][0]["text"].as_str().context("command output")?)?;
+    check(
+        "approved actual process output",
+        p["output"] == "legacy command",
+    )?;
+    check(
+        "agent credential private",
+        fs::metadata(root.join("agent-state").join("credential.json"))?
+            .permissions()
+            .mode()
+            & 0o777
+            == 0o600,
+    )?;
+    check(
+        "shutdown accepted",
+        h.call("shutdown", json!({"deviceId":device})).await?["isError"] != true,
+    )?;
+    let mut exited = false;
+    for _ in 0..100 {
+        if let Some(exit) = agent.0.try_wait()? {
+            exited = exit.success();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    check("agent exits cleanly", exited)?;
+    println!("PASS isolated legacy integration completed");
+    Ok(())
+}

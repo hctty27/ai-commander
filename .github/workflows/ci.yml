@@ -35,3 +35,16 @@ jobs:
         with:
           name: agent-linux-x86_64-musl-preview
           path: target/x86_64-unknown-linux-musl/release/agent
+  legacy-centos7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-system-x86 busybox-static rpm rpm2cpio cpio
+      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - run: bash tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
+      - run: bash tests/legacy_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" target/x86_64-unknown-linux-musl/release
