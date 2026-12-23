@@ -269,6 +269,47 @@ try:
     cell=call('read_file',{'deviceId':device,'path':'test.xlsx','sheet':'Demo'});check('Excel sheet read parses real cells',not cell.get('isError') and 'Sheet fixture' in cell['content'][0]['text'] and '42' in cell['content'][0]['text'])
     selected=call('read_file',{'deviceId':device,'path':'test.xlsx','range':'B1:B1'});check('Excel range preserves numeric cell',json.loads(selected['content'][0]['text'])['rows']==[[42]])
 
+    # Original ExcelJS-produced workbook and expected typed range edits.
+    import xml.etree.ElementTree as ET
+    xref=json.loads((pathlib.Path(__file__).parent/'excel_range_fixture.json').read_text())
+    xfile=root/'range.xlsx';xfile.write_bytes(base64.b64decode(xref['initial']));xfile.chmod(0o640)
+    def xedit(spec,content):
+        return call('edit_block',{'deviceId':device,'file_path':'range.xlsx','range':spec,'content':content})
+    def xparts():
+        with zipfile.ZipFile(xfile) as z:return {n:z.read(n) for n in z.namelist()}
+    before_parts=xparts()
+    for i,e in enumerate(xref['edits']):
+        result=xedit(e['range'],e['content'] if i!=1 else json.dumps(e['content']))
+        check('XLSX range edit original fixture '+str(i),not result.get('isError'))
+    after_parts=xparts()
+    check('XLSX edits preserve non-target ZIP members and file permissions',set(before_parts)==set(after_parts) and all(after_parts[k]==v for k,v in before_parts.items() if k!='xl/worksheets/sheet1.xml') and xfile.stat().st_mode & 0o777==0o640)
+    rel='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+    ss=ET.fromstring(after_parts['xl/sharedStrings.xml'])
+    shared=[''.join(t.text or '' for t in n.iter(rel+'t')) for n in ss.findall(rel+'si')]
+    def cells(xml):
+        out={}
+        for c in ET.fromstring(xml).iter(rel+'c'):
+            t=c.get('t');v=c.find(rel+'v');f=c.find(rel+'f')
+            if f is not None:
+                val={'formula':f.text}
+                if v is not None and v.text is not None:val['result']=float(v.text)
+            elif t=='s':val=shared[int(v.text)]
+            elif t=='inlineStr':val=''.join(n.text or '' for n in c.iter(rel+'t'))
+            elif t=='b':val=v.text=='1'
+            elif v is not None and v.text is not None:val=float(v.text)
+            else:val=None
+            out[c.get('r')]=val
+        return out
+    vals=cells(after_parts['xl/worksheets/sheet1.xml']);other=cells(after_parts['xl/worksheets/sheet2.xml'])
+    check('XLSX typed cells and formulas match actual upstream result',all(vals.get(k)==v for k,v in xref['expected']['cells'].items()))
+    check('XLSX other sheet values and formula unchanged',all(other.get(k)==v for k,v in xref['expected']['other'].items()))
+    b2=lambda xml:next(c for c in ET.fromstring(xml).iter(rel+'c') if c.get('r')=='B2')
+    check('XLSX existing cell style retained',b2(before_parts['xl/worksheets/sheet1.xml']).get('s')==b2(after_parts['xl/worksheets/sheet1.xml']).get('s') and b2(after_parts['xl/worksheets/sheet1.xml']).get('s') is not None)
+    if os.environ.get('AIC_EXCEL_TEST_EXPORT'):
+        pathlib.Path(os.environ['AIC_EXCEL_TEST_EXPORT']).write_bytes(xfile.read_bytes())
+    prev=xfile.read_bytes()
+    for spec,content in [('My Sheet!A1:A1',[[1,2]]),('My Sheet!A7',[[5]]),('My Sheet!XFE1',[[1]]),('Missing!A1',[[1]]),('My Sheet!A1',[[{'richText':[]}]]),('My Sheet!A1',[1])]:
+        check('unsafe/invalid XLSX range safely refused '+spec,xedit(spec,content).get('isError') and xfile.read_bytes()==prev)
     (root/'pixel.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/b9sAAAAASUVORK5CYII='));img=call('read_file',{'deviceId':device,'path':'pixel.png'});check('image returned as MCP image content',img['content'][0]['type']=='image' and img['content'][0]['mimeType']=='image/png')
     multi=call('read_multiple_files',{'deviceId':device,'paths':['fixture.txt','trimmed.pdf','pixel.png']});check('multiple formats returned in one MCP request',any(x['type']=='image' for x in multi['content']) and any('second page' in x.get('text','') for x in multi['content']))
 

@@ -316,6 +316,17 @@ impl Executor {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if ext == "xlsx" {
+                    let range = a["range"].as_str().context("XLSX editing requires range")?;
+                    let bytes = crate::excel_edit::edit(
+                        &self.raw_bytes(path)?,
+                        range,
+                        &a["content"],
+                        MAX_BYTES as usize,
+                    )?;
+                    self.replace_bytes_with_permissions(&p, &bytes, Some(m.permissions()))?;
+                    return Ok(format!("Successfully updated range {range} in {path}"));
+                }
                 ensure!(
                     ext == "docx" || !documents::is_special(&ext),
                     "structured document editing is not yet supported; original document left unchanged"

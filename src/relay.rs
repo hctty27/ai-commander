@@ -1008,6 +1008,9 @@ fn list_tools() -> Vec<Tool> {
     edit["old_string"] = json!({"type":"string"});
     edit["new_string"] = json!({"type":"string"});
     edit["expected_replacements"] = json!({"type":"integer","minimum":1});
+    edit["range"] = json!({"type":"string"});
+    edit["content"] = json!({});
+    edit["options"] = json!({"type":"object"});
     let mut mv = device_props();
     mv["source"] = json!({"type":"string"});
     mv["destination"] = json!({"type":"string"});
@@ -1127,9 +1130,9 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "edit_block",
-            "Exact text replacement with line-ending preservation, preview and diagnostic fuzzy suggestions if locally enabled",
+            "Exact text or DOCX replacement, or XLSX cell range editing if locally enabled",
             edit,
-            vec!["file_path", "old_string", "new_string"],
+            vec!["file_path"],
         ),
         tool(
             "create_directory",

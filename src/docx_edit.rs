@@ -50,7 +50,7 @@ pub(crate) fn pretty(xml: &str) -> Result<String> {
     Ok(result)
 }
 
-fn validate_xml(xml: &str) -> Result<Vec<u8>> {
+pub(crate) fn validate_xml(xml: &str) -> Result<Vec<u8>> {
     ensure!(
         !xml.is_empty() && xml.len() <= XML_LIMIT,
         "DOCX XML exceeds limit"
@@ -124,7 +124,7 @@ fn part_number(name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn archive_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>> {
+pub(crate) fn archive_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>> {
     ensure!(
         archive.len() <= ENTRY_LIMIT,
         "DOCX contains too many ZIP entries"
@@ -151,7 +151,7 @@ fn archive_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>>
     Ok(names)
 }
 
-fn read_xml(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String> {
+pub(crate) fn read_xml(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String> {
     let entry = archive.by_name(name)?;
     ensure!(
         !entry.is_dir() && entry.size() <= XML_LIMIT as u64,
@@ -282,7 +282,7 @@ pub(crate) fn raw_read(bytes: &[u8], offset: i64, length: Option<u64>) -> Result
 // Read the original DOCX outline representation, with raw XML fragments
 // suitable for passing directly to edit_block. Use parsed XML boundaries
 // instead of a regular expression for nested element slicing.
-fn slices<'a>(xml: &'a str, tag: Option<&[u8]>) -> Result<Vec<&'a str>> {
+pub(crate) fn slices<'a>(xml: &'a str, tag: Option<&[u8]>) -> Result<Vec<&'a str>> {
     let mut reader = Reader::from_str(xml);
     let mut depth = 0usize;
     let mut selected: Option<(usize, usize)> = None;
@@ -318,7 +318,7 @@ fn slices<'a>(xml: &'a str, tag: Option<&[u8]>) -> Result<Vec<&'a str>> {
     }
     Ok(out)
 }
-fn body_inner(body: &str) -> Result<&str> {
+pub(crate) fn body_inner(body: &str) -> Result<&str> {
     let mut reader = Reader::from_str(body);
     match reader.read_event()? {
         Event::Start(_) => {}
@@ -523,7 +523,7 @@ pub(crate) fn outline(bytes: &[u8]) -> Result<String> {
     Ok(out)
 }
 
-fn escape_xml(s: &str) -> String {
+pub(crate) fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

@@ -28,3 +28,5 @@ Text edit parity checkpoint: v0.3.9 line-ending normalization, nonoverlap counts
 DOCX checkpoint: original pretty XML read via nonzero offset and exact edit, ordered header/footer fallback, other package parts retained, eight reference fixtures, malformed XML/ZIP rejection. Next align DOCX default outline and text-based write/create (including heading handling), Excel range/whole-sheet edits, then URL/search/process and legacy Linux.
 
 DOCX default outline and creation/rewrite checkpoint completed: direct upstream outline snapshots and five package members match; append and invalid writes are rejected. Next focus Excel range and whole-sheet rewrite with preserved formulas/styles/other sheets, then the other file/process/legacy compatibility gaps.
+
+XLSX range checkpoint: existing sheet cell ranges and anchors, reversed ranges, typed updates and formulas, untouched workbook parts/style preserved; original ExcelJS reference and reload verification. Next implement whole-sheet replacement and new sheet insertion, then Excel write_file rewrite/append and precise read metadata. Keep unsupported complex values and formats explicit.
