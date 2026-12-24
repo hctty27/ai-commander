@@ -1,11 +1,19 @@
 //! Test-only parser probe. Never executes shell input; never makes policy decisions.
 mod semantic;
+mod policy_preview;
 
 use brush_parser::{Parser, ParserOptions};
 use serde_json::Value;
 use std::{env, fs, io::Cursor};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().nth(1).as_deref() == Some("policy-preview") {
+        let path = env::args().nth(2).ok_or("usage: parser-probe policy-preview CONFIG_JSON")?;
+        let input: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+        let result = policy_preview::preview(&input).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
     let path = env::args().nth(1).ok_or("usage: parser-probe ORACLE_JSON [AST_JSON]")?;
     let ast_path = env::args().nth(2);
     let oracle: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
