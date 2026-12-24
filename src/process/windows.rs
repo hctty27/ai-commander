@@ -664,3 +664,129 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod standard_user_diagnostic {
+    use super::*;
+    use crate::{process::{Processes, Snapshot}, tools::Executor};
+    use serde_json::json;
+    use std::{io::Read, os::windows::process::CommandExt, process::{Command, Stdio}, sync::mpsc};
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+
+    fn identity(path: &Path) -> (u32,u32,u32) {
+        let file=std::fs::File::open(path).unwrap();
+        let mut info=BY_HANDLE_FILE_INFORMATION::default();
+        assert_ne!(unsafe {GetFileInformationByHandle(file.as_raw_handle(), &mut info)},0);
+        (info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow)
+    }
+    // Same trusted shell/argv/environment/current directory/no console/open
+    // stdin as product; independent std anonymous pipes (not its owned Job).
+    fn direct(root:&Path, cmd:&str, tag:&str, marker:&str) {
+        let (win,sys)=security::trusted_system().unwrap();
+        let exe=sys.join("WindowsPowerShell/v1.0/powershell.exe");
+        let env=environment(root,&win,&sys,&exe).unwrap();
+        let mut c=Command::new(&exe);
+        c.args(["-NoProfile","-Command",cmd]).creation_flags(CREATE_NO_WINDOW)
+            .current_dir(root).env_clear().stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        for e in env.split(|u| *u==0).filter(|s| !s.is_empty()) {
+            let entry=String::from_utf16(e).unwrap();
+            let (key,value)=entry.split_once('=').unwrap();
+            c.env(key,value);
+        }
+        let mut child=match c.spawn(){
+            Ok(x)=>x,Err(e)=>{println!("OBS direct {tag}: spawn_error={:?}",e.raw_os_error());return;}
+        };
+        let (tx,rx)=mpsc::channel();
+        fn collect(mut r:impl Read+Send+'static, tx:mpsc::Sender<(usize,bool,Vec<u8>)>, stream:usize){
+            thread::spawn(move || {let mut data=Vec::new();let eof=r.read_to_end(&mut data).is_ok();let _=tx.send((stream,eof,data));});
+        }
+        collect(child.stdout.take().unwrap(),tx.clone(),0);
+        collect(child.stderr.take().unwrap(),tx,1);
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let status=loop {
+            if let Some(s)=child.try_wait().unwrap(){break Some(s);}
+            if Instant::now()>=deadline{break None;}
+            thread::sleep(Duration::from_millis(25));
+        };
+        if status.is_none(){child.kill().unwrap();child.wait().unwrap();}
+        drop(child.stdin.take());
+        let mut result=[(false,0,false),(false,0,false)];
+        for _ in 0..2 {
+            if let Ok((stream,eof,data))=rx.recv_timeout(Duration::from_secs(1)){
+                result[stream]=(eof,data.len(),String::from_utf8_lossy(&data).contains(marker));
+            }
+        }
+        println!("OBS direct {tag}: exit={:?} timed_out={} stdout={:?} stderr={:?}",status.and_then(|x|x.code()),status.is_none(),result[0],result[1]);
+    }
+    fn owned(root:&Path,cmd:&str,tag:&str,marker:&str){
+        let mut p=Processes::new(root.to_owned());
+        p.set_allowed(vec![cmd.to_owned()]);
+        let s=p.invoke("start_process",&json!({"command":cmd,"timeout_ms":100}),1000);
+        if s.get("isError").is_some(){println!("OBS owned {tag}: start_error=true");return;}
+        let pid=s["structuredContent"]["pid"].as_u64().unwrap() as u32;
+        let session=p.owned(pid).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let end=loop{
+            if let Some(e)=session.refresh().unwrap(){break Some(e);}
+            if Instant::now()>=deadline{break None;}
+            thread::sleep(Duration::from_millis(25));
+        };
+        let (root_ended, job_active)={
+            let c=session.child.lock().unwrap();
+            (wait(&c.child.process,0).unwrap(),active(&c.child.job).unwrap())
+        };
+        let (readers,read_error,bytes,seen)={
+            let b=session.output.buffer.lock().unwrap();
+            (b.readers,b.read_error,[b.streams[0].bytes,b.streams[1].bytes],
+             b.since(Snapshot{bytes:0,streams:[0,0]}).0.contains(marker))
+        };
+        println!("OBS owned {tag}: exit={:?} root_ended={root_ended} job_active={job_active} readers={readers} read_error={read_error} bytes={bytes:?} marker={seen}",end.map(|x|x.status.code()));
+        if end.is_none(){
+            let r=p.invoke("force_terminate",&json!({"pid":pid}),1000);
+            assert!(r.get("isError").is_none(),"owned cleanup failed");
+        }
+        p.disconnect().unwrap();
+    }
+    fn executor(root:&Path,cmd:&str,tag:&str,marker:&str){
+        let e=Executor::new(root).unwrap().with_commands(vec![cmd.to_owned()]);
+        let s=e.invoke("start_process",&json!({"command":cmd,"timeout_ms":3000}));
+        assert!(s.get("isError").is_none(),"Executor start error");
+        let pid=s["structuredContent"]["pid"].as_u64().unwrap() as u32;
+        let t=s["content"][0]["text"].as_str().unwrap_or("");
+        let mut seen=t.contains(marker);
+        let mut exit=t.contains("exit code 0");
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let mut polls=0;
+        while !exit&&Instant::now()<deadline{
+            let r=e.invoke("read_process_output",&json!({"pid":pid,"offset":-10,"length":10,"timeout_ms":100}));
+            let t=r["content"][0]["text"].as_str().unwrap_or("");
+            seen|=t.contains(marker);exit|=t.contains("exit code 0");polls+=1;
+            if !exit{thread::sleep(Duration::from_millis(75));}
+        }
+        println!("OBS executor {tag}: marker={seen} exit0={exit} polls={polls}");
+        if !exit{let _=e.invoke("force_terminate",&json!({"pid":pid}));}
+        e.disconnect().unwrap();
+    }
+    #[test]
+    #[ignore]
+    fn actual_standard_user_terminal_diagnostic(){
+        let dos=PathBuf::from(std::env::var_os("AIC_NATIVE_PROBE_ROOT").unwrap());
+        let canonical=dos.canonicalize().unwrap();
+        assert_ne!(dos.as_os_str(),canonical.as_os_str());
+        assert_eq!(identity(&dos.join("fixture.txt")),identity(&canonical.join("fixture.txt")));
+        println!("PASS ordinary and extended paths verified same synthetic file physical ID");
+        for (kind,cmd,marker) in [
+            ("pipeline","Write-Output 'AIC_CONFIG_SHELL_OK'","AIC_CONFIG_SHELL_OK"),
+            ("console","[Console]::WriteLine('AIC_NATIVE_CONSOLE_OK')","AIC_NATIVE_CONSOLE_OK"),
+        ]{
+            for (label,root) in [("dos",&dos),("extended",&canonical)]{
+                let tag=format!("{label}/{kind}");
+                direct(root,cmd,&tag,marker);
+                owned(root,cmd,&tag,marker);
+            }
+            executor(&dos,cmd,kind,marker);
+        }
+        println!("PASS completed exact synthetic diagnostic matrix and owned cleanup");
+    }
+}

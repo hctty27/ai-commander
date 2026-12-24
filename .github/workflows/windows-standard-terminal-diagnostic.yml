@@ -1,0 +1,38 @@
+name: Native standard account PowerShell diagnostic
+on:
+  push:
+    branches: ['test/windows-standard-terminal-diagnostic-20261224']
+permissions:
+  contents: read
+jobs:
+  actual-native:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Compile actual native test-only diagnostic
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json > cargo.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rows=Get-Content cargo.json | ForEach-Object {$_ | ConvertFrom-Json}
+          $tests=@($rows | Where-Object {$_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable})
+          if ($tests.Count -ne 1) { throw 'exact native lib test executable missing' }
+          "AIC_PROBE_EXE=$($tests[0].executable)" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+      - name: Compare actual standard-account native shell behavior without runtime changes
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+          & tests/windows_standard_terminal_diagnostic.ps1 -Probe $env:AIC_PROBE_EXE | Tee-Object -FilePath proof/observations.log
+          if (-not $?) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-standard-terminal-observations
+          path: proof/
+          if-no-files-found: warn
