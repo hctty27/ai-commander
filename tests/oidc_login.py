@@ -401,10 +401,13 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 self.wfile.write(body)
         browser_callback=http.server.ThreadingHTTPServer(('127.0.0.1',0),BrowserCallback)
         callback_tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        callback_tls.load_cert_chain(str(named_cert),str(named_key))
+        callback_cert,callback_key=leaf(pathlib.Path(td),ca_cert,ca_key,'callback-leaf',san='DNS:client.example')
+        callback_tls.load_cert_chain(str(callback_cert),str(callback_key))
         browser_callback.socket=callback_tls.wrap_socket(browser_callback.socket,server_side=True)
         threading.Thread(target=browser_callback.serve_forever,daemon=True).start()
-        web_cb=f'https://localhost:{browser_callback.server_port}/cb'
+        # The real production policy requires a dotted DNS hostname. Map
+        # this reserved test-only domain to the local callback in Chrome.
+        web_cb=f'https://client.example:{browser_callback.server_port}/cb'
         dynamic_env={**named_env,'AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps([web_cb]),
             'AIC_NAMED_CIMD_FIXTURE_URLS':json.dumps([provider+'/client.json',provider+'/redirect-client.json'])}
         named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
@@ -455,7 +458,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             bp,bv=dynamic_params(dynamic,web_cb)
             bp['ui_locales']='zh-CN'
             with sync_playwright() as pw:
-                browser=pw.chromium.launch(executable_path=chrome,headless=True)
+                browser=pw.chromium.launch(executable_path=chrome,headless=True,args=['--no-proxy-server','--host-resolver-rules=MAP client.example 127.0.0.1, EXCLUDE localhost'])
                 try:
                     # This is a local TLS fixture signed by the synthetic CA.
                     context=browser.new_context(ignore_https_errors=True)
