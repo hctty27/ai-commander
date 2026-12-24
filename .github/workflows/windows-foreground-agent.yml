@@ -1,0 +1,64 @@
+name: Native Windows foreground agent gate
+on:
+  push:
+    branches:
+      - 'test/windows-foreground-agent-20261224'
+permissions:
+  contents: read
+jobs:
+  native-windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Apply pinned format-only history/dispatcher delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p foreground-evidence
+          git rev-parse HEAD > foreground-evidence/commit.txt
+          rustc +1.91.1 -vV > foreground-evidence/rustc.txt
+          rustfmt +1.91.1 --edition 2024 --config skip_children=true src/agent_state_windows.rs src/history.rs src/bin/agent.rs tests/windows_state_history_probe.rs
+          git diff -- src/agent_state_windows.rs src/history.rs src/bin/agent.rs tests/windows_state_history_probe.rs > foreground-evidence/format.patch
+          git diff --exit-code -- Cargo.toml Cargo.lock
+      - name: Actual native foreground binary build
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee foreground-evidence/compiler.txt
+      - name: Native agent unit and isolated console-event proof
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent --color never -- --nocapture 2>&1 | tee foreground-evidence/native-agent-tests.txt
+      - name: Actual standard account foreground CLI and localhost mock TLS wire
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File foreground-evidence/agent-hash.txt
+          Get-Item target/debug/agent.exe | Select-Object Name,Length | Format-List | Out-File foreground-evidence/agent-size.txt
+          & tests/windows_foreground_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/foreground-transcript.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-foreground-evidence
+          path: foreground-evidence/
+          if-no-files-found: error
+  linux-agent-regression:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Linux installer and foreground regression (actual binary source)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent -- --nocapture
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+          target/debug/agent --help | grep -F 'Local installation (Linux x86_64, non-root)'

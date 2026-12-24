@@ -94,8 +94,12 @@ impl LocalOptions {
         Ok(options)
     }
 }
+#[path = "agent/platform.rs"]
+mod agent_platform;
+#[cfg(unix)]
 #[path = "agent/install.rs"]
 mod install;
+use agent_platform::{LocalStop, require_unprivileged};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -104,11 +108,17 @@ fn main() -> Result<()> {
             ai_commander::pdf_worker::entry()
         }
         Some("--help") => {
+            #[cfg(unix)]
             println!("{USAGE}\n\n{}", install::HELP);
+            #[cfg(windows)]
+            println!("{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory. The Linux install, upgrade, remote, service and uninstall subcommands are not implemented for Windows yet.");
             Ok(())
         }
+        #[cfg(unix)]
         Some("install") => install::install(&args[2..]),
+        #[cfg(unix)]
         Some("upgrade") => install::upgrade(&args[2..]),
+        #[cfg(unix)]
         Some("remote") => {
             if args.get(2).is_some_and(|a| a == "--logout")
                 || args.get(4).is_some_and(|a| a == "--logout")
@@ -133,10 +143,7 @@ fn main() -> Result<()> {
             }
         }
         Some("logout") => {
-            ensure!(
-                unsafe { libc::geteuid() } != 0,
-                "logout as the dedicated non-root device user"
-            );
+            require_unprivileged("logout as the dedicated non-root device user")?;
             let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
             ensure!(
                 !options.allow_write
@@ -159,8 +166,14 @@ fn main() -> Result<()> {
             let store = Arc::new(Store::open_for_root(&state, root)?);
             confirmed_logout(base, store)
         }
+        #[cfg(unix)]
         Some("service") => install::service(&args[2..]),
+        #[cfg(unix)]
         Some("uninstall") => install::uninstall(&args[2..]),
+        #[cfg(windows)]
+        Some("install" | "upgrade" | "remote" | "service" | "uninstall") => anyhow::bail!(
+            "This subcommand is Linux-only; Windows currently supports direct foreground run and logout. Windows installer, upgrade and service lifecycle are not implemented yet."
+        ),
         _ => run(args, None),
     }
 }
@@ -276,10 +289,7 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
             .context("agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME")?,
         options.allow_remote_https,
     )?;
-    ensure!(
-        unsafe { libc::geteuid() } != 0,
-        "run test agent as a dedicated non-root user"
-    );
+    require_unprivileged("run test agent as a dedicated non-root user")?;
     let root = Executor::new(Path::new(args.get(2).context("missing authorized root")?))?
         .with_write(options.allow_write)
         .with_commands(options.commands)
@@ -470,22 +480,6 @@ enum Next {
     Conflict,
     Denied,
     Stop,
-}
-struct LocalStop {
-    term: tokio::signal::unix::Signal,
-    int: tokio::signal::unix::Signal,
-}
-impl LocalStop {
-    fn new() -> Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            term: signal(SignalKind::terminate())?,
-            int: signal(SignalKind::interrupt())?,
-        })
-    }
-    async fn wait(&mut self) {
-        tokio::select! {_=self.term.recv()=>{},_=self.int.recv()=>{}}
-    }
 }
 fn classify_error(error: WsError) -> Result<Next> {
     use std::io::ErrorKind;
