@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/checkout@v4
         with:
           repository: hctty27/ai-commander
@@ -38,11 +38,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 67415078daee51fd22aca9e72fd64d4e41287f9c
-          git diff --exit-code HEAD^ -- src examples Cargo.toml Cargo.lock
+          test "$(git rev-parse HEAD^^)" = 67415078daee51fd22aca9e72fd64d4e41287f9c
+          git diff --exit-code HEAD^^ -- src examples Cargo.toml Cargo.lock
           test "$(git -C exact-eighth rev-parse HEAD)" = 3372b0b2394cbfc30d7bd7ed96e1050312e9f131
           test "$(git -C frozen-upstream rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
           cmp examples/performance_driver.rs exact-eighth/examples/performance_driver.rs
+          test "$(git hash-object examples/performance_driver.rs)" = 4904ca07e16e3f5f1c964d1580b15ab62d6e2571
+          test "$(git hash-object exact-eighth/examples/performance_driver.rs)" = 4904ca07e16e3f5f1c964d1580b15ab62d6e2571
           uname -a
           lscpu
           node --version
@@ -53,16 +55,20 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           ./node_modules/.bin/tsc
-      - name: Build both exact release direct Executors, reuse deps
+      - name: Build two exact release direct Executors in isolated targets
         shell: bash
         run: |
           set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/aic-formula-target"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/aic-formula-target-eighth"
           (cd exact-eighth && cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example performance_driver)
           cp "$CARGO_TARGET_DIR/release/examples/performance_driver" "$RUNNER_TEMP/aic-eighth-formula"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/aic-formula-target-twelfth"
           cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example performance_driver
           cp "$CARGO_TARGET_DIR/release/examples/performance_driver" "$RUNNER_TEMP/aic-twelfth-formula"
           sha256sum "$RUNNER_TEMP/aic-eighth-formula" "$RUNNER_TEMP/aic-twelfth-formula"
+          if cmp -s "$RUNNER_TEMP/aic-eighth-formula" "$RUNNER_TEMP/aic-twelfth-formula"; then
+            echo "Refuse shared artifact identity before benchmark"; exit 1
+          fi
       - name: Exact response gate, separate correctness, paired cold/warm benchmark
         shell: bash
         run: |
