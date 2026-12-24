@@ -29,9 +29,11 @@ jobs:
         shell: cmd
         working-directory: upstream-reference
         run: |
-          npm.cmd ci --ignore-scripts --no-audit --no-fund
+          call npm.cmd ci --ignore-scripts --no-audit --no-fund
           if errorlevel 1 exit /b 1
-          npx.cmd --no-install tsc
+          node node_modules/typescript/bin/tsc
+          if errorlevel 1 exit /b 1
+          if not exist dist\config-manager.js exit /b 1
       - name: Native CMD and PowerShell parser reference (never executes candidate commands)
         shell: cmd
         run: node tests/upstream_windows_command_decision_matrix.mjs upstream-reference windows-command-decisions.json
