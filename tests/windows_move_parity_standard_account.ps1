@@ -260,8 +260,21 @@ try {
     $json=ConvertTo-Json -InputObject $cases -Depth 6 -Compress
     $raw=$json | & $baseline $allowed '--allow-write'
     Check ($LASTEXITCODE -eq 0) 'exact tenth baseline executable'
-    $baselineResults=@(($raw -join '')|ConvertFrom-Json)
+    $baselineText=($raw -join '').Trim()
+    Check ($baselineText.Length -le 16384 -and $baselineText.StartsWith('[') -and $baselineText.EndsWith(']')) 'exact baseline bounded JSON array envelope'
+    $parsed=ConvertFrom-Json -InputObject $baselineText
+    if($parsed -is [array]){$baselineResults=$parsed}else{$baselineResults=@($parsed)}
+    # Windows PowerShell 5 may preserve a JSON array as one pipeline value.
+    # Unwrap only a single array layer, never relax the exact cardinality.
+    if($baselineResults.Count -eq 1 -and $baselineResults[0] -is [array]){$baselineResults=$baselineResults[0]}
+    Add-Content -LiteralPath $report -Value ('BASELINE count='+$baselineResults.Count+' parsedType='+$parsed.GetType().FullName)
     Check ($baselineResults.Count -eq 3) 'exact tenth baseline result count'
+    foreach($entry in $baselineResults){
+        Check ($entry -is [pscustomobject] -and $null -ne $entry.PSObject.Properties['content'] -and @($entry.content).Count -eq 1 -and $entry.content[0].text -is [string]) 'exact baseline response shape'
+        $errProp=$entry.PSObject.Properties['isError']
+        Check ($null -eq $errProp -or $errProp.Value -is [bool]) 'exact baseline isError type'
+        Add-Content -LiteralPath $report -Value ('BASELINE status isError='+[bool]$entry.isError)
+    }
     $baselineMap=@{hard=[bool]$baselineResults[0].isError;readonly=[bool]$baselineResults[1].isError;deniedread=[bool]$baselineResults[2].isError}
     Check (-not $baselineMap.hard -and -not $baselineMap.deniedread) 'exact tenth supports ordinary hardlink and data-denied but DELETE allowed'
     $baselineMap|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $base 'baseline-moves.json') -Encoding UTF8
