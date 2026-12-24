@@ -195,9 +195,15 @@ with tempfile.TemporaryDirectory(prefix="aic-utf16-search-") as td:
         if expected:
             for key in sorted(actual):
                 changed=key in ("le","be","malformed-le","malformed-be")
-                want=mode=="candidate" or not changed
+                # The original explicitly searched binary-file fixture may
+                # report an ASCII match even after NUL. Preserve Rust's
+                # deliberate no-BOM binary skip; do not broaden access.
+                want=key!="binary" and (mode=="candidate" or not changed)
                 assert (actual[key]==expected[key])==want,(key,actual[key],expected[key])
-                check(("candidate exact " if mode=="candidate" else "baseline match " if want else "baseline false negative ")+key,True)
+                if key=="binary":
+                    check("explicit no-BOM binary remains skipped despite upstream hit",expected[key]["structuredContent"]["totalMatches"]==1 and actual[key]["structuredContent"]["totalMatches"]==0)
+                else:
+                    check(("candidate exact " if mode=="candidate" else "baseline match " if want else "baseline false negative ")+key,True)
         denied=invoke("start_search",{"path":str(outside),"pattern":"needle","searchType":"content","literalSearch":True})
         check("BOM encoding cannot expand path authority",denied.get("isError") is True and "outside private text" not in str(denied))
         if mode=="candidate":
@@ -208,7 +214,7 @@ with tempfile.TemporaryDirectory(prefix="aic-utf16-search-") as td:
                 txt=actual[key]["content"][0]["text"]
                 check(key+" replacement character and preserved match line",":2 - needle" in txt and "�" in txt)
             for key in ("bom-only","binary","without-bom"):
-                check(key+" no matches as original",actual[key]["structuredContent"]["totalMatches"]==0)
+                check(key+" no matches",actual[key]["structuredContent"]["totalMatches"]==0)
             bound=search(root/"limit.txt","中",0)
             check("decoded size limit is explicit and does not emit over-limit content",bound["structuredContent"]["outcome"]=="partial" and bound["structuredContent"]["totalMatches"]==0 and "decoded text exceeds search limit" in bound["content"][0]["text"])
     finally:
