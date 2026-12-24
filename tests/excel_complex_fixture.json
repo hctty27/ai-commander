@@ -1,0 +1,92 @@
+{
+  "rewrite": [
+    [
+      {
+        "formula": "SUM(20,22)",
+        "result": 42
+      },
+      {
+        "formula": "\"cached\"",
+        "result": "cached & 内容"
+      },
+      {
+        "formula": "1=0",
+        "result": false
+      },
+      {
+        "formula": "1/0",
+        "result": {
+          "error": "#DIV/0!"
+        }
+      },
+      {
+        "richText": [
+          {
+            "text": "Rich ",
+            "font": {
+              "bold": true,
+              "italic": true,
+              "color": {
+                "argb": "FF336699"
+              },
+              "name": "Calibri",
+              "size": 12
+            }
+          },
+          {
+            "text": " 内容"
+          }
+        ]
+      },
+      {
+        "error": "#N/A"
+      },
+      {
+        "formula": "SUM(1,2)",
+        "result": null
+      },
+      {
+        "formula": "1+1",
+        "result": 0
+      }
+    ]
+  ],
+  "read": [
+    [
+      42,
+      "cached & 内容",
+      false,
+      {
+        "error": "#DIV/0!"
+      },
+      "Rich  内容",
+      "[object Object]",
+      "[object Object]",
+      0
+    ]
+  ],
+  "append": [
+    [
+      {
+        "formula": "10*2",
+        "result": 20
+      },
+      {
+        "richText": [
+          {
+            "text": " appended",
+            "font": {
+              "strike": true
+            }
+          }
+        ]
+      }
+    ]
+  ],
+  "append_read": [
+    [
+      20,
+      " appended"
+    ]
+  ]
+}

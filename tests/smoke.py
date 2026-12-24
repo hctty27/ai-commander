@@ -814,6 +814,9 @@ Third page marker"""
     cell=call('read_file',{'deviceId':device,'path':'test.xlsx','sheet':'Demo'});check('Excel sheet read parses real cells',not cell.get('isError') and 'Sheet fixture' in cell['content'][0]['text'] and '42' in cell['content'][0]['text'])
     selected=call('read_file',{'deviceId':device,'path':'test.xlsx','range':'B1:B1'});check('Excel range preserves numeric cell',json.loads(selected['content'][0]['text'].split('\n\n')[-1])==[[42]])
 
+    from complex_file_parity import run as complex_file_parity
+    complex_file_parity(root, device, call, check)
+
     # Original ExcelJS-produced workbook and expected typed range edits.
     import xml.etree.ElementTree as ET
     xref=json.loads((pathlib.Path(__file__).parent/'excel_range_fixture.json').read_text())
