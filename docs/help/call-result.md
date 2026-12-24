@@ -1,3 +1,5 @@
-# Deferred remote calls
+# Long-running MCP calls
 
-If a remote tool returns a `call_id`, retrieve the state or final result using `get_tool_result`. `list_remote_tool_calls` lists calls that continued in the background. Pending and executing are not a terminal outcome. Interrupted means the execution may have had effects before its result was lost; verify actual state before deciding whether to perform a new operation. Never automatically rerun an interrupted mutating call. Result records are retained separately from metadata-only audit.
+If a tool returns a call_id, use get_tool_result with that exact ID. list_remote_tool_calls lists retained deferred calls; pending or executing means the operation is not finished. Interrupted means the outcome could be uncertain: inspect the actual state before deciding whether a new operation is safe. Terminal owner review uses its review_id as the exact call_id when approved; do not resubmit the command. Results are bounded and retained separately from metadata-only audit in the private relay database. Retained call counts are not vendor monthly usage or billing quotas.
+
+See the [Linux device installation guide](../device-install.md) for local installation, origin, state and permission details.

@@ -150,6 +150,13 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
         access=b['access_token']
         check('real MCP accepts own issued access token after OIDC login',st==200 and mcp(access)[0]==200)
+        # Standalone loopback OAuth resource is distinct from the test owner
+        # bearer and the combined signed OIDC dashboard.
+        oauth_headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'}
+        req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers=oauth_headers)
+        st,b,h=req(resource,obj={'jsonrpc':'2.0','id':80,'method':'tools/call','params':{'name':'who_am_i','arguments':{}}},headers=oauth_headers)
+        identity=b['result']['structuredContent']
+        check('standalone OAuth identity distinguishes isolated mock and owner role',st==200 and identity['authentication_mode']=='oauth_resource_fixture' and identity['account_role']=='owner' and identity['test_fixture'] and identity['email'] is None and identity['vendor_monthly_usage_percent'] is None)
         check('browser session cookie is not an MCP credential',mcp(sess.split('=',1)[1])[0]==401)
         for mode in ['wrong-sub','wrong-aud','wrong-issuer','wrong-nonce','expired','old-iat','wrong-signature','wrong-at-hash']:
             id2,_,_,_=new_consent();cb2,flow2,_,_=start(id2)
@@ -385,6 +392,17 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'}),lambda cid:call('get_tool_result',{'call_id':cid},id=5))
         check('named signed OAuth token reads actual paired synthetic file',st==200 and 'named secure fixture' in b['result']['content'][0]['text'])
+        st,b,h=call('who_am_i',{},id=81)
+        identity=b['result']['structuredContent']
+        check('named signed identity reports exact verified owner role and labeled mock mode',st==200 and identity['authenticated'] and identity['account_role']=='owner' and identity['authentication_mode']=='oidc_oauth_fixture' and identity['identity_provider']=='signed_mock_oidc' and identity['test_fixture'])
+        check('named identity does not fabricate name email or vendor billing metrics',identity['display_name'] is None and identity['email'] is None and identity['vendor_monthly_usage_percent'] is None and identity['vendor_billing_quota_applicable'] is False)
+        check('named identity reports actual retained call and device counts',identity['usage']=={'available':True,'scope':'retained_remote_calls_for_non_revoked_devices','paired_devices':1,'online_devices':1,'offline_devices':0,'retained_remote_calls':1,'retained_call_status':{'pending':0,'executing':0,'completed':1,'failed':0,'interrupted':0,'other':0}})
+        serialized=json.dumps(b)
+        check('named identity does not reveal opaque identity or credential material',all(x not in serialized for x in [oidc_subject,oidc_client,oidc_secret,introspection,access,sess,d['id']]))
+        identity_request={'jsonrpc':'2.0','id':82,'method':'tools/call','params':{'name':'who_am_i','arguments':{}}}
+        for label,auth in [('anonymous', {}),('browser cookie',{'Cookie':sess}),('legacy bearer',{'Authorization':'Bearer '+admin})]:
+            st,b,h=req(resource,obj=identity_request,headers={**auth,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+            check('named who_am_i denies '+label,st==401 and 'account_role' not in json.dumps(b))
         check('private named databases have owner-only mode',all(p.stat().st_mode&0o777==0o600 for p in [named_db,named_auth]))
         check('concurrent named authority cannot open same private state',rejected(named_env,part=b'already used'))
         device.terminate();device.wait(timeout=5);named_proc.terminate();named_proc.wait(timeout=5)
@@ -412,6 +430,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=6),lambda cid:call('get_tool_result',{'call_id':cid},id=7))
         check('named persisted device reconnects and retains exact identity',st==200 and 'named secure fixture' in b['result']['content'][0]['text'])
+        st,b,h=call('who_am_i',{},id=83)
+        identity=b['result']['structuredContent']
+        check('named OAuth grant and retained counts survive relay restart',st==200 and identity['account_role']=='owner' and identity['authentication_mode']=='oidc_oauth_fixture' and identity['usage']['retained_remote_calls']==2 and identity['usage']['retained_call_status']['completed']==2 and identity['usage']['online_devices']==1)
         # Explicit named DCR and fixture-only CIMD, with a new browser
         # session after restart. Existing grant and paired identity remain.
         device.terminate();device.wait(timeout=5);named_proc.terminate();named_proc.wait(timeout=5)

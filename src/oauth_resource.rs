@@ -75,6 +75,11 @@ fn checked_url(raw: &str, test: bool) -> Result<Url> {
 }
 
 impl OAuthResource {
+    // The URL validator permits plaintext only in the explicit loopback mock mode.
+    pub(crate) fn is_loopback_mock(&self) -> bool {
+        self.introspection_url.scheme() == "http"
+    }
+
     pub(crate) fn matches_issuer(
         &self,
         issuer: &str,

@@ -370,6 +370,110 @@ impl Relay {
         let i = self.inner.lock().unwrap();
         json!(i.devices.iter().filter(|(_,d)|!d.revoked).map(|(id,d)|json!({"id":id,"device_name":d.name,"status":if d.conn.is_some(){"online"}else{"offline"}})).collect::<Vec<_>>())
     }
+    fn who_am_i(&self) -> Value {
+        // Only the existing owner_gate can reach this authenticated MCP handler.
+        // Report the validated account role/mode, never the opaque OIDC subject,
+        // bearer, browser session, client ID, or unverified personal claims.
+        let (mode, provider, fixture, label) = match (&self.oauth, &self.admin_session) {
+            (Some(_), Some((_, login))) if login.is_mock() => (
+                "oidc_oauth_fixture",
+                "signed_mock_oidc",
+                true,
+                "Authenticated owner (signed OIDC/OAuth test fixture)",
+            ),
+            (Some(_), Some(_)) => (
+                "self_hosted_oidc_oauth",
+                "google_oidc",
+                false,
+                "Authenticated self-hosted owner (verified Google OIDC/OAuth account)",
+            ),
+            (Some(oauth), None) if oauth.is_loopback_mock() => (
+                "oauth_resource_fixture",
+                "mock_oauth_introspection",
+                true,
+                "Authenticated configured OAuth owner (loopback test fixture)",
+            ),
+            (Some(_), None) => (
+                "oauth_resource",
+                "configured_oauth_introspection",
+                false,
+                "Authenticated configured OAuth owner",
+            ),
+            (None, _) => (
+                "local_test_owner",
+                "local_test_bearer",
+                true,
+                "Authenticated local test owner (fixture)",
+            ),
+        };
+        let i = self.inner.lock().unwrap();
+        let mut devices = 0usize;
+        let mut online = 0usize;
+        for d in i.devices.values().filter(|d| !d.revoked) {
+            devices += 1;
+            online += d.conn.is_some() as usize;
+        }
+        let mut counts = [0usize; 6];
+        // These are retained journal records for devices the owner can still
+        // access, not monthly, all-time, per-user billing or token usage.
+        for call in i
+            .calls
+            .values()
+            .filter(|call| i.devices.get(&call.device).is_some_and(|d| !d.revoked))
+        {
+            counts[match call.status.as_str() {
+                "pending" => 0,
+                "executing" => 1,
+                "completed" => 2,
+                "failed" => 3,
+                "interrupted" => 4,
+                _ => 5,
+            }] += 1;
+        }
+        let total: usize = counts.iter().sum();
+        let usage = if i.healthy {
+            json!({
+                "available": true,
+                "scope": "retained_remote_calls_for_non_revoked_devices",
+                "paired_devices": devices,
+                "online_devices": online,
+                "offline_devices": devices - online,
+                "retained_remote_calls": total,
+                "retained_call_status": {
+                    "pending": counts[0], "executing": counts[1], "completed": counts[2],
+                    "failed": counts[3], "interrupted": counts[4], "other": counts[5]
+                }
+            })
+        } else {
+            json!({"available": false, "reason": "relay state unavailable"})
+        };
+        let summary = if i.healthy {
+            format!(
+                "\nPaired devices: {devices} ({online} online). Retained remote calls: {total} ({} completed, {} failed, {} interrupted).",
+                counts[2], counts[3], counts[4]
+            )
+        } else {
+            "\nLocal usage snapshot unavailable.".into()
+        };
+        json!({
+            "content": [{
+                "type": "text",
+                "text": format!("{label}. Display name/email are not available in the verified relay account state. This independent self-hosted service has no vendor monthly usage percentage or billing quota metric; local capacity limits still apply.{summary}")
+            }],
+            "structuredContent": {
+                "authenticated": true,
+                "account_role": "owner",
+                "authentication_mode": mode,
+                "identity_provider": provider,
+                "test_fixture": fixture,
+                "display_name": null,
+                "email": null,
+                "vendor_monthly_usage_percent": null,
+                "vendor_billing_quota_applicable": false,
+                "usage": usage
+            }
+        })
+    }
     fn support_call(&self, name: &str, args: &Value) -> Value {
         let mut i = self.inner.lock().unwrap();
         let (result, id) = i.support.call(name, args);
@@ -1463,7 +1567,7 @@ fn list_tools() -> Vec<Tool> {
         tool("list_devices", "List paired devices", json!({}), vec![]),
         tool(
             "who_am_i",
-            "Show authenticated local test owner",
+            "Show the authenticated owner role, verified authentication mode and retained local usage snapshot",
             json!({}),
             vec![],
         ),
@@ -1587,7 +1691,7 @@ impl ServerHandler for Mcp {
         let mut a = Value::Object(request.arguments.unwrap_or_default());
         let value = match tool.as_str() {
             "list_devices" => ok(self.0.list().to_string()),
-            "who_am_i" => ok("local test owner"),
+            "who_am_i" => self.0.who_am_i(),
             "review_device_call" => self.0.review(&a),
             name @ ("search_remote_support"
             | "read_remote_support_article"
