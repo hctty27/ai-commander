@@ -17,7 +17,7 @@ mod platform;
 
 pub use platform::Store;
 #[cfg(windows)]
-pub(crate) use platform::WindowsTextOrigin;
+pub(crate) use platform::{WindowsTextOrigin, move_regular_if_eligible};
 
 #[cfg(windows)]
 pub use platform::{

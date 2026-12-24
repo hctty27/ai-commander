@@ -1231,3 +1231,7 @@ pub use installation::{
 #[path = "agent_state_windows_text.rs"]
 mod text;
 pub(crate) use text::WindowsTextOrigin;
+
+#[path = "agent_state_windows_move.rs"]
+mod movement;
+pub(crate) use movement::move_regular_if_eligible;

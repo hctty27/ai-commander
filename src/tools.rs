@@ -1033,6 +1033,10 @@ impl Executor {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
+                #[cfg(windows)]
+                if crate::agent_state::move_regular_if_eligible(&self.root, &self.dir, &f, &t)? {
+                    return Ok(format!("Successfully moved {from} to {to}"));
+                }
                 if let Err(e) = self.dir.rename(&f, &self.dir, &t) {
                     #[cfg(target_os = "linux")]
                     if e.raw_os_error() == Some(libc::EXDEV) {
