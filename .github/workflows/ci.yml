@@ -278,6 +278,12 @@ jobs:
         run: |
           & tests/windows_text_acl_candidate.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/text-acl-native.log
           if (-not $?) { exit 1 }
+      - name: Actual standard account frozen original and native structured-document ACL differential
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_structured_acl_candidate.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/structured-acl-native.log
+          if (-not $?) { exit 1 }
       - name: Actual stopped installer lifecycle regression
         shell: pwsh
         run: |

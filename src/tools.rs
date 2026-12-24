@@ -856,14 +856,57 @@ impl Executor {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                         Err(e) => return Err(e.into()),
                     };
-                    let original = if mode == "append" && permissions.is_some() {
-                        Some(self.raw_bytes(path)?)
-                    } else {
-                        None
-                    };
-                    let bytes =
-                        crate::excel_edit::write(original.as_deref(), content, MAX_BYTES as usize)?;
-                    self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
+                    #[cfg(windows)]
+                    {
+                        let origin = if permissions.is_some() {
+                            let guard = crate::agent_state::WindowsTextOrigin::open(
+                                &self.root, &self.dir, &p,
+                            )?;
+                            ensure!(
+                                a.get("mode").is_some() || guard.is_empty(),
+                                "Existing file already has content; retry with explicit rewrite or append."
+                            );
+                            ensure!(
+                                guard.len() <= MAX_BYTES,
+                                "existing XLSX exceeds preview size limit"
+                            );
+                            Some(guard)
+                        } else {
+                            None
+                        };
+                        let original = if mode == "append" {
+                            origin
+                                .as_ref()
+                                .map(|guard| guard.bytes(MAX_BYTES as usize))
+                                .transpose()?
+                        } else {
+                            None
+                        };
+                        let bytes = crate::excel_edit::write(
+                            original.as_deref(),
+                            content,
+                            MAX_BYTES as usize,
+                        )?;
+                        if let Some(guard) = origin {
+                            guard.publish(&bytes, MAX_BYTES as usize)?;
+                        } else {
+                            self.replace_bytes_checked(&p, &bytes, None, None, None, true)?;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let original = if mode == "append" && permissions.is_some() {
+                            Some(self.raw_bytes(path)?)
+                        } else {
+                            None
+                        };
+                        let bytes = crate::excel_edit::write(
+                            original.as_deref(),
+                            content,
+                            MAX_BYTES as usize,
+                        )?;
+                        self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
+                    }
                     return Ok(format!("Successfully wrote to {path}"));
                 }
                 if ext == "docx" {
@@ -882,8 +925,32 @@ impl Executor {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                         Err(e) => return Err(e.into()),
                     };
-                    let bytes = crate::docx_edit::create(content, MAX_BYTES as usize)?;
-                    self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
+                    #[cfg(windows)]
+                    {
+                        let origin = if permissions.is_some() {
+                            let guard = crate::agent_state::WindowsTextOrigin::open(
+                                &self.root, &self.dir, &p,
+                            )?;
+                            ensure!(
+                                a.get("mode").is_some() || guard.is_empty(),
+                                "Existing file already has content; retry with explicit rewrite or append."
+                            );
+                            Some(guard)
+                        } else {
+                            None
+                        };
+                        let bytes = crate::docx_edit::create(content, MAX_BYTES as usize)?;
+                        if let Some(guard) = origin {
+                            guard.publish(&bytes, MAX_BYTES as usize)?;
+                        } else {
+                            self.replace_bytes_checked(&p, &bytes, None, None, None, true)?;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let bytes = crate::docx_edit::create(content, MAX_BYTES as usize)?;
+                        self.replace_bytes_with_permissions(&p, &bytes, permissions)?;
+                    }
                     return Ok(format!("Successfully wrote to {path}"));
                 }
                 ensure!(
@@ -1015,13 +1082,28 @@ impl Executor {
                 }
                 if ext == "xlsx" {
                     let range = a["range"].as_str().context("XLSX editing requires range")?;
-                    let bytes = crate::excel_edit::edit(
-                        &self.raw_bytes(path)?,
-                        range,
-                        &a["content"],
-                        MAX_BYTES as usize,
-                    )?;
-                    self.replace_bytes_with_permissions(&p, &bytes, Some(m.permissions()))?;
+                    #[cfg(windows)]
+                    {
+                        let origin =
+                            crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?;
+                        let bytes = crate::excel_edit::edit(
+                            &origin.bytes(MAX_BYTES as usize)?,
+                            range,
+                            &a["content"],
+                            MAX_BYTES as usize,
+                        )?;
+                        origin.publish(&bytes, MAX_BYTES as usize)?;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let bytes = crate::excel_edit::edit(
+                            &self.raw_bytes(path)?,
+                            range,
+                            &a["content"],
+                            MAX_BYTES as usize,
+                        )?;
+                        self.replace_bytes_with_permissions(&p, &bytes, Some(m.permissions()))?;
+                    }
                     return Ok(format!("Successfully updated range {range} in {path}"));
                 }
                 ensure!(
@@ -1041,14 +1123,32 @@ impl Executor {
                         .context("expected_replacements must be a positive integer")?
                 };
                 if ext == "docx" {
-                    let (updated, count) = crate::docx_edit::edit(
-                        &self.raw_bytes(path)?,
-                        old,
-                        new,
-                        expect,
-                        MAX_BYTES as usize,
-                    )?;
-                    self.replace_bytes_with_permissions(&p, &updated, Some(m.permissions()))?;
+                    #[cfg(windows)]
+                    let count = {
+                        let origin =
+                            crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?;
+                        let (updated, count) = crate::docx_edit::edit(
+                            &origin.bytes(MAX_BYTES as usize)?,
+                            old,
+                            new,
+                            expect,
+                            MAX_BYTES as usize,
+                        )?;
+                        origin.publish(&updated, MAX_BYTES as usize)?;
+                        count
+                    };
+                    #[cfg(not(windows))]
+                    let count = {
+                        let (updated, count) = crate::docx_edit::edit(
+                            &self.raw_bytes(path)?,
+                            old,
+                            new,
+                            expect,
+                            MAX_BYTES as usize,
+                        )?;
+                        self.replace_bytes_with_permissions(&p, &updated, Some(m.permissions()))?;
+                        count
+                    };
                     return Ok(format!("Successfully applied {count} edit(s) to {path}"));
                 }
                 #[cfg(windows)]
