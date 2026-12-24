@@ -4,10 +4,12 @@ on:
     branches:
       - experiment/terminal-command-parser-20261224
       - experiment/terminal-wrapper-options-20261224
+      - experiment/terminal-cmd-reader-20261224
     paths:
       - 'tests/command_parser_probe/**'
       - 'tests/fixtures/upstream_command_decisions_linux.json'
       - 'tests/fixtures/upstream_wrapper_readings_linux.json'
+      - 'tests/fixtures/upstream_windows_command_decisions.json'
       - '.github/workflows/command-parser-probe.yml'
 permissions:
   contents: read

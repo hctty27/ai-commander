@@ -2,6 +2,8 @@
 mod semantic;
 #[cfg(test)]
 mod wrapper_options;
+#[cfg(test)]
+mod cmd_reader;
 
 use brush_parser::{Parser, ParserOptions};
 use serde_json::Value;
