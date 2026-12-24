@@ -67,9 +67,7 @@ fn internal_hyperlink(target: &str) -> bool {
     !sheet.is_empty()
         && letters > 0
         && letters < address.len()
-        && address.as_bytes()[letters..]
-            .iter()
-            .all(u8::is_ascii_digit)
+        && address.as_bytes()[letters..].iter().all(u8::is_ascii_digit)
 }
 fn empty_tag(tag: &str, a: &Attrs) -> String {
     let mut s = open_tag(tag, a);
@@ -307,8 +305,8 @@ pub(super) fn patch_hyperlinks(
         if tag_name(fragment) == "Relationship" {
             let a = attributes(fragment, "Relationship")?;
             let id = attr(&a, "Id").context("missing worksheet relationship ID")?;
-            let is_link = attr(&a, "Type")
-                .is_some_and(|t| t == HYPERLINK_REL || t == STRICT_HYPERLINK_REL);
+            let is_link =
+                attr(&a, "Type").is_some_and(|t| t == HYPERLINK_REL || t == STRICT_HYPERLINK_REL);
             if is_link && removed_ids.contains(id) && !refs.contains(id) {
                 rel_changed = true;
                 continue;
@@ -329,7 +327,10 @@ pub(super) fn patch_hyperlinks(
 }
 
 pub(super) fn ensure_rels_content_type(xml: &str) -> Result<Option<String>> {
-    ensure!(validate_xml(xml)? == b"Types", "invalid package content types");
+    ensure!(
+        validate_xml(xml)? == b"Types",
+        "invalid package content types"
+    );
     let mut found = false;
     for f in slices(xml, Some(b"Default"))? {
         let a = attributes(f, "Default")?;

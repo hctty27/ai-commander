@@ -776,14 +776,8 @@ fn edit_sheet(
     if !is_new && !whole && changes.is_empty() {
         return Ok(bytes.to_vec());
     }
-    let (updated, link_rels) = hyperlinks::patch_hyperlinks(
-        &mut archive,
-        &names,
-        &sheet_path,
-        &updated,
-        &changes,
-        whole,
-    )?;
+    let (updated, link_rels) =
+        hyperlinks::patch_hyperlinks(&mut archive, &names, &sheet_path, &updated, &changes, whole)?;
     replacements.insert(sheet_path.clone(), updated);
     let mut new_members = Vec::new();
     if is_new {
