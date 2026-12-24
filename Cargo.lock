@@ -51,6 +51,7 @@ dependencies = [
  "openidconnect",
  "oxide-auth",
  "oxide-auth-axum",
+ "png",
  "pulldown-cmark",
  "quick-xml 0.38.4",
  "rand 0.8.8",
