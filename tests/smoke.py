@@ -130,7 +130,7 @@ try:
     lines_cmd="printf 'one\\ntwo\\nthree\\n'"
     open_cmd="printf 'prompt>'; sleep 1; printf ' appended\\nnext\\n'"
     utf8_cmd="printf '\\344'; sleep 0.05; printf '\\275\\240\\n'"
-    wait_cmd="sleep 3; printf 'later\\n'"
+    wait_cmd="sleep 5; printf 'later\\n'"
     prompt_cmd="printf '>>> '; IFS= read -r v; printf 'answer:%s\\n>>> ' \"$v\"; IFS= read -r v"
     ring_cmd="i=0; while [ \"$i\" -lt 34000 ]; do printf 'line-%05d\\n' \"$i\"; i=$((i+1)); done; printf 'TAIL-MARK\\n'"
     # Reject invalid local startup before any device pairing/credential access.
@@ -342,7 +342,7 @@ try:
     reply=call('interact_with_process',{'deviceId':device,'pid':p,'input':'value','timeout_ms':1000})
     check('terminal prompt interaction actual output',reply['structuredContent']['status']=='waiting_for_input' and 'answer:value' in reply['content'][0]['text'])
     psterm(p)
-    capped=psstart(wait_cmd,5000);check('terminal wait ceiling reports active process not false timeout',capped['structuredContent']['status']=='running' and capped['structuredContent']['waitCapped'] and capped['structuredContent']['waitLimitMs']==2000)
+    capped=psstart(wait_cmd,5000);check('terminal wait ceiling reports active process not false timeout',capped['structuredContent']['status']=='running' and capped['structuredContent']['waitCapped'] and capped['structuredContent']['waitLimitMs']==3000)
     psterm(capped['structuredContent']['pid'])
     sleeper=psstart('sleep 4',20)['structuredContent']['pid'];now=time.monotonic()
     blocked=call('interact_with_process',{'deviceId':device,'pid':sleeper,'input':'x'*65536,'wait_for_prompt':False})

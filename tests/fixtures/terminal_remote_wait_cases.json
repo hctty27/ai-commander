@@ -1,0 +1,37 @@
+[
+  {
+    "id": "prompt",
+    "command": "printf '>>> '; read x; printf 'answer:%s\\n>>> ' \"$x\"; read y",
+    "input": "value",
+    "wait": true,
+    "timeout": 1000
+  },
+  {
+    "id": "finished",
+    "command": "read x; printf 'done:%s\\n' \"$x\"",
+    "input": "value",
+    "wait": true,
+    "timeout": 1000
+  },
+  {
+    "id": "timeout",
+    "command": "read x; printf 'wait:%s\\n' \"$x\"; sleep 8",
+    "input": "value",
+    "wait": true,
+    "timeout": 200
+  },
+  {
+    "id": "no-wait",
+    "command": "read x; printf 'later:%s\\n' \"$x\"; read y",
+    "input": "value",
+    "wait": false,
+    "timeout": 1000
+  },
+  {
+    "id": "cap",
+    "command": "sleep 20",
+    "input": "value",
+    "wait": true,
+    "timeout": 5000
+  }
+]

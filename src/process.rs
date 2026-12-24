@@ -22,7 +22,7 @@ const MAX_LINES: usize = 32768;
 const MAX_LINE: usize = 32 * 1024;
 const MAX_PAGE: usize = 128 * 1024;
 const MAX_START_TRACE_EVENTS: usize = 128;
-const MAX_WAIT_MS: u64 = 2000; // relay has a 10s request ceiling, keep device responsive.
+const MAX_WAIT_MS: u64 = 3000; // Remote contract: 3s, below relay's 10s ceiling.
 const MAX_ACTIVE: usize = 16;
 const MAX_COMPLETED: usize = 32;
 const COMPLETED_AGE: Duration = Duration::from_secs(300);
@@ -109,6 +109,38 @@ impl StartTrace {
             WaitExit::Predicate => "early_exit_periodic_check",
             WaitExit::Timeout => "timeout",
         };
+        self.render_details(
+            reason,
+            prompt.filter(|(stream, _)| exit == WaitExit::Predicate && *stream == 0),
+            None,
+        )
+    }
+    fn render_interaction(&self, exit: Option<WaitExit>, periodic_match: Option<usize>) -> String {
+        let reason = match exit {
+            None => "no_wait",
+            Some(WaitExit::Finished) => "process_finished",
+            Some(WaitExit::Predicate) => "early_exit_periodic_check",
+            Some(WaitExit::Timeout) => "timeout",
+        };
+        self.render_details(reason, None, periodic_match)
+    }
+    fn observe_interaction(&mut self, b: &Buffer, position: &mut Snapshot) {
+        let next = b.snapshot();
+        if next.bytes == position.bytes {
+            return;
+        }
+        let (new, _) = b.since(*position);
+        *position = next;
+        if !new.is_empty() {
+            self.record(2, 0, &new);
+        }
+    }
+    fn render_details(
+        &self,
+        reason: &str,
+        prompt: Option<(usize, u64)>,
+        periodic_match: Option<usize>,
+    ) -> String {
         let mut msg = format!(
             "\n\n📊 Timing Information:\n  Exit Reason: {reason}\n  Total Duration: {}ms\n",
             self.started.elapsed().as_millis()
@@ -122,10 +154,10 @@ impl StartTrace {
         if !self.events.is_empty() {
             msg += &format!("\n  Output Events ({} total):\n", self.events.len());
             for (i, event) in self.events.iter().enumerate() {
-                let source = if event.stream == 0 {
-                    "stdout"
-                } else {
-                    "stderr"
+                let source = match event.stream {
+                    0 => "stdout",
+                    1 => "stderr",
+                    _ => "periodic_poll",
                 };
                 msg += &format!(
                     "    [{}] +{}ms | {source} | {}b",
@@ -133,8 +165,10 @@ impl StartTrace {
                     event.delta_ms,
                     event.units,
                 );
-                if exit == WaitExit::Predicate && prompt == Some((0, event.order)) {
+                if prompt == Some((0, event.order)) {
                     msg += " | 🎯 quick_pattern";
+                } else if periodic_match == Some(i) && event.stream == 2 {
+                    msg += " | 🎯 periodic_check";
                 }
                 msg += &format!("\n       \"{}\"\n", event.snippet);
             }
@@ -749,7 +783,7 @@ impl Session {
     fn wait(
         &self,
         timeout: u64,
-        until: impl Fn(&Buffer) -> bool,
+        mut until: impl FnMut(&Buffer) -> bool,
     ) -> Result<(Option<End>, bool, WaitExit)> {
         let deadline = Instant::now() + Duration::from_millis(timeout.min(MAX_WAIT_MS));
         let mut eof_at = None;
@@ -988,7 +1022,7 @@ impl Processes {
         };
         let mut text = format!(
             "Process started with PID {id} (shell: {})\nInitial output:\n{shown}{status}",
-            platform::SHELL
+            shell
         );
         if clipped || short {
             text += &format!(
@@ -999,7 +1033,7 @@ impl Processes {
         if let Some(trace) = trace {
             text += &trace.render(exit, observed_prompt.get());
         }
-        let mut facts = json!({"pid":id,"shell":platform::SHELL,"status":state});
+        let mut facts = json!({"pid":id,"shell":shell,"status":state});
         facts
             .as_object_mut()
             .unwrap()
@@ -1081,18 +1115,40 @@ impl Processes {
             let b = s.output.buffer.lock().unwrap();
             (b.snapshot(), b.prompt(None))
         };
+        let mut trace = verbose.then(|| StartTrace {
+            started: begin,
+            ..StartTrace::new()
+        });
+        let mut trace_position = snap;
+        let mut trace_match = None;
         s.send(input)?;
         if !wait {
+            let details = trace
+                .as_ref()
+                .map(|t| t.render_interaction(None, None))
+                .unwrap_or_default();
             return Ok(response(
                 format!(
                     "✅ Input sent to process {id}. Use read_process_output to get the response.{}",
-                    timing(begin, verbose)
+                    details
                 ),
                 json!({"pid":id,"status":"running","truncated":false,"shownLines":0,"totalLines":0}),
             ));
         }
-        let (end, capped, _) = s.wait(timeout, |b| b.prompt(Some(snap)))?;
+        let (end, capped, exit) = s.wait(timeout, |b| {
+            let prompt = b.prompt(Some(snap));
+            if let Some(t) = &mut trace {
+                t.observe_interaction(b, &mut trace_position);
+                if prompt && t.omitted == 0 {
+                    trace_match = t.events.len().checked_sub(1);
+                }
+            }
+            prompt
+        })?;
         let b = s.output.buffer.lock().unwrap();
+        if let Some(t) = &mut trace {
+            t.observe_interaction(&b, &mut trace_position);
+        }
         let (raw, clipped) = b.since(snap);
         // When the snapshot was clipped, its first line may be partial;
         // don't infer an echo without the original leading bytes.
@@ -1137,7 +1193,9 @@ impl Processes {
             )
         }
         text += &buffer_warning(&b);
-        text += &timing(begin, verbose);
+        if let Some(t) = trace {
+            text += &t.render_interaction(Some(exit), trace_match);
+        }
         let mut facts = json!({"pid":id,"status":state,"truncated":clipped||short,"shownLines":shown_lines,"totalLines":total});
         facts
             .as_object_mut()
@@ -1282,6 +1340,37 @@ mod tests {
         );
         let empty = StartTrace::new().render(WaitExit::Finished, None);
         assert!(!empty.contains("Output Events"));
+    }
+    #[test]
+    fn interaction_trace_reports_only_observed_new_output() {
+        let mut b = Buffer::default();
+        b.append(0, ">>> ");
+        let mut position = b.snapshot();
+        let mut trace = StartTrace::new();
+        trace.observe_interaction(&b, &mut position);
+        assert!(trace.events.is_empty());
+        b.append(0, "你好\n>>> ");
+        trace.observe_interaction(&b, &mut position);
+        let matched = trace.events.len().checked_sub(1);
+        b.append(1, "late");
+        trace.observe_interaction(&b, &mut position);
+        let rendered = trace.render_interaction(Some(WaitExit::Predicate), matched);
+        assert!(rendered.contains("Exit Reason: early_exit_periodic_check"));
+        assert!(rendered.contains("periodic_poll | 7b | 🎯 periodic_check"));
+        assert!(rendered.contains("periodic_poll | 4b\n"));
+        assert!(rendered.contains("你好\\n>>> "));
+        assert!(rendered.contains("Output Events (2 total)"));
+        let no_wait = StartTrace::new().render_interaction(None, None);
+        assert!(no_wait.contains("Exit Reason: no_wait"));
+        assert!(!no_wait.contains("Output Events"));
+        assert_eq!(
+            b.since(Snapshot {
+                bytes: 0,
+                streams: [0, 0]
+            })
+            .0,
+            ">>> 你好\n>>> late"
+        );
     }
     #[test]
     fn frozen_original_prompt_cleanup_and_state() {
