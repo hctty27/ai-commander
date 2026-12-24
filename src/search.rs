@@ -728,6 +728,56 @@ fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
     ensure!(buf.len() <= max, "file exceeds search limit");
     Ok(buf)
 }
+// ripgrep's default auto encoding sniffs UTF-16 BOMs before binary
+// detection. Do not guess encodings for arbitrary byte streams. Both the
+// raw input and decoded text remain under the existing per-file byte limit.
+fn searchable_text(bytes: &[u8]) -> Result<Option<std::borrow::Cow<'_, str>>> {
+    use std::borrow::Cow;
+    let little_endian = if bytes.starts_with(&[0xff, 0xfe]) {
+        Some(true)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        Some(false)
+    } else {
+        None
+    };
+    if let Some(little_endian) = little_endian {
+        let body = &bytes[2..];
+        let units = body.chunks_exact(2).map(|b| {
+            let pair = [b[0], b[1]];
+            if little_endian {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        });
+        // Each two-byte UTF-16 unit produces at most three UTF-8 bytes;
+        // reserve no more than the established bound, including any odd byte.
+        let mut decoded = String::with_capacity(MAX_FILE.min(body.len().div_ceil(2) * 3));
+        for c in char::decode_utf16(units) {
+            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+            if c == '\0' {
+                return Ok(None);
+            }
+            ensure!(
+                decoded.len() + c.len_utf8() <= MAX_FILE,
+                "decoded text exceeds search limit"
+            );
+            decoded.push(c);
+        }
+        if body.len() % 2 != 0 {
+            ensure!(
+                decoded.len() + char::REPLACEMENT_CHARACTER.len_utf8() <= MAX_FILE,
+                "decoded text exceeds search limit"
+            );
+            decoded.push(char::REPLACEMENT_CHARACTER);
+        }
+        return Ok(Some(Cow::Owned(decoded)));
+    }
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(bytes).ok().map(Cow::Borrowed))
+}
 fn shown(text: &str) -> String {
     // Upstream's JavaScript substring limit counts UTF-16 code units.
     // Never split an astral character into an unpaired surrogate: Rust's
@@ -1213,12 +1263,15 @@ fn scan(
                 continue;
             }
         };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
+        let decoded = match searchable_text(&bytes) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(e) => {
+                partial = Some(format!("file could not be searched: {e}"));
+                continue;
+            }
         };
+        let text = decoded.as_ref();
         if let Some(o) = stop(s) {
             return Ok((o, None));
         }
@@ -1301,6 +1354,41 @@ fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_bom_search_decoding_is_bounded_and_does_not_guess_binary() {
+        fn with_utf16(text: &str, le: bool) -> Vec<u8> {
+            let mut bytes = if le {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for u in text.encode_utf16() {
+                bytes.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            bytes
+        }
+        for le in [true, false] {
+            let b = with_utf16("你好😀\r\nneedle", le);
+            assert_eq!(searchable_text(&b).unwrap().unwrap(), "你好😀\r\nneedle");
+            let b = with_utf16("a\0needle", le);
+            assert!(searchable_text(&b).unwrap().is_none());
+        }
+        assert!(searchable_text(b"\0needle").unwrap().is_none());
+        assert!(searchable_text(&[0xff, 0x00, b'x']).unwrap().is_none());
+        assert_eq!(
+            searchable_text(&[0xff, 0xfe, 0x00, 0xd8, b'a', 0, 1])
+                .unwrap()
+                .unwrap(),
+            "�a�"
+        );
+        // A 1MiB source made of three-byte UTF8 BMP characters would decode
+        // beyond the existing bound. Fail explicitly instead of expanding it.
+        let mut large = vec![0xff, 0xfe];
+        large.extend([0x2d, 0x4e].repeat(MAX_FILE / 2 - 1));
+        assert_eq!(large.len(), MAX_FILE);
+        assert!(searchable_text(&large).is_err());
+    }
 
     #[test]
     fn shown_uses_utf16_display_limit_without_split_surrogate() {
