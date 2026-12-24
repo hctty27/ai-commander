@@ -82,6 +82,7 @@ jobs:
             python3 tests/utf16_search_parity.py candidate
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
+            python3 tests/apng_write_parity.py candidate
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &

@@ -5,6 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
+#[path = "image_apng.rs"]
+mod apng;
+
 const MAX_BYTES: usize = 700_000;
 const MAX_DIM: u32 = 4096;
 const MAX_PIXELS: u64 = 2_000_000;
@@ -18,10 +21,10 @@ fn dimensions(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
-// A still PNG must end at IEND; a decoder that reads the first frame must
-// not validate only part of an animated PNG. Lengths are checked before
-// indexing. The actual PNG decoder validates the image data.
-fn png_frame(bytes: &[u8]) -> Result<()> {
+// A PNG must end at IEND. Lengths are checked before indexing. Route any
+// animation chunks to the separate complete APNG validator, never a still
+// decoder that would accept only the first raster.
+fn png_frame(bytes: &[u8]) -> Result<bool> {
     ensure!(
         bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "PNG signature mismatch"
@@ -35,14 +38,12 @@ fn png_frame(bytes: &[u8]) -> Result<()> {
     let h = u32::from_be_bytes(ihdr[12..16].try_into().unwrap());
     dimensions(w, h)?;
     let mut pos = 8;
+    let mut animated = false;
     loop {
         let header = bytes.get(pos..pos + 8).context("truncated PNG chunk")?;
         let n = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
         let kind = &header[4..8];
-        ensure!(
-            !matches!(kind, b"acTL" | b"fcTL" | b"fdAT"),
-            "animated PNG not supported"
-        );
+        animated |= matches!(kind, b"acTL" | b"fcTL" | b"fdAT");
         let end = pos
             .checked_add(12)
             .and_then(|p| p.checked_add(n))
@@ -53,7 +54,7 @@ fn png_frame(bytes: &[u8]) -> Result<()> {
                 n == 0 && end == bytes.len(),
                 "invalid PNG end or trailing bytes"
             );
-            return Ok(());
+            return Ok(animated);
         }
         pos = end;
     }
@@ -646,7 +647,9 @@ pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
     }
     let format = match format {
         "png" => {
-            png_frame(bytes)?;
+            if png_frame(bytes)? {
+                return apng::validate(bytes);
+            }
             ImageFormat::Png
         }
         "jpg" | "jpeg" => {
