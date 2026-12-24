@@ -100,10 +100,13 @@ jobs:
             ~/.cargo/git/db
             target/release
             target/x86_64-unknown-linux-musl/release
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
-      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      # Keep the previously passing legacy job's exact combined invocation
+      # and cache family: separately built release binaries booted the guest
+      # but exited before the persistent relay's first startup marker.
+      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       - run: file target/x86_64-unknown-linux-musl/release/agent && ! readelf -l target/x86_64-unknown-linux-musl/release/agent | grep -q INTERP
@@ -121,13 +124,6 @@ jobs:
           path: |
             target/x86_64-unknown-linux-musl/release/server
             target/x86_64-unknown-linux-musl/release/SERVER-SHA256SUMS
-      # Build only the legacy test harness after publishing the exact
-      # production artifacts. Cargo reuses the same musl dependency build;
-      # never relink or replace the already-published agent/server binaries.
-      - name: Build static CentOS 7 test harness
-        run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example legacy_smoke
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       - name: Verify static test harness and checksum
         run: |
           cd target/x86_64-unknown-linux-musl/release/examples
