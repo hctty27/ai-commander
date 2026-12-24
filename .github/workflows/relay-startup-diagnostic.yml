@@ -4,6 +4,7 @@ on:
     branches: [ 'test/relay-startup-diagnostic-*' ]
 permissions:
   contents: read
+  actions: read
 jobs:
   diagnose:
     runs-on: ubuntu-24.04
@@ -29,6 +30,23 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_PROFILE_RELEASE_STRIP: "false"
         run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin server
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-linux-x86_64-musl-preview
+          run-id: 51516857867
+          github-token: ${{ github.token }}
+          path: isolated-prior-static
+      - name: Verify actual prior compiled static artifact and make diagnostic-only variants
+        run: |
+          set -euo pipefail
+          (cd isolated-prior-static && sha256sum -c SERVER-SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/relay-binaries"
+          cp isolated-prior-static/server "$RUNNER_TEMP/relay-binaries/server-original-stripped"
+          cp target/x86_64-unknown-linux-musl/release/server "$RUNNER_TEMP/relay-binaries/server-unstripped"
+          cp "$RUNNER_TEMP/relay-binaries/server-unstripped" "$RUNNER_TEMP/relay-binaries/server-post-stripped"
+          strip --strip-all "$RUNNER_TEMP/relay-binaries/server-post-stripped"
+          chmod 0700 "$RUNNER_TEMP/relay-binaries/"server-*
+          sha256sum "$RUNNER_TEMP/relay-binaries/"server-*
       - name: Diagnose exact unprivileged no-egress startup
         shell: bash
         run: |
@@ -36,5 +54,5 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/server
           sudo unshare --net -- bash -ceu '
             ip link set lo up
-            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 "$3" "$4/tests/relay_startup_diagnostic.py" "$4/target/x86_64-unknown-linux-musl/release/server"
-          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD"
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 "$3" "$4/tests/relay_startup_diagnostic.py" "$5/server-original-stripped" "$5/server-unstripped" "$5/server-post-stripped"
+          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/relay-binaries"
