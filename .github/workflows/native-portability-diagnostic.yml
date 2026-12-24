@@ -1,0 +1,48 @@
+name: Native device portability diagnostic
+on:
+  push:
+    branches:
+      - 'test/native-portability-macos-20261224'
+permissions:
+  contents: read
+jobs:
+  cargo-check:
+    name: Native cargo-check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d3cbe4b72103702109f91fd71f2bc56a7dc0e087
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Check actual unchanged baseline, preserving compiler exit status
+        shell: bash
+        run: |
+          set -u
+          mkdir -p native-diagnostic
+          git rev-parse HEAD > native-diagnostic/commit.txt
+          rustc +1.91.1 -vV > native-diagnostic/rustc.txt
+          uname -a > native-diagnostic/host.txt
+          if [ "$(git rev-parse HEAD)" != d3cbe4b72103702109f91fd71f2bc56a7dc0e087 ]; then
+            echo 'Wrong source revision' >&2
+            exit 2
+          fi
+          cargo +1.91.1 check --locked --bin agent --color never > native-diagnostic/compiler.txt 2>&1
+          status=$?
+          printf '%s\n' "$status" > native-diagnostic/exit.txt
+          cat native-diagnostic/compiler.txt
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Native agent cargo-check failed (exit $status). This is a diagnostic, not native platform support."
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-agent-diagnostic-${{ matrix.os }}
+          path: native-diagnostic/
+          if-no-files-found: error
