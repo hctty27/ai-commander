@@ -1,0 +1,40 @@
+name: Diagnostic static relay startup
+on:
+  push:
+    branches: [ 'test/relay-startup-diagnostic-*' ]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools gdb iproute2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+      - name: Compile static release with symbol table for debugging only
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_PROFILE_RELEASE_STRIP: "false"
+        run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin server
+      - name: Diagnose exact unprivileged no-egress startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          file target/x86_64-unknown-linux-musl/release/server
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 "$3" "$4/tests/relay_startup_diagnostic.py" "$4/target/x86_64-unknown-linux-musl/release/server"
+          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD"
