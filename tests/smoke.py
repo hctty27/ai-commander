@@ -994,6 +994,17 @@ Third page marker"""
     check('set non-default preferences before restart',not setcfg('fileReadLineLimit',1).get('isError') and not setcfg('fileWriteLineLimit',7).get('isError'))
     check('agent credential private',(pathlib.Path(statepath)/'credential.json').stat().st_mode & 0o777==0o600)
     check('database private',pathlib.Path(dbpath).stat().st_mode & 0o777==0o600)
+    # The bounded 512-call history may have evicted the earlier deferred call
+    # by this point. Create a fresh completed deferred result to test persistence,
+    # rather than expecting the original call to outlive the retention window.
+    late=rpc('tools/call',{'name':'start_process','arguments':{'deviceId':device,'command':slow_cmd,'timeout_ms':1000}})
+    persisted_id=late['structuredContent']['call_id']
+    for _ in range(100):
+        persisted_status=call('get_tool_result',{'call_id':persisted_id})['structuredContent']
+        if persisted_status.get('result') is not None:break
+        time.sleep(.05)
+    check('fresh deferred call completed immediately before relay restart',
+          persisted_status['status']=='completed' and persisted_status['result']['structuredContent']['status']=='finished')
     active=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});activepid=active['structuredContent']['pid']
     check('shutdown affects only remote agent',not call('shutdown',{'deviceId':device}).get('isError'));agent.wait(timeout=10);check('agent exited cleanly on shutdown',agent.returncode==0)
     check('shutdown cleans its owned running child',not pathlib.Path(f'/proc/{activepid}').exists())
@@ -1012,7 +1023,7 @@ Third page marker"""
     check('persisted read limit is enforced after restart',call('read_file',a)['content'][0]['text']=='[Reading 1 lines from start (total: 2 lines, 1 remaining)]\n\nAI Commander fixture')
     check('reset restored preferences',not setcfg('fileReadLineLimit',None).get('isError') and not setcfg('fileWriteLineLimit',None).get('isError'))
     check('MCP roundtrip works across both process restarts',call('read_file',a)['content'][0]['text']=='[Reading 2 lines from start (total: 2 lines, 0 remaining)]\n\nAI Commander fixture\nsecond line')
-    check('completed call result persisted across relay restart',call('get_tool_result',{'call_id':callid})['structuredContent']['result']==status['result'])
+    check('completed call result persisted across relay restart',call('get_tool_result',{'call_id':persisted_id})['structuredContent']['result']==persisted_status['result'])
     unknown=call('get_tool_result',{'call_id':interrupted})['structuredContent'];check('interrupted mutating call never gets silently retried',unknown['status']=='interrupted' and unknown['result']['isError'] is True)
     check('local history survived agent restart',len(json.loads(call('get_recent_tool_calls',{'deviceId':device,'toolName':'write_file'})['content'][0]['text']))>=1)
     check('support case survives relay restart',not call('read_remote_support_article',{'article_id':'device-offline','support_case_id':sc}).get('isError'))
