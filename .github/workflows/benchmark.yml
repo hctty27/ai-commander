@@ -1,0 +1,81 @@
+name: Device performance baseline (synthetic)
+on:
+  push:
+    branches: [ 'bench/**' ]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out the exact original public source
+        uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Install benchmark build dependencies
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools ripgrep iproute2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-benchmark-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
+      - name: Compile production-profile Rust binaries and the synthetic driver
+        run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example performance_driver
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Compile the unmodified original sources
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          rg --version
+      - name: Benchmark in a no-egress namespace as the unprivileged runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/aic-perf"
+          python="$(command -v python3)"
+          # sudo is used only to create a loopback-only Linux namespace. Both
+          # implementations and the Python harness run as the unprivileged runner.
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
+              "$3" "$4/tests/performance_benchmark.py" \
+              --upstream "$4/frozen-upstream" \
+              --bin-dir "$4/target/x86_64-unknown-linux-musl/release" \
+              --output "$5"
+          ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-perf"
+          cat "$RUNNER_TEMP/aic-perf/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: device-performance-baseline
+          path: |
+            ${{ runner.temp }}/aic-perf/raw.json
+            ${{ runner.temp }}/aic-perf/summary.json
+            ${{ runner.temp }}/aic-perf/summary.md
+          if-no-files-found: error
