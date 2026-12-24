@@ -201,7 +201,11 @@ fn wait_readable(fd: i32) -> std::io::Result<bool> {
     }
     Ok(rc > 0)
 }
-pub(super) fn spawn_reader<R: Read + AsRawFd + Send + 'static>(mut r: R, output: Arc<Output>, stream: usize) {
+pub(super) fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
+    mut r: R,
+    output: Arc<Output>,
+    stream: usize,
+) {
     thread::spawn(move || {
         let mut bytes = [0u8; 4096];
         let mut pending = Vec::new();
