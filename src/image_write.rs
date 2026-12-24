@@ -198,11 +198,127 @@ fn bmp_frame(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn gif_subblocks(bytes: &[u8], mut pos: usize) -> Result<(usize, bool)> {
+    let mut has_data = false;
+    loop {
+        let size = usize::from(*bytes.get(pos).context("truncated GIF sub-block")?);
+        pos += 1;
+        if size == 0 {
+            return Ok((pos, has_data));
+        }
+        has_data = true;
+        pos = pos.checked_add(size).context("GIF sub-block size overflow")?;
+        ensure!(pos <= bytes.len(), "truncated GIF sub-block");
+    }
+}
+
+// Bound *all* frames before the real GIF decoder processes the compressed
+// streams, including the logical screen canvas needed for compositing.
+fn gif_frame_count(bytes: &[u8]) -> Result<(u32, u32, usize)> {
+    ensure!(
+        bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "GIF signature mismatch"
+    );
+    let screen = bytes.get(6..13).context("truncated GIF logical screen")?;
+    let word = |b: &[u8]| u32::from(u16::from_le_bytes(b.try_into().unwrap()));
+    let w = word(&screen[..2]);
+    let h = word(&screen[2..4]);
+    dimensions(w, h)?;
+    let palette_bytes = |flags: u8| {
+        if flags & 0x80 != 0 {
+            3 * (1_usize << ((flags & 7) + 1))
+        } else {
+            0
+        }
+    };
+    let global = palette_bytes(screen[4]);
+    let mut pos = 13 + global;
+    let mut count = 0;
+    loop {
+        match *bytes.get(pos).context("truncated GIF block")? {
+            0x3b => {
+                ensure!(count > 0 && pos + 1 == bytes.len(), "invalid GIF end or trailing bytes");
+                return Ok((w, h, count));
+            }
+            0x21 => {
+                let label = *bytes.get(pos + 1).context("truncated GIF extension")?;
+                // Graphic-control, comment and application extension data
+                // do not contain separate display frames. Plain-text
+                // rendering is not validated by the existing raster decoder.
+                ensure!(
+                    matches!(label, 0xf9 | 0xfe | 0xff),
+                    "unsupported GIF extension"
+                );
+                if label == 0xf9 {
+                    let control = bytes.get(pos + 2..pos + 8).context("truncated GIF graphic control")?;
+                    ensure!(control[0] == 4 && control[5] == 0, "invalid GIF graphic control");
+                    pos += 8;
+                } else {
+                    if label == 0xff {
+                        ensure!(bytes.get(pos + 2) == Some(&11), "invalid GIF application extension");
+                    }
+                    (pos, _) = gif_subblocks(bytes, pos + 2)?;
+                }
+            }
+            0x2c => {
+                let frame = bytes.get(pos + 1..pos + 10).context("truncated GIF image descriptor")?;
+                let left = word(&frame[..2]);
+                let top = word(&frame[2..4]);
+                let fw = word(&frame[4..6]);
+                let fh = word(&frame[6..8]);
+                ensure!(
+                    fw > 0 && fh > 0 && left + fw <= w && top + fh <= h,
+                    "invalid GIF frame bounds"
+                );
+                count += 1;
+                ensure!(
+                    count <= 32 && u64::from(w) * u64::from(h) * count as u64 <= 8_000_000,
+                    "GIF frame count or cumulative pixel limit"
+                );
+                let local = palette_bytes(frame[8]);
+                ensure!(global != 0 || local != 0, "GIF frame has no color table");
+                pos += 10 + local;
+                let code_size = *bytes.get(pos).context("truncated GIF LZW header")?;
+                ensure!((2..=8).contains(&code_size), "invalid GIF LZW code size");
+                let (next, has_data) = gif_subblocks(bytes, pos + 1)?;
+                ensure!(has_data, "empty GIF image data");
+                pos = next;
+            }
+            _ => bail!("invalid GIF block"),
+        }
+    }
+}
+
+fn validate_gif(bytes: &[u8]) -> Result<()> {
+    use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
+    let (w, h, expected) = gif_frame_count(bytes)?;
+    let mut decoder = GifDecoder::new(Cursor::new(bytes)).context("invalid GIF header")?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIM);
+    limits.max_image_height = Some(MAX_DIM);
+    limits.max_alloc = Some(MAX_ALLOC as u64);
+    decoder.set_limits(limits)?;
+    ensure!(decoder.dimensions() == (w, h), "GIF dimensions changed during decode");
+    let mut count = 0;
+    for frame in decoder.into_frames() {
+        let pixels = frame.context("invalid or oversized GIF frame")?;
+        ensure!(pixels.buffer().dimensions() == (w, h), "invalid GIF decoded frame");
+        count += 1;
+        ensure!(count <= expected, "GIF decoded unexpected frames");
+        // Drop each composited frame immediately rather than accumulating it.
+    }
+    ensure!(count == expected, "GIF decoded frame count mismatch");
+    Ok(())
+}
+
 pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_BYTES,
         "image input exceeds bounded size"
     );
+    if format == "gif" {
+        return validate_gif(bytes);
+    }
     if format == "webp" {
         ensure!(
             bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
