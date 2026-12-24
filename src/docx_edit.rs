@@ -255,13 +255,16 @@ pub(crate) fn raw_read(bytes: &[u8], offset: i64, length: Option<u64>) -> Result
     archive_parts(&mut archive)?;
     let pretty = pretty(&read_xml(&mut archive, "word/document.xml")?)?;
     let lines: Vec<_> = pretty.split('\n').collect();
-    let start = if offset < 0 {
-        lines
-            .len()
-            .saturating_sub(offset.unsigned_abs().min(usize::MAX as u64) as usize)
+    // The source reports the requested positive offset in its status
+    // even when Array.slice returns nothing beyond the last XML line.
+    // Keep slice indices bounded separately from that display offset.
+    let total = lines.len() as u64;
+    let start_display = if offset < 0 {
+        total.saturating_sub(offset.unsigned_abs())
     } else {
-        (offset as usize).min(lines.len())
+        offset as u64
     };
+    let start = start_display.min(total) as usize;
     let end = if offset < 0 {
         lines.len()
     } else {
@@ -271,11 +274,12 @@ pub(crate) fn raw_read(bytes: &[u8], offset: i64, length: Option<u64>) -> Result
     };
     let text = lines[start..end].join("\n");
     ensure!(text.len() <= 500_000, "DOCX XML response exceeds limit");
+    let end_display = i128::from(start_display) + (end - start) as i128;
     Ok(format!(
-        "[DOCX XML: lines {start}-{} of {} ({} remaining)]\n{text}",
-        end as i64 - 1,
+        "[DOCX XML: lines {start_display}-{} of {} ({} remaining)]\n{text}",
+        end_display - 1,
         lines.len(),
-        lines.len() - end
+        lines.len() as i128 - end_display
     ))
 }
 
@@ -364,6 +368,38 @@ fn style<'a>(xml: &'a str, re: &regex::Regex) -> Option<&'a str> {
 }
 fn header_footer(name: &str) -> bool {
     (name.starts_with("word/header") || name.starts_with("word/footer")) && name.ends_with(".xml")
+}
+// Word metadata follows the original *raw XML* counts, not the outline's
+// visible/outer body-child counts or decoded Word text. JS String.split(/\s+/)
+// includes BOM but excludes NEL; match that word boundary behavior exactly.
+fn js_whitespace(c: char) -> bool {
+    let n = c as u32;
+    (0x09..=0x0d).contains(&n)
+        || (0x2000..=0x200a).contains(&n)
+        || [
+            0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+        ]
+        .contains(&n)
+}
+pub(crate) fn metadata(bytes: &[u8]) -> Result<serde_json::Value> {
+    use regex::Regex;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    archive_parts(&mut archive)?;
+    let xml = read_xml(&mut archive, "word/document.xml")?;
+    validate_xml(&xml)?;
+    let text_re = Regex::new(r"<w:t(?:\s[^>]*)?>([^<]*)</w:t>")?;
+    let text = text_re
+        .captures_iter(&xml)
+        .map(|c| c[1].to_owned())
+        .collect::<String>();
+    let count = |tag: &str| Regex::new(tag).map(|r| r.find_iter(&xml).count());
+    Ok(serde_json::json!({
+        "isDocx": true,
+        "paragraphCount": count(r"<w:p[\s>]")?,
+        "tableCount": count(r"<w:tbl[\s>]")?,
+        "imageCount": count(r"<w:drawing[\s>]")?,
+        "wordCount": text.split(js_whitespace).filter(|s| !s.is_empty()).count(),
+    }))
 }
 pub(crate) fn outline(bytes: &[u8]) -> Result<String> {
     use regex::Regex;
