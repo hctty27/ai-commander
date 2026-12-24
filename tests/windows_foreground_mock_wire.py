@@ -25,7 +25,7 @@ token = secrets.token_urlsafe(32)
 device_id = str(uuid.uuid4())
 device_code = secrets.token_urlsafe(32)
 expected_challenge = None
-stats = {"start": 0, "poll": 0, "ws": 0, "read": 0, "escape": 0, "usage": 0, "shutdown": 0, "revoke": 0, "errors": 0}
+stats = {"start": 0, "poll": 0, "ws": 0, "read": 0, "escape": 0, "usage": 0, "shutdown": 0, "revoke": 0, "errors": 0, "metadata": 0}
 guard = threading.Lock()
 
 def count(key):
@@ -152,6 +152,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             result = self.job_call("read_file", {"path": "../outside.txt"})
             require(result.get("isError") is True and "OUTSIDE SENTINEL" not in str(result), "real agent outside path rejection")
             count("escape")
+            result = self.job_call("get_file_info", {"path": "."})
+            require(not result.get("isError"), "real native directory metadata")
+            info = result["content"][0]["text"].splitlines()
+            require("size: 0" in info and "isDirectory: true" in info and "isFile: false" in info and "permissions: 666" in info, "exact original Windows directory size/permissions")
+            count("metadata")
+            print("PASS native directory metadata: size 0, permission 666, directory true", flush=True)
+            result = self.job_call("get_file_info", {"path": "fixture.txt"})
+            require(not result.get("isError"), "real native regular file metadata")
+            info = result["content"][0]["text"].splitlines()
+            require(f"size: {len(b'SYNTHETIC WINDOWS FOREGROUND')}" in info and "isDirectory: false" in info and "isFile: true" in info, "actual regular file size remains exact")
+            count("metadata")
+            print("PASS native regular file metadata: actual byte length and file type", flush=True)
             result = self.job_call("get_usage_stats", {})
             data = json.loads(result["content"][0]["text"])
             require(data["byTool"]["read_file"]["total"] >= 2, "actual history usage")
