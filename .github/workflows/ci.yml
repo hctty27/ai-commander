@@ -86,6 +86,7 @@ jobs:
             python3 tests/bmp_rle8_parity.py candidate
             python3 tests/bmp_rle4_parity.py candidate
             python3 tests/bmp_rgb565_parity.py candidate
+            python3 tests/bmp_standard_bitfields_parity.py candidate
             python3 tests/excel_shared_formula_parity.py candidate
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
@@ -234,6 +235,12 @@ jobs:
           Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File foreground-evidence/agent-hash.txt
           Get-Item target/debug/agent.exe | Select-Object Name,Length | Format-List | Out-File foreground-evidence/agent-size.txt
           & tests/windows_foreground_standard_account.ps1 -Agent target/debug/agent.exe -SharedFormulaFixture tests/excel_shared_formula_fixture.json | Tee-Object -FilePath foreground-evidence/foreground-transcript.txt
+          if (-not $?) { exit 1 }
+      - name: Actual standard account native shell metadata and implicit Console command over mock TLS
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/shell-metadata-console.log
           if (-not $?) { exit 1 }
       - uses: actions/checkout@v4
         with:

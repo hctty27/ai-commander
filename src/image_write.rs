@@ -395,9 +395,65 @@ fn bmp_rgb565_frame(
     Ok(())
 }
 
+// Additional standard bitfields only: RGB555 leaves bit 15 unused;
+// little-endian BGRX leaves the high byte unused (not alpha). The fixed
+// masks define every color channel and ignore only the specified unused
+// bits. Keep the existing RGB565 validator and other BMP paths unchanged.
+fn bmp_additional_bitfields_frame(
+    bytes: &[u8],
+    offset: usize,
+    dib: &[u8],
+    w: u32,
+    h: u32,
+    image_size: u32,
+    bpp: u16,
+) -> Result<()> {
+    let dword = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    ensure!(
+        offset == 66 && offset <= bytes.len(),
+        "invalid standard bitfields BMP mask or pixel offset"
+    );
+    ensure!(
+        dword(&dib[32..36]) == 0 && dword(&dib[36..40]) == 0,
+        "standard bitfields BMP optional color table not supported"
+    );
+    let masks = bytes
+        .get(54..66)
+        .context("truncated standard bitfields BMP masks")?;
+    let expected = match bpp {
+        16 => [0x7c00, 0x03e0, 0x001f],
+        32 => [0x00ff0000, 0x0000ff00, 0x000000ff],
+        _ => bail!("unsupported standard bitfields BMP depth"),
+    };
+    ensure!(
+        [
+            dword(&masks[0..4]),
+            dword(&masks[4..8]),
+            dword(&masks[8..12])
+        ] == expected,
+        "unsupported standard bitfields BMP masks"
+    );
+    let row_bytes = u64::from(w)
+        .checked_mul(u64::from(bpp / 8))
+        .context("standard bitfields BMP row overflow")?;
+    let stride = row_bytes
+        .checked_add(3)
+        .context("standard bitfields BMP stride overflow")?
+        & !3;
+    let payload = stride
+        .checked_mul(u64::from(h))
+        .context("standard bitfields BMP raster size overflow")?;
+    ensure!(
+        payload == (bytes.len() - offset) as u64
+            && (image_size == 0 || u64::from(image_size) == payload),
+        "invalid standard bitfields BMP pixel payload or trailing bytes"
+    );
+    Ok(())
+}
+
 // BMP file headers include a declared byte length and pixel offset that the
 // underlying decoder does not enforce. Validate the existing uncompressed
-// layout or the narrowly framed ordinary BI_RLE8/BI_RLE4 and RGB565 layouts above.
+// layout or the narrowly framed ordinary BI_RLE8/BI_RLE4 and standard bitfields above.
 fn bmp_frame(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.starts_with(b"BM"), "BMP signature mismatch");
     let header = bytes.get(..18).context("truncated BMP header")?;
@@ -454,6 +510,15 @@ fn bmp_frame(bytes: &[u8]) -> Result<()> {
             "unsupported RLE4 BMP header, depth or top-down layout"
         );
         return bmp_rle4_frame(bytes, offset, dib, w, h, image_size);
+    }
+    if compression == 3 && dib_size == 40 {
+        // The exact RGB555 masks distinguish this branch from the already
+        // supported RGB565 layout. A 32-bit bitfields header can enter only
+        // the separate strict standard BGRX validator.
+        const RGB555_MASKS: [u8; 12] = [0x00, 0x7c, 0, 0, 0xe0, 0x03, 0, 0, 0x1f, 0, 0, 0];
+        if bpp == 32 || (bpp == 16 && bytes.get(54..66) == Some(RGB555_MASKS.as_slice())) {
+            return bmp_additional_bitfields_frame(bytes, offset, dib, w, h, image_size, bpp);
+        }
     }
     if compression == 3 {
         ensure!(
@@ -1259,6 +1324,164 @@ mod rgb565_tests {
             assert_eq!(pixels.dimensions(), (w, h));
             assert!(pixels.pixels().all(|p| p.0 == [255, 0, 0]));
             println!("PASS locked decoder exact RGB565 bounds {w}x{h}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod standard_bitfields_tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ColorType, RgbImage};
+    use serde_json::Value;
+
+    fn decoded(bytes: &[u8]) -> RgbImage {
+        validate("bmp", bytes).unwrap();
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Bmp);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_DIM);
+        limits.max_image_height = Some(MAX_DIM);
+        limits.max_alloc = Some(MAX_ALLOC as u64);
+        reader.limits(limits);
+        let decoded = reader.decode().unwrap();
+        assert_eq!(decoded.color(), ColorType::Rgb8);
+        decoded.to_rgb8()
+    }
+
+    #[test]
+    fn bmp_standard_bitfields_exact_fixture_pixels() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../tests/bmp_standard_bitfields_fixture.json"))
+                .unwrap();
+        for (name, value) in manifest.as_object().unwrap() {
+            let bytes = STANDARD.decode(value["data"].as_str().unwrap()).unwrap();
+            let expected = STANDARD.decode(value["rgb"].as_str().unwrap()).unwrap();
+            let pixels = decoded(&bytes);
+            assert_eq!(
+                (pixels.width(), pixels.height()),
+                (
+                    value["w"].as_u64().unwrap() as u32,
+                    value["h"].as_u64().unwrap() as u32
+                ),
+                "{name}"
+            );
+            assert_eq!(pixels.into_raw(), expected, "{name}");
+            println!("PASS locked decoder exact standard bitfields fixture {name}");
+        }
+    }
+
+    fn generated(
+        w: u32,
+        h: u32,
+        bpp: u16,
+        top_down: bool,
+        word: impl Fn(u32, u32) -> u32,
+    ) -> Vec<u8> {
+        let row_bytes = w * u32::from(bpp / 8);
+        let stride = (row_bytes + 3) & !3;
+        let payload = stride * h;
+        let mut bytes = b"BM".to_vec();
+        bytes.extend((66 + payload).to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend(66_u32.to_le_bytes());
+        bytes.extend(40_u32.to_le_bytes());
+        bytes.extend(w.to_le_bytes());
+        let signed_height = if top_down {
+            -i32::try_from(h).unwrap()
+        } else {
+            i32::try_from(h).unwrap()
+        };
+        bytes.extend(signed_height.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(bpp.to_le_bytes());
+        bytes.extend(3_u32.to_le_bytes());
+        bytes.extend(payload.to_le_bytes());
+        bytes.extend([0; 16]);
+        for mask in if bpp == 16 {
+            [0x7c00_u32, 0x03e0, 0x001f]
+        } else {
+            [0x00ff0000_u32, 0x0000ff00, 0x000000ff]
+        } {
+            bytes.extend(mask.to_le_bytes());
+        }
+        for y in 0..h {
+            let row = if top_down { y } else { h - 1 - y };
+            for x in 0..w {
+                let raw = word(x, row);
+                if bpp == 16 {
+                    bytes.extend((raw as u16).to_le_bytes());
+                } else {
+                    bytes.extend(raw.to_le_bytes());
+                }
+            }
+            bytes.extend(&[0xa5, 0x5a][..(stride - row_bytes) as usize]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn bmp_rgb555_all_packed_words_both_orientations() {
+        let scale = |n: u32| ((n * 255 + 15) / 31) as u8;
+        for top_down in [false, true] {
+            let bytes = generated(256, 256, 16, top_down, |x, y| y * 256 + x);
+            let pixels = decoded(&bytes);
+            assert_eq!(pixels.dimensions(), (256, 256));
+            for (word, pixel) in pixels.pixels().enumerate() {
+                let n = word as u32;
+                assert_eq!(
+                    pixel.0,
+                    [scale((n >> 10) & 31), scale((n >> 5) & 31), scale(n & 31)],
+                    "RGB555 word {word:04x} top_down={top_down}"
+                );
+            }
+            println!("PASS locked decoder all 65536 RGB555 words top_down={top_down}");
+        }
+    }
+
+    #[test]
+    fn bmp_bgrx_every_channel_crossed_unused_byte_both_orientations() {
+        // Each selected channel covers all 256 values crossed with each
+        // possible unused high byte. The other two channels have independent
+        // nonzero values, so the oracle detects wrong order, X or alpha use.
+        for top_down in [false, true] {
+            for channel in 0..3usize {
+                let bytes = generated(256, 256, 32, top_down, |x, y| {
+                    let mut rgb = [0x57_u32, 0x9b, 0xd3];
+                    rgb[channel] = x;
+                    (y << 24) | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
+                });
+                let pixels = decoded(&bytes);
+                assert_eq!(pixels.dimensions(), (256, 256));
+                for (i, pixel) in pixels.pixels().enumerate() {
+                    let mut expected = [0x57_u8, 0x9b, 0xd3];
+                    expected[channel] = (i % 256) as u8;
+                    assert_eq!(
+                        pixel.0, expected,
+                        "BGRX channel {channel} word {i:04x} top_down={top_down}"
+                    );
+                }
+                println!(
+                    "PASS locked decoder BGRX each 65536 channel={channel}/unused-byte top_down={top_down}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bmp_standard_bitfields_exact_axis_and_near_byte_limit() {
+        for (bpp, w, h) in [
+            (16, MAX_DIM, 1_u32),
+            (16, 349, 999),
+            (32, MAX_DIM, 1),
+            (32, 174, 1005),
+        ] {
+            let bytes = generated(w, h, bpp, false, |_, _| {
+                if bpp == 16 { 0xfc00 } else { 0xbeff0000 }
+            });
+            let pixels = decoded(&bytes);
+            assert_eq!(pixels.dimensions(), (w, h));
+            assert!(pixels.pixels().all(|p| p.0 == [255, 0, 0]));
+            println!("PASS locked decoder exact standard bitfields bounds {bpp}bpp {w}x{h}");
         }
     }
 }

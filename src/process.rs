@@ -21,6 +21,9 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
+// Configuration advertises the canonical shell selected by the existing start path.
+pub(crate) const DEFAULT_SHELL: &str = platform::SHELL;
+
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_LINES: usize = 32768;
 const MAX_LINE: usize = 32 * 1024;

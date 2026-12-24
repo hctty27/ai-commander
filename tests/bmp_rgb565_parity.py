@@ -178,7 +178,9 @@ def malformed(valid):
         "mask-noncontiguous.bmp":pack565(rows,masks=(0xf400,0x07e0,0x001f)),
         "mask-too-wide.bmp":pack565(rows,masks=(0x1f800,0x07e0,0x001f)),
         "mask-zero.bmp":pack565(rows,masks=(0xf800,0x07e0,0)),
-        "unsupported-rgb555.bmp":pack565(rows,masks=(0x7c00,0x03e0,0x001f)),
+        # Valid RGB555 is covered by the grouped standard bitfields suite;
+        # retain malformed/truncated raster refusal at this prior boundary.
+        "malformed-rgb555-truncated.bmp":sized(pack565(rows,masks=(0x7c00,0x03e0,0x001f))[:-1]),
         "unsupported-bgr565.bmp":pack565(rows,masks=(0x001f,0x07e0,0xf800)),
         "unsupported-32-bit.bmp":pack565(rows,bpp=32),
         "unsupported-alpha.bmp":pack565(rows,extra=struct.pack("<I",0xf000)),
