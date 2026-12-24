@@ -516,31 +516,16 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('named DCR revoke works and leaves independent preexisting grant usable',req(issuer+'/revoke',form={'client_id':dynamic,'token':new_dyn})[0]==200 and mcp(new_dyn)[0]==401 and mcp(access)[0]==200)
         # Separate loopback backend port behind a transparent local TLS
         # forwarding fixture. No real Cloudflare or public interface used.
-        import select,socketserver
+        from tcp_forwarder import TLSForwarder, verify_half_close
+        verify_half_close()
+        check('transparent proxy forwards response after request half-close',True)
         named_proc.terminate();named_proc.wait(timeout=5)
         backend_port=port();backend_addr=f'127.0.0.1:{backend_port}'
         check('different backend port still denied without explicit local proxy flag',rejected(dynamic_env,addr=backend_addr,part=b'matching listener port'))
         check('invalid local proxy flag rejected before startup',rejected({**dynamic_env,'AIC_NAMED_LOOPBACK_PROXY':'0'},addr=backend_addr,part=b'invalid named loopback proxy'))
         proxy_env={**dynamic_env,'AIC_NAMED_LOOPBACK_PROXY':'1'}
         check('proxy opt-in never permits nonloopback listener',rejected(proxy_env,addr=f'0.0.0.0:{backend_port}',part=b'loopback listener'))
-        class Forwarder(socketserver.BaseRequestHandler):
-            def handle(self):
-                with self.server.mutex:self.server.accepted+=1
-                try:
-                    with socket.create_connection(('127.0.0.1',backend_port),timeout=5) as upstream:
-                        upstream.settimeout(20);self.request.settimeout(20)
-                        while True:
-                            readable,_,_=select.select([self.request,upstream],[],[],20)
-                            if not readable:return
-                            for source in readable:
-                                data=source.recv(65536)
-                                if not data:return
-                                (upstream if source is self.request else self.request).sendall(data)
-                except (OSError,ValueError):return
-        class TLSForwarder(socketserver.ThreadingTCPServer):
-            allow_reuse_address=True
-            daemon_threads=True
-        proxy=TLSForwarder(('127.0.0.1',named_port),Forwarder);proxy.accepted=0;proxy.mutex=threading.Lock()
+        proxy=TLSForwarder(('127.0.0.1',named_port),('127.0.0.1',backend_port))
         proxy_thread=threading.Thread(target=proxy.serve_forever,daemon=True);proxy_thread.start()
         try:
             named_proc=launch('server',[backend_addr,str(named_db)],proxy_env,'named HTTPS loopback candidate')
@@ -572,6 +557,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('named MCP authorization stays valid but revoked device cannot be used',mcp(access)[0]==200 and st==200 and b['result'].get('isError') is True)
         finally:
             proxy.shutdown();proxy.server_close()
+            if proxy.failures: print('Named proxy socket failure types:',proxy.failures,flush=True)
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)

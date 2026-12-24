@@ -9,6 +9,9 @@ use std::{
     io::{Cursor, Write},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+#[path = "excel_hyperlinks.rs"]
+mod hyperlinks;
+
 const MAX_CELLS: usize = 10000;
 
 fn cell(s: &str) -> Result<(u32, u32)> {
@@ -161,8 +164,7 @@ fn xml_text(s: &str) -> Result<String> {
     );
     Ok(escape_xml(s))
 }
-// ExcelJS object values are supported only for data that can be represented
-// locally without additional relationships, calculation or external resources.
+// Normal object formula values and styled runs, with no external evaluation.
 fn error_value(v: &Value) -> Result<&str> {
     let obj = v.as_object().context("invalid Excel error value")?;
     ensure!(obj.len() == 1, "unsupported Excel error properties");
@@ -367,6 +369,14 @@ fn new_cell(pos: (u32, u32), old: Option<&str>, v: &Value, calc_chain: bool) -> 
         }
         Value::Object(obj) if obj.contains_key("formula") => cached_formula(&mut a, v, calc_chain)?,
         Value::Object(obj) if obj.contains_key("richText") => rich_text(&mut a, v)?,
+        Value::Object(obj) if obj.contains_key("hyperlink") => {
+            let (text, _, _) = hyperlinks::hyperlink_value(v)?;
+            set_attr(&mut a, "t", "inlineStr".to_owned());
+            format!(
+                "<is><t xml:space=\"preserve\">{}</t></is>",
+                limited_cell_text(text)?
+            )
+        }
         Value::Object(obj) if obj.contains_key("error") => {
             set_attr(&mut a, "t", "e".to_owned());
             format!("<v>{}</v>", xml_text(error_value(v)?)?)
@@ -397,22 +407,6 @@ fn patch_sheet(
                     .any(|&(r, c)| r >= start.0 && r <= end.0 && c >= start.1 && c <= end.1),
             "editing merged cells may change other cells; refused"
         );
-    }
-    // Complex object support does not yet edit hyperlink relationships.
-    // Leave the existing primitive-value path unchanged.
-    if changes.values().any(Value::is_object) {
-        for link in slices(xml, Some(b"hyperlink"))? {
-            let attrs = attributes(link, "hyperlink")?;
-            let (start, end) = range(attr(&attrs, "ref").context("missing hyperlink reference")?)?;
-            let end = end.unwrap_or(start);
-            ensure!(
-                !whole
-                    && !changes
-                        .keys()
-                        .any(|&(r, c)| r >= start.0 && r <= end.0 && c >= start.1 && c <= end.1),
-                "complex edit of hyperlinked cells requires relationship editing; refused"
-            );
-        }
     }
     let mut rows: BTreeMap<u32, String> = BTreeMap::new();
     let mut bounds: Option<((u32, u32), (u32, u32))> = None;
@@ -782,7 +776,28 @@ fn edit_sheet(
     if !is_new && !whole && changes.is_empty() {
         return Ok(bytes.to_vec());
     }
+    let (updated, link_rels) =
+        hyperlinks::patch_hyperlinks(&mut archive, &names, &sheet_path, &updated, &changes, whole)?;
     replacements.insert(sheet_path.clone(), updated);
+    let mut new_members = Vec::new();
+    if is_new {
+        new_members.push(sheet_path.clone());
+    }
+    if let Some((path, xml)) = link_rels {
+        if !names.contains(&path) {
+            new_members.push(path.clone());
+            // The existing workbook normally has the rels default. Retain
+            // other content types and add it when a new related part needs it.
+            let types = match replacements.get("[Content_Types].xml") {
+                Some(s) => s.clone(),
+                None => read_xml(&mut archive, "[Content_Types].xml")?,
+            };
+            if let Some(types) = hyperlinks::ensure_rels_content_type(&types)? {
+                replacements.insert("[Content_Types].xml".into(), types);
+            }
+        }
+        replacements.insert(path, xml);
+    }
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     writer.set_raw_comment(archive.comment().to_vec().into_boxed_slice());
     for i in 0..archive.len() {
@@ -799,13 +814,13 @@ fn edit_sheet(
             writer.raw_copy_file(f)?;
         }
     }
-    if is_new {
+    for part in new_members {
         writer.start_file(
-            &sheet_path,
+            &part,
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
         )?;
-        writer.write_all(replacements[&sheet_path].as_bytes())?;
-        names.push(sheet_path.clone());
+        writer.write_all(replacements[&part].as_bytes())?;
+        names.push(part);
     }
     let result = writer.finish()?.into_inner();
     ensure!(

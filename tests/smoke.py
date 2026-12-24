@@ -816,6 +816,8 @@ Third page marker"""
 
     from complex_file_parity import run as complex_file_parity
     complex_file_parity(root, device, call, check)
+    from xlsx_hyperlink_parity import run as xlsx_hyperlink_parity
+    xlsx_hyperlink_parity(root, device, call, check)
 
     # Original ExcelJS-produced workbook and expected typed range edits.
     import xml.etree.ElementTree as ET
