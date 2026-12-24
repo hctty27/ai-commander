@@ -1,0 +1,50 @@
+name: Native Windows full-device runtime diagnostic
+on:
+  push:
+    branches:
+      - 'test/windows-full-device-diagnostic-20261224'
+permissions:
+  contents: read
+jobs:
+  native-device-build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Format new history files and record exact format-only delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p windows-device-evidence
+          git rev-parse HEAD > windows-device-evidence/commit.txt
+          rustc +1.91.1 -vV > windows-device-evidence/rustc.txt
+          rustfmt +1.91.1 --edition 2024 --config skip_children=true src/agent_state_windows.rs src/history.rs tests/windows_state_history_probe.rs
+          git diff -- src/agent_state_windows.rs src/history.rs tests/windows_state_history_probe.rs > windows-device-evidence/history-format.patch
+          git diff --exit-code -- Cargo.toml Cargo.lock
+      - name: Actual full native Windows agent build
+        shell: bash
+        run: |
+          set +e
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee windows-device-evidence/compiler.txt
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > windows-device-evidence/build-exit.txt
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Full native Windows agent compilation failed; compiler diagnostic is not Windows runtime support."
+          fi
+          exit "$status"
+      - name: Native agent binary identity
+        if: success()
+        shell: pwsh
+        run: |
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File windows-device-evidence/agent-hash.txt
+          Get-Item target/debug/agent.exe | Select-Object Name,Length | Format-List | Out-File windows-device-evidence/agent-size.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-native-device-diagnostic
+          path: windows-device-evidence/
+          if-no-files-found: error
