@@ -1,0 +1,41 @@
+name: Frozen original native Windows command oracle
+on:
+  push:
+    branches:
+      - experiment/terminal-windows-oracle-20261224
+    paths:
+      - 'tests/upstream_windows_command_decision_matrix.mjs'
+      - '.github/workflows/windows-command-oracle.yml'
+permissions:
+  contents: read
+jobs:
+  native-windows-reference:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: upstream-reference
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build exact upstream lockfile without install scripts
+        shell: cmd
+        working-directory: upstream-reference
+        run: |
+          npm.cmd ci --ignore-scripts --no-audit --no-fund
+          if errorlevel 1 exit /b 1
+          npx.cmd --no-install tsc
+      - name: Native CMD and PowerShell parser reference (never executes candidate commands)
+        shell: cmd
+        run: node tests/upstream_windows_command_decision_matrix.mjs upstream-reference windows-command-decisions.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-upstream-windows-command-decisions
+          path: windows-command-decisions.json
