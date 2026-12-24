@@ -1039,7 +1039,10 @@ mod tests {
             .iter()
             .map(|item| {
                 let annotation = doc.get_dictionary(item.as_reference().unwrap()).unwrap();
-                assert_eq!(annotation.get(b"Subtype").unwrap().as_name().unwrap(), b"Link");
+                assert_eq!(
+                    annotation.get(b"Subtype").unwrap().as_name().unwrap(),
+                    b"Link"
+                );
                 let action = annotation.get(b"A").unwrap().as_dict().unwrap();
                 assert_eq!(action.get(b"S").unwrap().as_name().unwrap(), b"URI");
                 let uri = String::from_utf8(action.get(b"URI").unwrap().as_str().unwrap().to_vec())
@@ -1065,9 +1068,21 @@ mod tests {
         let doc = Document::load_mem(&data).unwrap();
         assert_eq!(doc.get_pages().len(), 2);
         let first = annotations(&doc, 1);
-        assert_eq!(first.iter().filter(|(u, _)| u.ends_with("/first")).count(), 1);
-        assert_eq!(first.iter().filter(|(u, _)| u.starts_with("mailto:")).count(), 1);
-        let wrapped: Vec<_> = first.iter().filter(|(u, _)| u.ends_with("/wrapped")).collect();
+        assert_eq!(
+            first.iter().filter(|(u, _)| u.ends_with("/first")).count(),
+            1
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|(u, _)| u.starts_with("mailto:"))
+                .count(),
+            1
+        );
+        let wrapped: Vec<_> = first
+            .iter()
+            .filter(|(u, _)| u.ends_with("/wrapped"))
+            .collect();
         assert!(wrapped.len() >= 2);
         assert!(wrapped.windows(2).all(|w| w[0].1[1] > w[1].1[1]));
         for (_, a) in &first {
@@ -1115,7 +1130,11 @@ mod tests {
             assert!(text.contains(word));
         }
         assert!(!data.windows(b"/excluded".len()).any(|w| w == b"/excluded"));
-        assert!(!data.windows(b"file:///etc/example".len()).any(|w| w == b"file:///etc/example"));
+        assert!(
+            !data
+                .windows(b"file:///etc/example".len())
+                .any(|w| w == b"file:///etc/example")
+        );
     }
     #[test]
     fn geometry_and_priority() {
