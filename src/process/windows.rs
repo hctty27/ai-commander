@@ -716,3 +716,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod standard_module_probe;

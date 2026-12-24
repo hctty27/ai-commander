@@ -1,0 +1,89 @@
+name: Native truthful shell configuration and verified system modules
+on:
+  push:
+    branches: ['test/windows-trusted-module-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Verify formatting and exact existing Linux default
+        run: |
+          cargo +1.91.1 fmt
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib device_config::tests:: -- --nocapture
+  windows-config:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Actual native build, config unit and formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt
+          mkdir -p proof
+          cp src/process/windows.rs proof/windows.rs
+          cp src/process/windows/security.rs proof/security.rs
+          cp src/process/windows/standard_module_probe.rs proof/standard_module_probe.rs
+          git diff -- src/process/windows.rs src/process/windows/security.rs src/process/windows/standard_module_probe.rs > proof/rustfmt-diff.txt
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib device_config::tests:: -- --nocapture
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib process::windows::tests:: -- --nocapture
+      - name: Collect exact formatted source and native test executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json > cargo.json
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          $rows=Get-Content cargo.json | ForEach-Object {$_ | ConvertFrom-Json}
+          $tests=@($rows | Where-Object {$_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable})
+          if ($tests.Count -ne 1) {throw 'exact native lib test executable missing'}
+          "AIC_PROBE_EXE=$($tests[0].executable)" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Compile exact frozen upstream solely for native metadata reference
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Actual disposable standard-account original/native configuration and owned PowerShell
+        shell: powershell
+        run: |
+          & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe -Probe $env:AIC_PROBE_EXE | Tee-Object -FilePath proof/standard-account.log
+          if (-not $?) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trusted-module-native-evidence
+          path: proof/
+          if-no-files-found: warn
