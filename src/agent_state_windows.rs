@@ -1227,3 +1227,7 @@ pub use installation::{
     BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact,
     WindowsInstallPrefix,
 };
+
+#[cfg(test)]
+#[path = "agent_state_windows_setsecurity_probe.rs"]
+mod setsecurity_probe;

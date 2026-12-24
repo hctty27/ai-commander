@@ -1724,6 +1724,7 @@ mod tests {
         std::fs::write(root.0.join("empty"), []).unwrap();
         std::fs::write(root.0.join("exact"), b"12345678").unwrap();
         std::fs::write(root.0.join("oversized"), b"123456789").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("exact", root.0.join("link")).unwrap();
         let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
         assert!(
@@ -1736,6 +1737,7 @@ mod tests {
             b"12345678"
         );
         assert!(bounded_file(&dir, Path::new("oversized"), 8).is_err());
+        #[cfg(unix)]
         assert!(bounded_file(&dir, Path::new("link"), 8).is_err());
     }
     #[test]
