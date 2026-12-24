@@ -82,6 +82,15 @@ fn active(job:&OwnedHandle)->Result<u32> {
         "QueryInformationJobObject")?;
     Ok(info.ActiveProcesses)
 }
+fn wait_job_empty(job:&OwnedHandle,ms:u32)->Result<bool>{
+    let deadline=Instant::now()+Duration::from_millis(ms as u64);
+    loop{
+        if active(job)?==0{return Ok(true);}
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){return Ok(false);}
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
 fn wait(h:&OwnedHandle,ms:u32)->Result<bool> {
     match unsafe{WaitForSingleObject(raw(h),ms)} {
         WAIT_OBJECT_0=>Ok(true),WAIT_TIMEOUT=>Ok(false),
@@ -332,12 +341,27 @@ fn fixed_shell(root:&Path,exe:&Path,args:&str,marker:&str,strict_utf8:bool)->Res
     let mut c=Capture::default();
     expect(wait(&p.process,READY_MS as u32)?,"shell fixture process deadline")?;
     c.finish(&p)?;
-    expect(active(p.job.as_ref().unwrap())?==0,"shell fixture left live child")?;
-    expect(exit_code(&p.process)?==0,"shell fixture nonzero exit")?;
     let decoded=String::from_utf8_lossy(&c.raw[0]);
+    let code=exit_code(&p.process)?;
+    let job=p.job.as_ref().unwrap();
+    let initial=active(job)?;
+    println!("SHELL {:?}: root_exit={code} active_after_root_and_eof={initial} stdout_hex={} decoded={decoded:?} stderr_hex={}",
+             exe.file_name().unwrap(),hex(&c.raw[0]),hex(&c.raw[1]));
+    // A signaled root handle plus EOF does not imply the entire Job has
+    // drained. Give the owned helper/descendant processes a bounded grace
+    // period; if they remain, clean up only this Job and report that forced
+    // cleanup as an unexpected natural-exit result (not a pass).
+    let started=Instant::now();
+    if !wait_job_empty(job,CLEANUP_MS)? {
+        let remaining=active(job)?;
+        api(unsafe{TerminateJobObject(raw(job),0xA1C)},"TerminateJobObject lingering shell tree")?;
+        expect(wait_job_empty(job,CLEANUP_MS)?,"owned shell Job failed to drain after termination")?;
+        return Err(io::Error::other(format!("shell root exited but {remaining} Job processes remained after grace; forced owned-tree cleanup confirmed")).into());
+    }
+    println!("PASS shell Job naturally drained in {}ms after root/EOF",started.elapsed().as_millis());
+    expect(code==0,"shell fixture nonzero exit")?;
     expect(decoded.contains(marker),"shell fixture marker absent")?;
     if strict_utf8{expect(std::str::from_utf8(&c.raw[0]).is_ok() && decoded.contains("你好"),"UTF8 shell fixture failed")?;}
-    println!("SHELL {:?}: stdout_hex={} decoded={decoded:?} stderr_hex={}",exe.file_name().unwrap(),hex(&c.raw[0]),hex(&c.raw[1]));
     Ok(())
 }
 fn main()->Result<()>{

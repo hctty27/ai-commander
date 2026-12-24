@@ -16,6 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
+        id: original
         with:
           repository: wonderwhy-er/DesktopCommanderMCP
           ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
@@ -26,6 +27,7 @@ jobs:
             package.json
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: '22.12.0'
       - name: Build standalone Windows proof (no product binaries)
@@ -44,10 +46,12 @@ jobs:
           & 'tests/windows-owned-process/target/release/windows-owned-process-proof.exe' | Tee-Object -FilePath (Join-Path $out 'native.txt')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Actual frozen shell argument adapter and UTF-8 stream behavior
+        if: ${{ always() && steps.original.outcome == 'success' && steps.node.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $env:RUNNER_TEMP 'aic-win-proof'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
           $ref = git -C frozen-upstream rev-parse HEAD
           if ($ref -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'Unexpected original revision' }
           node --experimental-strip-types tests/windows-owned-process/upstream-shell.mjs frozen-upstream | Tee-Object -FilePath (Join-Path $out 'upstream.txt')
