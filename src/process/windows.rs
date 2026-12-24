@@ -533,7 +533,7 @@ mod tests {
         // only directories obtained from the Win32 system path APIs.
         let fake_win = temp.0.join("Windows");
         let fake_sys = fake_win.join("System32");
-        let fake_shell = fake_sys.join("WindowsPowerShell/v1.0");
+        let fake_shell = fake_sys.join("WindowsPowerShell").join("v1.0");
         std::fs::create_dir_all(&fake_shell).unwrap();
         let fake_exe = fake_shell.join("powershell.exe");
         std::fs::write(&fake_exe, b"synthetic fixture only").unwrap();
@@ -541,15 +541,57 @@ mod tests {
         let target = temp.0.join("Other");
         std::fs::create_dir(&target).unwrap();
         let junction = fake_shell.join("Modules");
-        let mklink = Command::new(sys.join("cmd.exe"))
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(mklink.status.success(), "synthetic junction creation failed");
+        // PowerShell's documented Junction provider avoids cmd.exe's
+        // special /C built-in quoting and forward-slash parsing.
+        let mut creation = Command::new(&exe);
+        creation
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:AIC_SYNTHETIC_JUNCTION -Target $env:AIC_SYNTHETIC_TARGET -ErrorAction Stop | Out-Null",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for entry in block.split(|unit| *unit == 0).filter(|s| !s.is_empty()) {
+            let value = String::from_utf16(entry).unwrap();
+            let (key, val) = value.split_once('=').unwrap();
+            creation.env(key, val);
+        }
+        creation
+            .env("AIC_SYNTHETIC_JUNCTION", &junction)
+            .env("AIC_SYNTHETIC_TARGET", &target);
+        let mut fixture = creation.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = fixture.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                fixture.kill().unwrap();
+                fixture.wait().unwrap();
+                panic!("bounded synthetic junction creation timed out");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "synthetic junction creation exit code {:?}",
+            status.code()
+        );
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            let metadata = std::fs::symlink_metadata(&junction).unwrap();
+            assert_ne!(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+            assert_eq!(junction.canonicalize().unwrap(), target.canonicalize().unwrap());
+        }
         let refused = security::trusted_modules(&fake_win, &fake_sys, &fake_exe).is_err();
         std::fs::remove_dir(&junction).unwrap();
+        assert!(!junction.exists() && target.is_dir());
         assert!(refused, "redirected module directory was accepted");
         println!("PASS native fixed module environment and synthetic reparse rejection");
     }

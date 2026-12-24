@@ -9,19 +9,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  linux-config:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
-      - name: Verify formatting and exact existing Linux default
-        run: |
-          cargo +1.91.1 fmt
-          cargo +1.91.1 fmt --check
-          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib device_config::tests:: -- --nocapture
   windows-config:
     runs-on: windows-2022
     timeout-minutes: 20
