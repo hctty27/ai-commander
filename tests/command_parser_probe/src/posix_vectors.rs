@@ -96,12 +96,33 @@ impl Collector{
                     value.text=piece_raw;value.dynamic=true;value.vanish=true;
                     if collect{self.parse_nested(text,at+1,Some(fixed.unwrap_or(at)));}
                 }
-                WordPiece::ParameterExpansion(_)=>{
-                    if collect&&piece_raw.contains("$("){self.unsupported.push("parameter-nested substitution".into());}
+                WordPiece::ParameterExpansion(expr)=>{
+                    if collect&&(piece_raw.contains("$(")||piece_raw.contains('`')){
+                        // Obtain the inner word from the typed parameter
+                        // expression, and verify it is the exact source suffix.
+                        // This handles default/assignment/alternate/error words;
+                        // other parameter expressions remain explicitly unsupported.
+                        let typed=serde_json::to_value(expr).ok();
+                        let nested=typed.as_ref().and_then(|v|v.as_object()).and_then(|m|m.values().next())
+                            .and_then(|v|["default_value","alternative_value","error_message"].iter().find_map(|k|v[*k].as_str()));
+                        if let Some(inner)=nested{
+                            if let Some(prefix)=piece_raw.strip_suffix('}').and_then(|s|s.strip_suffix(inner)){
+                                self.words(inner,at+size(prefix),fixed,false,true);
+                            }else{self.unsupported.push("parameter source span".into());}
+                        }else{self.unsupported.push("parameter-nested expression kind".into());}
+                    }
                     value.text=piece_raw;value.dynamic=true;value.vanish=true;
                 }
-                WordPiece::ArithmeticExpression(_)=>{
-                    if collect&&piece_raw.contains("$("){self.unsupported.push("arithmetic-nested substitution".into());}
+                WordPiece::ArithmeticExpression(expr)=>{
+                    if collect&&(expr.value.contains("$(")||expr.value.contains('`')){
+                        // The native word AST exposes the unexpanded arithmetic
+                        // expression's source. Parse its expansion pieces only.
+                        if let Some(inner)=piece_raw.strip_prefix("$((").and_then(|s|s.strip_suffix("))")){
+                            if inner==expr.value || inner.trim()==expr.value.trim(){
+                                self.words(inner,at+3,fixed,false,true);
+                            }else{self.unsupported.push("arithmetic source span".into());}
+                        }else{self.unsupported.push("arithmetic expression mode".into());}
+                    }
                     value.text=piece_raw;value.dynamic=true;
                 }
                 _=>{self.unsupported.push(format!("unimplemented word piece {:?}",p.piece));value.text=piece_raw;value.dynamic=true;}
@@ -147,10 +168,17 @@ impl Collector{
                     if let Some(parts)=simple["prefix"].as_array(){for part in parts{self.walk(part,source,base,fixed);}}
                     self.append_word(&mut words,&simple["word_or_name"],base,fixed);
                     let first_word_pos=words.first().map(|w|w.pos);
+                    // Bash declaration-command assignment arguments are
+                    // Assignment nodes in unbash, not command Word args.
+                    // Still parse their nested substitutions below.
+                    let declaration=words.first().and_then(|w|w.value.as_deref()).is_some_and(|w|["alias","declare","typeset","export","readonly","local"].contains(&w));
                     if let Some(parts)=simple["suffix"].as_array(){
                         for part in parts{
                             if let Some(w)=part.get("Word"){self.append_word(&mut words,w,base,fixed);}
-                            else if let Some(w)=part.get("AssignmentWord"){self.append_word(&mut words,&w[1],base,fixed);}
+                            else if let Some(w)=part.get("AssignmentWord"){
+                                if declaration{let mut ignored=vec![];self.append_word(&mut ignored,&w[1],base,fixed);}
+                                else{self.append_word(&mut words,&w[1],base,fixed);}
+                            }
                             else if let Some(sub)=part.get("ProcessSubstitution"){
                                 if let (Some(start),Some(end))=(local_start(&sub[1]),local_end(&sub[1])){
                                     let from=start.saturating_sub(1);let raw=span(source,from,end);
@@ -238,6 +266,7 @@ pub fn read(source:&str)->Result<(Value,Vec<String>),String>{
 fn raw_posix_structural_candidate(){
     let fixture:Value=serde_json::from_str(include_str!("../../fixtures/upstream_posix_raw_readings.json")).unwrap();
     let(mut compared,mut unsupported,mut mismatches,mut syntax)=(0,vec![],vec![],0);
+    let (mut expanded,mut known_first)=(0,0);
     for row in fixture["results"].as_array().unwrap(){
         let id=row["id"].as_str().unwrap();
         let expected=&row["reading"];
@@ -248,10 +277,22 @@ fn raw_posix_structural_candidate(){
             Ok((actual,_))=>{
                 compared+=1;
                 if actual!=*expected{mismatches.push(format!("{id}: actual={actual} expected={expected}"));}
+                else {
+                    let (direct,running)=crate::wrapper_options::expand_candidate_reader(&actual,row["shell"].as_str().unwrap());
+                    if direct!=row["direct"]||running!=row["running"]{mismatches.push(format!("{id}: candidate wrapper expansion differs"));}
+                    else {
+                        expanded+=1;
+                        if let Some(decision)=crate::wrapper_options::known_first_decision(&running,&row["blocked"],&row["reviewed"]){
+                            if decision!=row["decision"]{mismatches.push(format!("{id}: known first decision differs"));}
+                            else{known_first+=1;}
+                        }
+                    }
+                }
             }
         }
     }
     eprintln!("Raw POSIX AST reader: {compared} compared, {syntax} syntax error, {} unsupported, {} vector differences",unsupported.len(),mismatches.len());
+    eprintln!("Actual Rust AST -> own functions -> original-table expansion: {expanded} vectors; {known_first} direct-known decisions");
     for reason in &unsupported{eprintln!("UNSUPPORTED {reason}");}
     for mismatch in &mismatches{eprintln!("DIFFERENCE {mismatch}");}
     assert!(mismatches.is_empty(),"non-identical supported AST vectors");

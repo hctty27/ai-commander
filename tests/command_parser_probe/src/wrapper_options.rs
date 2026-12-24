@@ -497,3 +497,25 @@ fn original_known_rules_are_checked_before_any_nested_text(){
     assert_eq!(checked,108);
     assert_eq!(deferred,48);
 }
+
+pub(crate) fn expand_candidate_reader(reading:&Value,shell:&str)->(Value,Value){
+    let (_,tables)=table_data();
+    let functions=reading["functions"].as_array().unwrap();
+    let direct=reading["commands"].as_array().unwrap().iter().filter(|f|{
+        let Some(name)=f["words"][0].as_str() else{return true;};
+        if name.contains(['/', '\\']){return true;}
+        !functions.iter().any(|func|func["name"]==name&&
+            f["start"].as_u64().unwrap()>=func["end"].as_u64().unwrap())
+    }).cloned().collect::<Vec<_>>();
+    let running=running_many(direct.iter().map(Started::from_row).collect(),shell,&tables);
+    (json!(direct),json!(running))
+}
+pub(crate) fn known_first_decision(running:&Value,blocked:&Value,reviewed:&Value)->Option<Value>{
+    let blocked=strings(blocked);
+    let reviewed=strings(reviewed);
+    running.as_array()?.iter().filter(|f|f["nameAtRunTime"]==false).find_map(|f|{
+        let exe=normalized(f["name"].as_str()?);
+        blocked.iter().find(|r|!reviewed.contains(r)&&normalized(r)==exe)
+            .map(|r|json!({"verdict":"blocked","name":r,"detectedExecutable":exe,"reader":"posix"}))
+    })
+}
