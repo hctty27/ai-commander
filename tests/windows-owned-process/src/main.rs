@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Child},
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
 };
@@ -35,6 +35,7 @@ use windows_sys::Win32::{
         },
     },
 };
+mod bounded_pipe;
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error>>;
 const CLEANUP_MS:u32=2000;
 const READY_MS:u64=5000;
@@ -146,20 +147,22 @@ fn path_prefix(exe:&Path)->String{
     assert!(!s.contains('"'));format!("\"{s}\"")
 }
 struct OwnedProcess {
-    job:Option<OwnedHandle>,process:OwnedHandle,stdin:Option<File>,rx:Receiver<Event>,
+    job:Option<OwnedHandle>,process:OwnedHandle,stdin:Option<File>,overlapped:Option<OwnedHandle>,rx:Receiver<Event>,
 }
 enum Event { Data(usize,Vec<u8>),Eof(usize),Failure(String) }
-fn reader(h:OwnedHandle,stream:usize,tx:Sender<Event>){
+fn reader(h:OwnedHandle,stream:usize,tx:SyncSender<Event>){reader_inner(h,stream,tx,false)}
+fn reader_inner(h:OwnedHandle,stream:usize,tx:SyncSender<Event>,bulk:bool){
     thread::spawn(move||{
         let mut file=File::from(h);
         let mut total=0;
-        let mut bytes=[0u8;3]; // deliberately split multibyte UTF-8 sequences
+        let mut bytes=[0u8;4096]; // original fixture deliberately splits UTF-8
+        let count=if bulk{4096}else{3};
         loop{
-            match file.read(&mut bytes){
+            match file.read(&mut bytes[..count]){
                 Ok(0)=>{let _=tx.send(Event::Eof(stream));break;}
                 Ok(n)=>{
                     total+=n;
-                    if total>LIMIT{let _=tx.send(Event::Failure("output cap exceeded".into()));break;}
+                    if !bulk && total>LIMIT{let _=tx.send(Event::Failure("output cap exceeded".into()));break;}
                     if tx.send(Event::Data(stream,bytes[..n].to_vec())).is_err(){break;}
                 }
                 Err(e) if e.raw_os_error()==Some(109)=>{let _=tx.send(Event::Eof(stream));break;}
@@ -169,10 +172,12 @@ fn reader(h:OwnedHandle,stream:usize,tx:Sender<Event>){
     });
 }
 impl OwnedProcess{
-    fn spawn(exe:&Path,command_line:&str,root:&Path)->Result<Self>{
+    fn spawn(exe:&Path,command_line:&str,root:&Path)->Result<Self>{Self::spawn_inner(exe,command_line,root,None)}
+    fn spawn_inner(exe:&Path,command_line:&str,root:&Path,custom_stdin:Option<(OwnedHandle,OwnedHandle)>)->Result<Self>{
         // Public prototype is never exposed as a shell/command interface.
         let job=job()?;
-        let (stdin_rd,stdin_wr)=pipe()?;
+        let bulk=custom_stdin.is_some();
+        let (stdin_rd,stdin_wr)=match custom_stdin{Some(p)=>p,None=>pipe()?};
         let (stdout_rd,stdout_wr)=pipe()?;
         let (stderr_rd,stderr_wr)=pipe()?;
         parent_only(&stdin_wr)?;parent_only(&stdout_rd)?;parent_only(&stderr_rd)?;
@@ -209,9 +214,10 @@ impl OwnedProcess{
             return Err(io::Error::other("ResumeThread did not release exactly one suspension").into());
         }
         drop(primary);drop(attrs);drop(stdin_rd);drop(stdout_wr);drop(stderr_wr);
-        let (tx,rx)=mpsc::channel();
-        reader(stdout_rd,0,tx.clone());reader(stderr_rd,1,tx);
-        Ok(Self{job:Some(job),process,stdin:Some(File::from(stdin_wr)),rx})
+        let (tx,rx)=mpsc::sync_channel(32);
+        reader_inner(stdout_rd,0,tx.clone(),bulk);reader_inner(stderr_rd,1,tx,bulk);
+        let (stdin,overlapped)=if bulk{(None,Some(stdin_wr))}else{(Some(File::from(stdin_wr)),None)};
+        Ok(Self{job:Some(job),process,stdin,overlapped,rx})
     }
     fn send(&mut self,bytes:&[u8])->Result<()>{
         // The only fixture input is a tiny fixed line; no arbitrary input.
@@ -240,12 +246,18 @@ impl OwnedProcess{
     }
 }
 #[derive(Default)]
-struct Capture{raw:[Vec<u8>;2],eof:[bool;2]}
+struct Capture{raw:[Vec<u8>;2],eof:[bool;2],total:[usize;2]}
 impl Capture{
     fn pump(&mut self,p:&OwnedProcess,deadline:Instant)->Result<()>{
         let time=deadline.saturating_duration_since(Instant::now());
         match p.rx.recv_timeout(time)?{
-            Event::Data(stream,b)=>self.raw[stream].extend(b),
+            Event::Data(stream,b)=>{
+                self.total[stream]+=b.len();
+                let tail=&mut self.raw[stream];
+                let evict=(tail.len()+b.len()).saturating_sub(LIMIT);
+                if evict>0{tail.drain(..evict);}
+                tail.extend(b);
+            },
             Event::Eof(stream)=>self.eof[stream]=true,
             Event::Failure(e)=>return Err(io::Error::other(e).into()),
         }Ok(())
@@ -300,6 +312,7 @@ fn role(role:&str)->Result<()>{
         "--descendant"=>{
             println!("DESCENDANT_READY");thread::sleep(Duration::from_secs(20));Ok(())
         }
+        "--bulk-root"|"--bulk-descendant"=>bounded_pipe::bulk_role(role),
         "--sentinel"=>{thread::sleep(Duration::from_secs(60));Ok(())}
         _=>Err(io::Error::other("unsupported fixture role").into())
     }
@@ -310,7 +323,7 @@ fn fixture(root:&Path,exe:&Path,close_only:bool)->Result<()>{
     let command=format!("{} --fixture-child",path_prefix(exe));
     let mut p=OwnedProcess::spawn(exe,&command,root)?;
     drop(decoy_wr);
-    let (tx,rx)=mpsc::channel();reader(decoy_rd,0,tx);
+    let (tx,rx)=mpsc::sync_channel(32);reader(decoy_rd,0,tx);
     expect(matches!(rx.recv_timeout(Duration::from_millis(CLEANUP_MS as u64))?,Event::Eof(0)),
            "inheritable decoy pipe leaked into child")?;
     let mut c=Capture::default();
@@ -388,6 +401,9 @@ fn main()->Result<()>{
         "-Command \"$b=[Text.Encoding]::UTF8.GetBytes('AIC_PS_UTF8_你好'+[Environment]::NewLine); [Console]::OpenStandardOutput().Write($b,0,$b.Length)\"",
         "AIC_PS_UTF8_",true)?;
     expect(sentinel.0.try_wait()?.is_none(),"sentinel terminated during shell fixtures")?;
+    bounded_pipe::proof(&cleanup.0,&exe)?;
+    expect(sentinel.0.try_wait()?.is_none(),"sentinel terminated during bounded bulk disconnect")?;
+    println!("PASS sentinel untouched by bulk disconnect");
     println!("PASS native Windows owned process proof complete");
     Ok(())
 }
