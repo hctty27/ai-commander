@@ -997,8 +997,23 @@ async fn prepare_consent(
     let Some(query) = query else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let Some(p) = parameters(query.as_bytes()) else {
+    let Some(mut p) = parameters(query.as_bytes()) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    // ChatGPT supplies the optional OIDC ui_locales presentation hint.
+    // This relay does not localize consent yet: validate and discard the
+    // hint, without changing any security-relevant OAuth parameter.
+    let query = if let Some(locales) = p.remove("ui_locales") {
+        let nonempty_tags = locales.split(' ').all(|tag| !tag.is_empty());
+        let valid = locales.bytes().all(|b| b.is_ascii_alphanumeric() || b" -".contains(&b));
+        if locales.len() > 256 || !nonempty_tags || !valid {
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        }
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(p.iter())
+            .finish()
+    } else {
+        query
     };
     let challenge = getp(&p, "code_challenge");
     if !exactly(

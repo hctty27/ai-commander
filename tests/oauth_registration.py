@@ -102,6 +102,29 @@ with tempfile.TemporaryDirectory(prefix='aic-dcr-') as td:
             check('reject invalid registration '+name,register(**override)[0]==400)
         st,b,h=register(application_type='web',redirect_uris=[web_redirect])
         check('explicit exact HTTPS allowlisted callback accepted',st==201 and b['redirect_uris']==[web_redirect])
+        web_id=b['client_id']
+        # Match the observed ChatGPT DCR authorization shape. Discard only the
+        # optional locale hint, never weaken resource/client/redirect/PKCE.
+        p,v=params(web_id,web_redirect)
+        for label,changes in [
+            ('malformed locale',{'ui_locales':'en-US\n<script>'}),
+            ('oversized locale',{'ui_locales':'a'*257}),
+            ('unrecognized parameter',{'ui_locales':'zh-CN','request_uri':'https://evil.example.invalid/request'}),
+            ('wrong resource',{'ui_locales':'zh-CN','resource':resource+'/wrong'}),
+            ('wrong callback',{'ui_locales':'zh-CN','redirect_uri':'https://evil.example.invalid/cb'}),
+            ('plain PKCE',{'ui_locales':'zh-CN','code_challenge_method':'plain'}),
+        ]:
+            st,b,h=prepare({**p,**changes})
+            check('locale compatibility rejects '+label,st==400 and 'Location' not in h)
+        st,b,h=req(issuer+'/authorize?'+urllib.parse.urlencode({**p,'ui_locales':'zh-CN'})+'&ui_locales=en-US')
+        check('duplicate locale rejected before stripping',st==400 and 'Location' not in h)
+        st,b,h=prepare({**p,'ui_locales':'zh-CN en-US'})
+        check('ChatGPT-style locale hint reaches explicit consent',st==200 and b['requires_owner_consent'] and b['client_id']==web_id)
+        st,b,h=decide(b['consent_id'])
+        q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+        check('locale does not alter callback state or issuer',st in (302,303) and q['state']==[p['state']] and q['iss']==[issuer] and 'ui_locales' not in q)
+        st,b,h=exchange(web_id,web_redirect,q['code'][0],v)
+        check('locale-bearing DCR grant redeems with exact PKCE and audience',st==200 and inspect(b['access_token'])['aud']==resource and inspect(b['access_token'])['client_id']==web_id and mcp(b['access_token'])==200)
         p,v=params(a,b_redirect);st,b,h=prepare(p)
         check('registered client cannot request another client callback',st==400 and 'Location' not in h)
         p,v=params(a,a_alt);st,b,h=prepare(p,True);html=b['raw']
