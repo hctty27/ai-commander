@@ -13,7 +13,8 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod dates;
 #[path = "excel_hyperlinks.rs"]
 mod hyperlinks;
-pub(crate) use dates::{date_iso, date_values};
+pub(crate) use dates::date_iso;
+use dates::{DateScan, DateValues};
 
 const MAX_CELLS: usize = 10000;
 
@@ -1007,14 +1008,73 @@ pub(crate) struct SheetLayout {
     pub(crate) last: Position,
     pub(crate) merges: Vec<(Position, Position)>,
 }
+// The structural pass already decodes every cell's attributes and checks its
+// coordinate. Save only raw numeric-cell hints (without interpreting styles)
+// for a nonempty read to use later. The spans refer to one immutable, validated
+// worksheet String; no file or package is reopened while consuming them.
+struct NumericCell {
+    pos: Position,
+    style: Option<String>,
+    span: std::ops::Range<usize>,
+}
+
+pub(crate) struct DateSource<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    names: Vec<String>,
+    xml: String,
+    numeric: Vec<NumericCell>,
+}
+
+impl DateSource<'_> {
+    pub(crate) fn values(mut self) -> Result<DateValues> {
+        let mut scan = DateScan::new(&mut self.archive, &self.names)?;
+        if scan.has_styles() {
+            for c in self.numeric {
+                scan.capture(c.pos, c.style.as_deref(), &self.xml[c.span])?;
+            }
+        }
+        Ok(scan.into_values())
+    }
+}
+
 pub(crate) fn layout(bytes: &[u8], name: &str) -> Result<SheetLayout> {
+    Ok(layout_inner(bytes, name, false)?.0)
+}
+
+// Keep styles/epoch/date parsing after the layout and range checks. A request
+// for an empty page, or metadata/edit callers, never reads the date styles.
+pub(crate) fn layout_for_read<'a>(
+    bytes: &'a [u8],
+    name: &str,
+) -> Result<(SheetLayout, DateSource<'a>)> {
+    let (layout, source) = layout_inner(bytes, name, true)?;
+    Ok((
+        layout,
+        source.context("missing validated worksheet source")?,
+    ))
+}
+
+fn layout_inner<'a>(
+    bytes: &'a [u8],
+    name: &str,
+    index_for_read: bool,
+) -> Result<(SheetLayout, Option<DateSource<'a>>)> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    archive_parts(&mut archive)?;
-    let Some(path) = worksheet_path(&mut archive, name)? else {
-        return Ok(SheetLayout {
-            last: (0, 0),
-            merges: vec![],
-        });
+    let names = archive_parts(&mut archive)?;
+    let path = worksheet_path(&mut archive, name)?;
+    let Some(path) = path else {
+        return Ok((
+            SheetLayout {
+                last: (0, 0),
+                merges: vec![],
+            },
+            index_for_read.then(|| DateSource {
+                archive,
+                names,
+                xml: String::new(),
+                numeric: Vec::new(),
+            }),
+        ));
     };
     let xml = read_xml(&mut archive, &path)?;
     ensure!(
@@ -1027,6 +1087,7 @@ pub(crate) fn layout(bytes: &[u8], name: &str) -> Result<SheetLayout> {
     let mut max = (0, 0);
     let mut populated = HashSet::new();
     let mut seen = HashSet::new();
+    let mut numeric = Vec::new();
     for row in slices(body_inner(data[0])?, None)? {
         let a = attributes(row, "row")?;
         let r: u32 = attr(&a, "r").context("row reference required")?.parse()?;
@@ -1049,6 +1110,18 @@ pub(crate) fn layout(bytes: &[u8], name: &str) -> Result<SheetLayout> {
                 if matches!(tag, "f" | "is") || (tag == "v" && !body_inner(child)?.is_empty()) {
                     has_value = true;
                 }
+            }
+            if index_for_read && matches!(attr(&attrs, "t"), None | Some("n")) {
+                // attributes() already decoded the style. Move it rather than
+                // reparsing or cloning it; preserve even malformed raw hints
+                // for exactly the same later date validation.
+                let style = attrs.into_iter().find_map(|(k, v)| (k == "s").then_some(v));
+                let start = c.as_ptr() as usize - xml.as_ptr() as usize;
+                numeric.push(NumericCell {
+                    pos: p,
+                    style,
+                    span: start..start + c.len(),
+                });
             }
             if has_value {
                 populated.insert(p);
@@ -1077,7 +1150,15 @@ pub(crate) fn layout(bytes: &[u8], name: &str) -> Result<SheetLayout> {
         (last.0 as u64) * (last.1 as u64) <= 100000,
         "worksheet data extent exceeds preview cell limit"
     );
-    Ok(SheetLayout { last, merges })
+    Ok((
+        SheetLayout { last, merges },
+        index_for_read.then(|| DateSource {
+            archive,
+            names,
+            xml,
+            numeric,
+        }),
+    ))
 }
 fn last_data_row(bytes: &[u8], name: &str) -> Result<u32> {
     Ok(layout(bytes, name)?.last.0)

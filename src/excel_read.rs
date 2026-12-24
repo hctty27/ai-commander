@@ -1,6 +1,6 @@
 // Original DesktopCommanderMCP v0.3.9 ExcelJS read/pagination semantics.
 // XLSX/XLSM package inspection is bounded before calamine is used.
-use crate::excel_edit::{Position, date_iso, date_values, layout, workbook_sheets};
+use crate::excel_edit::{Position, date_iso, layout, layout_for_read, workbook_sheets};
 use anyhow::{Context, Result, bail, ensure};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use serde_json::{Value, json};
@@ -139,7 +139,7 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
     let mut total = 0u64;
     let mut first_row = 1u64;
     if !names.is_empty() {
-        let current = layout(bytes, &sheet)?;
+        let (current, dates) = layout_for_read(bytes, &sheet)?;
         let mut start = (1, 1);
         let mut end = (current.last.0.max(1), current.last.1.max(1));
         if let Some(spec) = cells.filter(|s| !s.is_empty()) {
@@ -177,7 +177,7 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
                 count <= MAX_CELLS,
                 "Excel read range exceeds preview cell limit; use pagination"
             );
-            let dates = date_values(bytes, &sheet)?;
+            let dates = dates.values()?;
             let mut book = open_workbook_auto_from_rs(Cursor::new(bytes))?;
             let data = book.worksheet_range(&sheet)?;
             let formula = book.worksheet_formula(&sheet)?;
