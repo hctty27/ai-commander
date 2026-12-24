@@ -1122,7 +1122,7 @@ fn collect_line_matches<'a>(
         if let Some(o) = stop(s) {
             return Err(o);
         }
-        if let Some(m) = regex.find(line) {
+        if let Some(m) = regex.find(line.strip_suffix('\n').unwrap_or(line)) {
             matches.push((n, m.as_str()));
             if matches.len() >= remaining {
                 break;
@@ -1297,7 +1297,11 @@ fn scan(
         if no_literal_match {
             continue;
         }
-        let lines = text.lines().collect::<Vec<_>>();
+        // ripgrep's default line terminator is LF, not CRLF. Keep
+        // borrowed raw lines for zero-width snippet fallback and strip
+        // only their LF in per-line matching. The literal fast path
+        // still sees exactly the same line start addresses.
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
         let regex = q.regex.as_ref().unwrap();
         let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
         let matches =
@@ -1322,9 +1326,17 @@ fn scan(
                     if found.is_empty() { lines[row] } else { found }
                 } else if matches.len() == remaining && row > matches.last().unwrap().0 {
                     regex
-                        .find(lines[row])
-                        .filter(|m| !m.as_str().is_empty())
-                        .map_or(lines[row].trim_matches(js_whitespace), |m| m.as_str())
+                        .find(lines[row].strip_suffix('\n').unwrap_or(lines[row]))
+                        .map_or_else(
+                            || lines[row].trim_matches(js_whitespace),
+                            |m| {
+                                if m.as_str().is_empty() {
+                                    lines[row]
+                                } else {
+                                    m.as_str()
+                                }
+                            },
+                        )
                 } else {
                     lines[row].trim_matches(js_whitespace)
                 };
@@ -1672,6 +1684,31 @@ mod tests {
         assert!(!q.literal_file_has_no_match("x\nneedle\ny"));
     }
     #[test]
+    fn lf_terminated_search_lines_preserve_cr_and_raw_empty_match() {
+        let text = "needle\r\nneedle\n\r\n\nneedle\r";
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        assert_eq!(lines, ["needle\r\n", "needle\n", "\r\n", "\n", "needle\r"]);
+        assert!("".split_inclusive('\n').next().is_none());
+        assert_eq!("\n".split_inclusive('\n').collect::<Vec<_>>(), ["\n"]);
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        for (pattern, expected) in [
+            ("^needle$", vec![(1, "needle")]),
+            (r"^needle\r$", vec![(0, "needle\r"), (4, "needle\r")]),
+            ("^$", vec![(3, "")]),
+            ("$", vec![(0, ""), (1, ""), (2, ""), (3, ""), (4, "")]),
+        ] {
+            let re = Regex::new(pattern).unwrap();
+            let matches = collect_line_matches(text, &lines, &re, false, 100, &s).unwrap();
+            assert_eq!(matches, expected);
+        }
+        let re = Regex::new("needle").unwrap();
+        assert_eq!(
+            collect_line_matches(text, &lines, &re, true, 100, &s).unwrap(),
+            collect_line_matches(text, &lines, &re, false, 100, &s).unwrap()
+        );
+    }
+    #[test]
     fn sparse_literal_matches_equal_line_scans() {
         let mut fixtures = vec![
             String::from(""),
@@ -1707,7 +1744,7 @@ mod tests {
                     assert!(q.single_line_literal);
                     let regex = q.regex.as_ref().unwrap();
                     for text in &fixtures {
-                        let lines = text.lines().collect::<Vec<_>>();
+                        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
                         assert_eq!(
                             collect_line_matches(text, &lines, regex, true, limit, &s).unwrap(),
                             collect_line_matches(text, &lines, regex, false, limit, &s).unwrap(),
@@ -1734,7 +1771,7 @@ mod tests {
         }
         s.cancel.store(true, Ordering::Release);
         let text = "needle";
-        let lines = text.lines().collect::<Vec<_>>();
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
         assert_eq!(
             collect_line_matches(text, &lines, q.regex.as_ref().unwrap(), true, 5, &s),
             Err("stopped")
