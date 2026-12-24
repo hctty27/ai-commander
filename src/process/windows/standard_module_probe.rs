@@ -27,7 +27,7 @@ fn native_standard_account_effective_module_path_observation() {
             .to_ascii_lowercase()
     }
 
-    let effective = |fixed: bool| -> BTreeSet<String> {
+    let effective = |fixed: bool| -> Vec<String> {
         let mut command = Command::new(&exe);
         command
             .args([
@@ -77,18 +77,27 @@ fn native_standard_account_effective_module_path_observation() {
             .collect()
     };
 
-    let baseline = effective(false);
-    let candidate = effective(true);
+    let baseline_order = effective(false);
+    let candidate_order = effective(true);
+    let baseline: BTreeSet<_> = baseline_order.iter().cloned().collect();
+    let candidate: BTreeSet<_> = candidate_order.iter().cloned().collect();
     let exact = normalized(modules.to_str().unwrap());
     let allowed = normalized(root.to_str().unwrap()) + "\\";
     let outside = |path: &str| path != exact && !path.starts_with(&allowed);
-    assert!(candidate.contains(&exact), "system module path absent");
+    assert!(baseline.contains(&exact) && candidate.contains(&exact), "system module path absent");
+    let baseline_builtin = baseline_order.iter().position(|p| p == &exact).unwrap();
+    let fixed_builtin = candidate_order.iter().position(|p| p == &exact).unwrap();
+    let new_shadow = candidate_order[..fixed_builtin]
+        .iter()
+        .filter(|p| outside(p) && !baseline_order[..baseline_builtin].contains(p))
+        .count();
+    assert_eq!(new_shadow, 0, "new outside search precedence before builtin modules");
     let new_outside = candidate
         .difference(&baseline)
         .filter(|p| outside(p))
         .count();
     println!(
-        "OBS effective module path counts: baseline={}, fixed={}, baseline_nonbuiltin_outside_root={}, fixed_nonbuiltin_outside_root={}, new_outside={new_outside}",
+        "OBS effective module path counts: baseline={}, fixed={}, baseline_nonbuiltin_outside_root={}, fixed_nonbuiltin_outside_root={}, new_outside={new_outside}, new_shadow={new_shadow}",
         baseline.len(),
         candidate.len(),
         baseline.iter().filter(|p| outside(p)).count(),
