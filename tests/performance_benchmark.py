@@ -21,7 +21,8 @@ CLOCK=time.perf_counter_ns
 CMD="printf 'AIC_BENCH_OK\\n'"
 TOKEN="AIC_BENCH_NEEDLE_9271"
 READ_COUNT=120
-SEARCH_COUNT=24
+SEARCH_COUNT=12
+SEARCH_CAPACITY_PROBES=6
 TERMINAL_COUNT=30
 FILE_COUNT=2000
 PROTOCOL="2025-11-25"
@@ -332,7 +333,7 @@ def metadata():
         "node":subprocess.check_output(["node","--version"],text=True).strip(),
         "ripgrep":subprocess.check_output(["rg","--version"],text=True).splitlines()[0],
         "rust_target":"x86_64-unknown-linux-musl release", "fixture_files":FILE_COUNT,
-        "rounds":3,"cache":"warm filesystem; no networking other than isolated loopback",
+        "rounds":3,"search_latency_samples_per_launch":SEARCH_COUNT,"search_capacity_probes":SEARCH_CAPACITY_PROBES,"cache":"warm filesystem; no networking other than isolated loopback",
         "polling_ms":3,"deferred_polling_ms":10}
 
 def main():
@@ -363,6 +364,7 @@ def main():
         orders=[MODES,tuple(reversed(MODES)),MODES[2:]+MODES[:2]]
         for round_no,order in enumerate(orders,1):
             for mode in order:
+                print(f"START {mode} round={round_no}",flush=True)
                 home=base/f"{round_no}-{mode}"
                 if mode=="rust_loopback_mcp":
                     t=Loopback(fixture[0].parent,args.bin_dir,home)
@@ -373,7 +375,8 @@ def main():
                     cases["read_32_lines"][0]()
                     first_read_ns=CLOCK()-t.clock
                     entry=results["targets"].setdefault(mode,{"ready_ns":[],"first_read_ns":[],
-                        "settled_rss_kib":[],"after_work_rss_kib":[],"operations":{},"direct_service_read_ns":[]})
+                        "settled_rss_kib":[],"after_work_rss_kib":[],"operations":{},"direct_service_read_ns":[],
+                        "search_capacity":[]})
                     entry["ready_ns"].append(t.ready_ns)
                     entry["first_read_ns"].append(first_read_ns)
                     if mode=="rust_loopback_mcp":
@@ -393,6 +396,27 @@ def main():
                                 entry["direct_service_read_ns"].append(t.last_service_ns)
                     time.sleep(.1)
                     entry["after_work_rss_kib"].append(group_rss(t.pids))
+                    # The first full stress run hit the Rust 32-retained-session
+                    # cap. Compare latency within the shared supported bound,
+                    # then measure sustained acceptance separately. Explicit
+                    # refusals are counted, not retried or called successful.
+                    completed=2*(3+SEARCH_COUNT)
+                    accepted=0
+                    refused=None
+                    for _ in range(SEARCH_CAPACITY_PROBES):
+                        try:
+                            cases["exact_filename_2000"][0]()
+                            accepted+=1
+                        except RuntimeError as e:
+                            if str(e) != "tool error: search session limit reached":
+                                raise
+                            refused=str(e)
+                            break
+                    cap={"completed_searches":completed+accepted,
+                        "probe_accepted":accepted,"probe_attempted":accepted+int(refused is not None),
+                        "refusal":refused}
+                    entry["search_capacity"].append(cap)
+                    print(f"CAPACITY {mode} round={round_no} {json.dumps(cap)}",flush=True)
                     print(f"PASS {mode} round={round_no}",flush=True)
                 finally:
                     t.close()
@@ -405,7 +429,7 @@ def main():
         out={"ready":percentiles(entry["ready_ns"]),"first_read":percentiles(entry["first_read_ns"]),
             "settled_tree_rss_mib":round(statistics.median(entry["settled_rss_kib"])/1024,2),
             "after_work_tree_rss_mib":round(statistics.median(entry["after_work_rss_kib"])/1024,2),
-            "operations":metrics}
+            "operations":metrics,"search_capacity":entry["search_capacity"]}
         if entry["direct_service_read_ns"]:
             out["read_service_only"]=percentiles(entry["direct_service_read_ns"])
         if entry.get("server_ready_ns"):out["server_ready"]=percentiles(entry["server_ready_ns"])
@@ -414,14 +438,16 @@ def main():
     (args.output/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
     print("BENCHMARK SUMMARY "+json.dumps(summary,separators=(",",":")),flush=True)
     rows=["# Synthetic same-machine device benchmark","","No external vendor network. Direct and local transport paths are distinct.","",
-        "| Target | Start→read p50 ms | Settled RSS MiB | Small read p50/p95 ms | Exact search p50/p95 ms | Content search p50/p95 ms | Terminal p50/p95 ms |",
-        "|---|---:|---:|---:|---:|---:|---:|"]
+        "| Target | Start→read p50 ms | Settled RSS MiB | Small read p50/p95 ms | Exact search p50/p95 ms | Content search p50/p95 ms | Terminal p50/p95 ms | Sustained searches accepted |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for mode in MODES:
         r=summary["targets"][mode]
         cells=[mode,str(r["first_read"]["p50_ms"]),str(r["settled_tree_rss_mib"])]
         cells += [f"{r['operations'][n]['p50_ms']}/{r['operations'][n]['p95_ms']}" for n in
                 ["read_32_lines","exact_filename_2000","content_search_2000","terminal_start_output"]]
+        cells.append("/".join(str(x["completed_searches"])+("" if x["refusal"] else "+") for x in r["search_capacity"]))
         rows.append("| "+" | ".join(cells)+" |")
+    rows += ["","Sustained counts include warmup/latency searches, then up to six additional verified searches. A + means no refusal reached. Refusals are separate from successful-latency samples."]
     (args.output/"summary.md").write_text("\n".join(rows)+"\n")
 
 if __name__=="__main__":

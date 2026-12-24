@@ -1,7 +1,7 @@
 name: Device performance baseline (synthetic)
 on:
   push:
-    branches: [ 'bench/**' ]
+    branches: [ 'bench/**', 'perf/search-session-admission-*' ]
   workflow_dispatch:
 permissions:
   contents: read
