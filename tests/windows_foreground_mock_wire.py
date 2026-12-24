@@ -1,11 +1,13 @@
 """STRICTLY TEST MOCK of device wire protocol over loopback TLS.
 Does not import or implement the real relay. Never use outside synthetic CI.
 """
+import argparse
 import base64
 import hashlib
 import http.server
 import json
 import pathlib
+import ntpath
 import secrets
 import ssl
 import struct
@@ -16,8 +18,17 @@ import uuid
 
 from tls_fixture import ca, leaf
 
-root = pathlib.Path(sys.argv[1])
-hold = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else None
+parser = argparse.ArgumentParser()
+parser.add_argument("root", type=pathlib.Path)
+parser.add_argument("hold", type=pathlib.Path, nargs="?")
+parser.add_argument("--shared-formula-fixture", type=pathlib.Path)
+arguments = parser.parse_args()
+root = arguments.root
+hold = arguments.hold
+shared_fixture = (
+    json.loads(arguments.shared_formula_fixture.read_text(encoding="utf-8"))
+    if arguments.shared_formula_fixture else None
+)
 root.mkdir(parents=True, exist_ok=True)
 trusted, ca_key = ca(root, "foreground-synthetic-ca")
 cert, key = leaf(root, trusted, ca_key, "foreground-synthetic-leaf")
@@ -25,7 +36,7 @@ token = secrets.token_urlsafe(32)
 device_id = str(uuid.uuid4())
 device_code = secrets.token_urlsafe(32)
 expected_challenge = None
-stats = {"start": 0, "poll": 0, "ws": 0, "read": 0, "escape": 0, "usage": 0, "shutdown": 0, "revoke": 0, "errors": 0, "metadata": 0}
+stats = {"start": 0, "poll": 0, "ws": 0, "read": 0, "escape": 0, "usage": 0, "shutdown": 0, "revoke": 0, "errors": 0, "metadata": 0, "shared_formulas": 0, "shared_formula_invalid": 0}
 guard = threading.Lock()
 
 def count(key):
@@ -164,6 +175,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             require(f"size: {len(b'SYNTHETIC WINDOWS FOREGROUND')}" in info and "isDirectory: false" in info and "isFile: true" in info, "actual regular file size remains exact")
             count("metadata")
             print("PASS native regular file metadata: actual byte length and file type", flush=True)
+            if shared_fixture is not None:
+                # Real native foreground agent reads exactly the same
+                # synthetic OOXML bytes under both supported suffixes.
+                for name in ("shared-fixture.xlsx", "shared-fixture.xlsm", "unicode-shared.xlsx"):
+                    for i, (args, expected) in enumerate(zip(shared_fixture["cases"], shared_fixture["original"])):
+                        response = self.job_call("read_file", {"path": name, **args})
+                        require(not response.get("isError"), "native shared formula read")
+                        text = response["content"][0]["text"]
+                        actual_path = text.split(" from ", 1)[1].split("]", 1)[0]
+                        require(ntpath.basename(actual_path) == name, "native shared formula filename")
+                        require(text.replace(actual_path, "<FILE>", 1) == expected,
+                                "native shared formula cache/response " + name + " case " + str(i))
+                        count("shared_formulas")
+                        print("PASS native shared formula original exact " + name + " case " + str(i), flush=True)
+                invalid = self.job_call("read_file", {"path":"invalid-shared.xlsx","sheet":"Shared Rect","range":"B2:D4"})
+                require(invalid.get("isError") is True and "shared formula" in invalid["content"][0]["text"],
+                        "native shared formula invalid membership refusal")
+                count("shared_formula_invalid")
+                print("PASS native shared formula invalid membership refusal", flush=True)
             result = self.job_call("get_usage_stats", {})
             data = json.loads(result["content"][0]["text"])
             require(data["byTool"]["read_file"]["total"] >= 2, "actual history usage")

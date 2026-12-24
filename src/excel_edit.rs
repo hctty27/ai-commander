@@ -1009,13 +1009,98 @@ pub(crate) struct SheetLayout {
     pub(crate) merges: Vec<(Position, Position)>,
 }
 // The structural pass already decodes every cell's attributes and checks its
-// coordinate. Save only raw numeric-cell hints (without interpreting styles)
-// for a nonempty read to use later. The spans refer to one immutable, validated
-// worksheet String; no file or package is reopened while consuming them.
+// coordinate. Save raw numeric-cell and formula hints for a nonempty read.
+// The spans refer to one immutable, validated worksheet String; no file or
+// package is reopened while consuming them.
 struct NumericCell {
     pos: Position,
     style: Option<String>,
     span: std::ops::Range<usize>,
+}
+
+// For reads only, formula *presence* determines how ExcelJS exposes a cached
+// value. Expanding shared formula text is unnecessary. Calamine 0.30.1
+// expands rectangular shared ranges only in the first column, and allocates
+// by shared index / declared reference rather than by real fixture cells.
+struct FormulaHint {
+    pos: Position,
+    span: std::ops::Range<usize>,
+}
+
+fn formula_text_present(fragment: &str) -> Result<bool> {
+    // The worksheet has already passed full XML validation, including entity
+    // checks. Like calamine's ordinary formula reader, count only text (and
+    // its character/entity references), not comments or CDATA.
+    let mut reader = Reader::from_str(body_inner(fragment)?);
+    let mut present = false;
+    loop {
+        match reader.read_event()? {
+            Event::Text(t) => present |= !t.is_empty(),
+            Event::GeneralRef(_) => present = true,
+            Event::Start(_) | Event::Empty(_) | Event::End(_) => {
+                bail!("invalid Excel formula content")
+            }
+            Event::Eof => return Ok(present),
+            _ => {}
+        }
+    }
+}
+
+fn formula_positions(xml: &str, hints: Vec<FormulaHint>) -> Result<HashSet<Position>> {
+    let mut present = HashSet::new();
+    let mut seen = HashSet::new();
+    // Shared IDs are keys, not indices into an allocating vector. No group
+    // area is expanded into per-cell formulas or evaluated.
+    let mut masters = BTreeMap::<u32, (Position, Position)>::new();
+    let mut followers = Vec::<(u32, Position)>::new();
+    for hint in hints {
+        ensure!(seen.insert(hint.pos), "duplicate Excel cell formula");
+        let fragment = &xml[hint.span];
+        let attrs = attributes(fragment, "f")?;
+        let has_text = formula_text_present(fragment)?;
+        if attr(&attrs, "t") != Some("shared") {
+            if has_text {
+                present.insert(hint.pos);
+            }
+            continue;
+        }
+        let id = attr(&attrs, "si")
+            .context("missing Excel shared formula index")?
+            .parse::<u32>()
+            .context("invalid Excel shared formula index")?;
+        if let Some(reference) = attr(&attrs, "ref") {
+            let (lo, end) = range(reference)?;
+            let hi = end.unwrap_or(lo);
+            ensure!(
+                has_text && hint.pos == lo && cell(reference.split(':').next().unwrap())? == lo,
+                "invalid Excel shared formula master/reference"
+            );
+            // Retain the worksheet's 100,000-cell absolute extent bound for
+            // logical shared references, even if only a few cells are present.
+            ensure!(
+                u64::from(hi.0) * u64::from(hi.1) <= 100000,
+                "Excel shared formula reference exceeds preview cell limit"
+            );
+            ensure!(
+                masters.insert(id, (lo, hi)).is_none(),
+                "duplicate Excel shared formula master"
+            );
+        } else {
+            ensure!(!has_text, "unexpected Excel shared formula follower text");
+            followers.push((id, hint.pos));
+        }
+        present.insert(hint.pos);
+    }
+    for (id, pos) in followers {
+        let &(lo, hi) = masters
+            .get(&id)
+            .context("Excel shared formula follower has no master")?;
+        ensure!(
+            pos != lo && pos.0 >= lo.0 && pos.0 <= hi.0 && pos.1 >= lo.1 && pos.1 <= hi.1,
+            "Excel shared formula follower outside master reference"
+        );
+    }
+    Ok(present)
 }
 
 pub(crate) struct DateSource<'a> {
@@ -1023,17 +1108,19 @@ pub(crate) struct DateSource<'a> {
     names: Vec<String>,
     xml: String,
     numeric: Vec<NumericCell>,
+    formulas: Vec<FormulaHint>,
 }
 
 impl DateSource<'_> {
-    pub(crate) fn values(mut self) -> Result<DateValues> {
+    pub(crate) fn values(mut self) -> Result<(DateValues, HashSet<Position>)> {
+        let formulas = formula_positions(&self.xml, self.formulas)?;
         let mut scan = DateScan::new(&mut self.archive, &self.names)?;
         if scan.has_styles() {
             for c in self.numeric {
                 scan.capture(c.pos, c.style.as_deref(), &self.xml[c.span])?;
             }
         }
-        Ok(scan.into_values())
+        Ok((scan.into_values(), formulas))
     }
 }
 
@@ -1073,6 +1160,7 @@ fn layout_inner<'a>(
                 names,
                 xml: String::new(),
                 numeric: Vec::new(),
+                formulas: Vec::new(),
             }),
         ));
     };
@@ -1088,6 +1176,7 @@ fn layout_inner<'a>(
     let mut populated = HashSet::new();
     let mut seen = HashSet::new();
     let mut numeric = Vec::new();
+    let mut formulas = Vec::new();
     for row in slices(body_inner(data[0])?, None)? {
         let a = attributes(row, "row")?;
         let r: u32 = attr(&a, "r").context("row reference required")?.parse()?;
@@ -1109,6 +1198,13 @@ fn layout_inner<'a>(
                     .unwrap_or("");
                 if matches!(tag, "f" | "is") || (tag == "v" && !body_inner(child)?.is_empty()) {
                     has_value = true;
+                }
+                if index_for_read && tag == "f" {
+                    let start = child.as_ptr() as usize - xml.as_ptr() as usize;
+                    formulas.push(FormulaHint {
+                        pos: p,
+                        span: start..start + child.len(),
+                    });
                 }
             }
             if index_for_read && matches!(attr(&attrs, "t"), None | Some("n")) {
@@ -1157,6 +1253,7 @@ fn layout_inner<'a>(
             names,
             xml,
             numeric,
+            formulas,
         }),
     ))
 }

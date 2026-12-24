@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Agent)
+param([Parameter(Mandatory=$true)][string]$Agent, [string]$SharedFormulaFixture = '')
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
 $agentPath = (Resolve-Path -LiteralPath $Agent).Path
@@ -72,7 +72,23 @@ try {
     [IO.File]::WriteAllText((Join-Path $fixture 'outside.txt'),"OUTSIDE SENTINEL")
     $python = (Get-Command python).Source
     $mockScript = (Resolve-Path -LiteralPath 'tests/windows_foreground_mock_wire.py').Path
-    $mock = Start-Process -FilePath $python -ArgumentList @(('"{0}"' -f $mockScript), ('"{0}"' -f $mockDir)) -PassThru -RedirectStandardOutput (Join-Path $mockDir 'server.out') -RedirectStandardError (Join-Path $mockDir 'server.err')
+    $mockArgs = @(('"{0}"' -f $mockScript), ('"{0}"' -f $mockDir))
+    $sharedHashes = @{}
+    $expectedShared = 0
+    if ($SharedFormulaFixture) {
+        $sharedPath = (Resolve-Path -LiteralPath $SharedFormulaFixture).Path
+        $shared = Get-Content -LiteralPath $sharedPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $seed = (Resolve-Path -LiteralPath 'tests/excel_shared_formula_parity.py').Path
+        & $python $seed seed-windows (Join-Path $fixture 'Allowed') $sharedPath
+        if ($LASTEXITCODE -ne 0) { throw 'synthetic shared formula fixture seed failed' }
+        foreach ($name in @('shared-fixture.xlsx','shared-fixture.xlsm','unicode-shared.xlsx','invalid-shared.xlsx')) {
+            $path = Join-Path (Join-Path $fixture 'Allowed') $name
+            $sharedHashes[$path] = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+        }
+        $expectedShared = 2 * 3 * $shared.cases.Count # both extensions and Unicode workbook, both WSS connections
+        $mockArgs += @('--shared-formula-fixture',('"{0}"' -f $sharedPath))
+    }
+    $mock = Start-Process -FilePath $python -ArgumentList $mockArgs -PassThru -RedirectStandardOutput (Join-Path $mockDir 'server.out') -RedirectStandardError (Join-Path $mockDir 'server.err')
     $readyPath = Join-Path $mockDir 'ready.json'
     for ($i=0; $i -lt 100 -and -not (Test-Path -LiteralPath $readyPath); $i++) {
         if ($mock.HasExited) { throw 'loopback mock failed before ready' }
@@ -193,6 +209,13 @@ exit 0
     if ($null -eq $standard.ExitCode -or $standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
     $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
     Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.read -eq 2 -and $counts.escape -eq 2 -and $counts.usage -eq 2 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0 -and $counts.metadata -eq 4) 'loopback MOCK TLS wire counts: one pair, two ready/read/escape/history/shutdown, two revoke receipts, four metadata checks, no errors'
+    if ($SharedFormulaFixture) {
+        Assert ($counts.shared_formulas -eq $expectedShared -and $counts.shared_formula_invalid -eq 2) 'actual standard-account native XLSX/XLSM shared formula reads exactly match original and invalid ref refused, both connections'
+        Get-Content -LiteralPath (Join-Path $mockDir 'server.out') | Where-Object { $_ -like 'PASS native shared formula*' } | Write-Output
+        foreach ($path in $sharedHashes.Keys) {
+            Assert ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -eq $sharedHashes[$path]) 'native XLSX/XLSM read leaves fixture bytes unchanged'
+        }
+    }
     Write-Output 'This was a synthetic mock-wire lifecycle, not the real Linux relay or real service registration.'
 } catch {
     $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'

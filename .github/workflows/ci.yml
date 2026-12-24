@@ -83,6 +83,7 @@ jobs:
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate
+            python3 tests/excel_shared_formula_parity.py candidate
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &
@@ -224,12 +225,13 @@ jobs:
           cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee foreground-evidence/compiler.txt
           cargo +1.91.1 test --locked --no-default-features --features device-runtime --test windows_state_runtime_probe --test windows_state_history_probe --color never -- --nocapture 2>&1 | tee foreground-evidence/state-regression.txt
       - name: Actual standard account foreground CLI and localhost mock TLS wire
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File foreground-evidence/agent-hash.txt
           Get-Item target/debug/agent.exe | Select-Object Name,Length | Format-List | Out-File foreground-evidence/agent-size.txt
-          & tests/windows_foreground_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/foreground-transcript.txt
+          & tests/windows_foreground_standard_account.ps1 -Agent target/debug/agent.exe -SharedFormulaFixture tests/excel_shared_formula_fixture.json | Tee-Object -FilePath foreground-evidence/foreground-transcript.txt
+          if (-not $?) { exit 1 }
       - uses: actions/checkout@v4
         with:
           repository: wonderwhy-er/DesktopCommanderMCP
@@ -248,6 +250,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & .\node_modules\.bin\tsc.cmd
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Actual standard account frozen original and native absolute DOS path differential
+        shell: powershell
+        run: |
+          & tests/windows_absolute_path_standard_account.ps1 -Agent target/debug/agent.exe -Candidate | Tee-Object -FilePath foreground-evidence/absolute-path-native.log
+          if (-not $?) { exit 1 }
       - name: Build exact native ACL guard test executable using current Rust build
         shell: pwsh
         run: |
@@ -257,6 +264,10 @@ jobs:
           $exe = @($records | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib' } | ForEach-Object { $_.executable })
           if ($exe.Count -ne 1) { throw 'exact native test executable not found' }
           Copy-Item -LiteralPath $exe[0] -Destination (Join-Path $env:RUNNER_TEMP 'aic-text-acl-probe.exe')
+          $lexical = & (Join-Path $env:RUNNER_TEMP 'aic-text-acl-probe.exe') tools::tests::ordinary_dos_absolute_translation_is_strictly_lexical --exact --nocapture
+          $code = $LASTEXITCODE
+          $lexical | Tee-Object -FilePath foreground-evidence/absolute-path-lexical.txt
+          if ($code -ne 0 -or ($lexical -join "`n") -notmatch 'test result: ok\. 1 passed') { throw 'exact native DOS lexical test did not pass' }
       - name: Actual native product guard race and no-clobber standard account
         shell: powershell
         run: |
