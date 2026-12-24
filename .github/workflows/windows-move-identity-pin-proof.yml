@@ -1,0 +1,34 @@
+name: Native Windows share-lock identity pin proof
+on:
+  push:
+    branches: ['test/windows-move-identity-pin-proof-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-proof:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build exact tenth test-only native handle proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $records = cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { $records; exit 1 }
+          $exe = @($records | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib' } | ForEach-Object { $_.executable })
+          if ($exe.Count -ne 1) { throw 'exact native test executable not found' }
+          Copy-Item -LiteralPath $exe[0] -Destination (Join-Path $env:RUNNER_TEMP 'aic-move-identity-pin-probe.exe')
+      - name: Actual disposable standard account local NTFS handle proof
+        shell: powershell
+        run: |
+          & tests/windows_move_identity_pin_account.ps1 -Probe (Join-Path $env:RUNNER_TEMP 'aic-move-identity-pin-probe.exe')
+          if (-not $?) { exit 1 }
