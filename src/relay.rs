@@ -288,20 +288,36 @@ impl Relay {
         self.oauth = resource;
         self
     }
-    pub fn router(self) -> Router {
+    fn mcp_router(&self, named_origin: Option<&str>) -> Router {
+        let mut config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true);
+        if let Some(origin) = named_origin {
+            // The authorization server has already validated this canonical
+            // origin and guards the combined router's exact authority. rmcp's
+            // separate default allows loopback hosts only, so its transport
+            // must explicitly accept the same configured public authority.
+            let (_, authority) = origin.split_once("://").expect("validated issuer");
+            config = config.with_allowed_hosts([authority.to_owned()]);
+        }
         let service = StreamableHttpService::<Mcp, LocalSessionManager>::new(
             {
                 let s = self.clone();
                 move || Ok(Mcp(s.clone()))
             },
             Default::default(),
-            StreamableHttpServerConfig::default()
-                .with_legacy_session_mode(false)
-                .with_json_response(true),
+            config,
         );
-        let mcp = Router::new()
+        Router::new()
             .route_service("/mcp", service)
-            .layer(middleware::from_fn_with_state(self.clone(), owner_gate));
+            .layer(middleware::from_fn_with_state(self.clone(), owner_gate))
+    }
+    pub fn router(self) -> Router {
+        let origin = match &self.admin_session {
+            Some((origin, _)) => Some(origin.as_str()),
+            None => None,
+        };
+        let mcp = self.mcp_router(origin);
         Router::new()
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
@@ -1534,5 +1550,78 @@ impl ServerHandler for Mcp {
             CallToolResult::error(vec![ContentBlock::text("invalid tool result")])
         });
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod transport_host_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn named_mcp_transport_accepts_only_configured_public_authority() {
+        let token = secret();
+        let relay = Relay::new(&token).unwrap();
+        // Real HTTP transport on an isolated loopback port. The synthetic
+        // owner credential is used only by this unit fixture; production
+        // still passes through the independent OIDC/OAuth authority gate.
+        let router = relay.mcp_router(Some("https://commander.example"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{address}/mcp");
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "named-host-test", "version": "1"}
+            }
+        });
+        let req = |host: &str| {
+            client
+                .post(&url)
+                .header(reqwest::header::HOST, host)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                )
+                .json(&initialize)
+        };
+        let allowed = req("commander.example")
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let body = allowed.text().await.unwrap();
+        assert!(body.contains("\"result\""));
+        let tools = client
+            .post(&url)
+            .header(reqwest::header::HOST, "commander.example")
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tools.status(), StatusCode::OK);
+        let body = tools.text().await.unwrap();
+        assert!(body.contains("\"list_devices\"") && body.contains("\"read_file\""));
+        for invalid in ["foreign.example", "localhost", "127.0.0.1"] {
+            let denied = req(invalid).bearer_auth(&token).send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
+        let unauthorized = req("commander.example").send().await.unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        task.abort();
     }
 }
