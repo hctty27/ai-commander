@@ -481,6 +481,18 @@ fn spawn_reader<R: Read + AsRawFd + Send + 'static>(mut r: R, output: Arc<Output
         output.changed.notify_all()
     });
 }
+fn output_wait_interval(readers: usize, eof_at: &mut Option<Instant>, now: Instant) -> Duration {
+    if readers == 0 {
+        let first = *eof_at.get_or_insert(now);
+        // Pipe EOF and leader exit can race. Check briefly at 1ms cadence
+        // before resuming the normal 25ms cycle for a child that closed
+        // both output streams but continues running.
+        if now.saturating_duration_since(first) < Duration::from_millis(5) {
+            return Duration::from_millis(1);
+        }
+    }
+    Duration::from_millis(25)
+}
 impl Session {
     fn refresh(&self) -> Result<Option<End>> {
         let mut c = self.child.lock().unwrap();
@@ -566,6 +578,7 @@ impl Session {
     }
     fn wait(&self, timeout: u64, until: impl Fn(&Buffer) -> bool) -> Result<(Option<End>, bool)> {
         let deadline = Instant::now() + Duration::from_millis(timeout.min(MAX_WAIT_MS));
+        let mut eof_at = None;
         loop {
             if let Some(end) = self.refresh()? {
                 self.output.drain_wait();
@@ -579,10 +592,11 @@ impl Session {
             if remaining.is_zero() {
                 return Ok((None, timeout > MAX_WAIT_MS));
             }
+            let interval = output_wait_interval(b.readers, &mut eof_at, Instant::now());
             let _ = self
                 .output
                 .changed
-                .wait_timeout(b, remaining.min(Duration::from_millis(25)))
+                .wait_timeout(b, remaining.min(interval))
                 .unwrap();
         }
     }
@@ -1122,6 +1136,26 @@ mod tests {
         assert_eq!(decode_chunk(&mut p, &[0x98, 0x80, 0xff], false), "😀�");
         assert!(p.is_empty());
         assert_eq!(decode_chunk(&mut p, &[0xe4], true), "�");
+    }
+    #[test]
+    fn eof_exit_observation_has_a_bounded_fast_window() {
+        let now = Instant::now();
+        let mut at = None;
+        assert_eq!(output_wait_interval(1, &mut at, now).as_millis(), 25);
+        assert!(at.is_none());
+        assert_eq!(output_wait_interval(0, &mut at, now).as_millis(), 1);
+        assert_eq!(
+            output_wait_interval(0, &mut at, now + Duration::from_millis(4)).as_millis(),
+            1
+        );
+        assert_eq!(
+            output_wait_interval(0, &mut at, now + Duration::from_millis(5)).as_millis(),
+            25
+        );
+        assert_eq!(
+            output_wait_interval(0, &mut at, now + Duration::from_secs(1)).as_millis(),
+            25
+        );
     }
     #[test]
     fn pipe_readiness_preserves_data_and_hangup() {
