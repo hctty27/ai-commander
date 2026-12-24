@@ -1,0 +1,33 @@
+name: Focused performance regression tests
+on:
+  push:
+    branches: [ 'test/perf-regressions-*' ]
+permissions:
+  contents: read
+jobs:
+  device-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - run: cargo +1.91.1 fmt --check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Actual search session retention and literal match regressions
+        run: cargo +1.91.1 test --locked --lib search::tests -- --nocapture
+      - name: Terminal buffer, UTF8 and pipe readiness regressions
+        run: cargo +1.91.1 test --locked --lib process::tests -- --nocapture
