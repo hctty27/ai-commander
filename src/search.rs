@@ -713,7 +713,11 @@ fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
         m.is_file() && m.len() <= max as u64,
         "file exceeds search limit or is not regular"
     );
-    let mut buf = Vec::new();
+    // The already-validated size is a bounded allocation hint, not a read
+    // limit. Keep the extra-byte growth check and read-to-EOF semantics if
+    // the file changes after metadata was captured.
+    let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
+    let mut buf = Vec::with_capacity(capacity);
     f.take(max as u64 + 1).read_to_end(&mut buf)?;
     ensure!(buf.len() <= max, "file exceeds search limit");
     Ok(buf)
@@ -1465,6 +1469,25 @@ mod tests {
             scan(&dir, &root.0, Path::new("."), &session, &q).unwrap().0,
             "stopped"
         );
+    }
+    #[test]
+    fn bounded_read_keeps_exact_limit_and_no_follow() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-read-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("empty"), []).unwrap();
+        std::fs::write(root.0.join("exact"), b"12345678").unwrap();
+        std::fs::write(root.0.join("oversized"), b"123456789").unwrap();
+        std::os::unix::fs::symlink("exact", root.0.join("link")).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        assert!(bounded_file(&dir, Path::new("empty"), 8).unwrap().is_empty());
+        assert_eq!(
+            bounded_file(&dir, Path::new("exact"), 8).unwrap(),
+            b"12345678"
+        );
+        assert!(bounded_file(&dir, Path::new("oversized"), 8).is_err());
+        assert!(bounded_file(&dir, Path::new("link"), 8).is_err());
     }
     #[test]
     fn query_argument_validation() {
