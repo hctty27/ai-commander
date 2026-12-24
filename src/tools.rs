@@ -1546,10 +1546,7 @@ mod tests {
         size.append(&summary).unwrap();
         let mut final_items = mixed.to_vec();
         final_items.insert(0, summary);
-        assert_eq!(
-            size.bytes,
-            serde_json::to_vec(&final_items).unwrap().len()
-        );
+        assert_eq!(size.bytes, serde_json::to_vec(&final_items).unwrap().len());
 
         for limit in [800000, 850000] {
             for target in [limit - 1, limit, limit + 1] {
