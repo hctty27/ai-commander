@@ -26,6 +26,7 @@ const MAX_ROWS: usize = 25000;
 const MAX_VISITED: usize = 20000;
 const MAX_MATCHES: usize = 10000;
 const MAX_SESSION_AGE: Duration = Duration::from_secs(300);
+const MAX_SESSIONS: usize = 32;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 128 * 1024;
 #[derive(Default)]
@@ -83,6 +84,7 @@ impl Rule {
 struct Query {
     filename: Option<Rule>,
     regex: Option<Regex>,
+    literal: bool,
     filters: Vec<Rule>,
     office_filters: Vec<(Rule, bool)>,
     office_patterns: Vec<String>,
@@ -191,6 +193,7 @@ impl Query {
         Ok(Self {
             filename,
             regex,
+            literal,
             filters,
             office_filters,
             office_patterns,
@@ -200,6 +203,13 @@ impl Query {
             exact,
             early: boolean(a, "earlyTermination", true)?,
         })
+    }
+    fn literal_file_has_no_match(&self, text: &str) -> bool {
+        // The escaped literal has no anchors or line-sensitive operators.
+        // Every existing per-line match is also a match in the full string,
+        // including Unicode case folding. A whole-file positive is only a
+        // possibility, never an emitted result (it can span line boundaries).
+        self.literal && self.regex.as_ref().is_some_and(|r| !r.is_match(text))
     }
     fn office_target(&self, root: &Path, extensions: &[&str]) -> bool {
         if self.filename.is_some() {
@@ -297,6 +307,32 @@ impl Searches {
         Self {
             sessions: Mutex::new(HashMap::new()),
         }
+    }
+    /// Bound both running searches and retained results without blocking new
+    /// sequential work during the normal retention window. Only a worker that
+    /// has published its final outcome is eligible for eviction; cancellation
+    /// requested but not yet confirmed is still active. Keep recently read
+    /// completed results as long as capacity allows.
+    fn admit(&self, id: String, session: Arc<Session>) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        ensure!(!sessions.contains_key(&id), "duplicate search session ID");
+        if sessions.len() >= MAX_SESSIONS {
+            let oldest = sessions
+                .iter()
+                .filter_map(|(candidate, existing)| {
+                    let state = existing.state.lock().unwrap();
+                    if state.outcome.is_none() {
+                        return None;
+                    }
+                    let last_read = *existing.last_read.lock().unwrap();
+                    Some((last_read, candidate.clone()))
+                })
+                .min();
+            let (_, expired) = oldest.context("search session limit reached")?;
+            sessions.remove(&expired);
+        }
+        sessions.insert(id, session);
+        Ok(())
     }
     /// Cancel every worker from the disconnected generation and wait for
     /// bounded completion; no stale search IDs can cross a reconnect.
@@ -402,10 +438,7 @@ impl Searches {
                     requested_max,
                 });
                 let id = format!("search_{}", uuid::Uuid::new_v4());
-                let mut sessions = self.sessions.lock().unwrap();
-                ensure!(sessions.len() < 32, "search session limit reached");
-                sessions.insert(id.clone(), s.clone());
-                drop(sessions);
+                self.admit(id.clone(), s.clone())?;
                 let worker = s.clone();
                 let base = base.to_owned();
                 std::thread::spawn(move || {
@@ -473,13 +506,10 @@ impl Searches {
             }
             "get_more_search_results" => {
                 let id = a["sessionId"].as_str().context("missing sessionId")?;
-                let s = self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .cloned()
-                    .context("search session not found")?;
+                let s =
+                    self.sessions.lock().unwrap().get(id).cloned().context(
+                        "search session not found (expired or evicted; start a new search)",
+                    )?;
                 let off = if a["offset"].is_null() {
                     0
                 } else {
@@ -683,7 +713,11 @@ fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
         m.is_file() && m.len() <= max as u64,
         "file exceeds search limit or is not regular"
     );
-    let mut buf = Vec::new();
+    // The already-validated size is a bounded allocation hint, not a read
+    // limit. Keep the extra-byte growth check and read-to-EOF semantics if
+    // the file changes after metadata was captured.
+    let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
+    let mut buf = Vec::with_capacity(capacity);
     f.take(max as u64 + 1).read_to_end(&mut buf)?;
     ensure!(buf.len() <= max, "file exceeds search limit");
     Ok(buf)
@@ -1101,6 +1135,16 @@ fn scan(
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        let no_literal_match = q.literal_file_has_no_match(text);
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        if no_literal_match {
+            continue;
+        }
         let lines = text.lines().collect::<Vec<_>>();
         let regex = q.regex.as_ref().unwrap();
         let mut matches = Vec::new();
@@ -1222,6 +1266,232 @@ mod tests {
                 .contains("Tail narrowed")
         );
         assert!(serde_json::to_vec(&b).unwrap().len() < 1024 * 1024);
+    }
+    struct SyntheticRoot(PathBuf);
+    impl Drop for SyntheticRoot {
+        fn drop(&mut self) {
+            // Only the unique synthetic test directory created below.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn page(searches: &Searches, dir: &Dir, root: &Path, id: &str) -> Value {
+        searches.invoke(
+            "get_more_search_results",
+            &json!({"sessionId":id,"offset":0,"length":100}),
+            dir,
+            root,
+            None,
+        )
+    }
+    fn completed_search(searches: &Searches, dir: &Dir, root: &Path) -> String {
+        let start = searches.invoke(
+            "start_search",
+            &json!({"path":".","pattern":"needle.txt","searchType":"files",
+                    "literalSearch":true,"earlyTermination":false}),
+            dir,
+            root,
+            Some(PathBuf::from(".")),
+        );
+        assert_ne!(start["isError"], true, "{start}");
+        let id = start["structuredContent"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = page(searches, dir, root, &id);
+            assert_ne!(result["isError"], true, "{result}");
+            if result["structuredContent"]["isComplete"] == true {
+                assert_eq!(result["structuredContent"]["outcome"], "completed");
+                assert_eq!(result["structuredContent"]["totalResults"], 1);
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let stop_args = json!({"sessionId":id});
+        let stopped = searches.invoke("stop_search", &stop_args, dir, root, None);
+        assert_ne!(stopped["isError"], true, "{stopped}");
+        assert!(
+            stopped["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("terminated successfully")
+        );
+        id
+    }
+    #[test]
+    fn sustained_searches_evict_only_least_recently_read_completed_results() {
+        let name = format!("aic-search-{}", uuid::Uuid::new_v4());
+        let root = SyntheticRoot(std::env::temp_dir().join(name));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("needle.txt"), "synthetic fixture").unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let searches = Searches::new();
+        let ids = (0..MAX_SESSIONS)
+            .map(|_| completed_search(&searches, &dir, &root.0))
+            .collect::<Vec<_>>();
+        assert_eq!(searches.sessions.lock().unwrap().len(), MAX_SESSIONS);
+
+        // Refresh the original oldest result: at capacity, admission must
+        // retain this result and instead expire the next least-recently read.
+        // Seed distinct recency times in this test so it is deterministic even
+        // when the local monotonic clock has coarse resolution.
+        {
+            let sessions = searches.sessions.lock().unwrap();
+            let now = Instant::now();
+            for (i, id) in ids.iter().enumerate() {
+                *sessions[id].last_read.lock().unwrap() =
+                    now - Duration::from_millis((MAX_SESSIONS - i) as u64);
+            }
+        }
+        assert_ne!(page(&searches, &dir, &root.0, &ids[0])["isError"], true);
+        let newest = completed_search(&searches, &dir, &root.0);
+        assert_ne!(page(&searches, &dir, &root.0, &ids[0])["isError"], true);
+        let old = page(&searches, &dir, &root.0, &ids[1]);
+        assert_eq!(old["isError"], true);
+        assert!(
+            old["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("expired or evicted")
+        );
+        assert_ne!(page(&searches, &dir, &root.0, &newest)["isError"], true);
+
+        // This was formerly rejected on the 33rd admission. Exercise 128
+        // real asynchronous, completed and explicitly stopped searches on
+        // one long-lived instance with the same authorized root.
+        let mut last = newest;
+        for _ in MAX_SESSIONS + 1..128 {
+            last = completed_search(&searches, &dir, &root.0);
+            assert_eq!(searches.sessions.lock().unwrap().len(), MAX_SESSIONS);
+        }
+        assert_ne!(page(&searches, &dir, &root.0, &last)["isError"], true);
+        searches.disconnect().unwrap();
+        assert!(searches.sessions.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn capacity_never_evicts_an_unconfirmed_running_or_cancelling_worker() {
+        let searches = Searches::new();
+        let ids = (0..MAX_SESSIONS)
+            .map(|i| format!("active-{i}"))
+            .collect::<Vec<_>>();
+        for id in &ids {
+            searches
+                .admit(id.clone(), Arc::new(session(Duration::ZERO)))
+                .unwrap();
+        }
+        // Cancellation is not completion: the search can still hold resources.
+        let cancelled = searches.sessions.lock().unwrap()[&ids[0]].clone();
+        cancelled.cancel.store(true, Ordering::Release);
+        assert!(
+            searches
+                .admit("overflow".into(), Arc::new(session(Duration::ZERO)))
+                .is_err()
+        );
+        {
+            let active = searches.sessions.lock().unwrap();
+            assert_eq!(active.len(), MAX_SESSIONS);
+            assert!(ids.iter().all(|id| active.contains_key(id)));
+        }
+        // Only after a worker publishes its confirmed final state is its slot
+        // available; all other active workers remain in the table.
+        {
+            let mut state = cancelled.state.lock().unwrap();
+            state.outcome = Some("stopped");
+            state.ended = Some(Instant::now());
+        }
+        searches
+            .admit("replacement".into(), Arc::new(session(Duration::ZERO)))
+            .unwrap();
+        let active = searches.sessions.lock().unwrap();
+        assert_eq!(active.len(), MAX_SESSIONS);
+        assert!(!active.contains_key(&ids[0]));
+        assert!(active.contains_key("replacement"));
+        assert!(ids[1..].iter().all(|id| active.contains_key(id)));
+    }
+    #[test]
+    fn literal_prefilter_never_skips_a_line_match() {
+        let fixtures = [
+            "alpha\r\nNEEDLE\r\nbeta",
+            "你好\nＫelvin\nKelvin",
+            "a\r\nb\n",
+            "a\nb",
+            "",
+            "no match",
+            "[x].*?",
+        ];
+        for pattern in [
+            "needle", "Kelvin", "你好", "a\nb", "a\r\nb", "[x].*?", "nomatch",
+        ] {
+            for insensitive in [false, true] {
+                let q = Query::parse(
+                    &json!({"literalSearch":true,"ignoreCase":insensitive}),
+                    pattern,
+                    "content",
+                )
+                .unwrap();
+                for text in fixtures {
+                    if q.literal_file_has_no_match(text) {
+                        assert!(
+                            !text
+                                .lines()
+                                .any(|line| q.regex.as_ref().unwrap().is_match(line)),
+                            "false negative for {pattern:?} in {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let q = Query::parse(&json!({"literalSearch":true}), "a\nb", "content").unwrap();
+        assert!(!q.literal_file_has_no_match("a\nb"));
+        assert!(
+            !"a\nb"
+                .lines()
+                .any(|line| q.regex.as_ref().unwrap().is_match(line))
+        );
+        // Anchored patterns are deliberately excluded from this fast path.
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        assert!(!q.literal_file_has_no_match("x\nneedle\ny"));
+    }
+    #[test]
+    fn literal_search_cancellation_is_not_reported_as_completion() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-cancel-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("fixture.txt"), "no matching text").unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let session = session(Duration::ZERO);
+        session.cancel.store(true, Ordering::Release);
+        let q = Query::parse(&json!({"literalSearch":true}), "needle", "content").unwrap();
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &session, &q).unwrap().0,
+            "stopped"
+        );
+    }
+    #[test]
+    fn bounded_read_keeps_exact_limit_and_no_follow() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-read-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("empty"), []).unwrap();
+        std::fs::write(root.0.join("exact"), b"12345678").unwrap();
+        std::fs::write(root.0.join("oversized"), b"123456789").unwrap();
+        std::os::unix::fs::symlink("exact", root.0.join("link")).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        assert!(
+            bounded_file(&dir, Path::new("empty"), 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            bounded_file(&dir, Path::new("exact"), 8).unwrap(),
+            b"12345678"
+        );
+        assert!(bounded_file(&dir, Path::new("oversized"), 8).is_err());
+        assert!(bounded_file(&dir, Path::new("link"), 8).is_err());
     }
     #[test]
     fn query_argument_validation() {

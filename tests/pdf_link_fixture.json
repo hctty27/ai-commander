@@ -1,0 +1,32 @@
+{
+  "markdown": "Before [alpha **bold** end](https://example.invalid/doc?x=1&y=2) tail [mail](mailto:demo@example.invalid).\n\n<https://example.invalid/auto> [telephone](tel:+15550123456) [unicode](https://example.invalid/中文)\n\n[wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide](https://example.invalid/wrapped)\n\n| Label | Value |\n|---|---|\n| table | [table link](https://example.invalid/table) |\n\n<div class=\"page-break\"></div>\n\nPage2 [last](https://example.invalid/page2).",
+  "options": {
+    "pdf_options": {
+      "width": "3.5in",
+      "height": "5in",
+      "margin": {
+        "left": "0.2in",
+        "right": "0.2in",
+        "top": "0.2in",
+        "bottom": "0.2in"
+      },
+      "scale": 1.25
+    }
+  },
+  "expected": {
+    "1": [
+      "https://example.invalid/doc?x=1&y=2",
+      "mailto:demo@example.invalid",
+      "https://example.invalid/auto",
+      "tel:+15550123456",
+      "https://example.invalid/%E4%B8%AD%E6%96%87",
+      "https://example.invalid/wrapped",
+      "https://example.invalid/table"
+    ],
+    "2": [
+      "https://example.invalid/page2"
+    ]
+  },
+  "insert": "[inserted](https://example.invalid/inserted)",
+  "unsupported": "[relative](next.html) [anchor](#part) [local](file:///etc/example) [active](javascript:demo)"
+}

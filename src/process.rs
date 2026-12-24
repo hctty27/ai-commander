@@ -411,7 +411,27 @@ fn decode_chunk(pending: &mut Vec<u8>, bytes: &[u8], end: bool) -> String {
     pending.drain(..i);
     out
 }
-fn spawn_reader<R: Read + Send + 'static>(mut r: R, output: Arc<Output>, stream: usize) {
+fn wait_readable(fd: i32) -> std::io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Keep the existing 5ms closure check interval, but wake immediately
+    // for output or hangup. Reads remain nonblocking; HUP is drained to EOF.
+    let rc = unsafe { libc::poll(&mut p, 1, 5) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if p.revents & libc::POLLNVAL != 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    if p.revents & libc::POLLERR != 0 && p.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(rc > 0)
+}
+fn spawn_reader<R: Read + AsRawFd + Send + 'static>(mut r: R, output: Arc<Output>, stream: usize) {
     thread::spawn(move || {
         let mut bytes = [0u8; 4096];
         let mut pending = Vec::new();
@@ -437,7 +457,14 @@ fn spawn_reader<R: Read + Send + 'static>(mut r: R, output: Arc<Output>, stream:
                     if closing_at.is_some() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(5))
+                    match wait_readable(r.as_raw_fd()) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            error = true;
+                            break;
+                        }
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
@@ -454,6 +481,18 @@ fn spawn_reader<R: Read + Send + 'static>(mut r: R, output: Arc<Output>, stream:
         drop(b);
         output.changed.notify_all()
     });
+}
+fn output_wait_interval(readers: usize, eof_at: &mut Option<Instant>, now: Instant) -> Duration {
+    if readers == 0 {
+        let first = *eof_at.get_or_insert(now);
+        // Pipe EOF and leader exit can race. Check briefly at 1ms cadence
+        // before resuming the normal 25ms cycle for a child that closed
+        // both output streams but continues running.
+        if now.saturating_duration_since(first) < Duration::from_millis(5) {
+            return Duration::from_millis(1);
+        }
+    }
+    Duration::from_millis(25)
 }
 impl Session {
     fn refresh(&self) -> Result<Option<End>> {
@@ -540,6 +579,7 @@ impl Session {
     }
     fn wait(&self, timeout: u64, until: impl Fn(&Buffer) -> bool) -> Result<(Option<End>, bool)> {
         let deadline = Instant::now() + Duration::from_millis(timeout.min(MAX_WAIT_MS));
+        let mut eof_at = None;
         loop {
             if let Some(end) = self.refresh()? {
                 self.output.drain_wait();
@@ -553,10 +593,11 @@ impl Session {
             if remaining.is_zero() {
                 return Ok((None, timeout > MAX_WAIT_MS));
             }
+            let interval = output_wait_interval(b.readers, &mut eof_at, Instant::now());
             let _ = self
                 .output
                 .changed
-                .wait_timeout(b, remaining.min(Duration::from_millis(25)))
+                .wait_timeout(b, remaining.min(interval))
                 .unwrap();
         }
     }
@@ -1118,6 +1159,41 @@ mod tests {
         assert_eq!(decode_chunk(&mut p, &[0x98, 0x80, 0xff], false), "😀�");
         assert!(p.is_empty());
         assert_eq!(decode_chunk(&mut p, &[0xe4], true), "�");
+    }
+    #[test]
+    fn eof_exit_observation_has_a_bounded_fast_window() {
+        let now = Instant::now();
+        let mut at = None;
+        assert_eq!(output_wait_interval(1, &mut at, now).as_millis(), 25);
+        assert!(at.is_none());
+        assert_eq!(output_wait_interval(0, &mut at, now).as_millis(), 1);
+        assert_eq!(
+            output_wait_interval(0, &mut at, now + Duration::from_millis(4)).as_millis(),
+            1
+        );
+        assert_eq!(
+            output_wait_interval(0, &mut at, now + Duration::from_millis(5)).as_millis(),
+            25
+        );
+        assert_eq!(
+            output_wait_interval(0, &mut at, now + Duration::from_secs(1)).as_millis(),
+            25
+        );
+    }
+    #[test]
+    fn pipe_readiness_preserves_data_and_hangup() {
+        use std::os::unix::net::UnixStream;
+        let (mut r, mut w) = UnixStream::pair().unwrap();
+        r.set_nonblocking(true).unwrap();
+        assert!(!wait_readable(r.as_raw_fd()).unwrap());
+        w.write_all("你".as_bytes()).unwrap();
+        assert!(wait_readable(r.as_raw_fd()).unwrap());
+        let mut buf = [0; 3];
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, "你".as_bytes());
+        drop(w);
+        assert!(wait_readable(r.as_raw_fd()).unwrap());
+        assert_eq!(r.read(&mut buf).unwrap(), 0);
     }
     #[test]
     fn bounded_ring_keeps_newest_and_pages_fit_json() {

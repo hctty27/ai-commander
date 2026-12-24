@@ -566,6 +566,8 @@ Third page marker"""
     check('PDF rejects repeated page references',call('read_file',{'deviceId':device,'path':'bad-tree.pdf'}).get('isError') is True)
     check('PDF edit_block page operations use separate output',not call('edit_block',{'deviceId':device,'file_path':'nested.pdf','range':'pages','content':[{'type':'delete','pageIndexes':[1]}],'options':{'outputPath':'range.pdf'}}).get('isError') and pdf_pages('range.pdf')[1]==['Alpha','Gamma'] and main_pdf.read_bytes()==original_pdf)
     check('PDF edit_block rejects out-of-root destination',call('edit_block',{'deviceId':device,'file_path':'nested.pdf','range':'pages','content':[{'type':'delete','pageIndexes':[1]}],'options':{'outputPath':'../escape.pdf'}}).get('isError') is True)
+    from pdf_link_parity import run as pdf_link_parity
+    pdf_link_parity(root, device, call, check)
     check('PDF write_file rewrite creates readable PDF',not call('write_file',{'deviceId':device,'path':'written.pdf','content':'PDF write_file text'}).get('isError') and pdf_pages('written.pdf')[1]==['PDF write_file text'])
     original_written=(root/'written.pdf').read_bytes()
     check('PDF write_file append refuses without corruption',call('write_file',{'deviceId':device,'path':'written.pdf','content':'extra','mode':'append'}).get('isError') is True and (root/'written.pdf').read_bytes()==original_written)
