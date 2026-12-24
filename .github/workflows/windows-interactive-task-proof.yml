@@ -1,0 +1,23 @@
+name: Native Windows interactive-task proof
+on:
+  push:
+    branches: ['test/windows-interactive-task-proof-20261224']
+permissions:
+  contents: read
+jobs:
+  interactive-task:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+    - uses: actions/checkout@v4
+    - name: Standard-user own Task Scheduler gate
+      shell: powershell
+      run: |
+        New-Item -ItemType Directory -Force proof | Out-Null
+        & tests/windows_interactive_task_proof.ps1 | Tee-Object -FilePath proof/scheduler.log
+        if (-not $?) { exit 1 }
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: windows-interactive-task-proof
+        path: proof
