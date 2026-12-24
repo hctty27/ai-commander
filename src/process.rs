@@ -21,6 +21,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_LINES: usize = 32768;
 const MAX_LINE: usize = 32 * 1024;
 const MAX_PAGE: usize = 128 * 1024;
+const MAX_START_TRACE_EVENTS: usize = 128;
 const MAX_WAIT_MS: u64 = 2000; // relay has a 10s request ceiling, keep device responsive.
 const MAX_ACTIVE: usize = 16;
 const MAX_COMPLETED: usize = 32;
@@ -41,6 +42,118 @@ struct StreamTail {
     bytes: u64,
     order: u64,
 }
+// An explicitly requested start diagnostic exists only for this start
+// call's wait window. No independent trace storage or logging/telemetry is
+// added; returned text follows the existing tool-response retention.
+struct StartTraceEvent {
+    order: u64,
+    delta_ms: u128,
+    stream: usize,
+    units: usize,
+    snippet: String,
+}
+struct StartTrace {
+    started: Instant,
+    first_ms: Option<u128>,
+    last_ms: Option<u128>,
+    events: Vec<StartTraceEvent>,
+    omitted: usize,
+}
+impl StartTrace {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            first_ms: None,
+            last_ms: None,
+            events: Vec::new(),
+            omitted: 0,
+        }
+    }
+    fn record(&mut self, stream: usize, order: u64, text: &str) {
+        let delta_ms = self.started.elapsed().as_millis();
+        self.first_ms.get_or_insert(delta_ms);
+        self.last_ms = Some(delta_ms);
+        if self.events.len() >= MAX_START_TRACE_EVENTS {
+            self.omitted = self.omitted.saturating_add(1);
+            return;
+        }
+        // The original JavaScript length/snippet uses UTF-16 code units.
+        // Keep a complete Unicode scalar if the boundary cuts a surrogate.
+        let mut units = 0;
+        let mut snippet = String::new();
+        for ch in text.chars() {
+            units += ch.len_utf16();
+            if units > 50 {
+                break;
+            }
+            if ch == '\n' {
+                snippet.push_str("\\n");
+            } else {
+                snippet.push(ch);
+            }
+        }
+        self.events.push(StartTraceEvent {
+            order,
+            delta_ms,
+            stream,
+            units: text.encode_utf16().count(),
+            snippet,
+        });
+    }
+    fn render(&self, exit: WaitExit, prompt: Option<(usize, u64)>) -> String {
+        let reason = match exit {
+            WaitExit::Finished => "process_exit",
+            WaitExit::Predicate if prompt.is_some_and(|(stream, _)| stream == 0) => {
+                "early_exit_quick_pattern"
+            }
+            WaitExit::Predicate => "early_exit_periodic_check",
+            WaitExit::Timeout => "timeout",
+        };
+        let mut msg = format!(
+            "\n\n📊 Timing Information:\n  Exit Reason: {reason}\n  Total Duration: {}ms\n",
+            self.started.elapsed().as_millis()
+        );
+        if let Some(first) = self.first_ms {
+            msg += &format!("  Time to First Output: {first}ms\n");
+            if let Some(last) = self.last_ms {
+                msg += &format!("  Output Window: {}ms\n", last.saturating_sub(first));
+            }
+        }
+        if !self.events.is_empty() {
+            msg += &format!("\n  Output Events ({} total):\n", self.events.len());
+            for (i, event) in self.events.iter().enumerate() {
+                let source = if event.stream == 0 {
+                    "stdout"
+                } else {
+                    "stderr"
+                };
+                msg += &format!(
+                    "    [{}] +{}ms | {source} | {}b",
+                    i + 1,
+                    event.delta_ms,
+                    event.units,
+                );
+                if exit == WaitExit::Predicate && prompt == Some((0, event.order)) {
+                    msg += " | 🎯 quick_pattern";
+                }
+                msg += &format!("\n       \"{}\"\n", event.snippet);
+            }
+        }
+        if self.omitted > 0 {
+            msg += &format!(
+                "  [Timing event limit reached: {} later events omitted. Retained raw output is available through read_process_output.]\n",
+                self.omitted
+            );
+        }
+        msg
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitExit {
+    Finished,
+    Predicate,
+    Timeout,
+}
 struct Buffer {
     lines: VecDeque<String>,
     bytes: usize,
@@ -53,6 +166,7 @@ struct Buffer {
     readers: usize,
     read_error: bool,
     split_lines: usize,
+    start_trace: Option<StartTrace>,
 }
 impl Default for Buffer {
     fn default() -> Self {
@@ -68,6 +182,7 @@ impl Default for Buffer {
             readers: 2,
             read_error: false,
             split_lines: 0,
+            start_trace: None,
         }
     }
 }
@@ -104,6 +219,9 @@ impl Buffer {
             return;
         }
         self.order = self.order.saturating_add(1);
+        if let Some(trace) = self.start_trace.as_mut() {
+            trace.record(stream, self.order, text);
+        }
         let tail = &mut self.streams[stream];
         tail.bytes = tail.bytes.saturating_add(text.len() as u64);
         tail.order = self.order;
@@ -868,21 +986,25 @@ impl Session {
             thread::sleep(Duration::from_millis(5))
         }
     }
-    fn wait(&self, timeout: u64, until: impl Fn(&Buffer) -> bool) -> Result<(Option<End>, bool)> {
+    fn wait(
+        &self,
+        timeout: u64,
+        until: impl Fn(&Buffer) -> bool,
+    ) -> Result<(Option<End>, bool, WaitExit)> {
         let deadline = Instant::now() + Duration::from_millis(timeout.min(MAX_WAIT_MS));
         let mut eof_at = None;
         loop {
             if let Some(end) = self.refresh()? {
                 self.output.drain_wait();
-                return Ok((Some(end), false));
+                return Ok((Some(end), false, WaitExit::Finished));
             }
             let b = self.output.buffer.lock().unwrap();
             if until(&b) {
-                return Ok((None, false));
+                return Ok((None, false, WaitExit::Predicate));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok((None, timeout > MAX_WAIT_MS));
+                return Ok((None, timeout > MAX_WAIT_MS, WaitExit::Timeout));
             }
             let interval = output_wait_interval(b.readers, &mut eof_at, Instant::now());
             let _ = self
@@ -1107,6 +1229,9 @@ impl Processes {
         });
         m.insert(id, s.clone());
         drop(m);
+        if verbose {
+            output.buffer.lock().unwrap().start_trace = Some(StartTrace::new());
+        }
         spawn_reader(stdout, output.clone(), 0);
         spawn_reader(stderr, output, 1);
         // Reap an exited command even when the client never polls again.
@@ -1122,8 +1247,26 @@ impl Processes {
                 thread::sleep(Duration::from_millis(50));
             }
         });
-        let (end, capped) = s.wait(timeout, |b| b.prompt(None))?;
-        let b = s.output.buffer.lock().unwrap();
+        let observed_prompt = std::cell::Cell::new(None);
+        let waiting = s.wait(timeout, |b| {
+            let prompt = b.prompt(None);
+            if verbose && prompt {
+                let latest = b
+                    .streams
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, tail)| tail.order);
+                if let Some((stream, tail)) = latest {
+                    observed_prompt.set(Some((stream, tail.order)));
+                }
+            }
+            prompt
+        });
+        let mut b = s.output.buffer.lock().unwrap();
+        // Drop the trace even on a failed wait: no later interaction keeps
+        // collecting a start call's diagnostic events.
+        let trace = b.start_trace.take();
+        let (end, capped, exit) = waiting?;
         let (all, clipped) = b.since(Snapshot {
             bytes: 0,
             streams: [0, 0],
@@ -1152,7 +1295,9 @@ impl Processes {
             )
         }
         text += &buffer_warning(&b);
-        text += &timing(begin, verbose);
+        if let Some(trace) = trace {
+            text += &trace.render(exit, observed_prompt.get());
+        }
         let mut facts = json!({"pid":id,"shell":"/bin/sh","status":state});
         facts
             .as_object_mut()
@@ -1245,7 +1390,7 @@ impl Processes {
                 json!({"pid":id,"status":"running","truncated":false,"shownLines":0,"totalLines":0}),
             ));
         }
-        let (end, capped) = s.wait(timeout, |b| b.prompt(Some(snap)))?;
+        let (end, capped, _) = s.wait(timeout, |b| b.prompt(Some(snap)))?;
         let b = s.output.buffer.lock().unwrap();
         let (raw, clipped) = b.since(snap);
         // When the snapshot was clipped, its first line may be partial;
@@ -1435,6 +1580,44 @@ impl Drop for Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn start_timing_trace_is_opt_in_bounded_and_detached_from_raw_buffer() {
+        let mut b = Buffer::default();
+        b.append(0, "before\n");
+        assert!(b.start_trace.is_none());
+        b.start_trace = Some(StartTrace::new());
+        b.append(1, "测试\n");
+        b.append(0, ">>> ");
+        let trace = b.start_trace.take().unwrap();
+        let rendered = trace.render(WaitExit::Predicate, Some((0, b.order)));
+        assert!(rendered.contains("Exit Reason: early_exit_quick_pattern"));
+        assert!(rendered.contains("stderr | 3b"));
+        assert!(rendered.contains("测试\\n"));
+        assert!(rendered.contains("stdout | 4b | 🎯 quick_pattern"));
+        b.append(0, "answer\n");
+        assert!(b.start_trace.is_none());
+        assert!(
+            b.since(Snapshot {
+                bytes: 0,
+                streams: [0, 0]
+            })
+            .0
+            .contains(">>> answer")
+        );
+        let mut trace = StartTrace::new();
+        for i in 0..(MAX_START_TRACE_EVENTS + 3) {
+            trace.record(0, i as u64, "x");
+        }
+        assert_eq!(trace.events.len(), MAX_START_TRACE_EVENTS);
+        assert_eq!(trace.omitted, 3);
+        assert!(
+            trace
+                .render(WaitExit::Timeout, None)
+                .contains("3 later events omitted")
+        );
+        let empty = StartTrace::new().render(WaitExit::Finished, None);
+        assert!(!empty.contains("Output Events"));
+    }
     #[test]
     fn procfs_scan_requires_visible_process_mount() {
         let visible = "10 9 0:1 / /proc rw - proc proc rw,hidepid=0";
