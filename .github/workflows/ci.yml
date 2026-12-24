@@ -228,6 +228,43 @@ jobs:
           Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File foreground-evidence/agent-hash.txt
           Get-Item target/debug/agent.exe | Select-Object Name,Length | Format-List | Out-File foreground-evidence/agent-size.txt
           & tests/windows_foreground_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/foreground-transcript.txt
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build the exact frozen upstream only for native ACL comparison
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Build exact native ACL guard test executable using current Rust build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $records = cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { $records; exit 1 }
+          $exe = @($records | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib' } | ForEach-Object { $_.executable })
+          if ($exe.Count -ne 1) { throw 'exact native test executable not found' }
+          Copy-Item -LiteralPath $exe[0] -Destination (Join-Path $env:RUNNER_TEMP 'aic-text-acl-probe.exe')
+      - name: Actual native product guard race and no-clobber standard account
+        shell: powershell
+        run: |
+          & tests/windows_text_acl_handle_account.ps1 -Probe (Join-Path $env:RUNNER_TEMP 'aic-text-acl-probe.exe') | Tee-Object -FilePath foreground-evidence/text-acl-race.log
+          if (-not $?) { exit 1 }
+      - name: Actual standard account frozen original and native agent ACL differential
+        shell: powershell
+        run: |
+          & tests/windows_text_acl_candidate.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/text-acl-native.log
+          if (-not $?) { exit 1 }
       - name: Actual stopped installer lifecycle regression
         shell: pwsh
         run: |

@@ -16,6 +16,8 @@ mod platform;
 mod platform;
 
 pub use platform::Store;
+#[cfg(windows)]
+pub(crate) use platform::WindowsTextOrigin;
 
 #[cfg(windows)]
 pub use platform::{
