@@ -629,9 +629,10 @@ fn answer(id: &str, s: &Session, v: &State, page: Option<(i64, usize)>, path: &s
             };
             text += "Results:\n";
             text += &v.rows[start..end].join("\n");
+            text.push('\n');
             if off >= 0 && end < v.rows.len() {
                 text += &format!(
-                    "\n\n📖 More results available. Use get_more_search_results with offset: {end}"
+                    "\n📖 More results available. Use get_more_search_results with offset: {end}"
                 )
             } else if !complete {
                 text += "\nStill running: more may come."
@@ -728,12 +729,23 @@ fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 fn shown(text: &str) -> String {
-    let mut chars = text.chars();
-    let mut s = chars.by_ref().take(100).collect::<String>();
-    if chars.next().is_some() {
-        s += "..."
+    // Upstream's JavaScript substring limit counts UTF-16 code units.
+    // Never split an astral character into an unpaired surrogate: Rust's
+    // UTF-8/JSON response stays valid, and the display bound is not raised.
+    let mut units = 0;
+    let mut end = text.len();
+    for (i, c) in text.char_indices() {
+        if units + c.len_utf16() > 100 {
+            end = i;
+            break;
+        }
+        units += c.len_utf16();
     }
-    s
+    let mut result = text[..end].to_owned();
+    if end != text.len() {
+        result.push_str("...");
+    }
+    result
 }
 fn relative_to(root: &Path, p: &Path) -> PathBuf {
     let rel = p.strip_prefix(root).unwrap_or(p);
@@ -1289,6 +1301,17 @@ fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_uses_utf16_display_limit_without_split_surrogate() {
+        let emoji = "😀";
+        assert_eq!(shown(&emoji.repeat(60)), format!("{}...", emoji.repeat(50)));
+        assert_eq!(shown(&emoji.repeat(50)), emoji.repeat(50));
+        let edge = format!("{}{}", "a".repeat(99), emoji);
+        assert_eq!(shown(&edge), format!("{}...", "a".repeat(99)));
+        assert_eq!(shown(&"中".repeat(101)), format!("{}...", "中".repeat(100)));
+    }
+
     fn session(elapsed: Duration) -> Session {
         let now = Instant::now();
         Session {
