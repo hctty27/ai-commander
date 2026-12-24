@@ -715,7 +715,7 @@ const NT_FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const NT_FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const NT_FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const NT_FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_RENAME_INFO_CLASS: u32 = 3;
+const NT_FILE_RENAME_INFORMATION_CLASS: u32 = 10;
 const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
 
 #[repr(C)]
@@ -763,6 +763,13 @@ unsafe extern "system" {
         create_options: u32,
         ea_buffer: *mut c_void,
         ea_length: u32,
+    ) -> i32;
+    fn NtSetInformationFile(
+        file: Handle,
+        io_status: *mut IoStatusBlock,
+        information: *const c_void,
+        length: u32,
+        class: u32,
     ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
 }
@@ -1009,7 +1016,7 @@ fn same_volume(parent: &FileIdInfo, a: &FileIdInfo, b: &FileIdInfo) -> Result<()
         "cross-volume replacement refused",
     )
 }
-fn rename_relative(source: &OwnedHandle, parent: &OwnedHandle, name: &str) -> Result<()> {
+fn rename_relative(source: &OwnedHandle, name: &str) -> Result<()> {
     let name = component(OsStr::new(name))?;
     let offset = std::mem::offset_of!(RenameInfo, file_name);
     let len = std::mem::size_of::<RenameInfo>() + name.len() * 2;
@@ -1018,7 +1025,10 @@ fn rename_relative(source: &OwnedHandle, parent: &OwnedHandle, name: &str) -> Re
     let p = buf.as_mut_ptr().cast::<RenameInfo>();
     unsafe {
         ptr::addr_of_mut!((*p).replace_or_flags).write(1); // ReplaceIfExists only; no force/POSIX flags.
-        ptr::addr_of_mut!((*p).root_directory).write(parent.0);
+        // NT FileRenameInformation with a single new name and null RootDirectory
+        // renames within the source directory. The verified source handle and
+        // its held parent anchor establish the directory; no full path is used.
+        ptr::addr_of_mut!((*p).root_directory).write(ptr::null_mut());
         ptr::addr_of_mut!((*p).file_name_length).write((name.len() * 2) as u32);
         ptr::copy_nonoverlapping(
             name.as_ptr(),
@@ -1026,19 +1036,32 @@ fn rename_relative(source: &OwnedHandle, parent: &OwnedHandle, name: &str) -> Re
             name.len(),
         );
     }
-    win(unsafe {
-        SetFileInformationByHandle(
+    let mut io_status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        NtSetInformationFile(
             source.0,
-            FILE_RENAME_INFO_CLASS,
+            &mut io_status,
             buf.as_ptr().cast(),
             len as u32,
+            NT_FILE_RENAME_INFORMATION_CLASS,
         )
-    })
+    };
+    if status < 0 {
+        Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ))
+    } else {
+        Ok(())
+    }
 }
 fn replace_checked(
     parent: &OwnedHandle,
     temporary: &OwnedHandle,
     temp_id: &FileIdInfo,
+    temp_name: &str,
     target: &str,
     expected_id: &FileIdInfo,
     sid: &str,
@@ -1048,6 +1071,21 @@ fn replace_checked(
         identity(temporary)? == *temp_id,
         "temporary identity changed",
     )?;
+    // Prove the held temporary is still the exact child of the intended
+    // directory. No-delete sharing on the held temp prevents moving it.
+    let named_temp = relative_file(
+        parent,
+        temp_name,
+        sid,
+        GENERIC_READ,
+        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        false,
+    )?;
+    check(
+        identity(&named_temp)? == *temp_id,
+        "temporary not under intended directory",
+    )?;
+    drop(named_temp);
     let destination = relative_file(
         parent,
         target,
@@ -1059,11 +1097,11 @@ fn replace_checked(
     let now = identity(&destination)?;
     check(now == *expected_id, "replacement target identity changed")?;
     same_volume(&identity(parent)?, temp_id, &now)?;
-    // Basic FileRenameInfo may require the target handle to be closed. The
+    // Basic FileRenameInformation may require the target handle to be closed. The
     // private directory/lock excludes other agents; arbitrary same-user
     // changes between this last check and the rename remain outside proof.
     drop(destination);
-    rename_relative(temporary, parent, target)
+    rename_relative(temporary, target)
 }
 struct Receipt<'a> {
     relay: &'a str,
@@ -1335,6 +1373,7 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
             &state,
             &temp,
             &temp_id,
+            ".state-new.tmp",
             "state.json",
             &impossible_volume,
             sid,
@@ -1355,7 +1394,15 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
         false,
     )?;
     check(
-        replace_checked(&state, &temp, &temp_id, "state.json", &old_id, sid).is_err(),
+        replace_checked(
+            &state,
+            &temp,
+            &temp_id,
+            ".state-new.tmp",
+            "state.json",
+            &old_id,
+            sid,
+        ).is_err(),
         "replacement bypassed destination no-delete share",
     )?;
     check(
@@ -1372,7 +1419,15 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
         gate_path.join("State").join("state.alias"),
     )?;
     check(
-        replace_checked(&state, &temp, &temp_id, "state.json", &old_id, sid).is_err(),
+        replace_checked(
+            &state,
+            &temp,
+            &temp_id,
+            ".state-new.tmp",
+            "state.json",
+            &old_id,
+            sid,
+        ).is_err(),
         "hardlinked target accepted",
     )?;
     fs::remove_file(gate_path.join("State").join("state.alias"))?;
@@ -1380,7 +1435,15 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
     let symlink = gate_path.join("State").join("state-link.json");
     symlink_file(gate_path.join("State").join("state.json"), &symlink)?;
     check(
-        replace_checked(&state, &temp, &temp_id, "state-link.json", &old_id, sid).is_err()
+        replace_checked(
+            &state,
+            &temp,
+            &temp_id,
+            ".state-new.tmp",
+            "state-link.json",
+            &old_id,
+            sid,
+        ).is_err()
             && read_relative(&state, "state.json", sid)? == old_bytes,
         "symlink target overwritten or followed",
     )?;
@@ -1404,6 +1467,7 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
             &state,
             &temp,
             &temp_id,
+            ".state-new.tmp",
             "unprotected-target.json",
             &unprotected_id,
             sid,
@@ -1429,7 +1493,15 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
         read_bytes(&observer)? == old_bytes,
         "reader did not see old complete record",
     )?;
-    match replace_checked(&state, &temp, &temp_id, "state.json", &old_id, sid) {
+    match replace_checked(
+            &state,
+            &temp,
+            &temp_id,
+            ".state-new.tmp",
+            "state.json",
+            &old_id,
+            sid,
+        ) {
         Ok(()) => {
             check(
                 read_bytes(&observer)? == old_bytes
@@ -1449,7 +1521,15 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
                 "failed reader-sharing rename was not atomic",
             )?;
             drop(observer);
-            replace_checked(&state, &temp, &temp_id, "state.json", &old_id, sid)?;
+            replace_checked(
+            &state,
+            &temp,
+            &temp_id,
+            ".state-new.tmp",
+            "state.json",
+            &old_id,
+            sid,
+        )?;
             pass(
                 "basic rename refused existing reader safely; succeeds after close without force flags",
             );
