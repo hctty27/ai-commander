@@ -207,6 +207,10 @@ fn environment(root: &Path, win: &Path, sys: &Path, exe: &Path) -> Result<Vec<u1
         .as_os_str()
         .to_str()
         .context("non-Unicode Windows drive")?;
+    let modules = security::trusted_modules(Path::new(win), sys, exe)?;
+    let modules = modules
+        .to_str()
+        .context("non-Unicode trusted Windows PowerShell module directory")?;
     // Unlike inherited Desktop Commander host environment, use a small
     // explicit environment. No host token/API keys, profile or PATH lookup.
     let env = BTreeMap::from([
@@ -223,6 +227,9 @@ fn environment(root: &Path, win: &Path, sys: &Path, exe: &Path) -> Result<Vec<u1
         ("PATH", format!("{sys_s};{shell_dir}")),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
         ("PROGRAMDATA", home.to_owned()),
+        // Explicit system module discovery fixes non-console standard-account
+        // PowerShell startup without inheriting a user-supplied module path.
+        ("PSMODULEPATH", modules.to_owned()),
         ("SYSTEMDRIVE", drive.to_owned()),
         ("SYSTEMROOT", win.to_owned()),
         ("TEMP", home.to_owned()),
@@ -502,6 +509,28 @@ mod tests {
         bulk_bytes(b'D', b'd', b"AIC_DESC_OUT_END\n", b"AIC_DESC_ERR_END\n");
         thread::sleep(Duration::from_secs(25));
     }
+    #[test]
+    fn native_trusted_module_environment_is_explicit() {
+        let (win, sys) = security::trusted_system().unwrap();
+        let exe = sys.join("WindowsPowerShell/v1.0/powershell.exe");
+        let modules = security::trusted_modules(&win, &sys, &exe).unwrap();
+        assert_eq!(modules, exe.parent().unwrap().join("Modules"));
+        let temp = Temp::new();
+        let block = environment(&temp.0, &win, &sys, &exe).unwrap();
+        let module_values: Vec<_> = block
+            .split(|u| *u == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf16(entry).unwrap())
+            .filter(|entry| entry.starts_with("PSMODULEPATH="))
+            .collect();
+        assert_eq!(
+            module_values,
+            vec![format!("PSMODULEPATH={}", modules.to_str().unwrap())]
+        );
+
+        println!("PASS native fixed verified system module environment");
+    }
+
     #[test]
     fn native_pipe_acl_is_current_user_and_system_only() {
         let acl = security::PipeAcl::new().unwrap();

@@ -111,6 +111,62 @@ pub(super) fn trusted_system() -> Result<(PathBuf, PathBuf)> {
     ))
 }
 
+/// Use only the OS-provided native system directory and the verified sibling
+/// of the executable we launch. A reparse point or redirected component
+/// must not silently add an alternate module discovery path.
+pub(super) fn trusted_modules(win: &Path, sys: &Path, exe: &Path) -> Result<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    fn checked(path: &Path, directory: bool) -> Result<PathBuf> {
+        let metadata = std::fs::symlink_metadata(path)
+            .context("trusted Windows PowerShell system path unavailable")?;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && if directory {
+                    metadata.is_dir()
+                } else {
+                    metadata.is_file()
+                },
+            "trusted Windows PowerShell system path is not an ordinary expected object"
+        );
+        path.canonicalize()
+            .context("resolve trusted Windows PowerShell system path")
+    }
+    fn same(actual: &Path, expected: &Path) -> Result<()> {
+        ensure!(
+            actual
+                .to_str()
+                .zip(expected.to_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+            "trusted Windows PowerShell system path was redirected"
+        );
+        Ok(())
+    }
+
+    let windows = checked(win, true)?;
+    let system = checked(sys, true)?;
+    same(&system, &windows.join("System32"))?;
+    let family_path = sys.join("WindowsPowerShell");
+    let family = checked(&family_path, true)?;
+    same(&family, &system.join("WindowsPowerShell"))?;
+    let shell_path = family_path.join("v1.0");
+    let shell = checked(&shell_path, true)?;
+    same(&shell, &family.join("v1.0"))?;
+    ensure!(
+        exe == shell_path.join("powershell.exe"),
+        "unexpected trusted Windows PowerShell executable"
+    );
+    same(&checked(exe, false)?, &shell.join("powershell.exe"))?;
+    let modules = shell_path.join("Modules");
+    same(&checked(&modules, true)?, &shell.join("Modules"))?;
+    ensure!(
+        modules.to_str().is_some_and(|p| !p.contains(';')),
+        "trusted Windows PowerShell module path is not a single Unicode directory"
+    );
+    Ok(modules)
+}
+
 #[cfg(test)]
 pub(super) fn verify_pipe_acl(h: &OwnedHandle) -> Result<()> {
     use windows_sys::Win32::Security::{
