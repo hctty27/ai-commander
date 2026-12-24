@@ -5,27 +5,67 @@ permissions:
 jobs:
   isolated-smoke:
     runs-on: ubuntu-latest
+    env:
+      # Smaller binaries reduce repeated checksum/copy work in lifecycle tests.
+      # Debug assertions and overflow checks remain enabled.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk poppler-utils
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 fmt --check
       - run: cargo +1.91.1 build --locked
-      - run: mkdir -p "$RUNNER_TEMP/aic-pdf" && AIC_TEST_CJK=1 AIC_PDF_MARKDOWN_OUTPUT="$RUNNER_TEMP/aic-pdf" python3 tests/smoke.py
-      - run: python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/aic-pdf"
-      - run: python3 tests/oauth_resource.py
-      - run: python3 tests/oauth_issuer.py
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: python3 -m pip install -r tests/requirements-sdk.txt
-      - run: AIC_RUN_SDK_OAUTH=1 python3 tests/oidc_login.py
-      - run: python3 tests/oauth_registration.py
-      - run: python3 tests/cimd.py
-      - run: python3 tests/tls_transport.py
-      - run: python3 tests/reconnect.py
-      - run: python3 tests/install.py
-      - run: python3 tests/logout.py
+      - name: Run independent integration and lifecycle groups in parallel
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The independent fixtures have separate temporary roots, local ports,
+          # and databases. No Cargo build mutates binaries until all have exited.
+          (
+            set -e
+            mkdir -p "$RUNNER_TEMP/aic-pdf"
+            AIC_TEST_CJK=1 AIC_PDF_MARKDOWN_OUTPUT="$RUNNER_TEMP/aic-pdf" python3 tests/smoke.py
+            python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/aic-pdf"
+            python3 tests/oauth_resource.py
+            python3 tests/oauth_issuer.py
+            AIC_RUN_SDK_OAUTH=1 python3 tests/oidc_login.py
+            python3 tests/oauth_registration.py
+            python3 tests/cimd.py
+            python3 tests/tls_transport.py
+            python3 tests/reconnect.py
+          ) 2>&1 | sed -u 's/^/[integration] /' &
+          integration_pid=$!
+          python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &
+          install_pid=$!
+          python3 -u tests/logout.py 2>&1 | sed -u 's/^/[logout] /' &
+          logout_pid=$!
+          result=0
+          for entry in "integration:$integration_pid" "install:$install_pid" "logout:$logout_pid"; do
+            name="${entry%%:*}"
+            pid="${entry#*:}"
+            if wait "$pid"; then
+              echo "$name passed"
+            else
+              echo "::error::$name failed"
+              result=1
+            fi
+          done
+          exit "$result"
       - run: AIC_TEST_CJK=1 cargo +1.91.1 test --locked
       - run: cargo +1.91.1 build --locked --features url-fixture --bin agent
       - run: AIC_TEST_CJK=1 AIC_RUN_URL_FIXTURE=1 python3 tests/smoke.py
@@ -36,6 +76,17 @@ jobs:
       - run: rustup toolchain install 1.91.1 --profile minimal
       - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
       - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -63,6 +114,17 @@ jobs:
       - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
       - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends musl-tools qemu-system-x86 busybox-static rpm rpm2cpio cpio fonts-noto-cjk
         timeout-minutes: 25
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
       - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
