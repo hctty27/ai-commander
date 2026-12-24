@@ -4,6 +4,8 @@ mod semantic;
 mod wrapper_options;
 #[cfg(test)]
 mod cmd_reader;
+#[cfg(test)]
+mod native_powershell_host;
 
 use brush_parser::{Parser, ParserOptions};
 use serde_json::Value;

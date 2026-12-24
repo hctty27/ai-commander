@@ -1,0 +1,21 @@
+name: Experimental Rust host native PowerShell parser
+on:
+  push:
+    branches:
+      - experiment/terminal-native-powershell-host-20261224
+    paths:
+      - 'tests/command_parser_probe/**'
+      - 'tests/fixtures/upstream_windows_command_decisions.json'
+      - '.github/workflows/powershell-native-host.yml'
+permissions:
+  contents: read
+jobs:
+  native-parser-host:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: cargo +1.91.1 test --locked --manifest-path tests/command_parser_probe/Cargo.toml -- --nocapture

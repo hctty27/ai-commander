@@ -322,3 +322,21 @@ fn original_native_windows_cmd_decisions_exact(){
     }
     assert_eq!(count,34);
 }
+
+#[test]
+fn original_native_windows_cmd_raw_vectors_exact(){
+    let reference:Value=serde_json::from_str(include_str!("../../fixtures/upstream_windows_command_decisions.json")).unwrap();
+    assert_eq!(reference["repairedPathext"],".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC");
+    let mut count=0;
+    for row in reference["results"].as_array().unwrap(){
+        if row["shell"]!="cmd.exe"{continue;}
+        let mode=row["readerOptions"]["cmdDelayedExpansion"].as_str().unwrap_or("unknown");
+        let reading=match read_cmd(row["command"].as_str().unwrap(),mode){
+            Ok(commands)=>json!({"commands":commands.iter().map(|c|json!({"name":c.name,"words":c.words,"written":c.written,"wordTexts":c.texts,"start":c.start,"nameAtRunTime":c.runtime})).collect::<Vec<_>>(),"functions":[]}),
+            Err(e)=>json!({"commands":[],"functions":[],"parseError":e}),
+        };
+        assert_eq!(reading,row["reading"],"native raw CMD reading {}",row["id"]);
+        count+=1;
+    }
+    assert_eq!(count,34);
+}
