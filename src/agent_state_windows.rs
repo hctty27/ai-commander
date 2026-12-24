@@ -1231,3 +1231,327 @@ pub use installation::{
 #[path = "agent_state_windows_text.rs"]
 mod text;
 pub(crate) use text::WindowsTextOrigin;
+
+
+// Test-only prerequisite for a possible future Windows move implementation.
+// It intentionally calls no product move path and does not implement retry.
+#[cfg(test)]
+mod cross_parent_rename_proof {
+    use super::*;
+
+    const GROUP_SECURITY_INFORMATION: u32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *const c_void,
+            revision: u32,
+            information: u32,
+            string: *mut *mut u16,
+            length: *mut u32,
+        ) -> i32;
+    }
+
+    fn sddl(h: &OwnedHandle) -> Result<String> {
+        let information =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut owner = ptr::null_mut();
+        let mut group = ptr::null_mut();
+        let mut dacl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                h.raw(),
+                SE_FILE_OBJECT,
+                information,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let _descriptor = LocalAllocation(sd);
+        let mut text = ptr::null_mut();
+        let mut len = 0;
+        win(unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                1,
+                information,
+                &mut text,
+                &mut len,
+            )
+        })?;
+        let _allocation = LocalAllocation(text.cast());
+        check(!text.is_null() && len > 0 && len < 32768, "invalid fixture ACL")?;
+        let words = unsafe { std::slice::from_raw_parts(text, len as usize) };
+        let end = words.iter().position(|c| *c == 0).unwrap_or(words.len());
+        String::from_utf16(&words[..end]).map_err(|_| bad("invalid fixture ACL text"))
+    }
+
+    fn member(
+        parent: &OwnedHandle,
+        name: &str,
+        directory: bool,
+        deleting: bool,
+    ) -> Result<OwnedHandle> {
+        let h = relative_raw(
+            parent,
+            OsStr::new(name),
+            GENERIC_READ | READ_CONTROL | if deleting { DELETE_ACCESS } else { 0 },
+            SHARE_READ | SHARE_WRITE | if deleting { 0 } else { SHARE_DELETE },
+            directory,
+            None,
+        )?;
+        let i = info(&h)?;
+        check(
+            i.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && (i.attributes & FILE_ATTRIBUTE_DIRECTORY != 0) == directory
+                && (directory || i.links == 1),
+            "only ordinary synthetic objects",
+        )?;
+        check(
+            identity(parent)?.volume == identity(&h)?.volume,
+            "same local volume required",
+        )?;
+        Ok(h)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        id: FileIdInfo,
+        security: String,
+        data: Vec<u8>,
+    }
+
+    fn snapshot(h: &OwnedHandle, directory: bool) -> Result<Snapshot> {
+        Ok(Snapshot {
+            id: identity(h)?,
+            security: sddl(h)?,
+            data: if directory {
+                Vec::new()
+            } else {
+                read_bytes(h, 4096)?
+            },
+        })
+    }
+
+    fn absent(parent: &OwnedHandle, name: &str, directory: bool) {
+        let error = member(parent, name, directory, false).err().expect("entry exists");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    }
+
+    // FILE_RENAME_INFORMATION class 10: held source, held destination parent,
+    // single validated leaf name, ReplaceIfExists=false. No path reopening.
+    fn cross_parent_no_replace(
+        source: &OwnedHandle,
+        target_parent: &OwnedHandle,
+        name: &str,
+    ) -> Result<()> {
+        let name = component(OsStr::new(name))?;
+        plain_directory(target_parent)?;
+        check(
+            identity(source)?.volume == identity(target_parent)?.volume,
+            "cross-volume fixture rename refused",
+        )?;
+        let offset = std::mem::offset_of!(RenameInfo, file_name);
+        let len = std::mem::size_of::<RenameInfo>() + name.len() * 2;
+        let mut buf = vec![0usize; len.div_ceil(std::mem::size_of::<usize>())];
+        let p = buf.as_mut_ptr().cast::<RenameInfo>();
+        unsafe {
+            ptr::addr_of_mut!((*p).replace_or_flags).write(0);
+            ptr::addr_of_mut!((*p).root_directory).write(target_parent.raw());
+            ptr::addr_of_mut!((*p).file_name_length).write((name.len() * 2) as u32);
+            ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                name.len(),
+            );
+        }
+        let mut status_block = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let status = unsafe {
+            NtSetInformationFile(
+                source.raw(),
+                &mut status_block,
+                buf.as_ptr().cast(),
+                len as u32,
+                NT_FILE_RENAME_INFORMATION_CLASS,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(status) } as i32,
+            ))
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable native Windows standard-account fixture"]
+    fn native_cross_parent_no_replace_proof() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let root = PathBuf::from(std::env::var_os("AIC_MOVE_HANDLE_PROBE_ROOT").unwrap());
+        assert_eq!(root.file_name(), Some(OsStr::new("Root")));
+        assert!(
+            root.parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("aic-move-handle-")
+        );
+        let source_path = root.join("Source");
+        let dest_path = root.join("Target");
+        std::fs::create_dir(&source_path).unwrap();
+        std::fs::create_dir(&dest_path).unwrap();
+        for (name, body) in [
+            ("file.txt", b"ordinary fixture" as &[u8]),
+            ("race-file.txt", b"race source"),
+            ("no-delete.txt", b"no DELETE access"),
+        ] {
+            std::fs::write(source_path.join(name), body).unwrap();
+        }
+        for name in ["folder", "race-folder"] {
+            let d = source_path.join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("child.txt"), format!("{name} child")).unwrap();
+        }
+        let (drive, names) = local_path(&root).unwrap();
+        let auth = walk(drive, &names).unwrap();
+        // Microsoft documents traverse/read-attributes on RootDirectory to
+        // avoid a sharing conflict during the kernel's relative target open.
+        // Open both children of the already held, verified authorized root;
+        // no intermediate or final reparse lookup is permitted.
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        let open_parent = |name: &str| {
+            let parent = relative_raw(
+                auth.last(),
+                OsStr::new(name),
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                SHARE_READ | SHARE_WRITE,
+                true,
+                None,
+            )
+            .unwrap();
+            plain_directory(&parent).unwrap();
+            assert_eq!(
+                identity(&parent).unwrap().volume,
+                identity(auth.last()).unwrap().volume
+            );
+            parent
+        };
+        let from = open_parent("Source");
+        let to = open_parent("Target");
+        assert_ne!(identity(&from).unwrap(), identity(&to).unwrap());
+
+        // Actual parent handles do not share delete, so a racing retarget is
+        // refused rather than redirecting a later operation to another parent.
+        assert!(std::fs::rename(&dest_path, root.join("retargeted-parent")).is_err());
+        assert!(std::fs::rename(&source_path, root.join("retargeted-source")).is_err());
+        assert!(source_path.is_dir() && dest_path.is_dir());
+        println!("PASS actual source and target parent handles pin names");
+
+        let file = member(&from, "file.txt", false, true).unwrap();
+        let original = snapshot(&file, false).unwrap();
+        assert!(std::fs::rename(source_path.join("file.txt"), source_path.join("retargeted.txt")).is_err());
+        absent(&to, "moved.txt", false);
+        assert!(cross_parent_no_replace(&file, &to, "..\\outside.txt").is_err());
+        cross_parent_no_replace(&file, &to, "moved.txt").unwrap();
+        assert_eq!(snapshot(&file, false).unwrap(), original);
+        absent(&from, "file.txt", false);
+        let moved = member(&to, "moved.txt", false, false).unwrap();
+        assert_eq!(snapshot(&moved, false).unwrap(), original);
+        drop(moved);
+        drop(file);
+        println!("PASS actual cross-parent file move uses held source and held target, exact file ID/DACL/bytes");
+
+        let dir = member(&from, "folder", true, true).unwrap();
+        let original = snapshot(&dir, true).unwrap();
+        let child_before = snapshot(&member(&dir, "child.txt", false, false).unwrap(), false).unwrap();
+        absent(&to, "moved-folder", true);
+        cross_parent_no_replace(&dir, &to, "moved-folder").unwrap();
+        absent(&from, "folder", true);
+        let moved = member(&to, "moved-folder", true, false).unwrap();
+        assert_eq!(snapshot(&dir, true).unwrap(), original);
+        assert_eq!(snapshot(&moved, true).unwrap(), original);
+        assert_eq!(
+            snapshot(&member(&moved, "child.txt", false, false).unwrap(), false).unwrap(),
+            child_before
+        );
+        drop(moved);
+        drop(dir);
+        println!("PASS actual cross-parent nonempty directory move preserves directory and child ID/DACL/bytes");
+
+        // Deterministic interleaving: actual destination creation by an
+        // independent thread AFTER observing absence and while source/parents
+        // are held. Kernel no-replace, not an extra precheck, must refuse.
+        let file = member(&from, "race-file.txt", false, true).unwrap();
+        let original = snapshot(&file, false).unwrap();
+        absent(&to, "raced.txt", false);
+        let race_path = dest_path.join("raced.txt");
+        std::thread::spawn(move || std::fs::write(race_path, b"independent racing destination").unwrap())
+            .join()
+            .unwrap();
+        let target = member(&to, "raced.txt", false, false).unwrap();
+        let racing = snapshot(&target, false).unwrap();
+        drop(target);
+        let err = cross_parent_no_replace(&file, &to, "raced.txt").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(snapshot(&file, false).unwrap(), original);
+        assert_eq!(
+            snapshot(&member(&from, "race-file.txt", false, false).unwrap(), false).unwrap(),
+            original
+        );
+        assert_eq!(
+            snapshot(&member(&to, "raced.txt", false, false).unwrap(), false).unwrap(),
+            racing
+        );
+        println!("PASS actual interleaved destination file preserved by atomic no-replace: {err}");
+        drop(file);
+
+        let dir = member(&from, "race-folder", true, true).unwrap();
+        let original = snapshot(&dir, true).unwrap();
+        let child = snapshot(&member(&dir, "child.txt", false, false).unwrap(), false).unwrap();
+        absent(&to, "raced-folder", true);
+        let race_path = dest_path.join("raced-folder");
+        std::thread::spawn(move || {
+            std::fs::create_dir(&race_path).unwrap();
+            std::fs::write(race_path.join("child.txt"), b"independent racing child").unwrap();
+        })
+        .join()
+        .unwrap();
+        let target = member(&to, "raced-folder", true, false).unwrap();
+        let racing = snapshot(&target, true).unwrap();
+        let racing_child = snapshot(&member(&target, "child.txt", false, false).unwrap(), false).unwrap();
+        drop(target);
+        let error = cross_parent_no_replace(&dir, &to, "raced-folder").unwrap_err();
+        assert_eq!(snapshot(&dir, true).unwrap(), original);
+        let source = member(&from, "race-folder", true, false).unwrap();
+        assert_eq!(snapshot(&source, true).unwrap(), original);
+        assert_eq!(snapshot(&member(&source, "child.txt", false, false).unwrap(), false).unwrap(), child);
+        let target = member(&to, "raced-folder", true, false).unwrap();
+        assert_eq!(snapshot(&target, true).unwrap(), racing);
+        assert_eq!(snapshot(&member(&target, "child.txt", false, false).unwrap(), false).unwrap(), racing_child);
+        drop(source);
+        drop(target);
+        drop(dir);
+        println!("PASS actual interleaved destination directory and child retained: {error}");
+
+        let no_delete = member(&from, "no-delete.txt", false, false).unwrap();
+        let before = snapshot(&no_delete, false).unwrap();
+        absent(&to, "must-not-appear.txt", false);
+        let denied = cross_parent_no_replace(&no_delete, &to, "must-not-appear.txt").unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied, "{denied}");
+        assert_eq!(snapshot(&no_delete, false).unwrap(), before);
+        absent(&to, "must-not-appear.txt", false);
+        println!("PASS actual source handle without DELETE permission cannot rename: {denied}");
+    }
+}
