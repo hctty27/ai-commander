@@ -5,6 +5,7 @@ on:
       - experiment/terminal-command-parser-20261224
       - experiment/terminal-wrapper-options-20261224
       - experiment/terminal-posix-ordered-reader-20261224
+      - experiment/terminal-posix-ast-vectors-20261224
     paths:
       - 'tests/command_parser_probe/**'
       - 'tests/fixtures/upstream_command_decisions_linux.json'
