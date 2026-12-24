@@ -933,9 +933,10 @@ impl Executor {
         ensure!(paths.len() <= 10, "preview limit 10 files");
         let mut summary = vec![];
         let mut items = vec![];
+        let read_limit = self.config.read_limit();
         for path in paths {
             let path = path.as_str().context("path must be string")?;
-            let result = self.read_local(&json!({"path":path,"length":1000}));
+            let result = self.read_local(&json!({"path":path,"length":read_limit}));
             let result = match result {
                 Ok(v) => v,
                 Err(e) => {
@@ -1076,7 +1077,22 @@ impl Executor {
                 .unwrap_or_else(|e| fail(format!("{e:#}")));
         }
         match self.execute(name, a) {
-            Ok(v) => ok(v),
+            Ok(v) => {
+                let mut result = ok(v);
+                // The original widget uses structuredContent as the save-success
+                // signal. Emit it only once an ordinary edit has succeeded;
+                // never synthesize it on an error or an LLM-facing call.
+                if name == "edit_block" && a["origin"].as_str() == Some("ui") {
+                    if let Some(path) = a["file_path"].as_str() {
+                        if let Ok(p) = self.relative(path) {
+                            if !documents::is_special(&file_view::extension(&p)) {
+                                result["structuredContent"] = self.ui_metadata(&p, false, false);
+                            }
+                        }
+                    }
+                }
+                result
+            }
             Err(e) => fail(format!("{e:#}")),
         }
     }
