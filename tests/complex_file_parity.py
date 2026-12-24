@@ -42,7 +42,7 @@ def run(root, device, call, check):
     check("XLSX object formula/rich text/error rewrite through MCP",
           not write(name, fixture["rewrite"]).get("isError") and target.is_file())
     check("XLSX cached result types and rich text MCP read",
-          read(name, "A1:J1") == fixture["read"])
+          read(name, "A1:M1") == fixture["read"])
     initial = parts(target)
     sheet = "xl/worksheets/sheet1.xml"
     c = cells(initial[sheet])
@@ -57,7 +57,13 @@ def run(root, device, call, check):
           and c["B1"].findtext(NS + "v") == "cached & 内容"
           and c["C1"].get("t") == "b" and c["C1"].findtext(NS + "v") == "0"
           and c["D1"].get("t") == "e" and c["D1"].findtext(NS + "v") == "#DIV/0!"
-          and c["G1"].find(NS + "v") is None)
+          and c["G1"].find(NS + "v") is None
+          and c["M1"].get("t") == "str" and c["M1"].find(NS + "v") is not None
+          and c["M1"].findtext(NS + "v") == "")
+    check("XLSX ExcelJS falsy-cache display fallback never affects literal false or zero",
+          read(name, "C1:C1") == [["[object Object]"]]
+          and read(name, "H1:H1") == [["[object Object]"]]
+          and read(name, "K1:L1") == [[False, 0]])
     runs = c["E1"].find(NS + "is").findall(NS + "r")
     style = runs[0].find(NS + "rPr")
     check("XLSX OOXML actual separate styled rich text runs",
@@ -74,7 +80,7 @@ def run(root, device, call, check):
           not write(name, fixture["append"], "append").get("isError")
           and read(name, "A2:B2") == fixture["append_read"])
     check("XLSX typed append preserves original row and ordinary permissions",
-          read(name, "A1:J1") == fixture["read"] and target.stat().st_mode & 0o777 == 0o640)
+          read(name, "A1:M1") == fixture["read"] and target.stat().st_mode & 0o777 == 0o640)
 
     # Original upstream-produced styled workbook: keep the surrounding package
     # and original cell style, even when replacing a value with an object.

@@ -219,10 +219,6 @@ fn cached_formula(a: &mut Attrs, v: &Value, calc_chain: bool) -> Result<String> 
         Value::Number(n) => {
             out.push_str(&format!("<v>{n}</v>"));
         }
-        Value::String(s) if s.is_empty() => {
-            // ExcelJS re-reading its own empty-string cache represents it
-            // as absent; do not fabricate a cached result in this case.
-        }
         Value::String(s) => {
             set_attr(a, "t", "str".to_owned());
             out.push_str(&format!("<v>{}</v>", limited_cell_text(s)?));

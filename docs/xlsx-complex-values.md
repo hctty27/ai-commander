@@ -4,7 +4,7 @@ Source reference: frozen DesktopCommanderMCP v0.3.9, `f293ae3fe2ad17ddee5fa2fdfe
 
 Original `write_file` rewrite/append and `edit_block` XLSX range/whole worksheet modes now additionally support these object values:
 
-- `{"formula":"SUM(A1:A5)","result":42}`, including finite numeric, nonempty text, Boolean and supported Excel error caches. A missing/null result is uncached. ExcelJS's empty-string cache does not roundtrip as a value; represented as uncached here. This is stored formula data; no recalculation or execution occurs.
+- `{"formula":"SUM(A1:A5)","result":42}`, including finite numeric, text, Boolean and supported Excel error caches. A missing/null result is uncached. The actual frozen original uses ExcelJS 4.4.0 `FormulaValue::_copyModel`, which omits falsy `result` fields from public `cell.value`; the native MCP reader therefore intentionally displays cached formula zero, false and empty strings as `[object Object]`, matching original read output. The real numeric/boolean zero and explicit empty-string caches remain encoded in the workbook; literal zero and false are unchanged. This is stored formula data; no recalculation or execution occurs.
 - `{"error":"#DIV/0!"}` and six other standard error values.
 - `{"richText":[{"text":"Important","font":{"bold":true,"color":{"argb":"FF336699"}}},{"text":" text"}]}`. Actual inline OOXML runs preserve text separation and common run properties bold, italic, strike, explicit ARGB, integer size, and name. This is not a complete font/style editor; theme colors, other font fields, hyperlinks and complex object variants remain unsupported rather than discarding attributes silently.
 

@@ -56,6 +56,12 @@
       {
         "formula": "\"a|[b]\"",
         "result": "a|[b]"
+      },
+      false,
+      0,
+      {
+        "formula": "\"\"",
+        "result": ""
       }
     ]
   ],
@@ -63,16 +69,19 @@
     [
       42,
       "cached & 内容",
-      false,
+      "[object Object]",
       {
         "error": "#DIV/0!"
       },
       "Rich  内容",
       "[object Object]",
       "[object Object]",
-      0,
+      "[object Object]",
       3,
-      "a|[b]"
+      "a|[b]",
+      false,
+      0,
+      "[object Object]"
     ]
   ],
   "append": [
