@@ -96,6 +96,9 @@ impl LocalOptions {
 }
 #[path = "agent/install.rs"]
 mod install;
+#[path = "agent/platform.rs"]
+mod agent_platform;
+use agent_platform::{LocalStop, require_unprivileged};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -133,10 +136,7 @@ fn main() -> Result<()> {
             }
         }
         Some("logout") => {
-            ensure!(
-                unsafe { libc::geteuid() } != 0,
-                "logout as the dedicated non-root device user"
-            );
+            require_unprivileged("logout as the dedicated non-root device user")?;
             let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
             ensure!(
                 !options.allow_write
@@ -276,10 +276,7 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
             .context("agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME")?,
         options.allow_remote_https,
     )?;
-    ensure!(
-        unsafe { libc::geteuid() } != 0,
-        "run test agent as a dedicated non-root user"
-    );
+    require_unprivileged("run test agent as a dedicated non-root user")?;
     let root = Executor::new(Path::new(args.get(2).context("missing authorized root")?))?
         .with_write(options.allow_write)
         .with_commands(options.commands)
@@ -470,22 +467,6 @@ enum Next {
     Conflict,
     Denied,
     Stop,
-}
-struct LocalStop {
-    term: tokio::signal::unix::Signal,
-    int: tokio::signal::unix::Signal,
-}
-impl LocalStop {
-    fn new() -> Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            term: signal(SignalKind::terminate())?,
-            int: signal(SignalKind::interrupt())?,
-        })
-    }
-    async fn wait(&mut self) {
-        tokio::select! {_=self.term.recv()=>{},_=self.int.recv()=>{}}
-    }
 }
 fn classify_error(error: WsError) -> Result<Next> {
     use std::io::ErrorKind;
