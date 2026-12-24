@@ -1,0 +1,64 @@
+name: Native truthful shell configuration
+on:
+  push:
+    branches: ['test/windows-shell-config-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Verify formatting and exact existing Linux default
+        run: |
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib device_config::tests:: -- --nocapture
+  windows-config:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Actual native build, config unit and formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib device_config::tests:: -- --nocapture
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Compile exact frozen upstream solely for native metadata reference
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Actual disposable standard-account original/native configuration and owned PowerShell
+        shell: powershell
+        run: |
+          & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe
+          if (-not $?) { exit 1 }
