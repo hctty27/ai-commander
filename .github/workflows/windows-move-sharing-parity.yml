@@ -1,0 +1,52 @@
+name: Native Windows ordinary move and sharing parity
+on:
+  push:
+    branches: ['test/windows-move-sharing-parity-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-move:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Exact ninth native source (test-only branch)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code 81f0e4cf8fbdb7dec6d791932e429211a4b9813e -- src Cargo.toml Cargo.lock
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Actual frozen source build
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Actual same-volume move and temporary source sharing lock under disposable standard account
+        shell: powershell
+        run: |
+          & tests/windows_move_parity_standard_account.ps1 -Agent target/debug/agent.exe
+          if (-not $?) { exit 1 }
