@@ -18,4 +18,7 @@ mod platform;
 pub use platform::Store;
 
 #[cfg(windows)]
-pub use platform::{InstallRecord, InstalledExecutable, MappedArtifact, WindowsInstallPrefix};
+pub use platform::{
+    BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact,
+    WindowsInstallPrefix,
+};

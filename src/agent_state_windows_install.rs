@@ -247,6 +247,13 @@ impl InstalledExecutable {
     }
 }
 
+/// Keeps the verified executing installed file open through the foreground
+/// device lifetime. No-write/no-delete sharing blocks path substitution.
+#[must_use = "retain the installed executable guard through the device lifecycle"]
+pub struct BoundInstalledExecutable {
+    _file: OwnedHandle,
+}
+
 pub struct WindowsInstallPrefix {
     chain: DirectoryChain,
     authorized: Option<DirectoryChain>,
@@ -635,6 +642,44 @@ impl WindowsInstallPrefix {
         let id = identity(&file)?;
         let digest = hash_copy(&file, None)?;
         Ok(InstalledExecutable { file, id, digest })
+    }
+
+    pub fn bind_running_executable(
+        &self,
+        digest: &str,
+    ) -> anyhow::Result<BoundInstalledExecutable> {
+        let before = image_name()?;
+        let file = open_executable(self.parent(), BINARY, &self.sid, GENERIC_READ, SHARE_READ)?;
+        let held_name = final_path(&file, 2)?;
+        ensure!(
+            before == held_name && image_name()? == held_name,
+            "remote must be invoked using the actual installed executable"
+        );
+        let id = identity(&file)?;
+        ensure!(
+            hash_copy(&file, None)? == digest,
+            "installed executable checksum mismatch"
+        );
+        // Repeat the actual mapped-name and native file identity checks with
+        // the no-write/no-delete handle retained. The name is not treated as
+        // an authoritative kernel image-section identity on its own.
+        private_executable(&file, &self.sid)?;
+        let named = open_executable(
+            self.parent(),
+            BINARY,
+            &self.sid,
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        )?;
+        ensure!(
+            identity(&named)? == id
+                && identity(&file)? == id
+                && final_path(&file, 2)? == held_name
+                && image_name()? == held_name,
+            "installed executable identity changed while verifying"
+        );
+        drop(named);
+        Ok(BoundInstalledExecutable { _file: file })
     }
 
     pub fn replace_binary(
