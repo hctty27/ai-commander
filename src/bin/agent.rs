@@ -317,7 +317,7 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
             .timeout(Duration::from_secs(5)),
     )?
     .build()?;
-    let mut history = History::open(store.as_ref().map(|s| s.history_file()))?;
+    let mut history = History::open_for_store(store.clone())?;
     let previous = store
         .as_ref()
         .map(|s| s.load(base.as_str()))
