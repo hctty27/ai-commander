@@ -296,4 +296,76 @@ fn raw_posix_structural_candidate(){
     for reason in &unsupported{eprintln!("UNSUPPORTED {reason}");}
     for mismatch in &mismatches{eprintln!("DIFFERENCE {mismatch}");}
     assert!(mismatches.is_empty(),"non-identical supported AST vectors");
+    assert!(unsupported.is_empty(),"current oracle unsupported rows");
+    assert_eq!((compared,syntax,expanded,known_first),(156,1,156,108));
+}
+
+fn ordered_check(command:&str,shell:&str,blocked:&Value,reviewed:&Value,tables:&Value,depth:usize)->Option<Value>{
+    if depth>64{return None;}
+    let reading=match read(command){
+        Ok((reading,reasons)) if reasons.is_empty()=>reading,
+        Ok(_)=>return None,
+        Err(error)=>{
+            // Original parse error spelling for this recognized tokenizer
+            // failure. Other parser failure translations are not yet covered.
+            if error.contains("UnterminatedSingleQuote"){
+                return Some(json!({"verdict":"failed","reason":"unterminated single quote","failureCategory":"parse_error","reader":"posix"}));
+            }
+            return None;
+        }
+    };
+    let (_,running)=crate::wrapper_options::expand_candidate_reader(&reading,shell);
+    if let Some(result)=crate::wrapper_options::known_first_decision(&running,blocked,reviewed){return Some(result);}
+    let mut unseen=vec![];
+    let mut failed=None;
+    for found in running.as_array()?{
+        let stage=crate::wrapper_options::posix_stage(found,tables)?;
+        unseen.extend(stage["unseen"].as_array()?.iter().cloned());
+        for mode in ["sameShell","nestedShell"]{
+            let run_shell=if mode=="sameShell"{shell}else{stage[mode]["shell"].as_str().or_else(||found["name"].as_str())?};
+            for text in stage[mode]["texts"].as_array()?{
+                let run_name=run_shell.rsplit('/').next().unwrap_or(run_shell).to_lowercase();
+                if ["cmd","cmd.exe","powershell","powershell.exe","pwsh","pwsh.exe"].contains(&run_name.as_str()){return None;}
+                let result=ordered_check(text.as_str()?,run_shell,blocked,reviewed,tables,depth+1)?;
+                match result["verdict"].as_str()?{
+                    "blocked"=>return Some(result),
+                    "failed"=>if failed.is_none(){failed=Some(result);},
+                    "unseen"=>unseen.extend(result["unseen"].as_array()?.iter().cloned()),
+                    _=>{},
+                }
+            }
+        }
+    }
+    if let Some(failed)=failed{return Some(failed);}
+    Some(if unseen.is_empty(){json!({"verdict":"allowed"})}else{json!({"verdict":"unseen","unseen":unseen})})
+}
+#[test]
+fn full_ordered_posix_stage_and_decisions(){
+    let fixture:Value=serde_json::from_str(include_str!("../../fixtures/upstream_posix_raw_readings.json")).unwrap();
+    let tables=crate::wrapper_options::stage_tables();
+    let(mut stages,mut decisions)=(0,0);
+    let mut differences=vec![];
+    for row in fixture["results"].as_array().unwrap(){
+        let id=row["id"].as_str().unwrap();
+        let command=row["command"].as_str().unwrap();
+        let shell=row["shell"].as_str().unwrap();
+        if let Ok((reading,reasons))=read(command){
+            if !reasons.is_empty(){differences.push(format!("{id}: unsupported reading: {}",reasons.join(", ")));continue;}
+            let (_,running)=crate::wrapper_options::expand_candidate_reader(&reading,shell);
+            let actual=running.as_array().unwrap().iter().map(|found|crate::wrapper_options::posix_stage(found,&tables)).collect::<Option<Vec<_>>>();
+            if let Some(actual)=actual{
+                if json!(actual)!=row["stages"]{differences.push(format!("{id}: stage actual={} expected={}",json!(actual),row["stages"]));}
+                else{stages+=actual.len();}
+            }else{differences.push(format!("{id}: unsupported nested reader stage"));}
+        }
+        let result=ordered_check(command,shell,&row["blocked"],&row["reviewed"],&tables,0);
+        if let Some(result)=result{
+            if result!=row["decision"]{differences.push(format!("{id}: decision actual={result} expected={}",row["decision"]));}
+            else{decisions+=1;}
+        }else{differences.push(format!("{id}: no exact candidate decision"));}
+    }
+    eprintln!("Full ordered POSIX experimental evaluation: {stages} matched per-command stages, {decisions} matched final decisions, {} differences",differences.len());
+    for difference in &differences{eprintln!("DIFFERENCE {difference}");}
+    assert!(differences.is_empty());
+    assert_eq!(decisions,157);
 }

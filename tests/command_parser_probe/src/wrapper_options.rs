@@ -519,3 +519,109 @@ pub(crate) fn known_first_decision(running:&Value,blocked:&Value,reviewed:&Value
             .map(|r|json!({"verdict":"blocked","name":r,"detectedExecutable":exe,"reader":"posix"}))
     })
 }
+
+// Exact frozen POSIX nested-text and script-file mode readers. Cross-platform
+// embedded PowerShell/CMD text stays explicitly outside this experiment.
+fn unique_push<T:PartialEq>(values:&mut Vec<T>,value:T){if !values.contains(&value){values.push(value);}}
+fn readings_run(read:&Readings,found:&Started,script:bool)->Value{
+    let mut texts=vec![];
+    for t in &read.texts{
+        let text=if let Some(at)=num(&t["at"]){
+            if let Some(to)=num(&t["to"]){found.texts[at..to].join(" ")}else{found.texts[at].clone()}
+        }else{t["text"].as_str().unwrap_or("").to_owned()};
+        unique_push(&mut texts,text);
+    }
+    let mut after=vec![];
+    for at in &read.operands{if *at<found.words.len(){unique_push(&mut after,found.words[*at].clone());}}
+    let unknown=read.hidden||read.texts.iter().any(|t|num(&t["at"]).is_some()&&t["text"].is_null())||
+        after.contains(&None)||(script&&after.len()>1);
+    let mut out=json!({"texts":texts});
+    if unknown{out["file"]=Value::Null;}
+    else if script&&after.len()==1{out["file"]=json!(after[0]);}
+    out
+}
+fn posix_shell_run(found:&Started,program:&str,tables:&Value)->Value{
+    let rules=&tables[if program=="fish"{"FISH_OPTIONS"}else{"BASH_OPTIONS"}];
+    readings_run(&read_options(&found.words,rules),found,true)
+}
+fn text_program_run(found:&Started,program:&str,tables:&Value)->Value{
+    let Some(entry)=table_map(&tables["TEXT_PROGRAMS"],program)else{return json!({"texts":[]});};
+    let rules=&entry["rules"];
+    let mut read=read_options(&found.words,rules);
+    let first=read.operands.iter().copied().min().unwrap_or(found.words.len()).min(found.words.len());
+    let mut indices=read.operands.clone();
+    if let Some(separator)=rules["separator"].as_str(){
+        for (j,word) in found.words.iter().enumerate(){if j>first&&word.as_deref()==Some(separator){unique_push(&mut indices,j+1);}}
+    }
+    for at in indices{
+        if let Some(sub)=subcommand(word(&found.words,at),rules){
+            let own=read_options(&found.words[at..],sub);
+            read.hidden|=own.hidden;
+            for mut t in own.texts{
+                t["after"]=json!(num(&t["after"]).unwrap()+at);
+                if let Some(v)=num(&t["at"]){t["at"]=json!(v+at);}
+                if let Some(v)=num(&t["to"]){t["to"]=json!(v+at);}
+                read.texts.push(t);
+            }
+        }
+    }
+    let mut run=readings_run(&read,found,false);
+    let shell=entry["shell"].as_str().unwrap();
+    run["shell"]=json!(shell);
+    let arguments=if let Some(after)=num(&rules["shellArgumentsAfter"]){
+        let mut indices=read.operands.clone();indices.sort_unstable();indices.dedup();
+        indices.into_iter().skip(after).filter(|i|*i<found.words.len()).collect::<Vec<_>>()
+    }else{vec![]};
+    if !run["texts"].as_array().unwrap().is_empty()||arguments.is_empty(){return run;}
+    let mut shell_words=Started{words:vec![Some(shell.into())],written:vec![shell.into()],texts:vec![shell.into()],start:found.start};
+    for at in arguments{shell_words.words.push(found.words[at].clone());shell_words.written.push(found.written[at].clone());shell_words.texts.push(found.texts[at].clone());}
+    let inner=posix_shell_run(&shell_words,shell,tables);
+    let mut texts=run["texts"].as_array().unwrap().clone();
+    for text in inner["texts"].as_array().unwrap(){unique_push(&mut texts,text.clone());}
+    run["texts"]=json!(texts);
+    if !(run.get("file").is_some()&&run["file"].is_null()){
+        if let Some(file)=inner.get("file"){run["file"]=file.clone();}
+    }
+    run
+}
+pub(crate) fn stage_tables()->Value{table_data().1}
+pub(crate) fn posix_stage(found:&Value,tables:&Value)->Option<Value>{
+    let started=Started::from_row(found);
+    let name=found["name"].as_str()?;
+    let program=normalized(name);
+    let mut same=json!({"texts":[]});
+    let mut nested=json!({"texts":[]});
+    let mut unseen=vec![];
+    if let Some(rules)=table_map(&tables["SAME_SHELL_PROGRAMS"],&program){
+        same=readings_run(&read_options(&started.words,rules),&started,false);
+        if same["texts"].as_array().is_some_and(|a|a.iter().any(|v|v=="!!")){same=json!({"texts":[],"file":null});}
+    }else if program=="eval"{
+        let from=if word(&started.words,1)==Some("--"){2}else{1};
+        if from<started.words.len(){same["texts"]=json!([started.texts[from..].join(" ")]);}
+        if started.words.get(from..).unwrap_or(&[]).contains(&None){same["file"]=Value::Null;}
+    }
+    const SHELLS:&[&str]=&["bash","sh","dash","zsh","ksh","ksh93","mksh","ash","fish"];
+    if SHELLS.contains(&program.as_str()){
+        // Original shellScriptFiles also handles explicit configuration and
+        // startup files; those modes need additional raw fixture coverage.
+        if started.words.iter().flatten().any(|w|w.starts_with("--init-file")||w.starts_with("--rcfile")){return None;}
+        nested=posix_shell_run(&started,&program,tables);
+    }else if matches!(program.as_str(),"cmd"|"cmd.exe"|"pwsh"|"pwsh.exe"|"powershell"|"powershell.exe"){
+        return None;
+    }else{nested=text_program_run(&started,&program,tables);}
+    if found["nameAtRunTime"]==true{
+        unseen.push(json!({"what":name,"inFile":false}));
+    }else{
+        if matches!(program.as_str(),"source"|"."){
+            if let Some(file)=started.words.get(1){
+                unseen.push(match file{Some(file)=>json!({"what":file,"inFile":true}),None=>json!({"what":name,"inFile":false})});
+            }
+        }else if SHELLS.contains(&program.as_str())||nested.get("shell").is_some(){
+            if let Some(file)=nested["file"].as_str(){unseen.push(json!({"what":file,"inFile":true}));}
+        }
+        let unknown=(same.get("file").is_some()&&same["file"].is_null())||
+            (nested.get("file").is_some()&&nested["file"].is_null());
+        if unknown&&!unseen.iter().any(|v|v["what"]==name&&v["inFile"]==false){unseen.push(json!({"what":name,"inFile":false}));}
+    }
+    Some(json!({"found":found,"sameShell":same,"nestedShell":nested,"unseen":unseen}))
+}
