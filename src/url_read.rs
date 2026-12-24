@@ -75,7 +75,7 @@ fn validate_addresses(addresses: &[SocketAddr]) -> Result<()> {
         "URL DNS resolution failed or too many records"
     );
     ensure!(
-        addresses.iter().all(|a| crate::cimd::public(a.ip())),
+        addresses.iter().all(|a| crate::public_net::public(a.ip())),
         "URL DNS resolved to a nonpublic address"
     );
     Ok(())

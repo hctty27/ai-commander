@@ -199,7 +199,7 @@ fn validate_relay(raw: &str, allow_remote_https: bool) -> Result<Url> {
         );
     }
     ensure!(
-        base.scheme() == "https" || !ai_commander::tls::explicit_ca(),
+        base.scheme() == "https" || !ai_commander::tls_client::explicit_ca(),
         "explicit TLS CA requires HTTPS; no plaintext fallback"
     );
     Ok(base)
@@ -210,7 +210,7 @@ async fn confirmed_logout(base: Url, store: Arc<Store>) -> Result<()> {
         println!("No saved device credential; no remote logout requested.");
         return Ok(());
     };
-    let client = ai_commander::tls::http_builder(
+    let client = ai_commander::tls_client::http_builder(
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -310,7 +310,7 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
     } else {
         root
     };
-    let http = ai_commander::tls::http_builder(
+    let http = ai_commander::tls_client::http_builder(
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -374,7 +374,7 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
         "ws"
     })
     .map_err(|_| anyhow::anyhow!("invalid scheme"))?;
-    let connector = ai_commander::tls::websocket_connector()?;
+    let connector = ai_commander::tls_client::websocket_connector()?;
     let mut signals = LocalStop::new()?;
     let mut ever_ready = false;
     let mut seen = SeenJobs::default();

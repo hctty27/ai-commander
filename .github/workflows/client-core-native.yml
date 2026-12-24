@@ -1,0 +1,55 @@
+name: Native client-core phase 1
+on:
+  push:
+    branches:
+      - 'test/client-core-split-20261224'
+permissions:
+  contents: read
+jobs:
+  native-windows-core:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Native no-default library and actual synthetic TLS transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p native-core-evidence
+          git rev-parse HEAD > native-core-evidence/commit.txt
+          rustc +1.91.1 -vV | tee native-core-evidence/rustc.txt
+          test "$(git rev-parse HEAD^)" = "8362e3b194a80e94935f9a845ddef3bde37a4c61"
+          git diff --exit-code HEAD^ HEAD -- Cargo.lock
+          cargo +1.91.1 tree --locked --no-default-features -e normal > native-core-evidence/dependencies.txt
+          ! grep -E '\b(axum|axum-server|rusqlite|oxide-auth|openidconnect|rmcp) v' native-core-evidence/dependencies.txt
+          cargo +1.91.1 test --locked --no-default-features --lib --color never 2>&1 | tee native-core-evidence/unit.txt
+          cargo +1.91.1 build --locked --no-default-features --features client-core-fixture --example client_core_tls_probe --color never
+          python tests/client_core_tls.py 2>&1 | tee native-core-evidence/tls.txt
+      - name: Full native agent remains unsupported (compiler diagnostic only)
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p native-core-evidence
+          set +e
+          cargo +1.91.1 check --locked --bin agent --color never > native-core-evidence/full-agent-compiler.txt 2>&1
+          status=$?
+          printf '%s\n' "$status" > native-core-evidence/full-agent-exit.txt
+          cat native-core-evidence/full-agent-compiler.txt
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::Full native agent check failed (exit $status); phase 1 proves only portable client core."
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-client-core-evidence
+          path: native-core-evidence/
+          if-no-files-found: error
