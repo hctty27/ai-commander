@@ -1,0 +1,57 @@
+name: Native factual shell configuration and single Console smoke
+on:
+  push:
+    branches: ['test/windows-shell-metadata-console-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Exact thirteenth-derived config and formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^)" = 589be7902c2ef3842ca271bde8f744536009eb13
+          test "$(git hash-object src/process/windows.rs)" = 039af69543c5f4e281a4c24af10619b82d5c5c7b
+          git diff --exit-code HEAD^^ -- src/process/windows.rs src/process/unix.rs Cargo.toml Cargo.lock
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib device_config::tests:: -- --nocapture
+  native-config:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Exact native candidate build and config unit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD^^) -ne '589be7902c2ef3842ca271bde8f744536009eb13') {throw 'unexpected base'}
+          if ((git hash-object src/process/windows.rs) -ne '039af69543c5f4e281a4c24af10619b82d5c5c7b') {throw 'Windows execution backend changed'}
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+          if ($LASTEXITCODE -ne 0) {exit 1}
+          Get-FileHash -LiteralPath target/debug/agent.exe -Algorithm SHA256
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib device_config::tests:: -- --nocapture
+          if ($LASTEXITCODE -ne 0) {exit 1}
+      - name: Actual standard-account WSS metadata and ONE implicit Console command
+        shell: powershell
+        run: |
+          & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe
+          if (-not $?) {exit 1}
