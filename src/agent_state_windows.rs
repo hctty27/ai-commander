@@ -1223,4 +1223,4 @@ impl Store {
 
 #[path = "agent_state_windows_install.rs"]
 mod installation;
-pub use installation::{InstallRecord, InstalledExecutable, MappedArtifact, WindowsInstallPrefix};
+pub use installation::{BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact, WindowsInstallPrefix};

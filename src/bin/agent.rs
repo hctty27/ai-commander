@@ -128,7 +128,6 @@ fn main() -> Result<()> {
         Some("upgrade") => install::upgrade(&args[2..]),
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
-        #[cfg(unix)]
         Some("remote") => {
             if args.get(2).is_some_and(|a| a == "--logout")
                 || args.get(4).is_some_and(|a| a == "--logout")
@@ -143,13 +142,33 @@ fn main() -> Result<()> {
                     }
                     _ => anyhow::bail!("expected remote --logout [--prefix ABS]"),
                 };
+                #[cfg(unix)]
                 let r = install::remote(&local)?;
+                #[cfg(windows)]
+                let r = install_windows::remote(&local)?;
                 let options = LocalOptions::parse(&r.args[4..])?;
                 let base = validate_relay(&r.args[1], options.allow_remote_https)?;
-                confirmed_logout(base, r.store)
+                #[cfg(unix)]
+                { confirmed_logout(base, r.store) }
+                #[cfg(windows)]
+                {
+                    let result = confirmed_logout(base, r.store.clone());
+                    drop(r);
+                    result
+                }
             } else {
-                let r = install::remote(&args[2..])?;
-                run(r.args, Some(r.store))
+                #[cfg(unix)]
+                {
+                    let r = install::remote(&args[2..])?;
+                    run(r.args, Some(r.store))
+                }
+                #[cfg(windows)]
+                {
+                    let r = install_windows::remote(&args[2..])?;
+                    let result = run(r.args.clone(), Some(r.store.clone()));
+                    drop(r);
+                    result
+                }
             }
         }
         Some("logout") => {
@@ -183,8 +202,8 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("uninstall") => install_windows::uninstall(&args[2..]),
         #[cfg(windows)]
-        Some("remote" | "service") => anyhow::bail!(
-            "This subcommand is not implemented on Windows yet; direct foreground run/logout and stopped-artifact install/upgrade/uninstall are supported. Windows installed remote and service lifecycle remain unsupported."
+        Some("service") => anyhow::bail!(
+            "This subcommand is not implemented on Windows yet; direct foreground run/logout and stopped-artifact install/upgrade/uninstall are supported. Windows installed remote is supported; Windows service lifecycle remains unsupported."
         ),
         _ => run(args, None),
     }

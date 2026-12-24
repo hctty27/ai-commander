@@ -1,14 +1,15 @@
 //! Windows stopped-artifact local installation. No downloads, privilege
 //! elevation, background service, or remote relay mutation.
 use super::{LocalOptions, require_unprivileged, validate_name, validate_relay};
-use ai_commander::agent_state::{MappedArtifact, WindowsInstallPrefix};
+use ai_commander::agent_state::{BoundInstalledExecutable, MappedArtifact, Store, WindowsInstallPrefix};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 const STATE: &str = "state";
+const BINARY: &str = "agent.exe";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows installed remote and service commands are not implemented yet. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service command is not implemented yet. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +65,19 @@ impl Launch {
             flags.push(command.clone());
         }
         Ok(flags)
+    }
+}
+
+impl Launch {
+    fn args(&self, prefix: &Path) -> Result<Vec<String>> {
+        let mut args = vec![
+            text_path(&prefix.join(BINARY))?.to_owned(),
+            self.relay.clone(),
+            text_path(&self.root)?.to_owned(),
+            self.name.clone(),
+        ];
+        args.extend(self.local_flags(prefix)?);
+        Ok(args)
     }
 }
 
@@ -206,7 +220,7 @@ pub fn install(args: &[String]) -> Result<()> {
         prefix.publish_binary(&source, &config.sha256)?;
     }
     println!(
-        "Verified Windows agent installed at {}. Direct foreground run requires explicit local arguments. Installed remote and service are not implemented yet. No device was started.",
+        "Verified Windows agent installed at {}. Direct foreground run requires explicit local arguments. Run the installed remote subcommand to pair or reconnect. Windows service is not implemented yet. No device was started.",
         prefix.path().join("agent.exe").display()
     );
     Ok(())
@@ -388,4 +402,36 @@ pub fn upgrade(args: &[String]) -> Result<()> {
         "Verified Windows agent upgraded. Local authorization and state retained. No device was started."
     );
     Ok(())
+}
+
+/// Owns the actual locked state and verified installed executable for the
+/// whole synchronous foreground run/logout. The dispatcher retains this
+/// object until the called runtime has fully returned.
+pub struct Remote {
+    pub args: Vec<String>,
+    pub store: Arc<Store>,
+    _prefix: WindowsInstallPrefix,
+    _image: BoundInstalledExecutable,
+}
+
+pub fn remote(args: &[String]) -> Result<Remote> {
+    require_unprivileged("run installed remote as a dedicated non-admin device user")?;
+    let path = match args {
+        [] => std::env::current_exe()?.parent().context("executable parent")?.to_owned(),
+        [flag, prefix] if flag == "--prefix" => PathBuf::from(prefix),
+        _ => anyhow::bail!("expected only optional --prefix ABS"),
+    };
+    ensure!(path.is_absolute(), "--prefix must be absolute");
+    text_path(&path)?;
+    // current_exe above is a candidate prefix only, never the identity proof.
+    let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let initial: Launch = serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    prefix.bind_root(&initial.root)?;
+    validate_config(&initial, &prefix)?;
+    let store = prefix.lock_state(false)?;
+    prefix.ensure_idle()?;
+    ensure!(get_config(&prefix)? == initial, "launch configuration changed before lock");
+    let image = prefix.bind_running_executable(&initial.sha256)?;
+    let args = initial.args(prefix.path())?;
+    Ok(Remote { args, store, _prefix: prefix, _image: image })
 }

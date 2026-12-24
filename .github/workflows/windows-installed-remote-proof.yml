@@ -1,0 +1,43 @@
+name: Windows installed remote native proof
+on:
+  push:
+    branches: ['test/windows-installed-remote-20261224']
+permissions:
+  contents: read
+jobs:
+  installed-remote:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+    - name: Pinned Rust
+      shell: pwsh
+      run: |
+        rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+        rustup override set 1.91.1
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install synthetic TLS fixture dependency
+      run: python -m pip install cryptography
+    - name: Exact formatter patch
+      shell: bash
+      run: |
+        mkdir -p proof
+        git rev-parse HEAD > proof/commit.txt
+        rustfmt --edition 2024 src/agent_state.rs src/agent_state_windows.rs src/agent_state_windows_install.rs src/bin/agent.rs src/bin/agent/install_windows.rs
+        git diff --binary > proof/format.patch
+        git diff --exit-code -- Cargo.toml Cargo.lock src/bin/agent/install.rs
+    - name: Build actual native agent
+      shell: pwsh
+      run: cargo build --locked --no-default-features --features device-runtime --bin agent
+    - name: Standard-user installed remote synthetic lifecycle
+      shell: powershell
+      run: |
+        & tests/windows_installed_remote.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath proof/installed-remote.log
+        if (-not $?) { exit 1 }
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: windows-installed-remote-proof
+        path: proof

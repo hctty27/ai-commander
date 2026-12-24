@@ -1,0 +1,353 @@
+param([Parameter(Mandatory=$true)][string]$Agent)
+$ErrorActionPreference = 'Stop'
+if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
+$agentPath = (Resolve-Path -LiteralPath $Agent).Path
+$nonce = [Guid]::NewGuid().ToString('N')
+$fixture = Join-Path "$env:SystemDrive\" ("aic-installed-remote-" + $nonce)
+$mockDir = Join-Path $env:RUNNER_TEMP ("aic-foreground-mock-" + $nonce)
+$userName = "aic" + $nonce.Substring(0,12)
+$mock = $null; $standard = $null; $local = $null; $sid = $null; $cred = $null
+$primaryFailure = $null
+$cleanupFailures = [Collections.Generic.List[string]]::new()
+$reported = 0
+function Show-Evidence {
+    $reportPath = Join-Path $fixture 'standard-report.txt'
+    if (Test-Path -LiteralPath $reportPath) {
+        $lines = @(Get-Content -LiteralPath $reportPath -ErrorAction SilentlyContinue)
+        if ($lines.Count -gt $script:reported) {
+            $lines | Select-Object -Skip $script:reported | ForEach-Object { Write-Output $_ }
+            $script:reported = $lines.Count
+        }
+    }
+    $statsPath = Join-Path $mockDir 'stats.json'
+    if (Test-Path -LiteralPath $statsPath) {
+        try { $s = Get-Content -LiteralPath $statsPath -Raw | ConvertFrom-Json; Write-Output ("MOCK COUNTS " + ($s | ConvertTo-Json -Compress)) } catch {}
+    }
+}
+function Assert([bool]$Condition,[string]$Label) {
+    if (-not $Condition) { throw $Label }
+    Write-Output "PASS $Label"
+}
+function Native([string]$Executable,[string[]]$Arguments) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $output = & $Executable @Arguments 2>&1 | Out-String; return @{Code=$LASTEXITCODE;Text=$output} }
+    finally { $ErrorActionPreference = $old }
+}
+try {
+    $help = Native $agentPath @('--help')
+    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 foreground device mode') -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote')) 'native Windows help is truthful'
+    foreach ($command in @('service')) {
+        $result = Native $agentPath @($command)
+        Assert ($result.Code -ne 0 -and $result.Text.Contains('This subcommand is not implemented on Windows yet')) "native Windows $command explicitly unsupported"
+    }
+    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+        $wsl = Native 'wsl.exe' @('--list','--quiet')
+        Write-Output "OBSERVATION WSL list exited $($wsl.Code); no WSL install/configuration or real relay started"
+        Write-Output (($wsl.Text -replace [char]0, '').Trim())
+    } else { Write-Output 'OBSERVATION WSL unavailable; no real Linux relay lifecycle claimed' }
+    New-Item -ItemType Directory -Path $fixture,$mockDir | Out-Null
+    $elevatedState = Join-Path $fixture 'ElevatedState'
+    $elevated = Native $agentPath @('http://127.0.0.1:9/', $fixture, 'synthetic-elevated', '--state-dir', $elevatedState)
+    Assert ($elevated.Code -ne 0 -and $elevated.Text.Contains('dedicated non-root user') -and -not (Test-Path -LiteralPath $elevatedState)) 'elevated actual agent refuses before state creation'
+    # Normal disposable local-account creation; no elevation or token impersonation.
+    $random = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($random) } finally { $rng.Dispose() }
+    $password = [Convert]::ToBase64String($random) + '!aA1'
+    $secure = ConvertTo-SecureString $password -AsPlainText -Force
+    $password = $null
+    $local = New-LocalUser -Name $userName -Password $secure -Description 'Disposable AI Commander CI fixture' -AccountNeverExpires
+    $sid = $local.SID.Value
+    $users = Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
+    if (-not (Get-LocalGroupMember -Group $users.Name | Where-Object {$_.SID.Value -eq $sid})) {
+        Add-LocalGroupMember -Group $users.Name -Member $local
+    }
+    $admins = Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    Assert (-not (Get-LocalGroupMember -Group $admins.Name | Where-Object {$_.SID.Value -eq $sid})) 'disposable account is not an administrator group member'
+    $cred = [Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$userName", $secure)
+    $secure = $null
+    # Only this freshly created fixture receives the standard-account grant.
+    $principal = "*$sid"
+    & icacls.exe $fixture /grant "$($principal):(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'synthetic fixture ACL grant failed' }
+    Copy-Item -LiteralPath $agentPath -Destination (Join-Path $fixture 'agent.exe')
+    $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $fixture 'agent.exe')).Hash.ToLowerInvariant()
+    New-Item -ItemType Directory -Path (Join-Path $fixture 'Allowed') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fixture 'Allowed\fixture.txt'),"SYNTHETIC WINDOWS FOREGROUND")
+    [IO.File]::WriteAllText((Join-Path $fixture 'outside.txt'),"OUTSIDE SENTINEL")
+    $python = (Get-Command python).Source
+    $mockScript = (Resolve-Path -LiteralPath 'tests/windows_foreground_mock_wire.py').Path
+    $mock = Start-Process -FilePath $python -ArgumentList @(('"{0}"' -f $mockScript), ('"{0}"' -f $mockDir), ('"{0}"' -f (Join-Path $fixture 'release'))) -PassThru -RedirectStandardOutput (Join-Path $mockDir 'server.out') -RedirectStandardError (Join-Path $mockDir 'server.err')
+    $readyPath = Join-Path $mockDir 'ready.json'
+    for ($i=0; $i -lt 100 -and -not (Test-Path -LiteralPath $readyPath); $i++) {
+        if ($mock.HasExited) { throw 'loopback mock failed before ready' }
+        Start-Sleep -Milliseconds 200
+    }
+    $ready = Get-Content -LiteralPath $readyPath -Raw | ConvertFrom-Json
+    Copy-Item -LiteralPath $ready.ca -Destination (Join-Path $fixture 'synthetic-ca.pem')
+    # Local synthetic script with no secret; use normal local-script policy.
+    # Password never appears in commands, environment, logs, or on disk.
+    $body = @'
+$ErrorActionPreference = 'Stop'
+$base = '__FIXTURE__'
+$origin = '__ORIGIN__'
+$expectedSid = '__SID__'
+$digest = '__DIGEST__'
+$source = Join-Path $base 'agent.exe'
+$allowed = Join-Path $base 'Allowed'
+$prefix = Join-Path $base 'Installed'
+$binary = Join-Path $prefix 'agent.exe'
+$config = Join-Path $prefix 'launch.json'
+$state = Join-Path $prefix 'state'
+$release = Join-Path $base 'release'
+$ready = Join-Path $base 'release.ready'
+$env:AIC_TLS_CA = Join-Path $base 'synthetic-ca.pem'
+$report = Join-Path $base 'standard-report.txt'
+$credential = Join-Path $state 'credential.json'
+$history = Join-Path $state 'tool-history.jsonl'
+$child = $null
+$failed = $false
+function Check([bool]$ok,[string]$label) {
+    if (-not $ok) { throw $label }
+    Add-Content -LiteralPath $report -Value ("PASS " + $label)
+}
+function Invoke-Agent([string]$exe,[string[]]$argv) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $exe @argv 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            Add-Content -LiteralPath $report -Value ("AGENT " + ($line -replace '[A-Za-z0-9_-]{40,}','[redacted]'))
+            $line
+        } | Out-String
+        return @{Code=$LASTEXITCODE;Text=$out}
+    } finally { $ErrorActionPreference = $old }
+}
+function Digest([string]$path) {
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+function Require-Private([string]$path,[uint32]$mask) {
+    if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
+    else { $acl = [IO.File]::GetAccessControl($path) }
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    Check ($owner -eq $expectedSid -and $acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference.Value -eq $expectedSid -and [uint32]$rules[0].FileSystemRights -eq $mask -and $rules[0].AccessControlType -eq 'Allow') ('private owner-only exact ACL on ' + [IO.Path]::GetFileName($path))
+}
+function Verify-Result($r,[bool]$success,[string]$message,[string]$label) {
+    $ok = (($r.Code -eq 0) -eq $success) -and $r.Text.Contains($message)
+    if (-not $ok) { Add-Content -LiteralPath $report -Value ("DIAGNOSTIC " + ($r.Text -replace '[A-Za-z0-9_-]{40,}','[redacted]')) }
+    Check $ok $label
+}
+try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    Check ($identity.User.Value -eq $expectedSid -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'actual fresh local standard account token'
+    Check ((Digest $source) -eq $digest) 'source matches independent parent checksum'
+    $r = Invoke-Agent $source @('install','--prefix',$prefix,'--sha256',$digest,'--relay',$origin,'--root',$allowed,'--name','synthetic-windows-foreground')
+    Check ($r.Code -eq 0 -and (Digest $binary) -eq $digest) 'actual native installation and exact artifact digest'
+    Require-Private $binary 0x1301bf
+    Require-Private $config 0x13019f
+    Require-Private $state 0x1f01ff
+    $configDigest = Digest $config
+    $r = Invoke-Agent $source @('remote','--prefix',$prefix)
+    Verify-Result $r $false 'actual installed executable' 'external same-byte executable cannot run installed remote'
+    $r = Invoke-Agent $binary @('remote','--allow-write')
+    Verify-Result $r $false 'expected only optional --prefix ABS' 'remote cannot override installed permissions'
+    $journal = Join-Path $prefix '.upgrade.json'
+    [IO.File]::WriteAllText($journal,'synthetic pending')
+    $r = Invoke-Agent $binary @('remote')
+    Verify-Result $r $false 'interrupted upgrade' 'pending upgrade prevents remote startup'
+    Remove-Item -LiteralPath $journal -Force
+    $saved = [IO.File]::ReadAllBytes($config)
+    try {
+        $text = [Text.Encoding]::UTF8.GetString($saved)
+        [IO.File]::WriteAllText($config,$text.Replace($digest,('0' * 64)),[Text.UTF8Encoding]::new($false))
+        $r = Invoke-Agent $binary @('remote')
+        Verify-Result $r $false 'checksum mismatch' 'wrong launch checksum prevents remote startup'
+    } finally { [IO.File]::WriteAllBytes($config,$saved) }
+    Check ((Digest $config) -eq $configDigest) 'synthetic launch receipt restored byte for byte'
+    $alias = Join-Path $prefix 'alias.exe'
+    & cmd.exe /d /c mklink /H $alias $binary | Out-Null
+    Check ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $alias)) 'synthetic hardlink exists'
+    try {
+        $r = Invoke-Agent $binary @('remote')
+        Verify-Result $r $false 'single-link' 'hardlinked installed image rejected'
+    } finally { Remove-Item -LiteralPath $alias -Force }
+    Check (-not (Test-Path -LiteralPath $credential)) 'all invalid invocations failed before pairing'
+    $stdout = Join-Path $base 'installed.out'; $stderr = Join-Path $base 'installed.err'
+    $child = Start-Process -FilePath $binary -ArgumentList @('remote') -WorkingDirectory $prefix -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    while (-not (Test-Path -LiteralPath $ready) -and -not $child.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (-not (Test-Path -LiteralPath $ready)) {
+        foreach ($log in @($stdout,$stderr)) {
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | ForEach-Object { Add-Content -LiteralPath $report -Value ("AGENT " + ($_ -replace '[A-Za-z0-9_-]{40,}','[redacted]')) } }
+        }
+    }
+    Check ((Test-Path -LiteralPath $ready) -and -not $child.HasExited) 'actual installed default remote WSS ready with barrier held'
+    $moved = Join-Path $prefix 'moved.exe'
+    $renamed = $false
+    try { [IO.File]::Move($binary,$moved); $renamed=$true }
+    catch {}
+    if ($renamed) { [IO.File]::Move($moved,$binary) }
+    Check (-not $renamed) 'active installed handle denies same-owner image rename'
+    $writer = $null
+    try { $writer=[IO.File]::Open($binary,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)) } catch {}
+    $writable = $null -ne $writer
+    if ($writer) { $writer.Dispose() }
+    Check (-not $writable) 'active installed handle denies same-owner write open'
+    $r = Invoke-Agent $source @('uninstall','--prefix',$prefix)
+    Check ($r.Code -ne 0) 'live locked state rejects external uninstall'
+    $r = Invoke-Agent $source @('upgrade','--prefix',$prefix,'--sha256',$digest)
+    Check ($r.Code -ne 0) 'live locked state rejects external upgrade'
+    Check ((Digest $binary) -eq $digest -and (Digest $config) -eq $configDigest -and -not (Test-Path -LiteralPath $journal)) 'failed live lifecycle attempts retained exact receipts and image'
+    [IO.File]::WriteAllText($release,'continue synthetic mock')
+    Check ($child.WaitForExit(25000)) 'actual installed remote exits after mock shutdown'
+    $out = ''
+    foreach ($log in @($stdout,$stderr)) {
+        $out += [IO.File]::ReadAllText($log)
+        Get-Content -LiteralPath $log | ForEach-Object { Add-Content -LiteralPath $report -Value ("AGENT " + ($_ -replace '[A-Za-z0-9_-]{40,}','[redacted]')) }
+    }
+    Check ($child.ExitCode -eq 0 -and $out.Contains('Device ready') -and $out.Contains('Pairing code:')) 'actual installed pairing and shutdown succeeded'
+    [IO.File]::Move($binary,$moved)
+    [IO.File]::Move($moved,$binary)
+    Check ((Digest $binary) -eq $digest) 'after shutdown held installed executable rename lock released'
+    Require-Private $credential 0x13019f
+    Require-Private $history 0x13019f
+    $r = Invoke-Agent $binary @('remote','--prefix',$prefix)
+    Verify-Result $r $true 'Device ready' 'installed explicit prefix reconnect succeeds'
+    Check (-not $r.Text.Contains('Pairing code:')) 'reconnect did not pair again'
+    $r = Invoke-Agent $binary @('remote','--logout','--prefix',$prefix)
+    Verify-Result $r $false 'remote logout receipt mismatch' 'installed remote rejects mismatched mock logout receipt'
+    Check (Test-Path -LiteralPath $credential) 'mismatch retained credential'
+    $r = Invoke-Agent $binary @('remote','--prefix',$prefix,'--logout')
+    Verify-Result $r $true 'saved credential removed' 'installed remote matching mock receipt removes credential'
+    Check (-not (Test-Path -LiteralPath $credential) -and (Test-Path -LiteralPath $history)) 'logout retained actual history only'
+    $r = Invoke-Agent $binary @('remote','--logout')
+    Verify-Result $r $true 'No saved device credential' 'repeat installed logout no new remote request'
+    Check ((Digest $config) -eq $configDigest) 'installed launch receipt unchanged throughout'
+    $r = Invoke-Agent $source @('uninstall','--prefix',$prefix)
+    Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $binary) -and (Test-Path -LiteralPath $config) -and (Test-Path -LiteralPath $history)) 'stopped external uninstall retains config and history'
+} catch {
+    Add-Content -LiteralPath $report -Value ("FAIL " + ($_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'))
+    $failed = $true
+} finally {
+    if ($child -and -not $child.HasExited) {
+        try { [IO.File]::WriteAllText($release,'cleanup'); if (-not $child.WaitForExit(3000)) { Stop-Process -Id $child.Id -Force; $null=$child.WaitForExit(10000) } }
+        catch { $failed=$true }
+    }
+    if (Test-Path -LiteralPath $prefix) {
+        try { Remove-Item -LiteralPath $prefix -Recurse -Force -ErrorAction Stop }
+        catch { Add-Content -LiteralPath $report -Value 'FAIL standard-user fixture cleanup'; $failed=$true }
+    }
+}
+if ($failed) { exit 1 }
+exit 0
+'@
+    $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid).Replace('__DIGEST__',$expected)
+    # CreateProcessWithLogonW has a small command-line bound. Use a short
+    # -File invocation, not an oversized encoded command. No policy bypass.
+    $scriptPath = Join-Path $fixture 'standard-test.ps1'
+    [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
+    $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
+    Write-Output 'OBSERVATION normal standard-account logon process started'
+    $deadline = [DateTime]::UtcNow.AddSeconds(120)
+    while (-not $standard.WaitForExit(3000)) {
+        Show-Evidence
+        if ([DateTime]::UtcNow -ge $deadline) { throw 'standard-user synthetic agent test timed out' }
+    }
+    Show-Evidence
+    if ($standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
+    $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
+    Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.read -eq 2 -and $counts.escape -eq 2 -and $counts.usage -eq 2 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0) 'loopback MOCK TLS wire counts: one pair, two ready/read/escape/history/shutdown, two revoke receipts, no errors'
+    Write-Output 'This was a synthetic mock-wire lifecycle, not the real Linux relay or real service registration.'
+} catch {
+    $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'
+    Write-Output ("FAIL primary: " + $primaryFailure)
+    Show-Evidence
+    $outPath = Join-Path $mockDir 'server.out'
+    if (Test-Path -LiteralPath $outPath) { Get-Content -LiteralPath $outPath | Select-Object -Last 20 }
+} finally {
+    if ($mock -and -not $mock.HasExited) {
+        Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
+        if (-not $mock.WaitForExit(10000)) { $cleanupFailures.Add('mock process did not exit') }
+    }
+    if ($sid) {
+        $ownedIds = [Collections.Generic.List[int]]::new()
+        Get-CimInstance Win32_Process | ForEach-Object {
+            try {
+                $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop
+                if ($owner.Sid -eq $sid) { $ownedIds.Add([int]$_.ProcessId) }
+            } catch {}
+        }
+        foreach ($ownedPid in $ownedIds) {
+            Stop-Process -Id $ownedPid -Force -ErrorAction SilentlyContinue
+            try { Wait-Process -Id $ownedPid -Timeout 10 -ErrorAction SilentlyContinue } catch {}
+        }
+        if ($standard -and -not $standard.HasExited -and -not $standard.WaitForExit(10000)) {
+            $cleanupFailures.Add('standard wrapper still running')
+        }
+        # Give the actual owner a normal short-logon cleanup after stopping
+        # the synthetic agent; even timeout cannot leave inaccessible private
+        # state behind. No credential data is read and no elevation is invoked.
+        if ((Test-Path -LiteralPath $fixture) -and $cred) {
+            try {
+                $ownerScript = Join-Path $fixture 'owner-cleanup.ps1'
+                $ownerBody = @'
+$ErrorActionPreference = 'Stop'
+$base = '__FIXTURE__'
+foreach ($owned in @((Join-Path $base 'Installed'))) {
+    if (Test-Path -LiteralPath $owned) { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
+    if (Test-Path -LiteralPath $owned) { throw 'synthetic private state retained' }
+}
+exit 0
+'@
+                [IO.File]::WriteAllText($ownerScript,$ownerBody.Replace('__FIXTURE__',$fixture),[Text.UTF8Encoding]::new($true))
+                $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
+                if (-not $ownerCleanup.WaitForExit(30000)) {
+                    Stop-Process -Id $ownerCleanup.Id -Force -ErrorAction SilentlyContinue
+                    [void]$ownerCleanup.WaitForExit(10000)
+                    $cleanupFailures.Add('standard-owner cleanup timed out')
+                } elseif ($ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed') }
+                else { Write-Output 'PASS actual standard owner verified all protected synthetic state removed' }
+            } catch { $cleanupFailures.Add('standard-owner cleanup logon failed') }
+        }
+        # Normal owner cleanup precedes removing the exact synthetic directory.
+        if (Test-Path -LiteralPath $fixture) {
+            Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $fixture) {
+                & takeown.exe /F $fixture /R /D Y | Out-Null
+                & icacls.exe $fixture /grant '*S-1-5-32-544:(OI)(CI)F' /T /C | Out-Null
+                for ($i=0; $i -lt 10 -and (Test-Path -LiteralPath $fixture); $i++) {
+                    Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 300
+                }
+            }
+        }
+        Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" | Remove-CimInstance -ErrorAction SilentlyContinue
+        Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue
+        if (Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue) {
+            $cleanupFailures.Add('synthetic account retained')
+        } else { Write-Output 'PASS disposable synthetic account removed' }
+        if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") {
+            $cleanupFailures.Add('synthetic profile retained')
+        } else { Write-Output 'PASS disposable synthetic profile removed' }
+    } elseif (Test-Path -LiteralPath $fixture) {
+        Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    for ($i=0; $i -lt 10 -and (Test-Path -LiteralPath $mockDir); $i++) {
+        Remove-Item -LiteralPath $mockDir -Recurse -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+    }
+    if (Test-Path -LiteralPath $fixture) { $cleanupFailures.Add('synthetic fixture directory retained') }
+    else { Write-Output 'PASS synthetic agent fixture removed' }
+    if (Test-Path -LiteralPath $mockDir) { $cleanupFailures.Add('synthetic mock directory retained') }
+    else { Write-Output 'PASS synthetic local mock directory removed' }
+    foreach ($failure in $cleanupFailures) { Write-Output ("FAIL cleanup: " + $failure) }
+}
+if ($primaryFailure -or $cleanupFailures.Count -gt 0) {
+    throw 'foreground synthetic diagnostic unsuccessful; see stage evidence and cleanup results above'
+}
