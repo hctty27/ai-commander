@@ -213,8 +213,12 @@ fn image_geometry(doc: &Document, stream: &Stream) -> Result<(u32, u32, usize)> 
         );
         1 // packed palette index, not a grayscale sample
     } else {
-        ensure!(bits == 8, "unsupported PDF image bit depth");
-        match get(doc, stream, b"ColorSpace")?.as_name()? {
+        let color = get(doc, stream, b"ColorSpace")?.as_name()?;
+        ensure!(
+            bits == 8 || (matches!(bits, 2 | 4) && matches!(color, b"DeviceGray" | b"G")),
+            "unsupported PDF image bit depth"
+        );
+        match color {
             b"DeviceGray" | b"G" => 1,
             b"DeviceRGB" | b"RGB" => 3,
             _ => bail!("unsupported PDF image color space"),
@@ -308,6 +312,30 @@ fn decode_indexed(
             "unsupported PDF indexed decode array"
         );
     }
+    let data = decode_packed_samples(doc, stream, w, h, bits, "indexed")?;
+    let row = (w as usize * bits).div_ceil(8);
+    let mut out = Vec::with_capacity(w as usize * h as usize * n);
+    for line in data.chunks_exact(row) {
+        for x in 0..w as usize {
+            let bit = x * bits;
+            let index = ((line[bit / 8] as usize) >> (8 - bits - bit % 8)) & max;
+            ensure!(index <= hi, "PDF indexed sample outside palette");
+            out.extend_from_slice(&palette[index * n..(index + 1) * n]);
+        }
+    }
+    Ok((out, n))
+}
+
+// Common byte-aligned packed samples for indexed images and the original's
+// ordinary 2/4-bit grayscale images. Keep all old pixel/expansion bounds.
+fn decode_packed_samples(
+    doc: &Document,
+    stream: &Stream,
+    w: u32,
+    h: u32,
+    bits: usize,
+    kind: &str,
+) -> Result<Vec<u8>> {
     let filters = if stream.dict.get(b"Filter").is_ok() {
         stream.filters()?
     } else {
@@ -315,7 +343,7 @@ fn decode_indexed(
     };
     ensure!(
         matches!(filters.as_slice(), [] | [b"FlateDecode"] | [b"Fl"]),
-        "unsupported PDF indexed image filter"
+        "unsupported PDF {kind} image filter"
     );
     let params = match stream.dict.get(b"DecodeParms") {
         Ok(v) => match resolve(doc, v)? {
@@ -342,7 +370,7 @@ fn decode_indexed(
                 && param(b"Colors", 1)? == 1
                 && param(b"Columns", 1)? == w as i64
                 && param(b"BitsPerComponent", 8)? == bits as i64,
-            "PDF indexed predictor geometry mismatch"
+            "PDF {kind} predictor geometry mismatch"
         );
     }
     // Each packed row is byte aligned. Ignore trailing padding bits, not
@@ -353,10 +381,10 @@ fn decode_indexed(
         1 => expected,
         2 if bits == 8 => expected,
         10..=15 => expected + h as usize,
-        _ => bail!("unsupported PDF indexed predictor"),
+        _ => bail!("unsupported PDF {kind} predictor"),
     };
     let raw = bounded_stream(stream, cap)?;
-    ensure!(raw.len() == cap, "PDF indexed image sample length mismatch");
+    ensure!(raw.len() == cap, "PDF {kind} image sample length mismatch");
     let data = match pred {
         1 => raw,
         2 => {
@@ -371,16 +399,55 @@ fn decode_indexed(
         10..=15 => png_predictor(&raw, row, h as usize, 1, pred)?,
         _ => unreachable!(),
     };
-    let mut out = Vec::with_capacity(w as usize * h as usize * n);
+    Ok(data)
+}
+
+fn decode_packed_gray(
+    doc: &Document,
+    stream: &Stream,
+    w: u32,
+    h: u32,
+    bits: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        matches!(bits, 2 | 4),
+        "unsupported PDF packed grayscale bit depth"
+    );
+    // No new mask behavior: the existing 8-bit alpha path remains unchanged.
+    if let Ok(mask) = stream.dict.get(b"SMask") {
+        ensure!(
+            matches!(resolve(doc, mask)?, Object::Name(name) if name == b"None"),
+            "unsupported PDF packed grayscale soft mask"
+        );
+    }
+    let mut reverse = false;
+    if let Ok(decode) = stream.dict.get(b"Decode") {
+        let d = resolve(doc, decode)?.as_array()?;
+        let number = |o: &Object| match o {
+            Object::Integer(x) => Some(*x as f64),
+            Object::Real(x) => Some(*x as f64),
+            _ => None,
+        };
+        ensure!(d.len() == 2, "invalid PDF packed grayscale decode array");
+        match (number(resolve(doc, &d[0])?), number(resolve(doc, &d[1])?)) {
+            (Some(0.0), Some(1.0)) => {}
+            (Some(1.0), Some(0.0)) => reverse = true,
+            _ => bail!("unsupported PDF packed grayscale decode array"),
+        }
+    }
+    let data = decode_packed_samples(doc, stream, w, h, bits, "packed grayscale")?;
+    let row = (w as usize * bits).div_ceil(8);
+    let max = (1usize << bits) - 1;
+    let mut out = Vec::with_capacity(w as usize * h as usize);
     for line in data.chunks_exact(row) {
         for x in 0..w as usize {
             let bit = x * bits;
-            let index = ((line[bit / 8] as usize) >> (8 - bits - bit % 8)) & max;
-            ensure!(index <= hi, "PDF indexed sample outside palette");
-            out.extend_from_slice(&palette[index * n..(index + 1) * n]);
+            let value = ((line[bit / 8] as usize) >> (8 - bits - bit % 8)) & max;
+            let value = if reverse { max - value } else { value };
+            out.push((value * 255 / max) as u8);
         }
     }
-    Ok((out, n))
+    Ok(out)
 }
 
 fn decode_samples(doc: &Document, stream: &Stream, w: u32, h: u32, n: usize) -> Result<Vec<u8>> {
@@ -558,7 +625,12 @@ fn decode_image(doc: &Document, stream: &Stream) -> Result<DynamicImage> {
     let (data, n) = if let Some(space) = indexed_space(doc, stream)? {
         decode_indexed(doc, stream, w, h, space)?
     } else {
-        (decode_samples(doc, stream, w, h, n)?, n)
+        let bits = get(doc, stream, b"BitsPerComponent")?.as_i64()?;
+        if matches!(bits, 2 | 4) {
+            (decode_packed_gray(doc, stream, w, h, bits as usize)?, n)
+        } else {
+            (decode_samples(doc, stream, w, h, n)?, n)
+        }
     };
     if let Ok(mask) = stream.dict.get(b"SMask") {
         // /None explicitly means no soft mask.
@@ -570,6 +642,7 @@ fn decode_image(doc: &Document, stream: &Stream) -> Result<DynamicImage> {
                 mw == w
                     && mh == h
                     && mn == 1
+                    && get(doc, mask, b"BitsPerComponent")?.as_i64()? == 8
                     && indexed_space(doc, mask)?.is_none()
                     && mask.dict.get(b"SMask").is_err()
                     && mask.dict.get(b"Matte").is_err(),
@@ -628,6 +701,35 @@ fn encode_webp(mut img: DynamicImage) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_gray_raw_pixels_match_original_reference() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/pdf_packed_gray_fixture.json")).unwrap();
+        let bytes = STANDARD
+            .decode(fixture["initial"].as_str().unwrap())
+            .unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        let two = [0, 85, 170, 255];
+        let four = [0, 51, 102, 153, 204, 255];
+        let two_inv = [255, 170, 85, 0];
+        let four_inv = [255, 204, 153, 102, 51, 0];
+        for (id, w, h, values) in [
+            (8, 65, 21, two.as_slice()),
+            (9, 67, 23, two.as_slice()),
+            (10, 65, 25, four.as_slice()),
+            (11, 67, 26, four_inv.as_slice()),
+            (12, 65, 28, two_inv.as_slice()),
+            (13, 69, 29, four_inv.as_slice()),
+        ] {
+            let stream = doc.get_object((id, 0)).unwrap().as_stream().unwrap();
+            let raw = decode_image(&doc, stream).unwrap().to_luma8();
+            assert_eq!(raw.dimensions(), (w, h));
+            for (x, _, pixel) in raw.enumerate_pixels() {
+                assert_eq!(pixel.0[0], values[x as usize * values.len() / w as usize]);
+            }
+        }
+    }
+
     #[test]
     fn indexed_palette_raw_pixels_match_synthetic_reference() {
         let fixture: Value =
