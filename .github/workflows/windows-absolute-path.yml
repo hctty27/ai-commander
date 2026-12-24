@@ -1,0 +1,79 @@
+name: Native Windows ordinary absolute path baseline
+on:
+  push:
+    branches: ['test/windows-absolute-path-baseline-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  static-artifact-evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify exact eighth ZIP bytes and inner binary checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/17791298189/zip -o agent.zip
+          curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/17790554996/zip -o server.zip
+          printf '%s\n' '5639cc47b9576d953243a50a359d8f16a702f8b8d3a84c4887638dc6c6003822  agent.zip' 'bf2a0f1cdf26a4591713d0a7e09d8b535a798b276635babaebdeecce09f1138c  server.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import hashlib,pathlib,re,zipfile
+          for name in ('agent','server'):
+              with zipfile.ZipFile(name+'.zip') as z:
+                  files=set(z.namelist())
+                  assert files=={name,'SHA256SUMS'},files
+                  manifest=z.read('SHA256SUMS').decode().strip()
+                  digest,file=manifest.split(maxsplit=1)
+                  assert re.fullmatch(r'[a-f0-9]{64}',digest) and file.lstrip('*')==name
+                  data=z.read(name)
+                  assert data[:4]==b'\x7fELF' and hashlib.sha256(data).hexdigest()==digest
+                  print(f'PASS eighth static {name} ZIP+inner SHA256 {digest}, {len(data)} bytes')
+          PY
+  windows-baseline:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build exact eighth native device source (test-only commit has no src changes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code 3372b0b2394cbfc30d7bd7ed96e1050312e9f131 -- src Cargo.toml Cargo.lock || exit 1
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Actual frozen source build
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Actual standard account frozen original versus eighth absolute path
+        shell: powershell
+        run: |
+          & tests/windows_absolute_path_standard_account.ps1 -Agent target/debug/agent.exe
+          if (-not $?) { exit 1 }
