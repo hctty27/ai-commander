@@ -329,6 +329,7 @@ struct Session {
 pub struct Processes {
     root: PathBuf,
     allowed: Vec<String>,
+    review_commands: Vec<String>,
     sessions: Mutex<HashMap<u32, Arc<Session>>>,
 }
 
@@ -606,11 +607,15 @@ impl Processes {
         Self {
             root,
             allowed: vec![],
+            review_commands: vec![],
             sessions: Mutex::new(HashMap::new()),
         }
     }
     pub fn set_allowed(&mut self, allowed: Vec<String>) {
         self.allowed = allowed
+    }
+    pub fn set_review_commands(&mut self, commands: Vec<String>) {
+        self.review_commands = commands
     }
     /// Discard sessions from a closed transport. Keep the same authorized
     /// command set and capability root. Do not reconnect if a child could not
@@ -636,16 +641,23 @@ impl Processes {
         Ok(())
     }
     pub fn is_allowed(&self) -> bool {
-        !self.allowed.is_empty()
+        !self.allowed.is_empty() || !self.review_commands.is_empty()
     }
     pub fn invoke(&self, name: &str, a: &Value, default_limit: u64) -> Value {
         self.handle(name, a, default_limit)
             .unwrap_or_else(|e| fail(format!("{e:#}")))
     }
+    /// The authenticated relay calls this only with its owner-approved exact
+    /// job. Local policy still decides which exact command is executable.
+    pub(crate) fn invoke_reviewed_start(&self, a: &Value, default_limit: u64) -> Value {
+        self.cleanup()
+            .and_then(|_| self.start(a, default_limit, true))
+            .unwrap_or_else(|e| fail(format!("{e:#}")))
+    }
     fn handle(&self, name: &str, a: &Value, default_limit: u64) -> Result<Value> {
         self.cleanup()?;
         match name {
-            "start_process" => self.start(a, default_limit),
+            "start_process" => self.start(a, default_limit, false),
             "read_process_output" => self.read(a, default_limit),
             "interact_with_process" => self.interact(a, default_limit),
             "list_sessions" => self.list(),
@@ -684,14 +696,27 @@ impl Processes {
             .cloned()
             .with_context(|| format!("No session found for PID {id}"))
     }
-    fn start(&self, a: &Value, limit: u64) -> Result<Value> {
+    fn start(&self, a: &Value, limit: u64, review_once: bool) -> Result<Value> {
         let begin = Instant::now();
         let cmd = a["command"].as_str().context("missing command")?;
         ensure!(cmd.len() <= 65536, "command too large");
-        ensure!(
-            self.allowed.iter().any(|c| c == cmd),
-            "command not approved in the local preview allowlist"
-        );
+        let local_review = self.review_commands.iter().any(|c| c == cmd);
+        if local_review {
+            // If policy somehow contains both entries, the narrower policy
+            // wins even when constructed outside the normal CLI parser.
+            if !review_once {
+                return Ok(json!({
+                    "isError":true,
+                    "content":[{"type":"text","text":"Command requires one-time owner approval under device-local policy. Call review_device_call with the exact original start_process arguments. Nothing ran. Wait for the owner; do not retry the command."}],
+                    "structuredContent":{"blocked":true,"review_required":true,"command":cmd}
+                }));
+            }
+        } else {
+            ensure!(
+                self.allowed.iter().any(|c| c == cmd),
+                "command not approved in the local preview allowlist"
+            );
+        }
         ensure!(
             cmd.trim() != "node:local",
             "node:local requires the original Node runtime and is not supported in this Rust preview"

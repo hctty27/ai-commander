@@ -39,6 +39,13 @@ pub struct Job {
     pub id: Uuid,
     pub tool: String,
     pub args: Value,
+    // Relay-only provenance, never read from tool arguments. Old relays
+    // omit this field and cannot grant review-only commands.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub review_once: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Reply {
@@ -50,4 +57,17 @@ pub fn ok(text: impl Into<String>) -> Value {
 }
 pub fn fail(text: impl Into<String>) -> Value {
     serde_json::json!({"content":[{"type":"text","text":text.into()}],"isError":true})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_job_without_review_marker_is_not_reviewed() {
+        let id = Uuid::new_v4();
+        let old = serde_json::json!({"id":id,"tool":"start_process","args":{"review_once":true}});
+        let job: Job = serde_json::from_value(old).unwrap();
+        assert!(!job.review_once);
+    }
 }

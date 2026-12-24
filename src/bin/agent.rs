@@ -23,7 +23,7 @@ use tokio_tungstenite::{
         protocol::{WebSocketConfig, frame::CloseFrame},
     },
 };
-const USAGE: &str = "Usage: agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME [--state-dir PRIVATE_DIR] [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]...
+const USAGE: &str = "Usage: agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME [--state-dir PRIVATE_DIR] [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]...
 Defaults to read-only and no commands; state must be outside the authorized root.\n  agent logout BASE_URL AUTHORIZED_ROOT --state-dir PRIVATE_DIR [--allow-remote-https]";
 #[derive(Debug, Default)]
 struct LocalOptions {
@@ -31,6 +31,7 @@ struct LocalOptions {
     allow_write: bool,
     allow_remote_https: bool,
     commands: Vec<String>,
+    review_commands: Vec<String>,
 }
 impl LocalOptions {
     fn parse(args: &[String]) -> Result<Self> {
@@ -49,19 +50,27 @@ impl LocalOptions {
                     );
                     options.allow_remote_https = true;
                 }
-                "--allow-command" => {
+                "--allow-command" | "--review-command" => {
                     let value = args
                         .next()
-                        .context("--allow-command requires an exact command")?;
+                        .with_context(|| format!("{flag} requires an exact command"))?;
                     ensure!(
                         !value.is_empty() && value.len() <= 8192 && !value.contains('\0'),
                         "invalid exact command"
                     );
                     ensure!(
-                        options.commands.len() < 128,
+                        options.commands.len() + options.review_commands.len() < 128,
                         "at most 128 locally approved commands"
                     );
-                    options.commands.push(value.to_owned());
+                    if flag == "--review-command" {
+                        ensure!(
+                            !options.review_commands.contains(value),
+                            "duplicate --review-command"
+                        );
+                        options.review_commands.push(value.to_owned());
+                    } else {
+                        options.commands.push(value.to_owned());
+                    }
                 }
                 "--state-dir" => {
                     ensure!(options.state.is_none(), "duplicate --state-dir");
@@ -75,6 +84,13 @@ impl LocalOptions {
                 _ => anyhow::bail!("unknown option {flag}"),
             }
         }
+        ensure!(
+            options
+                .review_commands
+                .iter()
+                .all(|c| !options.commands.contains(c)),
+            "the same exact command cannot be both direct and review-only"
+        );
         Ok(options)
     }
 }
@@ -123,7 +139,9 @@ fn main() -> Result<()> {
             );
             let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
             ensure!(
-                !options.allow_write && options.commands.is_empty(),
+                !options.allow_write
+                    && options.commands.is_empty()
+                    && options.review_commands.is_empty(),
                 "logout accepts only state path and remote HTTPS opt-in"
             );
             let base = validate_relay(
@@ -264,7 +282,8 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
     );
     let root = Executor::new(Path::new(args.get(2).context("missing authorized root")?))?
         .with_write(options.allow_write)
-        .with_commands(options.commands);
+        .with_commands(options.commands)
+        .with_review_commands(options.review_commands);
     let name = args.get(3).context("missing device name")?;
     validate_name(name)?;
     let store = if let Some(store) = preopened {
@@ -607,6 +626,9 @@ async fn once(
                         "read_file" if job.args["isUrl"].as_bool().unwrap_or(false) => {
                             ai_commander::url_read::read(&job.args).await
                         }
+                        "start_process" if job.review_once => {
+                            root.invoke_reviewed_start(&job.args)
+                        }
                         _ => root.invoke(&job.tool, &job.args),
                     }
                 };
@@ -728,6 +750,26 @@ mod local_options_tests {
         let args = ["--allow-command", "--allow-remote-https"].map(String::from);
         let p = LocalOptions::parse(&args).unwrap();
         assert!(!p.allow_remote_https);
+    }
+    #[test]
+    fn review_only_is_explicit_and_disjoint() {
+        let args = ["--review-command", "printf 'proof'"].map(String::from);
+        let p = LocalOptions::parse(&args).unwrap();
+        assert!(p.commands.is_empty());
+        assert_eq!(p.review_commands, vec!["printf 'proof'"]);
+        assert!(!p.allow_write && !p.allow_remote_https);
+        for args in [
+            vec!["--review-command"],
+            vec!["--review-command", "echo x", "--allow-command", "echo x"],
+            vec!["--allow-command", "echo x", "--review-command", "echo x"],
+            vec!["--review-command", "echo x", "--review-command", "echo x"],
+            vec!["--review-command", ""],
+        ] {
+            assert!(
+                LocalOptions::parse(&args.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
     }
     #[test]
     fn rejects_duplicate_and_missing_or_unknown_options() {

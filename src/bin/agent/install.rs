@@ -18,7 +18,7 @@ const STATE: &str = "state";
 const UPGRADE: &str = ".upgrade.json";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +32,8 @@ struct Launch {
     #[serde(default)]
     allow_remote_https: bool,
     commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    review_commands: Vec<String>,
 }
 pub struct Remote {
     pub args: Vec<String>,
@@ -186,6 +188,10 @@ impl Launch {
             flags.push("--allow-command".into());
             flags.push(command.clone());
         }
+        for command in &self.review_commands {
+            flags.push("--review-command".into());
+            flags.push(command.clone());
+        }
         Ok(flags)
     }
     fn args(&self, prefix: &Path) -> Result<Vec<String>> {
@@ -273,7 +279,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "--allow-write" | "--allow-remote-https" => local.push(flag.clone()),
-            "--allow-command" => {
+            "--allow-command" | "--review-command" => {
                 local.push(flag.clone());
                 local.push(iter.next().context("missing exact command")?.clone());
             }
@@ -311,6 +317,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
         allow_write: opts.allow_write,
         allow_remote_https: opts.allow_remote_https,
         commands: opts.commands,
+        review_commands: opts.review_commands,
     };
     validate_config(&cfg, &prefix)?;
     Ok((prefix, cfg, reinstall))

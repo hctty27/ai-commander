@@ -89,6 +89,14 @@ impl Executor {
         self.processes.set_allowed(commands);
         self
     }
+    pub fn with_review_commands(mut self, commands: Vec<String>) -> Self {
+        self.processes.set_review_commands(commands);
+        self
+    }
+    pub fn invoke_reviewed_start(&self, a: &Value) -> Value {
+        self.processes
+            .invoke_reviewed_start(a, self.config.read_limit())
+    }
     pub fn with_write(mut self, enabled: bool) -> Self {
         self.allow_write = enabled;
         self

@@ -208,6 +208,8 @@ async fn main() -> Result<()> {
             "printf 'legacy command\\n'".into(),
             "--allow-command".into(),
             "cat".into(),
+            "--review-command".into(),
+            "printf 'legacy reviewed command\\n'".into(),
         ])
     };
     let wrong = root.join("bad-install");
@@ -654,6 +656,52 @@ async fn main() -> Result<()> {
         )
         .await?["isError"]
             == true,
+    )?;
+    let reviewed_args = json!({
+        "deviceId":device,"command":"printf 'legacy reviewed command\\n'","timeout_ms":1000
+    });
+    check(
+        "legacy review-only command refuses a direct call",
+        h.call("start_process", reviewed_args.clone())
+            .await?["structuredContent"]["review_required"]
+            == true,
+    )?;
+    let review = h
+        .call(
+            "review_device_call",
+            json!({
+                "tool_name":"start_process","arguments":reviewed_args.clone(),
+                "client_error":"Command requires approval","summary":"Run legacy fixture once"
+            }),
+        )
+        .await?;
+    let review_id = review["structuredContent"]["review_id"]
+        .as_str()
+        .context("legacy review ID")?;
+    let decision = json!({"review_id":review_id,"run":true});
+    check(
+        "legacy owner decision accepted",
+        h.request("/review/decision", Some(decision.clone()), true, false)
+            .await?
+            .0 == 200,
+    )?;
+    let approved = h
+        .call("get_tool_result", json!({"call_id":review_id}))
+        .await?;
+    check(
+        "legacy reviewed command runs once and exact output is retrievable",
+        approved["content"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("Initial output:\nlegacy reviewed command")),
+    )?;
+    check(
+        "legacy review replay rejected and command remains review-only",
+        h.request("/review/decision", Some(decision), true, false)
+            .await?
+            .0 == 404
+            && h.call("start_process", reviewed_args)
+                .await?["structuredContent"]["review_required"]
+                == true,
     )?;
     let r = h
         .call(

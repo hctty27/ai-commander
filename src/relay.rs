@@ -66,10 +66,16 @@ struct Inner {
 }
 struct Review {
     device: Uuid,
+    generation: Option<Uuid>,
     tool: String,
     args: Value,
     summary: String,
     deadline: Instant,
+}
+// Only the authenticated owner decision handler can construct this value.
+struct ReviewAuthorization {
+    id: Uuid,
+    generation: Uuid,
 }
 #[derive(Deserialize)]
 struct ReviewDecision {
@@ -420,13 +426,22 @@ impl Relay {
         if i.reviews.len() >= 64 {
             return fail("review capacity reached");
         };
-        if i.devices.get(&device).is_none_or(|d| d.revoked) {
+        let Some(d) = i.devices.get(&device).filter(|d| !d.revoked) else {
             return fail("device unavailable");
-        }
+        };
+        let generation = if tool == "start_process" {
+            let Some(conn) = d.conn.as_ref() else {
+                return fail("device unavailable for terminal review");
+            };
+            Some(conn.generation)
+        } else {
+            None
+        };
         i.reviews.insert(
             id,
             Review {
                 device,
+                generation,
                 tool: tool.to_owned(),
                 args: Value::Object(args),
                 summary: summary.to_owned(),
@@ -434,7 +449,12 @@ impl Relay {
             },
         );
         audit(&mut i, Some(device), "review", Some(tool), "awaiting_user");
-        json!({"content":[{"type":"text","text":"Awaiting owner review of the exact call; nothing has run."}],"structuredContent":{"review_id":id,"status":"awaiting_user","tool_name":tool,"device_id":device,"summary":summary,"likely_reason":a.get("likely_reason"),"after_client_error":true}})
+        let message = if tool == "start_process" {
+            "Awaiting owner review of the exact call; nothing has run. Wait for the owner. If approved, retrieve the result using get_tool_result with this review_id as call_id; do not resubmit the command."
+        } else {
+            "Awaiting owner review of the exact call; nothing has run."
+        };
+        json!({"content":[{"type":"text","text":message}],"structuredContent":{"review_id":id,"status":"awaiting_user","tool_name":tool,"device_id":device,"summary":summary,"likely_reason":a.get("likely_reason"),"after_client_error":true}})
     }
     fn remember(i: &mut Inner, c: RecordedCall) -> bool {
         if let Some(db) = &i.db {
@@ -493,6 +513,15 @@ impl Relay {
         Self::remember(&mut i, c)
     }
     async fn dispatch(&self, device: Uuid, tool: String, args: Value) -> Value {
+        self.dispatch_inner(device, tool, args, None).await
+    }
+    async fn dispatch_inner(
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        approval: Option<ReviewAuthorization>,
+    ) -> Value {
         if !ALL_LOCAL.contains(&tool.as_str())
             && !PROCESS_TOOLS.contains(&tool.as_str())
             && !SEARCH_TOOLS.contains(&tool.as_str())
@@ -502,9 +531,10 @@ impl Relay {
             return fail("tool not enabled in isolated preview");
         }
         let job = Job {
-            id: Uuid::new_v4(),
+            id: approval.as_ref().map_or_else(Uuid::new_v4, |r| r.id),
             tool: tool.clone(),
             args,
+            review_once: approval.is_some() && tool == "start_process",
         };
         let id = job.id;
         let c = {
@@ -527,6 +557,15 @@ impl Relay {
                 );
                 return fail("device not paired, revoked or offline");
             };
+            if approval
+                .as_ref()
+                .is_some_and(|r| r.generation != c.generation)
+            {
+                return fail("review invalidated by device reconnect; nothing ran");
+            }
+            if i.calls.contains_key(&id) {
+                return fail("call ID already used; nothing ran");
+            }
             if i.calls.len() >= 512 {
                 let oldest = i
                     .calls
@@ -713,7 +752,7 @@ async fn pending_reviews(State(s): State<Relay>, h: HeaderMap) -> Response {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
     let i = s.inner.lock().unwrap();
-    Json(json!(i.reviews.iter().filter_map(|(id,r)|{let d=i.devices.get(&r.device)?;if d.revoked||r.deadline<=Instant::now(){return None}Some(json!({"review_id":id,"device_name":d.name,"device_id":r.device,"tool_name":r.tool,"arguments":r.args,"summary":r.summary}))}).collect::<Vec<_>>())).into_response()
+    Json(json!(i.reviews.iter().filter_map(|(id,r)|{let d=i.devices.get(&r.device)?;if d.revoked||r.deadline<=Instant::now()||r.generation.is_some_and(|generation|d.conn.as_ref().is_none_or(|c|c.generation!=generation)){return None}Some(json!({"review_id":id,"device_name":d.name,"device_id":r.device,"tool_name":r.tool,"arguments":r.args,"summary":r.summary}))}).collect::<Vec<_>>())).into_response()
 }
 async fn disconnect_device(
     State(s): State<Relay>,
@@ -970,6 +1009,27 @@ async fn review_decision(
         else {
             return status(StatusCode::NOT_FOUND, "review expired or already used");
         };
+        if d.run
+            && r.generation.is_some_and(|generation| {
+                i.devices
+                    .get(&r.device)
+                    .filter(|device| !device.revoked)
+                    .and_then(|device| device.conn.as_ref())
+                    .is_none_or(|conn| conn.generation != generation)
+            })
+        {
+            audit(
+                &mut i,
+                Some(r.device),
+                "review",
+                Some(&r.tool),
+                "invalidated_generation",
+            );
+            return status(
+                StatusCode::CONFLICT,
+                "review invalidated by device reconnect; nothing ran",
+            );
+        }
         audit(
             &mut i,
             Some(r.device),
@@ -982,8 +1042,19 @@ async fn review_decision(
     if !d.run {
         return Json(json!({"status":"cancelled","summary":review.summary})).into_response();
     }
-    // Consume exactly once. The owner approval never overrides the agent's local policy.
-    let result = s.dispatch(review.device, review.tool, review.args).await;
+    // Consume exactly once. The owner approval never overrides device policy.
+    // Terminal review is bound to the original connection and review_id is
+    // its durable call ID so that a client can retrieve the exact outcome.
+    let result = if let Some(generation) = review.generation {
+        let approval = ReviewAuthorization {
+            id: d.review_id,
+            generation,
+        };
+        s.dispatch_inner(review.device, review.tool, review.args, Some(approval))
+            .await
+    } else {
+        s.dispatch(review.device, review.tool, review.args).await
+    };
     Json(result).into_response()
 }
 async fn devices(State(s): State<Relay>, h: HeaderMap) -> Response {
@@ -1319,7 +1390,7 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "start_process",
-            "Start a locally preapproved command",
+            "Start a locally preapproved command; some exact commands may require owner review",
             start,
             vec!["command", "timeout_ms"],
         ),
@@ -1464,7 +1535,7 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "review_device_call",
-            "Prepare an exact blocked tool call for owner review; runs nothing itself",
+            "Prepare an exact blocked tool call for one-time owner review; runs nothing itself",
             json!({"tool_name":{"type":"string"},"arguments":{"type":"object"},"client_error":{"type":"string"},"summary":{"type":"string"},"likely_reason":{"type":"string"}}),
             vec!["tool_name", "arguments", "client_error", "summary"],
         ),
