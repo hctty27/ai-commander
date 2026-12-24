@@ -1,0 +1,117 @@
+name: Native Windows installed agent to actual Linux relay (isolated QEMU)
+on:
+  push:
+    branches: ['test/windows-real-linux-relay-20261224']
+permissions:
+  contents: read
+jobs:
+  verified-linux-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y musl-tools busybox-static rpm rpm2cpio cpio kmod qemu-system-x86
+      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Verified public kernel plus same-run static guest server
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/aic-guest-public"
+          mkdir -p "$bundle" "$RUNNER_TEMP/aic-module-source"
+          bash tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
+          cp "$RUNNER_TEMP/aic-legacy/vmlinuz" "$bundle/vmlinuz"
+          cp target/x86_64-unknown-linux-musl/release/server "$bundle/server"
+          cp "$(command -v busybox)" "$bundle/busybox"
+          for f in "$bundle/server" "$bundle/busybox"; do
+            readelf -l "$f" > "$RUNNER_TEMP/aic-readelf"
+            ! grep -q INTERP "$RUNNER_TEMP/aic-readelf"
+          done
+          # GPG/digest already checked by fetch_legacy_kernel.sh. Extract only
+          # the modules from that exact signed RPM; no downloaded driver code
+          # outside the signed payload. Select e1000 dependency closure.
+          (cd "$RUNNER_TEMP/aic-module-source"; rpm2cpio "$RUNNER_TEMP/aic-legacy/kernel.rpm" | cpio -id --quiet './lib/modules/*' './usr/lib/modules/*')
+          python3 tests/qemu_relay_modules.py "$RUNNER_TEMP/aic-module-source" "$bundle"
+          (cd "$bundle"; sha256sum busybox server vmlinuz module-order.txt *.ko > SHA256SUMS)
+      - name: Validate actual guest networking and strict TLS before Windows run
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/controller"
+          AIC_QEMU_RELAY_BUNDLE="$RUNNER_TEMP/aic-guest-public" AIC_QEMU_EXE="$(command -v qemu-system-x86_64)" AIC_QEMU_BOOT_ONLY=1 python3 tests/windows_real_linux_relay_controller.py "$work/controller" "$work/release"
+          # No locally generated CA key, owner token, private guest archive,
+          # database, or real credential goes inside the uploaded artifact.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-public-linux-relay-bundle
+          path: ${{ runner.temp }}/aic-guest-public/
+          if-no-files-found: error
+
+  actual-native-windows:
+    needs: verified-linux-guest
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-public-linux-relay-bundle
+          path: ${{ runner.temp }}/aic-guest-public/
+      - name: Verify MSYS2 trusted package signature policy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bash='C:\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path -LiteralPath $bash)) { throw 'MSYS2 host image missing; no QEMU fallback' }
+          & $bash -lc 'set -e; pacman-conf SigLevel; pacman-conf --repo ucrt64 SigLevel; pacman-key --list-keys'
+          if ($LASTEXITCODE -ne 0) { throw 'MSYS2 trust inspection failed' }
+          # Package signature verification must be required and trusted; no
+          # SigLevel edits, key imports from downloads, or trust overrides.
+          & $bash -lc 'set -e; for policy in "$(pacman-conf SigLevel)" "$(pacman-conf --repo ucrt64 SigLevel)"; do printf "%s\n" "$policy" | grep -Eq "^(Required|PackageRequired)$"; ! printf "%s\n" "$policy" | grep -Ei "(Never|TrustAll|PackageOptional)"; done'
+          if ($LASTEXITCODE -ne 0) { throw 'MSYS2 package signature policy not strict' }
+      - name: Update official signed MSYS2 environment, first pass
+        shell: pwsh
+        run: |
+          & 'C:\msys64\usr\bin\bash.exe' -lc 'pacman -Syu --noconfirm'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Complete official signed update and install pinned QEMU
+        shell: pwsh
+        run: |
+          & 'C:\msys64\usr\bin\bash.exe' -lc 'set -e; pacman -Syu --noconfirm; for policy in "$(pacman-conf SigLevel)" "$(pacman-conf --repo ucrt64 SigLevel)"; do printf "%s\n" "$policy" | grep -Eq "^(Required|PackageRequired)$"; ! printf "%s\n" "$policy" | grep -Ei "(Never|TrustAll|PackageOptional)"; done; pacman -S --needed --noconfirm "mingw-w64-ucrt-x86_64-qemu=11.2.0-1"; test "$(pacman -Q mingw-w64-ucrt-x86_64-qemu)" = "mingw-w64-ucrt-x86_64-qemu 11.2.0-1"'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $qemu='C:\msys64\ucrt64\bin\qemu-system-x86_64.exe'
+          if (-not (Test-Path -LiteralPath $qemu)) { throw 'verified package did not supply emulator' }
+          & $qemu --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "AIC_QEMU_EXE=$qemu" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+          "AIC_QEMU_RELAY_BUNDLE=$env:RUNNER_TEMP\aic-guest-public" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+          $firmware='C:\msys64\ucrt64\share\qemu'
+          if (Test-Path -LiteralPath $firmware) { "AIC_QEMU_FIRMWARE=$firmware" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV }
+      - name: Actual native standard account installed remote through isolated guest
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File proof/native-agent-sha256.txt
+          & tests/windows_real_linux_relay.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath proof/acceptance.log
+          if (-not $?) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-real-linux-relay-evidence
+          path: proof/
+          if-no-files-found: warn
