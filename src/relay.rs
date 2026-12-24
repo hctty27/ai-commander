@@ -1392,7 +1392,7 @@ fn list_tools() -> Vec<Tool> {
             "start_process",
             "Start a locally preapproved command; some exact commands may require owner review",
             start,
-            vec!["command", "timeout_ms"],
+            vec!["command"],
         ),
         tool(
             "read_process_output",
