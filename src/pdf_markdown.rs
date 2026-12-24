@@ -154,7 +154,7 @@ struct Style {
     italic: bool,
     code: bool,
     strike: bool,
-    link: bool,
+    link: Option<usize>,
     unicode: bool,
 }
 impl Style {
@@ -330,6 +330,21 @@ fn wrap(line: &Line, size: f32, max: f32, fonts: &Fonts) -> Vec<Line> {
     out
 }
 
+// PDF link actions only encode an absolute passive URI. Neither this
+// renderer nor its worker follows the destination. Relative/local and
+// document-internal destinations are not portable URI actions.
+fn link_uri(destination: &str) -> Option<String> {
+    let url = url::Url::parse(destination).ok()?;
+    match url.scheme() {
+        "http" | "https" if url.host_str().is_some() => Some(url.as_str().to_owned()),
+        "mailto" => Some(url.as_str().to_owned()),
+        _ => None,
+    }
+}
+struct LinkAnnotation {
+    target: usize,
+    rect: [f32; 4],
+}
 struct Render {
     fonts: Fonts,
     images: Images,
@@ -338,6 +353,10 @@ struct Render {
     y: f32,
     pages: Vec<Vec<Operation>>,
     ops: Vec<Operation>,
+    link_targets: Vec<Option<String>>,
+    page_links: Vec<Vec<LinkAnnotation>>,
+    links: Vec<LinkAnnotation>,
+    link_count: usize,
 }
 impl Render {
     fn new(layout: Layout, fonts: Fonts, images: Images, print_background: bool) -> Self {
@@ -349,11 +368,16 @@ impl Render {
             y: layout.h - layout.m[0],
             pages: vec![],
             ops: vec![],
+            link_targets: vec![],
+            page_links: vec![],
+            links: vec![],
+            link_count: 0,
         }
     }
     fn page(&mut self) -> Result<()> {
         ensure!(self.pages.len() < MAX_PAGES, "PDF preview page limit");
         self.pages.push(std::mem::take(&mut self.ops));
+        self.page_links.push(std::mem::take(&mut self.links));
         self.y = self.layout.h - self.layout.m[0];
         Ok(())
     }
@@ -385,7 +409,44 @@ impl Render {
         self.op("re", vec![x.into(), y.into(), w.into(), h.into()]);
         self.op(if fill { "f" } else { "S" }, vec![]);
     }
-    fn draw(&mut self, line: &Line, mut x: f32, y: f32, size: f32) {
+    fn link(&mut self, destination: &str) -> usize {
+        let id = self.link_targets.len();
+        self.link_targets.push(link_uri(destination));
+        id
+    }
+    fn annotate(&mut self, target: usize, rect: [f32; 4]) -> Result<()> {
+        if self.link_targets[target].is_none() {
+            return Ok(());
+        }
+        let rect = [
+            rect[0].max(0.),
+            rect[1].max(0.),
+            rect[2].min(self.layout.w),
+            rect[3].min(self.layout.h),
+        ];
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return Ok(());
+        }
+        // Merge contiguous spans of the same Markdown link on the same text
+        // line. Wraps produce one clickable rectangle per visible line.
+        if let Some(last) = self.links.last_mut() {
+            if last.target == target
+                && (last.rect[1] - rect[1]).abs() < 0.01
+                && (last.rect[3] - rect[3]).abs() < 0.01
+                && (last.rect[2] - rect[0]).abs() < 0.01
+            {
+                last.rect[2] = rect[2];
+                return Ok(());
+            }
+        }
+        // Stay below the existing parsed-PDF object limit even before the
+        // final output-size check; annotations are indirect PDF objects.
+        ensure!(self.link_count < 8000, "PDF link annotation limit");
+        self.link_count += 1;
+        self.links.push(LinkAnnotation { target, rect });
+        Ok(())
+    }
+    fn draw(&mut self, line: &Line, mut x: f32, y: f32, size: f32) -> Result<()> {
         for span in line {
             if span.text.is_empty() {
                 continue;
@@ -398,7 +459,7 @@ impl Render {
             if span.style.code {
                 self.rect(x, y - size * 0.23, w, size * 1.12, true);
             }
-            if span.style.link {
+            if span.style.link.is_some() {
                 self.op("rg", vec![0.05.into(), 0.25.into(), 0.65.into()]);
             } else {
                 self.op("g", vec![0.07.into()]);
@@ -445,13 +506,15 @@ impl Render {
             if span.style.strike {
                 self.rule(x, y + size * 0.3, x + w, y + size * 0.3, 0.35);
             }
-            if span.style.link {
+            if let Some(target) = span.style.link {
                 self.rule(x, y - 1., x + w, y - 1., 0.4);
+                self.annotate(target, [x, y - size * 0.25, x + w, y + size])?;
             }
             x += w;
         }
+        Ok(())
     }
-    fn image(&mut self, reference: &str, indent: f32) -> Result<()> {
+    fn image(&mut self, reference: &str, indent: f32, link: Option<usize>) -> Result<()> {
         let (name, pixels_w, pixels_h) = self.images.geometry(reference)?;
         let width = pixels_w as f32 * 0.75;
         let height = pixels_h as f32 * 0.75;
@@ -476,6 +539,10 @@ impl Render {
         );
         self.op("Do", vec![Object::Name(name.into_bytes())]);
         self.op("Q", vec![]);
+        if let Some(target) = link {
+            let x = self.layout.m[3] + indent;
+            self.annotate(target, [x, self.y, x + w, self.y + h])?;
+        }
         // Standalone Markdown images occupy an HTML paragraph in the original.
         self.y -= 2.5 * BASE;
         Ok(())
@@ -510,7 +577,7 @@ impl Render {
                 x + if code { 4. } else { 0. },
                 self.y - size,
                 line_h / 1.6,
-            );
+            )?;
             self.y -= line_h;
         }
         self.y -= after;
@@ -568,7 +635,7 @@ impl Render {
                         x + dx,
                         self.y - BASE * 1.5 - (j as f32) * BASE * 1.6,
                         BASE,
-                    );
+                    )?;
                 }
                 x += width;
             }
@@ -772,8 +839,8 @@ pub(crate) fn generate_with_assets(
             }
             Event::Start(Tag::Strikethrough) => style.strike = true,
             Event::End(TagEnd::Strikethrough) => style.strike = false,
-            Event::Start(Tag::Link { .. }) => style.link = true,
-            Event::End(TagEnd::Link) => style.link = false,
+            Event::Start(Tag::Link { dest_url, .. }) => style.link = Some(r.link(&dest_url)),
+            Event::End(TagEnd::Link) => style.link = None,
             Event::Start(Tag::Table(a)) => {
                 r.block(&mut row, size, indent(&lists, quote), 4., false)?;
                 table = Some(a);
@@ -838,7 +905,7 @@ pub(crate) fn generate_with_assets(
                     "Markdown images inside tables are not supported yet"
                 );
                 r.block(&mut row, size, indent(&lists, quote), 0., code)?;
-                r.image(&dest_url, indent(&lists, quote))?;
+                r.image(&dest_url, indent(&lists, quote), style.link)?;
                 in_image = true;
             }
             _ => {}
@@ -850,6 +917,11 @@ pub(crate) fn generate_with_assets(
     }
     if let Some(indices) = pdf_render_options::ranges(pdf, r.pages.len())? {
         r.pages = std::mem::take(&mut r.pages)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| indices.contains(&i).then_some(p))
+            .collect();
+        r.page_links = std::mem::take(&mut r.page_links)
             .into_iter()
             .enumerate()
             .filter_map(|(i, p)| indices.contains(&i).then_some(p))
@@ -876,7 +948,7 @@ pub(crate) fn generate_with_assets(
     let xobjects = r.images.install(&mut doc, &r.pages)?;
     let resources = doc.add_object(dictionary! {"Font"=>fonts,"XObject"=>xobjects});
     let mut pages = vec![];
-    for mut operations in r.pages {
+    for (mut operations, links) in r.pages.into_iter().zip(r.page_links) {
         if scale != 1. {
             operations.insert(
                 0,
@@ -899,9 +971,31 @@ pub(crate) fn generate_with_assets(
             dictionary! {},
             Content { operations }.encode()?,
         ));
-        pages.push(Object::Reference(doc.add_object(
-            dictionary! {"Type"=>"Page","Parent"=>root,"Resources"=>resources,"Contents"=>stream},
-        )));
+        let mut page =
+            dictionary! {"Type"=>"Page","Parent"=>root,"Resources"=>resources,"Contents"=>stream};
+        if !links.is_empty() {
+            let mut annots = Vec::with_capacity(links.len());
+            for link in links {
+                let uri = r.link_targets[link.target]
+                    .as_ref()
+                    .context("missing PDF link target")?;
+                let rect = link.rect.map(|v| Object::from(v * scale)).to_vec();
+                let action = dictionary! {
+                    "S"=>"URI",
+                    "URI"=>Object::string_literal(uri.as_bytes().to_vec()),
+                };
+                annots.push(Object::Reference(doc.add_object(dictionary! {
+                    "Type"=>"Annot",
+                    "Subtype"=>"Link",
+                    "Rect"=>rect,
+                    "Border"=>vec![0.into(),0.into(),0.into()],
+                    "F"=>4,
+                    "A"=>action,
+                })));
+            }
+            page.set("Annots", annots);
+        }
+        pages.push(Object::Reference(doc.add_object(page)));
     }
     doc.objects.insert(root,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>pages.clone(),"Count"=>pages.len() as i64,"MediaBox"=>vec![0.into(),0.into(),physical_layout.w.into(),physical_layout.h.into()]}));
     let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>root});
@@ -934,6 +1028,95 @@ pub(crate) fn generate_with_assets(
 mod tests {
     use super::*;
     use serde_json::json;
+    fn annotations(doc: &Document, page: u32) -> Vec<(String, [f32; 4])> {
+        let page = doc.get_dictionary(doc.get_pages()[&page]).unwrap();
+        let Ok(items) = page.get(b"Annots") else {
+            return vec![];
+        };
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let annotation = doc.get_dictionary(item.as_reference().unwrap()).unwrap();
+                assert_eq!(annotation.get(b"Subtype").unwrap().as_name().unwrap(), b"Link");
+                let action = annotation.get(b"A").unwrap().as_dict().unwrap();
+                assert_eq!(action.get(b"S").unwrap().as_name().unwrap(), b"URI");
+                let uri = String::from_utf8(action.get(b"URI").unwrap().as_str().unwrap().to_vec())
+                    .unwrap();
+                let values = annotation.get(b"Rect").unwrap().as_array().unwrap();
+                let mut rect = [0.; 4];
+                for (i, v) in values.iter().enumerate() {
+                    rect[i] = v.as_float().unwrap();
+                }
+                (uri, rect)
+            })
+            .collect()
+    }
+    #[test]
+    fn plain_styled_and_wrapped_links_have_physical_hit_boxes() {
+        let data = generate(
+            "outside [alpha **bold** end](https://example.invalid/first) tail [two](mailto:demo@example.invalid)\n\n[wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide](https://example.invalid/wrapped)\n\n<div class=\"page-break\"></div>\n\n[page2](https://example.invalid/page2)",
+            &json!({"pdf_options":{"width":"3in","height":"4in","margin":{"left":"0.2in","right":"0.2in","top":"0.2in","bottom":"0.2in"},"scale":1.25}}),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        let doc = Document::load_mem(&data).unwrap();
+        assert_eq!(doc.get_pages().len(), 2);
+        let first = annotations(&doc, 1);
+        assert_eq!(first.iter().filter(|(u, _)| u.ends_with("/first")).count(), 1);
+        assert_eq!(first.iter().filter(|(u, _)| u.starts_with("mailto:")).count(), 1);
+        let wrapped: Vec<_> = first.iter().filter(|(u, _)| u.ends_with("/wrapped")).collect();
+        assert!(wrapped.len() >= 2);
+        assert!(wrapped.windows(2).all(|w| w[0].1[1] > w[1].1[1]));
+        for (_, a) in &first {
+            assert!(a[0] >= 14.39 && a[2] <= 216. && a[1] >= 0. && a[3] <= 288.);
+            assert!(a[0] < a[2] && a[1] < a[3]);
+        }
+        // Compare the first hitbox with the independently decoded physical
+        // text position. The surrounding unlinked words must not be clickable.
+        let ops = Content::decode(&doc.get_page_content(doc.get_pages()[&1]).unwrap())
+            .unwrap()
+            .operations;
+        let mut x = None;
+        for op in ops {
+            if op.operator == "Tm" {
+                x = Some(op.operands[4].as_float().unwrap() * 1.25);
+            } else if op.operator == "Tj" {
+                let text = op.operands[0].as_str().unwrap();
+                if text.starts_with(b"alpha") {
+                    assert!((x.unwrap() - first[0].1[0]).abs() < 0.02);
+                    break;
+                }
+            }
+        }
+        assert!(first[0].1[0] > 14.4);
+        let second = annotations(&doc, 2);
+        assert_eq!(second.len(), 1);
+        assert!(second[0].0.ends_with("/page2"));
+    }
+    #[test]
+    fn page_ranges_and_inert_destinations() {
+        let data = generate(
+            "[excluded](https://example.invalid/excluded)\n\n<div class=\"page-break\"></div>\n\n[kept](https://example.invalid/kept) [relative](next.html) [anchor](#part) [local](file:///etc/example) [active](javascript:demo)",
+            &json!({"pdf_options":{"pageRanges":"2"}}),
+            None,
+            &Value::Null,
+        )
+        .unwrap();
+        let doc = Document::load_mem(&data).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
+        let items = annotations(&doc, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "https://example.invalid/kept");
+        let text = doc.extract_text(&[1]).unwrap();
+        for word in ["kept", "relative", "anchor", "local", "active"] {
+            assert!(text.contains(word));
+        }
+        assert!(!data.windows(b"/excluded".len()).any(|w| w == b"/excluded"));
+        assert!(!data.windows(b"file:///etc/example".len()).any(|w| w == b"file:///etc/example"));
+    }
     #[test]
     fn geometry_and_priority() {
         let a = Layout::resolved(None, &Value::Null, &Value::Null).unwrap();
