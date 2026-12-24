@@ -1,0 +1,39 @@
+name: Windows state primitive probe
+on:
+  push:
+    branches:
+      - test/windows-state-probe-20261224
+    paths:
+      - tests/windows_state_probe.rs
+      - .github/workflows/windows-state-probe.yml
+      - docs/windows-state-probe.md
+  # Deliberately no pull_request, main, release or deployment job.
+permissions:
+  contents: read
+jobs:
+  native-windows-state:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        shell: pwsh
+        run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Compile standalone native Win32 probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'aic-windows-state-probe.exe'
+          rustc +1.91.1 --edition=2024 tests/windows_state_probe.rs -o $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Execute native private state proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'aic-windows-state-probe.exe'
+          try {
+            & $exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+          }
