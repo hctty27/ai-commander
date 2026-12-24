@@ -18,4 +18,4 @@ mod platform;
 pub use platform::Store;
 
 #[cfg(windows)]
-pub use platform::{MappedArtifact, WindowsInstallPrefix};
+pub use platform::{InstallRecord, InstalledExecutable, MappedArtifact, WindowsInstallPrefix};

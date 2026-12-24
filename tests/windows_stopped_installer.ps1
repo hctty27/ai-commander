@@ -30,8 +30,8 @@ function Native([string]$Executable,[string[]]$Arguments) {
 }
 try {
     $help = Native $agentPath @('--help')
-    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('separate artifact') -and $help.Text.Contains('not implemented yet')) 'Windows local installer help truthfully exposes staged feature scope'
-    foreach ($command in @('upgrade','remote','service')) {
+    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('separate artifact') -and $help.Text.Contains('not implemented yet')) 'Windows local installer help truthfully exposes staged feature scope'
+    foreach ($command in @('remote','service')) {
         $result = Native $agentPath @($command)
         Assert ($result.Code -ne 0 -and $result.Text.Contains('not implemented on Windows yet')) "Windows $command still explicitly unsupported"
     }

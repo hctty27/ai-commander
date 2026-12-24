@@ -1,5 +1,5 @@
 //! Windows stopped-artifact local installation. No downloads, privilege
-//! elevation, background service, upgrade, or remote relay mutation.
+//! elevation, background service, or remote relay mutation.
 use super::{LocalOptions, require_unprivileged, validate_name, validate_relay};
 use ai_commander::agent_state::{MappedArtifact, WindowsInstallPrefix};
 use anyhow::{Context, Result, ensure};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 const STATE: &str = "state";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows installed remote, upgrade and service commands are not implemented yet. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows installed remote and service commands are not implemented yet. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,7 +206,7 @@ pub fn install(args: &[String]) -> Result<()> {
         prefix.publish_binary(&source, &config.sha256)?;
     }
     println!(
-        "Verified Windows agent installed at {}. Direct foreground run requires explicit local arguments. Installed remote, upgrade and service are not implemented yet. No device was started.",
+        "Verified Windows agent installed at {}. Direct foreground run requires explicit local arguments. Installed remote and service are not implemented yet. No device was started.",
         prefix.path().join("agent.exe").display()
     );
     Ok(())
@@ -243,5 +243,104 @@ pub fn uninstall(args: &[String]) -> Result<()> {
             "Verified Windows executable already absent. Private launch/state files are kept; server authorization is unchanged."
         );
     }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpgradeJournal {
+    old: Launch,
+    new_sha256: String,
+}
+
+fn decode_journal(bytes: &[u8], prefix: &WindowsInstallPrefix) -> Result<UpgradeJournal> {
+    ensure!(bytes.len() <= MAX_CONFIG + 1024, "upgrade journal exceeds size bound");
+    let journal: UpgradeJournal = serde_json::from_slice(bytes)?;
+    validate_config(&journal.old, prefix)?;
+    ensure!(validate_digest(&journal.new_sha256)? == journal.new_sha256 &&
+        journal.new_sha256 != journal.old.sha256, "invalid upgrade journal digest");
+    Ok(journal)
+}
+
+pub fn upgrade(args: &[String]) -> Result<()> {
+    require_unprivileged("upgrade as a dedicated non-admin device user")?;
+    let (mut path, mut digest) = (None, None);
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let slot = match flag.as_str() {
+            "--prefix" => &mut path,
+            "--sha256" => &mut digest,
+            _ => anyhow::bail!("unknown upgrade option {flag}"),
+        };
+        ensure!(slot.is_none(), "duplicate {flag}");
+        *slot = Some(iter.next().context("missing upgrade option value")?.clone());
+    }
+    let path = PathBuf::from(path.context("missing --prefix")?);
+    ensure!(path.is_absolute(), "--prefix must be absolute");
+    text_path(&path)?;
+    let digest = validate_digest(&digest.context("missing --sha256")?)?;
+    let source = MappedArtifact::open()?;
+    ensure!(source.digest()? == digest, "artifact checksum mismatch; nothing upgraded");
+    let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let initial: Launch = serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    prefix.bind_root(&initial.root)?;
+    validate_config(&initial, &prefix)?;
+    let _lock = prefix.lock_state(false)?;
+    let current = get_config(&prefix)?;
+    ensure!(current == initial, "launch configuration changed before lock");
+    // The actual stopped executable is held no-write/no-delete during its
+    // checksum verification and until the immediate native identity check.
+    let installed = prefix.installed_executable()?;
+    let (journal, receipt) = if let Some(receipt) = prefix.journal_record()? {
+        let journal = decode_journal(receipt.bytes(), &prefix)?;
+        ensure!(journal.new_sha256 == digest, "interrupted upgrade requires the same verified artifact");
+        (journal, receipt)
+    } else {
+        ensure!(installed.digest() == current.sha256, "installed executable checksum mismatch");
+        if current.sha256 == digest {
+            println!("Verified Windows agent already at requested checksum; no changes.");
+            return Ok(());
+        }
+        let journal = UpgradeJournal { old: current.clone(), new_sha256: digest.clone() };
+        let bytes = serde_json::to_vec(&journal)?;
+        ensure!(bytes.len() <= MAX_CONFIG + 1024, "upgrade journal exceeds size bound");
+        let mut next = current.clone();
+        next.sha256 = digest.clone();
+        ensure!(serde_json::to_vec_pretty(&next)?.len() <= MAX_CONFIG, "launch configuration too large");
+        // Flush and exclusively publish the recovery receipt before either
+        // replacement, then retain that exact private receipt handle.
+        let receipt = prefix.publish_journal(&bytes)?;
+        (journal, receipt)
+    };
+    let mut next = journal.old.clone();
+    next.sha256 = digest.clone();
+    validate_config(&next, &prefix)?;
+    ensure!(current == journal.old || current == next, "upgrade journal policy does not match stored configuration");
+    // The same three ordered recoverable states as the original Linux installer:
+    // old config+old binary; old config+new binary; new config+new binary.
+    ensure!((current == journal.old && installed.digest() == journal.old.sha256) ||
+        installed.digest() == next.sha256, "unexpected installed checksum during upgrade");
+    if installed.digest() != next.sha256 {
+        prefix.replace_binary(installed, &source, &digest)?;
+    } else {
+        drop(installed);
+    }
+    if current != next {
+        let old = prefix.launch_record()?;
+        let observed: Launch = serde_json::from_slice(old.bytes())?;
+        validate_config(&observed, &prefix)?;
+        ensure!(observed == current, "launch configuration changed during upgrade");
+        let bytes = serde_json::to_vec_pretty(&next)?;
+        ensure!(bytes.len() <= MAX_CONFIG, "launch configuration too large");
+        prefix.replace_launch(old, &bytes)?;
+    }
+    ensure!(get_config(&prefix)? == next, "final upgraded configuration mismatch");
+    let verified = prefix.installed_executable()?;
+    ensure!(verified.digest() == next.sha256, "final upgraded executable checksum mismatch");
+    drop(verified);
+    // Dispose only the actual held journal after both replacements verify.
+    // NTFS power-loss metadata persistence is not asserted.
+    prefix.finish_journal(receipt)?;
+    println!("Verified Windows agent upgraded. Local authorization and state retained. No device was started.");
     Ok(())
 }
