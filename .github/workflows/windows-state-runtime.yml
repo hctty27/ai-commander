@@ -1,0 +1,22 @@
+name: Native state-runtime lifecycle
+on:
+  push:
+    branches:
+      - 'test/windows-state-runtime-20261224'
+permissions:
+  contents: read
+jobs:
+  isolated-actual-state:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Test real state source with locked dependencies, not full-agent support
+        run: cargo +1.91.1 test --locked --no-default-features --test windows_state_runtime_probe -- --nocapture
