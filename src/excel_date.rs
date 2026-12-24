@@ -238,7 +238,7 @@ mod tests {
             );
             // Date capture must not manufacture a date from an empty cache.
             let (_, source) = super::super::layout_for_read(&blank, "Dates").unwrap();
-            assert!(!source.values().unwrap().contains_key(&(1, 1)));
+            assert!(!source.values().unwrap().0.contains_key(&(1, 1)));
         }
     }
 
