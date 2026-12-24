@@ -59,3 +59,20 @@ second alarm and 32 MiB per direction. It runs without root, no arbitrary
 destination, no TLS termination, no logging. Code and binary SHA are part
 of the isolated test and manifest; no product changes. Strict TLS and QEMU
 restricted loopback host forwarding remain unchanged.
+
+Run 51596943214 passed the actual isolated Linux guest TLS gate, including
+anonymous denial and untrusted certificate rejection. The native Windows
+agent built, but package setup stopped before QEMU execution when an overly
+strict inspection demanded explicit per-repository policy. The observed
+global pacman policy was PackageRequired, PackageTrustedOnly,
+DatabaseRequired and DatabaseTrustedOnly; absent repo-level SigLevel
+inherits this default under pacman.conf(5):
+https://man.archlinux.org/man/pacman.conf.5.en . The next test checks this
+strict global policy and all configured repository overrides, accepting only
+the four required/trusted flags (or absence/inheritance). No trust policy
+is changed. Reuse the immutable passed public Linux guest bundle, workflow
+51596943214 artifact 17772548933, ZIP SHA256
+faa1a37504f784f2ac1faf16899cee46c8efc45b50829779045038bf12ac754e.
+Source and every contained SHA are verified before launch. This skips
+unrelated Linux build and boot repetition; Windows package and actual
+standard-user lifecycle still must pass.

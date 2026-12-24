@@ -6,69 +6,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  verified-linux-guest:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y musl-tools busybox-static rpm rpm2cpio cpio kmod qemu-system-x86
-      - name: Verify immutable exact production-candidate static relay artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Prior green integration source 8c9b5e0, unchanged by this
-          # test-only branch. Verify exact workflow and artifact provenance,
-          # immutable archive digest and its inner server checksum.
-          gh api repos/hctty27/ai-commander/actions/runs/51591492728 --jq .head_sha | grep -Fx '8c9b5e0a726acc62a21bb00cb6b4077ee8b930f5'
-          gh api repos/hctty27/ai-commander/actions/artifacts/17770875640 --jq .workflow_run.id | grep -Fx '51591492728'
-          gh api repos/hctty27/ai-commander/actions/artifacts/17770875640/zip > "$RUNNER_TEMP/server.zip"
-          echo '075c9147d0caf7f21ca0caa2bdd78f937f74ae8267099d7f411d2a56ba0ca2bd  '"$RUNNER_TEMP/server.zip" | sha256sum -c
-          mkdir "$RUNNER_TEMP/verified-static-relay"
-          unzip -q "$RUNNER_TEMP/server.zip" -d "$RUNNER_TEMP/verified-static-relay"
-          (cd "$RUNNER_TEMP/verified-static-relay"; sha256sum -c SERVER-SHA256SUMS)
-      - name: Verified public kernel plus exact static guest server
-        shell: bash
-        run: |
-          set -euo pipefail
-          bundle="$RUNNER_TEMP/aic-guest-public"
-          mkdir -p "$bundle" "$RUNNER_TEMP/aic-module-source"
-          bash tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
-          cp "$RUNNER_TEMP/aic-legacy/vmlinuz" "$bundle/vmlinuz"
-          cp "$RUNNER_TEMP/verified-static-relay/server" "$bundle/server"
-          cp "$(command -v busybox)" "$bundle/busybox"
-          musl-gcc -static -O2 -Wall -Wextra -Werror tests/qemu_fixed_forwarder.c -o "$bundle/forwarder"
-          for f in "$bundle/server" "$bundle/busybox" "$bundle/forwarder"; do
-            readelf -l "$f" > "$RUNNER_TEMP/aic-readelf"
-            ! grep -q INTERP "$RUNNER_TEMP/aic-readelf"
-          done
-          # GPG/digest already checked by fetch_legacy_kernel.sh. Extract only
-          # the modules from that exact signed RPM; no downloaded driver code
-          # outside the signed payload. Select e1000 dependency closure.
-          (cd "$RUNNER_TEMP/aic-module-source"; rpm2cpio "$RUNNER_TEMP/aic-legacy/kernel.rpm" | cpio -id --quiet './lib/modules/*' './usr/lib/modules/*')
-          python3 tests/qemu_relay_modules.py "$RUNNER_TEMP/aic-module-source" "$bundle"
-          (cd "$bundle"; sha256sum busybox server forwarder vmlinuz module-order.txt *.ko > SHA256SUMS)
-      - name: Validate actual guest networking and strict TLS before Windows run
-        shell: bash
-        run: |
-          set -euo pipefail
-          work=$(mktemp -d)
-          trap 'rm -rf "$work"' EXIT
-          mkdir "$work/controller"
-          AIC_QEMU_RELAY_BUNDLE="$RUNNER_TEMP/aic-guest-public" AIC_QEMU_EXE="$(command -v qemu-system-x86_64)" AIC_QEMU_BOOT_ONLY=1 python3 tests/windows_real_linux_relay_controller.py "$work/controller" "$work/release"
-          # No locally generated CA key, owner token, private guest archive,
-          # database, or real credential goes inside the uploaded artifact.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: verified-public-linux-relay-bundle
-          path: ${{ runner.temp }}/aic-guest-public/
-          if-no-files-found: error
-
   actual-native-windows:
-    needs: verified-linux-guest
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -80,10 +18,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
-        with:
-          name: verified-public-linux-relay-bundle
-          path: ${{ runner.temp }}/aic-guest-public/
+      - name: Verify immutable public Linux guest bundle from the passed boot gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp="$(cygpath -u "$RUNNER_TEMP")"
+          gh api repos/hctty27/ai-commander/actions/runs/51596943214 --jq .head_sha | tr -d '\r' | grep -Fx '4931b2e786a9667eaf52c6b17b2e5357d163f8b1'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17772548933 --jq .workflow_run.id | tr -d '\r' | grep -Fx '51596943214'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17772548933/zip > "$temp/aic-guest-public.zip"
+          echo 'faa1a37504f784f2ac1faf16899cee46c8efc45b50829779045038bf12ac754e  '"$temp/aic-guest-public.zip" | sha256sum -c
+          mkdir "$temp/aic-guest-public"
+          python -m zipfile -e "$temp/aic-guest-public.zip" "$temp/aic-guest-public"
+          (cd "$temp/aic-guest-public"; sha256sum -c SHA256SUMS)
       - name: Verify MSYS2 trusted package signature policy
         shell: pwsh
         run: |
@@ -94,7 +42,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'MSYS2 trust inspection failed' }
           # Package signature verification must be required and trusted; no
           # SigLevel edits, key imports from downloads, or trust overrides.
-          & $bash -lc 'set -e; for policy in "$(pacman-conf SigLevel)" "$(pacman-conf --repo ucrt64 SigLevel)"; do printf "%s\n" "$policy" | grep -Eq "^(Required|PackageRequired)$"; ! printf "%s\n" "$policy" | grep -Ei "(Never|TrustAll|PackageOptional)"; done'
+          $env:AIC_POLICY_PATH = (Resolve-Path 'tests/msys2_verified_signature_policy.sh').Path
+          & $bash -lc 'bash "$(cygpath -u "$AIC_POLICY_PATH")"'
           if ($LASTEXITCODE -ne 0) { throw 'MSYS2 package signature policy not strict' }
       - name: Update official signed MSYS2 environment, first pass
         shell: pwsh
@@ -104,7 +53,11 @@ jobs:
       - name: Complete official signed update and install pinned QEMU
         shell: pwsh
         run: |
-          & 'C:\msys64\usr\bin\bash.exe' -lc 'set -e; pacman -Syu --noconfirm; for policy in "$(pacman-conf SigLevel)" "$(pacman-conf --repo ucrt64 SigLevel)"; do printf "%s\n" "$policy" | grep -Eq "^(Required|PackageRequired)$"; ! printf "%s\n" "$policy" | grep -Ei "(Never|TrustAll|PackageOptional)"; done; pacman -S --needed --noconfirm "mingw-w64-ucrt-x86_64-qemu=11.2.0-1"; test "$(pacman -Q mingw-w64-ucrt-x86_64-qemu)" = "mingw-w64-ucrt-x86_64-qemu 11.2.0-1"'
+          $bash='C:\msys64\usr\bin\bash.exe'
+          & $bash -lc 'set -e; pacman -Syu --noconfirm'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:AIC_POLICY_PATH = (Resolve-Path 'tests/msys2_verified_signature_policy.sh').Path
+          & $bash -lc 'set -e; bash "$(cygpath -u "$AIC_POLICY_PATH")"; pacman -S --noconfirm "mingw-w64-ucrt-x86_64-qemu=11.2.0-1"; test "$(pacman -Q mingw-w64-ucrt-x86_64-qemu)" = "mingw-w64-ucrt-x86_64-qemu 11.2.0-1"; pacman -Qk mingw-w64-ucrt-x86_64-qemu'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $qemu='C:\msys64\ucrt64\bin\qemu-system-x86_64.exe'
           if (-not (Test-Path -LiteralPath $qemu)) { throw 'verified package did not supply emulator' }
