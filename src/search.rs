@@ -497,13 +497,10 @@ impl Searches {
             }
             "get_more_search_results" => {
                 let id = a["sessionId"].as_str().context("missing sessionId")?;
-                let s = self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .cloned()
-                    .context("search session not found (expired or evicted; start a new search)")?;
+                let s =
+                    self.sessions.lock().unwrap().get(id).cloned().context(
+                        "search session not found (expired or evicted; start a new search)",
+                    )?;
                 let off = if a["offset"].is_null() {
                     0
                 } else {
