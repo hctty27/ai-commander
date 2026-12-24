@@ -1,0 +1,78 @@
+name: Incremental read multiple files exact performance
+on:
+  push:
+    branches: ['test/read-multi-incremental-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  same-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Exact source identities and machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = e64fb0a6d25173203e096daca35b3fbb620f631f
+          test "$(git rev-parse HEAD^^)" = ea16ba2de20ec4c69cb529722b8e7db35402cadc
+          test "$(git -C frozen-upstream rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git diff --name-only HEAD^^ -- src)" = src/tools.rs
+          git diff --exit-code HEAD^^ -- Cargo.toml Cargo.lock
+          git diff HEAD^^ -- src/tools.rs
+          uname -a
+          lscpu
+          node --version
+          rustup toolchain install 1.91.1 --profile minimal
+          git worktree add --detach "$RUNNER_TEMP/aic-batch-baseline" ea16ba2de20ec4c69cb529722b8e7db35402cadc
+          cp examples/batch_near_cap_driver.rs "$RUNNER_TEMP/aic-batch-baseline/examples/"
+          cmp examples/batch_near_cap_driver.rs "$RUNNER_TEMP/aic-batch-baseline/examples/batch_near_cap_driver.rs"
+          git hash-object examples/batch_near_cap_driver.rs
+      - name: Build actual frozen original
+        working-directory: frozen-upstream
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+      - name: Check exact byte counter boundary oracle, separate exact release builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/aic-batch-target-after"
+          cargo +1.91.1 test --locked --release --no-default-features --features device-runtime --lib batch_json_size_exact_escaped_and_boundaries -- --nocapture
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example batch_near_cap_driver
+          cp "$CARGO_TARGET_DIR/release/examples/batch_near_cap_driver" "$RUNNER_TEMP/aic-batch-after"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/aic-batch-target-before"
+          (cd "$RUNNER_TEMP/aic-batch-baseline" && cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example batch_near_cap_driver)
+          cp "$CARGO_TARGET_DIR/release/examples/batch_near_cap_driver" "$RUNNER_TEMP/aic-batch-before"
+          sha256sum "$RUNNER_TEMP/aic-batch-before" "$RUNNER_TEMP/aic-batch-after"
+          if cmp -s "$RUNNER_TEMP/aic-batch-before" "$RUNNER_TEMP/aic-batch-after"; then exit 1; fi
+      - name: Actual equivalent output, boundary cases and paired benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p batch-incremental-evidence
+          python3 tests/batch_near_cap_incremental.py "$RUNNER_TEMP/aic-batch-before" "$RUNNER_TEMP/aic-batch-after" frozen-upstream batch-incremental-evidence/summary.json | tee batch-incremental-evidence/console.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch-incremental-exact-performance
+          path: batch-incremental-evidence/
+          if-no-files-found: ignore
+          retention-days: 7
