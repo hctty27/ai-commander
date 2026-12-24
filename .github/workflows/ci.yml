@@ -81,6 +81,7 @@ jobs:
             python3 tests/search_page_parity.py candidate
             python3 tests/utf16_search_parity.py candidate
             python3 tests/utf8_search_parity.py candidate
+            python3 tests/crlf_search_parity.py candidate
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate
