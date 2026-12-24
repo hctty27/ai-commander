@@ -1,0 +1,86 @@
+{
+  "rgb555-odd-bottom-up.bmp": {
+    "data": "Qk1aAAAAAAAAAEIAAAAoAAAAAwAAAAMAAAABABAAAwAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAOADAAAfAAAANBI0kv9/pVr//wCAEMKlWgB84AMfAKVa",
+    "w": 3,
+    "h": 3,
+    "rgb": "/wAAAP8AAAD/////AAAAhISEIYylIYyl////",
+    "bpp": 16
+  },
+  "rgb555-odd-top-down.bmp": {
+    "data": "Qk1aAAAAAAAAAEIAAAAoAAAAAwAAAP3///8BABAAAwAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAOADAAAfAAAAAHzgAx8ApVr//wCAEMKlWjQSNJL/f6Va",
+    "w": 3,
+    "h": 3,
+    "rgb": "/wAAAP8AAAD/////AAAAhISEIYylIYyl////",
+    "bpp": 16
+  },
+  "rgb555-even-bottom-up.bmp": {
+    "data": "Qk1OAAAAAAAAAEIAAAAoAAAAAgAAAAMAAAABABAAAwAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAOADAAAfAAAAHwAfgOAD4IMAfAD8",
+    "w": 2,
+    "h": 3,
+    "rgb": "/wAA/wAAAP8AAP8AAAD/AAD/",
+    "bpp": 16
+  },
+  "rgb555-even-top-down.bmp": {
+    "data": "Qk1KAAAAAAAAAEIAAAAoAAAAAgAAAP7///8BABAAAwAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAOADAAAfAAAAAHwA/B8AH4A=",
+    "w": 2,
+    "h": 2,
+    "rgb": "/wAA/wAAAAD/AAD/",
+    "bpp": 16
+  },
+  "rgb555-zero-size.bmp": {
+    "data": "Qk1KAAAAAAAAAEIAAAAoAAAAAwAAAAEAAAABABAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAOADAAAfAAAAEMIQQv9/pVo=",
+    "w": 3,
+    "h": 1,
+    "rgb": "hISEhISE////",
+    "bpp": 16
+  },
+  "rgb555-one-pixel.bmp": {
+    "data": "Qk1GAAAAAAAAAEIAAAAoAAAAAQAAAAEAAAABABAAAwAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAOADAAAfAAAANJKlWg==",
+    "w": 1,
+    "h": 1,
+    "rgb": "IYyl",
+    "bpp": 16
+  },
+  "bgrx-odd-bottom-up.bmp": {
+    "data": "Qk1mAAAAAAAAAEIAAAAoAAAAAwAAAAMAAAABACAAAwAAACQAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAAA////AP////8AAAClAAD/EgD/ADT/AABWVjQS/1Y0EgDvzat/",
+    "w": 3,
+    "h": 3,
+    "rgb": "EjRWEjRWq83v/wAAAP8AAAD/////////AAAA",
+    "bpp": 32
+  },
+  "bgrx-odd-top-down.bmp": {
+    "data": "Qk1mAAAAAAAAAEIAAAAoAAAAAwAAAP3///8BACAAAwAAACQAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAAAVjQS/1Y0EgDvzat/AAD/EgD/ADT/AABW////AP////8AAACl",
+    "w": 3,
+    "h": 3,
+    "rgb": "EjRWEjRWq83v/wAAAP8AAAD/////////AAAA",
+    "bpp": 32
+  },
+  "bgrx-even-bottom-up.bmp": {
+    "data": "Qk1SAAAAAAAAAEIAAAAoAAAAAgAAAAIAAAABACAAAwAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAAAAAAAf////wBWNBIAVjQS/w==",
+    "w": 2,
+    "h": 2,
+    "rgb": "EjRWEjRWAAAA////",
+    "bpp": 32
+  },
+  "bgrx-even-top-down.bmp": {
+    "data": "Qk1SAAAAAAAAAEIAAAAoAAAAAgAAAP7///8BACAAAwAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAAAVjQSf1Y0Egl4VjQS////qw==",
+    "w": 2,
+    "h": 2,
+    "rgb": "EjRWEjRWNFZ4////",
+    "bpp": 32
+  },
+  "bgrx-zero-size.bmp": {
+    "data": "Qk1OAAAAAAAAAEIAAAAoAAAAAwAAAP////8BACAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAAA782rAO/Nq//vzat/",
+    "w": 3,
+    "h": 1,
+    "rgb": "q83vq83vq83v",
+    "bpp": 32
+  },
+  "bgrx-one-pixel.bmp": {
+    "data": "Qk1GAAAAAAAAAEIAAAAoAAAAAQAAAAEAAAABACAAAwAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAAA776t3g==",
+    "w": 1,
+    "h": 1,
+    "rgb": "rb7v",
+    "bpp": 32
+  }
+}
