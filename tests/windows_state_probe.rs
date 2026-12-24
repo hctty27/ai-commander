@@ -523,9 +523,11 @@ fn main() -> Result<()> {
     create_directory(&root, &sid)?;
     let _cleanup = Cleanup(root.clone());
     {
+        // Metadata-only handles do not necessarily participate in Win32
+        // sharing checks. Hold directory list/read access, not only attributes.
         let directory = open(
             &root,
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            GENERIC_READ | READ_CONTROL,
             SHARE_READ | SHARE_WRITE,
             true,
         )?;
@@ -535,10 +537,11 @@ fn main() -> Result<()> {
             "atomically created private state directory has actual token user owner and protected owner-only DACL",
         );
         let moved = root.with_extension("moved");
-        check(
-            fs::rename(&root, &moved).is_err(),
-            "held directory allowed rename",
-        )?;
+        if fs::rename(&root, &moved).is_ok() {
+            // Even on unexpected behavior, clean up only the synthetic fixture.
+            fs::rename(&moved, &root)?;
+            return Err(bad("held directory allowed rename"));
+        }
         check(
             identity(&directory)? == dir_id && root.is_dir(),
             "state directory identity changed",
