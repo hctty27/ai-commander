@@ -1,0 +1,40 @@
+name: Native Windows executable installer primitives
+on:
+  push:
+    branches:
+      - 'test/windows-native-installer-probe-20261224'
+permissions:
+  contents: read
+jobs:
+  synthetic-native-installer:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Build standalone native synthetic probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Join-Path $env:RUNNER_TEMP 'aic-native-installer-probe.rs'
+          $exe = Join-Path $env:RUNNER_TEMP 'aic-native-installer-probe.exe'
+          Copy-Item tests/windows_native_installer_probe.rs $src
+          rustfmt +1.91.1 --edition 2024 $src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.91.1 --edition=2024 $src -o $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Execute only owned synthetic installer fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'aic-native-installer-probe.exe'
+          try {
+            & $exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'aic-native-installer-probe.rs') -Force -ErrorAction SilentlyContinue
+          }
