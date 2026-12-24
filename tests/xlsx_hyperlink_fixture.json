@@ -1,0 +1,112 @@
+{
+  "rewrite": {
+    "Sheet1": [
+      [
+        {
+          "text": "Open docs",
+          "hyperlink": "https://example.invalid/doc?x=1&y=2",
+          "tooltip": "Read & review"
+        },
+        {
+          "text": "Go local",
+          "hyperlink": "'Other Sheet'!B2",
+          "tooltip": "Jump"
+        },
+        "Plain",
+        {
+          "text": "Mail",
+          "hyperlink": "mailto:demo@example.invalid"
+        }
+      ]
+    ],
+    "Other Sheet": [
+      [
+        "Other"
+      ],
+      [
+        null,
+        "Destination"
+      ]
+    ]
+  },
+  "initial_read": [
+    [
+      "Open docs",
+      "Go local",
+      "Plain",
+      "Mail"
+    ]
+  ],
+  "append": [
+    [
+      {
+        "text": "Local appended",
+        "hyperlink": "Other Sheet!B2"
+      },
+      {
+        "text": "Relative path",
+        "hyperlink": "../manual.pdf"
+      }
+    ]
+  ],
+  "append_read": [
+    [
+      "Local appended",
+      "Relative path"
+    ]
+  ],
+  "edit": [
+    [
+      "formerly linked",
+      {
+        "text": "New local",
+        "hyperlink": "'Other Sheet'!B2",
+        "tooltip": "New jump"
+      },
+      {
+        "text": "=display literal",
+        "hyperlink": "https://example.invalid/new",
+        "tooltip": "New link"
+      }
+    ]
+  ],
+  "edit_read": [
+    [
+      "formerly linked",
+      "New local",
+      "=display literal",
+      "Mail"
+    ]
+  ],
+  "rich_edit": [
+    [
+      {
+        "richText": [
+          {
+            "text": "No link now",
+            "font": {
+              "bold": true
+            }
+          }
+        ]
+      }
+    ]
+  ],
+  "rich_read": [
+    [
+      "formerly linked",
+      "No link now",
+      "=display literal",
+      "Mail"
+    ]
+  ],
+  "whole": [
+    [
+      {
+        "text": "Whole link",
+        "hyperlink": "https://example.invalid/whole",
+        "tooltip": "Whole"
+      }
+    ]
+  ]
+}

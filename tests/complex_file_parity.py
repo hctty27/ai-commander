@@ -147,7 +147,7 @@ def run(root, device, call, check):
     linked = synthetic_copy("complex-hyperlink.xlsx", {
         sheet: initial[sheet].replace(b"</worksheet>", b'<hyperlinks><hyperlink ref="A1" location="B1"/></hyperlinks></worksheet>')
     })
-    linked_bytes = linked.read_bytes()
-    check("XLSX linked cell refused rather than changing data under old link",
-          edit(linked.name, "Sheet1!A1", [[fixture["rewrite"][0][4]]]).get("isError")
-          and linked.read_bytes() == linked_bytes)
+    check("XLSX complex edit removes an existing location-only internal link",
+          not edit(linked.name, "Sheet1!A1", [[fixture["rewrite"][0][4]]]).get("isError")
+          and read(linked.name, "Sheet1!A1:A1") == [["Rich  内容"]]
+          and not list(ET.fromstring(parts(linked)[sheet]).iter(NS + "hyperlink")))
