@@ -1144,6 +1144,46 @@ fn disconnect(s: &Relay, id: Uuid, generation: Uuid) {
 #[derive(Clone)]
 struct Mcp(Relay);
 fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
+    // Client annotations describe behavior, not authority: the relay and
+    // agent continue to enforce the same local permissions independently.
+    let (read_only, destructive, open_world) = match name {
+        "read_file" => (true, false, true), // Optional public URL read.
+        "list_devices"
+        | "who_am_i"
+        | "read_multiple_files"
+        | "list_directory"
+        | "get_file_info"
+        | "get_recent_tool_calls"
+        | "get_usage_stats"
+        | "get_config"
+        | "list_searches"
+        | "get_more_search_results"
+        | "read_process_output"
+        | "list_processes"
+        | "list_sessions"
+        | "list_remote_tool_calls"
+        | "get_tool_result"
+        | "ping" => (true, false, false),
+        "start_process" | "interact_with_process" => (false, true, true),
+        "create_directory"
+        | "start_search"
+        | "search_remote_support"
+        | "read_remote_support_article"
+        | "review_device_call" => (false, false, false),
+        // Writes, cancellation, settings changes and termination can alter
+        // existing user state. Keep those explicitly approval-sensitive.
+        "write_file"
+        | "write_pdf"
+        | "edit_block"
+        | "move_file"
+        | "set_config_value"
+        | "stop_search"
+        | "force_terminate"
+        | "kill_process"
+        | "report_remote_support_outcome"
+        | "shutdown" => (false, true, false),
+        _ => (false, true, true),
+    };
     Tool::new(
         name.to_owned(),
         desc.to_owned(),
@@ -1152,6 +1192,13 @@ fn tool(name: &str, desc: &str, props: Value, required: Vec<&str>) -> Tool {
             .unwrap()
             .clone(),
     )
+    .with_annotations(rmcp::model::ToolAnnotations::from_raw(
+        None,
+        Some(read_only),
+        Some(destructive),
+        None,
+        Some(open_world),
+    ))
 }
 fn device_props() -> Value {
     json!({"deviceId":{"type":"string","description":"ID from list_devices"}})

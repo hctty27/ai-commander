@@ -116,7 +116,15 @@ try:
     st,b,_=init(access)
     check('actual issued access token initializes remote MCP',st==200 and 'result' in b)
     mcp(access,'notifications/initialized',id=None)
-    check('actual issued access token lists 34 original tools',len(mcp(access,'tools/list')[1]['result']['tools'])==34)
+    listed=mcp(access,'tools/list')[1]['result']['tools']
+    check('actual issued access token lists 34 original tools',len(listed)==34)
+    annotations={tool['name']:tool['annotations'] for tool in listed}
+    read_only={'read_file','list_devices','who_am_i','read_multiple_files','list_directory','get_file_info','get_recent_tool_calls','get_usage_stats','get_config','list_searches','get_more_search_results','read_process_output','list_processes','list_sessions','list_remote_tool_calls','get_tool_result','ping'}
+    destructive={'start_process','interact_with_process','write_file','write_pdf','edit_block','move_file','set_config_value','stop_search','force_terminate','kill_process','report_remote_support_outcome','shutdown'}
+    open_world={'read_file','start_process','interact_with_process'}
+    check('all tools explicitly declare honest ChatGPT annotations',len(annotations)==34 and all(a.get('readOnlyHint') is (name in read_only) and a.get('destructiveHint') is (name in destructive) and a.get('openWorldHint') is (name in open_world) for name,a in annotations.items()))
+    check('actual device discovery and file read advertised read-only',annotations['list_devices']['readOnlyHint'] and annotations['read_file']['readOnlyHint'] and not annotations['list_devices']['openWorldHint'])
+    check('command execution and writes remain approval sensitive',all(not annotations[name]['readOnlyHint'] and annotations[name]['destructiveHint'] for name in ('start_process','interact_with_process','write_file','write_pdf','shutdown')))
     with tempfile.TemporaryDirectory(prefix='aic-issuer-') as td:
         root=pathlib.Path(td)/'files';root.mkdir();(root/'fixture.txt').write_text('independent authorization fixture')
         agent=subprocess.Popen([str(BIN/'agent'),relay,str(root),'issuer-agent','--state-dir',str(pathlib.Path(td)/'private')],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True);procs.append(agent)
