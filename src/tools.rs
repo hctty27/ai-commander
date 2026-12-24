@@ -822,11 +822,28 @@ impl Executor {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     // Do not propagate unverified metadata. For rewrite, retain
                     // the old private-default path if the stat itself fails.
+                    #[cfg(unix)]
                     Err(_) if mode == "rewrite" => None,
                     Err(e) => return Err(e.into()),
                 };
+                #[cfg(windows)]
                 if original.is_some() {
+                    let origin = crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?;
+                    ensure!(a.get("mode").is_some() || origin.is_empty(),
+                        "Existing file already has content; retry with explicit rewrite or append.");
                     ensure!(
+                        !file_view::binary(&origin.sample(file_view::SAMPLE)?),
+                        "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
+                    );
+                    let text = if mode == "append" {
+                        let mut text = origin.text(MAX_BYTES as usize)?;
+                        text.push_str(content);
+                        text
+                    } else { content.to_owned() };
+                    origin.publish(text.as_bytes(), MAX_BYTES as usize)?;
+                    return Ok(format!("Successfully wrote to {path}"));
+                }
+                if original.is_some() {                    ensure!(
                         !file_view::existing_binary(&self.dir, &p)?,
                         "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
                     );
@@ -838,7 +855,10 @@ impl Executor {
                 } else {
                     content.to_owned()
                 };
+                #[cfg(unix)]
                 self.replace_bytes_inner(&p, text.as_bytes(), None, original.as_ref())?;
+                #[cfg(windows)]
+                self.replace_bytes_checked(&p, text.as_bytes(), None, None, None, true)?;
                 Ok(format!("Successfully wrote to {path}"))
             }
             "create_directory" => {
@@ -946,11 +966,23 @@ impl Executor {
                     self.replace_bytes_with_permissions(&p, &updated, Some(m.permissions()))?;
                     return Ok(format!("Successfully applied {count} edit(s) to {path}"));
                 }
-                let text = self.raw_text(path)?;
-                let (updated, preview) =
-                    crate::edit::plan(&text, old, new, expect, MAX_BYTES as usize)?;
-                self.replace_bytes_with_permissions(&p, updated.as_bytes(), Some(m.permissions()))?;
-                Ok(preview)
+                #[cfg(windows)]
+                {
+                    let origin = crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?;
+                    let text = origin.text(MAX_BYTES as usize)?;
+                    let (updated, preview) =
+                        crate::edit::plan(&text, old, new, expect, MAX_BYTES as usize)?;
+                    origin.publish(updated.as_bytes(), MAX_BYTES as usize)?;
+                    Ok(preview)
+                }
+                #[cfg(unix)]
+                {
+                    let text = self.raw_text(path)?;
+                    let (updated, preview) =
+                        crate::edit::plan(&text, old, new, expect, MAX_BYTES as usize)?;
+                    self.replace_bytes_with_permissions(&p, updated.as_bytes(), Some(m.permissions()))?;
+                    Ok(preview)
+                }
             }
             _ => bail!("unsupported write tool"),
         }
@@ -1499,5 +1531,21 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".ai-commander-")
         }));
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires disposable standard-account native CI root"]
+    fn native_text_acl_new_no_clobber() {
+        let root = PathBuf::from(std::env::var_os("AIC_TEXT_ACL_PROBE_ROOT").expect("synthetic CI root"));
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_some());
+        let ex = Executor::new(&root).unwrap();
+        let dest = Path::new("no-clobber-existing.txt");
+        std::fs::write(root.join(dest), b"stable").unwrap();
+        assert!(ex.replace_bytes_checked(dest, b"never", None, None, None, true).is_err());
+        assert_eq!(std::fs::read(root.join(dest)).unwrap(), b"stable");
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".ai-commander-")
+        }));
+        println!("PASS actual native new-file publication refuses raced destination and cleans stage");
     }
 }
