@@ -46,7 +46,7 @@ mod pdf_render_options;
 mod pdf_unicode;
 #[cfg(feature = "device-runtime")]
 pub mod pdf_worker;
-#[cfg(feature = "device-runtime")]
+#[cfg(any(feature = "device-runtime", feature = "process-core-fixture"))]
 pub mod process;
 pub mod public_net;
 #[cfg(feature = "runtime")]

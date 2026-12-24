@@ -45,6 +45,7 @@ device-runtime = [
 url-fixture = ["runtime"]
 # Only for isolated client-transport test executable; never enables runtime.
 client-core-fixture = []
+process-core-fixture = ["dep:regex"]
 
 [[bin]]
 name = "agent"
