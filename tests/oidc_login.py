@@ -452,7 +452,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                     with page.expect_response(lambda r:r.url==issuer+'/authorize/browser-decision' and r.request.method=='POST') as posted:
                         page.locator('button[name="decision"][value="allow"]').click()
                     actual=posted.value
-                    check('real HTTPS browser submits exact origin and receives redirect',actual.request.header_value('origin')==issuer and actual.status==303)
+                    print('Browser decision status:',actual.status,'origin matches:',actual.request.header_value('origin')==issuer,flush=True)
+                    if actual.status not in (302,303):
+                        print('Browser decision error:',actual.text()[:200],flush=True)
+                    # Oxide Auth uses 302 for authorization redirects; either
+                    # 302 or 303 legitimately turns the approval POST into GET.
+                    check('real HTTPS browser submits exact origin and receives redirect',actual.request.header_value('origin')==issuer and actual.status in (302,303))
                     page.wait_for_url(callback_pattern)
                     returned=urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query)
                     check('real browser callback preserves OAuth state and issuer',returned['state']==[bp['state']] and returned['iss']==[issuer] and len(returned['code'])==1)
