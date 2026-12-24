@@ -730,13 +730,20 @@ fn shown(text: &str) -> String {
     }
     s
 }
-fn relative_to(root: &Path, p: &Path) -> PathBuf {
+fn relative_to<'a>(root: &Path, p: &'a Path) -> &'a Path {
     let rel = p.strip_prefix(root).unwrap_or(p);
     if rel.as_os_str().is_empty() {
-        p.file_name().map(PathBuf::from).unwrap_or_default()
+        p.file_name().map(Path::new).unwrap_or(Path::new(""))
     } else {
-        rel.to_owned()
+        rel
     }
+}
+fn display_path(base: &Path, p: &Path) -> PathBuf {
+    base.join(
+        p.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect::<PathBuf>(),
+    )
 }
 fn load_ignore(dir: &Dir, folder: &Path, filename: &str) -> Result<Option<Gitignore>> {
     let p = folder.join(filename);
@@ -896,7 +903,7 @@ fn scan_office(
             continue;
         }
         let relative = relative_to(root, &p);
-        if !root_file && !q.office_select(&relative) {
+        if !root_file && !q.office_select(relative) {
             continue;
         }
         office_files += 1;
@@ -943,11 +950,7 @@ fn scan_office(
                 continue;
             }
         };
-        let display = base.join(
-            p.components()
-                .filter(|c| !matches!(c, std::path::Component::CurDir))
-                .collect::<PathBuf>(),
-        );
+        let display = display_path(base, &p);
         for hit in hits.rows {
             if let Some(o) = stop(s) {
                 return Ok((o, None));
@@ -1049,8 +1052,8 @@ fn scan(
             // The explicit root itself is not hidden, even if its name is.
             let is_root = p == root;
             if !is_root
-                && (q.prune_dir(&rel)
-                    || (!q.overrides_dir(&rel)
+                && (q.prune_dir(rel)
+                    || (!q.overrides_dir(rel)
                         && (ignored(&rules, &p, true) || (hidden && !q.hidden))))
             {
                 continue;
@@ -1098,19 +1101,15 @@ fn scan(
         if !meta.is_file() {
             continue;
         }
-        if !root_file && !q.select(&rel, ignored(&rules, &p, false), hidden && !q.hidden) {
+        if !root_file && !q.select(rel, ignored(&rules, &p, false), hidden && !q.hidden) {
             continue;
         }
-        if root_file && !q.explicit_file(&rel) {
+        if root_file && !q.explicit_file(rel) {
             continue;
         }
-        let display = base.join(
-            p.components()
-                .filter(|c| !matches!(c, std::path::Component::CurDir))
-                .collect::<PathBuf>(),
-        );
-        let file = display.to_string_lossy();
         if q.filename.is_some() {
+            let display = display_path(base, &p);
+            let file = display.to_string_lossy();
             if !push(s, format!("📁 {file}"), true) {
                 return Ok(("partial", Some("internal result size limit reached".into())));
             }
@@ -1160,6 +1159,13 @@ fn scan(
                 }
             }
         }
+        // Normalize and allocate the displayed path only if a result will
+        // actually be emitted; traversal and file-open checks are unchanged.
+        let display = matches.first().map(|_| display_path(base, &p));
+        let file = display
+            .as_deref()
+            .map(Path::to_string_lossy)
+            .unwrap_or_default();
         let mut last = None;
         for (i, (n, _)) in matches.iter().enumerate() {
             let start = n
@@ -1492,6 +1498,38 @@ mod tests {
         );
         assert!(bounded_file(&dir, Path::new("oversized"), 8).is_err());
         assert!(bounded_file(&dir, Path::new("link"), 8).is_err());
+    }
+    #[test]
+    fn borrowed_relative_and_lazy_display_keep_path_semantics() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("nested");
+        assert_eq!(
+            relative_to(root, Path::new("nested/one.txt")),
+            Path::new("one.txt")
+        );
+        assert_eq!(
+            relative_to(Path::new("one.txt"), Path::new("one.txt")),
+            Path::new("one.txt")
+        );
+        assert_eq!(relative_to(Path::new("."), Path::new(".")), Path::new(""));
+        assert_eq!(
+            relative_to(root, Path::new("unrelated")),
+            Path::new("unrelated")
+        );
+        let non_utf8 = Path::new(OsStr::from_bytes(b"nested/\xff.txt"));
+        assert_eq!(
+            relative_to(root, non_utf8).as_os_str().as_bytes(),
+            b"\xff.txt"
+        );
+        assert_eq!(
+            display_path(Path::new("/fixture"), Path::new("./nested/file.txt")),
+            Path::new("/fixture/nested/file.txt")
+        );
+        assert_eq!(
+            display_path(Path::new("/fixture"), non_utf8).as_os_str().as_bytes(),
+            b"/fixture/nested/\xff.txt"
+        );
     }
     #[test]
     fn query_argument_validation() {

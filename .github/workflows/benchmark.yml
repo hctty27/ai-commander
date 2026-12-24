@@ -55,7 +55,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/aic-after/examples" "$RUNNER_TEMP/aic-before/examples"
           cp "$bins/agent" "$bins/server" "$RUNNER_TEMP/aic-after/"
           cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-after/examples/"
-          git worktree add --detach "$RUNNER_TEMP/aic-unoptimized" 09016247aef42b50905ec8141ad411f386dd8279
+          git worktree add --detach "$RUNNER_TEMP/aic-unoptimized" 13c87563ae85c7e3b8715f9983aa05a8cb3fcbbc
           (
             export CARGO_TARGET_DIR="$PWD/target"
             cd "$RUNNER_TEMP/aic-unoptimized"

@@ -408,6 +408,8 @@ def main():
     args.output=args.output.resolve()
     args.output.mkdir(parents=True,exist_ok=True)
     results={"metadata":metadata(),"targets":{}}
+    if args.compare_bin_dir:
+        results["metadata"]["comparison_before_commit"]="13c87563ae85c7e3b8715f9983aa05a8cb3fcbbc"
     with tempfile.TemporaryDirectory(prefix="aic-performance-") as td:
         base=pathlib.Path(td)
         fixture=make_fixture(base/"fixture")
