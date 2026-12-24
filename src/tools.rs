@@ -122,6 +122,57 @@ fn ordinary_dos_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
     Some(request.as_path())
 }
 
+// Count compact JSON array bytes without allocating serialized copies of
+// previously visited response items. The same serde_json serializer writes
+// each item, so escaping, UTF-8 and binary preview strings count identically.
+struct JsonArraySize {
+    bytes: usize,
+    count: usize,
+}
+
+impl JsonArraySize {
+    fn new() -> Self {
+        Self { bytes: 2, count: 0 }
+    }
+
+    fn append(&mut self, item: &Value) -> Result<()> {
+        if self.count != 0 {
+            self.bytes = self
+                .bytes
+                .checked_add(1)
+                .context("JSON array size overflow")?;
+        }
+        serde_json::to_writer(&mut *self, item)?;
+        self.count = self
+            .count
+            .checked_add(1)
+            .context("JSON array count overflow")?;
+        Ok(())
+    }
+
+    fn check(&self, limit: usize) -> Result<()> {
+        ensure!(
+            self.bytes <= limit,
+            "aggregate file response exceeds preview limit"
+        );
+        Ok(())
+    }
+}
+
+impl Write for JsonArraySize {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::other("JSON array size overflow"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct Executor {
     root: PathBuf,
     dir: Dir,
@@ -1262,6 +1313,7 @@ impl Executor {
         ensure!(paths.len() <= 10, "preview limit 10 files");
         let mut summary = vec![];
         let mut items = vec![];
+        let mut size = JsonArraySize::new();
         let read_limit = self.config.read_limit();
         for path in paths {
             let path = path.as_str().context("path must be string")?;
@@ -1282,6 +1334,7 @@ impl Executor {
                 ));
                 continue;
             }
+            let before = items.len();
             let mut file_items = result["content"]
                 .as_array()
                 .context("missing file result")?
@@ -1337,16 +1390,14 @@ impl Executor {
                 summary.push(format!("{path}: {mime} (text)"));
                 items.push(json!({"type":"text","text":format!("{header}{text}")}));
             }
-            ensure!(
-                serde_json::to_vec(&items)?.len() <= 800000,
-                "aggregate file response exceeds preview limit"
-            );
+            for item in &items[before..] {
+                size.append(item)?;
+            }
+            size.check(800000)?;
         }
         items.insert(0, json!({"type":"text","text":summary.join("\n")}));
-        ensure!(
-            serde_json::to_vec(&items)?.len() <= 850000,
-            "aggregate file response exceeds preview limit"
-        );
+        size.append(&items[0])?;
+        size.check(850000)?;
         Ok(json!({"content":items}))
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
@@ -1475,6 +1526,53 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_json_size_exact_escaped_and_boundaries() {
+        let mixed = [
+            json!({"type":"text","text":"PDF page: 中文 \"quotes\" \\ slash\n\r\t\u{0000}\u{001f}"}),
+            json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}),
+            json!({"type":"text","text":"line 😀"}),
+        ];
+        let mut size = JsonArraySize::new();
+        assert_eq!(
+            size.bytes,
+            serde_json::to_vec(&Vec::<Value>::new()).unwrap().len()
+        );
+        for (i, item) in mixed.iter().enumerate() {
+            size.append(item).unwrap();
+            assert_eq!(size.bytes, serde_json::to_vec(&mixed[..=i]).unwrap().len());
+        }
+        let summary = json!({"type":"text","text":"missing: Error - 中文\n"});
+        size.append(&summary).unwrap();
+        let mut final_items = mixed.to_vec();
+        final_items.insert(0, summary);
+        assert_eq!(
+            size.bytes,
+            serde_json::to_vec(&final_items).unwrap().len()
+        );
+
+        for limit in [800000, 850000] {
+            for target in [limit - 1, limit, limit + 1] {
+                let mut size = JsonArraySize::new();
+                let seed = json!({"type":"text","text":"中文\n\"\\"});
+                let empty = json!({"type":"text","text":""});
+                size.append(&seed).unwrap();
+                let fixed = serde_json::to_vec(&[seed.clone(), empty]).unwrap().len();
+                let pad = json!({"type":"text","text":"x".repeat(target - fixed)});
+                size.append(&pad).unwrap();
+                assert_eq!(size.bytes, target);
+                assert_eq!(size.bytes, serde_json::to_vec(&[seed, pad]).unwrap().len());
+                assert_eq!(size.check(limit).is_ok(), target <= limit);
+                if target > limit {
+                    assert_eq!(
+                        size.check(limit).unwrap_err().to_string(),
+                        "aggregate file response exceeds preview limit"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_absolute_path_keeps_existing_capability_boundary() {
