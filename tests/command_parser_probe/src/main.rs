@@ -1,4 +1,6 @@
 //! Test-only parser probe. Never executes shell input; never makes policy decisions.
+mod semantic;
+
 use brush_parser::{Parser, ParserOptions};
 use serde_json::Value;
 use std::{env, fs, io::Cursor};
@@ -14,6 +16,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut count = 0;
     let mut mismatch = 0;
     let mut ast_rows = Vec::new();
+    let mut semantic_compared = 0;
+    let mut semantic_mismatch = 0;
+    let mut semantic_unsupported = Vec::new();
     for row in oracle["results"].as_array().ok_or("missing results")? {
         // CMD/PowerShell readers are independent of POSIX grammar.
         if row.get("platform").is_some() {
@@ -33,6 +38,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(ast) => serde_json::json!({"ast": ast}),
             Err(error) => serde_json::json!({"parse_error": format!("{error:?}")}),
         };
+        match semantic::compare(row, parsed.get("ast")) {
+            Some(actual) => {
+                semantic_compared += 1;
+                let expected = semantic::oracle_decision(row);
+                if actual != expected {
+                    semantic_mismatch += 1;
+                    eprintln!("{id}: semantic upstream={expected} experimental={actual}");
+                }
+            }
+            None => semantic_unsupported.push(id),
+        }
         ast_rows.push(serde_json::json!({"id": id, "syntax": parsed}));
         if expected_parse_error != observed_parse_error {
             mismatch += 1;
@@ -48,7 +64,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(path, serde_json::to_vec_pretty(&ast_rows)?)?;
     }
     println!("Brush parser probe: {count} POSIX rows; {mismatch} syntax verdict disagreements");
-    if mismatch != 0 {
+    println!("Experimental command reader: {semantic_compared} compared; {semantic_mismatch} decision disagreements; {} unsupported", semantic_unsupported.len());
+    println!("Unsupported cases: {}", semantic_unsupported.join(", "));
+    if mismatch != 0 || semantic_mismatch != 0 {
         return Err("experimental parser does not yet match syntax verdicts".into());
     }
     Ok(())

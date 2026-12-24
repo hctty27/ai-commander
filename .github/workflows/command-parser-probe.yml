@@ -15,7 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.91.1 --profile minimal
-      - run: cargo +1.91.1 generate-lockfile --manifest-path tests/command_parser_probe/Cargo.toml
       - run: cargo +1.91.1 run --locked --manifest-path tests/command_parser_probe/Cargo.toml -- tests/fixtures/upstream_command_decisions_linux.json command-ast-probe.json
       - uses: actions/upload-artifact@v4
         if: always()
