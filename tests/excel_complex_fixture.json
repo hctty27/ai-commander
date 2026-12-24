@@ -48,6 +48,14 @@
       {
         "formula": "1+1",
         "result": 0
+      },
+      {
+        "formula": "SUM(Table1[Count])",
+        "result": 3
+      },
+      {
+        "formula": "\"a|[b]\"",
+        "result": "a|[b]"
       }
     ]
   ],
@@ -62,7 +70,9 @@
       "Rich  内容",
       "[object Object]",
       "[object Object]",
-      0
+      0,
+      3,
+      "a|[b]"
     ]
   ],
   "append": [

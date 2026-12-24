@@ -37,19 +37,21 @@ try {
         assert.equal(runs[0].font.size,12);
         assert.equal(runs[0].font.color.argb,'FF336699');
         assert.deepEqual(s.getCell('H1').value,{formula:'1+1',result:0});
+        assert.deepEqual(s.getCell('I1').value,{formula:'SUM(Table1[Count])',result:3});
+        assert.deepEqual(s.getCell('J1').value,{formula:'"a|[b]"',result:'a|[b]'});
     };
     await handler.write(file,JSON.stringify(fixture.rewrite),'rewrite');
-    assert.deepEqual(await values(file,'A1:H1'),fixture.read);
+    assert.deepEqual(await values(file,'A1:J1'),fixture.read);
     await verifyObjects(file);
     await handler.write(file,JSON.stringify(fixture.append),'append');
     assert.deepEqual(await values(file,'A2:B2'),fixture.append_read);
-    assert.deepEqual(await values(file,'A1:H1'),fixture.read);
+    assert.deepEqual(await values(file,'A1:J1'),fixture.read);
     await handler.editRange(file,'Sheet1!A3:B3',[[fixture.rewrite[0][3],fixture.rewrite[0][4]]]);
     assert.deepEqual(await values(file,'A3:B3'),[[{error:'#DIV/0!'},'Rich  内容']]);
     if (process.argv[3]) {
         const native=path.resolve(process.argv[3]);
         await verifyObjects(native);
-        assert.deepEqual(await values(native,'A1:H1'),fixture.read);
+        assert.deepEqual(await values(native,'A1:J1'),fixture.read);
         assert.deepEqual(await values(native,'A2:B2'),fixture.append_read);
     }
     console.log('PASS upstream complex formula, error and styled richText values');

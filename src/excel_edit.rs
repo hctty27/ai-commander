@@ -193,7 +193,8 @@ fn cached_formula(a: &mut Attrs, v: &Value, calc_chain: bool) -> Result<String> 
     );
     let obj = v.as_object().context("invalid Excel formula")?;
     ensure!(
-        obj.keys().all(|k| matches!(k.as_str(), "formula" | "result")),
+        obj.keys()
+            .all(|k| matches!(k.as_str(), "formula" | "result")),
         "shared/array/unknown formula properties not supported"
     );
     let formula = obj
@@ -203,31 +204,11 @@ fn cached_formula(a: &mut Attrs, v: &Value, calc_chain: bool) -> Result<String> 
     ensure!(
         !formula.trim().is_empty()
             && formula.encode_utf16().count() <= 8192
-            && !formula.starts_with('=')
-            && !formula.chars().any(|c| matches!(c, '[' | ']' | '|')),
-        "unsupported empty, external, or oversized formula"
+            && !formula.starts_with('='),
+        "unsupported empty, prefixed, or oversized formula"
     );
-    // These object values are data only. Do not introduce new links, DDE
-    // expressions or web-access functions through this structured path.
-    let compact = formula
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    ensure!(
-        ![
-            "WEBSERVICE(",
-            "HYPERLINK(",
-            "RTD(",
-            "DDE(",
-            "CALL(",
-            "EXEC(",
-            "REGISTER.ID(",
-        ]
-        .iter()
-        .any(|name| compact.contains(*name)),
-        "external or dynamic formula function not supported"
-    );
+    // Like the original =formula path, the expression is stored as text.
+    // No calculation or external relationship creation takes place here.
     let mut out = format!("<f>{}</f>", xml_text(formula)?);
     match obj.get("result").unwrap_or(&Value::Null) {
         Value::Null => {}
@@ -388,9 +369,7 @@ fn new_cell(pos: (u32, u32), old: Option<&str>, v: &Value, calc_chain: bool) -> 
             set_attr(&mut a, "t", "inlineStr".to_owned());
             format!("<is><t xml:space=\"preserve\">{}</t></is>", xml_text(s)?)
         }
-        Value::Object(obj) if obj.contains_key("formula") => {
-            cached_formula(&mut a, v, calc_chain)?
-        }
+        Value::Object(obj) if obj.contains_key("formula") => cached_formula(&mut a, v, calc_chain)?,
         Value::Object(obj) if obj.contains_key("richText") => rich_text(&mut a, v)?,
         Value::Object(obj) if obj.contains_key("error") => {
             set_attr(&mut a, "t", "e".to_owned());

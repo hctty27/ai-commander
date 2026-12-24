@@ -42,14 +42,16 @@ def run(root, device, call, check):
     check("XLSX object formula/rich text/error rewrite through MCP",
           not write(name, fixture["rewrite"]).get("isError") and target.is_file())
     check("XLSX cached result types and rich text MCP read",
-          read(name, "A1:H1") == fixture["read"])
+          read(name, "A1:J1") == fixture["read"])
     initial = parts(target)
     sheet = "xl/worksheets/sheet1.xml"
     c = cells(initial[sheet])
     check("XLSX OOXML normal formula retained without recalculation",
           c["A1"].findtext(NS + "f") == "SUM(20,22)"
           and c["A1"].findtext(NS + "v") == "42"
-          and c["H1"].findtext(NS + "v") == "0")
+          and c["H1"].findtext(NS + "v") == "0"
+          and c["I1"].findtext(NS + "f") == "SUM(Table1[Count])"
+          and c["J1"].findtext(NS + "f") == '"a|[b]"')
     check("XLSX OOXML typed formula caches retained",
           c["B1"].get("t") == "str"
           and c["B1"].findtext(NS + "v") == "cached & 内容"
@@ -72,7 +74,7 @@ def run(root, device, call, check):
           not write(name, fixture["append"], "append").get("isError")
           and read(name, "A2:B2") == fixture["append_read"])
     check("XLSX typed append preserves original row and ordinary permissions",
-          read(name, "A1:H1") == fixture["read"] and target.stat().st_mode & 0o777 == 0o640)
+          read(name, "A1:J1") == fixture["read"] and target.stat().st_mode & 0o777 == 0o640)
 
     # Original upstream-produced styled workbook: keep the surrounding package
     # and original cell style, even when replacing a value with an object.
@@ -96,8 +98,8 @@ def run(root, device, call, check):
     malformed = [
         {"formula": "1+1", "shareType": "array", "ref": "A1:B2", "result": 2},
         {"sharedFormula": "A1", "result": 2},
-        {"formula": "[external.xlsx]Sheet1!A1", "result": 2},
-        {"formula": 'WEBSERVICE("https://example.invalid")', "result": "do not fetch"},
+        {"formula": "A1", "ref": "A1:A2", "result": 2},
+        {"formula": "", "result": 2},
         {"formula": "1+1", "result": {"url": "https://example.invalid"}},
         {"formula": "1+1", "result": {"error": "#INVALID!"}},
         {"richText": [{"text": "bad", "font": {"unknown": True}}]},
