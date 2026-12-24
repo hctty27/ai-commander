@@ -30,11 +30,13 @@ try{
         raw.push({params,content:result.content,metadata:result.metadata});
     }
     console.log('ACTUAL original DOCX raw cases',JSON.stringify(raw));
-    if(fixture.rawExpected) assert.deepEqual(raw.map(x=>x.content),fixture.rawExpected);
+    const recorded=JSON.parse(await fs.readFile(new URL('./docx_metadata_reference.json',import.meta.url),'utf8'));
+    assert.deepEqual(meta.metadata,recorded.metadata);
+    assert.deepEqual(raw,recorded.raw);
     const malformed=path.join(home,'malformed.docx');
     await fs.writeFile(malformed,Buffer.from('not a zip'));
     const bad=await handler.getInfo(malformed);
-    assert.deepEqual(bad.metadata,{isDocx:true});
+    assert.deepEqual(bad.metadata,recorded.bad);
     console.log('ACTUAL original malformed DOCX metadata',JSON.stringify(bad.metadata));
     if(process.env.AIC_DOCX_REFERENCE_OUTPUT){
         const out=process.env.AIC_DOCX_REFERENCE_OUTPUT;

@@ -329,6 +329,15 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
     } else if !m.is_file() {
         "text"
     } else if ext == "docx" {
+        let meta = bytes(dir, p, 1024 * 1024)
+            .and_then(|b| crate::pdf_worker::docx_metadata(&b))
+            .unwrap_or(json!({"isDocx":true}));
+        extra += "\nisDocx: true";
+        for k in ["paragraphCount", "tableCount", "imageCount", "wordCount"] {
+            if let Some(v) = meta[k].as_u64() {
+                extra += &format!("\n{k}: {v}");
+            }
+        }
         "docx"
     } else if ext == "pdf" {
         let meta = bytes(dir, p, 1024 * 1024)

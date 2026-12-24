@@ -785,6 +785,8 @@ Third page marker"""
     with zipfile.ZipFile(corrupt,'w') as z:z.writestr('word/document.xml',main);z.writestr('../escape.txt','no extraction')
     before=corrupt.read_bytes()
     check('DOCX unsafe ZIP names refused before editing',call('edit_block',{'deviceId':device,'file_path':'corrupt.docx','old_string':'same','new_string':'bad','expected_replacements':2}).get('isError') and corrupt.read_bytes()==before)
+    from docx_metadata_parity import run as docx_metadata_parity
+    docx_metadata_parity(root, device, call, check)
     # Exact reference snapshot produced by the frozen upstream DOCX handler.
     ref=json.loads((pathlib.Path(__file__).parent/'docx_outline_fixture.json').read_text())
     outline_file=root/'outline.docx'

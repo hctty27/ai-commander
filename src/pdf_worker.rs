@@ -18,6 +18,9 @@ enum Request {
     ExcelMetadata {
         bytes: String,
     },
+    DocxMetadata {
+        bytes: String,
+    },
     OfficeSearch {
         format: String,
         bytes: String,
@@ -114,6 +117,7 @@ fn execute(request: Request) -> Result<Value> {
         Request::ExcelMetadata { bytes } => {
             Ok(json!(crate::excel_read::metadata(&decode(&bytes)?)?))
         }
+        Request::DocxMetadata { bytes } => crate::docx_edit::metadata(&decode(&bytes)?),
         Request::OfficeSearch {
             format,
             bytes,
@@ -511,6 +515,11 @@ pub(crate) fn excel_metadata(bytes: &[u8]) -> Result<Vec<Value>> {
         bytes: encode(bytes)?,
     })?;
     serde_json::from_value(result).context("invalid Excel metadata worker response")
+}
+pub(crate) fn docx_metadata(bytes: &[u8]) -> Result<Value> {
+    run(Request::DocxMetadata {
+        bytes: encode(bytes)?,
+    })
 }
 pub fn metadata(bytes: &[u8]) -> Result<Value> {
     run(Request::Metadata {
