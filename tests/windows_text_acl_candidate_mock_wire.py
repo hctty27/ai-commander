@@ -185,6 +185,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:
             count("errors")
             print("MOCK WebSocket rejected:", type(exc).__name__, str(exc) if isinstance(exc, FixtureError) else "", flush=True)
+            # Failed synthetic assertions are still failures, but stop the
+            # owned actual agent instead of replaying failed mutations on
+            # every reconnect. No success or retry is counted.
+            try:
+                shutdown = self.job_call("shutdown", {})
+                if not shutdown.get("isError"):
+                    self.frame(8, struct.pack("!H", 4002))
+            except Exception:
+                pass
             self.close_connection = True
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)

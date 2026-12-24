@@ -217,6 +217,10 @@ try {
     Say 'LIMITATION native atomic replacement deliberately creates new file identity, not Node in-place identity'
 } catch {Say ("FAIL "+($_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'));$failed=$true}
 finally {
+    foreach($name in @('original-readonly.txt','native-readonly.txt')){
+        $ownedReadonly=Join-Path $allowed $name
+        if(Test-Path -LiteralPath $ownedReadonly){try{[IO.File]::SetAttributes($ownedReadonly,[IO.FileAttributes]::Archive)}catch{Say 'FAIL standard owner readonly fixture cleanup';$failed=$true}}
+    }
     foreach($owned in @($state,$allowed)){
         if(Test-Path -LiteralPath $owned){try{Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop}catch{Say 'FAIL standard owner fixture cleanup';$failed=$true}}
     }
@@ -278,6 +282,10 @@ exit 0
                 $ownerBody = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
+foreach($name in @('original-readonly.txt','native-readonly.txt')){
+    $ownedReadonly=Join-Path (Join-Path $base 'Allowed') $name
+    if(Test-Path -LiteralPath $ownedReadonly){[IO.File]::SetAttributes($ownedReadonly,[IO.FileAttributes]::Archive)}
+}
 foreach ($owned in @((Join-Path $base 'PrivateState'), (Join-Path $base 'Allowed'))) {
     if (Test-Path -LiteralPath $owned) { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
     if (Test-Path -LiteralPath $owned) { throw 'synthetic private state retained' }

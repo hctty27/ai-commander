@@ -71,9 +71,17 @@ fn snapshot(h: &OwnedHandle) -> Result<Snapshot> {
     Ok(Snapshot { descriptor, sddl, owner, group, id: identity(h)?, facts: (i.attributes, i.size_high, i.size_low, i.creation.high, i.creation.low, i.write.high, i.write.low) })
 }
 fn verify_same(expected: &Snapshot, actual: &Snapshot, check_id: bool) -> Result<()> {
-    check(expected.owner == actual.owner && expected.group == actual.group
-        && expected.sddl == actual.sddl && (!check_id || (expected.id == actual.id && expected.facts == actual.facts)),
-        "source identity or full DACL changed")
+    check(expected.owner == actual.owner, "source owner changed")?;
+    check(expected.group == actual.group, "source group changed")?;
+    check(expected.sddl == actual.sddl, "source full DACL descriptor changed")?;
+    if check_id {
+        check(expected.id == actual.id, "source file identity changed")?;
+        check(expected.facts.0 == actual.facts.0, "source file attributes changed")?;
+        check((expected.facts.1, expected.facts.2) == (actual.facts.1, actual.facts.2), "source file size changed")?;
+        check((expected.facts.3, expected.facts.4) == (actual.facts.3, actual.facts.4), "source file creation timestamp changed")?;
+        check((expected.facts.5, expected.facts.6) == (actual.facts.5, actual.facts.6), "source file write timestamp changed")?;
+    }
+    Ok(())
 }
 fn source_open(parent: &OwnedHandle, name: &str, share: u32) -> Result<OwnedHandle> {
     let file = relative_raw(parent, OsStr::new(name), GENERIC_READ | READ_CONTROL, share, false, None)?;
@@ -87,7 +95,7 @@ fn staged_copy(parent: &OwnedHandle, name: &str, original: &Snapshot) -> Result<
         SHARE_READ, false, Some(&original.descriptor))?;
     if let Err(err) = snapshot(&stage).and_then(|s| verify_same(original, &s, false)) {
         dispose(&stage)?;
-        return Err(err);
+        return Err(io::Error::new(err.kind(), format!("stage creation: {err}")));
     }
     Ok(stage)
 }
@@ -180,7 +188,7 @@ impl WindowsTextOrigin {
         check(bytes.len() <= limit, "text file exceeds write limit")?;
         let Self { chain, name, file, record } = self;
         let parent = chain.last();
-        verify_same(&record, &snapshot(&file)?, true)?;
+        verify_same(&record, &snapshot(&file)?, true).map_err(|e| anyhow::anyhow!("before staging: {e}"))?;
         let temp_name = format!(".ai-commander-{}.tmp", uuid::Uuid::new_v4());
         // Source DACL is supplied at exact native creation. If NTFS does not
         // preserve the complete descriptor, staged_copy disposes the empty
@@ -189,16 +197,16 @@ impl WindowsTextOrigin {
         let mut published = false;
         let result = (|| -> anyhow::Result<()> {
             let staged_id = identity(&stage)?;
-            verify_same(&record, &snapshot(&stage)?, false)?;
+            verify_same(&record, &snapshot(&stage)?, false).map_err(|e| anyhow::anyhow!("before stage write: {e}"))?;
             write_bytes(&stage, bytes)?;
-            verify_same(&record, &snapshot(&stage)?, false)?;
+            verify_same(&record, &snapshot(&stage)?, false).map_err(|e| anyhow::anyhow!("after stage write: {e}"))?;
             let named = source_open(parent, &temp_name, SHARE_READ | SHARE_WRITE | SHARE_DELETE)?;
             check(identity(&named)? == staged_id, "text stage identity changed")?;
-            verify_same(&record, &snapshot(&named)?, false)?;
+            verify_same(&record, &snapshot(&named)?, false).map_err(|e| anyhow::anyhow!("named stage check: {e}"))?;
             drop(named);
             let target = source_open(parent, &name, SHARE_READ | SHARE_WRITE | SHARE_DELETE)?;
-            verify_same(&record, &snapshot(&file)?, true)?;
-            verify_same(&record, &snapshot(&target)?, true)?;
+            verify_same(&record, &snapshot(&file)?, true).map_err(|e| anyhow::anyhow!("held source final check: {e}"))?;
+            verify_same(&record, &snapshot(&target)?, true).map_err(|e| anyhow::anyhow!("named source final check: {e}"))?;
             drop(target);
             // Native ordinary rename will not replace a target with an open
             // read handle, even if it shares DELETE. Retain the anchored
@@ -210,7 +218,7 @@ impl WindowsTextOrigin {
             published = true;
             let named = source_open(parent, &name, SHARE_READ | SHARE_WRITE | SHARE_DELETE)?;
             check(identity(&named)? == staged_id, "published text stage identity changed")?;
-            verify_same(&record, &snapshot(&named)?, false)?;
+            verify_same(&record, &snapshot(&named)?, false).map_err(|e| anyhow::anyhow!("published stage check: {e}"))?;
             Ok(())
         })();
         if !published {
