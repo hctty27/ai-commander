@@ -1048,7 +1048,10 @@ pub(crate) fn layout_for_read<'a>(
     name: &str,
 ) -> Result<(SheetLayout, DateSource<'a>)> {
     let (layout, source) = layout_inner(bytes, name, true)?;
-    Ok((layout, source.context("missing validated worksheet source")?))
+    Ok((
+        layout,
+        source.context("missing validated worksheet source")?,
+    ))
 }
 
 fn layout_inner<'a>(
@@ -1112,9 +1115,7 @@ fn layout_inner<'a>(
                 // attributes() already decoded the style. Move it rather than
                 // reparsing or cloning it; preserve even malformed raw hints
                 // for exactly the same later date validation.
-                let style = attrs
-                    .into_iter()
-                    .find_map(|(k, v)| (k == "s").then_some(v));
+                let style = attrs.into_iter().find_map(|(k, v)| (k == "s").then_some(v));
                 let start = c.as_ptr() as usize - xml.as_ptr() as usize;
                 numeric.push(NumericCell {
                     pos: p,

@@ -276,7 +276,10 @@ mod tests {
         let err = read_rows(&duplicate, json!({"range":"Dates!A1:X1", "offset":8}))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("mislocated or duplicate worksheet cell"), "{err}");
+        assert!(
+            err.contains("mislocated or duplicate worksheet cell"),
+            "{err}"
+        );
         let excessive = change_part(
             &bytes,
             "xl/worksheets/sheet1.xml",
@@ -286,6 +289,9 @@ mod tests {
         let err = read_rows(&excessive, json!({"range":"Dates!A1:X1", "offset":8}))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("worksheet data extent exceeds preview cell limit"), "{err}");
+        assert!(
+            err.contains("worksheet data extent exceeds preview cell limit"),
+            "{err}"
+        );
     }
 }
