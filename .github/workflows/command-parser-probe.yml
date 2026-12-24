@@ -1,0 +1,26 @@
+name: Experimental command parser comparison
+on:
+  push:
+    branches:
+      - experiment/terminal-command-parser-20261224
+    paths:
+      - 'tests/command_parser_probe/**'
+      - 'tests/fixtures/upstream_command_decisions_linux.json'
+      - '.github/workflows/command-parser-probe.yml'
+permissions:
+  contents: read
+jobs:
+  syntax-comparison:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: cargo +1.91.1 generate-lockfile --manifest-path tests/command_parser_probe/Cargo.toml
+      - run: cargo +1.91.1 run --locked --manifest-path tests/command_parser_probe/Cargo.toml -- tests/fixtures/upstream_command_decisions_linux.json command-ast-probe.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: command-parser-probe-lockfile
+          path: |
+            tests/command_parser_probe/Cargo.lock
+            command-ast-probe.json

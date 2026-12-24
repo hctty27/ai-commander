@@ -1,0 +1,55 @@
+//! Test-only parser probe. Never executes shell input; never makes policy decisions.
+use brush_parser::{Parser, ParserOptions};
+use serde_json::Value;
+use std::{env, fs, io::Cursor};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = env::args().nth(1).ok_or("usage: parser-probe ORACLE_JSON [AST_JSON]")?;
+    let ast_path = env::args().nth(2);
+    let oracle: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+    assert_eq!(
+        oracle["upstream"],
+        "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4"
+    );
+    let mut count = 0;
+    let mut mismatch = 0;
+    let mut ast_rows = Vec::new();
+    for row in oracle["results"].as_array().ok_or("missing results")? {
+        // CMD/PowerShell readers are independent of POSIX grammar.
+        if row.get("platform").is_some() {
+            continue;
+        }
+        count += 1;
+        let id = row["id"].as_str().ok_or("missing case id")?;
+        let command = row["command"].as_str().ok_or("missing command")?;
+        let expected_parse_error = row["decision"]["failureCategory"] == "parse_error";
+        // Upstream uses one Bash/POSIX grammar for all POSIX shells; selected
+        // native shell affects later semantics (e.g. brace expansion).
+        let mut parser = Parser::new(Cursor::new(command.as_bytes()), &ParserOptions::default());
+        let result = parser.parse_program();
+        let observed_parse_error = result.is_err();
+        // Keep the serialized syntax tree for the next command-reading stage.
+        let parsed = match &result {
+            Ok(ast) => serde_json::json!({"ast": ast}),
+            Err(error) => serde_json::json!({"parse_error": format!("{error:?}")}),
+        };
+        ast_rows.push(serde_json::json!({"id": id, "syntax": parsed}));
+        if expected_parse_error != observed_parse_error {
+            mismatch += 1;
+            eprintln!(
+                "{id}: upstream parse_error={expected_parse_error}, brush parse_error={observed_parse_error}"
+            );
+            if let Err(error) = result {
+                eprintln!("  {error:?}");
+            }
+        }
+    }
+    if let Some(path) = ast_path {
+        fs::write(path, serde_json::to_vec_pretty(&ast_rows)?)?;
+    }
+    println!("Brush parser probe: {count} POSIX rows; {mismatch} syntax verdict disagreements");
+    if mismatch != 0 {
+        return Err("experimental parser does not yet match syntax verdicts".into());
+    }
+    Ok(())
+}
