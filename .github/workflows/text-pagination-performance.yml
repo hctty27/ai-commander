@@ -1,0 +1,79 @@
+name: Synthetic text pagination benchmark
+on:
+  push:
+    branches: ['test/text-pagination-optimization-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pagination:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools ripgrep iproute2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/x86_64-unknown-linux-musl/release
+          key: aic-pagination-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
+      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --no-default-features --features device-runtime --example performance_driver
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Exhaustive reverse line and existing device tests
+        run: cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib
+      - name: Build exact previous integration for same-host comparison
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/aic-after/examples" "$RUNNER_TEMP/aic-before/examples"
+          cp target/x86_64-unknown-linux-musl/release/examples/performance_driver "$RUNNER_TEMP/aic-after/examples/"
+          git worktree add --detach "$RUNNER_TEMP/aic-previous" a5c80549c02cba18a973f6b6ffc64111995cb83b
+          CARGO_TARGET_DIR="$PWD/target" cargo +1.91.1 build --manifest-path "$RUNNER_TEMP/aic-previous/Cargo.toml" --locked --release --target x86_64-unknown-linux-musl --no-default-features --features device-runtime --example performance_driver
+          cp target/x86_64-unknown-linux-musl/release/examples/performance_driver "$RUNNER_TEMP/aic-before/examples/"
+      - working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Synthetic read_file benchmark
+        run: |
+          mkdir -p "$RUNNER_TEMP/aic-page"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 "$3" "$4/tests/text_pagination_performance.py" --upstream "$4/frozen-upstream" --bin-dir "$6" --before-bin-dir "$7" --output "$5"
+          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/aic-page" "$RUNNER_TEMP/aic-after" "$RUNNER_TEMP/aic-before"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: text-pagination-performance
+          path: ${{ runner.temp }}/aic-page/
+          if-no-files-found: warn
