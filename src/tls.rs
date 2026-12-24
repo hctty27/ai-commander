@@ -97,7 +97,35 @@ pub async fn serve(router: Router, addr: SocketAddr, headline: &str) -> Result<(
         addr.ip().is_loopback(),
         "TLS preview still requires loopback listener"
     );
-    if configured()? {
+    serve_inner(router, addr, headline, false).await
+}
+
+// Only the validated named production candidate calls this internal path.
+// All existing public preview/fixture callers retain the loopback-only gate.
+pub(crate) async fn serve_named_private_proxy(
+    router: Router,
+    addr: SocketAddr,
+    headline: &str,
+) -> Result<()> {
+    ensure!(
+        crate::named_server::private_proxy_listener(addr),
+        "named private proxy requires a fixed RFC1918 IPv4 listener"
+    );
+    serve_inner(router, addr, headline, true).await
+}
+
+async fn serve_inner(
+    router: Router,
+    addr: SocketAddr,
+    headline: &str,
+    require_tls: bool,
+) -> Result<()> {
+    let configured = configured()?;
+    ensure!(
+        !require_tls || configured,
+        "named private proxy requires TLS certificate and private key"
+    );
+    if configured {
         let cert = read_bounded(
             Path::new(&std::env::var_os("AIC_TLS_CERT").context("missing TLS certificate")?),
             false,

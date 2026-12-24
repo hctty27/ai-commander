@@ -303,6 +303,39 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('production candidate refuses explicit test CA',rejected({**public_named,'AIC_OIDC_ISSUER':'https://accounts.google.com','AIC_TLS_CA':str(ca_cert)},part=b'AIC_TLS_CA'))
         check('invalid named mode cannot fall through to test server',rejected({**named_env,'AIC_NAMED_HTTPS_MODE':'unknown'},part=b'invalid AIC_NAMED_HTTPS_MODE'))
 
+        # Private proxy is an explicit production-only listener mode. These
+        # early validation fixtures never bind a non-loopback address or
+        # contact a live identity provider.
+        private_origin='https://candidate.example'
+        private_addr='172.19.77.7:8765'
+        private_named={**public_named,'AIC_AUTH_ISSUER':private_origin,
+            'AIC_OIDC_ISSUER':'https://accounts.google.com','AIC_NAMED_PRIVATE_PROXY':'1'}
+        check('named fixture refuses private proxy opt-in',rejected({**named_env,'AIC_NAMED_PRIVATE_PROXY':'1'},part=b'production-candidate only'))
+        check('named private proxy flag must be explicit 1',rejected({**private_named,'AIC_NAMED_PRIVATE_PROXY':'0'},addr=private_addr,part=b'invalid named private proxy'))
+        check('legacy loopback and private proxy modes are exclusive',rejected({**private_named,'AIC_NAMED_LOOPBACK_PROXY':'1'},addr=private_addr,part=b'mutually exclusive'))
+        without_private={k:v for k,v in private_named.items() if k!='AIC_NAMED_PRIVATE_PROXY'}
+        check('production private listener refused without opt-in',rejected(without_private,addr=private_addr,part=b'loopback listener'))
+        check('legacy loopback proxy opt-in cannot enable private listener',rejected({**without_private,'AIC_NAMED_LOOPBACK_PROXY':'1'},addr=private_addr,part=b'loopback listener'))
+        for bad in ['0.0.0.0:8765','127.0.0.1:8765','8.8.8.8:8765','172.15.1.2:8765','172.32.1.2:8765',
+                    '169.254.1.2:8765','100.64.1.2:8765','[::]:8765','[::1]:8765','[fd00::1]:8765',
+                    '[::ffff:172.19.77.7]:8765','172.19.77.7:0']:
+            check('private proxy rejects non-RFC1918 or non-fixed listener '+bad,rejected(private_named,addr=bad,part=b'fixed RFC1918 IPv4 listener'))
+        check('private proxy requires TLS',rejected({k:v for k,v in private_named.items() if k not in ['AIC_TLS_CERT','AIC_TLS_KEY']},addr=private_addr,part=b'requires TLS'))
+        check('private proxy refuses test credential',rejected({**private_named,'AIC_TEST_OWNER_TOKEN':'x'},addr=private_addr,part=b'AIC_TEST_OWNER_TOKEN'))
+        check('private proxy refuses mock provider',rejected({**private_named,'AIC_OIDC_MOCK_LOOPBACK':'1'},addr=private_addr,part=b'AIC_OIDC_MOCK_LOOPBACK'))
+        check('private proxy refuses non-Google provider',rejected({**private_named,'AIC_OIDC_ISSUER':'https://other.example'},addr=private_addr,part=b'Google OIDC'))
+        check('private proxy refuses explicit fixture CA',rejected({**private_named,'AIC_TLS_CA':str(ca_cert)},addr=private_addr,part=b'AIC_TLS_CA'))
+        check('private proxy refuses fixture CIMD',rejected({**private_named,'AIC_NAMED_CIMD_FIXTURE_URLS':'["http://127.0.0.1:1/client.json"]'},addr=private_addr,part=b'production candidate refuses fixture CIMD'))
+        check('private proxy permits fixed RFC1918 plus canonical HTTPS port mismatch but enforces matching resource',rejected(private_named,addr=private_addr,part=b'same-origin'))
+        private_resource=private_origin+'/mcp'
+        private_matched={**private_named,'AIC_AUTH_RESOURCE':private_resource,'AIC_OAUTH_RESOURCE':private_resource,
+            'AIC_OAUTH_ISSUER':private_origin,'AIC_OAUTH_INTROSPECTION_URL':private_origin+'/introspect'}
+        check('private proxy retains exact owner identity guard',rejected({**private_matched,'AIC_OAUTH_OWNER_SUBJECT':'other'},addr=private_addr,part=b'same verified owner'))
+        check('private proxy retains exact introspection credentials',rejected({**private_matched,'AIC_OAUTH_CLIENT_SECRET':'other'},addr=private_addr,part=b'matching internal'))
+        check('private proxy retains canonical HTTPS origin',rejected({**private_matched,'AIC_AUTH_ISSUER':private_origin+'/'},addr=private_addr,part=b'exact canonical origin'))
+        check('private proxy cannot enable non-named test bearer listener',rejected({'AIC_TEST_OWNER_TOKEN':owner,'AIC_NAMED_PRIVATE_PROXY':'1'},addr=private_addr,part=b'loopback-only'))
+        check('private proxy validation failures leave no persistent state',not named_db.exists() and not named_auth.exists())
+
         check('named fixture refuses non-local DNS name',rejected({**named_env,'AIC_AUTH_ISSUER':issuer.replace('localhost','fixture.invalid')},part=b'fixture requires localhost'))
         check('named DCR callbacks without switch rejected',rejected({**named_env,'AIC_NAMED_DCR_HTTPS_REDIRECTS':'["https://client.example/cb"]'},part=b'require explicit named DCR'))
         check('named DCR refuses unsafe HTTP callback allowlist',rejected({**named_env,'AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':'["http://client.example/cb"]'},part=b'invalid named DCR'))

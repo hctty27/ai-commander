@@ -1,6 +1,7 @@
-//! Named HTTPS combined-server candidate. It deliberately still listens only
-//! on literal loopback. A fixture may use localhost and a loopback mock OIDC;
-//! the production candidate can never use either test credentials or mock OIDC.
+//! Named HTTPS combined-server candidate. The default and fixture listen
+//! only on literal loopback. Production may explicitly select a fixed
+//! private IPv4 proxy listener with TLS; it cannot use test credentials or
+//! mock OIDC.
 use anyhow::{Context, Result, ensure};
 use std::{
     net::SocketAddr,
@@ -13,6 +14,7 @@ pub struct NamedServer {
     pub(crate) host: String,
     pub(crate) addr: SocketAddr,
     pub(crate) fixture: bool,
+    private_proxy: bool,
     pub(crate) dcr: bool,
     pub(crate) https_redirects: Vec<String>,
     pub(crate) cimd: Option<crate::cimd::CimdPolicy>,
@@ -62,6 +64,37 @@ fn private_path(raw: &str) -> Result<PathBuf> {
     Ok(p.to_owned())
 }
 
+// The network address is supplied by the local operator, never by MCP
+// arguments. Ipv4Addr::is_private is exactly the RFC1918 address ranges.
+pub(crate) fn private_proxy_listener(addr: SocketAddr) -> bool {
+    addr.port() != 0 && matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_private())
+}
+
+fn validate_listener(
+    fixture: bool,
+    addr: SocketAddr,
+    loopback_proxy: bool,
+    private_proxy: bool,
+) -> Result<()> {
+    ensure!(
+        !(loopback_proxy && private_proxy),
+        "named loopback and private proxy settings are mutually exclusive"
+    );
+    if private_proxy {
+        ensure!(!fixture, "named private proxy is production-candidate only");
+        ensure!(
+            private_proxy_listener(addr),
+            "named private proxy requires a fixed RFC1918 IPv4 listener"
+        );
+    } else {
+        ensure!(
+            addr.ip().is_loopback() && addr.port() != 0,
+            "named HTTPS candidate requires a fixed literal loopback listener"
+        );
+    }
+    Ok(())
+}
+
 impl NamedServer {
     pub fn from_env(mode: &str, addr: SocketAddr, db: &str) -> Result<Self> {
         let fixture = match mode {
@@ -85,15 +118,7 @@ impl NamedServer {
             "AIC_AUTH_DCR_LOCAL_PREVIEW",
             "AIC_AUTH_DCR_HTTPS_REDIRECTS",
         ])?;
-        ensure!(
-            addr.ip().is_loopback() && addr.port() != 0,
-            "named HTTPS candidate requires a fixed literal loopback listener"
-        );
-        ensure!(
-            crate::tls::configured()?,
-            "named HTTPS server requires TLS certificate and private key"
-        );
-        let proxy = match std::env::var("AIC_NAMED_LOOPBACK_PROXY") {
+        let loopback_proxy = match std::env::var("AIC_NAMED_LOOPBACK_PROXY") {
             Ok(v) => {
                 ensure!(v == "1", "invalid named loopback proxy setting");
                 true
@@ -101,6 +126,20 @@ impl NamedServer {
             Err(std::env::VarError::NotPresent) => false,
             Err(e) => return Err(e.into()),
         };
+        let private_proxy = match std::env::var("AIC_NAMED_PRIVATE_PROXY") {
+            Ok(v) => {
+                ensure!(v == "1", "invalid named private proxy setting");
+                true
+            }
+            Err(std::env::VarError::NotPresent) => false,
+            Err(e) => return Err(e.into()),
+        };
+        validate_listener(fixture, addr, loopback_proxy, private_proxy)?;
+        ensure!(
+            crate::tls::configured()?,
+            "named HTTPS server requires TLS certificate and private key"
+        );
+        let proxy = loopback_proxy || private_proxy;
         let origin = required("AIC_AUTH_ISSUER")?;
         let u = Url::parse(&origin)?;
         let Some(Host::Domain(host)) = u.host() else {
@@ -207,6 +246,7 @@ impl NamedServer {
             host,
             addr,
             fixture,
+            private_proxy,
             dcr,
             https_redirects,
             cimd,
@@ -225,11 +265,85 @@ impl NamedServer {
             .context("named HTTPS requires configured protected resource")?;
         let relay = crate::relay::Relay::persistent_named(&self.db, &self.binding)?;
         let router = issuer.combined_named_router(relay, oauth, self.fixture)?;
-        crate::tls::serve(
-            router,
-            self.addr,
-            "AI Commander named HTTPS loopback candidate on",
-        )
-        .await
+        if self.private_proxy {
+            crate::tls::serve_named_private_proxy(
+                router,
+                self.addr,
+                "AI Commander named HTTPS private-proxy candidate on",
+            )
+            .await
+        } else {
+            crate::tls::serve(
+                router,
+                self.addr,
+                "AI Commander named HTTPS loopback candidate on",
+            )
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(value: &str) -> SocketAddr {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn named_private_listener_is_exactly_fixed_rfc1918_ipv4() {
+        for value in [
+            "10.0.0.1:8765",
+            "10.255.255.254:8765",
+            "172.16.0.1:8765",
+            "172.31.255.254:8765",
+            "192.168.0.1:8765",
+            "192.168.255.254:8765",
+        ] {
+            assert!(private_proxy_listener(addr(value)), "{value}");
+            assert!(validate_listener(false, addr(value), false, true).is_ok());
+            assert!(validate_listener(false, addr(value), false, false).is_err());
+            assert!(validate_listener(false, addr(value), true, false).is_err());
+            assert!(validate_listener(true, addr(value), false, true).is_err());
+            assert!(validate_listener(false, addr(value), true, true).is_err());
+        }
+        for value in [
+            "0.0.0.0:8765",
+            "127.0.0.1:8765",
+            "169.254.1.2:8765",
+            "100.64.0.1:8765",
+            "172.15.0.1:8765",
+            "172.32.0.1:8765",
+            "192.167.0.1:8765",
+            "192.169.0.1:8765",
+            "192.0.2.1:8765",
+            "8.8.8.8:8765",
+            "224.0.0.1:8765",
+            "255.255.255.255:8765",
+            "[::]:8765",
+            "[::1]:8765",
+            "[fd00::1]:8765",
+            "[::ffff:10.0.0.1]:8765",
+            "10.0.0.1:0",
+        ] {
+            assert!(!private_proxy_listener(addr(value)), "{value}");
+            assert!(validate_listener(false, addr(value), false, true).is_err());
+        }
+    }
+
+    #[test]
+    fn default_and_fixture_keep_fixed_loopback_behavior() {
+        for fixture in [false, true] {
+            for value in ["127.0.0.1:8765", "[::1]:8765"] {
+                assert!(validate_listener(fixture, addr(value), false, false).is_ok());
+                assert!(validate_listener(fixture, addr(value), true, false).is_ok());
+                assert!(validate_listener(fixture, addr(value), false, true).is_err());
+            }
+            for value in ["127.0.0.1:0", "[::1]:0", "0.0.0.0:8765"] {
+                assert!(validate_listener(fixture, addr(value), false, false).is_err());
+                assert!(validate_listener(fixture, addr(value), true, false).is_err());
+            }
+        }
     }
 }
