@@ -56,7 +56,9 @@ class Pipe:
     """Nonblocking line reads with an overall deadline; never silently retry a call."""
     def __init__(self,argv,home,env):
         self.buffer=b""
-        self.log=open(home/"stderr.log","wb")
+        self.log_path=home/"stderr.log"
+        self.log=open(self.log_path,"wb")
+        self.redactions=[v for k,v in env.items() if k=="AIC_TEST_OWNER_TOKEN"]
         self.p=subprocess.Popen([str(x) for x in argv],stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,stderr=self.log,env=env,cwd=home,
             bufsize=0,start_new_session=True)
@@ -71,7 +73,10 @@ class Pipe:
                 raise RuntimeError("process response deadline exceeded")
             chunk=os.read(fd,65536)
             if not chunk:
-                raise RuntimeError(f"process exited before response (status={self.p.poll()})")
+                status=self.p.wait(timeout=2)
+                diagnostic=self.log_path.read_text(errors="replace")[-1500:]
+                for secret in self.redactions: diagnostic=diagnostic.replace(secret,"[test-secret]")
+                raise RuntimeError(f"process exited before response (status={status}): {diagnostic}")
             self.buffer+=chunk
             require(len(self.buffer)<=8*1024*1024,"response too large")
         line,self.buffer=self.buffer.split(b"\n",1)
@@ -341,7 +346,10 @@ def main():
     ap.add_argument("--upstream",required=True,type=pathlib.Path)
     ap.add_argument("--bin-dir",required=True,type=pathlib.Path)
     ap.add_argument("--output",required=True,type=pathlib.Path)
+    ap.add_argument("--group",choices=("direct","transport","all"),default="all")
     args=ap.parse_args()
+    os.umask(0o077)
+    modes={"direct":MODES[:2],"transport":MODES[2:],"all":MODES}[args.group]
     require(os.geteuid()!=0,"benchmark must execute as unprivileged user")
     links=subprocess.check_output(["ip","-o","link","show"],text=True).splitlines()
     require(len(links)==1 and re.match(r"^\d+: lo:",links[0]) is not None,
@@ -361,7 +369,7 @@ def main():
         results["metadata"]["content_matches"]=len(fixture[4])
         # Reverse and rotate ordering between rounds to reduce order/temperature
         # effects; each launch has its own fresh HOME and process.
-        orders=[MODES,tuple(reversed(MODES)),MODES[2:]+MODES[:2]]
+        orders=[modes,tuple(reversed(modes)),modes[1:]+modes[:1]]
         for round_no,order in enumerate(orders,1):
             for mode in order:
                 print(f"START {mode} round={round_no}",flush=True)
@@ -440,7 +448,7 @@ def main():
     rows=["# Synthetic same-machine device benchmark","","No external vendor network. Direct and local transport paths are distinct.","",
         "| Target | Start→read p50 ms | Settled RSS MiB | Small read p50/p95 ms | Exact search p50/p95 ms | Content search p50/p95 ms | Terminal p50/p95 ms | Sustained searches accepted |",
         "|---|---:|---:|---:|---:|---:|---:|---:|"]
-    for mode in MODES:
+    for mode in modes:
         r=summary["targets"][mode]
         cells=[mode,str(r["first_read"]["p50_ms"]),str(r["settled_tree_rss_mib"])]
         cells += [f"{r['operations'][n]['p50_ms']}/{r['operations'][n]['p95_ms']}" for n in
