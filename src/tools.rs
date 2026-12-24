@@ -1337,14 +1337,26 @@ impl Executor {
                 summary.push(format!("{path}: {mime} (text)"));
                 items.push(json!({"type":"text","text":format!("{header}{text}")}));
             }
+            #[cfg(not(all(test, target_os = "linux")))]
             ensure!(
                 serde_json::to_vec(&items)?.len() <= 800000,
                 "aggregate file response exceeds preview limit"
             );
+            #[cfg(all(test, target_os = "linux"))]
+            ensure!(
+                batch_profile_size(&items, "prefix")? <= 800000,
+                "aggregate file response exceeds preview limit"
+            );
         }
         items.insert(0, json!({"type":"text","text":summary.join("\n")}));
+        #[cfg(not(all(test, target_os = "linux")))]
         ensure!(
             serde_json::to_vec(&items)?.len() <= 850000,
+            "aggregate file response exceeds preview limit"
+        );
+        #[cfg(all(test, target_os = "linux"))]
+        ensure!(
+            batch_profile_size(&items, "final")? <= 850000,
             "aggregate file response exceeds preview limit"
         );
         Ok(json!({"content":items}))
@@ -1470,6 +1482,31 @@ impl Executor {
             _ => bail!("tool not implemented in read-only preview"),
         }
     }
+}
+
+// TEST-ONLY exact serialization timing. Normal builds use the original
+// to_vec().len() expression and identical 800000/850000 checks.
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    static BATCH_PROFILE: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(all(test, target_os = "linux"))]
+fn batch_cpu_ns() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) }, 0);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+#[cfg(all(test, target_os = "linux"))]
+fn batch_profile_size(items: &[Value], stage: &'static str) -> Result<usize> {
+    let wall = std::time::Instant::now();
+    let cpu = batch_cpu_ns();
+    let len = serde_json::to_vec(&items)?.len();
+    let ns = batch_cpu_ns() - cpu;
+    let wall_ns = wall.elapsed().as_nanos();
+    BATCH_PROFILE.with(|p| p.borrow_mut().push(json!({
+        "stage":stage, "bytes":len, "cpu_ns":ns, "wall_ns":wall_ns
+    })));
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -1822,5 +1859,34 @@ mod tests {
         println!(
             "PASS actual native new-file publication refuses raced destination and cleans stage"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "synthetic CI near-cap benchmark protocol only"]
+    fn synthetic_read_multi_serialization_profile() {
+        use std::io::{BufRead, Write};
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let root = PathBuf::from(std::env::var_os("AIC_BATCH_PROFILE_ROOT").unwrap());
+        assert_eq!(root.file_name(), Some(std::ffi::OsStr::new("allowed")));
+        assert!(root.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("aic-batch-cap-"));
+        let ex = Executor::new(&root).unwrap();
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        writeln!(out, "\nAIC_BATCH_PROTO {}", json!({"ready":true})).unwrap();
+        out.flush().unwrap();
+        for line in std::io::stdin().lock().lines() {
+            let input: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            assert_eq!(input["name"], "read_multiple_files");
+            BATCH_PROFILE.with(|p| p.borrow_mut().clear());
+            let wall = std::time::Instant::now();
+            let cpu = batch_cpu_ns();
+            let result = ex.invoke("read_multiple_files", &input["args"]);
+            let service_cpu_ns = batch_cpu_ns() - cpu;
+            let service_ns = wall.elapsed().as_nanos();
+            let trace = BATCH_PROFILE.with(|p| std::mem::take(&mut *p.borrow_mut()));
+            writeln!(out, "AIC_BATCH_PROTO {}", json!({"result":result,"service_ns":service_ns,"service_cpu_ns":service_cpu_ns,"profile":trace})).unwrap();
+            out.flush().unwrap();
+        }
+        ex.disconnect().unwrap();
     }
 }

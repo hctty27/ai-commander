@@ -1,0 +1,78 @@
+name: Read multiple files near-cap exact CPU profile
+on:
+  push:
+    branches: ['test/read-multi-near-cap-profile-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  same-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Exact fourteen source and machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = ea16ba2de20ec4c69cb529722b8e7db35402cadc
+          test "$(git -C frozen-upstream rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git diff --name-only HEAD^ -- src)" = src/tools.rs
+          git diff --exit-code HEAD^ -- Cargo.toml Cargo.lock
+          git diff HEAD^ -- src/tools.rs
+          uname -a
+          lscpu
+          node --version
+          rustup toolchain install 1.91.1 --profile minimal
+      - name: Build actual frozen original
+        working-directory: frozen-upstream
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+      - name: Build unprofiled release driver and separate exact test-only profile binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example batch_near_cap_driver
+          cp target/release/examples/batch_near_cap_driver "$RUNNER_TEMP/aic-batch-unprofiled"
+          cargo +1.91.1 test --locked --release --no-default-features --features device-runtime --lib --no-run --message-format=json > "$RUNNER_TEMP/aic-batch-profile-build.json"
+          python3 - <<'PY'
+          import json,os,pathlib,shutil
+          r=pathlib.Path(os.environ["RUNNER_TEMP"])
+          messages=[json.loads(l) for l in (r/"aic-batch-profile-build.json").read_text().splitlines() if l.startswith("{")]
+          target=[m["executable"] for m in messages if m.get("reason")=="compiler-artifact" and m.get("profile",{}).get("test") and m.get("executable") and "lib" in m.get("target",{}).get("kind",[])]
+          assert len(target)==1,target
+          p=r/"aic-batch-profile"
+          shutil.copyfile(target[0],p);p.chmod(0o755)
+          PY
+          sha256sum "$RUNNER_TEMP/aic-batch-unprofiled" "$RUNNER_TEMP/aic-batch-profile"
+          if cmp -s "$RUNNER_TEMP/aic-batch-unprofiled" "$RUNNER_TEMP/aic-batch-profile"; then exit 1; fi
+      - name: Actual equivalent output, aggregate boundary proofs and paired profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p batch-near-cap-evidence
+          python3 tests/batch_near_cap_profile.py "$RUNNER_TEMP/aic-batch-unprofiled" "$RUNNER_TEMP/aic-batch-profile" frozen-upstream batch-near-cap-evidence/summary.json | tee batch-near-cap-evidence/console.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch-near-cap-exact-profile
+          path: batch-near-cap-evidence/
+          if-no-files-found: ignore
+          retention-days: 7
