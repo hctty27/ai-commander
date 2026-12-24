@@ -139,7 +139,7 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
     let mut total = 0u64;
     let mut first_row = 1u64;
     if !names.is_empty() {
-        let (current, dates) = layout_with_dates(bytes, &sheet)?;
+        let (current, dates) = layout_for_read(bytes, &sheet)?;
         let mut start = (1, 1);
         let mut end = (current.last.0.max(1), current.last.1.max(1));
         if let Some(spec) = cells.filter(|s| !s.is_empty()) {
