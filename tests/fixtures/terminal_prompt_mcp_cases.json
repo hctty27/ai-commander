@@ -1,0 +1,30 @@
+[
+  {
+    "id": "prompt-answer",
+    "command": "printf '>>> '; IFS= read -r v; printf 'answer:%s\\n>>> ' \"$v\"; IFS= read -r v",
+    "input": "value",
+    "startTimeout": 1000,
+    "interactTimeout": 1000
+  },
+  {
+    "id": "prompt-echo",
+    "command": "printf '>>> '; IFS= read -r v; printf '%s\\nanswer:%s\\n>>> ' \"$v\" \"$v\"; IFS= read -r v",
+    "input": "value",
+    "startTimeout": 1000,
+    "interactTimeout": 1000
+  },
+  {
+    "id": "continuation",
+    "command": "printf '>>> '; IFS= read -r v; printf '%s\\n... ' \"$v\"; IFS= read -r v",
+    "input": "value",
+    "startTimeout": 1000,
+    "interactTimeout": 1000
+  },
+  {
+    "id": "pipe-answer",
+    "command": "cat",
+    "input": "value",
+    "startTimeout": 100,
+    "interactTimeout": 200
+  }
+]

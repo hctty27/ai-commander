@@ -64,6 +64,7 @@ jobs:
             python3 tests/tls_transport.py
             python3 tests/reconnect.py
             python3 tests/terminal_permission_parity.py
+            python3 tests/terminal_prompt_parity.py
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &

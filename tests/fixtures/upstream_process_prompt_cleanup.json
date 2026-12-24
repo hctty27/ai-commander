@@ -1,0 +1,320 @@
+{
+  "upstream": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+  "results": [
+    {
+      "id": "cat:answer",
+      "output": "value\n",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "value",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "cat:echo-prefixed",
+      "output": "value\nanswer:value\n",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "answer:value",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "python:prompt",
+      "output": "answer:value\n>>> ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "answer:value",
+      "waiting": true,
+      "prompt": ">>> "
+    },
+    {
+      "id": "python:echo",
+      "output": "value\nanswer:value\n>>> ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "answer:value",
+      "waiting": true,
+      "prompt": ">>> "
+    },
+    {
+      "id": "python:empty",
+      "output": "value\n>>> ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "value",
+      "waiting": true,
+      "prompt": ">>> "
+    },
+    {
+      "id": "python:continuation",
+      "output": "value\n... ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "",
+      "waiting": true,
+      "prompt": "... "
+    },
+    {
+      "id": "python:continuation-chain",
+      "output": "value\n>>> ... ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "",
+      "waiting": true,
+      "prompt": "... "
+    },
+    {
+      "id": "node:multi",
+      "output": "1\n> 2\n> ",
+      "input": "1\n2",
+      "readAtPrompt": true,
+      "cleaned": "1\n2",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "node:multi-echo",
+      "output": "1\nanswer:1\n> 2\nanswer:2\n> ",
+      "input": "1\n2",
+      "readAtPrompt": true,
+      "cleaned": "answer:1\nanswer:2",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "node:genuine-answer",
+      "output": "10\n> ",
+      "input": "10",
+      "readAtPrompt": true,
+      "cleaned": "10",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "node:partial-echo",
+      "output": "1\n> ",
+      "input": "1\n2",
+      "readAtPrompt": true,
+      "cleaned": "1",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "node:blank-line",
+      "output": "1\n> \n> ",
+      "input": "1\n\n",
+      "readAtPrompt": true,
+      "cleaned": "1",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "node:terminal-newline",
+      "output": "1\n> 2\n> ",
+      "input": "1\n2\n",
+      "readAtPrompt": true,
+      "cleaned": "1\n2",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "node:prompt-like-data",
+      "output": "> quoted\n+ added\n> ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "> quoted\n+ added",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "node:prompt-like-nonterminal",
+      "output": "collecting ... \n",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "collecting ...",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "powershell:prompt",
+      "output": "PS C:\\synthetic> ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "PS C:\\synthetic>",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "powershell:multi-echo",
+      "output": "value\nanswer\nPS C:\\synthetic> value2\nanswer2\nPS C:\\synthetic> ",
+      "input": "value\nvalue2",
+      "readAtPrompt": true,
+      "cleaned": "answer\nanswer2\nPS C:\\synthetic>",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "powershell:nested",
+      "output": "[DBG]: PS C:\\synthetic>> ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "[DBG]: PS C:\\synthetic>>",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "cmd:prompt",
+      "output": "C:\\synthetic>",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "C:\\synthetic>",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "cmd:multi-echo",
+      "output": "one\nanswer\nC:\\synthetic>two\nanswer2\nC:\\synthetic>",
+      "input": "one\ntwo",
+      "readAtPrompt": true,
+      "cleaned": "answer\nanswer2\nC:\\synthetic>",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "psql:prompt",
+      "output": "result\npostgres=# ",
+      "input": "query",
+      "readAtPrompt": true,
+      "cleaned": "result\npostgres=#",
+      "waiting": true,
+      "prompt": "# "
+    },
+    {
+      "id": "julia:prompt",
+      "output": "result\njulia> ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "result\njulia>",
+      "waiting": true,
+      "prompt": "> "
+    },
+    {
+      "id": "julia:spaces",
+      "output": "       ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "shell:prompt",
+      "output": "result\nuser@host dir % ",
+      "input": "value",
+      "readAtPrompt": true,
+      "cleaned": "result\nuser@host dir %",
+      "waiting": true,
+      "prompt": "% "
+    },
+    {
+      "id": "shell:no-prompt",
+      "output": "   value\n",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "value",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "shell:stderr-like",
+      "output": "Error: continuing\n",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "Error: continuing",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "shell:real-multi",
+      "output": "value\n  indented\n",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "indented",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "unicode:answer",
+      "output": "测试\n>>> ",
+      "input": "测试",
+      "readAtPrompt": true,
+      "cleaned": "测试",
+      "waiting": true,
+      "prompt": ">>> "
+    },
+    {
+      "id": "unicode:bom",
+      "output": "﻿内容 \n",
+      "input": "x",
+      "readAtPrompt": false,
+      "cleaned": "内容",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "unicode:nel",
+      "output": "text",
+      "input": "x",
+      "readAtPrompt": false,
+      "cleaned": "text",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "empty:output",
+      "output": "",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "empty:input",
+      "output": "\n>>> ",
+      "input": "",
+      "readAtPrompt": true,
+      "cleaned": "",
+      "waiting": true,
+      "prompt": ">>> "
+    },
+    {
+      "id": "literal:gt-no-space",
+      "output": "a >",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "a >",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "literal:table",
+      "output": "a | b | ",
+      "input": "value",
+      "readAtPrompt": false,
+      "cleaned": "a | b |",
+      "waiting": false,
+      "prompt": null
+    },
+    {
+      "id": "literal:ctrl",
+      "output": "abc\r\n>>> ",
+      "input": "abc",
+      "readAtPrompt": true,
+      "cleaned": "abc",
+      "waiting": true,
+      "prompt": ">>> "
+    }
+  ]
+}
