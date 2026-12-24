@@ -601,6 +601,8 @@ Third page marker"""
             block=res['content'][idx];idx+=1
             assert block['type']=='text' and block['text'].strip()==f"<!-- Page: {page['page']} -->\n{page['text']}".strip(),block
         check(label,idx==len(res['content']))
+    from pdf_palette_parity import run as pdf_palette_parity
+    pdf_palette_parity(root, device, call, check, check_pdf_images)
     # Native Markdown image generation from synthetic, explicitly authorized local bytes.
     assets=json.loads((pathlib.Path(__file__).parent/'pdf_markdown_assets.json').read_text())
     asset_root=root/'pdf assets';asset_root.mkdir()

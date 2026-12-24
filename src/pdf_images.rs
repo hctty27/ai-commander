@@ -205,14 +205,20 @@ fn image_geometry(doc: &Document, stream: &Stream) -> Result<(u32, u32, usize)> 
         w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM && (w as usize) * (h as usize) <= MAX_PIXELS,
         "PDF image dimensions/pixel limit"
     );
-    ensure!(
-        get(doc, stream, b"BitsPerComponent")?.as_i64()? == 8,
-        "unsupported PDF image bit depth"
-    );
-    let n = match get(doc, stream, b"ColorSpace")?.as_name()? {
-        b"DeviceGray" | b"G" => 1,
-        b"DeviceRGB" | b"RGB" => 3,
-        _ => bail!("unsupported PDF image color space"),
+    let bits = get(doc, stream, b"BitsPerComponent")?.as_i64()?;
+    let n = if indexed_space(doc, stream)?.is_some() {
+        ensure!(
+            matches!(bits, 1 | 2 | 4 | 8),
+            "unsupported PDF indexed bit depth"
+        );
+        1 // packed palette index, not a grayscale sample
+    } else {
+        ensure!(bits == 8, "unsupported PDF image bit depth");
+        match get(doc, stream, b"ColorSpace")?.as_name()? {
+            b"DeviceGray" | b"G" => 1,
+            b"DeviceRGB" | b"RGB" => 3,
+            _ => bail!("unsupported PDF image color space"),
+        }
     };
     ensure!(
         !matches!(stream.dict.get(b"ImageMask"), Ok(Object::Boolean(true))),
@@ -223,6 +229,158 @@ fn image_geometry(doc: &Document, stream: &Stream) -> Result<(u32, u32, usize)> 
         "unsupported PDF image color-key/explicit mask"
     );
     Ok((w, h, n))
+}
+
+// Direct Indexed color space, not an arbitrary resource-name lookup. Keep
+// unsupported ICC/CMYK bases, nondefault maps and masks on the explicit
+// omission path rather than guessing their colors.
+fn indexed_space<'a>(doc: &'a Document, stream: &'a Stream) -> Result<Option<&'a Vec<Object>>> {
+    let color = get(doc, stream, b"ColorSpace")?;
+    if let Object::Array(items) = color {
+        if items
+            .first()
+            .and_then(|v| resolve(doc, v).ok())
+            .and_then(|v| v.as_name().ok())
+            .is_some_and(|n| matches!(n, b"Indexed" | b"I"))
+        {
+            ensure!(items.len() == 4, "invalid PDF indexed color space");
+            return Ok(Some(items));
+        }
+    }
+    Ok(None)
+}
+
+fn decode_indexed(
+    doc: &Document,
+    stream: &Stream,
+    w: u32,
+    h: u32,
+    space: &[Object],
+) -> Result<(Vec<u8>, usize)> {
+    let n = match resolve(doc, &space[1])?.as_name()? {
+        b"DeviceGray" | b"G" => 1,
+        b"DeviceRGB" | b"RGB" => 3,
+        _ => bail!("unsupported PDF indexed base color space"),
+    };
+    let hi = usize::try_from(resolve(doc, &space[2])?.as_i64()?)?;
+    ensure!(hi <= 255, "PDF indexed palette limit");
+    let palette_len = (hi + 1) * n;
+    let lookup = resolve(doc, &space[3])?;
+    let palette = match lookup {
+        Object::String(s, _) => {
+            ensure!(
+                s.len() == palette_len,
+                "PDF indexed palette length mismatch"
+            );
+            s.clone()
+        }
+        Object::Stream(s) => {
+            ensure!(
+                s.dict.get(b"DecodeParms").is_err(),
+                "unsupported PDF indexed palette parameters"
+            );
+            bounded_stream(s, palette_len)?
+        }
+        _ => bail!("unsupported PDF indexed palette lookup"),
+    };
+    ensure!(
+        palette.len() == palette_len,
+        "PDF indexed palette length mismatch"
+    );
+
+    let bits = usize::try_from(get(doc, stream, b"BitsPerComponent")?.as_i64()?)?;
+    ensure!(
+        matches!(bits, 1 | 2 | 4 | 8),
+        "unsupported PDF indexed bit depth"
+    );
+    let max = (1usize << bits) - 1;
+    if let Ok(d) = stream.dict.get(b"Decode") {
+        let d = resolve(doc, d)?.as_array()?;
+        let numeric = |o: &Object| match o {
+            Object::Integer(x) => Some(*x as f64),
+            Object::Real(x) => Some(*x as f64),
+            _ => None,
+        };
+        ensure!(
+            d.len() == 2
+                && numeric(resolve(doc, &d[0])?) == Some(0.0)
+                && numeric(resolve(doc, &d[1])?) == Some(max as f64),
+            "unsupported PDF indexed decode array"
+        );
+    }
+    let filters = if stream.dict.get(b"Filter").is_ok() {
+        stream.filters()?
+    } else {
+        vec![]
+    };
+    ensure!(
+        matches!(filters.as_slice(), [] | [b"FlateDecode"] | [b"Fl"]),
+        "unsupported PDF indexed image filter"
+    );
+    let params = match stream.dict.get(b"DecodeParms") {
+        Ok(v) => match resolve(doc, v)? {
+            Object::Null => None,
+            Object::Array(a) if a.len() == 1 => match resolve(doc, &a[0])? {
+                Object::Null => None,
+                x => Some(x.as_dict()?),
+            },
+            x => Some(x.as_dict()?),
+        },
+        Err(_) => None,
+    };
+    let param = |k: &[u8], default: i64| -> Result<i64> {
+        if let Some(v) = params.and_then(|p| p.get(k).ok()) {
+            Ok(resolve(doc, v)?.as_i64()?)
+        } else {
+            Ok(default)
+        }
+    };
+    let pred = param(b"Predictor", 1)?;
+    if pred != 1 {
+        ensure!(
+            !filters.is_empty()
+                && param(b"Colors", 1)? == 1
+                && param(b"Columns", 1)? == w as i64
+                && param(b"BitsPerComponent", 8)? == bits as i64,
+            "PDF indexed predictor geometry mismatch"
+        );
+    }
+    // Each packed row is byte aligned. Ignore trailing padding bits, not
+    // bytes belonging to the next row. Geometry has already passed MAX_PIXELS.
+    let row = (w as usize * bits).div_ceil(8);
+    let expected = row * h as usize;
+    let cap = match pred {
+        1 => expected,
+        2 if bits == 8 => expected,
+        10..=15 => expected + h as usize,
+        _ => bail!("unsupported PDF indexed predictor"),
+    };
+    let raw = bounded_stream(stream, cap)?;
+    ensure!(raw.len() == cap, "PDF indexed image sample length mismatch");
+    let data = match pred {
+        1 => raw,
+        2 => {
+            let mut data = raw;
+            for line in data.chunks_exact_mut(row) {
+                for i in 1..row {
+                    line[i] = line[i].wrapping_add(line[i - 1]);
+                }
+            }
+            data
+        }
+        10..=15 => png_predictor(&raw, row, h as usize, 1, pred)?,
+        _ => unreachable!(),
+    };
+    let mut out = Vec::with_capacity(w as usize * h as usize * n);
+    for line in data.chunks_exact(row) {
+        for x in 0..w as usize {
+            let bit = x * bits;
+            let index = ((line[bit / 8] as usize) >> (8 - bits - bit % 8)) & max;
+            ensure!(index <= hi, "PDF indexed sample outside palette");
+            out.extend_from_slice(&palette[index * n..(index + 1) * n]);
+        }
+    }
+    Ok((out, n))
 }
 
 fn decode_samples(doc: &Document, stream: &Stream, w: u32, h: u32, n: usize) -> Result<Vec<u8>> {
@@ -397,7 +555,11 @@ fn png_predictor(raw: &[u8], row: usize, h: usize, bpp: usize, pred: i64) -> Res
 }
 fn decode_image(doc: &Document, stream: &Stream) -> Result<DynamicImage> {
     let (w, h, n) = image_geometry(doc, stream)?;
-    let data = decode_samples(doc, stream, w, h, n)?;
+    let (data, n) = if let Some(space) = indexed_space(doc, stream)? {
+        decode_indexed(doc, stream, w, h, space)?
+    } else {
+        (decode_samples(doc, stream, w, h, n)?, n)
+    };
     if let Ok(mask) = stream.dict.get(b"SMask") {
         // /None explicitly means no soft mask.
         let mask = resolve(doc, mask)?;
@@ -408,6 +570,7 @@ fn decode_image(doc: &Document, stream: &Stream) -> Result<DynamicImage> {
                 mw == w
                     && mh == h
                     && mn == 1
+                    && indexed_space(doc, mask)?.is_none()
                     && mask.dict.get(b"SMask").is_err()
                     && mask.dict.get(b"Matte").is_err(),
                 "unsupported PDF soft mask geometry or matte"
@@ -465,6 +628,36 @@ fn encode_webp(mut img: DynamicImage) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_palette_raw_pixels_match_synthetic_reference() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/pdf_palette_fixture.json")).unwrap();
+        let bytes = STANDARD
+            .decode(fixture["initial"].as_str().unwrap())
+            .unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        let rgb = [[230, 30, 45], [30, 215, 80], [35, 75, 210], [240, 200, 30]];
+        let gray = [[32; 3], [64; 3], [128; 3], [192; 3]];
+        let two = [[35, 80, 200], [230, 30, 45]];
+        let reverse = [rgb[3], rgb[2], rgb[1], rgb[0]];
+        for (id, w, h, colors) in [
+            (8, 65, 24, rgb.as_slice()),
+            (9, 67, 23, rgb.as_slice()),
+            (10, 67, 25, gray.as_slice()),
+            (11, 65, 26, two.as_slice()),
+            (12, 64, 28, reverse.as_slice()),
+            (13, 65, 29, gray.as_slice()),
+            (15, 67, 31, rgb.as_slice()),
+        ] {
+            let stream = doc.get_object((id, 0)).unwrap().as_stream().unwrap();
+            let raw = decode_image(&doc, stream).unwrap().to_rgb8();
+            assert_eq!(raw.dimensions(), (w, h));
+            for (x, _, pixel) in raw.enumerate_pixels() {
+                assert_eq!(pixel.0, colors[x as usize * colors.len() / w as usize]);
+            }
+        }
+    }
+
     #[test]
     fn pdf_png_predictors_and_invalid_filter_are_checked() {
         // Each row encodes [10,20,30], [15,25,35], [20,30,40],
