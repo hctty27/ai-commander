@@ -24,3 +24,6 @@ pub use platform::{
     BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact,
     WindowsInstallPrefix,
 };
+
+#[cfg(all(windows, test))]
+pub(crate) use platform::move_probe_stage;

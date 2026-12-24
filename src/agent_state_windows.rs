@@ -1235,3 +1235,6 @@ pub(crate) use text::WindowsTextOrigin;
 #[path = "agent_state_windows_move.rs"]
 mod movement;
 pub(crate) use movement::move_regular_if_eligible;
+
+#[cfg(test)]
+pub(crate) use movement::move_probe_stage;

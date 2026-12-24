@@ -1028,6 +1028,8 @@ impl Executor {
                     f.file_name().is_some() && t.file_name().is_some(),
                     "cannot move root"
                 );
+                #[cfg(all(windows, test))]
+                crate::agent_state::move_probe_stage("Executor destination precheck");
                 match self.dir.symlink_metadata(&t) {
                     Ok(_) => bail!("destination exists; preview does not overwrite"),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1037,6 +1039,8 @@ impl Executor {
                 if crate::agent_state::move_regular_if_eligible(&self.root, &self.dir, &f, &t)? {
                     return Ok(format!("Successfully moved {from} to {to}"));
                 }
+                #[cfg(all(windows, test))]
+                crate::agent_state::move_probe_stage("legacy one-shot dispatch");
                 if let Err(e) = self.dir.rename(&f, &self.dir, &t) {
                     #[cfg(target_os = "linux")]
                     if e.raw_os_error() == Some(libc::EXDEV) {

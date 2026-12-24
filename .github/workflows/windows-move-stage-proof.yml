@@ -1,0 +1,35 @@
+name: Native Windows exact candidate root-level sharing stage proof
+on:
+  push:
+    branches: ['test/windows-move-stage-proof-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-stage:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build exact candidate test-only stage instrumentation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD^) -ne '690178e3540f36feaad76594000789d8e19f536a') {throw 'unexpected candidate parent'}
+          $records=cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) {$records; exit 1}
+          $exe=@($records|ForEach-Object{try{$_|ConvertFrom-Json}catch{}}|Where-Object{$_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib'}|ForEach-Object{$_.executable})
+          if ($exe.Count -ne 1) {throw 'native stage test executable not found'}
+          Copy-Item -LiteralPath $exe[0] -Destination (Join-Path $env:RUNNER_TEMP 'aic-move-stage-probe.exe')
+      - name: Actual standard-account root-level Executor call under .NET sharing lock
+        shell: powershell
+        run: |
+          & tests/windows_move_stage_account.ps1 -Probe (Join-Path $env:RUNNER_TEMP 'aic-move-stage-probe.exe')
+          if (-not $?) {exit 1}

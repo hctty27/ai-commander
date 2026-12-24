@@ -11,6 +11,21 @@ const SHARE_ALL: u32 = SHARE_READ | SHARE_WRITE | SHARE_DELETE;
 const SHARING_VIOLATION: i32 = 32;
 const WAIT_BUDGET: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+std::thread_local! {
+    static PROBE_STAGE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("not entered") };
+}
+#[cfg(test)]
+pub(crate) fn move_probe_stage(stage: &'static str) {
+    PROBE_STAGE.with(|place| place.set(stage));
+}
+macro_rules! stage {
+    ($stage:expr) => {
+        #[cfg(test)]
+        move_probe_stage($stage);
+    }
+}
+
 fn raw_info(handle: Handle) -> Result<ByHandleFileInformation> {
     check(unsafe { GetFileType(handle) } == FILE_TYPE_DISK, "move requires disk object")?;
     let mut value = ByHandleFileInformation::default();
@@ -74,6 +89,7 @@ fn structurally_ordinary(root: &Dir, names: &[&OsStr], source: bool) -> Result<b
         let leaf = i + 1 == names.len();
         if leaf && !source { break; }
         prefix.push(name);
+        stage!("cap symlink_metadata prefix/leaf");
         let m = root.symlink_metadata(&prefix)?;
         if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(false); // existing legacy one-shot, no native retry
@@ -157,6 +173,7 @@ fn move_impl(
     root: &Path, cap: &Dir, source: &Path, target: &Path,
     mut phase: impl FnMut(MovePhase),
 ) -> Result<bool> {
+    stage!("ordinary lexical dispatch");
     let (Some(from), Some(to)) = (ordinary_names(source), ordinary_names(target)) else { return Ok(false); };
     // Explicit structural exclusions only. No error returned by an
     // authorization, identity, ACL, or native operation becomes fallback.
@@ -169,9 +186,11 @@ fn move_impl(
         _ => return Ok(false),
     };
     let drive_root = format!("{}:\\", char::from(drive));
+    stage!("drive classification");
     let kind = unsafe { GetDriveTypeW(wide(OsStr::new(&drive_root)).as_ptr()) };
     if matches!(kind, 2 | 4 | 5 | 6) { return Ok(false); }
     check(kind == DRIVE_FIXED, "cannot verify move drive type")?;
+    stage!("cap root filesystem");
     if filesystem(cap.as_raw_handle())? != "NTFS" { return Ok(false); }
     if !structurally_ordinary(cap, &from, true)? || !structurally_ordinary(cap, &to, false)? {
         return Ok(false);
@@ -183,25 +202,35 @@ fn move_impl(
     // handle for singly-linked sources through the publication.
     let mut options = OpenOptions::new();
     options.access_mode(READ_ATTRIBUTES).share_mode(SHARE_ALL).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    stage!("cap metadata-only open");
     let cap_file = cap.open_with(source, &options)?;
+    stage!("cap raw information");
     let cap_meta = raw_info(cap_file.as_raw_handle())?;
     check(cap_meta.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
         && cap_meta.links != 0, "move source type changed during classification")?;
     if cap_meta.links > 1 { return Ok(false); }
+    stage!("cap raw identity");
     let expected = raw_id(cap_file.as_raw_handle())?;
+    stage!("cap raw path");
     let expected_path = raw_path(cap_file.as_raw_handle())?;
 
+    stage!("native root path/walk");
     let (drive, components) = local_path(root)?;
     let chain = walk(drive, &components)?;
     let held_root = chain.last();
+    stage!("native root capability identity");
     check(identity(held_root)? == raw_id(cap.as_raw_handle())?, "authorized move root identity changed")?;
+    stage!("native anchored source parents");
     let source_parents = parent_chain(held_root, &from[..from.len() - 1])?;
+    stage!("native anchored target parents");
     let target_parents = parent_chain(held_root, &to[..to.len() - 1])?;
     let source_parent = source_parents.last().unwrap_or(held_root);
     let target_parent = target_parents.last().unwrap_or(held_root);
     let source_name = *from.last().unwrap();
     let target_name = *to.last().unwrap();
+    stage!("native metadata-only source pin open");
     let pin = relative_raw(source_parent, source_name, READ_ATTRIBUTES, SHARE_ALL, false, None)?;
+    stage!("native source pin type/identity/path");
     single_file(&pin)?;
     check(identity(&pin)? == expected && expected.volume == identity(held_root)?.volume,
         "capability and anchored source identity differ")?;
@@ -210,22 +239,27 @@ fn move_impl(
         "capability and anchored source name differ")?;
 
     phase(MovePhase::SourcePinned);
+    stage!("native bounded DELETE acquisition");
     let deleting = acquire(source_parent, source_name, expected, &actual_path)?;
     // No-share-delete pins the final name. Check actual named identity again,
     // not caller-entered letter case; ordinary NTFS case behavior is kept.
+    stage!("native final named identity recheck");
     let named = relative_raw(source_parent, source_name, READ_ATTRIBUTES, SHARE_ALL, false, None)?;
     single_file(&named)?;
     check(identity(&named)? == expected && raw_path(named.raw())? == actual_path,
         "anchored move name changed")?;
     drop(named);
     phase(MovePhase::BeforePublish);
+    stage!("native final source check");
     single_file(&pin)?;
     single_file(&deleting)?;
     check(raw_info(cap_file.as_raw_handle())?.links == 1
         && identity(&deleting)? == expected && raw_path(deleting.raw())? == actual_path,
         "source identity or link count changed before publication")?;
     // Publish exactly once; no retry and no legacy fallback on any error.
+    stage!("native no-replace publication");
     rename_no_replace(&deleting, target_parent, target_name)?;
+    stage!("native publication succeeded");
     Ok(true)
 }
 
@@ -233,4 +267,73 @@ pub(crate) fn move_regular_if_eligible(
     root: &Path, cap: &Dir, source: &Path, target: &Path,
 ) -> anyhow::Result<bool> {
     Ok(move_impl(root, cap, source, target, |_| {})?)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_snapshot(path: &Path) -> (FileIdInfo, Vec<u8>, String) {
+        let h = open(path, GENERIC_READ | READ_CONTROL, SHARE_ALL, false).unwrap();
+        let mut owner = ptr::null_mut();
+        let mut group = ptr::null_mut();
+        let mut dacl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        let mask = OWNER_SECURITY_INFORMATION | 2 | DACL_SECURITY_INFORMATION;
+        assert_eq!(unsafe {
+            GetSecurityInfo(h.raw(), SE_FILE_OBJECT, mask, &mut owner, &mut group, &mut dacl, ptr::null_mut(), &mut sd)
+        }, 0);
+        let _sd = LocalAllocation(sd);
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor: *const c_void, revision: u32, information: u32,
+                string: *mut *mut u16, length: *mut u32,
+            ) -> i32;
+        }
+        let mut text = ptr::null_mut();
+        let mut len = 0;
+        win(unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, mask, &mut text, &mut len) }).unwrap();
+        let _text = LocalAllocation(text.cast());
+        let words = unsafe { std::slice::from_raw_parts(text, len as usize) };
+        let end = words.iter().position(|c| *c == 0).unwrap_or(words.len());
+        (identity(&h).unwrap(), read_bytes(&h, 4096).unwrap(), String::from_utf16(&words[..end]).unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires disposable standard-account .NET sharing fixture"]
+    fn native_root_level_sharing_stage_probe() {
+        use crate::tools::Executor;
+        use serde_json::json;
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let root = PathBuf::from(std::env::var_os("AIC_MOVE_HANDLE_PROBE_ROOT").unwrap());
+        assert_eq!(root.file_name(), Some(OsStr::new("Allowed")));
+        assert!(root.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("aic-move-handle-"));
+        let source = root.join("native-locked.txt");
+        let destination = root.join("native-locked-new.txt");
+        let before = fixture_snapshot(&source);
+        assert!(!destination.exists());
+        let executor = Executor::new(&root).unwrap().with_write(true);
+        // Parent normal standard-account PowerShell process already opened
+        // the exact source with .NET FileShare.Read. Signal just before the
+        // same real Executor call used by foreground WSS, release after 500ms.
+        std::fs::write(root.parent().unwrap().join("native-lock-start"), b"start").unwrap();
+        let started = Instant::now();
+        let reply = executor.invoke("move_file", &json!({
+            "source":"native-locked.txt","destination":"native-locked-new.txt"
+        }));
+        let elapsed = started.elapsed();
+        let stage = PROBE_STAGE.with(|s| s.get());
+        println!("OBSERVATION root-level real Executor stage={stage}; elapsed_ms={:.3}; reply={reply}", elapsed.as_secs_f64()*1000.);
+        if reply["isError"].as_bool().unwrap_or(false) {
+            assert_eq!(fixture_snapshot(&source), before);
+            assert!(!destination.exists());
+            assert!(reply["content"][0]["text"].as_str().unwrap().contains("os error 32"), "unexpected failure: {reply}");
+            assert_ne!(stage, "not entered");
+            println!("PASS actual locked source identity/ACL/bytes retained, absent destination; first failed stage={stage}");
+        } else {
+            assert!(!source.exists());
+            assert_eq!(fixture_snapshot(&destination), before);
+            println!("OBSERVATION direct root-level .NET lock recovered rather than reproducing WSS; no failed-stage conclusion");
+        }
+    }
 }
