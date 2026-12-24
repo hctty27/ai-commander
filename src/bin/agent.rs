@@ -626,9 +626,7 @@ async fn once(
                         "read_file" if job.args["isUrl"].as_bool().unwrap_or(false) => {
                             ai_commander::url_read::read(&job.args).await
                         }
-                        "start_process" if job.review_once => {
-                            root.invoke_reviewed_start(&job.args)
-                        }
+                        "start_process" if job.review_once => root.invoke_reviewed_start(&job.args),
                         _ => root.invoke(&job.tool, &job.args),
                     }
                 };

@@ -180,6 +180,10 @@ with tempfile.TemporaryDirectory(prefix="aic-terminal-review-") as td:
         direct_result = call("start_process", {**args, "command": direct})
         check("preapproved direct command still executes without review",
               "direct proof" in direct_result["content"][0]["text"] and not counter.exists())
+        invalid = call("start_process", {**args, "shell": "unsupported-shell"})
+        check("unsupported execution settings fail before offering review",
+              invalid.get("isError") and not invalid.get("structuredContent", {}).get("review_required")
+              and not counter.exists())
         denied = call("start_process", args)
         check("review-only command refuses ordinary execution and explains review",
               denied.get("isError") and denied["structuredContent"]["review_required"] is True

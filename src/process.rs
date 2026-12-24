@@ -701,22 +701,10 @@ impl Processes {
         let cmd = a["command"].as_str().context("missing command")?;
         ensure!(cmd.len() <= 65536, "command too large");
         let local_review = self.review_commands.iter().any(|c| c == cmd);
-        if local_review {
-            // If policy somehow contains both entries, the narrower policy
-            // wins even when constructed outside the normal CLI parser.
-            if !review_once {
-                return Ok(json!({
-                    "isError":true,
-                    "content":[{"type":"text","text":"Command requires one-time owner approval under device-local policy. Call review_device_call with the exact original start_process arguments. Nothing ran. Wait for the owner; do not retry the command."}],
-                    "structuredContent":{"blocked":true,"review_required":true,"command":cmd}
-                }));
-            }
-        } else {
-            ensure!(
-                self.allowed.iter().any(|c| c == cmd),
-                "command not approved in the local preview allowlist"
-            );
-        }
+        ensure!(
+            local_review || self.allowed.iter().any(|c| c == cmd),
+            "command not approved in the local preview allowlist"
+        );
         ensure!(
             cmd.trim() != "node:local",
             "node:local requires the original Node runtime and is not supported in this Rust preview"
@@ -728,6 +716,16 @@ impl Processes {
         );
         let timeout = integer(a, "timeout_ms", 1000, u64::MAX)?;
         let verbose = boolean(a, "verbose_timing", false)?;
+        // If a policy is constructed outside the CLI parser with both
+        // lists containing the same command, review-only still wins.
+        // Invalid shell/settings fail before bothering the owner.
+        if local_review && !review_once {
+            return Ok(json!({
+                "isError":true,
+                "content":[{"type":"text","text":"Command requires one-time owner approval under device-local policy. Call review_device_call with the exact original start_process arguments. Nothing ran. Wait for the owner; do not retry the command."}],
+                "structuredContent":{"blocked":true,"review_required":true,"command":cmd}
+            }));
+        }
         let mut m = self.sessions.lock().unwrap();
         let active = m
             .values()

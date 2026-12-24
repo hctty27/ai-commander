@@ -662,8 +662,7 @@ async fn main() -> Result<()> {
     });
     check(
         "legacy review-only command refuses a direct call",
-        h.call("start_process", reviewed_args.clone())
-            .await?["structuredContent"]["review_required"]
+        h.call("start_process", reviewed_args.clone()).await?["structuredContent"]["review_required"]
             == true,
     )?;
     let review = h
@@ -683,7 +682,8 @@ async fn main() -> Result<()> {
         "legacy owner decision accepted",
         h.request("/review/decision", Some(decision.clone()), true, false)
             .await?
-            .0 == 200,
+            .0
+            == 200,
     )?;
     let approved = h
         .call("get_tool_result", json!({"call_id":review_id}))
@@ -698,9 +698,9 @@ async fn main() -> Result<()> {
         "legacy review replay rejected and command remains review-only",
         h.request("/review/decision", Some(decision), true, false)
             .await?
-            .0 == 404
-            && h.call("start_process", reviewed_args)
-                .await?["structuredContent"]["review_required"]
+            .0
+            == 404
+            && h.call("start_process", reviewed_args).await?["structuredContent"]["review_required"]
                 == true,
     )?;
     let r = h
