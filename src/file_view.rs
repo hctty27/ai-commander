@@ -9,7 +9,7 @@ use std::{
 };
 const META_SCAN: u64 = 10 * 1024 * 1024;
 const PAGE_BYTES: usize = 128 * 1024;
-const SAMPLE: usize = 515;
+pub(crate) const SAMPLE: usize = 515;
 const MAX_ENTRIES: usize = 1000;
 const MAX_COUNT: usize = 10000;
 pub(crate) fn open_regular(dir: &Dir, p: &Path) -> Result<File> {
@@ -63,7 +63,7 @@ fn sample(f: &mut File) -> Result<Vec<u8>> {
 // Similar bounded signature/control-byte/UTF8 detection to the upstream's
 // isbinaryfile dependency. The rare protobuf heuristic is intentionally not
 // used as a proof of binary format.
-fn binary(buf: &[u8]) -> bool {
+pub(crate) fn binary(buf: &[u8]) -> bool {
     if buf.is_empty() {
         return false;
     }

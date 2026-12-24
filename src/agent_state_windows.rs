@@ -1227,3 +1227,7 @@ pub use installation::{
     BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact,
     WindowsInstallPrefix,
 };
+
+#[path = "agent_state_windows_text.rs"]
+mod text;
+pub(crate) use text::WindowsTextOrigin;
