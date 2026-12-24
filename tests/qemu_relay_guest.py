@@ -41,6 +41,8 @@ test "$(/bin/busybox uname -r)" = "3.10.0-1160.el7.x86_64"
     start += "".join("/bin/busybox insmod /modules/"+name+"\n" for name in order).encode()
     start += b"""
 /bin/busybox ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
+/bin/busybox ifconfig eth0
+/bin/busybox --list | /bin/busybox grep -E "^(tcpsvd|nc|su)$"
 /bin/busybox su -s /bin/sh legacy -c '/bin/run-relay' &
 /bin/busybox su -s /bin/sh legacy -c '/bin/busybox tcpsvd -c 32 10.0.2.15 18765 /bin/busybox nc 127.0.0.1 8765' &
 echo AIC_GUEST_LOOPBACK_FORWARD_STARTED

@@ -36,3 +36,15 @@ installed, the kernel/driver or network fails, or native lifecycle assertions
 fail, the workflow fails rather than substituting a mock relay. No production
 endpoint, actual user device, service registration, document worker, or
 native service mode is involved.
+
+## Diagnostic retry
+
+Initial run 51594567740 built the exact static server and verified the signed
+RPM and e1000 module successfully, but timed out waiting for guest TLS
+readiness. Windows was skipped. The retry emits bounded redacted serial
+observations and reuses the immutable archive from previously green exact
+integration commit 8c9b5e0a726acc62a21bb00cb6b4077ee8b930f5, workflow
+51591492728, artifact 17770875640, ZIP SHA-256
+075c9147d0caf7f21ca0caa2bdd78f937f74ae8267099d7f411d2a56ba0ca2bd,
+with inner server SHA-256 verified; this branch changes only tests/docs.
+No change in TLS, network restriction or product source.

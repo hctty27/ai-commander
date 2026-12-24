@@ -161,6 +161,11 @@ except Exception:
     stats["errors"]+=1;status()
     # No token, key, pairing code or private state in error output.
     print("FAIL actual Linux guest controller stage",flush=True)
+    # Guest serial is produced only by the init and actual server. Print
+    # bounded sanitized diagnostics, never files from private guest state.
+    if log.exists():
+        for line in log.read_text(errors="replace").splitlines()[-60:]:
+            print("GUEST "+re.sub(r"[A-Za-z0-9_-]{40,}","[redacted]",line.replace(owner,"[redacted]"))[:400],flush=True)
     raise
 finally:
     if qemu and qemu.poll() is None:

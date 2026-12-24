@@ -4,6 +4,7 @@ on:
     branches: ['test/windows-real-linux-relay-20261224']
 permissions:
   contents: read
+  actions: read
 jobs:
   verified-linux-guest:
     runs-on: ubuntu-24.04
@@ -12,13 +13,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.91.1 --profile minimal
-      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
-      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y musl-tools busybox-static rpm rpm2cpio cpio kmod qemu-system-x86
-      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y busybox-static rpm rpm2cpio cpio kmod qemu-system-x86
+      - name: Verify immutable exact production-candidate static relay artifact
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-      - name: Verified public kernel plus same-run static guest server
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Prior green integration source 8c9b5e0, unchanged by this
+          # test-only branch. Verify exact workflow and artifact provenance,
+          # immutable archive digest and its inner server checksum.
+          gh api repos/hctty27/ai-commander/actions/runs/51591492728 --jq .head_sha | grep -Fx '8c9b5e0a726acc62a21bb00cb6b4077ee8b930f5'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17770875640 --jq .workflow_run.id | grep -Fx '51591492728'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17770875640/zip > "$RUNNER_TEMP/server.zip"
+          echo '075c9147d0caf7f21ca0caa2bdd78f937f74ae8267099d7f411d2a56ba0ca2bd  '"$RUNNER_TEMP/server.zip" | sha256sum -c
+          mkdir "$RUNNER_TEMP/verified-static-relay"
+          unzip -q "$RUNNER_TEMP/server.zip" -d "$RUNNER_TEMP/verified-static-relay"
+          (cd "$RUNNER_TEMP/verified-static-relay"; sha256sum -c SERVER-SHA256SUMS)
+      - name: Verified public kernel plus exact static guest server
         shell: bash
         run: |
           set -euo pipefail
@@ -26,7 +38,7 @@ jobs:
           mkdir -p "$bundle" "$RUNNER_TEMP/aic-module-source"
           bash tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
           cp "$RUNNER_TEMP/aic-legacy/vmlinuz" "$bundle/vmlinuz"
-          cp target/x86_64-unknown-linux-musl/release/server "$bundle/server"
+          cp "$RUNNER_TEMP/verified-static-relay/server" "$bundle/server"
           cp "$(command -v busybox)" "$bundle/busybox"
           for f in "$bundle/server" "$bundle/busybox"; do
             readelf -l "$f" > "$RUNNER_TEMP/aic-readelf"
