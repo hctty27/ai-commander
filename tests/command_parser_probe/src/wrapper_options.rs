@@ -250,18 +250,19 @@ struct Started{
     words:Vec<Option<String>>,
     written:Vec<String>,
     texts:Vec<String>,
+    start:usize,
 }
 impl Started{
     fn from_row(v:&Value)->Self{
-        Self{words:read_words(&v["words"]),written:strings(&v["written"]).iter().map(|s|(*s).to_owned()).collect(),texts:strings(&v["wordTexts"]).iter().map(|s|(*s).to_owned()).collect()}
+        Self{words:read_words(&v["words"]),written:strings(&v["written"]).iter().map(|s|(*s).to_owned()).collect(),texts:strings(&v["wordTexts"]).iter().map(|s|(*s).to_owned()).collect(),start:num(&v["start"]).unwrap_or(0)}
     }
     fn slice(&self,i:usize,end:usize)->Self{
-        Self{words:self.words[i..end].to_vec(),written:self.written[i..end].to_vec(),texts:self.texts[i..end].to_vec()}
+        Self{words:self.words[i..end].to_vec(),written:self.written[i..end].to_vec(),texts:self.texts[i..end].to_vec(),start:self.start}
     }
     fn rest(&self,i:usize)->Self{self.slice(i,self.words.len())}
     fn json(&self)->Value{
         let name=self.words[0].as_deref().unwrap_or(&self.written[0]);
-        json!({"name":name,"words":self.words,"written":self.written,"wordTexts":self.texts,"start":0,"nameAtRunTime":self.words[0].is_none()})
+        json!({"name":name,"words":self.words,"written":self.written,"wordTexts":self.texts,"start":self.start,"nameAtRunTime":self.words[0].is_none()})
     }
     fn append(&mut self,other:Self){
         self.words.extend(other.words);self.written.extend(other.written);self.texts.extend(other.texts);
@@ -390,7 +391,7 @@ fn posix_programs(command:&Started,rules:&Value)->Vec<Started>{
             let at=num(&named["at"]);
             let written=at.map(|i|command.written[i].clone()).unwrap_or_else(||program.clone().unwrap_or_default());
             let text=at.map(|i|command.texts[i].clone()).unwrap_or_else(||program.clone().unwrap_or_default());
-            let mut p=Started{words:vec![program],written:vec![written],texts:vec![text]};
+            let mut p=Started{words:vec![program],written:vec![written],texts:vec![text],start:command.start};
             p.append(command.rest(args));p
         }).collect();
     }
@@ -430,15 +431,15 @@ fn direct_children(command:&Started,shell:&str,tables:&Value)->Vec<Started>{
         .or_else(||if normalized(shell)=="fish"{table_map(&tables["FISH_COMMANDS"],&program)}else{None});
     rules.map(|rules|posix_programs(command,rules)).unwrap_or_default()
 }
-fn running(command:Started,shell:&str,tables:&Value)->Vec<Value>{
+fn running_many(commands:Vec<Started>,shell:&str,tables:&Value)->Vec<Value>{
     fn add(command:Started,shell:&str,tables:&Value,seen:&mut HashSet<String>,out:&mut Vec<Value>){
-        let key=json!([0,command.words,command.written,null]).to_string();
+        let key=json!([command.start,command.words,command.written,null]).to_string();
         if !seen.insert(key){return;}
         out.push(command.json());
         if command.words[0].is_none(){return;}
         for child in direct_children(&command,shell,tables){add(child,shell,tables,seen,out);}
     }
-    let mut result=vec![];add(command,shell,tables,&mut HashSet::new(),&mut result);result
+    let mut result=vec![];let mut seen=HashSet::new();for command in commands{add(command,shell,tables,&mut seen,&mut result);}result
 }
 #[test]
 fn original_wrapper_started_programs_exact(){
@@ -446,7 +447,53 @@ fn original_wrapper_started_programs_exact(){
     let rows=fixture["results"].as_array().unwrap();
     assert_eq!(rows.len(),40);
     for row in rows{
-        let actual=running(Started::from_row(&row["found"]),row["shell"].as_str().unwrap(),&tables);
+        let actual=running_many(vec![Started::from_row(&row["found"])],row["shell"].as_str().unwrap(),&tables);
         assert_eq!(json!(actual),row["started"],"wrapper reading {}",row["id"]);
     }
+}
+
+#[test]
+fn actual_posix_direct_vectors_expand_with_generic_tables(){
+    let (_,tables)=table_data();
+    let fixture:Value=serde_json::from_str(include_str!("../../fixtures/upstream_posix_raw_readings.json")).unwrap();
+    let mut count=0;
+    let mut parse_errors=0;
+    for row in fixture["results"].as_array().unwrap(){
+        assert!(row.get("stageError").is_none(),"original stage error");
+        if row["reading"].get("parseError").is_some(){parse_errors+=1;continue;}
+        let direct=row["direct"].as_array().unwrap().iter().map(Started::from_row).collect::<Vec<_>>();
+        let actual=running_many(direct,row["shell"].as_str().unwrap(),&tables);
+        assert_eq!(json!(actual),row["running"],"generic expansion of original raw POSIX vectors {}",row["id"]);
+        count+=1;
+    }
+    assert_eq!(count,156);
+    assert_eq!(parse_errors,1);
+}
+
+#[test]
+fn original_known_rules_are_checked_before_any_nested_text(){
+    let (_,tables)=table_data();
+    let fixture:Value=serde_json::from_str(include_str!("../../fixtures/upstream_posix_raw_readings.json")).unwrap();
+    let mut checked=0;
+    let mut deferred=0;
+    for row in fixture["results"].as_array().unwrap(){
+        if row["reading"].get("parseError").is_some(){continue;}
+        let direct=row["direct"].as_array().unwrap().iter().map(Started::from_row).collect::<Vec<_>>();
+        let actual=running_many(direct,row["shell"].as_str().unwrap(),&tables);
+        let blocked=strings(&row["blocked"]);
+        let reviewed=strings(&row["reviewed"]);
+        let matched=actual.iter().filter(|f|f["nameAtRunTime"]==false).find_map(|f|{
+            let exe=normalized(f["name"].as_str()?);
+            blocked.iter().find(|r|!reviewed.contains(r)&&normalized(r)==exe)
+                .map(|r|json!({"verdict":"blocked","name":r,"detectedExecutable":exe,"reader":"posix"}))
+        });
+        if let Some(decision)=matched{
+            // This stage must win even when an earlier nested shell text
+            // would contain a different blocked rule.
+            assert_eq!(decision,row["decision"],"known-first ordering {}",row["id"]);
+            checked+=1;
+        }else{deferred+=1;}
+    }
+    assert_eq!(checked,108);
+    assert_eq!(deferred,48);
 }
