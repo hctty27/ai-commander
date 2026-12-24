@@ -1481,7 +1481,11 @@ mod tests {
         std::fs::write(root.0.join("oversized"), b"123456789").unwrap();
         std::os::unix::fs::symlink("exact", root.0.join("link")).unwrap();
         let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
-        assert!(bounded_file(&dir, Path::new("empty"), 8).unwrap().is_empty());
+        assert!(
+            bounded_file(&dir, Path::new("empty"), 8)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             bounded_file(&dir, Path::new("exact"), 8).unwrap(),
             b"12345678"
