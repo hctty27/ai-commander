@@ -11,11 +11,13 @@ import ssl
 import struct
 import sys
 import threading
+import time
 import uuid
 
 from tls_fixture import ca, leaf
 
 root = pathlib.Path(sys.argv[1])
+hold = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else None
 root.mkdir(parents=True, exist_ok=True)
 trusted, ca_key = ca(root, "foreground-synthetic-ca")
 cert, key = leaf(root, trusted, ca_key, "foreground-synthetic-leaf")
@@ -136,6 +138,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.connection.settimeout(15)
             count("ws")
             self.frame(1, json.dumps({"status": "ready", "device_id": device_id}).encode())
+            if hold is not None and stats["ws"] == 1:
+                # Owned synthetic fixture barrier, only for the installed
+                # remote lifetime proof. Default direct-foreground test unchanged.
+                hold.with_suffix(".ready").write_text("mock ready", encoding="utf-8")
+                deadline = time.monotonic() + 30
+                while not hold.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                require(hold.exists(), "mock lifetime barrier deadline")
             result = self.job_call("read_file", {"path": "fixture.txt"})
             require(not result.get("isError") and "SYNTHETIC WINDOWS FOREGROUND" in result["content"][0]["text"], "real agent fixture read")
             count("read")

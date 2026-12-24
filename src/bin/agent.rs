@@ -99,6 +99,9 @@ mod agent_platform;
 #[cfg(unix)]
 #[path = "agent/install.rs"]
 mod install;
+#[cfg(windows)]
+#[path = "agent/install_windows.rs"]
+mod install_windows;
 use agent_platform::{LocalStop, require_unprivileged};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
@@ -112,15 +115,19 @@ fn main() -> Result<()> {
             println!("{USAGE}\n\n{}", install::HELP);
             #[cfg(windows)]
             println!(
-                "{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory. The Linux install, upgrade, remote, service and uninstall subcommands are not implemented for Windows yet."
+                "{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory.\n\n{}",
+                install_windows::HELP
             );
             Ok(())
         }
         #[cfg(unix)]
         Some("install") => install::install(&args[2..]),
+        #[cfg(windows)]
+        Some("install") => install_windows::install(&args[2..]),
         #[cfg(unix)]
         Some("upgrade") => install::upgrade(&args[2..]),
-        #[cfg(unix)]
+        #[cfg(windows)]
+        Some("upgrade") => install_windows::upgrade(&args[2..]),
         Some("remote") => {
             if args.get(2).is_some_and(|a| a == "--logout")
                 || args.get(4).is_some_and(|a| a == "--logout")
@@ -135,13 +142,35 @@ fn main() -> Result<()> {
                     }
                     _ => anyhow::bail!("expected remote --logout [--prefix ABS]"),
                 };
+                #[cfg(unix)]
                 let r = install::remote(&local)?;
+                #[cfg(windows)]
+                let r = install_windows::remote(&local)?;
                 let options = LocalOptions::parse(&r.args[4..])?;
                 let base = validate_relay(&r.args[1], options.allow_remote_https)?;
-                confirmed_logout(base, r.store)
+                #[cfg(unix)]
+                {
+                    confirmed_logout(base, r.store)
+                }
+                #[cfg(windows)]
+                {
+                    let result = confirmed_logout(base, r.store.clone());
+                    drop(r);
+                    result
+                }
             } else {
-                let r = install::remote(&args[2..])?;
-                run(r.args, Some(r.store))
+                #[cfg(unix)]
+                {
+                    let r = install::remote(&args[2..])?;
+                    run(r.args, Some(r.store))
+                }
+                #[cfg(windows)]
+                {
+                    let r = install_windows::remote(&args[2..])?;
+                    let result = run(r.args.clone(), Some(r.store.clone()));
+                    drop(r);
+                    result
+                }
             }
         }
         Some("logout") => {
@@ -173,8 +202,10 @@ fn main() -> Result<()> {
         #[cfg(unix)]
         Some("uninstall") => install::uninstall(&args[2..]),
         #[cfg(windows)]
-        Some("install" | "upgrade" | "remote" | "service" | "uninstall") => anyhow::bail!(
-            "This subcommand is Linux-only; Windows currently supports direct foreground run and logout. Windows installer, upgrade and service lifecycle are not implemented yet."
+        Some("uninstall") => install_windows::uninstall(&args[2..]),
+        #[cfg(windows)]
+        Some("service") => anyhow::bail!(
+            "This subcommand is not implemented on Windows yet; direct foreground run/logout and stopped-artifact install/upgrade/uninstall are supported. Windows installed remote is supported; Windows service lifecycle remains unsupported."
         ),
         _ => run(args, None),
     }

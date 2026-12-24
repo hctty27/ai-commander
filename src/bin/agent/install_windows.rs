@@ -1,0 +1,454 @@
+//! Windows stopped-artifact local installation. No downloads, privilege
+//! elevation, background service, or remote relay mutation.
+use super::{LocalOptions, require_unprivileged, validate_name, validate_relay};
+use ai_commander::agent_state::{
+    BoundInstalledExecutable, MappedArtifact, Store, WindowsInstallPrefix,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const STATE: &str = "state";
+const BINARY: &str = "agent.exe";
+const MAX_CONFIG: usize = 2 * 1024 * 1024;
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service command is not implemented yet. Uninstall retains private state, launch configuration and remote authorization.";
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    version: u32,
+    relay: String,
+    root: PathBuf,
+    name: String,
+    sha256: String,
+    allow_write: bool,
+    #[serde(default)]
+    allow_remote_https: bool,
+    commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    review_commands: Vec<String>,
+}
+
+fn text_path(path: &Path) -> Result<&str> {
+    let text = path.to_str().context("installation paths must be UTF-8")?;
+    ensure!(
+        !text.chars().any(char::is_control),
+        "control characters in installation path"
+    );
+    Ok(text)
+}
+
+fn validate_digest(value: &str) -> Result<String> {
+    ensure!(
+        value.len() == 64 && value.bytes().all(|x| x.is_ascii_hexdigit()),
+        "--sha256 must be 64 hexadecimal characters"
+    );
+    Ok(value.to_ascii_lowercase())
+}
+
+impl Launch {
+    fn local_flags(&self, prefix: &Path) -> Result<Vec<String>> {
+        let mut flags = vec![
+            "--state-dir".into(),
+            text_path(&prefix.join(STATE))?.to_owned(),
+        ];
+        if self.allow_write {
+            flags.push("--allow-write".into());
+        }
+        if self.allow_remote_https {
+            flags.push("--allow-remote-https".into());
+        }
+        for command in &self.commands {
+            flags.push("--allow-command".into());
+            flags.push(command.clone());
+        }
+        for command in &self.review_commands {
+            flags.push("--review-command".into());
+            flags.push(command.clone());
+        }
+        Ok(flags)
+    }
+}
+
+impl Launch {
+    fn args(&self, prefix: &Path) -> Result<Vec<String>> {
+        let mut args = vec![
+            text_path(&prefix.join(BINARY))?.to_owned(),
+            self.relay.clone(),
+            text_path(&self.root)?.to_owned(),
+            self.name.clone(),
+        ];
+        args.extend(self.local_flags(prefix)?);
+        Ok(args)
+    }
+}
+
+fn validate_config(config: &Launch, prefix: &WindowsInstallPrefix) -> Result<()> {
+    ensure!(
+        config.version == 1,
+        "unsupported launch configuration version"
+    );
+    ensure!(
+        validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
+        "relay must use canonical URL"
+    );
+    ensure!(
+        prefix.root()? == config.root.as_path(),
+        "authorized root path changed"
+    );
+    validate_name(&config.name)?;
+    ensure!(
+        validate_digest(&config.sha256)? == config.sha256,
+        "invalid stored checksum"
+    );
+    LocalOptions::parse(&config.local_flags(prefix.path())?)?;
+    Ok(())
+}
+
+fn get_config(prefix: &WindowsInstallPrefix) -> Result<Launch> {
+    let bytes = prefix.read_launch()?;
+    let config: Launch = serde_json::from_slice(&bytes).context("invalid launch configuration")?;
+    validate_config(&config, prefix)?;
+    Ok(config)
+}
+
+fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
+    let (mut prefix, mut sha, mut relay, mut root, mut name) = (None, None, None, None, None);
+    let mut flags = Vec::new();
+    let mut reinstall = false;
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--allow-write" | "--allow-remote-https" => flags.push(flag.clone()),
+            "--allow-command" | "--review-command" => {
+                flags.push(flag.clone());
+                flags.push(iter.next().context("missing exact command")?.clone());
+            }
+            "--reinstall" => {
+                ensure!(!reinstall, "duplicate --reinstall");
+                reinstall = true;
+            }
+            "--prefix" | "--sha256" | "--relay" | "--root" | "--name" => {
+                let slot = match flag.as_str() {
+                    "--prefix" => &mut prefix,
+                    "--sha256" => &mut sha,
+                    "--relay" => &mut relay,
+                    "--root" => &mut root,
+                    _ => &mut name,
+                };
+                ensure!(slot.is_none(), "duplicate {flag}");
+                *slot = Some(
+                    iter.next()
+                        .with_context(|| format!("missing value for {flag}"))?
+                        .clone(),
+                );
+            }
+            _ => anyhow::bail!("unknown install option {flag}"),
+        }
+    }
+    let prefix = PathBuf::from(prefix.context("missing --prefix")?);
+    let root = PathBuf::from(root.context("missing --root")?);
+    ensure!(
+        prefix.is_absolute() && root.is_absolute(),
+        "--prefix and --root must be absolute"
+    );
+    text_path(&prefix)?;
+    text_path(&root)?;
+    let options = LocalOptions::parse(&flags)?;
+    let name = name.context("missing --name")?;
+    validate_name(&name)?;
+    let config = Launch {
+        version: 1,
+        relay: validate_relay(
+            &relay.context("missing --relay")?,
+            options.allow_remote_https,
+        )?
+        .to_string(),
+        root,
+        name,
+        sha256: validate_digest(&sha.context("missing --sha256")?)?,
+        allow_write: options.allow_write,
+        allow_remote_https: options.allow_remote_https,
+        commands: options.commands,
+        review_commands: options.review_commands,
+    };
+    Ok((prefix, config, reinstall))
+}
+
+pub fn install(args: &[String]) -> Result<()> {
+    require_unprivileged("install as a dedicated non-admin device user")?;
+    let (path, mut config, reinstall) = installation_args(args)?;
+    // Verify actual current mapped image from a held local source before
+    // creating or changing anything in the installation prefix.
+    let source = MappedArtifact::open()?;
+    ensure!(
+        source.digest()? == config.sha256,
+        "artifact checksum mismatch; nothing installed"
+    );
+    let prefix = if reinstall {
+        let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+        prefix.bind_root(&config.root)?;
+        prefix
+    } else {
+        WindowsInstallPrefix::create(&path, &config.root)?
+    };
+    config.root = prefix.root()?.to_owned();
+    validate_config(&config, &prefix)?;
+    let serialized = serde_json::to_vec_pretty(&config)?;
+    ensure!(
+        serialized.len() <= MAX_CONFIG,
+        "launch configuration too large"
+    );
+    if reinstall {
+        let old = get_config(&prefix)?;
+        ensure!(
+            old == config,
+            "reinstall requires exactly the same verified artifact and local authorization"
+        );
+        let _lock = prefix.lock_state(false)?;
+        prefix.ensure_idle()?;
+        ensure!(
+            get_config(&prefix)? == old,
+            "launch configuration changed before lock"
+        );
+        ensure!(
+            prefix.binary_absent()?,
+            "reinstall requires a previously removed executable"
+        );
+        prefix.publish_binary(&source, &config.sha256)?;
+    } else {
+        let _lock = prefix.lock_state(true)?;
+        prefix.publish_launch(&serialized)?;
+        prefix.publish_binary(&source, &config.sha256)?;
+    }
+    println!(
+        "Verified Windows agent installed at {}. Direct foreground run requires explicit local arguments. Run the installed remote subcommand to pair or reconnect. Windows service is not implemented yet. No device was started.",
+        prefix.path().join("agent.exe").display()
+    );
+    Ok(())
+}
+
+pub fn uninstall(args: &[String]) -> Result<()> {
+    require_unprivileged("uninstall as a dedicated non-admin device user")?;
+    let path = match args {
+        [flag, path] if flag == "--prefix" => Path::new(path),
+        _ => anyhow::bail!(
+            "Windows uninstall requires explicit --prefix ABS from a separate artifact"
+        ),
+    };
+    ensure!(path.is_absolute(), "--prefix must be absolute");
+    text_path(path)?;
+    let mut prefix = WindowsInstallPrefix::open_existing(path)?;
+    let bytes = prefix.read_launch()?;
+    let config: Launch = serde_json::from_slice(&bytes).context("invalid launch configuration")?;
+    prefix.bind_root(&config.root)?;
+    validate_config(&config, &prefix)?;
+    let _lock = prefix.lock_state(false)?;
+    prefix.ensure_idle()?;
+    ensure!(
+        get_config(&prefix)? == config,
+        "launch configuration changed before lock"
+    );
+    let removed = prefix.uninstall_binary(&config.sha256)?;
+    if removed {
+        println!(
+            "Verified Windows installed executable removed. Private launch/state files are kept; server authorization is unchanged. No other files were removed."
+        );
+    } else {
+        println!(
+            "Verified Windows executable already absent. Private launch/state files are kept; server authorization is unchanged."
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpgradeJournal {
+    old: Launch,
+    new_sha256: String,
+}
+
+fn decode_journal(bytes: &[u8], prefix: &WindowsInstallPrefix) -> Result<UpgradeJournal> {
+    ensure!(
+        bytes.len() <= MAX_CONFIG + 1024,
+        "upgrade journal exceeds size bound"
+    );
+    let journal: UpgradeJournal = serde_json::from_slice(bytes)?;
+    validate_config(&journal.old, prefix)?;
+    ensure!(
+        validate_digest(&journal.new_sha256)? == journal.new_sha256
+            && journal.new_sha256 != journal.old.sha256,
+        "invalid upgrade journal digest"
+    );
+    Ok(journal)
+}
+
+pub fn upgrade(args: &[String]) -> Result<()> {
+    require_unprivileged("upgrade as a dedicated non-admin device user")?;
+    let (mut path, mut digest) = (None, None);
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let slot = match flag.as_str() {
+            "--prefix" => &mut path,
+            "--sha256" => &mut digest,
+            _ => anyhow::bail!("unknown upgrade option {flag}"),
+        };
+        ensure!(slot.is_none(), "duplicate {flag}");
+        *slot = Some(iter.next().context("missing upgrade option value")?.clone());
+    }
+    let path = PathBuf::from(path.context("missing --prefix")?);
+    ensure!(path.is_absolute(), "--prefix must be absolute");
+    text_path(&path)?;
+    let digest = validate_digest(&digest.context("missing --sha256")?)?;
+    let source = MappedArtifact::open()?;
+    ensure!(
+        source.digest()? == digest,
+        "artifact checksum mismatch; nothing upgraded"
+    );
+    let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let initial: Launch =
+        serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    prefix.bind_root(&initial.root)?;
+    validate_config(&initial, &prefix)?;
+    let _lock = prefix.lock_state(false)?;
+    let current = get_config(&prefix)?;
+    ensure!(
+        current == initial,
+        "launch configuration changed before lock"
+    );
+    // The actual stopped executable is held no-write/no-delete during its
+    // checksum verification and until the immediate native identity check.
+    let installed = prefix.installed_executable()?;
+    let (journal, receipt) = if let Some(receipt) = prefix.journal_record()? {
+        let journal = decode_journal(receipt.bytes(), &prefix)?;
+        ensure!(
+            journal.new_sha256 == digest,
+            "interrupted upgrade requires the same verified artifact"
+        );
+        (journal, receipt)
+    } else {
+        ensure!(
+            installed.digest() == current.sha256,
+            "installed executable checksum mismatch"
+        );
+        if current.sha256 == digest {
+            println!("Verified Windows agent already at requested checksum; no changes.");
+            return Ok(());
+        }
+        let journal = UpgradeJournal {
+            old: current.clone(),
+            new_sha256: digest.clone(),
+        };
+        let bytes = serde_json::to_vec(&journal)?;
+        ensure!(
+            bytes.len() <= MAX_CONFIG + 1024,
+            "upgrade journal exceeds size bound"
+        );
+        let mut next = current.clone();
+        next.sha256 = digest.clone();
+        ensure!(
+            serde_json::to_vec_pretty(&next)?.len() <= MAX_CONFIG,
+            "launch configuration too large"
+        );
+        // Flush and exclusively publish the recovery receipt before either
+        // replacement, then retain that exact private receipt handle.
+        let receipt = prefix.publish_journal(&bytes)?;
+        (journal, receipt)
+    };
+    let mut next = journal.old.clone();
+    next.sha256 = digest.clone();
+    validate_config(&next, &prefix)?;
+    ensure!(
+        current == journal.old || current == next,
+        "upgrade journal policy does not match stored configuration"
+    );
+    // The same three ordered recoverable states as the original Linux installer:
+    // old config+old binary; old config+new binary; new config+new binary.
+    ensure!(
+        (current == journal.old && installed.digest() == journal.old.sha256)
+            || installed.digest() == next.sha256,
+        "unexpected installed checksum during upgrade"
+    );
+    if installed.digest() != next.sha256 {
+        prefix.replace_binary(installed, &source, &digest)?;
+    } else {
+        drop(installed);
+    }
+    if current != next {
+        let old = prefix.launch_record()?;
+        let observed: Launch = serde_json::from_slice(old.bytes())?;
+        validate_config(&observed, &prefix)?;
+        ensure!(
+            observed == current,
+            "launch configuration changed during upgrade"
+        );
+        let bytes = serde_json::to_vec_pretty(&next)?;
+        ensure!(bytes.len() <= MAX_CONFIG, "launch configuration too large");
+        prefix.replace_launch(old, &bytes)?;
+    }
+    ensure!(
+        get_config(&prefix)? == next,
+        "final upgraded configuration mismatch"
+    );
+    let verified = prefix.installed_executable()?;
+    ensure!(
+        verified.digest() == next.sha256,
+        "final upgraded executable checksum mismatch"
+    );
+    drop(verified);
+    // Dispose only the actual held journal after both replacements verify.
+    // NTFS power-loss metadata persistence is not asserted.
+    prefix.finish_journal(receipt)?;
+    println!(
+        "Verified Windows agent upgraded. Local authorization and state retained. No device was started."
+    );
+    Ok(())
+}
+
+/// Owns the actual locked state and verified installed executable for the
+/// whole synchronous foreground run/logout. The dispatcher retains this
+/// object until the called runtime has fully returned.
+pub struct Remote {
+    pub args: Vec<String>,
+    pub store: Arc<Store>,
+    _prefix: WindowsInstallPrefix,
+    _image: BoundInstalledExecutable,
+}
+
+pub fn remote(args: &[String]) -> Result<Remote> {
+    require_unprivileged("run installed remote as a dedicated non-admin device user")?;
+    let path = match args {
+        [] => std::env::current_exe()?
+            .parent()
+            .context("executable parent")?
+            .to_owned(),
+        [flag, prefix] if flag == "--prefix" => PathBuf::from(prefix),
+        _ => anyhow::bail!("expected only optional --prefix ABS"),
+    };
+    ensure!(path.is_absolute(), "--prefix must be absolute");
+    text_path(&path)?;
+    // current_exe above is a candidate prefix only, never the identity proof.
+    let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let initial: Launch =
+        serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    prefix.bind_root(&initial.root)?;
+    validate_config(&initial, &prefix)?;
+    let store = prefix.lock_state(false)?;
+    prefix.ensure_idle()?;
+    ensure!(
+        get_config(&prefix)? == initial,
+        "launch configuration changed before lock"
+    );
+    let image = prefix.bind_running_executable(&initial.sha256)?;
+    let args = initial.args(prefix.path())?;
+    Ok(Remote {
+        args,
+        store,
+        _prefix: prefix,
+        _image: image,
+    })
+}

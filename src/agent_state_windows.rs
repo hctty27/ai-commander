@@ -341,6 +341,17 @@ fn identity(h: &OwnedHandle) -> Result<FileIdInfo> {
     Ok(id)
 }
 fn verify_acl(h: &OwnedHandle, sid: &str, directory: bool) -> Result<()> {
+    verify_acl_mask(
+        h,
+        sid,
+        if directory {
+            OWNER_DIRECTORY_ACCESS
+        } else {
+            OWNER_FILE_ACCESS
+        },
+    )
+}
+fn verify_acl_mask(h: &OwnedHandle, sid: &str, expected: u32) -> Result<()> {
     let mut owner = ptr::null_mut();
     let mut dacl = ptr::null_mut();
     let mut sd = ptr::null_mut();
@@ -393,11 +404,6 @@ fn verify_acl(h: &OwnedHandle, sid: &str, directory: bool) -> Result<()> {
         sid_string(ptr::addr_of!(ace.sid_start).cast())? == sid,
         "non-owner access ACE",
     )?;
-    let expected = if directory {
-        OWNER_DIRECTORY_ACCESS
-    } else {
-        OWNER_FILE_ACCESS
-    };
     check(ace.mask == expected, "unexpected owner access mask")?;
     Ok(())
 }
@@ -1214,3 +1220,10 @@ impl Store {
         Ok(())
     }
 }
+
+#[path = "agent_state_windows_install.rs"]
+mod installation;
+pub use installation::{
+    BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact,
+    WindowsInstallPrefix,
+};
