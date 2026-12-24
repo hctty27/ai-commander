@@ -233,8 +233,18 @@ impl Executor {
         path: &Path,
         content: &[u8],
         permissions: Option<cap_std::fs::Permissions>,
-        // Only ordinary text write_file uses this checked metadata path.
         text_origin: Option<&cap_std::fs::Metadata>,
+    ) -> Result<()> {
+        self.replace_bytes_checked(path, content, permissions, text_origin, None, false)
+    }
+    fn replace_bytes_checked(
+        &self,
+        path: &Path,
+        content: &[u8],
+        permissions: Option<cap_std::fs::Permissions>,
+        checked_origin: Option<&cap_std::fs::Metadata>,
+        image_ext: Option<&str>,
+        create_only: bool,
     ) -> Result<()> {
         ensure!(
             content.len() as u64 <= MAX_BYTES,
@@ -256,11 +266,17 @@ impl Executor {
         let mut f = self.dir.open_with(&tmp, &opts)?;
         let result = (|| -> Result<()> {
             f.write_all(content)?;
-            if let Some(original) = text_origin {
+            if let Some(original) = checked_origin {
                 #[cfg(unix)]
                 {
                     use cap_std::fs::{MetadataExt, PermissionsExt};
                     let created = f.metadata()?;
+                    if image_ext.is_some() {
+                        ensure!(
+                            created.uid() == original.uid() && created.gid() == original.gid(),
+                            "image replacement cannot preserve ownership"
+                        );
+                    }
                     // Atomic replacement creates a new inode. Never copy group
                     // or other permissions to a different owner/group. Keep the
                     // private default if the ownership differs.
@@ -288,21 +304,50 @@ impl Executor {
                 f.set_permissions(permissions)?;
             }
             f.sync_all()?;
-            if let Some(original) = text_origin {
-                // Revalidate the existing text target after staging so a
-                // replaced inode or newly binary source isn't knowingly
-                // overwritten. This is not an inode-CAS rename.
+            if let Some(original) = checked_origin {
+                // Revalidate the existing target after staging. This is not
+                // an inode-CAS rename.
                 #[cfg(unix)]
                 self.check_text_origin(path, original)?;
                 #[cfg(not(unix))]
                 let _ = original;
-                ensure!(
-                    !file_view::existing_binary(&self.dir, path)?,
-                    "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
-                );
+                if let Some(ext) = image_ext {
+                    let current = self.dir.symlink_metadata(path)?;
+                    #[cfg(unix)]
+                    {
+                        use cap_std::fs::MetadataExt;
+                        ensure!(
+                            current.len() == original.len()
+                                && current.mtime() == original.mtime()
+                                && current.mtime_nsec() == original.mtime_nsec()
+                                && current.ctime() == original.ctime()
+                                && current.ctime_nsec() == original.ctime_nsec(),
+                            "image source changed during replacement"
+                        );
+                    }
+                    ensure!(
+                        current.len() == 0
+                            || file_view::existing_image_signature(&self.dir, path, ext)?,
+                        "existing file does not match the image format"
+                    );
+                } else {
+                    ensure!(
+                        !file_view::existing_binary(&self.dir, path)?,
+                        "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
+                    );
+                }
             }
             drop(f);
-            self.dir.rename(&tmp, &self.dir, path)?;
+            if create_only {
+                // Publish a new image without clobbering an entry that raced
+                // into existence after the initial metadata check.
+                self.dir.hard_link(&tmp, &self.dir, path)?;
+                self.dir
+                    .remove_file(&tmp)
+                    .context("image published but temporary cleanup failed")?;
+            } else {
+                self.dir.rename(&tmp, &self.dir, path)?;
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -644,6 +689,50 @@ impl Executor {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    ensure!(mode == "rewrite", "Image append not supported.");
+                    const MAX_IMAGE_BYTES: usize = 700_000;
+                    ensure!(
+                        !content.is_empty() && content.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
+                        "encoded image exceeds bounded preview limit"
+                    );
+                    let bytes = STANDARD
+                        .decode(content)
+                        .context("invalid standard Base64 image")?;
+                    ensure!(
+                        !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES,
+                        "image input exceeds bounded preview limit"
+                    );
+                    let original = match self.dir.symlink_metadata(&p) {
+                        Ok(m) => {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not a regular file"
+                            );
+                            ensure!(
+                                m.len() == 0
+                                    || file_view::existing_image_signature(&self.dir, &p, &ext)?,
+                                "existing file does not match the image format"
+                            );
+                            Some(m)
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    // The worker validates pixels and framing, but never
+                    // supplies replacement bytes. Preserve the exact input.
+                    crate::pdf_worker::validate_image(&ext, &bytes)?;
+                    self.replace_bytes_checked(
+                        &p,
+                        &bytes,
+                        None,
+                        original.as_ref(),
+                        Some(&ext),
+                        original.is_none(),
+                    )?;
+                    return Ok(format!("Successfully wrote to {path}"));
+                }
                 if ext == "pdf" {
                     ensure!(
                         mode == "rewrite",
@@ -1260,6 +1349,35 @@ mod tests {
                 .contains("Cannot write binary files")
         );
         assert_eq!(std::fs::read(&file).unwrap(), b"\0binary");
+        assert_eq!(std::fs::read_dir(&cleanup.0).unwrap().count(), 1);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_image_publication_does_not_clobber_raced_entry() {
+        let root = std::env::temp_dir().join(format!("aic-image-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(root);
+        let ex = Executor::new(&cleanup.0).unwrap().with_write(true);
+        let dest = cleanup.0.join("new.png");
+        // The parent has already validated the replacement bytes but another
+        // entry was created after the initial absent-destination check.
+        std::fs::write(&dest, b"raced destination").unwrap();
+        let result = ex.replace_bytes_checked(
+            Path::new("new.png"),
+            b"already validated fixture",
+            None,
+            None,
+            Some("png"),
+            true,
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"raced destination");
         assert_eq!(std::fs::read_dir(&cleanup.0).unwrap().count(), 1);
     }
     #[test]

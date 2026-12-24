@@ -361,6 +361,10 @@ impl WindowsInstallPrefix {
         &self.prefix
     }
 
+    pub fn owner_sid(&self) -> &str {
+        &self.sid
+    }
+
     pub fn root(&self) -> anyhow::Result<&Path> {
         self.root
             .as_deref()
@@ -642,6 +646,34 @@ impl WindowsInstallPrefix {
         let id = identity(&file)?;
         let digest = hash_copy(&file, None)?;
         Ok(InstalledExecutable { file, id, digest })
+    }
+
+    /// Verify the artifact for a print-only definition without treating
+    /// an invocation from the installed executable as an active device.
+    pub fn verify_service_executable(
+        &self,
+        digest: &str,
+    ) -> anyhow::Result<BoundInstalledExecutable> {
+        let file = open_executable(self.parent(), BINARY, &self.sid, GENERIC_READ, SHARE_READ)?;
+        let id = identity(&file)?;
+        ensure!(
+            hash_copy(&file, None)? == digest,
+            "installed executable checksum mismatch"
+        );
+        private_executable(&file, &self.sid)?;
+        let named = open_executable(
+            self.parent(),
+            BINARY,
+            &self.sid,
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        )?;
+        ensure!(
+            identity(&named)? == id && identity(&file)? == id,
+            "installed executable identity changed while verifying"
+        );
+        drop(named);
+        Ok(BoundInstalledExecutable { _file: file })
     }
 
     pub fn bind_running_executable(

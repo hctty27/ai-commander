@@ -22,6 +22,8 @@ mod excel_read;
 mod file_view;
 #[cfg(feature = "device-runtime")]
 pub mod history;
+#[cfg(all(feature = "device-runtime", target_os = "linux"))]
+mod image_write;
 #[cfg(feature = "runtime")]
 pub mod named_server;
 #[cfg(feature = "runtime")]

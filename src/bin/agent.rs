@@ -204,9 +204,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("uninstall") => install_windows::uninstall(&args[2..]),
         #[cfg(windows)]
-        Some("service") => anyhow::bail!(
-            "This subcommand is not implemented on Windows yet; direct foreground run/logout and stopped-artifact install/upgrade/uninstall are supported. Windows installed remote is supported; Windows service lifecycle remains unsupported."
-        ),
+        Some("service") => install_windows::service(&args[2..]),
         _ => run(args, None),
     }
 }

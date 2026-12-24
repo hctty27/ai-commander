@@ -30,11 +30,7 @@ function Native([string]$Executable,[string[]]$Arguments) {
 }
 try {
     $help = Native $agentPath @('--help')
-    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote') -and $help.Text.Contains('separate artifact') -and $help.Text.Contains('not implemented yet')) 'Windows local installer help truthfully exposes staged feature scope'
-    foreach ($command in @('service')) {
-        $result = Native $agentPath @($command)
-        Assert ($result.Code -ne 0 -and $result.Text.Contains('not implemented on Windows yet')) "Windows $command still explicitly unsupported"
-    }
+    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote') -and $help.Text.Contains('separate artifact') -and $help.Text.Contains('print Windows interactive task XML only')) 'Windows local installer help truthfully exposes staged feature scope'
     New-Item -ItemType Directory -Path $fixture | Out-Null
     $elevated = Native $agentPath @('install','--prefix',(Join-Path $fixture 'Elevated'))
     Assert ($elevated.Code -ne 0 -and $elevated.Text.Contains('dedicated non-admin') -and -not (Test-Path -LiteralPath (Join-Path $fixture 'Elevated'))) 'elevated installer refuses before any state mutation'

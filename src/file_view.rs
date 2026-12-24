@@ -132,6 +132,28 @@ pub(crate) fn existing_binary(dir: &Dir, p: &Path) -> Result<bool> {
     Ok(binary(&sample(&mut file)?))
 }
 
+// The existing image target must not actually be another binary/text format.
+// Signature check uses the same bounded, no-follow read as text detection;
+// full validation of the supplied replacement runs in the isolated worker.
+pub(crate) fn existing_image_signature(dir: &Dir, p: &Path, ext: &str) -> Result<bool> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let mut file = dir.open_with(p, &opts)?;
+    ensure!(file.metadata()?.is_file(), "requires a regular file");
+    let bytes = sample(&mut file)?;
+    Ok(match ext {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        _ => false,
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
     Utf8,

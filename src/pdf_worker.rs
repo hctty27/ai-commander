@@ -15,6 +15,10 @@ pub const MODE: &str = "--internal-pdf-worker";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum Request {
+    ValidateImage {
+        format: String,
+        bytes: String,
+    },
     ExcelMetadata {
         bytes: String,
     },
@@ -114,6 +118,10 @@ fn limits() -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn execute(request: Request) -> Result<Value> {
     match request {
+        Request::ValidateImage { format, bytes } => {
+            crate::image_write::validate(&format, &decode(&bytes)?)?;
+            Ok(Value::Bool(true))
+        }
         Request::ExcelMetadata { bytes } => {
             Ok(json!(crate::excel_read::metadata(&decode(&bytes)?)?))
         }
@@ -508,6 +516,17 @@ pub fn read(bytes: &[u8], args: &Value) -> Result<Value> {
     ensure!(path.len() <= 8192, "PDF path display limit");
     result["content"][0]["text"] = json!(format!("PDF file: {path}{suffix}"));
     Ok(result)
+}
+
+pub(crate) fn validate_image(format: &str, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        run(Request::ValidateImage {
+            format: format.to_owned(),
+            bytes: encode(bytes)?,
+        })? == Value::Bool(true),
+        "invalid image validation response"
+    );
+    Ok(())
 }
 
 pub(crate) fn excel_metadata(bytes: &[u8]) -> Result<Vec<Value>> {
