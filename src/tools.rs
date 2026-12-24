@@ -45,6 +45,83 @@ pub const ALL_LOCAL: &[&str] = &[
     "create_directory",
     "move_file",
 ];
+// Windows canonicalize returns a verbatim DOS drive prefix. A caller typing
+// the ordinary DOS spelling of the same authorized root must not have to know
+// that internal prefix. Compare the identical drive and root components
+// lexically, never resolve an outside path or grant any additional capability.
+// Keep the existing verbatim and relative paths, plus all downstream checks.
+#[cfg(windows)]
+fn ordinary_dos_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    use std::path::Prefix;
+
+    let raw = path.to_str()?;
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    // Only ordinary literal components are eligible for the new prefix
+    // translation. Reject normalization-sensitive names, device basenames,
+    // alternate streams, dot/parent segments and repeated separators.
+    let mut parts = raw[3..].split(['\\', '/']).peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() && parts.peek().is_none() {
+            break; // optional trailing directory separator
+        }
+        if part.is_empty()
+            || matches!(part, "." | "..")
+            || part.ends_with([' ', '.'])
+            || part
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        {
+            return None;
+        }
+        let stem = part
+            .split('.')
+            .next()?
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(*prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        }) {
+            return None;
+        }
+    }
+    let mut request = path.components();
+    let mut canonical = root.components();
+    let Component::Prefix(ordinary) = request.next()? else {
+        return None;
+    };
+    let Component::Prefix(verbatim) = canonical.next()? else {
+        return None;
+    };
+    match (ordinary.kind(), verbatim.kind()) {
+        (Prefix::Disk(a), Prefix::VerbatimDisk(b)) if a == b => {}
+        _ => return None,
+    }
+    if request.next() != Some(Component::RootDir) || canonical.next() != Some(Component::RootDir) {
+        return None;
+    }
+    for component in canonical {
+        if !matches!(component, Component::Normal(_)) || request.next()? != component {
+            return None;
+        }
+    }
+    Some(request.as_path())
+}
+
 pub struct Executor {
     root: PathBuf,
     dir: Dir,
@@ -104,8 +181,10 @@ impl Executor {
     fn relative(&self, p: &str) -> Result<PathBuf> {
         let p = Path::new(p);
         let rel = if p.is_absolute() {
-            p.strip_prefix(&self.root)
-                .context("path outside allowedDirectories")?
+            let relative = p.strip_prefix(&self.root);
+            #[cfg(windows)]
+            let relative = relative.or_else(|e| ordinary_dos_relative(&self.root, p).ok_or(e));
+            relative.context("path outside allowedDirectories")?
         } else {
             p
         };
@@ -1296,6 +1375,78 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_absolute_path_keeps_existing_capability_boundary() {
+        let root = std::env::temp_dir().join(format!("aic-absolute-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        std::fs::write(root.join("fixture.txt"), "SYNTHETIC").unwrap();
+        let executor = Executor::new(&root).unwrap();
+        let absolute = executor.root_path().join("fixture.txt");
+        let relative = executor.invoke("read_file", &json!({"path":"fixture.txt"}));
+        assert!(relative.get("isError").is_none());
+        assert_eq!(
+            executor.invoke("read_file", &json!({"path":absolute})),
+            relative
+        );
+        let escape = json!({"path":root.join("../outside.txt")});
+        assert_eq!(executor.invoke("read_file", &escape)["isError"], true);
+        let denied = json!({"path":absolute,"mode":"rewrite","content":"denied"});
+        assert_eq!(executor.invoke("write_file", &denied)["isError"], true);
+        assert_eq!(std::fs::read(root.join("fixture.txt")).unwrap(), b"SYNTHETIC");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_dos_absolute_translation_is_strictly_lexical() {
+        let root = Path::new(r"\\?\C:\synthetic\Allowed");
+        for path in [
+            r"C:\synthetic\Allowed\file.txt",
+            "C:/synthetic/Allowed/file.txt",
+            r"C:\synthetic\Allowed",
+            r"C:\synthetic\Allowed\",
+        ] {
+            let relative = ordinary_dos_relative(root, Path::new(path)).unwrap();
+            let expected = if path.ends_with("file.txt") {
+                Path::new("file.txt")
+            } else {
+                Path::new("")
+            };
+            assert_eq!(relative, expected, "{path}");
+        }
+        for path in [
+            r"D:\synthetic\Allowed\file.txt",
+            r"C:\synthetic\allowed\file.txt",
+            r"C:\synthetic\Allowed-other\file.txt",
+            r"C:\synthetic\Allowed\..\file.txt",
+            r"C:\synthetic\Allowed\.\file.txt",
+            r"C:\synthetic\Allowed\\file.txt",
+            r"C:\synthetic\Allowed\file.txt.",
+            r"C:\synthetic\Allowed\file.txt ",
+            r"C:\synthetic\Allowed\file.txt:stream",
+            r"C:\synthetic\Allowed\NUL.txt",
+            r"C:\synthetic\Allowed\COM¹",
+            r"C:\synthetic\Allowed\CONOUT$",
+            r"C:synthetic\Allowed\file.txt",
+            r"\synthetic\Allowed\file.txt",
+            r"\\.\C:\synthetic\Allowed\file.txt",
+            r"\\server\share\synthetic\Allowed\file.txt",
+            r"\\?\C:\synthetic\Allowed\file.txt",
+        ] {
+            assert!(
+                ordinary_dos_relative(root, Path::new(path)).is_none(),
+                "{path}"
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cross_device_move_publication_and_capture_races() {
