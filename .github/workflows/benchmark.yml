@@ -1,7 +1,7 @@
 name: Device performance baseline (synthetic)
 on:
   push:
-    branches: [ 'bench/**', 'perf/search-session-admission-*' ]
+    branches: [ 'bench/**', 'perf/search-session-admission-*', 'perf/device-runtime-*' ]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,6 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Check out the exact original public source
         uses: actions/checkout@v4
         with:
@@ -28,7 +29,7 @@ jobs:
           rustup toolchain install 1.91.1 --profile minimal
           rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools ripgrep iproute2
+          sudo apt-get install -y --no-install-recommends musl-tools ripgrep iproute2 strace
       - uses: actions/cache@v4
         with:
           path: |
@@ -44,6 +45,23 @@ jobs:
         run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example performance_driver
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Build the pre-optimization driver for a same-run comparison
+        if: startsWith(github.ref_name, 'perf/device-runtime-')
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          bins="$PWD/target/x86_64-unknown-linux-musl/release"
+          mkdir -p "$RUNNER_TEMP/aic-after/examples" "$RUNNER_TEMP/aic-before/examples"
+          cp "$bins/agent" "$bins/server" "$RUNNER_TEMP/aic-after/"
+          cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-after/examples/"
+          git worktree add --detach "$RUNNER_TEMP/aic-unoptimized" 09016247aef42b50905ec8141ad411f386dd8279
+          (
+            export CARGO_TARGET_DIR="$PWD/target"
+            cd "$RUNNER_TEMP/aic-unoptimized"
+            cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_driver
+          )
+          cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-before/examples/"
       - name: Compile the unmodified original sources
         working-directory: frozen-upstream
         env:
@@ -60,7 +78,15 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/aic-perf"
           failed=0
-          for group in direct transport; do
+          bins="$PWD/target/x86_64-unknown-linux-musl/release"
+          compare=""
+          groups="direct transport"
+          if [[ "$GITHUB_REF_NAME" == perf/device-runtime-* ]]; then
+            bins="$RUNNER_TEMP/aic-after"
+            compare="$RUNNER_TEMP/aic-before"
+            groups="direct transport profile"
+          fi
+          for group in $groups; do
           python="$(command -v python3)"
           # sudo is used only to create a loopback-only Linux namespace. Both
           # implementations and the Python harness run as the unprivileged runner.
@@ -69,9 +95,9 @@ jobs:
             exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
               "$3" "$4/tests/performance_benchmark.py" \
               --upstream "$4/frozen-upstream" \
-              --bin-dir "$4/target/x86_64-unknown-linux-musl/release" \
-              --output "$5/$6" --group "$6"
-          ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-perf" "$group" || failed=1
+              --bin-dir "$7" \
+              --output "$5/$6" --group "$6" ${8:+--compare-bin-dir "$8"}
+          ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-perf" "$group" "$bins" "$compare" || failed=1
           if [[ -f "$RUNNER_TEMP/aic-perf/$group/summary.md" ]]; then
             cat "$RUNNER_TEMP/aic-perf/$group/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -85,4 +111,5 @@ jobs:
             ${{ runner.temp }}/aic-perf/*/raw.json
             ${{ runner.temp }}/aic-perf/*/summary.json
             ${{ runner.temp }}/aic-perf/*/summary.md
+            ${{ runner.temp }}/aic-perf/profile/*.txt
           if-no-files-found: error

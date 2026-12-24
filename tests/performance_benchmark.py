@@ -115,15 +115,18 @@ class Pipe:
             self.log.close()
 
 class Direct:
-    def __init__(self,mode,root,upstream,bin_dir,home):
+    def __init__(self,mode,root,upstream,bin_dir,home,trace=None):
         self.name=mode
         self.clock=CLOCK()
         env=env_for(home)
-        if mode=="rust_core":
+        if mode in ("rust_core","rust_before"):
             argv=[bin_dir/"examples"/"performance_driver",root]
         else:
             argv=["node",HERE/"performance_upstream.mjs",root,upstream,
                 "handlers" if mode=="upstream_handlers" else "wrapper"]
+        if trace is not None:
+            argv=["strace","-f","-c","-o",str(trace),"-e",
+                "trace=read,openat,newfstatat,statx,fcntl,nanosleep,clock_nanosleep,poll,ppoll,futex,waitid",*argv]
         self.pipe=Pipe(argv,home,env)
         try:
             require(json.loads(self.pipe.line(75))=={"ready":True},"invalid ready response")
@@ -341,15 +344,58 @@ def metadata():
         "rounds":3,"search_latency_samples_per_launch":SEARCH_COUNT,"search_capacity_probes":SEARCH_CAPACITY_PROBES,"cache":"warm filesystem; no networking other than isolated loopback",
         "polling_ms":3,"deferred_polling_ms":10}
 
+def profile_runtime(args,base,fixture):
+    """Diagnostic-only syscall aggregates, never mix with latency benchmarks."""
+    require(args.compare_bin_dir is not None,"profile needs before/after binaries")
+    for mode,bindir in (("rust_before",args.compare_bin_dir),("rust_core",args.bin_dir)):
+        for work,count in (("content_search_2000",8),("terminal_start_output",20)):
+            trace=args.output/f"{mode}-{work}.txt"
+            home=base/f"profile-{mode}-{work}"
+            t=Direct(mode,fixture[0].parent,args.upstream,bindir,home,trace)
+            try:
+                case=benchmark_cases(t,fixture)[work][0]
+                for _ in range(count): case()
+            finally:
+                t.close()
+            require(trace.exists(),"missing syscall aggregate")
+            print(f"PROFILE {mode} {work} calls={count}\n{trace.read_text()}",flush=True)
+    # Reproduce only the failed isolated startup under the same UID/namespace.
+    for variant,extra in (("exact",{}),("larger-worker-stack",{"RUST_MIN_STACK":"8388608"})):
+        home=base/f"diagnostic-{variant}"
+        env=env_for(home)
+        env["AIC_TEST_OWNER_TOKEN"]=secrets.token_urlsafe(32)
+        env.update(extra)
+        trace=home/"server-syscalls.log"
+        argv=["strace","-f","-s","0","-o",str(trace),"-e",
+              "trace=%process,%memory,%network,prlimit64,rt_sigaction,rt_sigprocmask",
+              args.bin_dir/"server","127.0.0.1:0",home/"relay.db"]
+        pipe=Pipe(argv,home,env)
+        try:
+            pipe.find(r"(127\.0\.0\.1:\d+)",timeout=15)
+            print(f"DIAGNOSTIC {variant}: relay ready under strace",flush=True)
+        except RuntimeError as e:
+            print(f"DIAGNOSTIC {variant}: {e}",flush=True)
+        finally:
+            pipe.close()
+        # No auth values: strace -s 0 suppresses strings; no real account.
+        tail=trace.read_text(errors="replace").splitlines()[-60:]
+        redacted="\n".join(tail).replace(env["AIC_TEST_OWNER_TOKEN"],"[test-secret]")
+        (args.output/f"server-{variant}-trace-tail.txt").write_text(redacted+"\n")
+        print(f"DIAGNOSTIC TRACE {variant}\n{redacted}",flush=True)
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--upstream",required=True,type=pathlib.Path)
     ap.add_argument("--bin-dir",required=True,type=pathlib.Path)
     ap.add_argument("--output",required=True,type=pathlib.Path)
-    ap.add_argument("--group",choices=("direct","transport","all"),default="all")
+    ap.add_argument("--group",choices=("direct","transport","all","profile"),default="all")
+    ap.add_argument("--compare-bin-dir",type=pathlib.Path)
     args=ap.parse_args()
     os.umask(0o077)
-    modes={"direct":MODES[:2],"transport":MODES[2:],"all":MODES}[args.group]
+    modes={"direct":MODES[:2],"transport":MODES[2:],"all":MODES,"profile":()}[args.group]
+    if args.compare_bin_dir and args.group=="direct":
+        modes=("rust_before",*modes)
+    if args.compare_bin_dir: args.compare_bin_dir=args.compare_bin_dir.resolve()
     require(os.geteuid()!=0,"benchmark must execute as unprivileged user")
     links=subprocess.check_output(["ip","-o","link","show"],text=True).splitlines()
     require(len(links)==1 and re.match(r"^\d+: lo:",links[0]) is not None,
@@ -365,6 +411,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="aic-performance-") as td:
         base=pathlib.Path(td)
         fixture=make_fixture(base/"fixture")
+        if args.group=="profile":
+            profile_runtime(args,base,fixture)
+            return
         results["metadata"]["corpus_bytes"]=fixture[-1]
         results["metadata"]["content_matches"]=len(fixture[4])
         # Reverse and rotate ordering between rounds to reduce order/temperature
@@ -377,7 +426,8 @@ def main():
                 if mode=="rust_loopback_mcp":
                     t=Loopback(fixture[0].parent,args.bin_dir,home)
                 else:
-                    t=Direct(mode,fixture[0].parent,args.upstream,args.bin_dir,home)
+                    t=Direct(mode,fixture[0].parent,args.upstream,
+                        args.compare_bin_dir if mode=="rust_before" else args.bin_dir,home)
                 try:
                     cases=benchmark_cases(t,fixture)
                     cases["read_32_lines"][0]()

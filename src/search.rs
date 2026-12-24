@@ -84,6 +84,7 @@ impl Rule {
 struct Query {
     filename: Option<Rule>,
     regex: Option<Regex>,
+    literal: bool,
     filters: Vec<Rule>,
     office_filters: Vec<(Rule, bool)>,
     office_patterns: Vec<String>,
@@ -192,6 +193,7 @@ impl Query {
         Ok(Self {
             filename,
             regex,
+            literal,
             filters,
             office_filters,
             office_patterns,
@@ -201,6 +203,13 @@ impl Query {
             exact,
             early: boolean(a, "earlyTermination", true)?,
         })
+    }
+    fn literal_file_has_no_match(&self, text: &str) -> bool {
+        // The escaped literal has no anchors or line-sensitive operators.
+        // Every existing per-line match is also a match in the full string,
+        // including Unicode case folding. A whole-file positive is only a
+        // possibility, never an emitted result (it can span line boundaries).
+        self.literal && self.regex.as_ref().is_some_and(|r| !r.is_match(text))
     }
     fn office_target(&self, root: &Path, extensions: &[&str]) -> bool {
         if self.filename.is_some() {
@@ -1125,6 +1134,16 @@ fn scan(
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        let no_literal_match = q.literal_file_has_no_match(text);
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        if no_literal_match {
+            continue;
+        }
         let lines = text.lines().collect::<Vec<_>>();
         let regex = q.regex.as_ref().unwrap();
         let mut matches = Vec::new();
@@ -1389,6 +1408,65 @@ mod tests {
         assert!(!active.contains_key(&ids[0]));
         assert!(active.contains_key("replacement"));
         assert!(ids[1..].iter().all(|id| active.contains_key(id)));
+    }
+    #[test]
+    fn literal_prefilter_never_skips_a_line_match() {
+        let fixtures = [
+            "alpha\r\nNEEDLE\r\nbeta",
+            "你好\nＫelvin\nKelvin",
+            "a\r\nb\n",
+            "a\nb",
+            "",
+            "no match",
+            "[x].*?",
+        ];
+        for pattern in ["needle", "Kelvin", "你好", "a\nb", "a\r\nb", "[x].*?", "nomatch"] {
+            for insensitive in [false, true] {
+                let q = Query::parse(
+                    &json!({"literalSearch":true,"ignoreCase":insensitive}),
+                    pattern,
+                    "content",
+                )
+                .unwrap();
+                for text in fixtures {
+                    if q.literal_file_has_no_match(text) {
+                        assert!(
+                            !text
+                                .lines()
+                                .any(|line| q.regex.as_ref().unwrap().is_match(line)),
+                            "false negative for {pattern:?} in {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let q = Query::parse(&json!({"literalSearch":true}), "a\nb", "content").unwrap();
+        assert!(!q.literal_file_has_no_match("a\nb"));
+        assert!(
+            !"a\nb"
+                .lines()
+                .any(|line| q.regex.as_ref().unwrap().is_match(line))
+        );
+        // Anchored patterns are deliberately excluded from this fast path.
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        assert!(!q.literal_file_has_no_match("x\nneedle\ny"));
+    }
+    #[test]
+    fn literal_search_cancellation_is_not_reported_as_completion() {
+        let root = SyntheticRoot(std::env::temp_dir().join(format!(
+            "aic-cancel-search-{}",
+            uuid::Uuid::new_v4()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("fixture.txt"), "no matching text").unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let session = session(Duration::ZERO);
+        session.cancel.store(true, Ordering::Release);
+        let q = Query::parse(&json!({"literalSearch":true}), "needle", "content").unwrap();
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &session, &q).unwrap().0,
+            "stopped"
+        );
     }
     #[test]
     fn query_argument_validation() {
