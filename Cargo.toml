@@ -36,6 +36,8 @@ device-runtime = [
     "dep:flate2",
     "dep:image",
     "dep:image-webp",
+    "dep:gif",
+    "dep:weezl",
     "dep:zip",
     "dep:quick-xml",
     "dep:calamine",
@@ -109,8 +111,10 @@ ttf-parser = { version = "=0.25.1", optional = true }
 subsetter = { version = "=0.2.6", default-features = false, optional = true }
 lopdf = { version = "0.38", default-features = false, optional = true }
 flate2 = { version = "1", optional = true }
-image = { version = "=0.25.9", default-features = false, features = ["jpeg","png"], optional = true }
+image = { version = "=0.25.9", default-features = false, features = ["jpeg","png","bmp"], optional = true }
 image-webp = { version = "=0.2.5", optional = true }
+gif = { version = "=0.14.2", default-features = false, features = ["std","raii_no_panic"], optional = true }
+weezl = { version = "=0.1.12", optional = true }
 zip = { version = "4.6", default-features = false, features = ["deflate"], optional = true }
 quick-xml = { version = "0.38", optional = true }
 calamine = { version = "0.30", features = ["dates"], optional = true }
