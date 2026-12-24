@@ -1,0 +1,22 @@
+name: Experimental POSIX startup command comparison
+on:
+  push:
+    branches:
+      - experiment/terminal-posix-startup-20261224
+    paths:
+      - 'tests/command_parser_probe/**'
+      - 'tests/fixtures/upstream_*.json'
+      - '.github/workflows/command-parser-probe.yml'
+permissions:
+  contents: read
+jobs:
+  syntax-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: cargo +1.91.1 test --locked --manifest-path tests/command_parser_probe/Cargo.toml -- --nocapture
+      - run: cargo +1.91.1 run --locked --manifest-path tests/command_parser_probe/Cargo.toml -- tests/fixtures/upstream_command_decisions_linux.json command-ast-probe.json
