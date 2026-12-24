@@ -864,8 +864,42 @@ Third page marker"""
     if os.environ.get('AIC_EXCEL_TEST_EXPORT'):
         pathlib.Path(os.environ['AIC_EXCEL_TEST_EXPORT']).write_bytes(xfile.read_bytes())
     prev=xfile.read_bytes()
-    for spec,content in [('My Sheet!A1:A1',[[1,2]]),('My Sheet!A7',[[5]]),('My Sheet!XFE1',[[1]]),('Invalid/Name!A1',[[1]]),('My Sheet!A1',[[{'richText':[]}]]),('My Sheet!A1',[1])]:
+    for spec,content in [('My Sheet!A1:A1',[[1,2]]),('My Sheet!XFE1',[[1]]),('Invalid/Name!A1',[[1]]),('My Sheet!A1',[[{'richText':[]}]]),('My Sheet!A1',[1])]:
         check('unsafe/invalid XLSX range safely refused '+spec,xedit(spec,content).get('isError') and xfile.read_bytes()==prev)
+    # A7:B7 is one logical merged cell: changing the master changes its displayed child.
+    check('XLSX merged master range edit succeeds',not xedit('My Sheet!A7',[[5]]).get('isError'))
+    merged_parts=xparts()
+    if os.environ.get('AIC_EXCEL_MERGED_MASTER_EXPORT'):
+        pathlib.Path(os.environ['AIC_EXCEL_MERGED_MASTER_EXPORT']).write_bytes(xfile.read_bytes())
+    merged_xml=ET.fromstring(merged_parts['xl/worksheets/sheet1.xml'])
+    merged_vals=cells(merged_parts['xl/worksheets/sheet1.xml'])
+    old_vals=cells(after_parts['xl/worksheets/sheet1.xml'])
+    check('XLSX merged master edit preserves merge and unrelated cells/styles/parts',
+          [c.get('ref') for c in merged_xml.iter(rel+'mergeCell')]==['A7:B7'] and
+          merged_vals.get('A7')==5 and merged_vals.get('B7') is None and
+          all(merged_vals.get(k)==v for k,v in old_vals.items() if k not in ('A7','B7')) and
+          b2(after_parts['xl/worksheets/sheet1.xml']).get('s')==b2(merged_parts['xl/worksheets/sheet1.xml']).get('s') and
+          set(merged_parts)==set(after_parts) and
+          all(merged_parts[k]==v for k,v in after_parts.items() if k!='xl/worksheets/sheet1.xml') and xfile.stat().st_mode & 0o777==0o640)
+    selected=call('read_file',{'deviceId':device,'path':'range.xlsx','sheet':'My Sheet','range':'A7:B7'})
+    check('XLSX merged master edit displays identical value in both coordinates',
+          not selected.get('isError') and json.loads(selected['content'][0]['text'].split('\n\n')[-1])==[[5,5]])
+    # Whole-sheet edit clears values, not the existing merge geometry or styles.
+    check('XLSX whole merged sheet edit succeeds',not xedit('My Sheet',[[1]]).get('isError'))
+    cleared=xparts()
+    if os.environ.get('AIC_EXCEL_MERGED_WHOLE_EXPORT'):
+        pathlib.Path(os.environ['AIC_EXCEL_MERGED_WHOLE_EXPORT']).write_bytes(xfile.read_bytes())
+    cleared_xml=ET.fromstring(cleared['xl/worksheets/sheet1.xml'])
+    cleared_vals=cells(cleared['xl/worksheets/sheet1.xml'])
+    check('XLSX whole merged sheet clears old values and preserves merge/styles/non-target parts',
+          cleared_vals.get('A1')==1 and all(v is None for k,v in cleared_vals.items() if k!='A1') and
+          [c.get('ref') for c in cleared_xml.iter(rel+'mergeCell')]==['A7:B7'] and
+          b2(merged_parts['xl/worksheets/sheet1.xml']).get('s')==b2(cleared['xl/worksheets/sheet1.xml']).get('s') and
+          set(cleared)==set(merged_parts) and
+          all(cleared[k]==v for k,v in merged_parts.items() if k!='xl/worksheets/sheet1.xml') and xfile.stat().st_mode & 0o777==0o640)
+    selected=call('read_file',{'deviceId':device,'path':'range.xlsx','sheet':'My Sheet','range':'A7:B7'})
+    check('XLSX whole merged sheet edit clears displayed merged values',
+          not selected.get('isError') and json.loads(selected['content'][0]['text'].split('\n\n')[-1])==[[None,None]])
     # Real upstream whole-sheet edits and new worksheet creation.
     sx=json.loads((pathlib.Path(__file__).parent/'excel_sheet_fixture.json').read_text())
     sfile=root/'sheets.xlsx';sfile.write_bytes(base64.b64decode(sx['initial']));sfile.chmod(0o640)
@@ -890,8 +924,6 @@ Third page marker"""
     prev=sfile.read_bytes()
     check('invalid new sheet name leaves package byte-identical',sedits('Bad/Name',[[1]]).get('isError') and sfile.read_bytes()==prev)
     check('case-insensitive duplicate new sheet refused without mutation',sedits('existing',[[1]]).get('isError') and sfile.read_bytes()==prev)
-    merged_before=xfile.read_bytes()
-    check('whole sheet with merged cells rejected without mutation',xedit('My Sheet',[[1]]).get('isError') and xfile.read_bytes()==merged_before)
     # Malformed relationship paths must not be followed or overwritten.
     badrel=root/'badrelation.xlsx'
     relns='{http://schemas.openxmlformats.org/package/2006/relationships}'

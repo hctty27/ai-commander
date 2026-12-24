@@ -52,5 +52,33 @@ try{
         assert.deepEqual({cells:Object.fromEntries(addresses.map(a=>[a,rs.getCell(a).value])),other:{A1:ro.getCell('A1').value,B2:ro.getCell('B2').value},bold:rs.getCell('B2').font.bold},frozen.expected);
         console.log('PASS actual Rust output reloaded by original ExcelJS: identical values/formulas/style');
     }
+    // Frozen old range fixture also contains a merge. ExcelJS permits editing
+    // its master, and a whole-sheet edit clears values but preserves the merge.
+    const frozen=JSON.parse(await fs.readFile(fixture,'utf8'));
+    await fs.writeFile(file,Buffer.from(frozen.initial,'base64'));
+    for(const e of frozen.edits)assert((await h.editRange(file,e.range,e.content)).success);
+    const checkMerged=async(name,master,whole=false)=>{
+        const wb=new ExcelJS.Workbook();await wb.xlsx.readFile(name);
+        const sh=wb.getWorksheet('My Sheet'),other=wb.getWorksheet('Other');
+        assert.equal(sh.getCell('A7').value,master);
+        assert.equal(sh.getCell('B7').value,master);
+        assert.equal(sh.getCell('B7').master.address,'A7');
+        assert.deepEqual(sh.model.merges,['A7:B7']);
+        assert.equal(sh.getCell('B2').font.bold,true);
+        assert.deepEqual({A1:other.getCell('A1').value,B2:other.getCell('B2').value},frozen.expected.other);
+        if(whole) {
+            assert.equal(sh.getCell('A1').value,1);
+            for(const a of addresses.filter(a=>a!=='A1'))assert.equal(sh.getCell(a).value,null,a);
+        } else {
+            for(const a of addresses.filter(a=>a!=='A7'))assert.deepEqual(sh.getCell(a).value,frozen.expected.cells[a],a);
+        }
+    };
+    assert((await h.editRange(file,'My Sheet!A7',[[5]])).success);
+    await checkMerged(file,5);
+    if(process.env.AIC_EXCEL_MERGED_MASTER_EXPORT)await checkMerged(process.env.AIC_EXCEL_MERGED_MASTER_EXPORT,5);
+    assert((await h.editRange(file,'My Sheet',[[1]])).success);
+    await checkMerged(file,null,true);
+    if(process.env.AIC_EXCEL_MERGED_WHOLE_EXPORT)await checkMerged(process.env.AIC_EXCEL_MERGED_WHOLE_EXPORT,null,true);
+    console.log('PASS original range fixture merged master and whole-sheet edit (values, merge, style, untouched sheet)');
     console.log('PASS original Excel range/anchor/reversed range, typed cells, formulas, untouched sheets and style; overflow refused');
 }finally{await fs.rm(temp,{recursive:true,force:true});}
