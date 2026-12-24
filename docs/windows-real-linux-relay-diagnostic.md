@@ -86,3 +86,28 @@ the official UCRT64 environment from MSYS2, verifies package file ownership,
 captures subprocess exit code/stdout/stderr with the exact verified executable
 and working directory, and builds Rust only after version gate. Failure stops
 before any native guest lifecycle. No trust policy or product changes.
+
+## Exact PE import evidence
+
+The final UCRT64 launch check in run 51599194801 returned real native exit
+`0xc0000135` (STATUS_DLL_NOT_FOUND). Offline read-only inspection of official
+QEMU 11.2.0-1 package archive SHA-256
+caee131308d9d18c943088ba883c34a86aadd06414e96c1ffc27c1c0dc4af885
+and exact console PE SHA-256
+35b741d707d4b2ab7a1d8323491d2980fec3eef36addb693f7000f6edc50463c
+(which matches the independently signed installation) establishes a direct
+import of libncursesw6.dll not declared in the exact .PKGINFO. The actual
+runner's QEMU installation package transaction did not include UCRT64 ncurses.
+Official UCRT64 ncurses 6.6-5 package explicitly provides this library:
+https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-ncurses . Its
+archive SHA-256
+1b06207bdd4fb14f9d227775d29527ffc06bb75d7457a4796e00c6480677c432
+and extracted DLL SHA-256
+e7d6942ebb3f2ca60050ee6bcaf361b2ef2516de308589ee2c49d81df9b83a47
+were independently verified offline and never executed. Its PE imports
+only normal Windows system/CRT APIs and already supplied libwinpthread.
+The targeted test first verifies the exact DLL is absent and the loader
+status is reproduced, then installs only the missing signed pinned official
+ncurses package with unchanged strict trust policy, checks package archive
+and file hashes, ownership, and exact QEMU version. No arbitrary DLL download
+or path changes. Native gate and actual guest lifecycle remain mandatory.

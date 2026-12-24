@@ -16,11 +16,19 @@ if __name__=="__main__":
     exe=pathlib.Path(os.environ["AIC_QEMU_EXE"]).resolve()
     assert str(exe).lower()==r"c:\msys64\ucrt64\bin\qemu-system-x86_64.exe"
     assert exe.is_file()
-    print("Verified package executable SHA256",hashlib.sha256(exe.read_bytes()).hexdigest())
+    digest=hashlib.sha256(exe.read_bytes()).hexdigest()
+    assert digest=="35b741d707d4b2ab7a1d8323491d2980fec3eef36addb693f7000f6edc50463c"
+    print("Verified package executable SHA256",digest)
+    assert sys.argv[1:] in ([],["--expect-missing-dll"])
     r=subprocess.run([str(exe),"--version"],cwd=str(exe.parent),env=qemu_env(),capture_output=True,timeout=30)
     print("QEMU launch actual exit",r.returncode,"hex",hex(r.returncode&0xffffffff))
     print("QEMU stdout",r.stdout.decode(errors="replace")[:2000])
     print("QEMU stderr",r.stderr.decode(errors="replace")[:2000])
+    if sys.argv[1:]==["--expect-missing-dll"]:
+        if r.returncode&0xffffffff!=0xc0000135:
+            raise SystemExit("expected actual loader missing-DLL status not reproduced")
+        print("PASS actual loader STATUS_DLL_NOT_FOUND prior to signed dependency install")
+        raise SystemExit(0)
     if r.returncode or not re.search(rb"QEMU emulator version 11\.2\.0(?:\W|$)",r.stdout+r.stderr):
         raise SystemExit("verified native QEMU cannot launch in its official UCRT64 environment")
     print("PASS exact signed QEMU 11.2.0 native version gate")
