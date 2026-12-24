@@ -199,7 +199,9 @@ def malformed(valid):
         "palette-gap.bmp":bmp_rle8(4,1,code(4,1,0,1),gap=b"gap"),
         "top-down-rle.bmp":bmp_rle8(4,-1,code(4,1,0,1)),
         "wrong-bpp.bmp":bmp_rle8(4,1,code(4,1,0,1),bpp=4),
-        "unsupported-rle4.bmp":bmp_rle8(4,1,code(4,0x12,0,1),compression=2,bpp=4),
+        # Valid BI_RLE4 now has its own positive suite; retain the actual
+        # malformed row-overrun refusal in this cross-format regression.
+        "malformed-rle4-overrun.bmp":bmp_rle8(4,1,code(5,0x12,0,1),compression=2,bpp=4),
         "unsupported-nonblack-skip.bmp":bmp_rle8(4,1,code(1,1,0,1),ALT),
         "axis-limit.bmp":bmp_rle8(4097,1,code(0,1)),
         "pixel-limit.bmp":bmp_rle8(2000,1001,code(0,1)),

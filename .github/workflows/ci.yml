@@ -84,6 +84,7 @@ jobs:
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate
             python3 tests/bmp_rle8_parity.py candidate
+            python3 tests/bmp_rle4_parity.py candidate
             python3 tests/excel_shared_formula_parity.py candidate
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
