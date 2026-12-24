@@ -787,19 +787,26 @@ impl Executor {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if ext == "pdf" {
-                    ensure!(
-                        a["range"].as_str().is_some_and(|r| !r.is_empty()),
-                        "PDF editing requires range and operation array"
-                    );
+                    let range = a["range"]
+                        .as_str()
+                        .filter(|r| !r.is_empty())
+                        .context("PDF editing requires range and operation array")?;
                     ensure!(
                         a["content"].is_array(),
                         "PDF editing requires operation array"
                     );
                     let out = a["options"]["outputPath"].as_str().unwrap_or(path);
-                    return self.write_tool(
+                    let output = self.relative(out)?;
+                    let result = self.write_tool(
                         "write_pdf",
                         &json!({"path":path,"outputPath":out,"content":a["content"],"options":a["options"]}),
-                    );
+                    )?;
+                    return Ok(if output == p {
+                        format!("Successfully updated range {range} in {path}")
+                    } else {
+                        // The input was not modified: describe the actual output.
+                        result
+                    });
                 }
                 if ext == "xlsx" {
                     let range = a["range"].as_str().context("XLSX editing requires range")?;
@@ -1080,13 +1087,27 @@ impl Executor {
             Ok(v) => {
                 let mut result = ok(v);
                 // The original widget uses structuredContent as the save-success
-                // signal. Emit it only once an ordinary edit has succeeded;
+                // signal. Emit it only once a supported edit has succeeded;
                 // never synthesize it on an error or an LLM-facing call.
                 if name == "edit_block" && a["origin"].as_str() == Some("ui") {
                     if let Some(path) = a["file_path"].as_str() {
                         if let Ok(p) = self.relative(path) {
-                            if !documents::is_special(&file_view::extension(&p)) {
-                                result["structuredContent"] = self.ui_metadata(&p, false, false);
+                            let ext = file_view::extension(&p);
+                            if matches!(ext.as_str(), "docx" | "xlsx" | "pdf")
+                                || !documents::is_special(&ext)
+                            {
+                                // For a separate PDF output, the widget must
+                                // re-read the file that was actually edited.
+                                let output = if ext == "pdf" {
+                                    a["options"]["outputPath"]
+                                        .as_str()
+                                        .and_then(|out| self.relative(out).ok())
+                                        .unwrap_or(p)
+                                } else {
+                                    p
+                                };
+                                result["structuredContent"] =
+                                    self.ui_metadata(&output, false, false);
                             }
                         }
                     }
