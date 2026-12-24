@@ -270,7 +270,7 @@ fn cmd_runs(found:&Found)->(Vec<String>,String,bool){
     }
     (vec![],mode,noted)
 }
-fn decision(text:&str,mode:&str,blocked:&[&str],reviewed:&[&str])->Value{
+pub(crate) fn decision(text:&str,mode:&str,blocked:&[&str],reviewed:&[&str])->Value{
     let commands=match read_cmd(text,mode){
         Ok(commands)=>commands,
         Err(reason)=>return json!({"verdict":"failed","reason":reason,"failureCategory":"parse_error","reader":"cmd"}),

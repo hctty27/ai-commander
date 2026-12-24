@@ -6,6 +6,10 @@ mod wrapper_options;
 mod cmd_reader;
 #[cfg(test)]
 mod native_powershell_host;
+#[cfg(test)]
+mod powershell_host_options;
+#[cfg(test)]
+mod powershell_decisions;
 
 use brush_parser::{Parser, ParserOptions};
 use serde_json::Value;

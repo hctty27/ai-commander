@@ -114,11 +114,24 @@ mod native {
                 let answers=run_reader(shell,&rows,&fixture,&home);
                 assert_eq!(answers.len(),26,"native parser must actually answer every request");
                 for (i,row) in rows.iter().enumerate(){
-                    assert_eq!(answers.get(&(i+1)).unwrap(),&row["reading"],"native raw PowerShell vector {}",row["id"]);
+                    let reading=answers.get(&(i+1)).unwrap();
+                    assert_eq!(reading,&row["reading"],"native raw PowerShell vector {}",row["id"]);
+                    let blocked=row["blocked"].as_array().unwrap().iter().map(|v|v.as_str().unwrap()).collect::<Vec<_>>();
+                    let reviewed=row["reviewed"].as_array().unwrap().iter().map(|v|v.as_str().unwrap()).collect::<Vec<_>>();
+                    let mut read_child=|child_shell:&str,text:&str| -> Option<Value> {
+                        let request=json!({"command":text});
+                        // Same fixed native parser helper; child text stays
+                        // JSON data passed to ParseInput, never executed.
+                        let answer=run_reader(child_shell,&[&request],&fixture,&home);
+                        answer.get(&1).cloned()
+                    };
+                    let decision=crate::powershell_decisions::check_ps(reading,&blocked,&reviewed,shell,&mut read_child,0);
+                    assert_eq!(decision.as_ref(),Some(&row["decision"]),"native PowerShell decision {}",row["id"]);
                     count+=1;
                 }
             }
             assert_eq!(count,52);
+            eprintln!("Native Windows PowerShell host: {count} exact raw AST and ordered decision diagnostics");
         });
         let _=fs::remove_dir_all(home);
         if let Err(error)=result{std::panic::resume_unwind(error);}

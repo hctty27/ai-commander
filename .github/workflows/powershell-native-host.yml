@@ -2,10 +2,11 @@ name: Experimental Rust host native PowerShell parser
 on:
   push:
     branches:
-      - experiment/terminal-native-powershell-host-20261224
+      - experiment/terminal-powershell-decisions-20261224
     paths:
       - 'tests/command_parser_probe/**'
       - 'tests/fixtures/upstream_windows_command_decisions.json'
+      - 'tests/fixtures/upstream_powershell_host_options.json'
       - '.github/workflows/powershell-native-host.yml'
 permissions:
   contents: read
