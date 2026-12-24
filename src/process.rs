@@ -16,6 +16,10 @@ use std::{
 mod unix;
 #[cfg(unix)]
 use unix as platform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_LINES: usize = 32768;
@@ -741,6 +745,16 @@ impl Session {
         let Some(status) = c.child.poll_end()? else {
             return Ok(None);
         };
+        // On Windows the owned Job has drained; also finish/cancel both
+        // owned read operations before making the session eligible for eviction.
+        #[cfg(windows)]
+        {
+            self.output.closing.store(true, Ordering::Release);
+            self.output.changed.notify_all();
+            if self.output.buffer.lock().unwrap().readers > 0 {
+                return Ok(None);
+            }
+        }
         let end = End {
             status,
             at: Instant::now(),
@@ -1249,8 +1263,19 @@ impl Processes {
             Ok(ok(format!("No active session found for PID {id}")))
         }
     }
+    #[cfg(unix)]
     fn system_list(&self) -> Result<Value> {
         platform::system_list()
+    }
+    #[cfg(windows)]
+    fn system_list(&self) -> Result<Value> {
+        let mut result = self.list()?;
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        result["content"][0]["text"] = json!(format!(
+            "Windows process listing is limited to owned active sessions; system-wide CPU and memory metrics are not available.\n{text}"
+        ));
+        result["structuredContent"]["scope"] = json!("owned_sessions");
+        Ok(result)
     }
 }
 fn buffer_warning(b: &Buffer) -> String {

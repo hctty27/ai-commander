@@ -70,6 +70,16 @@ jobs:
             python3 tests/terminal_optional_timeout.py
             python3 tests/identity_help.py
             python3 tests/cross_volume_move_parity.py candidate
+            python3 tests/device_metadata_parity.py
+            python3 tests/file_response_parity.py candidate
+            # Original-source and baseline-byte comparisons were separately
+            # validated; generic CI exercises candidate contents and checksums
+            # without rebuilding the frozen upstream Node implementation.
+            doc_digest_dir="$(mktemp -d "$RUNNER_TEMP/aic-doc-digest-XXXXXX")"
+            python3 tests/document_response_parity.py candidate "$doc_digest_dir/baseline.json"
+            python3 tests/search_page_parity.py candidate
+            python3 tests/utf16_search_parity.py candidate
+            python3 tests/binary_write_parity.py candidate
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &
@@ -180,3 +190,42 @@ jobs:
       - run: bash tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
       - run: bash tests/legacy_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" target/x86_64-unknown-linux-musl/release
       - run: AIC_TEST_CJK=1 bash tests/legacy_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" target/x86_64-unknown-linux-musl/release
+
+  native-windows-foreground:
+    # Integration preview only: no Windows service/installer or native document
+    # worker is released by this diagnostic. One independent native runner.
+    if: github.ref == 'refs/heads/integration/parity-20261224'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Verify exact committed source without format mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p foreground-evidence
+          git rev-parse HEAD > foreground-evidence/commit.txt
+          rustc +1.91.1 -vV > foreground-evidence/rustc.txt
+          cargo +1.91.1 fmt --check
+          git diff --exit-code
+      - name: Actual native foreground binary build
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee foreground-evidence/compiler.txt
+      - name: Actual standard account foreground CLI and localhost mock TLS wire
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File foreground-evidence/agent-hash.txt
+          Get-Item target/debug/agent.exe | Select-Object Name,Length | Format-List | Out-File foreground-evidence/agent-size.txt
+          & tests/windows_foreground_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/foreground-transcript.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-foreground-evidence
+          path: foreground-evidence/
+          if-no-files-found: error

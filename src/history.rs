@@ -1,15 +1,22 @@
-use crate::wire::{fail, ok};
+use crate::{
+    agent_state::Store,
+    wire::{fail, ok},
+};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+#[cfg(unix)]
+use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub const HISTORY_TOOLS: &[&str] = &["get_recent_tool_calls", "get_usage_stats"];
@@ -24,7 +31,10 @@ struct Record {
 }
 pub struct History {
     items: VecDeque<Record>,
+    #[cfg(unix)]
     file: Option<PathBuf>,
+    #[cfg(windows)]
+    store: Option<Arc<Store>>,
 }
 fn bounded(v: Value) -> Value {
     if serde_json::to_vec(&v)
@@ -70,6 +80,30 @@ fn redact(v: Value) -> Value {
     }
 }
 impl History {
+    /// Windows persists only via the retained private state capability.
+    /// The Unix entry continues to use its original file implementation.
+    #[cfg(unix)]
+    pub fn open_for_store(store: Option<Arc<Store>>) -> Result<Self> {
+        Self::open(store.as_ref().map(|s| s.history_file()))
+    }
+
+    #[cfg(windows)]
+    pub fn open_for_store(store: Option<Arc<Store>>) -> Result<Self> {
+        let mut items = VecDeque::new();
+        if let Some(store) = &store {
+            if let Some(bytes) = store.read_history_bytes()? {
+                for line in String::from_utf8(bytes)?.lines() {
+                    items.push_back(serde_json::from_str(line)?);
+                    while items.len() > 1000 {
+                        items.pop_front();
+                    }
+                }
+            }
+        }
+        Ok(Self { items, store })
+    }
+
+    #[cfg(unix)]
     pub fn open(file: Option<PathBuf>) -> Result<Self> {
         let mut items = VecDeque::new();
         if let Some(path) = &file {
@@ -102,6 +136,7 @@ impl History {
         }
         Ok(Self { items, file })
     }
+    #[cfg(unix)]
     fn save(&self) -> Result<()> {
         let Some(path) = &self.file else {
             return Ok(());
@@ -129,6 +164,23 @@ impl History {
         }
         result
     }
+    #[cfg(windows)]
+    fn save(&self) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let mut bytes = Vec::new();
+        for item in &self.items {
+            serde_json::to_writer(&mut bytes, item)?;
+            bytes.push(b'\n');
+            ensure!(
+                bytes.len() <= 12 * 1024 * 1024,
+                "tool history exceeds size limit"
+            );
+        }
+        store.write_history_bytes(&bytes)
+    }
+
     pub fn record(
         &mut self,
         name: &str,

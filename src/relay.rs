@@ -370,6 +370,38 @@ impl Relay {
         let i = self.inner.lock().unwrap();
         json!(i.devices.iter().filter(|(_,d)|!d.revoked).map(|(id,d)|json!({"id":id,"device_name":d.name,"status":if d.conn.is_some(){"online"}else{"offline"}})).collect::<Vec<_>>())
     }
+    fn list_mcp(&self) -> Value {
+        let i = self.inner.lock().unwrap();
+        // These are retained connection audit observations, not a heartbeat,
+        // installation version or a promise that a device was last seen then.
+        // Preserve the existing REST dashboard and MCP JSON array shape.
+        let mut latest = HashMap::new();
+        for entry in i.audit.iter().rev() {
+            if entry.event == "agent_connection"
+                && matches!(entry.outcome.as_str(), "online" | "offline")
+                && let Some(id) = entry.device
+            {
+                latest.entry(id).or_insert(entry);
+            }
+        }
+        json!(
+            i.devices
+                .iter()
+                .filter(|(_, d)| !d.revoked)
+                .map(|(id, d)| {
+                    let event = latest.get(id);
+                    json!({
+                        "id": id,
+                        "device_name": d.name,
+                        "status": if d.conn.is_some() {"online"} else {"offline"},
+                        "last_connection_event_at_unix_seconds": event.map(|e| e.time),
+                        "last_connection_event": event.map(|e| e.outcome.as_str()),
+                        "app_version": Value::Null,
+                    })
+                })
+                .collect::<Vec<_>>()
+        )
+    }
     fn who_am_i(&self) -> Value {
         // Only the existing owner_gate can reach this authenticated MCP handler.
         // Report the validated account role/mode, never the opaque OIDC subject,
@@ -1564,7 +1596,12 @@ fn list_tools() -> Vec<Tool> {
             mv,
             vec!["source", "destination"],
         ),
-        tool("list_devices", "List paired devices", json!({}), vec![]),
+        tool(
+            "list_devices",
+            "List paired devices and online/offline status. Use the id for device selection; manage connections and pairing in the owner dashboard. Retained connection event is not last-seen heartbeat; unknown app version is null.",
+            json!({}),
+            vec![],
+        ),
         tool(
             "who_am_i",
             "Show the authenticated owner role, verified authentication mode and retained local usage snapshot",
@@ -1690,7 +1727,7 @@ impl ServerHandler for Mcp {
         let tool = request.name.to_string();
         let mut a = Value::Object(request.arguments.unwrap_or_default());
         let value = match tool.as_str() {
-            "list_devices" => ok(self.0.list().to_string()),
+            "list_devices" => ok(self.0.list_mcp().to_string()),
             "who_am_i" => self.0.who_am_i(),
             "review_device_call" => self.0.review(&a),
             name @ ("search_remote_support"

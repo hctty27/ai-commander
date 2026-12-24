@@ -1040,8 +1040,7 @@ pub struct Store {
 
 impl Store {
     pub fn history_file(&self) -> PathBuf {
-        // Existing history API; Windows history has to migrate to held handles
-        // before enabling the full agent on Windows.
+        // Display/diagnostic path only; history I/O uses the held state chain.
         self.dir.join("tool-history.jsonl")
     }
 
@@ -1090,6 +1089,21 @@ impl Store {
             return Ok(None);
         };
         Ok(Some((read_bytes(&file, limit)?, identity(&file)?)))
+    }
+
+    pub(crate) fn read_history_bytes(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self
+            .snapshot("tool-history.jsonl", 12 * 1024 * 1024)?
+            .map(|(bytes, _)| bytes))
+    }
+
+    pub(crate) fn write_history_bytes(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        ensure!(
+            bytes.len() <= 12 * 1024 * 1024,
+            "tool history exceeds size limit"
+        );
+        atomic_write(self.parent(), "tool-history.jsonl", &self.sid, bytes)?;
+        Ok(())
     }
 
     pub(crate) fn load_preferences(&self) -> anyhow::Result<Option<Preferences>> {
