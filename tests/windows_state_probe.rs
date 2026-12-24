@@ -1653,7 +1653,7 @@ fn next_gate(root: &Path, directory: &OwnedHandle, sid: &str) -> Result<()> {
         &state,
         "receipt.json",
         sid,
-        GENERIC_WRITE,
+        GENERIC_READ | GENERIC_WRITE,
         SHARE_READ | SHARE_WRITE | SHARE_DELETE,
         false,
     )?;
