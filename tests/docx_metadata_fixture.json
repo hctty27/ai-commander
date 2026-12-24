@@ -29,5 +29,13 @@
       "offset": -9999,
       "length": 2
     }
-  ]
+  ],
+  "duplicateDocumentXml": "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>duplicate last wins</w:t></w:r></w:p></w:body></w:document>",
+  "duplicateExpected": {
+    "isDocx": true,
+    "paragraphCount": 1,
+    "tableCount": 0,
+    "imageCount": 0,
+    "wordCount": 3
+  }
 }

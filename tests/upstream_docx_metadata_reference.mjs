@@ -38,6 +38,15 @@ try{
     const bad=await handler.getInfo(malformed);
     assert.deepEqual(bad.metadata,recorded.bad);
     console.log('ACTUAL original malformed DOCX metadata',JSON.stringify(bad.metadata));
+    // PizZip's object API replaces names on write; supply a Python-zipfile
+    // fixture with two central-directory entries to test actual loading.
+    if(process.argv[3]){
+        const duplicate=path.resolve(process.argv[3]);
+        const info=await handler.getInfo(duplicate);
+        assert.deepEqual(info.metadata,fixture.duplicateExpected);
+        assert((await handler.read(duplicate)).content.includes('duplicate last wins'));
+        console.log('ACTUAL original duplicate-name DOCX metadata',JSON.stringify(info.metadata));
+    }
     if(process.env.AIC_DOCX_REFERENCE_OUTPUT){
         const out=process.env.AIC_DOCX_REFERENCE_OUTPUT;
         await fs.mkdir(out,{recursive:true});

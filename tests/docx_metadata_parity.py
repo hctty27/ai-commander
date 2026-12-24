@@ -80,9 +80,14 @@ def run(root, device, call, check):
         with zipfile.ZipFile(duplicate, "w", compression=zipfile.ZIP_DEFLATED) as z:
             for key, value in fixture["parts"].items():
                 z.writestr(key, value)
-            z.writestr("word/document.xml", fixture["parts"]["word/document.xml"])
-    check("DOCX metadata retains existing duplicate ZIP entry guard",
-          expected(info(duplicate.name), reference["bad"]))
+            z.writestr("word/document.xml", fixture["duplicateDocumentXml"])
+    duplicate_before = duplicate.read_bytes()
+    # Both exact PizZip and native ZipArchive selected the last member in
+    # this real duplicate-name fixture. Do not claim rejection of raw
+    # duplicates when the ZIP API deduplicates before enumeration.
+    check("DOCX duplicate document name selects original last member for metadata",
+          expected(info(duplicate.name), fixture["duplicateExpected"])
+          and duplicate.read_bytes() == duplicate_before)
 
     large = root / "docx-meta-overlimit.docx"
     make(large, {"word/document.xml": "<w:document><w:body><w:p><w:r><w:t>"
