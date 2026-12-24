@@ -47,15 +47,13 @@ try{
  assert.equal(n.sessions.structuredContent.sessions[0].isBlocked,r.sessions.structuredContent.sessions[0].isBlocked);
  assert.equal(n.sessions.structuredContent.sessions[0].type,'process');
  console.log('PASS actual upstream active-only sessions');
- // Prompt text-cleaning is not yet full parity; compare actual state and data.
+ // The prompt view now matches the original exactly; raw output remains intact.
  for(const key of ['prompt_start','prompt_interact']){
-  assert.equal(n[key].structuredContent.status,r[key].structuredContent.status);
-  assert.equal(n[key].structuredContent.status,'waiting_for_input');
-  assert.match(n[key].content[0].text,/>>>/);
+  assert.equal(normalize(n[key]),normalize(r[key]),JSON.stringify({key,native:n[key],original:r[key]}));
+  const fields=x=>{const{pid,...rest}=x.structuredContent;return rest};
+  assert.deepEqual(fields(n[key]),fields(r[key]),key);
+  console.log('PASS actual upstream prompt response',key);
  }
- assert.match(n.prompt_interact.content[0].text,/answer:value/);
- assert.match(r.prompt_interact.content[0].text,/answer:value/);
- console.log('PASS actual upstream prompt state and real response');
  assert.equal(n.blocked_write.isError,true);assert.match(n.blocked_write.content[0].text,/partial, do not retry automatically/);assert.ok(!n.blocked_kill.isError);
  console.log('PASS native blocked stdin deadline and safe owned termination');
 }finally{await fs.rm(tmp,{recursive:true,force:true})}

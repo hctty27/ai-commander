@@ -239,6 +239,9 @@ impl Buffer {
         (out, clipped)
     }
     fn prompt(&self, since: Option<Snapshot>) -> bool {
+        self.prompt_kind(since).is_some()
+    }
+    fn prompt_kind(&self, since: Option<Snapshot>) -> Option<&'static str> {
         let latest = self
             .streams
             .iter()
@@ -246,9 +249,9 @@ impl Buffer {
             .map(|t| t.order)
             .max()
             .unwrap_or(0);
-        self.streams.iter().enumerate().any(|(i, t)| {
+        self.streams.iter().enumerate().find_map(|(i, t)| {
             if t.order != latest || t.bytes == 0 {
-                return false;
+                return None;
             }
             let text = if let Some(s) = since {
                 let n = t
@@ -259,35 +262,196 @@ impl Buffer {
             } else {
                 &t.text
             };
-            is_prompt(text)
+            if text.trim_matches(js_whitespace).is_empty() {
+                None
+            } else {
+                find_prompt(text.rsplit('\n').next().unwrap_or(""))
+            }
         })
     }
 }
+// Prompt/echo formatting follows frozen original v0.3.9's
+// process-detection.ts. This affects only the interaction view; the original
+// append-only retained output remains available through read_process_output.
+const PROMPTS: &[&str] = &[
+    ">>> ", "... ", "> ", "| ", "+ ", "julia> ", "       ", "$ ", "# ", "% ", "mysql> ", "    -> ",
+    "=# ", "-# ", "redis> ", ">> ",
+];
+const LINE_END_PROMPTS: &[&str] = &[">>> ", "julia> ", "mysql> ", "redis> ", "$ ", "# ", "% "];
+const REPL_PROMPTS: &[&str] = &[">>> ", "... ", ">> ", "> ", "| ", "+ "];
+fn prompt_run(mut s: &str, prompts: &[&'static str]) -> (usize, usize, Option<&'static str>) {
+    let original = s.len();
+    let mut count = 0;
+    let mut last = None;
+    while let Some(p) = prompts.iter().copied().find(|p| s.starts_with(p)) {
+        s = &s[p.len()..];
+        count += 1;
+        last = Some(p);
+    }
+    (original - s.len(), count, last)
+}
+fn shell_prompt_patterns() -> &'static [regex::Regex; 4] {
+    static PATTERNS: std::sync::OnceLock<[regex::Regex; 4]> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let powershell = r"PS [^<>|\n]*[\\/:][^<>|\n]*>>? ";
+        let cmd = r#"[A-Za-z]:\\[^<>|"*?\n]*>"#;
+        [
+            regex::Regex::new(&format!("{powershell}$")).unwrap(),
+            regex::Regex::new(&format!("^{cmd}$")).unwrap(),
+            regex::Regex::new(&format!("^{powershell}")).unwrap(),
+            regex::Regex::new(&format!("^{cmd}")).unwrap(),
+        ]
+    })
+}
+fn find_prompt(last: &str) -> Option<&'static str> {
+    if !last.is_empty() && prompt_run(last, PROMPTS).0 == last.len() {
+        // The original reports the first known suffix, not necessarily
+        // the final token's spelling (for example >> is reported as >).
+        return PROMPTS.iter().copied().find(|p| last.ends_with(p));
+    }
+    LINE_END_PROMPTS
+        .iter()
+        .copied()
+        .find(|p| last.ends_with(p))
+        .or_else(|| {
+            let patterns = shell_prompt_patterns();
+            (patterns[0].is_match(last) || patterns[1].is_match(last)).then_some("> ")
+        })
+}
+#[cfg(test)]
 fn is_prompt(text: &str) -> bool {
-    let last = text.rsplit('\n').next().unwrap_or("");
-    if last.is_empty() {
+    !text.trim_matches(js_whitespace).is_empty()
+        && find_prompt(text.rsplit('\n').next().unwrap_or("")).is_some()
+}
+fn prompts_at_start(line: &str) -> usize {
+    let (_, count, _) = prompt_run(line, REPL_PROMPTS);
+    if count > 0 {
+        return count;
+    }
+    let patterns = shell_prompt_patterns();
+    usize::from(patterns[2].is_match(line) || patterns[3].is_match(line))
+}
+// Match ECMAScript trim rather than treating a UTF-8 BOM as visible output.
+fn js_whitespace(c: char) -> bool {
+    matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' |
+        '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' |
+        '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+}
+fn input_lines(input: &str) -> impl Iterator<Item = &str> {
+    input.strip_suffix('\n').unwrap_or(input).split('\n')
+}
+fn echo_line(lines: &[&str], index: usize, echo: &str, alone: bool) -> bool {
+    if index >= lines.len().saturating_sub(1) {
         return false;
     }
-    if [">>> ", "julia> ", "mysql> ", "redis> ", "$ ", "# ", "% "]
-        .iter()
-        .any(|p| last.ends_with(p))
-    {
-        return true;
+    let line = lines[index].trim_end_matches(js_whitespace);
+    let Some(before) = line.strip_suffix(echo) else {
+        return false;
+    };
+    let before = before.trim_end_matches(js_whitespace);
+    if alone {
+        before.is_empty()
+    } else {
+        !before.is_empty()
+            && (find_prompt(before).is_some() || find_prompt(&format!("{before} ")).is_some())
     }
-    let mut rest = last;
-    let prompts = [
-        ">>> ", "... ", "julia> ", "mysql> ", "redis> ", "    -> ", "=# ", "-# ", ">> ", "> ",
-        "| ", "+ ", "$ ", "# ", "% ",
-    ];
-    let mut found = false;
-    while !rest.is_empty() {
-        let Some(p) = prompts.iter().find(|p| rest.starts_with(**p)) else {
-            return false;
+}
+fn remove_echo(output: &str, input: &str) -> (String, usize) {
+    if input.is_empty() {
+        return (output.to_owned(), 0);
+    }
+    let lines: Vec<_> = output.split('\n').collect();
+    let mut echoes = vec![false; lines.len()];
+    let mut next = 0;
+    // Count once rather than rescanning for every input line. The original
+    // always counts the same unchanged lines when the expected echo is absent.
+    let lines_read: usize = lines.iter().map(|s| prompts_at_start(s)).sum();
+    for (index, input_line) in input_lines(input).enumerate() {
+        let echo = input_line.trim_matches(js_whitespace);
+        if echo.is_empty() {
+            continue;
+        }
+        let at = if index == 0 {
+            echo_line(&lines, 0, echo, true).then_some(0)
+        } else {
+            (next..lines.len()).find(|j| echo_line(&lines, *j, echo, false))
         };
-        rest = &rest[p.len()..];
-        found = true;
+        let Some(at) = at else {
+            if lines_read > index {
+                return (output.to_owned(), 0);
+            }
+            break;
+        };
+        echoes[at] = true;
+        next = at + 1;
     }
-    found
+    let prompts = lines
+        .iter()
+        .zip(&echoes)
+        .filter(|(_, remove)| **remove)
+        .map(|(line, _)| prompts_at_start(line))
+        .sum();
+    let text = lines
+        .iter()
+        .zip(echoes)
+        .filter_map(|(line, remove)| (!remove).then_some(*line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, prompts)
+}
+fn remove_prompts(output: &str, printed: isize) -> String {
+    let mut lines: Vec<_> = output.split('\n').collect();
+    let last = lines.len() - 1;
+    let mut left = printed;
+    if find_prompt(lines[last]).is_some() {
+        left -= prompts_at_start(lines[last]).max(1) as isize;
+        if !lines[last].is_empty() && prompt_run(lines[last], REPL_PROMPTS).0 == lines[last].len() {
+            lines[last] = "";
+        }
+    }
+    let mut found = 0;
+    let runs: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == last {
+                return 0;
+            }
+            let (length, count, _) = prompt_run(line, REPL_PROMPTS);
+            found += count;
+            length
+        })
+        .collect();
+    if found as isize <= left {
+        for (line, run) in lines.iter_mut().zip(runs) {
+            *line = &line[run..];
+        }
+    }
+    lines.join("\n").trim_matches(js_whitespace).to_owned()
+}
+fn clean_process_output(output: &str, input: &str, read_at_prompt: bool) -> String {
+    let printed = if read_at_prompt {
+        input_lines(input).count() as isize
+    } else {
+        0
+    };
+    let (without_echo, echoed_prompts) = remove_echo(output, input);
+    let cleaned = remove_prompts(&without_echo, printed - echoed_prompts as isize);
+    let last = output.rsplit('\n').next().unwrap_or("");
+    let (n, _, token) = prompt_run(last, REPL_PROMPTS);
+    let continuation =
+        n == last.len() && token.is_some_and(|s| ["... ", "| ", ">> ", "+ "].contains(&s));
+    if cleaned.is_empty() && without_echo != output && !continuation {
+        remove_prompts(output, printed)
+    } else {
+        cleaned
+    }
+}
+fn waiting_message(id: u32, prompt: &str) -> String {
+    format!(
+        "Process {id} is waiting for input (detected: \"{}\")",
+        prompt.trim_matches(js_whitespace)
+    )
 }
 struct Output {
     buffer: Mutex<Buffer>,
@@ -847,8 +1011,8 @@ impl Processes {
         };
         let status = if end.is_some() {
             format!("\n✅ Process {id} has finished execution")
-        } else if state == "waiting_for_input" {
-            format!("\n🔄 Process {id} is waiting for input.")
+        } else if let Some(prompt) = b.prompt_kind(None) {
+            format!("\n🔄 {}", waiting_message(id, prompt))
         } else {
             "\n⏳ Process is running. Use read_process_output to get more output.".into()
         };
@@ -925,8 +1089,8 @@ impl Processes {
                 ending(end.status),
                 end.at.saturating_duration_since(s.started).as_secs_f64()
             )
-        } else if b.prompt(None) {
-            text += &format!("\n🔄 Process {id} is waiting for input.")
+        } else if let Some(prompt) = b.prompt_kind(None) {
+            text += &format!("\n🔄 {}", waiting_message(id, prompt))
         }
         text += &timing(begin, verbose);
         Ok(ok(text))
@@ -940,7 +1104,10 @@ impl Processes {
         let timeout = integer(a, "timeout_ms", 8000, u64::MAX)?;
         let verbose = boolean(a, "verbose_timing", false)?;
         let _io = s.interaction.lock().unwrap();
-        let snap = s.output.buffer.lock().unwrap().snapshot();
+        let (snap, read_at_prompt) = {
+            let b = s.output.buffer.lock().unwrap();
+            (b.snapshot(), b.prompt(None))
+        };
         s.send(input)?;
         if !wait {
             return Ok(response(
@@ -954,14 +1121,18 @@ impl Processes {
         let (end, capped) = s.wait(timeout, |b| b.prompt(Some(snap)))?;
         let b = s.output.buffer.lock().unwrap();
         let (raw, clipped) = b.since(snap);
-        // No guessing at arbitrary echo removal: pipe programs may legitimately
-        // print the exact input as their answer. Preserve all actual output.
-        let (shown, total, shown_lines, short) =
-            limit_text(raw.trim_end_matches('\n'), limit as usize);
-        let prompt = b.prompt(Some(snap));
+        // When the snapshot was clipped, its first line may be partial;
+        // don't infer an echo without the original leading bytes.
+        let cleaned = if clipped {
+            raw.trim_end_matches('\n').to_owned()
+        } else {
+            clean_process_output(&raw, input, read_at_prompt)
+        };
+        let (shown, total, shown_lines, short) = limit_text(&cleaned, limit as usize);
+        let prompt = b.prompt_kind(Some(snap));
         let state = if end.is_some() {
             "finished"
-        } else if prompt {
+        } else if prompt.is_some() {
             "waiting_for_input"
         } else if capped {
             "running"
@@ -973,15 +1144,15 @@ impl Processes {
         } else {
             format!("✅ Input executed in process {id}:\n\n📤 Output:\n{shown}")
         };
-        let sep = if shown.trim().is_empty() && (end.is_some() || prompt) {
+        let sep = if shown.trim().is_empty() && (end.is_some() || prompt.is_some()) {
             "\n"
         } else {
             "\n\n\n"
         };
         if end.is_some() {
             text += &format!("{sep}✅ Process {id} has finished execution")
-        } else if prompt {
-            text += &format!("{sep}🔄 Process {id} is waiting for input")
+        } else if let Some(prompt) = prompt {
+            text += &format!("{sep}🔄 {}", waiting_message(id, prompt))
         } else if capped {
             text += &format!("{sep}⏱️ Response may be incomplete (wait ceiling reached)")
         } else {
@@ -1137,6 +1308,44 @@ impl Drop for Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frozen_original_prompt_cleanup_and_state() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/upstream_process_prompt_cleanup.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            fixture["upstream"],
+            "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4"
+        );
+        let rows = fixture["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 35);
+        for row in rows {
+            let output = row["output"].as_str().unwrap();
+            let input = row["input"].as_str().unwrap();
+            let read_at_prompt = row["readAtPrompt"].as_bool().unwrap();
+            assert_eq!(
+                clean_process_output(output, input, read_at_prompt),
+                row["cleaned"],
+                "cleanup {}",
+                row["id"]
+            );
+            let mut b = Buffer::default();
+            b.append(0, output);
+            assert_eq!(
+                b.prompt(None),
+                row["waiting"].as_bool().unwrap(),
+                "waiting state {}",
+                row["id"]
+            );
+            assert_eq!(
+                json!(b.prompt_kind(None)),
+                row["prompt"],
+                "prompt {}",
+                row["id"]
+            );
+        }
+    }
     #[test]
     fn cursor_keeps_open_line_and_tail_does_not_consume() {
         let mut b = Buffer::default();
