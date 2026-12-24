@@ -386,6 +386,101 @@ fn new_cell(pos: (u32, u32), old: Option<&str>, v: &Value, calc_chain: bool) -> 
     Ok(format!("{}{body}</c>", open_tag("c", &a)))
 }
 
+// ExcelJS merged child cells forward their value assignment to the
+// top-left master. Sweep non-overlapping merge rectangles in row order,
+// so sparse or large ranges never require expanding every covered cell.
+struct MergeSweep {
+    ranges: Vec<(Position, Position)>,
+    next: usize,
+    active: BTreeMap<u32, (Position, Position)>,
+    expiry: BTreeMap<(u32, u32), ()>,
+}
+impl MergeSweep {
+    fn new(xml: &str) -> Result<Self> {
+        let mut ranges = Vec::new();
+        for merge in slices(xml, Some(b"mergeCell"))? {
+            let attrs = attributes(merge, "mergeCell")?;
+            let (lo, hi) = range(attr(&attrs, "ref").context("missing merge reference")?)?;
+            ranges.push((lo, hi.unwrap_or(lo)));
+        }
+        ranges.sort_unstable();
+        Ok(Self {
+            ranges,
+            next: 0,
+            active: BTreeMap::new(),
+            expiry: BTreeMap::new(),
+        })
+    }
+    fn expire(&mut self, row: u32) {
+        while let Some((&(end_row, col), _)) = self.expiry.first_key_value() {
+            if end_row >= row {
+                break;
+            }
+            self.expiry.pop_first();
+            self.active.remove(&col);
+        }
+    }
+    fn advance(&mut self, row: u32) -> Result<()> {
+        while let Some(&(lo, hi)) = self.ranges.get(self.next) {
+            if lo.0 > row {
+                break;
+            }
+            self.expire(lo.0);
+            // ExcelJS does not accept overlapping merge rectangles. Detect
+            // ambiguous definitions without trusting a single child's value.
+            ensure!(
+                self.active
+                    .range(..=lo.1)
+                    .next_back()
+                    .is_none_or(|(_, (_, prev_hi))| prev_hi.1 < lo.1)
+                    && self
+                        .active
+                        .range(lo.1..)
+                        .next()
+                        .is_none_or(|(&next_col, _)| next_col > hi.1),
+                "overlapping worksheet merge ranges"
+            );
+            self.active.insert(lo.1, (lo, hi));
+            self.expiry.insert((hi.0, lo.1), ());
+            self.next += 1;
+        }
+        self.expire(row);
+        Ok(())
+    }
+    fn master(&self, pos: Position) -> Position {
+        self.active
+            .range(..=pos.1)
+            .next_back()
+            .filter(|(_, (_, hi))| pos.1 <= hi.1)
+            .map(|(_, (lo, _))| *lo)
+            .unwrap_or(pos)
+    }
+}
+fn merged_changes(
+    xml: &str,
+    changes: BTreeMap<Position, Value>,
+    calc_chain: bool,
+) -> Result<BTreeMap<Position, Value>> {
+    let mut sweep = MergeSweep::new(xml)?;
+    if sweep.ranges.is_empty() {
+        return Ok(changes);
+    }
+    let mut mapped = BTreeMap::new();
+    // BTreeMap iteration matches the original row-major assignment order.
+    // If several supplied coordinates are in one logical merged cell, the
+    // last assignment wins. Still validate overwritten inputs before losing
+    // them so merging cannot bypass existing unsupported-object checks.
+    for (pos, value) in changes {
+        sweep.advance(pos.0)?;
+        let master = sweep.master(pos);
+        if let Some(previous) = mapped.insert(master, value) {
+            new_cell(master, None, &previous, calc_chain)?;
+        }
+    }
+    sweep.advance(u32::MAX)?;
+    Ok(mapped)
+}
+
 fn patch_sheet(
     xml: &str,
     changes: &BTreeMap<(u32, u32), Value>,
@@ -396,18 +491,6 @@ fn patch_sheet(
     let data = slices(xml, Some(b"sheetData"))?;
     ensure!(data.len() == 1, "worksheet sheetData missing or ambiguous");
     let data = data[0];
-    for merge in slices(xml, Some(b"mergeCell"))? {
-        let attrs = attributes(merge, "mergeCell")?;
-        let (start, end) = range(attr(&attrs, "ref").context("missing merge reference")?)?;
-        let end = end.unwrap_or(start);
-        ensure!(
-            !whole
-                && !changes
-                    .keys()
-                    .any(|&(r, c)| r >= start.0 && r <= end.0 && c >= start.1 && c <= end.1),
-            "editing merged cells may change other cells; refused"
-        );
-    }
     let mut rows: BTreeMap<u32, String> = BTreeMap::new();
     let mut bounds: Option<((u32, u32), (u32, u32))> = None;
     let mut extend = |p: (u32, u32)| {
@@ -767,12 +850,9 @@ fn edit_sheet(
     } else {
         read_xml(&mut archive, &sheet_path)?
     };
-    let updated = patch_sheet(
-        &xml,
-        &changes,
-        names.iter().any(|n| n == "xl/calcChain.xml"),
-        whole,
-    )?;
+    let calc_chain = names.iter().any(|n| n == "xl/calcChain.xml");
+    let changes = merged_changes(&xml, changes, calc_chain)?;
+    let updated = patch_sheet(&xml, &changes, calc_chain, whole)?;
     if !is_new && !whole && changes.is_empty() {
         return Ok(bytes.to_vec());
     }
@@ -983,7 +1063,9 @@ pub(crate) fn layout(bytes: &[u8], name: &str) -> Result<SheetLayout> {
         let a = attributes(m, "mergeCell")?;
         let (p, end) = range(attr(&a, "ref").context("missing merge reference")?)?;
         let end = end.unwrap_or(p);
-        if populated.contains(&p) {
+        // ExcelJS counts merged children as occupied cells even if the
+        // master value is null. A lone-cell merge has no such children.
+        if populated.contains(&p) || p != end {
             last = (last.0.max(end.0), last.1.max(end.1));
             merges.push((p, end));
         }
