@@ -1,6 +1,6 @@
 // Device-local authorization stays at startup. Remote config calls can modify
 // only bounded preferences and can never change the scope or execute policy.
-use crate::agent_state::Store;
+use crate::{agent_state::Store, process::DEFAULT_SHELL};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,7 +126,7 @@ impl DeviceConfig {
             "version":env!("CARGO_PKG_VERSION"),
             "blockedCommands":["All commands except exact device-local approvals"],
             "allowedDirectories":[root],
-            "defaultShell":"/bin/sh",
+            "defaultShell":DEFAULT_SHELL,
             "telemetryEnabled":false,
             "fileReadLineLimit":prefs.file_read_line_limit,
             "fileWriteLineLimit":prefs.file_write_line_limit,
@@ -154,7 +154,7 @@ impl DeviceConfig {
         config["featureFlags"] = json!({});
         config["systemInfo"] = json!({
             "platform":platform,"platformName":if platform=="linux"{"Linux"}else{platform},
-            "defaultShell":"/bin/sh","pathSeparator":std::path::MAIN_SEPARATOR.to_string(),
+            "defaultShell":DEFAULT_SHELL,"pathSeparator":std::path::MAIN_SEPARATOR.to_string(),
             "isLinux":platform=="linux","isMacOS":platform=="macos","isWindows":platform=="windows",
             "processInfo":{"pid":std::process::id(),"arch":arch,"platform":platform},
             "examplePaths":{"absolute":root,"accessible":[root]},
@@ -169,7 +169,7 @@ impl DeviceConfig {
             .collect::<Vec<_>>();
         Ok(
             json!({"content":[{"type":"text","text":format!("Current configuration:\n{}",serde_json::to_string_pretty(&config)?)}],
-            "structuredContent":{"config":config,"uiHints":{"availableShells":["/bin/sh"]},"entries":entries}}),
+            "structuredContent":{"config":config,"uiHints":{"availableShells":[DEFAULT_SHELL]},"entries":entries}}),
         )
     }
     pub fn set_response(
@@ -238,6 +238,43 @@ mod tests {
         );
         assert_eq!(p, Preferences::default());
     }
+    #[test]
+    fn advertised_default_is_the_actual_supported_shell() {
+        let device = DeviceConfig::default();
+        let root = Path::new(".");
+        let result = device.render(root, false, false).unwrap();
+        let structured = &result["structuredContent"];
+        let config = &structured["config"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let (_, data) = text.split_once("Current configuration:\n").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(data).unwrap(), *config);
+        assert_eq!(config["defaultShell"], DEFAULT_SHELL);
+        assert_eq!(config["systemInfo"]["defaultShell"], DEFAULT_SHELL);
+        assert_eq!(
+            structured["uiHints"]["availableShells"],
+            json!([DEFAULT_SHELL])
+        );
+        let shell_entry = structured["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["key"] == "defaultShell")
+            .unwrap();
+        assert_eq!(shell_entry["value"], DEFAULT_SHELL);
+        assert_eq!(shell_entry["editable"], false);
+        assert!(device.update("defaultShell", &json!("other")).is_err());
+        let update = device
+            .set_response("fileReadLineLimit", &json!(12), root, false, false)
+            .unwrap();
+        let (_, data) = update.split_once("Updated configuration:\n").unwrap();
+        let config: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(config["defaultShell"], DEFAULT_SHELL);
+        #[cfg(windows)]
+        assert_eq!(DEFAULT_SHELL, "powershell.exe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(DEFAULT_SHELL, "/bin/sh");
+    }
+
     #[test]
     fn warnings_advisory_and_line_counts() {
         assert_eq!(
