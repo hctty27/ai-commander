@@ -468,6 +468,17 @@ impl WindowsTextOrigin {
         Ok(String::from_utf8(read_bytes(&self.file, limit)?)?)
     }
 
+    // Structured documents use the same stable source handle and exact ACL
+    // publication protocol as ordinary text, without UTF-8 decoding or
+    // opening the path a second time for their bounded parser.
+    pub(crate) fn bytes(&self, limit: usize) -> anyhow::Result<Vec<u8>> {
+        Ok(read_bytes(&self.file, limit)?)
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        (u64::from(self.record.facts.1) << 32) | u64::from(self.record.facts.2)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.record.facts.1 == 0 && self.record.facts.2 == 0
     }
