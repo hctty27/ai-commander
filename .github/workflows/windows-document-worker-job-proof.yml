@@ -1,0 +1,26 @@
+name: Windows native document resource Job prerequisite
+on:
+  push:
+    branches:
+      - test/windows-document-worker-job-20261224
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - run: cargo +1.91.1 fmt --all
+      - name: Real Windows native Job, actual synthetic PDF and DOCX parsers, bounded transfer
+        run: |
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib process::windows::document_worker_proof::native_document_worker_job_proof -- --nocapture

@@ -89,7 +89,7 @@ impl Io {
         op.begin(true)?;
         Ok(op)
     }
-    fn read(pipe: SharedPipe) -> Result<Self> {
+    pub(super) fn read(pipe: SharedPipe) -> Result<Self> {
         let mut op = Self::new(pipe, vec![0; CHUNK])?;
         op.begin(false)?;
         Ok(op)
@@ -123,7 +123,7 @@ impl Io {
         } // completion raced cancel
         Err(e.into())
     }
-    fn data(&self, n: usize) -> &[u8] {
+    pub(super) fn data(&self, n: usize) -> &[u8] {
         let r = self.0.as_ref().unwrap();
         assert!(!r.pending && n <= r.bytes.len());
         &r.bytes[..n]

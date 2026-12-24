@@ -111,7 +111,7 @@ fn limits() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, windows)))]
 fn execute(request: Request) -> Result<Value> {
     match request {
         Request::ExcelMetadata { bytes } => {
@@ -644,4 +644,31 @@ pub fn modify(
         "invalid PDF worker output signature"
     );
     Ok(bytes)
+}
+
+// Test-only: the native Job primitive exercises the actual document parser
+// and exact bounded request/response format. The Windows product entry/run
+// remain unsupported until equivalent isolation is reviewed and verified.
+#[cfg(all(test, windows))]
+pub(crate) fn native_job_fixture_document() -> Result<()> {
+    let mut input = Vec::new();
+    std::io::stdin().lock().take((MAX_INPUT + 1) as u64).read_to_end(&mut input)?;
+    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
+    let response = match serde_json::from_slice::<Request>(&input)
+        .context("invalid PDF worker request")
+        .and_then(execute)
+    {
+        Ok(result) => Response::Ok { result },
+        Err(e) => Response::Error { message: format!("{e:#}").chars().take(1024).collect() },
+    };
+    let encoded = serde_json::to_vec(&response)?;
+    ensure!(encoded.len() <= MAX_OUTPUT, "PDF worker output limit");
+    // The Rust test harness adds its own stdout framing. The JSON bytes
+    // themselves are the existing worker response; this marker is test-only.
+    let mut out = std::io::stdout().lock();
+    out.write_all(b"AIC_DOCUMENT_RESULT:")?;
+    out.write_all(&encoded)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
 }
