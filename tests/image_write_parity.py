@@ -176,6 +176,35 @@ gif_extra_compressed=one_gif(b"\x4c\x01\xff")
 gif_bad_index=one_gif(b"\x54\x01")
 gif_rewrite=gif_header+b"\x21\xfe\x01x\x00"+gif_frame+b"\x3b"
 animated=decode(fixture["animated"])
+def wp_chunk(kind,data,padding=b"\0"):
+    return kind+struct.pack("<I",len(data))+data+(padding if len(data)%2 else b"")
+def u24(val):return val.to_bytes(3,"little")
+def wp_frame(chunks,w=2,h=2,x=0,y=0,duration=50,flags=0):
+    return wp_chunk(b"ANMF",u24(x//2)+u24(y//2)+u24(w-1)+u24(h-1)+u24(duration)+bytes([flags])+chunks)
+def wp_animation(frames,w=2,h=2,alpha=False,tail=b""):
+    vp8x=bytes([0x12 if alpha else 2])+b"\0"*3+u24(w-1)+u24(h-1)
+    payload=b"WEBP"+wp_chunk(b"VP8X",vp8x)+wp_chunk(b"ANIM",b"\0"*6)+b"".join(frames)+tail
+    return b"RIFF"+struct.pack("<I",len(payload))+payload
+vp8l=webp[12:]
+vp8=lossy[12:]
+assert vp8l[:4]==b"VP8L" and vp8[:4]==b"VP8 "
+vp8l_payload=vp8l[8:8+struct.unpack("<I",vp8l[4:8])[0]]
+wp_static_frame=wp_frame(vp8l)
+wp_lossy=wp_animation([wp_frame(vp8,flags=1),wp_frame(vp8,duration=70,flags=2)])
+raw_alpha=wp_chunk(b"ALPH",b"\0\0\x80\xff\x40")
+compressed_alpha=wp_chunk(b"ALPH",b"\1"+vp8l_payload[5:])
+wp_alpha=wp_animation([wp_frame(raw_alpha+vp8),wp_frame(compressed_alpha+vp8,duration=60,flags=2)],alpha=True)
+wp_crop=wp_animation([wp_frame(vp8l,flags=1),wp_frame(vp8,x=2,y=2,flags=2)],w=4,h=4)
+wp_bad_second=wp_animation([wp_static_frame,wp_frame(wp_chunk(b"VP8L",vp8l_payload[:5]+b"\xff\xff"))])
+wp_bad_alpha_dims=wp_animation([wp_frame(raw_alpha+vp8),wp_frame(wp_chunk(b"ALPH",b"\0\xff\xff")+vp8,w=1,h=2)],alpha=True)
+wp_bad_alpha_order=wp_animation([wp_frame(raw_alpha+vp8),wp_frame(raw_alpha+vp8l)],alpha=True)
+wp_bad_alpha_padding=wp_animation([wp_frame(wp_chunk(b"ALPH",b"\0\0\x80\xff\x40",padding=b"\x01")+vp8)],alpha=True)
+wp_frame_trailing=wp_animation([wp_static_frame,wp_frame(vp8l+wp_chunk(b"JUNK",b""))])
+wp_top_trailing=wp_animation([wp_static_frame],tail=wp_chunk(b"JUNK",b""))
+wp_frame_bounds=wp_animation([wp_static_frame,wp_frame(vp8l,x=2)])
+wp_frame_cap=wp_animation([wp_static_frame]*33)
+wp_pixel_cap=wp_animation([wp_static_frame]*5,w=2000,h=1000)
+wp_dim_cap=wp_animation([wp_static_frame],w=5000,h=2)
 cases={
     "create.png":(png,None),"create.jpg":(jpeg,None),"create.jpeg":(progressive,None),
     "create.webp":(webp,None),"lossy.webp":(lossy,None),
@@ -187,6 +216,12 @@ cases={
     "trailing.jpg":(jpeg+b"trailer\xff\xd9","rewrite"),
     "dimension.png":(oversized_png(5000,1),"rewrite"),"pixels.png":(oversized_png(2000,2000),"rewrite"),
     "animated.webp":(animated,"rewrite"),
+    "animated-lossy.webp":(wp_lossy,None),"animated-alpha.webp":(wp_alpha,None),"animated-crop.webp":(wp_crop,None),
+    "animated-bad-second.webp":(wp_bad_second,"rewrite"),"animated-alpha-dims.webp":(wp_bad_alpha_dims,"rewrite"),
+    "animated-alpha-order.webp":(wp_bad_alpha_order,"rewrite"),"animated-alpha-padding.webp":(wp_bad_alpha_padding,"rewrite"),
+    "animated-frame-trailing.webp":(wp_frame_trailing,"rewrite"),"animated-top-trailing.webp":(wp_top_trailing,"rewrite"),
+    "animated-bounds.webp":(wp_frame_bounds,"rewrite"),"animated-frames.webp":(wp_frame_cap,"rewrite"),
+    "animated-pixels.webp":(wp_pixel_cap,"rewrite"),"animated-dimension.webp":(wp_dim_cap,"rewrite"),
     "create.gif":(gif,None),"rewrite.gif":(gif_rewrite,"rewrite"),
     "animated.gif":(gif_animated,None),"cropped.gif":(gif_cropped,None),"padded.gif":(gif_padded,None),
     "no-eoi.gif":(gif_no_eoi,"rewrite"),"extra-pixel.gif":(gif_extra_pixel,"rewrite"),
@@ -209,13 +244,14 @@ cases={
     "wrong-existing.bmp":(bmp,"rewrite"),
     "wrong-existing.png":(png,"rewrite"),
 }
-success={"create.png","create.jpg","create.jpeg","create.webp","lossy.webp","rewrite.png","rewrite.jpg","rewrite.webp","empty.png","create.bmp","rewrite.bmp","top-down.bmp","indexed.bmp","32-bit.bmp","create.gif","rewrite.gif","animated.gif","cropped.gif","padded.gif"}
+success={"create.png","create.jpg","create.jpeg","create.webp","lossy.webp","rewrite.png","rewrite.jpg","rewrite.webp","empty.png","create.bmp","rewrite.bmp","top-down.bmp","indexed.bmp","32-bit.bmp","create.gif","rewrite.gif","animated.gif","cropped.gif","padded.gif","animated.webp","animated-lossy.webp","animated-alpha.webp","animated-crop.webp"}
 initial={
     "rewrite.png":tiny_png(),"rewrite.jpg":oldjpeg,"rewrite.webp":lossy,
     "empty.png":b"","keep.png":tiny_png(),"append.jpg":oldjpeg,
     "bad.png":tiny_png(),"bad.jpg":oldjpeg,"bad.webp":lossy,"wrong.png":tiny_png(),
     "trailing.png":tiny_png(),"trailing.jpg":oldjpeg,"dimension.png":tiny_png(),"pixels.png":tiny_png(),
     "animated.webp":lossy,
+    **{name:lossy for name in ("animated-bad-second.webp","animated-alpha-dims.webp","animated-alpha-order.webp","animated-alpha-padding.webp","animated-frame-trailing.webp","animated-top-trailing.webp","animated-bounds.webp","animated-frames.webp","animated-pixels.webp","animated-dimension.webp")},
     **{name:gif for name in ("rewrite.gif","keep.gif","append.gif","truncated.gif","trailing.gif","bad-second.gif","no-eoi.gif","extra-pixel.gif","extra-compressed.gif","bad-index.gif","frames.gif","pixels.gif","dimension.gif","bounds.gif","wrong.gif")},
     "wrong-existing.gif":b"not a GIF sentinel",
     **{name:bmp for name in ("rewrite.bmp","keep.bmp","append.bmp","short.bmp","trailing.bmp","size.bmp","offset.bmp","dimension.bmp","wrong.bmp","compressed.bmp","palette.bmp")},
@@ -280,12 +316,12 @@ with tempfile.TemporaryDirectory(prefix="aic-image-write-") as td:
             else:
                 assert response.get("isError") is True,(name,response)
                 check(("baseline unsupported " if mode=="baseline" and name in success else "refusal preserves bytes ")+name,snapshot(root,name)==initial.get(name))
-                if mode=="candidate" and name in ("dimension.png","pixels.png","dimension.bmp","dimension.gif"):
+                if mode=="candidate" and name in ("dimension.png","pixels.png","dimension.bmp","dimension.gif","animated-dimension.webp","animated-alpha-dims.webp"):
                     check("explicit dimension bound "+name,"dimension" in response["content"][0]["text"])
                 if mode=="candidate" and name in ("frames.gif","pixels.gif"):
                     check("explicit GIF animation bound "+name,"cumulative pixel limit" in response["content"][0]["text"])
-                if mode=="candidate" and name=="animated.webp":
-                    check("explicit animation refusal","animated WebP" in response["content"][0]["text"])
+                if mode=="candidate" and name in ("animated-frames.webp","animated-pixels.webp"):
+                    check("explicit WebP animation bound "+name,"cumulative pixel limit" in response["content"][0]["text"])
         if mode=="candidate":
             for name,content in [("invalid-b64.png","not valid base64!"),("over.png",encode(b"x"*700001)),("overencoded.png",encode(b"x"*700004))]:
                 response=write(root/name,content,"rewrite")
