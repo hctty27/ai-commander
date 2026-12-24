@@ -291,6 +291,14 @@ pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result
     }
     f.seek(SeekFrom::Start(start))?;
     let mut buf = vec![];
+    // This is only a capacity hint from the same opened-file snapshot, not
+    // a read length or authorization decision. Avoid repeated large buffer
+    // growth when the expected scan is substantial. A failed reservation
+    // leaves the ordinary fallible read_to_end growth path unchanged.
+    let expected = size.saturating_sub(start).min(META_SCAN) as usize;
+    if expected >= 1024 * 1024 {
+        let _ = buf.try_reserve_exact(expected);
+    }
     (&mut f).take(META_SCAN).read_to_end(&mut buf)?;
     ensure!(
         f.metadata()?.len() == size,
