@@ -658,6 +658,119 @@ fn output_wait_interval(readers: usize, eof_at: &mut Option<Instant>, now: Insta
     }
     Duration::from_millis(25)
 }
+// A read-only, bounded /proc optimization for the original one-second TERM
+// grace. It never selects signal targets: the existing reserved group ID
+// remains the only target. Unknown process metadata waits the full grace.
+fn proc_group_state(stat: &[u8]) -> Option<(u32, bool)> {
+    // comm may contain spaces, right parentheses or invalid UTF-8. Everything
+    // after its last ')' is the ASCII stat fields (state, ppid, pgrp, ...).
+    let end = stat.iter().rposition(|b| *b == b')')?;
+    let tail = std::str::from_utf8(&stat[end + 1..]).ok()?;
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next()?;
+    if state.len() != 1 {
+        return None;
+    }
+    fields.next()?; // ppid
+    let group = fields.next()?.parse::<u32>().ok()?;
+    Some((group, !matches!(state, "Z" | "X" | "x")))
+}
+fn procfs_scan_available() -> bool {
+    // hidepid=2 can omit other-owner entries without giving a read error.
+    // On such a mount absence isn't evidence that the group is finished.
+    const MOUNTINFO_LIMIT: u64 = 256 * 1024;
+    let mut mountinfo = String::new();
+    if std::fs::File::open("/proc/self/mountinfo")
+        .and_then(|f| f.take(MOUNTINFO_LIMIT + 1).read_to_string(&mut mountinfo))
+        .is_err()
+        || mountinfo.len() as u64 > MOUNTINFO_LIMIT
+    {
+        return false;
+    }
+    procfs_mountinfo_visible(&mountinfo)
+}
+fn procfs_mountinfo_visible(mountinfo: &str) -> bool {
+    let mut seen = false;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let columns: Vec<_> = left.split_ascii_whitespace().collect();
+        if columns.get(4) != Some(&"/proc") {
+            continue;
+        }
+        let mut after = right.split_ascii_whitespace();
+        if after.next() != Some("proc") {
+            return false;
+        }
+        seen = true;
+        after.next(); // mount source
+        let Some(super_options) = after.next() else {
+            return false;
+        };
+        let Some(mount_options) = columns.get(5) else {
+            return false;
+        };
+        if mount_options
+            .split(',')
+            .chain(super_options.split(','))
+            .any(|v| {
+                v.strip_prefix("hidepid=")
+                    .is_some_and(|value| !matches!(value, "0" | "off"))
+            })
+        {
+            return false;
+        }
+    }
+    seen
+}
+fn owned_group_live(group: u32) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    // No unbounded procfs sweep on a busy device. A failed or incomplete
+    // snapshot cannot justify shortening the grace period.
+    let deadline = Instant::now() + Duration::from_millis(25);
+    let mut saw_leader = false;
+    let mut uncertain = false;
+    for entry in entries {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        // The kernel stat fields are small. No cmdline, environment, file
+        // content or unrelated process details are retained or exposed.
+        let mut data = Vec::new();
+        match std::fs::File::open(entry.path().join("stat"))
+            .and_then(|f| f.take(4097).read_to_end(&mut data))
+        {
+            Ok(_) if data.len() <= 4096 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {
+                uncertain = true;
+                continue;
+            }
+        }
+        let Some((pgrp, live)) = proc_group_state(&data) else {
+            uncertain = true;
+            continue;
+        };
+        if pgrp != group {
+            continue;
+        }
+        if pid == group {
+            saw_leader = true;
+        }
+        if live {
+            return Some(true);
+        }
+    }
+    // The root Child is held unreaped by the caller. Without observing that
+    // leader in this procfs namespace, the group membership is not known.
+    (!uncertain && saw_leader).then_some(false)
+}
 impl Session {
     fn refresh(&self) -> Result<Option<End>> {
         let mut c = self.child.lock().unwrap();
@@ -700,29 +813,43 @@ impl Session {
             return Ok(false);
         }
         {
+            // Keep the Child reserved and prevent the background reaper from
+            // observing / reaping an exiting root during an explicit TERM
+            // grace. Its existing unexpected-exit cleanup is intentionally
+            // immediate, but explicit force_terminate must give children a
+            // chance to complete legitimate TERM handlers as in the original.
             let c = self.child.lock().unwrap();
-            if c.end.is_none() {
-                let sig = if grace { libc::SIGTERM } else { libc::SIGKILL };
-                let rc = unsafe { libc::kill(-(self.pid as i32), sig) };
-                if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                    return Err(std::io::Error::last_os_error().into());
+            if c.end.is_some() {
+                return Ok(false);
+            }
+            if grace {
+                let rc = unsafe { libc::kill(-(self.pid as i32), libc::SIGTERM) };
+                if rc < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(error.into());
+                    }
+                }
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let scan_available = procfs_scan_available();
+                while Instant::now() < deadline {
+                    if scan_available && owned_group_live(self.pid) == Some(false) {
+                        break;
+                    }
+                    thread::sleep(
+                        Duration::from_millis(10)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
             }
-        }
-        let deadline = Instant::now() + Duration::from_millis(if grace { 250 } else { 0 });
-        while Instant::now() < deadline {
-            if self.refresh()?.is_some() {
-                self.output.drain_wait();
-                return Ok(true);
-            }
-            thread::sleep(Duration::from_millis(5))
-        }
-        {
-            let c = self.child.lock().unwrap();
-            if c.end.is_none() {
-                let rc = unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
-                if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                    return Err(std::io::Error::last_os_error().into());
+            // Final signal while the original Child still reserves the
+            // group identity, even if the root exited during grace. No new
+            // individual PID or escaped-group termination authority.
+            let rc = unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
+            if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error.into());
                 }
             }
         }
@@ -1308,6 +1435,30 @@ impl Drop for Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn procfs_scan_requires_visible_process_mount() {
+        let visible = "10 9 0:1 / /proc rw - proc proc rw,hidepid=0";
+        let hidden = "11 10 0:2 / /proc rw - proc proc rw,hidepid=2";
+        let not_proc = "10 9 0:1 / /proc rw - tmpfs tmpfs rw";
+        assert!(procfs_mountinfo_visible(visible));
+        assert!(!procfs_mountinfo_visible(hidden));
+        assert!(!procfs_mountinfo_visible(&format!("{visible}\n{hidden}")));
+        assert!(!procfs_mountinfo_visible(not_proc));
+        assert!(!procfs_mountinfo_visible(""));
+    }
+    #[test]
+    fn proc_stat_group_reader_handles_process_names_and_zombies() {
+        assert_eq!(
+            proc_group_state(b"12 (ordinary) S 1 12 12 0"),
+            Some((12, true))
+        );
+        assert_eq!(
+            proc_group_state(b"12 (has ) spaces \xff) Z 1 12 12 0"),
+            Some((12, false))
+        );
+        assert_eq!(proc_group_state(b"12 (name) X 1 4 12 0"), Some((4, false)));
+        assert_eq!(proc_group_state(b"12 (name) R 1"), None);
+    }
     #[test]
     fn frozen_original_prompt_cleanup_and_state() {
         let fixture: Value = serde_json::from_str(include_str!(
