@@ -26,6 +26,7 @@ fn main() -> Result<()> {
             matches!(
                 name,
                 "read_file"
+                    | "list_directory"
                     | "start_search"
                     | "get_more_search_results"
                     | "stop_search"

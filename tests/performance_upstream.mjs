@@ -23,6 +23,7 @@ if (mode === 'handlers') {
   const p = await get('tools/improved-process-tools.js');
   const handlers = {
     read_file: f.handleReadFile,
+    list_directory: f.handleListDirectory,
     start_search: s.handleStartSearch,
     get_more_search_results: s.handleGetMoreSearchResults,
     stop_search: s.handleStopSearch,
@@ -42,7 +43,7 @@ emit({ready:true});
 try {
   for await (const line of readline.createInterface({input:process.stdin,crlfDelay:Infinity})) {
     const {name,args} = JSON.parse(line);
-    if (!['read_file','start_search','get_more_search_results','stop_search','start_process','read_process_output'].includes(name)) throw Error('Unsupported benchmark tool');
+    if (!['read_file','list_directory','start_search','get_more_search_results','stop_search','start_process','read_process_output'].includes(name)) throw Error('Unsupported benchmark tool');
     const t = performance.now();
     const result = await invoke(name,args);
     emit({result,service_ns:Math.round((performance.now()-t)*1e6)});
