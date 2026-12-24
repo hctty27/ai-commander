@@ -1,0 +1,29 @@
+{
+  "parts": {
+    "word/document.xml": "﻿<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>中文</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">﻿</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t xml:space=\"preserve\">﻿trim me﻿</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t xml:space=\"preserve\">keep me</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>",
+    "word/header2.xml": "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p><w:r><w:t xml:space=\"preserve\">﻿</w:t></w:r></w:p></w:hdr>",
+    "word/footer4.xml": "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p></w:ftr>",
+    "word/styles.xml": "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>",
+    "word/media/fixture.bin": "synthetic untouched"
+  },
+  "raw": "[DOCX XML: lines 1-38 of 39 (0 remaining)]\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n  <w:body>\n    <w:p>\n      <w:r>\n        <w:t>中文</w:t>\n      </w:r>\n    </w:p>\n    <w:p>\n      <w:r>\n        <w:t xml:space=\"preserve\">﻿</w:t>\n      </w:r>\n    </w:p>\n    <w:p>\n      <w:r>\n        <w:t xml:space=\"preserve\"></w:t>\n      </w:r>\n    </w:p>\n    <w:tbl>\n      <w:tr>\n        <w:tc>\n          <w:p>\n            <w:r>\n              <w:t xml:space=\"preserve\">﻿trim me﻿</w:t>\n            </w:r>\n          </w:p>\n        </w:tc>\n        <w:tc>\n          <w:p>\n            <w:r>\n              <w:t xml:space=\"preserve\">keep me</w:t>\n            </w:r>\n          </w:p>\n        </w:tc>\n      </w:tr>\n    </w:tbl>\n    <w:sectPr/>\n  </w:body>\n</w:document>",
+  "outline": "DOCX Outline: 5 body children, 3 paragraphs, 1 tables, 0 images\nEdit with: edit_block(file, old_string=\"<w:t>old text</w:t>\", new_string=\"<w:t>new text</w:t>\")\nRaw XML: use read_file with offset=1 to see pretty-printed XML for advanced edits.\n──────────────────────────────────────────────────────────────────────\n[0] w:p\n  <w:t>中文</w:t>\n[1] w:p (empty)\n[2] w:p\n  <w:t xml:space=\"preserve\"></w:t>\n[3] w:tbl (1 rows)\n  row0: [trim me | keep me]\n[4] w:sectPr (section properties)\n\nHeaders/Footers:\nheader2.xml: (no text content)\nfooter4.xml: \"\"\n\nRaw XML: 39 lines, 0.5KB.\nFor bulk changes (translation, mass find/replace): use start_process with a Python script using zipfile to edit <w:t> elements.",
+  "metadata": {
+    "isDocx": true,
+    "paragraphCount": 5,
+    "tableCount": 1,
+    "imageCount": 0,
+    "wordCount": 6
+  },
+  "old": "<w:r>\n        <w:t>中文</w:t>",
+  "replacement": "<w:r>\n        <w:t>修改\ntail</w:t>",
+  "afterParts": {
+    "word/document.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>修改tail</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\">﻿</w:t></w:r></w:p><w:p><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t xml:space=\"preserve\">﻿trim me﻿</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t xml:space=\"preserve\">keep me</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>",
+    "word/header2.xml": "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p><w:r><w:t xml:space=\"preserve\">﻿</w:t></w:r></w:p></w:hdr>",
+    "word/footer4.xml": "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p></w:ftr>",
+    "word/styles.xml": "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>",
+    "word/media/fixture.bin": "synthetic untouched"
+  },
+  "afterOutline": "DOCX Outline: 5 body children, 3 paragraphs, 1 tables, 0 images\nEdit with: edit_block(file, old_string=\"<w:t>old text</w:t>\", new_string=\"<w:t>new text</w:t>\")\nRaw XML: use read_file with offset=1 to see pretty-printed XML for advanced edits.\n──────────────────────────────────────────────────────────────────────\n[0] w:p\n  <w:t>修改tail</w:t>\n[1] w:p (empty)\n[2] w:p\n  <w:t xml:space=\"preserve\"></w:t>\n[3] w:tbl (1 rows)\n  row0: [trim me | keep me]\n[4] w:sectPr (section properties)\n\nHeaders/Footers:\nheader2.xml: (no text content)\nfooter4.xml: \"\"\n\nRaw XML: 39 lines, 0.5KB.\nFor bulk changes (translation, mass find/replace): use start_process with a Python script using zipfile to edit <w:t> elements.",
+  "noBomOutline": "DOCX Outline: 5 body children, 3 paragraphs, 1 tables, 0 images\nEdit with: edit_block(file, old_string=\"<w:t>old text</w:t>\", new_string=\"<w:t>new text</w:t>\")\nRaw XML: use read_file with offset=1 to see pretty-printed XML for advanced edits.\n──────────────────────────────────────────────────────────────────────\n[0] w:p\n  <w:t>中文</w:t>\n[1] w:p (empty)\n[2] w:p\n  <w:t xml:space=\"preserve\"></w:t>\n[3] w:tbl (1 rows)\n  row0: [trim me | keep me]\n[4] w:sectPr (section properties)\n\nHeaders/Footers:\nheader2.xml: (no text content)\nfooter4.xml: \"\"\n\nRaw XML: 39 lines, 0.5KB.\nFor bulk changes (translation, mass find/replace): use start_process with a Python script using zipfile to edit <w:t> elements."
+}
