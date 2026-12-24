@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y busybox-static rpm rpm2cpio cpio kmod qemu-system-x86
+      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y musl-tools busybox-static rpm rpm2cpio cpio kmod qemu-system-x86
       - name: Verify immutable exact production-candidate static relay artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,7 +40,8 @@ jobs:
           cp "$RUNNER_TEMP/aic-legacy/vmlinuz" "$bundle/vmlinuz"
           cp "$RUNNER_TEMP/verified-static-relay/server" "$bundle/server"
           cp "$(command -v busybox)" "$bundle/busybox"
-          for f in "$bundle/server" "$bundle/busybox"; do
+          musl-gcc -static -O2 -Wall -Wextra -Werror tests/qemu_fixed_forwarder.c -o "$bundle/forwarder"
+          for f in "$bundle/server" "$bundle/busybox" "$bundle/forwarder"; do
             readelf -l "$f" > "$RUNNER_TEMP/aic-readelf"
             ! grep -q INTERP "$RUNNER_TEMP/aic-readelf"
           done
@@ -49,7 +50,7 @@ jobs:
           # outside the signed payload. Select e1000 dependency closure.
           (cd "$RUNNER_TEMP/aic-module-source"; rpm2cpio "$RUNNER_TEMP/aic-legacy/kernel.rpm" | cpio -id --quiet './lib/modules/*' './usr/lib/modules/*')
           python3 tests/qemu_relay_modules.py "$RUNNER_TEMP/aic-module-source" "$bundle"
-          (cd "$bundle"; sha256sum busybox server vmlinuz module-order.txt *.ko > SHA256SUMS)
+          (cd "$bundle"; sha256sum busybox server forwarder vmlinuz module-order.txt *.ko > SHA256SUMS)
       - name: Validate actual guest networking and strict TLS before Windows run
         shell: bash
         run: |

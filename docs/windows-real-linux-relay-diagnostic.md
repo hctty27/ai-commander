@@ -48,3 +48,14 @@ integration commit 8c9b5e0a726acc62a21bb00cb6b4077ee8b930f5, workflow
 075c9147d0caf7f21ca0caa2bdd78f937f74ae8267099d7f411d2a56ba0ca2bd,
 with inner server SHA-256 verified; this branch changes only tests/docs.
 No change in TLS, network restriction or product source.
+
+The bounded retry run 51596171673 verified the immutable ZIP and server
+checksums, signed RPM, actual 3.10 kernel, e1000 module and assigned guest
+NIC, and the real Linux HTTPS/WSS relay listening on 127.0.0.1:8765. Guest
+readiness failed because the signed Ubuntu BusyBox lacks the tcpsvd applet.
+A test-only static C forwarder replaces only that fixture transport, with a
+fixed guest 10.0.2.15:18765 -> 127.0.0.1:8765 endpoint, 16 child limit, 240
+second alarm and 32 MiB per direction. It runs without root, no arbitrary
+destination, no TLS termination, no logging. Code and binary SHA are part
+of the isolated test and manifest; no product changes. Strict TLS and QEMU
+restricted loopback host forwarding remain unchanged.

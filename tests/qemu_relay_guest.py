@@ -19,6 +19,7 @@ def make_guest(bundle, output, cert, key, token):
     add("etc/group", stat.S_IFREG | 0o644, b"root:x:0:\nlegacy:x:1000:\n")
     add("bin/busybox", stat.S_IFREG | 0o755, (bundle/"busybox").read_bytes())
     add("bin/server", stat.S_IFREG | 0o755, (bundle/"server").read_bytes())
+    add("bin/forwarder", stat.S_IFREG | 0o755, (bundle/"forwarder").read_bytes())
     add("bin/sh", stat.S_IFLNK | 0o777, b"busybox")
     add("home/legacy/cert.pem", stat.S_IFREG | 0o600, cert.read_bytes(), 1000, 1000)
     add("home/legacy/key.pem", stat.S_IFREG | 0o600, key.read_bytes(), 1000, 1000)
@@ -42,9 +43,9 @@ test "$(/bin/busybox uname -r)" = "3.10.0-1160.el7.x86_64"
     start += b"""
 /bin/busybox ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
 /bin/busybox ifconfig eth0
-/bin/busybox --list | /bin/busybox grep -E "^(tcpsvd|nc|su)$"
+/bin/busybox --list | /bin/busybox grep -E "^su$"
 /bin/busybox su -s /bin/sh legacy -c '/bin/run-relay' &
-/bin/busybox su -s /bin/sh legacy -c '/bin/busybox tcpsvd -c 32 10.0.2.15 18765 /bin/busybox nc 127.0.0.1 8765' &
+/bin/busybox su -s /bin/sh legacy -c '/bin/forwarder' &
 echo AIC_GUEST_LOOPBACK_FORWARD_STARTED
 # Neither the guest nor the real server has a routable Internet address.
 /bin/busybox sleep 600
