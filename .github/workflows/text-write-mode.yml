@@ -1,0 +1,81 @@
+name: Text write mode compatibility
+on:
+  push:
+    branches: [ 'test/text-write-mode-compatibility-20261224' ]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  content:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build dependencies
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get install -y --no-install-recommends iproute2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Focused write permission and race tests
+        run: |
+          cargo +1.91.1 test --locked --lib tools::tests::text_write_mode_retention_and_raced_source
+          cargo +1.91.1 fmt --all --check || echo "::warning::rustfmt changes required before merge"
+      - name: Build actual agent and server plus isolated direct driver
+        run: |
+          cargo +1.91.1 build --locked --bin agent --bin server --example performance_write_driver
+          sha256sum target/debug/agent target/debug/server target/debug/examples/performance_write_driver
+      - name: Compile original frozen public source
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Verify real MCP and original direct safe operations
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/aic-text-mode"
+          mkdir -p "$out"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
+              "$3" "$4/tests/text_mode_mcp_regression.py" \
+              --upstream "$4/frozen-upstream" \
+              --bin-dir "$4/target/debug" --output "$6"
+          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD" "$RUNNER_TEMP" "$out"
+          cat "$out/summary.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: text-mode-compatibility
+          path: ${{ runner.temp }}/aic-text-mode
+          if-no-files-found: warn
