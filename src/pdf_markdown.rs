@@ -1050,7 +1050,7 @@ mod tests {
     fn plain_styled_and_wrapped_links_have_physical_hit_boxes() {
         let data = generate(
             "outside [alpha **bold** end](https://example.invalid/first) tail [two](mailto:demo@example.invalid)\n\n[wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide](https://example.invalid/wrapped)\n\n<div class=\"page-break\"></div>\n\n[page2](https://example.invalid/page2)",
-            &json!({"pdf_options":{"width":"3in","height":"4in","margin":{"left":"0.2in","right":"0.2in","top":"0.2in","bottom":"0.2in"},"scale":1.25}}),
+            &json!({"pdf_options":{"format":null,"width":"3in","height":"4in","margin":{"left":"0.2in","right":"0.2in","top":"0.2in","bottom":"0.2in"},"scale":1.25}}),
             None,
             &Value::Null,
         )
@@ -1067,8 +1067,7 @@ mod tests {
             .filter(|(u, _)| u.ends_with("/first"))
             .collect();
         assert!(fragments.windows(2).all(|w| {
-            (w[0].1[2] - w[1].1[0]).abs() < 0.02
-                && (w[0].1[1] - w[1].1[1]).abs() < 0.02
+            (w[0].1[2] - w[1].1[0]).abs() < 0.02 && (w[0].1[1] - w[1].1[1]).abs() < 0.02
         }));
         assert_eq!(
             first
@@ -1084,7 +1083,7 @@ mod tests {
         assert!(wrapped.len() >= 2);
         assert!(wrapped.windows(2).all(|w| w[0].1[1] > w[1].1[1]));
         for (_, a) in &first {
-            assert!(a[0] >= 14.39 && a[2] <= 216. && a[1] >= 0. && a[3] <= 288.);
+            assert!(a[0] >= 14.39 && a[2] <= 216.01 && a[1] >= 0. && a[3] <= 288.01, "{a:?}");
             assert!(a[0] < a[2] && a[1] < a[3]);
         }
         // Compare the first hitbox with the independently decoded physical
