@@ -26,6 +26,7 @@ try {
     if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
         $wsl = Native 'wsl.exe' @('--list','--quiet')
         Write-Output "OBSERVATION WSL list exited $($wsl.Code); no WSL install/configuration or real relay started"
+        Write-Output (($wsl.Text -replace [char]0, '').Trim())
     } else { Write-Output 'OBSERVATION WSL unavailable; no real Linux relay lifecycle claimed' }
     New-Item -ItemType Directory -Path $fixture,$mockDir | Out-Null
     $elevatedState = Join-Path $fixture 'ElevatedState'
@@ -66,8 +67,8 @@ try {
     }
     $ready = Get-Content -LiteralPath $readyPath -Raw | ConvertFrom-Json
     Copy-Item -LiteralPath $ready.ca -Destination (Join-Path $fixture 'synthetic-ca.pem')
-    # Inline commands through a normal standard-user logon. Password never
-    # appears in commands, environment, logs, or on disk.
+    # Local synthetic script with no secret; use normal local-script policy.
+    # Password never appears in commands, environment, logs, or on disk.
     $body = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
@@ -146,8 +147,11 @@ if ($failed) { exit 1 }
 exit 0
 '@
     $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid)
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
-    $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -PassThru
+    # CreateProcessWithLogonW has a small command-line bound. Use a short
+    # -File invocation, not an oversized encoded command. No policy bypass.
+    $scriptPath = Join-Path $fixture 'standard-test.ps1'
+    [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
+    $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
     if (-not $standard.WaitForExit(120000)) { throw 'standard-user synthetic agent test timed out' }
     $reportPath = Join-Path $fixture 'standard-report.txt'
     if (Test-Path -LiteralPath $reportPath) { Get-Content -LiteralPath $reportPath }
