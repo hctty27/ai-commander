@@ -24,6 +24,14 @@ fn dimensions(w: u32, h: u32) -> Result<()> {
 // indexing. The actual PNG decoder validates the image data.
 fn png_frame(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG signature mismatch");
+    let ihdr = bytes.get(8..33).context("truncated PNG header")?;
+    ensure!(
+        ihdr[..4] == [0, 0, 0, 13] && &ihdr[4..8] == b"IHDR",
+        "invalid PNG header"
+    );
+    let w = u32::from_be_bytes(ihdr[8..12].try_into().unwrap());
+    let h = u32::from_be_bytes(ihdr[12..16].try_into().unwrap());
+    dimensions(w, h)?;
     let mut pos = 8;
     loop {
         let header = bytes.get(pos..pos + 8).context("truncated PNG chunk")?;
@@ -133,7 +141,7 @@ pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
     limits.max_image_height = Some(MAX_DIM);
     limits.max_alloc = Some(MAX_ALLOC as u64);
     reader.limits(limits.clone());
-    let (w, h) = reader.into_dimensions().context("invalid image header")?;
+    let (w, h) = reader.into_dimensions().context("invalid image header or dimension limit")?;
     dimensions(w, h)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
