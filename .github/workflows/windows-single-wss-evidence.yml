@@ -1,0 +1,33 @@
+name: Exact native standard-account single-session WSS terminal evidence
+on:
+  push:
+    branches: ['test/windows-trusted-module-wss-evidence-20261224']
+permissions:
+  contents: read
+jobs:
+  actual-native-wss:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build exact unchanged native product source
+        run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+      - name: Single actual standard-account WSS terminal session with bounded raw evidence
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+          & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath proof/wss-terminal.log
+          if (-not $?) {exit 1}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-single-session-wss-terminal-evidence
+          path: proof/
+          if-no-files-found: warn
