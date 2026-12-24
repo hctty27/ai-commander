@@ -8,6 +8,9 @@ on:
       - '.github/workflows/upstream-pdf-link-reference.yml'
       - 'tests/pdf_link_fixture.json'
       - 'tests/upstream_pdf_link_reference.mjs'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

@@ -1,5 +1,17 @@
 name: AI Commander preview CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore:
+      - 'experiment/**'
+      - 'bench/**'
+      - 'test/**'
+    tags:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
