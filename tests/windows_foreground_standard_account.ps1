@@ -116,7 +116,11 @@ function Invoke-Agent([string[]]$argv) {
     finally { $ErrorActionPreference = $old }
 }
 function Require-Private([string]$path) {
-    $acl = Get-Acl -LiteralPath $path
+    # Windows PowerShell's Security module may be unavailable in a fresh
+    # profile. Query the actual object ACL through native .NET Framework
+    # filesystem ACL APIs instead; owner/protection/exact ACE checks unchanged.
+    if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
+    else { $acl = [IO.File]::GetAccessControl($path) }
     $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
     Check ($owner -eq $expectedSid -and $acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference.Value -eq $expectedSid) ('private owner-only protected ACL on ' + [IO.Path]::GetFileName($path))
