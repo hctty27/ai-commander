@@ -1,0 +1,60 @@
+name: Windows owned process native proof
+on:
+  push:
+    branches: [ 'test/windows-owned-process-proof-20261224' ]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+          sparse-checkout: |
+            src/utils/shell.ts
+            package.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build standalone Windows proof (no product binaries)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.91.1 build --locked --release --manifest-path tests/windows-owned-process/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native Job, pipes and harmless shell fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'aic-win-proof'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          & 'tests/windows-owned-process/target/release/windows-owned-process-proof.exe' | Tee-Object -FilePath (Join-Path $out 'native.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual frozen shell argument adapter and UTF-8 stream behavior
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'aic-win-proof'
+          $ref = git -C frozen-upstream rev-parse HEAD
+          if ($ref -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'Unexpected original revision' }
+          node --experimental-strip-types tests/windows-owned-process/upstream-shell.mjs frozen-upstream | Tee-Object -FilePath (Join-Path $out 'upstream.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-owned-process-proof
+          path: ${{ runner.temp }}/aic-win-proof
+          if-no-files-found: warn
