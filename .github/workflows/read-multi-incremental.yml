@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - uses: actions/checkout@v4
         with:
           repository: wonderwhy-er/DesktopCommanderMCP
@@ -31,12 +31,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = e64fb0a6d25173203e096daca35b3fbb620f631f
-          test "$(git rev-parse HEAD^^)" = ea16ba2de20ec4c69cb529722b8e7db35402cadc
+          test "$(git rev-parse HEAD^)" = e3402fdd101588ab5896477974762108c780c017
+          test "$(git rev-parse HEAD^^)" = e64fb0a6d25173203e096daca35b3fbb620f631f
+          test "$(git rev-parse HEAD^^^)" = ea16ba2de20ec4c69cb529722b8e7db35402cadc
           test "$(git -C frozen-upstream rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
-          test "$(git diff --name-only HEAD^^ -- src)" = src/tools.rs
-          git diff --exit-code HEAD^^ -- Cargo.toml Cargo.lock
-          git diff HEAD^^ -- src/tools.rs
+          test "$(git diff --name-only HEAD^^^ -- src)" = src/tools.rs
+          git diff --exit-code HEAD^^^ -- Cargo.toml Cargo.lock
+          git diff HEAD^^^ -- src/tools.rs
           uname -a
           lscpu
           node --version

@@ -10,6 +10,11 @@ fn cpu_ns() -> u64 {
     ts.tv_sec as u64*1_000_000_000+ts.tv_nsec as u64
 }
 fn main()->Result<()>{
+    // The production worker re-execs current_exe with a cleared environment.
+    // Match the actual agent's private dispatch before the synthetic CI guard.
+    if std::env::args().nth(1).as_deref()==Some(ai_commander::pdf_worker::MODE) {
+        return ai_commander::pdf_worker::entry();
+    }
     anyhow::ensure!(std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true"),"synthetic CI only");
     let root=std::env::args().nth(1).context("synthetic fixture root")?;
     let path=Path::new(&root);
