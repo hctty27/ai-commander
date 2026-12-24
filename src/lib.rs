@@ -1,4 +1,4 @@
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod agent_state;
 #[cfg(feature = "runtime")]
 pub mod calls;
@@ -6,21 +6,21 @@ pub mod calls;
 mod cimd;
 #[cfg(feature = "runtime")]
 pub mod db;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod device_config;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod documents;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod docx_edit;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod edit;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod excel_edit;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod excel_read;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod file_view;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod history;
 #[cfg(feature = "runtime")]
 pub mod named_server;
@@ -30,36 +30,36 @@ mod oauth_db;
 pub mod oauth_issuer;
 #[cfg(feature = "runtime")]
 pub mod oauth_resource;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod office_search;
 #[cfg(feature = "runtime")]
 mod oidc_login;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod pdf_images;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod pdf_markdown;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod pdf_markdown_images;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod pdf_render_options;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 mod pdf_unicode;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod pdf_worker;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod process;
 pub mod public_net;
 #[cfg(feature = "runtime")]
 pub mod relay;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod search;
 #[cfg(feature = "runtime")]
 pub mod support;
 #[cfg(feature = "runtime")]
 pub mod tls;
 pub mod tls_client;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod tools;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "device-runtime")]
 pub mod url_read;
 pub mod wire;

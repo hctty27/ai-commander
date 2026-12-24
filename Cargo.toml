@@ -10,12 +10,22 @@ license = "MIT"
 # the portable client transport and protocol only, never an agent executable.
 default = ["runtime"]
 runtime = [
+    "device-runtime",
     "dep:axum",
+    "dep:rusqlite",
+    "dep:rmcp",
+    "dep:subtle",
+    "dep:oxide-auth",
+    "dep:oxide-auth-axum",
+    "dep:openidconnect",
+    "dep:axum-server",
+]
+# Actual agent, document and process implementation; no relay/OAuth/DB modules.
+device-runtime = [
     "dep:cap-std",
     "dep:chrono",
     "dep:futures-util",
     "dep:regex",
-    "dep:rusqlite",
     "dep:globset",
     "dep:ignore",
     "dep:pulldown-cmark",
@@ -29,12 +39,6 @@ runtime = [
     "dep:zip",
     "dep:quick-xml",
     "dep:calamine",
-    "dep:rmcp",
-    "dep:subtle",
-    "dep:oxide-auth",
-    "dep:oxide-auth-axum",
-    "dep:openidconnect",
-    "dep:axum-server",
     "dep:url",
 ]
 # Deliberately absent from production/default builds; loopback-only test fixture.
@@ -45,7 +49,7 @@ client-core-fixture = []
 [[bin]]
 name = "agent"
 path = "src/bin/agent.rs"
-required-features = ["runtime"]
+required-features = ["device-runtime"]
 
 [[bin]]
 name = "server"
@@ -65,22 +69,22 @@ required-features = ["runtime"]
 [[example]]
 name = "file_view_reference"
 path = "examples/file_view_reference.rs"
-required-features = ["runtime"]
+required-features = ["device-runtime"]
 
 [[example]]
 name = "performance_driver"
 path = "examples/performance_driver.rs"
-required-features = ["runtime"]
+required-features = ["device-runtime"]
 
 [[example]]
 name = "process_reference"
 path = "examples/process_reference.rs"
-required-features = ["runtime"]
+required-features = ["device-runtime"]
 
 [[example]]
 name = "search_reference"
 path = "examples/search_reference.rs"
-required-features = ["runtime"]
+required-features = ["device-runtime"]
 
 [[example]]
 name = "client_core_tls_probe"
