@@ -401,6 +401,153 @@ fn validate_gif(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Strict RIFF framing for the newly supported animated subset. The decoder's
+// own chunk walker can skip unknown bytes and some versions do not check the
+// VP8 dimensions in the ALPH+VP8 path, so validate frame framing independently.
+fn webp_chunk<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<([u8; 4], &'a [u8])> {
+    let header = bytes.get(*pos..*pos + 8).context("truncated WebP chunk")?;
+    let kind = header[..4].try_into().unwrap();
+    let n = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    let start = *pos + 8;
+    let end = start.checked_add(n).context("WebP chunk size overflow")?;
+    let padded = end.checked_add(n & 1).context("WebP chunk padding overflow")?;
+    let data = bytes.get(start..end).context("truncated WebP chunk data")?;
+    ensure!(padded <= bytes.len(), "truncated WebP chunk padding");
+    ensure!(n & 1 == 0 || bytes[end] == 0, "invalid WebP chunk padding");
+    *pos = padded;
+    Ok((kind, data))
+}
+
+fn webp_u24(data: &[u8]) -> u32 {
+    u32::from_le_bytes([data[0], data[1], data[2], 0])
+}
+
+// Parse only dimensions and key-frame/bitstream signatures. The pinned
+// actual decoder still processes the entire VP8/VP8L raster.
+fn webp_bitstream(kind: [u8; 4], data: &[u8], w: u32, h: u32) -> Result<bool> {
+    let (bw, bh, alpha) = match &kind {
+        b"VP8 " => {
+            let header = data.get(..10).context("truncated WebP VP8 header")?;
+            ensure!(
+                header[0] & 1 == 0 && header[3..6] == [0x9d, 0x01, 0x2a],
+                "invalid WebP VP8 key-frame signature"
+            );
+            (
+                u32::from(u16::from_le_bytes(header[6..8].try_into().unwrap()) & 0x3fff),
+                u32::from(u16::from_le_bytes(header[8..10].try_into().unwrap()) & 0x3fff),
+                false,
+            )
+        }
+        b"VP8L" => {
+            let header = data.get(..5).context("truncated WebP VP8L header")?;
+            ensure!(header[0] == 0x2f, "invalid WebP VP8L signature");
+            let bits = u32::from_le_bytes(header[1..5].try_into().unwrap());
+            ensure!(bits >> 29 == 0, "invalid WebP VP8L version");
+            ((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1, bits & (1 << 28) != 0)
+        }
+        _ => bail!("unsupported WebP animation bitstream chunk"),
+    };
+    ensure!(
+        bw == w && bh == h,
+        "WebP animation bitstream dimensions differ from frame"
+    );
+    Ok(alpha)
+}
+
+fn webp_animation_frame(data: &[u8], w: u32, h: u32, alpha_flag: bool) -> Result<u32> {
+    let hdr = data.get(..16).context("truncated WebP animation frame")?;
+    let x = webp_u24(&hdr[..3]) * 2;
+    let y = webp_u24(&hdr[3..6]) * 2;
+    let fw = webp_u24(&hdr[6..9]) + 1;
+    let fh = webp_u24(&hdr[9..12]) + 1;
+    ensure!(x + fw <= w && y + fh <= h, "invalid WebP animation frame bounds");
+    ensure!(hdr[15] & 0xfc == 0, "invalid WebP animation frame flags");
+    let mut pos = 16;
+    let (mut kind, mut raster) = webp_chunk(data, &mut pos)?;
+    let has_alpha_chunk = &kind == b"ALPH";
+    if has_alpha_chunk {
+        ensure!(alpha_flag, "WebP animation alpha flag missing");
+        let flags = *raster.first().context("truncated WebP alpha header")?;
+        ensure!(
+            flags & 0xc0 == 0 && flags & 3 <= 1 && (flags >> 4) & 3 <= 1,
+            "invalid WebP alpha flags"
+        );
+        if flags & 3 == 0 {
+            ensure!(
+                raster.len() == (fw * fh) as usize + 1,
+                "invalid WebP raw alpha payload length"
+            );
+        }
+        (kind, raster) = webp_chunk(data, &mut pos)?;
+        ensure!(&kind == b"VP8 ", "WebP alpha chunk must precede VP8");
+    }
+    let lossless_alpha = webp_bitstream(kind, raster, fw, fh)?;
+    ensure!(
+        !lossless_alpha || alpha_flag,
+        "WebP animation alpha flag missing"
+    );
+    ensure!(pos == data.len(), "unexpected WebP animation frame trailing chunk");
+    Ok(webp_u24(&hdr[12..15]))
+}
+
+fn webp_animation(bytes: &[u8]) -> Result<(u32, u32, Vec<u32>)> {
+    let mut pos = 12;
+    let (kind, header) = webp_chunk(bytes, &mut pos)?;
+    ensure!(&kind == b"VP8X" && header.len() == 10, "invalid WebP animation header");
+    let flags = header[0];
+    ensure!(
+        flags & 2 != 0 && flags & 0xc1 == 0 && header[1..4] == [0; 3],
+        "invalid WebP animation extended flags"
+    );
+    let w = webp_u24(&header[4..7]) + 1;
+    let h = webp_u24(&header[7..10]) + 1;
+    dimensions(w, h)?;
+    let mut animation = false;
+    let mut durations = Vec::new();
+    let mut profile = false;
+    let mut exif = false;
+    let mut xmp = false;
+    while pos < bytes.len() {
+        let (kind, data) = webp_chunk(bytes, &mut pos)?;
+        match &kind {
+            b"ICCP" => {
+                ensure!(flags & 0x20 != 0 && !profile && !animation, "invalid WebP ICCP ordering");
+                profile = true;
+            }
+            b"ANIM" => {
+                ensure!(!animation && data.len() == 6, "invalid WebP animation control");
+                animation = true;
+            }
+            b"ANMF" => {
+                ensure!(animation && !exif && !xmp, "invalid WebP animation frame ordering");
+                ensure!(
+                    durations.len() < 32
+                        && u64::from(w) * u64::from(h) * (durations.len() + 1) as u64 <= 8_000_000,
+                    "WebP animation frame count or cumulative pixel limit"
+                );
+                durations.push(webp_animation_frame(data, w, h, flags & 0x10 != 0)?);
+            }
+            b"EXIF" => {
+                ensure!(flags & 8 != 0 && !exif && !durations.is_empty(), "invalid WebP EXIF ordering");
+                exif = true;
+            }
+            b"XMP " => {
+                ensure!(flags & 4 != 0 && !xmp && !durations.is_empty(), "invalid WebP XMP ordering");
+                xmp = true;
+            }
+            _ => bail!("unsupported WebP animation top-level chunk"),
+        }
+    }
+    ensure!(
+        !durations.is_empty()
+            && profile == (flags & 0x20 != 0)
+            && exif == (flags & 8 != 0)
+            && xmp == (flags & 4 != 0),
+        "incomplete WebP animation or inconsistent metadata flags"
+    );
+    Ok((w, h, durations))
+}
+
 pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_BYTES,
@@ -424,17 +571,40 @@ pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
         let mut decoder =
             image_webp::WebPDecoder::new(Cursor::new(bytes)).context("invalid WebP header")?;
         decoder.set_memory_limit(MAX_ALLOC);
-        ensure!(!decoder.is_animated(), "animated WebP not supported");
         let (w, h) = decoder.dimensions();
         dimensions(w, h)?;
+        let animation = if decoder.is_animated() {
+            let (aw, ah, durations) = webp_animation(bytes)?;
+            ensure!(
+                (aw, ah) == (w, h) && decoder.num_frames() as usize == durations.len(),
+                "WebP animation decoder frame count or dimensions mismatch"
+            );
+            Some(durations)
+        } else {
+            None
+        };
         let size = decoder
             .output_buffer_size()
             .context("WebP output size overflow")?;
         ensure!(size <= MAX_ALLOC, "WebP output size limit");
         let mut pixels = vec![0; size];
-        decoder
-            .read_image(&mut pixels)
-            .context("invalid or oversized WebP")?;
+        if let Some(durations) = animation {
+            // Reuse one bounded canvas output, validating every complete
+            // frame rather than accepting a corrupt later frame.
+            for duration in durations {
+                ensure!(
+                    decoder.read_frame(&mut pixels).context("invalid WebP animation frame")?
+                        == duration,
+                    "WebP animation frame duration mismatch"
+                );
+            }
+            ensure!(
+                matches!(decoder.read_frame(&mut pixels), Err(image_webp::DecodingError::NoMoreFrames)),
+                "WebP animation has unexpected extra frame"
+            );
+        } else {
+            decoder.read_image(&mut pixels).context("invalid or oversized WebP")?;
+        }
         return Ok(());
     }
     let format = match format {
