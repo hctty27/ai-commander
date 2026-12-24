@@ -21,6 +21,9 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
+// The configuration tool advertises precisely the same default as start_process.
+pub(crate) const DEFAULT_SHELL: &str = platform::SHELL;
+
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_LINES: usize = 32768;
 const MAX_LINE: usize = 32 * 1024;
@@ -941,7 +944,7 @@ impl Processes {
             cmd.trim() != "node:local",
             "node:local requires the original Node runtime and is not supported in this Rust preview"
         );
-        let shell = a["shell"].as_str().unwrap_or(platform::SHELL);
+        let shell = a["shell"].as_str().unwrap_or(DEFAULT_SHELL);
         ensure!(platform::shell_supported(shell), platform::SHELL_ERROR);
         let timeout = integer(a, "timeout_ms", 1000, u64::MAX)?;
         let verbose = boolean(a, "verbose_timing", false)?;
