@@ -66,4 +66,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -c core.autocrlf=false diff -- src/process.rs src/process/windows.rs src/process/windows
       - name: Native runtime process and actual wire tests (no device/relay stubs)
-        run: cargo +1.91.1 test --locked --no-default-features --features process-core-fixture --lib process:: -- --nocapture
+        run: |
+          cargo +1.91.1 test --locked --no-default-features --features process-core-fixture --lib process:: -- --nocapture
