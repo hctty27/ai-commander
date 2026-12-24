@@ -131,7 +131,7 @@ def bmp(pixel):
     return b"BM"+struct.pack("<IHHI",58,0,0,54)+struct.pack("<IiiHHIIiiII",40,1,1,1,24,0,4,0,0,0,0)+pixel+b"\0"
 oldbmp=bmp(b"\x00\x00\xff")
 newbmp=bmp(b"\xff\x00\x00")
-png=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2V8AAAAASUVORK5CYII=")
+png=base64.b64decode(json.loads(pathlib.Path(__file__).with_name("pdf_markdown_assets.json").read_text())["alpha_png"])
 cases={
     "rewrite.dat":("replacement text","rewrite"),
     "append.dat":(" appended text","append"),
@@ -212,7 +212,10 @@ with tempfile.TemporaryDirectory(prefix="aic-binary-write-") as td:
                 check("baseline writes base64 text instead of BMP "+name,not actual[name].get("isError") and snapshot(root,name)==cases[name][0].encode() and snapshot(root,name)!=newbmp)
             else:
                 check("unsupported BMP writer fails closed "+name,actual[name].get("isError") is True and snapshot(root,name)==initial.get(name))
-        check("PNG writer remains unsupported and original intact",actual["old.png"].get("isError") is True and snapshot(root,"old.png")==png)
+        if mode=="baseline":
+            check("baseline PNG writer unsupported and original intact",actual["old.png"].get("isError") is True and snapshot(root,"old.png")==png)
+        else:
+            check("validated PNG writer preserves exact supplied bytes and mode",not actual["old.png"].get("isError") and snapshot(root,"old.png")==png and (root/"old.png").stat().st_mode&0o777==0o640)
         for name in ("utf8-rewrite.txt","utf8-append.txt","utf16le.txt","utf16be.txt"):
             content,write_mode=cases[name]
             expect=content.encode() if write_mode=="rewrite" else initial[name]+content.encode()
