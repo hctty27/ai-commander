@@ -99,6 +99,9 @@ mod agent_platform;
 #[cfg(unix)]
 #[path = "agent/install.rs"]
 mod install;
+#[cfg(windows)]
+#[path = "agent/install_windows.rs"]
+mod install_windows;
 use agent_platform::{LocalStop, require_unprivileged};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
@@ -112,12 +115,15 @@ fn main() -> Result<()> {
             println!("{USAGE}\n\n{}", install::HELP);
             #[cfg(windows)]
             println!(
-                "{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory. The Linux install, upgrade, remote, service and uninstall subcommands are not implemented for Windows yet."
+                "{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory.\n\n{}",
+                install_windows::HELP
             );
             Ok(())
         }
         #[cfg(unix)]
         Some("install") => install::install(&args[2..]),
+        #[cfg(windows)]
+        Some("install") => install_windows::install(&args[2..]),
         #[cfg(unix)]
         Some("upgrade") => install::upgrade(&args[2..]),
         #[cfg(unix)]
@@ -173,8 +179,10 @@ fn main() -> Result<()> {
         #[cfg(unix)]
         Some("uninstall") => install::uninstall(&args[2..]),
         #[cfg(windows)]
-        Some("install" | "upgrade" | "remote" | "service" | "uninstall") => anyhow::bail!(
-            "This subcommand is Linux-only; Windows currently supports direct foreground run and logout. Windows installer, upgrade and service lifecycle are not implemented yet."
+        Some("uninstall") => install_windows::uninstall(&args[2..]),
+        #[cfg(windows)]
+        Some("upgrade" | "remote" | "service") => anyhow::bail!(
+            "This subcommand is not implemented on Windows yet; direct foreground run/logout and stopped-artifact install/uninstall are supported. Windows upgrade, installed remote and service lifecycle remain unsupported."
         ),
         _ => run(args, None),
     }

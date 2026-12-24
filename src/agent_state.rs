@@ -16,3 +16,6 @@ mod platform;
 mod platform;
 
 pub use platform::Store;
+
+#[cfg(windows)]
+pub use platform::{MappedArtifact, WindowsInstallPrefix};
