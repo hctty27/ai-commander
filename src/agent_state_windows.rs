@@ -1227,3 +1227,7 @@ pub use installation::{
     BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact,
     WindowsInstallPrefix,
 };
+
+#[cfg(test)]
+#[path = "agent_state_windows_text_acl_probe.rs"]
+mod text_acl_probe;

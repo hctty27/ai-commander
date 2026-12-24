@@ -1,0 +1,34 @@
+name: Windows relative native text ACL handle proof
+on:
+  push:
+    branches: ['test/windows-text-acl-handle-20261224']
+permissions:
+  contents: read
+jobs:
+  acl-handle:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Actual native test build
+      shell: pwsh
+      run: |
+        rustup toolchain install 1.91.1 --profile minimal
+        $records = cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json
+        if ($LASTEXITCODE -ne 0) { $records;exit 1 }
+        $exe = @($records | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib' } | ForEach-Object { $_.executable })
+        if ($exe.Count -ne 1) { throw 'exact test executable not found' }
+        New-Item -ItemType Directory -Force proof | Out-Null
+        Copy-Item -LiteralPath $exe[0] -Destination proof/probe.exe
+    - name: Real native standard-account capability proof
+      shell: powershell
+      run: |
+        & tests/windows_text_acl_handle_account.ps1 -Probe proof/probe.exe | Tee-Object -FilePath proof/handle.log
+        if (-not $?) { exit 1 }
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: windows-text-acl-handle-log
+        path: proof/handle.log
