@@ -1083,7 +1083,10 @@ mod tests {
         assert!(wrapped.len() >= 2);
         assert!(wrapped.windows(2).all(|w| w[0].1[1] > w[1].1[1]));
         for (_, a) in &first {
-            assert!(a[0] >= 14.39 && a[2] <= 216.01 && a[1] >= 0. && a[3] <= 288.01, "{a:?}");
+            assert!(
+                a[0] >= 14.39 && a[2] <= 216.01 && a[1] >= 0. && a[3] <= 288.01,
+                "{a:?}"
+            );
             assert!(a[0] < a[2] && a[1] < a[3]);
         }
         // Compare the first hitbox with the independently decoded physical
