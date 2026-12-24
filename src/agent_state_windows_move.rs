@@ -234,3 +234,102 @@ pub(crate) fn move_regular_if_eligible(
 ) -> anyhow::Result<bool> {
     Ok(move_impl(root, cap, source, target, |_| {})?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_snapshot(path: &Path) -> (FileIdInfo, Vec<u8>, String) {
+        let h = open(path, GENERIC_READ | READ_CONTROL, SHARE_ALL, false).unwrap();
+        let mut owner = ptr::null_mut();
+        let mut group = ptr::null_mut();
+        let mut dacl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        let mask = OWNER_SECURITY_INFORMATION | 2 | DACL_SECURITY_INFORMATION;
+        assert_eq!(unsafe {
+            GetSecurityInfo(h.raw(), SE_FILE_OBJECT, mask, &mut owner, &mut group, &mut dacl, ptr::null_mut(), &mut sd)
+        }, 0);
+        let _sd = LocalAllocation(sd);
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor: *const c_void, revision: u32, information: u32,
+                string: *mut *mut u16, length: *mut u32,
+            ) -> i32;
+        }
+        let mut text = ptr::null_mut();
+        let mut len = 0;
+        win(unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, mask, &mut text, &mut len) }).unwrap();
+        let _text = LocalAllocation(text.cast());
+        let words = unsafe { std::slice::from_raw_parts(text, len as usize) };
+        let end = words.iter().position(|c| *c == 0).unwrap_or(words.len());
+        (identity(&h).unwrap(), read_bytes(&h, 4096).unwrap(), String::from_utf16(&words[..end]).unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires disposable standard account on Windows CI"]
+    fn native_product_move_race_proof() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let root = PathBuf::from(std::env::var_os("AIC_MOVE_HANDLE_PROBE_ROOT").unwrap()).canonicalize().unwrap();
+        assert_eq!(root.file_name(), Some(OsStr::new("Root")));
+        assert!(root.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("aic-move-handle-"));
+        let cap = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let source = root.join("Source");
+        let target = root.join("Target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&target).unwrap();
+
+        std::fs::write(source.join("race.txt"), b"source").unwrap();
+        let old = fixture_snapshot(&source.join("race.txt"));
+        let mut collision = None;
+        let e = move_impl(&root, &cap, Path::new("Source/race.txt"), Path::new("Target/raced.txt"), |phase| {
+            if phase == MovePhase::BeforePublish {
+                assert!(std::fs::rename(&source, root.join("retarget-source")).is_err());
+                assert!(std::fs::rename(&target, root.join("retarget-target")).is_err());
+                std::fs::write(target.join("raced.txt"), b"separate destination").unwrap();
+                collision = Some(fixture_snapshot(&target.join("raced.txt")));
+            }
+        }).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(fixture_snapshot(&source.join("race.txt")), old);
+        assert_eq!(fixture_snapshot(&target.join("raced.txt")), collision.unwrap());
+        println!("PASS actual product destination interleaving, no-clobber, source+destination ID/ACL/bytes unchanged, parent retarget denied");
+
+        std::fs::write(source.join("replace.txt"), b"original").unwrap();
+        let old = fixture_snapshot(&source.join("replace.txt"));
+        let mut reader = Some(open(&source.join("replace.txt"), GENERIC_READ, SHARE_READ, false).unwrap());
+        let mut replacement = None;
+        let e = move_impl(&root, &cap, Path::new("Source/replace.txt"), Path::new("Target/moved.txt"), |phase| {
+            if phase == MovePhase::SourcePinned {
+                drop(reader.take());
+                std::fs::rename(source.join("replace.txt"), source.join("away.txt")).unwrap();
+                std::fs::write(source.join("replace.txt"), b"replacement").unwrap();
+                replacement = Some(fixture_snapshot(&source.join("replace.txt")));
+            }
+        }).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(fixture_snapshot(&source.join("away.txt")), old);
+        assert_eq!(fixture_snapshot(&source.join("replace.txt")), replacement.unwrap());
+        assert!(!target.join("moved.txt").exists());
+        println!("PASS actual product original source replacement refused, both IDs/ACL/bytes retained");
+
+        std::fs::write(source.join("missing.txt"), b"original").unwrap();
+        let old = fixture_snapshot(&source.join("missing.txt"));
+        let e = move_impl(&root, &cap, Path::new("Source/missing.txt"), Path::new("Target/missing.txt"), |phase| {
+            if phase == MovePhase::SourcePinned {
+                std::fs::rename(source.join("missing.txt"), source.join("renamed-away.txt")).unwrap();
+            }
+        }).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        assert_eq!(fixture_snapshot(&source.join("renamed-away.txt")), old);
+        assert!(!target.join("missing.txt").exists());
+        println!("PASS actual product initial source renamed away refuses, no destination");
+
+        std::fs::write(source.join("hard.txt"), b"hardlink").unwrap();
+        std::fs::hard_link(source.join("hard.txt"), source.join("alias.txt")).unwrap();
+        assert!(!move_impl(&root, &cap, Path::new("Source/hard.txt"), Path::new("Target/hard.txt"), |_| panic!("hardlink entered native retry route")).unwrap());
+        std::fs::create_dir(source.join("directory")).unwrap();
+        assert!(!move_impl(&root, &cap, Path::new("Source/directory"), Path::new("Target/directory"), |_| panic!("directory entered native retry route")).unwrap());
+        println!("PASS explicit hardlink and directory preclassification retains legacy one-shot only");
+    }
+}

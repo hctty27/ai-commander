@@ -1,0 +1,73 @@
+name: Native Windows identity-checked move candidate
+on:
+  push:
+    branches: ['test/windows-move-native-candidate-20261224']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-move:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build exact tenth baseline and candidate, reuse dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $base=Join-Path $env:RUNNER_TEMP 'aic-exact-tenth'
+          $env:CARGO_TARGET_DIR=Join-Path $pwd 'target'
+          git worktree add --detach $base 8fa4d2c038022a4fe1cd900d375033a7494723f7
+          if ($LASTEXITCODE -ne 0) {exit 1}
+          Push-Location $base
+          try {
+            if ((git rev-parse HEAD) -ne '8fa4d2c038022a4fe1cd900d375033a7494723f7') {throw 'wrong exact baseline'}
+            cargo +1.91.1 build --locked --no-default-features --features device-runtime --example file_view_reference --color never
+            if ($LASTEXITCODE -ne 0) {exit 1}
+            Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'debug/examples/file_view_reference.exe') -Destination (Join-Path $env:RUNNER_TEMP 'aic-baseline-move.exe')
+          } finally { Pop-Location }
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+          if ($LASTEXITCODE -ne 0) {exit 1}
+          $records=cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) {$records; exit 1}
+          $exe=@($records | ForEach-Object {try {$_|ConvertFrom-Json}catch{}} | Where-Object {$_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib'} | ForEach-Object {$_.executable})
+          if ($exe.Count -ne 1) {throw 'exact native unit probe not found'}
+          Copy-Item -LiteralPath $exe[0] -Destination (Join-Path $env:RUNNER_TEMP 'aic-move-race-proof.exe')
+      - name: Actual native deterministic product races and structural dispatch
+        shell: powershell
+        run: |
+          & tests/windows_move_product_race_account.ps1 -Probe (Join-Path $env:RUNNER_TEMP 'aic-move-race-proof.exe')
+          if (-not $?) {exit 1}
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Actual frozen source build
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Actual same-volume move and temporary source sharing lock under disposable standard account
+        shell: powershell
+        run: |
+          & tests/windows_move_parity_standard_account.ps1 -Agent target/debug/agent.exe -Baseline (Join-Path $env:RUNNER_TEMP 'aic-baseline-move.exe')
+          if (-not $?) { exit 1 }
