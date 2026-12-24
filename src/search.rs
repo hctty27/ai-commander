@@ -776,7 +776,22 @@ fn searchable_text(bytes: &[u8]) -> Result<Option<std::borrow::Cow<'_, str>>> {
     if bytes.contains(&0) {
         return Ok(None);
     }
+    // ripgrep's automatic encoding consumes exactly one leading UTF-8
+    // BOM. Keep the original byte-size/NUL/UTF-8 checks and interior FEFF;
+    // this is only a borrowed search view, not a change to read_file.
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     Ok(std::str::from_utf8(bytes).ok().map(Cow::Borrowed))
+}
+// JavaScript String.trim used by the original context renderer includes
+// FEFF but not NEL (U+0085), unlike Rust's Unicode whitespace predicate.
+fn js_whitespace(c: char) -> bool {
+    let n = c as u32;
+    (0x09..=0x0d).contains(&n)
+        || (0x2000..=0x200a).contains(&n)
+        || [
+            0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+        ]
+        .contains(&n)
 }
 fn shown(text: &str) -> String {
     // Upstream's JavaScript substring limit counts UTF-16 code units.
@@ -1309,9 +1324,9 @@ fn scan(
                     regex
                         .find(lines[row])
                         .filter(|m| !m.as_str().is_empty())
-                        .map_or(lines[row].trim(), |m| m.as_str())
+                        .map_or(lines[row].trim_matches(js_whitespace), |m| m.as_str())
                 } else {
-                    lines[row].trim()
+                    lines[row].trim_matches(js_whitespace)
                 };
                 let rendered = if is_match {
                     format!("📄 {file}:{} - {}", row + 1, shown(text))
@@ -1390,6 +1405,32 @@ mod tests {
         assert!(searchable_text(&large).is_err());
     }
 
+    #[test]
+    fn utf8_search_bom_and_context_whitespace() {
+        let bytes = b"\xef\xbb\xbfneedle";
+        let text = searchable_text(bytes).unwrap().unwrap();
+        assert!(matches!(text, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(text, "needle");
+        for text in ["\u{feff}", "\u{feff}needle", "needle\u{feff}"] {
+            let prefixed = format!("\u{feff}{text}");
+            assert_eq!(searchable_text(prefixed.as_bytes()).unwrap().unwrap(), text);
+        }
+        assert_eq!(searchable_text(b"\xef\xbb\xbf").unwrap().unwrap(), "");
+        assert!(searchable_text(b"\xef\xbb\xbf\0needle").unwrap().is_none());
+        assert!(
+            searchable_text(b"\xef\xbb\xbf\xffneedle")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            " \u{feff}alpha\u{feff} ".trim_matches(js_whitespace),
+            "alpha"
+        );
+        assert_eq!(
+            "\u{0085}beta\u{0085}".trim_matches(js_whitespace),
+            "\u{0085}beta\u{0085}"
+        );
+    }
     #[test]
     fn shown_uses_utf16_display_limit_without_split_surrogate() {
         let emoji = "😀";
