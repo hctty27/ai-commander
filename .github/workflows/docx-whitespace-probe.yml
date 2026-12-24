@@ -1,0 +1,61 @@
+name: DOCX whitespace original parity probe
+on:
+  push:
+    branches:
+      - test/docx-bom-whitespace-20261224
+permissions:
+  contents: read
+jobs:
+  actual-docx-differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Frozen reference from original PizZip handler
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd frozen-upstream && test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4 && npm ci --ignore-scripts --no-audit --no-fund && ./node_modules/.bin/tsc > "$RUNNER_TEMP/aic-frozen-tsc.log")
+          mkdir -p docx-whitespace-evidence
+          node tests/upstream_docx_whitespace_reference.mjs frozen-upstream docx-whitespace-evidence/original.json | tee docx-whitespace-evidence/original.log
+          cmp tests/docx_whitespace_reference.json docx-whitespace-evidence/original.json
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Native exact source and actual MCP candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > docx-whitespace-evidence/commit.txt
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --bin agent --bin server
+          sha256sum target/debug/agent target/debug/server > docx-whitespace-evidence/native-sha256.txt
+          python3 tests/docx_whitespace_parity.py candidate docx-whitespace-evidence/original.json | tee docx-whitespace-evidence/candidate.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docx-whitespace-parity-evidence
+          path: docx-whitespace-evidence/
+          if-no-files-found: error

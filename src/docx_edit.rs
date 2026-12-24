@@ -21,7 +21,7 @@ pub(crate) fn pretty(xml: &str) -> Result<String> {
         .map(|(i, _)| i + 1)
         .chain(std::iter::once(xml.len()))
     {
-        let part = xml[start..end].trim();
+        let part = xml[start..end].trim_matches(js_whitespace);
         start = end;
         if part.is_empty() {
             continue;
@@ -210,7 +210,10 @@ pub(crate) fn edit(
             "DOCX replacement exceeds size limit"
         );
         let updated = formatted.replace(old, new);
-        let compact = updated.split('\n').map(str::trim_start).collect::<String>();
+        let compact = updated
+            .split('\n')
+            .map(|line| line.trim_start_matches(js_whitespace))
+            .collect::<String>();
         ensure!(
             validate_xml(&raw)? == validate_xml(&compact)?,
             "DOCX root element changed"
@@ -335,7 +338,7 @@ pub(crate) fn body_inner(body: &str) -> Result<&str> {
 }
 fn text_fragments<'a>(xml: &'a str, re: &regex::Regex) -> Vec<&'a str> {
     re.captures_iter(xml)
-        .filter(|c| !c[1].trim().is_empty())
+        .filter(|c| !c[1].trim_matches(js_whitespace).is_empty())
         .filter_map(|c| c.get(0).map(|m| m.as_str()))
         .collect()
 }
@@ -343,7 +346,7 @@ fn all_text(xml: &str, re: &regex::Regex) -> String {
     re.captures_iter(xml)
         .filter_map(|c| c.get(1).map(|m| m.as_str()))
         .collect::<String>()
-        .trim()
+        .trim_matches(js_whitespace)
         .to_owned()
 }
 fn js_len(s: &str) -> usize {
@@ -412,7 +415,11 @@ pub(crate) fn outline(bytes: &[u8]) -> Result<String> {
     let tbl_style = Regex::new(r#"<w:tblStyle\s+w:val="([^"]+)""#)?;
     let inner_table = Regex::new(r"<w:tbl[\s>]")?;
     let mut out = String::new();
-    if let Some(body) = slices(&xml, Some(b"w:body"))?.first() {
+    // The original outline ignores a UTF-8 BOM before the XML prolog.
+    // Quick-XML's positions exclude the BOM; slice against that same view,
+    // leaving the raw XML for validation, metadata, size and package edits.
+    let body_xml = xml.strip_prefix('\u{feff}').unwrap_or(&xml);
+    if let Some(body) = slices(body_xml, Some(b"w:body"))?.first() {
         let children = slices(body_inner(body)?, None)?;
         let (mut paragraphs, mut tables, mut images) = (0, 0, 0);
         let mut lines = String::new();
