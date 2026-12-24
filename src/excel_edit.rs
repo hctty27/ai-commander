@@ -9,8 +9,11 @@ use std::{
     io::{Cursor, Write},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+#[path = "excel_date.rs"]
+mod dates;
 #[path = "excel_hyperlinks.rs"]
 mod hyperlinks;
+pub(crate) use dates::{date_iso, date_values};
 
 const MAX_CELLS: usize = 10000;
 
