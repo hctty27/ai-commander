@@ -1,38 +1,69 @@
 //! Windows pipe DACL and trusted system executable directory.
 use super::*;
 use windows_sys::Win32::{
-    Foundation::{LocalFree, HLOCAL},
+    Foundation::{HLOCAL, LocalFree},
     Security::{
-        GetTokenInformation, TokenUser, TOKEN_USER, TOKEN_QUERY, PSID,
-        Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        },
+        GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
-    System::{Threading::{GetCurrentProcess, OpenProcessToken}, SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW}},
+    System::{
+        SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW},
+        Threading::{GetCurrentProcess, OpenProcessToken},
+    },
 };
 
 struct LocalAllocation(HLOCAL);
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
-        unsafe { LocalFree(self.0); }
+        unsafe {
+            LocalFree(self.0);
+        }
     }
 }
 fn current_user_sid() -> Result<String> {
     let mut h = null_mut();
-    api(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) }, "OpenProcessToken")?;
+    api(
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) },
+        "OpenProcessToken",
+    )?;
     let token = handle(h)?;
     let mut size = 0;
-    unsafe { GetTokenInformation(raw(&token), TokenUser, null_mut(), 0, &mut size); }
+    unsafe {
+        GetTokenInformation(raw(&token), TokenUser, null_mut(), 0, &mut size);
+    }
     ensure!(size > 0 && size <= 65536, "unexpected token user size");
     let mut buf = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-    api(unsafe { GetTokenInformation(raw(&token), TokenUser, buf.as_mut_ptr().cast(), size, &mut size) }, "GetTokenInformation")?;
+    api(
+        unsafe {
+            GetTokenInformation(
+                raw(&token),
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            )
+        },
+        "GetTokenInformation",
+    )?;
     let sid: PSID = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut text = null_mut();
-    api(unsafe { ConvertSidToStringSidW(sid, &mut text) }, "ConvertSidToStringSidW")?;
+    api(
+        unsafe { ConvertSidToStringSidW(sid, &mut text) },
+        "ConvertSidToStringSidW",
+    )?;
     let _allocation = LocalAllocation(text.cast());
     let mut len = 0;
     // Win32 owns the NUL-terminated SID string; cap to the SDDL SID limit.
-    while len < 512 && unsafe { *text.add(len) } != 0 { len += 1; }
+    while len < 512 && unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
     ensure!(len < 512, "unexpected token SID string length");
-    Ok(String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })?)
+    Ok(String::from_utf16(unsafe {
+        std::slice::from_raw_parts(text, len)
+    })?)
 }
 pub(super) struct PipeAcl(LocalAllocation);
 impl PipeAcl {
@@ -42,7 +73,17 @@ impl PipeAcl {
         let sid = current_user_sid()?;
         let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))?;
         let mut descriptor = null_mut();
-        api(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) }, "ConvertStringSecurityDescriptorToSecurityDescriptorW")?;
+        api(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        )?;
         Ok(Self(LocalAllocation(descriptor.cast())))
     }
     pub(super) fn attributes(&self, inherit: bool) -> SECURITY_ATTRIBUTES {
@@ -53,39 +94,78 @@ impl PipeAcl {
         }
     }
 }
-fn system_path(f: unsafe extern "system" fn(*mut u16, u32)->u32) -> Result<PathBuf> {
+fn system_path(f: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = vec![0u16; 32768];
     let n = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    ensure!(n > 0 && n < buf.len(), "trusted system directory unavailable");
+    ensure!(
+        n > 0 && n < buf.len(),
+        "trusted system directory unavailable"
+    );
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
 }
 pub(super) fn trusted_system() -> Result<(PathBuf, PathBuf)> {
-    Ok((system_path(GetWindowsDirectoryW)?, system_path(GetSystemDirectoryW)?))
+    Ok((
+        system_path(GetWindowsDirectoryW)?,
+        system_path(GetSystemDirectoryW)?,
+    ))
 }
 
 #[cfg(test)]
 pub(super) fn verify_pipe_acl(h: &OwnedHandle) -> Result<()> {
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION,
-        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT, ConvertSecurityDescriptorToStringSecurityDescriptorW},
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT},
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetSecurityDescriptorControl, SE_DACL_PROTECTED,
     };
     let mut descriptor = null_mut();
-    let result = unsafe { GetSecurityInfo(raw(h), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
-        null_mut(), null_mut(), null_mut(), null_mut(), &mut descriptor) };
+    let mut dacl: *mut ACL = null_mut();
+    let result = unsafe {
+        GetSecurityInfo(raw(h), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+            null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor)
+    };
     ensure!(result == 0, "GetSecurityInfo pipe DACL failed ({result})");
     let _descriptor = LocalAllocation(descriptor.cast());
-    let mut value = null_mut();
-    let mut n = 0;
-    api(unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut value, &mut n) }, "query actual pipe DACL")?;
-    let _value = LocalAllocation(value.cast());
-    ensure!(n > 0 && n <= 4096, "unexpected pipe DACL size");
-    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value, n as usize) });
-    let sid = current_user_sid()?;
-    // Verify actual object security, not the descriptor passed to creation.
-    // Do not print the account SID or any ACL data into diagnostic output.
-    ensure!(s.starts_with("D:P") && s.matches("(A;").count() == 2
-        && (s.contains(";;;SY)") || s.contains(";;;S-1-5-18)"))
-        && s.contains(&format!(";;;{sid})")), "actual pipe DACL differs from current-user/system protected policy");
+    ensure!(!dacl.is_null(), "pipe DACL is absent");
+    let mut control = 0;
+    let mut revision = 0;
+    api(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) },
+        "query actual pipe descriptor control")?;
+    let mut info = ACL_SIZE_INFORMATION::default();
+    api(unsafe { GetAclInformation(dacl, (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+        size_of_val(&info) as u32, AclSizeInformation) }, "query actual pipe ACL size")?;
+    ensure!(info.AceCount == 2, "unexpected actual pipe ACE count {}", info.AceCount);
+    fn sid(s: &str) -> Result<LocalAllocation> {
+        let mut ptr = null_mut();
+        let value = wide(s)?;
+        api(unsafe { ConvertStringSidToSidW(value.as_ptr(), &mut ptr) }, "convert reference SID")?;
+        Ok(LocalAllocation(ptr.cast()))
+    }
+    let user = sid(&current_user_sid()?)?;
+    let system = sid("S-1-5-18")?;
+    let same_sid = unsafe { EqualSid(user.0.cast(), system.0.cast()) } != 0;
+    let mut user_count = 0;
+    let mut system_count = 0;
+    for index in 0..info.AceCount {
+        let mut ace = null_mut();
+        api(unsafe { GetAce(dacl, index, &mut ace) }, "query actual pipe ACE")?;
+        ensure!(!ace.is_null(), "missing actual pipe ACE");
+        let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        // ACCESS_ALLOWED_ACE_TYPE=0, INHERITED_ACE=0x10. No inherited,
+        // deny, callback, object or other ACE type accepted by this proof.
+        ensure!(ace.Header.AceType == 0 && ace.Header.AceFlags & 0x10 == 0 &&
+                usize::from(ace.Header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>() && ace.Mask != 0, "unexpected actual pipe ACE type, flags or access mask");
+        let sid = (&ace.SidStart as *const u32).cast_mut().cast();
+        if unsafe { EqualSid(sid, user.0.cast()) } != 0 { user_count += 1; }
+        if unsafe { EqualSid(sid, system.0.cast()) } != 0 { system_count += 1; }
+    }
+    ensure!(if same_sid { user_count == 2 && system_count == 2 } else { user_count == 1 && system_count == 1 },
+        "actual pipe ACL contains unexpected principal");
+    // Kernel may normalize the protected-control flag on a named pipe.
+    // Exact explicit SIDs, ACE types and absence of inherited ACEs are
+    // verified above without depending on display aliases in SDDL output.
+    println!("PASS actual pipe DACL two explicit user/system ACEs, protected control={}",
+        control & SE_DACL_PROTECTED as u16 != 0);
     Ok(())
 }

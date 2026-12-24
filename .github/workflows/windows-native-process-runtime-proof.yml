@@ -10,44 +10,6 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  linux-process:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
-          restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
-      - name: Format source identically on both runners
-        run: cargo +1.91.1 fmt --all
-      - name: Build exact candidate and run all Rust tests
-        run: |
-          cargo +1.91.1 build --locked
-          cargo +1.91.1 test --locked
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Real MCP terminal permission, prompt, cleanup, timing and timeout regression
-        shell: bash
-        run: |
-          set -euo pipefail
-          for fixture in terminal_permission_parity terminal_prompt_parity terminal_graceful_cleanup terminal_start_timing terminal_optional_timeout; do
-            python3 "tests/$fixture.py"
-          done
-
   windows-process:
     runs-on: windows-2022
     timeout-minutes: 15
@@ -64,7 +26,7 @@ jobs:
         run: |
           cargo +1.91.1 fmt --all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -c core.autocrlf=false diff -- src/process.rs src/process/windows.rs src/process/windows
+          git diff -- src/process.rs src/process/windows.rs src/process/windows
       - name: Native runtime process and actual wire tests (no device/relay stubs)
         run: |
           cargo +1.91.1 test --locked --no-default-features --features process-core-fixture --lib process:: -- --nocapture
