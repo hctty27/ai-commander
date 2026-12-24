@@ -22,6 +22,9 @@ pub const SEARCH_TOOLS: &[&str] = &[
     "list_searches",
 ];
 const MAX_FILE: usize = 1024 * 1024;
+// Below this size the existing line loop is cheaper than locating matches
+// in a line index; keep the whole-file negative prefilter for all literals.
+const SPARSE_MATCH_MIN_BYTES: usize = 8 * 1024;
 const MAX_ROWS: usize = 25000;
 const MAX_VISITED: usize = 20000;
 const MAX_MATCHES: usize = 10000;
@@ -215,6 +218,9 @@ impl Query {
         // including Unicode case folding. A whole-file positive is only a
         // possibility, never an emitted result (it can span line boundaries).
         self.literal && self.regex.as_ref().is_some_and(|r| !r.is_match(text))
+    }
+    fn sparse_matches(&self, text: &str) -> bool {
+        self.single_line_literal && text.len() >= SPARSE_MATCH_MIN_BYTES
     }
     fn office_target(&self, root: &Path, extensions: &[&str]) -> bool {
         if self.filename.is_some() {
@@ -1220,11 +1226,11 @@ fn scan(
         let lines = text.lines().collect::<Vec<_>>();
         let regex = q.regex.as_ref().unwrap();
         let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
-        let matches =
-            match collect_line_matches(text, &lines, regex, q.single_line_literal, remaining, s) {
-                Ok(matches) => matches,
-                Err(o) => return Ok((o, None)),
-            };
+        let sparse = q.sparse_matches(text);
+        let matches = match collect_line_matches(text, &lines, regex, sparse, remaining, s) {
+            Ok(matches) => matches,
+            Err(o) => return Ok((o, None)),
+        };
         let mut last = None;
         for (i, (n, _)) in matches.iter().enumerate() {
             let start = n
@@ -1568,6 +1574,9 @@ mod tests {
         let q = Query::parse(&json!({}), "needle", "content").unwrap();
         assert!(q.single_line_literal);
         assert!(q.literal_file_has_no_match("other text"));
+        assert!(!q.sparse_matches(&"x".repeat(SPARSE_MATCH_MIN_BYTES - 1)));
+        assert!(q.sparse_matches(&"x".repeat(SPARSE_MATCH_MIN_BYTES)));
+        assert!(q.sparse_matches(&"x".repeat(SPARSE_MATCH_MIN_BYTES + 1)));
         for pattern in [
             "",
             "^needle$",
