@@ -1,0 +1,71 @@
+name: BI_RLE4 native parity probe
+on:
+  push:
+    branches: ['test/bmp-rle4-parity-20261224']
+permissions:
+  contents: read
+jobs:
+  frozen-and-native:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile frozen original and verify exact fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd frozen-upstream && npm ci --ignore-scripts --no-audit --no-fund && ./node_modules/.bin/tsc)
+          python3 tests/bmp_rle4_parity.py fixture "$RUNNER_TEMP/bmp-rle4.json"
+          cmp "$RUNNER_TEMP/bmp-rle4.json" tests/bmp_rle4_fixture.json
+          node tests/upstream_bmp_rle4_reference.mjs frozen-upstream tests/bmp_rle4_fixture.json | tee original-bmp-rle4.log
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - name: Locked decoder exact RLE4/RLE8 pixels
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --lib image_write::rle -- --nocapture | tee bmp-rle-pixels.log
+      - run: cargo +1.91.1 build --locked --bin agent --bin server
+      - name: Real isolated MCP and prior RLE8/raster regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/bmp_rle4_parity.py candidate | tee bmp-rle4-native.log
+          python3 tests/bmp_rle8_parity.py candidate | tee bmp-rle8-native.log
+          python3 tests/image_write_parity.py candidate | tee raster-native.log
+          sha256sum target/debug/agent target/debug/server tests/bmp_rle4_fixture.json > bmp-rle4-native.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bmp-rle4-native-evidence
+          path: |
+            original-bmp-rle4.log
+            bmp-rle-pixels.log
+            bmp-rle4-native.log
+            bmp-rle8-native.log
+            raster-native.log
+            bmp-rle4-native.sha256
