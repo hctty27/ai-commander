@@ -41,6 +41,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
+ "gif",
  "globset",
  "ignore",
  "image",
@@ -69,6 +70,7 @@ dependencies = [
  "ttf-parser",
  "url",
  "uuid",
+ "weezl",
  "windows-sys 0.61.2",
  "yaml-rust2",
  "zip",
@@ -1100,6 +1102,15 @@ dependencies = [
  "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "weezl",
 ]
 
 [[package]]

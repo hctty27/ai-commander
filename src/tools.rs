@@ -689,7 +689,10 @@ impl Executor {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+                if matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
+                ) {
                     use base64::{Engine, engine::general_purpose::STANDARD};
                     ensure!(mode == "rewrite", "Image append not supported.");
                     const MAX_IMAGE_BYTES: usize = 700_000;

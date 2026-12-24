@@ -151,6 +151,7 @@ pub(crate) fn existing_image_signature(dir: &Dir, p: &Path, ext: &str) -> Result
         "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
         "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
         "bmp" => bytes.starts_with(b"BM"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         _ => false,
     })
 }
