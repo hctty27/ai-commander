@@ -1,0 +1,5595 @@
+{
+  "upstream": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+  "platform": "linux",
+  "tables": {
+    "$id": 1,
+    "$object": {
+      "PROGRAMS": {
+        "$id": 2,
+        "$map": [
+          [
+            "env",
+            {
+              "$id": 3,
+              "$object": {
+                "letters": "uCPLUa",
+                "flags": "i0v",
+                "long": {
+                  "$id": 4,
+                  "$array": [
+                    "unset",
+                    "chdir",
+                    "argv0"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 5,
+                  "$array": [
+                    "ignore-environment",
+                    "null",
+                    "debug",
+                    "block-signal",
+                    "default-signal",
+                    "ignore-signal",
+                    "list-signal-handling",
+                    "help",
+                    "version"
+                  ]
+                },
+                "assignments": true,
+                "texts": {
+                  "$id": 6,
+                  "$object": {
+                    "letters": "S",
+                    "long": {
+                      "$id": 7,
+                      "$array": [
+                        "split-string"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "nohup",
+            {
+              "$id": 8,
+              "$object": {
+                "longFlags": {
+                  "$id": 9,
+                  "$array": [
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "xargs",
+            {
+              "$id": 10,
+              "$object": {
+                "letters": "adEIJLnPRSs",
+                "attachedLetters": "eil",
+                "flags": "0oprtx",
+                "long": {
+                  "$id": 11,
+                  "$array": [
+                    "arg-file",
+                    "delimiter",
+                    "max-args",
+                    "max-chars",
+                    "max-lines",
+                    "max-procs",
+                    "process-slot-var"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 12,
+                  "$array": [
+                    "null",
+                    "eof",
+                    "replace",
+                    "open-tty",
+                    "interactive",
+                    "no-run-if-empty",
+                    "show-limits",
+                    "verbose",
+                    "exit",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "timeout",
+            {
+              "$id": 13,
+              "$object": {
+                "letters": "ks",
+                "flags": "fpv",
+                "long": {
+                  "$id": 14,
+                  "$array": [
+                    "kill-after",
+                    "signal"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 15,
+                  "$array": [
+                    "foreground",
+                    "preserve-status",
+                    "verbose",
+                    "help",
+                    "version"
+                  ]
+                },
+                "before": 1,
+                "noProgramWords": {
+                  "$id": 16,
+                  "$array": [
+                    "/t",
+                    "/nobreak"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "nice",
+            {
+              "$id": 17,
+              "$object": {
+                "letters": "n",
+                "attachedLetters": "0123456789",
+                "long": {
+                  "$id": 18,
+                  "$array": [
+                    "adjustment"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 19,
+                  "$array": [
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "stdbuf",
+            {
+              "$id": 20,
+              "$object": {
+                "letters": "ioe",
+                "long": {
+                  "$id": 21,
+                  "$array": [
+                    "input",
+                    "output",
+                    "error"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 22,
+                  "$array": [
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "setsid",
+            {
+              "$id": 23,
+              "$object": {
+                "flags": "cfwhV",
+                "longFlags": {
+                  "$id": 24,
+                  "$array": [
+                    "ctty",
+                    "fork",
+                    "wait",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "chroot",
+            {
+              "$id": 25,
+              "$object": {
+                "letters": "Ggu",
+                "flags": "n",
+                "long": {
+                  "$id": 26,
+                  "$array": [
+                    "groups",
+                    "userspec"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 27,
+                  "$array": [
+                    "skip-chdir",
+                    "help",
+                    "version"
+                  ]
+                },
+                "before": 1
+              }
+            }
+          ],
+          [
+            "sudo",
+            {
+              "$id": 28,
+              "$object": {
+                "letters": "aCcDghpRrTtUu",
+                "flags": "ABbEeHiKklNnPSsVv",
+                "long": {
+                  "$id": 29,
+                  "$array": [
+                    "auth-type",
+                    "chdir",
+                    "chroot",
+                    "close-from",
+                    "command-timeout",
+                    "group",
+                    "host",
+                    "login-class",
+                    "other-user",
+                    "prompt",
+                    "role",
+                    "type",
+                    "user"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 30,
+                  "$array": [
+                    "askpass",
+                    "bell",
+                    "background",
+                    "preserve-env",
+                    "edit",
+                    "set-home",
+                    "help",
+                    "login",
+                    "remove-timestamp",
+                    "reset-timestamp",
+                    "list",
+                    "no-update",
+                    "non-interactive",
+                    "preserve-groups",
+                    "stdin",
+                    "shell",
+                    "version",
+                    "validate",
+                    "new-window",
+                    "disable-input",
+                    "inline"
+                  ]
+                },
+                "assignments": true
+              }
+            }
+          ],
+          [
+            "doas",
+            {
+              "$id": 31,
+              "$object": {
+                "letters": "au",
+                "flags": "ns",
+                "noProgram": "CL"
+              }
+            }
+          ],
+          [
+            "pkexec",
+            {
+              "$id": 32,
+              "$object": {
+                "long": {
+                  "$id": 33,
+                  "$array": [
+                    "user"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 34,
+                  "$array": [
+                    "keep-cwd",
+                    "disable-internal-agent",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "busybox",
+            {
+              "$id": 35,
+              "$object": {
+                "noProgramWords": {
+                  "$id": 36,
+                  "$array": [
+                    "--list",
+                    "--list-full",
+                    "--install",
+                    "--show",
+                    "--help"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "wsl",
+            {
+              "$id": 37,
+              "$object": {
+                "letters": "du",
+                "flags": "e",
+                "long": {
+                  "$id": 38,
+                  "$array": [
+                    "cd",
+                    "distribution",
+                    "distribution-id",
+                    "user",
+                    "shell-type"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 39,
+                  "$array": [
+                    "exec",
+                    "system"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "nsenter",
+            {
+              "$id": 40,
+              "$object": {
+                "letters": "tNGS",
+                "attachedLetters": "muinpUCTrwW",
+                "flags": "aeFZchV",
+                "long": {
+                  "$id": 41,
+                  "$array": [
+                    "target",
+                    "net-socket",
+                    "setgid",
+                    "setuid"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 42,
+                  "$array": [
+                    "all",
+                    "mount",
+                    "uts",
+                    "ipc",
+                    "net",
+                    "pid",
+                    "user",
+                    "user-parent",
+                    "cgroup",
+                    "time",
+                    "keep-caps",
+                    "preserve-credentials",
+                    "root",
+                    "wd",
+                    "wdns",
+                    "env",
+                    "no-fork",
+                    "follow-context",
+                    "join-cgroup",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "unshare",
+            {
+              "$id": 43,
+              "$object": {
+                "letters": "lRwSG",
+                "attachedLetters": "imnpuUCT",
+                "flags": "frchV",
+                "long": {
+                  "$id": 44,
+                  "$array": [
+                    "load-interp",
+                    "map-user",
+                    "map-users",
+                    "map-group",
+                    "map-groups",
+                    "owner",
+                    "propagation",
+                    "setgroups",
+                    "root",
+                    "wd",
+                    "setuid",
+                    "setgid",
+                    "monotonic",
+                    "boottime",
+                    "whitelist-env"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 45,
+                  "$array": [
+                    "ipc",
+                    "mount",
+                    "net",
+                    "pid",
+                    "uts",
+                    "user",
+                    "cgroup",
+                    "time",
+                    "fork",
+                    "forward-signals",
+                    "keep-caps",
+                    "kill-child",
+                    "mount-proc",
+                    "mount-binfmt",
+                    "map-auto",
+                    "map-subids",
+                    "map-root-user",
+                    "map-current-user",
+                    "clear-env",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "ionice",
+            {
+              "$id": 46,
+              "$object": {
+                "letters": "cn",
+                "flags": "thV",
+                "long": {
+                  "$id": 47,
+                  "$array": [
+                    "class",
+                    "classdata"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 48,
+                  "$array": [
+                    "ignore",
+                    "help",
+                    "version"
+                  ]
+                },
+                "noProgram": "pPu",
+                "noProgramLong": {
+                  "$id": 49,
+                  "$array": [
+                    "pid",
+                    "pgid",
+                    "uid"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "taskset",
+            {
+              "$id": 50,
+              "$object": {
+                "flags": "achV",
+                "longFlags": {
+                  "$id": 51,
+                  "$array": [
+                    "all-tasks",
+                    "cpu-list",
+                    "help",
+                    "version"
+                  ]
+                },
+                "noProgram": "p",
+                "noProgramLong": {
+                  "$id": 52,
+                  "$array": [
+                    "pid"
+                  ]
+                },
+                "before": 1
+              }
+            }
+          ],
+          [
+            "chrt",
+            {
+              "$id": 53,
+              "$object": {
+                "letters": "TPDUX",
+                "flags": "ofrbideGORavhV",
+                "long": {
+                  "$id": 54,
+                  "$array": [
+                    "sched-runtime",
+                    "sched-period",
+                    "sched-deadline",
+                    "clamp-min",
+                    "clamp-max"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 55,
+                  "$array": [
+                    "other",
+                    "fifo",
+                    "rr",
+                    "batch",
+                    "idle",
+                    "deadline",
+                    "ext",
+                    "reclaim-grub",
+                    "deadline-overrun",
+                    "reset-on-fork",
+                    "all-tasks",
+                    "verbose",
+                    "help",
+                    "version"
+                  ]
+                },
+                "noProgram": "mp",
+                "noProgramLong": {
+                  "$id": 56,
+                  "$array": [
+                    "max",
+                    "pid"
+                  ]
+                },
+                "before": 1,
+                "beforeOptional": true
+              }
+            }
+          ],
+          [
+            "numactl",
+            {
+              "$id": 57,
+              "$object": {
+                "letters": "iwmNCpP",
+                "flags": "alb",
+                "long": {
+                  "$id": 58,
+                  "$array": [
+                    "interleave",
+                    "weighted-interleave",
+                    "membind",
+                    "cpunodebind",
+                    "physcpubind",
+                    "preferred",
+                    "preferred-many",
+                    "offset",
+                    "shmmode",
+                    "length"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 59,
+                  "$array": [
+                    "all",
+                    "localalloc",
+                    "balancing",
+                    "cpu-compress",
+                    "huge",
+                    "strict",
+                    "touch",
+                    "dump",
+                    "dump-nodes"
+                  ]
+                },
+                "noProgram": "sH",
+                "noProgramLong": {
+                  "$id": 60,
+                  "$array": [
+                    "show",
+                    "hardware",
+                    "version",
+                    "shm",
+                    "shmid",
+                    "file"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "prlimit",
+            {
+              "$id": 61,
+              "$object": {
+                "letters": "o",
+                "attachedLetters": "cdefilmnqrstuvxy",
+                "flags": "hV",
+                "long": {
+                  "$id": 62,
+                  "$array": [
+                    "output"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 63,
+                  "$array": [
+                    "noheadings",
+                    "raw",
+                    "verbose",
+                    "help",
+                    "version",
+                    "core",
+                    "data",
+                    "nice",
+                    "fsize",
+                    "sigpending",
+                    "memlock",
+                    "rss",
+                    "nofile",
+                    "msgqueue",
+                    "rtprio",
+                    "stack",
+                    "cpu",
+                    "nproc",
+                    "as",
+                    "locks",
+                    "rttime"
+                  ]
+                },
+                "noProgram": "p",
+                "noProgramLong": {
+                  "$id": 64,
+                  "$array": [
+                    "pid"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "setpriv",
+            {
+              "$id": 65,
+              "$object": {
+                "flags": "hV",
+                "long": {
+                  "$id": 66,
+                  "$array": [
+                    "groups",
+                    "inh-caps",
+                    "ambient-caps",
+                    "bounding-set",
+                    "rgid",
+                    "egid",
+                    "regid",
+                    "ruid",
+                    "euid",
+                    "reuid",
+                    "securebits",
+                    "pdeathsig",
+                    "ptracer",
+                    "selinux-label",
+                    "apparmor-profile",
+                    "landlock-access",
+                    "landlock-rule",
+                    "seccomp-filter"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 67,
+                  "$array": [
+                    "clear-groups",
+                    "keep-groups",
+                    "init-groups",
+                    "nnp",
+                    "no-new-privs",
+                    "reset-env",
+                    "help",
+                    "version"
+                  ]
+                },
+                "noProgram": "d",
+                "noProgramLong": {
+                  "$id": 68,
+                  "$array": [
+                    "dump",
+                    "list-caps"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "capsh",
+            {
+              "$id": 69,
+              "$object": {
+                "equalsOnly": true,
+                "programOptions": {
+                  "$id": 70,
+                  "$object": {
+                    "long": {
+                      "$id": 71,
+                      "$array": [
+                        "shell"
+                      ]
+                    },
+                    "default": "bash"
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "cpulimit",
+            {
+              "$id": 72,
+              "$object": {
+                "letters": "lcs",
+                "flags": "bfqkmrvzh",
+                "long": {
+                  "$id": 73,
+                  "$array": [
+                    "limit",
+                    "cpu",
+                    "signal"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 74,
+                  "$array": [
+                    "background",
+                    "foreground",
+                    "quiet",
+                    "kill",
+                    "monitor-forks",
+                    "restore",
+                    "verbose",
+                    "lazy",
+                    "help"
+                  ]
+                },
+                "noProgram": "peP",
+                "noProgramLong": {
+                  "$id": 75,
+                  "$array": [
+                    "pid",
+                    "exe",
+                    "path"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "systemd-run",
+            {
+              "$id": 76,
+              "$object": {
+                "letters": "upEHMC",
+                "flags": "rdRtTPSqvGh",
+                "long": {
+                  "$id": 77,
+                  "$array": [
+                    "unit",
+                    "property",
+                    "description",
+                    "slice",
+                    "expand-environment",
+                    "service-type",
+                    "uid",
+                    "gid",
+                    "nice",
+                    "working-directory",
+                    "root-directory",
+                    "setenv",
+                    "output",
+                    "on-active",
+                    "on-boot",
+                    "on-startup",
+                    "on-unit-active",
+                    "on-unit-inactive",
+                    "on-calendar",
+                    "path-property",
+                    "socket-property",
+                    "timer-property",
+                    "job-mode",
+                    "background",
+                    "host",
+                    "machine",
+                    "capsule",
+                    "json"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 78,
+                  "$array": [
+                    "scope",
+                    "slice-inherit",
+                    "remain-after-exit",
+                    "send-sighup",
+                    "same-dir",
+                    "same-root-dir",
+                    "pty",
+                    "pty-late",
+                    "pipe",
+                    "shell",
+                    "quiet",
+                    "verbose",
+                    "on-clock-change",
+                    "on-timezone-change",
+                    "no-block",
+                    "wait",
+                    "collect",
+                    "ignore-failure",
+                    "user",
+                    "system",
+                    "no-ask-password",
+                    "help",
+                    "version",
+                    "no-pager"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "run0",
+            {
+              "$id": 79,
+              "$object": {
+                "letters": "ugD",
+                "flags": "kKinh",
+                "long": {
+                  "$id": 80,
+                  "$array": [
+                    "unit",
+                    "property",
+                    "description",
+                    "slice",
+                    "user",
+                    "group",
+                    "nice",
+                    "chdir",
+                    "setenv",
+                    "background",
+                    "shell-prompt-prefix",
+                    "lightweight",
+                    "area",
+                    "machine"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 81,
+                  "$array": [
+                    "slice-inherit",
+                    "reset-timestamp",
+                    "remove-timestamp",
+                    "via-shell",
+                    "pty",
+                    "pty-late",
+                    "pipe",
+                    "empower",
+                    "same-root-dir",
+                    "non-interactive",
+                    "no-ask-password",
+                    "help",
+                    "version"
+                  ]
+                },
+                "noProgram": "v",
+                "noProgramLong": {
+                  "$id": 82,
+                  "$array": [
+                    "validate"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "strace",
+            {
+              "$id": 83,
+              "$object": {
+                "letters": "eEpubIPaoOsSUX",
+                "flags": "DfcCdhiknNqrtTvVwxyYzZAF",
+                "long": {
+                  "$id": 84,
+                  "$array": [
+                    "env",
+                    "attach",
+                    "user",
+                    "argv0",
+                    "detach-on",
+                    "interruptible",
+                    "syscall-limit",
+                    "trace",
+                    "trace-fds",
+                    "signal",
+                    "status",
+                    "trace-path",
+                    "columns",
+                    "abbrev",
+                    "verbose",
+                    "raw",
+                    "read",
+                    "write",
+                    "silent",
+                    "silence",
+                    "kvm",
+                    "namespace",
+                    "stack-trace-frame-limit",
+                    "output",
+                    "color",
+                    "string-limit",
+                    "const-print-style",
+                    "summary-syscall-overhead",
+                    "summary-sort-by",
+                    "summary-columns",
+                    "inject",
+                    "fault"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 85,
+                  "$array": [
+                    "daemonize",
+                    "follow-forks",
+                    "output-separately",
+                    "kill-on-exit",
+                    "successful-only",
+                    "failed-only",
+                    "quiet",
+                    "decode-fds",
+                    "decode-pids",
+                    "pidns-translation",
+                    "instruction-pointer",
+                    "syscall-number",
+                    "arg-names",
+                    "stack-trace",
+                    "output-append-mode",
+                    "relative-timestamps",
+                    "absolute-timestamps",
+                    "timestamps",
+                    "syscall-times",
+                    "no-abbrev",
+                    "strings-in-hex",
+                    "summary-only",
+                    "summary",
+                    "summary-wall-clock",
+                    "debug",
+                    "help",
+                    "seccomp-bpf",
+                    "tips",
+                    "version",
+                    "always-show-pid",
+                    "secontext"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "ltrace",
+            {
+              "$id": 86,
+              "$object": {
+                "letters": "aAdDeFlnopsuwx",
+                "flags": "bcCfhiLrStTV",
+                "long": {
+                  "$id": 87,
+                  "$array": [
+                    "align",
+                    "max-depth",
+                    "debug",
+                    "config",
+                    "library",
+                    "indent",
+                    "output",
+                    "where"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 88,
+                  "$array": [
+                    "no-signals",
+                    "demangle",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "time",
+            {
+              "$id": 89,
+              "$object": {
+                "letters": "fo",
+                "flags": "paqvV",
+                "long": {
+                  "$id": 90,
+                  "$array": [
+                    "format",
+                    "output"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 91,
+                  "$array": [
+                    "portability",
+                    "append",
+                    "verbose",
+                    "quiet",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "firejail",
+            {
+              "$id": 92,
+              "$object": {
+                "equalsOnly": true,
+                "flags": "c",
+                "noProgram": "?",
+                "noProgramLong": {
+                  "$id": 93,
+                  "$array": [
+                    "list",
+                    "tree",
+                    "top",
+                    "netstats",
+                    "nettrace",
+                    "icmptrace",
+                    "dnstrace",
+                    "snitrace",
+                    "version",
+                    "help",
+                    "debug-caps",
+                    "debug-errnos",
+                    "debug-syscalls",
+                    "debug-syscalls32",
+                    "debug-protocols",
+                    "shutdown",
+                    "bandwidth",
+                    "ids-init",
+                    "ids-check",
+                    "ls",
+                    "get",
+                    "put",
+                    "cat"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "bwrap",
+            {
+              "$id": 94,
+              "$object": {
+                "long": {
+                  "$id": 95,
+                  "$array": [
+                    "args",
+                    "userns",
+                    "userns2",
+                    "pidns",
+                    "uid",
+                    "gid",
+                    "hostname",
+                    "chdir",
+                    "unsetenv",
+                    "lock-file",
+                    "sync-fd",
+                    "perms",
+                    "size",
+                    "remount-ro",
+                    "proc",
+                    "dev",
+                    "tmpfs",
+                    "mqueue",
+                    "dir",
+                    "seccomp",
+                    "add-seccomp-fd",
+                    "exec-label",
+                    "file-label",
+                    "block-fd",
+                    "userns-block-fd",
+                    "info-fd",
+                    "json-status-fd",
+                    "cap-add",
+                    "cap-drop"
+                  ]
+                },
+                "longPairs": {
+                  "$id": 96,
+                  "$array": [
+                    "setenv",
+                    "bind",
+                    "bind-try",
+                    "dev-bind",
+                    "dev-bind-try",
+                    "ro-bind",
+                    "ro-bind-try",
+                    "file",
+                    "bind-data",
+                    "ro-bind-data",
+                    "symlink",
+                    "chmod"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 97,
+                  "$array": [
+                    "help",
+                    "version",
+                    "unshare-user",
+                    "unshare-user-try",
+                    "unshare-ipc",
+                    "unshare-pid",
+                    "unshare-net",
+                    "unshare-uts",
+                    "unshare-cgroup",
+                    "unshare-cgroup-try",
+                    "unshare-all",
+                    "share-net",
+                    "disable-userns",
+                    "assert-userns-disabled",
+                    "clearenv",
+                    "new-session",
+                    "die-with-parent",
+                    "as-pid-1"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "unbuffer",
+            {
+              "$id": 98,
+              "$object": {
+                "flags": "p"
+              }
+            }
+          ],
+          [
+            "rlwrap",
+            {
+              "$id": 99,
+              "$object": {
+                "letters": "bCDefgHlMOPqsStwz",
+                "attachedLetters": "aAmp",
+                "flags": "cEhiInNorRUvW",
+                "long": {
+                  "$id": 100,
+                  "$array": [
+                    "break-chars",
+                    "command-name",
+                    "history-no-dupes",
+                    "extra-char-after-completion",
+                    "file",
+                    "forget-matching",
+                    "history-filename",
+                    "logfile",
+                    "multi-line-ext",
+                    "only-cook",
+                    "pre-given",
+                    "quote-characters",
+                    "histsize",
+                    "substitute-prompt",
+                    "set-term-name",
+                    "wait-before-prompt",
+                    "filter"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 101,
+                  "$array": [
+                    "always-readline",
+                    "ansi-colour-aware",
+                    "complete-filenames",
+                    "always-echo",
+                    "help",
+                    "case-insensitive",
+                    "pass-sigint-as-sigterm",
+                    "multi-line",
+                    "no-warnings",
+                    "no-children",
+                    "one-shot",
+                    "prompt-colour",
+                    "remember",
+                    "renice",
+                    "mirror-arguments",
+                    "version",
+                    "polling"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "chpst",
+            {
+              "$id": 102,
+              "$object": {
+                "letters": "uUbe/nlLmdopfct",
+                "flags": "vVP012"
+              }
+            }
+          ],
+          [
+            "setuidgid",
+            {
+              "$id": 103,
+              "$object": {
+                "before": 1
+              }
+            }
+          ],
+          [
+            "start-stop-daemon",
+            {
+              "$id": 104,
+              "$object": {
+                "letters": "pnugsRcrdONPIk",
+                "flags": "StoqbCmv",
+                "long": {
+                  "$id": 105,
+                  "$array": [
+                    "pid",
+                    "ppid",
+                    "pidfile",
+                    "name",
+                    "user",
+                    "group",
+                    "signal",
+                    "retry",
+                    "chuid",
+                    "chroot",
+                    "chdir",
+                    "notify-timeout",
+                    "output",
+                    "nicelevel",
+                    "procsched",
+                    "iosched",
+                    "umask"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 106,
+                  "$array": [
+                    "start",
+                    "test",
+                    "oknodo",
+                    "quiet",
+                    "background",
+                    "notify-await",
+                    "no-close",
+                    "make-pidfile",
+                    "remove-pidfile",
+                    "verbose"
+                  ]
+                },
+                "noProgram": "KTHV",
+                "noProgramLong": {
+                  "$id": 107,
+                  "$array": [
+                    "stop",
+                    "status",
+                    "help",
+                    "version"
+                  ]
+                },
+                "programOptions": {
+                  "$id": 108,
+                  "$object": {
+                    "letters": "xa",
+                    "long": {
+                      "$id": 109,
+                      "$array": [
+                        "exec",
+                        "startas"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "caffeinate",
+            {
+              "$id": 110,
+              "$object": {
+                "letters": "tw",
+                "flags": "dimsu"
+              }
+            }
+          ],
+          [
+            "arch",
+            {
+              "$id": 111,
+              "$object": {
+                "wordOptions": true,
+                "long": {
+                  "$id": 112,
+                  "$array": [
+                    "arch",
+                    "d",
+                    "e"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 113,
+                  "$array": [
+                    "32",
+                    "64",
+                    "i386",
+                    "x86_64",
+                    "x86_64h",
+                    "arm64",
+                    "arm64e",
+                    "c",
+                    "h"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "sandbox-exec",
+            {
+              "$id": 114,
+              "$object": {
+                "letters": "fnpD"
+              }
+            }
+          ],
+          [
+            "find",
+            {
+              "$id": 115,
+              "$object": {
+                "programAfter": {
+                  "$id": 116,
+                  "$object": {
+                    "words": {
+                      "$id": 117,
+                      "$array": [
+                        "-exec",
+                        "-execdir",
+                        "-ok",
+                        "-okdir"
+                      ]
+                    },
+                    "ends": {
+                      "$id": 118,
+                      "$array": [
+                        ";",
+                        "+"
+                      ]
+                    },
+                    "values": {
+                      "$id": 119,
+                      "$array": [
+                        "-amin",
+                        "-anewer",
+                        "-atime",
+                        "-Bmin",
+                        "-Bnewer",
+                        "-Btime",
+                        "-cmin",
+                        "-cnewer",
+                        "-context",
+                        "-ctime",
+                        "-D",
+                        "-f",
+                        "-files0-from",
+                        "-flags",
+                        "-fls",
+                        "-fprint",
+                        "-fprint0",
+                        "-fprintf",
+                        "-fstype",
+                        "-gid",
+                        "-group",
+                        "-ilname",
+                        "-iname",
+                        "-inum",
+                        "-ipath",
+                        "-iregex",
+                        "-iwholename",
+                        "-links",
+                        "-lname",
+                        "-maxdepth",
+                        "-mindepth",
+                        "-mmin",
+                        "-mtime",
+                        "-name",
+                        "-newer",
+                        "-path",
+                        "-perm",
+                        "-printf",
+                        "-regex",
+                        "-regextype",
+                        "-samefile",
+                        "-size",
+                        "-type",
+                        "-uid",
+                        "-used",
+                        "-user",
+                        "-wholename",
+                        "-xattrname",
+                        "-xtype",
+                        "-neweraa",
+                        "-neweraB",
+                        "-newerac",
+                        "-neweram",
+                        "-newerat",
+                        "-newerBa",
+                        "-newerBB",
+                        "-newerBc",
+                        "-newerBm",
+                        "-newerBt",
+                        "-newerca",
+                        "-newercB",
+                        "-newercc",
+                        "-newercm",
+                        "-newerct",
+                        "-newerma",
+                        "-newermB",
+                        "-newermc",
+                        "-newermm",
+                        "-newermt",
+                        "-newerta",
+                        "-newertB",
+                        "-newertc",
+                        "-newertm",
+                        "-newertt"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "parallel",
+            {
+              "$id": 120,
+              "$object": {
+                "letters": "aCdEIjJnNPsLS",
+                "attachedLetters": "eil",
+                "flags": "0kmqrtuvXx",
+                "long": {
+                  "$id": 121,
+                  "$array": [
+                    "arg-file",
+                    "arg-file-sep",
+                    "arg-sep",
+                    "basefile",
+                    "bf",
+                    "basenamereplace",
+                    "bnr",
+                    "basenameextensionreplace",
+                    "bner",
+                    "bin",
+                    "block",
+                    "block-size",
+                    "block-timeout",
+                    "bt",
+                    "colsep",
+                    "combineexec",
+                    "compress-program",
+                    "decompress-program",
+                    "delay",
+                    "delimiter",
+                    "dirnamereplace",
+                    "dnr",
+                    "env",
+                    "extensionreplace",
+                    "er",
+                    "filter",
+                    "group-by",
+                    "halt",
+                    "halt-on-error",
+                    "header",
+                    "jobs",
+                    "max-procs",
+                    "joblog",
+                    "jl",
+                    "limit",
+                    "load",
+                    "match",
+                    "max-args",
+                    "max-chars",
+                    "max-replace-args",
+                    "memfree",
+                    "memsuspend",
+                    "milestone",
+                    "minversion",
+                    "nice",
+                    "parens",
+                    "process-slot-var",
+                    "profile",
+                    "recend",
+                    "recstart",
+                    "results",
+                    "res",
+                    "retries",
+                    "return",
+                    "rpl",
+                    "rsync-opts",
+                    "sshlogin",
+                    "sshloginfile",
+                    "tagstring",
+                    "timeout",
+                    "tmpdir",
+                    "workdir",
+                    "wd"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 122,
+                  "$array": [
+                    "eof",
+                    "max-lines",
+                    "keep-order",
+                    "tag",
+                    "dry-run",
+                    "pipe",
+                    "group",
+                    "ungroup",
+                    "line-buffer",
+                    "progress",
+                    "eta",
+                    "bar",
+                    "verbose",
+                    "null",
+                    "quote",
+                    "no-run-if-empty",
+                    "shuf",
+                    "tty",
+                    "xargs",
+                    "cleanup",
+                    "transfer",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "xterm",
+            {
+              "$id": 123,
+              "$object": {
+                "wordOptions": true,
+                "plus": true,
+                "long": {
+                  "$id": 124,
+                  "$array": [
+                    "b",
+                    "bcf",
+                    "bcn",
+                    "bd",
+                    "bg",
+                    "bw",
+                    "cc",
+                    "class",
+                    "cr",
+                    "display",
+                    "en",
+                    "fa",
+                    "fb",
+                    "fc",
+                    "fd",
+                    "fg",
+                    "fi",
+                    "fn",
+                    "font",
+                    "fs",
+                    "fw",
+                    "fwb",
+                    "fx",
+                    "geometry",
+                    "hc",
+                    "into",
+                    "kt",
+                    "lcc",
+                    "lf",
+                    "mc",
+                    "ms",
+                    "n",
+                    "name",
+                    "nb",
+                    "pf",
+                    "selbg",
+                    "selfg",
+                    "sh",
+                    "sl",
+                    "ti",
+                    "title",
+                    "tm",
+                    "tn",
+                    "T",
+                    "w",
+                    "xrm",
+                    "ziconbeep",
+                    "baudrate"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 125,
+                  "$array": [
+                    "e",
+                    "ah",
+                    "aw",
+                    "bc",
+                    "cb",
+                    "cjk_width",
+                    "cm",
+                    "cn",
+                    "cu",
+                    "dc",
+                    "fbb",
+                    "fbx",
+                    "fullscreen",
+                    "hf",
+                    "hm",
+                    "hold",
+                    "ie",
+                    "im",
+                    "itc",
+                    "j",
+                    "k8",
+                    "l",
+                    "lc",
+                    "leftbar",
+                    "ls",
+                    "maximized",
+                    "mb",
+                    "mesg",
+                    "mk_width",
+                    "nul",
+                    "pc",
+                    "pob",
+                    "rightbar",
+                    "rv",
+                    "rvc",
+                    "rw",
+                    "s",
+                    "samename",
+                    "sb",
+                    "sf",
+                    "si",
+                    "sk",
+                    "sm",
+                    "sp",
+                    "t",
+                    "tb",
+                    "toolbar",
+                    "u8",
+                    "ulc",
+                    "ulit",
+                    "ut",
+                    "vb",
+                    "wc",
+                    "wf",
+                    "iconic",
+                    "reverse",
+                    "help",
+                    "version"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "tmux",
+            {
+              "$id": 126,
+              "$object": {
+                "letters": "cfLST",
+                "flags": "2CDhlNuVv",
+                "subcommands": {
+                  "$id": 127,
+                  "$map": [
+                    [
+                      "new-session",
+                      {
+                        "$id": 128,
+                        "$object": {
+                          "letters": "cefFnstxy",
+                          "flags": "AdDEPX"
+                        }
+                      }
+                    ],
+                    [
+                      "new",
+                      {
+                        "$ref": 128
+                      }
+                    ],
+                    [
+                      "new-window",
+                      {
+                        "$id": 129,
+                        "$object": {
+                          "letters": "ceFnt",
+                          "flags": "abdEkPS"
+                        }
+                      }
+                    ],
+                    [
+                      "neww",
+                      {
+                        "$ref": 129
+                      }
+                    ],
+                    [
+                      "split-window",
+                      {
+                        "$id": 130,
+                        "$object": {
+                          "letters": "BceFlmpRsStT",
+                          "flags": "bdEfhIkPvWZ"
+                        }
+                      }
+                    ],
+                    [
+                      "splitw",
+                      {
+                        "$ref": 130
+                      }
+                    ],
+                    [
+                      "respawn-pane",
+                      {
+                        "$id": 131,
+                        "$object": {
+                          "letters": "cet",
+                          "flags": "Ek"
+                        }
+                      }
+                    ],
+                    [
+                      "respawnp",
+                      {
+                        "$ref": 131
+                      }
+                    ],
+                    [
+                      "respawn-window",
+                      {
+                        "$ref": 131
+                      }
+                    ],
+                    [
+                      "respawnw",
+                      {
+                        "$ref": 131
+                      }
+                    ]
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "screen",
+            {
+              "$id": 132,
+              "$object": {
+                "letters": "cehpsStT",
+                "flags": "aAdDfiLlmOPqRU",
+                "noProgram": "rxXQv",
+                "noProgramWords": {
+                  "$id": 133,
+                  "$array": [
+                    "-ls",
+                    "-list",
+                    "-wipe"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "gsudo",
+            {
+              "$id": 134,
+              "$object": {
+                "letters": "ui",
+                "flags": "nwskd",
+                "long": {
+                  "$id": 135,
+                  "$array": [
+                    "user",
+                    "integrity",
+                    "loglevel",
+                    "chdir"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 136,
+                  "$array": [
+                    "new",
+                    "wait",
+                    "keepShell",
+                    "keepWindow",
+                    "system",
+                    "ti",
+                    "direct",
+                    "loadProfile",
+                    "debug",
+                    "copyns",
+                    "copyev"
+                  ]
+                }
+              }
+            }
+          ],
+          [
+            "psexec",
+            {
+              "$id": 137,
+              "$object": {
+                "wordOptions": true,
+                "long": {
+                  "$id": 138,
+                  "$array": [
+                    "u",
+                    "p",
+                    "n",
+                    "r",
+                    "w",
+                    "a",
+                    "g"
+                  ]
+                },
+                "longFlags": {
+                  "$id": 139,
+                  "$array": [
+                    "s",
+                    "e",
+                    "h",
+                    "l",
+                    "x",
+                    "c",
+                    "f",
+                    "v",
+                    "d",
+                    "accepteula",
+                    "nobanner",
+                    "low",
+                    "belownormal",
+                    "abovenormal",
+                    "high",
+                    "realtime",
+                    "background"
+                  ]
+                },
+                "remote": {
+                  "$id": 140,
+                  "$array": [
+                    "\\\\",
+                    "@"
+                  ]
+                }
+              }
+            }
+          ]
+        ]
+      },
+      "POSIX_SHELL_COMMANDS": {
+        "$id": 141,
+        "$map": [
+          [
+            "exec",
+            {
+              "$id": 142,
+              "$object": {
+                "letters": "a",
+                "flags": "cl"
+              }
+            }
+          ],
+          [
+            "command",
+            {
+              "$id": 143,
+              "$object": {
+                "flags": "p",
+                "noProgram": "vV"
+              }
+            }
+          ]
+        ]
+      },
+      "FISH_COMMANDS": {
+        "$id": 144,
+        "$map": [
+          [
+            "and",
+            {
+              "$id": 145,
+              "$object": {}
+            }
+          ],
+          [
+            "or",
+            {
+              "$id": 146,
+              "$object": {}
+            }
+          ],
+          [
+            "not",
+            {
+              "$id": 147,
+              "$object": {}
+            }
+          ]
+        ]
+      },
+      "BASH_OPTIONS": {
+        "$id": 148,
+        "$object": {
+          "letters": "oO",
+          "flags": "abcefhiklmnprstuvxBCDEHPT",
+          "long": {
+            "$id": 149,
+            "$array": [
+              "init-file",
+              "rcfile"
+            ]
+          },
+          "longFlags": {
+            "$id": 150,
+            "$array": [
+              "debug",
+              "debugger",
+              "dump-po-strings",
+              "dump-strings",
+              "help",
+              "login",
+              "noediting",
+              "noprofile",
+              "norc",
+              "posix",
+              "pretty-print",
+              "protected",
+              "restricted",
+              "verbose",
+              "version",
+              "wordexp"
+            ]
+          },
+          "plus": true,
+          "groupValues": "words",
+          "operandRoles": {
+            "$id": 151,
+            "$object": {
+              "c": "text",
+              "s": "arguments"
+            }
+          }
+        }
+      },
+      "FISH_OPTIONS": {
+        "$id": 152,
+        "$object": {
+          "letters": "dfop",
+          "flags": "hilnNPv",
+          "long": {
+            "$id": 153,
+            "$array": [
+              "debug",
+              "debug-output",
+              "features",
+              "profile",
+              "profile-startup"
+            ]
+          },
+          "longFlags": {
+            "$id": 154,
+            "$array": [
+              "help",
+              "interactive",
+              "login",
+              "no-config",
+              "no-execute",
+              "print-debug-categories",
+              "print-rusage-self",
+              "private",
+              "version"
+            ]
+          },
+          "texts": {
+            "$id": 155,
+            "$object": {
+              "letters": "cC",
+              "long": {
+                "$id": 156,
+                "$array": [
+                  "command",
+                  "init-command"
+                ]
+              }
+            }
+          },
+          "optionsAfterTexts": true,
+          "operandRoles": {
+            "$id": 157,
+            "$object": {
+              "c": "arguments",
+              "command": "arguments"
+            }
+          }
+        }
+      },
+      "TEXT_PROGRAMS": {
+        "$id": 158,
+        "$map": [
+          [
+            "su",
+            {
+              "$id": 159,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 160,
+                  "$object": {
+                    "letters": "gGsw",
+                    "flags": "flmpP",
+                    "long": {
+                      "$id": 161,
+                      "$array": [
+                        "group",
+                        "supp-group",
+                        "shell",
+                        "whitelist-environment"
+                      ]
+                    },
+                    "longFlags": {
+                      "$id": 162,
+                      "$array": [
+                        "fast",
+                        "login",
+                        "preserve-environment",
+                        "pty",
+                        "help",
+                        "version"
+                      ]
+                    },
+                    "texts": {
+                      "$id": 163,
+                      "$object": {
+                        "letters": "c",
+                        "long": {
+                          "$id": 164,
+                          "$array": [
+                            "command",
+                            "session-command"
+                          ]
+                        }
+                      }
+                    },
+                    "optionsAfterTexts": true,
+                    "permute": true,
+                    "shellArgumentsAfter": 1
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "runuser",
+            {
+              "$id": 165,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 166,
+                  "$object": {
+                    "letters": "gGswu",
+                    "flags": "flmpP",
+                    "long": {
+                      "$id": 167,
+                      "$array": [
+                        "group",
+                        "supp-group",
+                        "shell",
+                        "whitelist-environment",
+                        "user"
+                      ]
+                    },
+                    "longFlags": {
+                      "$id": 168,
+                      "$array": [
+                        "fast",
+                        "login",
+                        "preserve-environment",
+                        "pty",
+                        "help",
+                        "version"
+                      ]
+                    },
+                    "texts": {
+                      "$id": 169,
+                      "$object": {
+                        "letters": "c",
+                        "long": {
+                          "$id": 170,
+                          "$array": [
+                            "command",
+                            "session-command"
+                          ]
+                        }
+                      }
+                    },
+                    "optionsAfterTexts": true,
+                    "permute": true,
+                    "shellArgumentsAfter": 1,
+                    "operandRoles": {
+                      "$id": 171,
+                      "$object": {
+                        "u": "program",
+                        "user": "program"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "sg",
+            {
+              "$id": 172,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 173,
+                  "$object": {
+                    "texts": {
+                      "$id": 174,
+                      "$object": {
+                        "letters": "c",
+                        "long": {
+                          "$id": 175,
+                          "$array": []
+                        }
+                      }
+                    },
+                    "optionsAfterTexts": true,
+                    "permute": true,
+                    "textOperands": 1
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "script",
+            {
+              "$id": 176,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 177,
+                  "$object": {
+                    "letters": "IOBTmEo",
+                    "attachedLetters": "t",
+                    "flags": "aefq",
+                    "long": {
+                      "$id": 178,
+                      "$array": [
+                        "log-in",
+                        "log-out",
+                        "log-io",
+                        "log-timing",
+                        "logging-format",
+                        "echo",
+                        "output-limit"
+                      ]
+                    },
+                    "longFlags": {
+                      "$id": 179,
+                      "$array": [
+                        "timing",
+                        "append",
+                        "return",
+                        "flush",
+                        "force",
+                        "quiet",
+                        "help",
+                        "version"
+                      ]
+                    },
+                    "texts": {
+                      "$id": 180,
+                      "$object": {
+                        "letters": "c",
+                        "long": {
+                          "$id": 181,
+                          "$array": [
+                            "command"
+                          ]
+                        }
+                      }
+                    },
+                    "optionsAfterTexts": true,
+                    "permute": true
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "flock",
+            {
+              "$id": 182,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 183,
+                  "$object": {
+                    "letters": "wE",
+                    "flags": "sxunoF",
+                    "long": {
+                      "$id": 184,
+                      "$array": [
+                        "timeout",
+                        "conflict-exit-code"
+                      ]
+                    },
+                    "longFlags": {
+                      "$id": 185,
+                      "$array": [
+                        "shared",
+                        "exclusive",
+                        "unlock",
+                        "nonblock",
+                        "close",
+                        "no-fork",
+                        "verbose",
+                        "help",
+                        "version"
+                      ]
+                    },
+                    "texts": {
+                      "$id": 186,
+                      "$object": {
+                        "letters": "c",
+                        "long": {
+                          "$id": 187,
+                          "$array": [
+                            "command"
+                          ]
+                        }
+                      }
+                    },
+                    "optionsAfterTexts": true,
+                    "permute": true,
+                    "textOperands": 1
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "watch",
+            {
+              "$id": 188,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 189,
+                  "$object": {
+                    "letters": "qn",
+                    "attachedLetters": "d",
+                    "flags": "bcegptwx",
+                    "long": {
+                      "$id": 190,
+                      "$array": [
+                        "equexit",
+                        "interval"
+                      ]
+                    },
+                    "longFlags": {
+                      "$id": 191,
+                      "$array": [
+                        "beep",
+                        "color",
+                        "differences",
+                        "errexit",
+                        "chgexit",
+                        "precise",
+                        "no-title",
+                        "no-wrap",
+                        "exec",
+                        "help",
+                        "version"
+                      ]
+                    },
+                    "textOperands": 0
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "runas",
+            {
+              "$id": 192,
+              "$object": {
+                "shell": "cmd",
+                "rules": {
+                  "$id": 193,
+                  "$object": {
+                    "slash": true,
+                    "textOperands": 0
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "wsl",
+            {
+              "$id": 194,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 195,
+                  "$object": {
+                    "letters": "du",
+                    "flags": "e",
+                    "long": {
+                      "$ref": 38
+                    },
+                    "longFlags": {
+                      "$ref": 39
+                    },
+                    "textOperands": 0,
+                    "operandRoles": {
+                      "$id": 196,
+                      "$object": {
+                        "e": "arguments",
+                        "exec": "arguments"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "tmux",
+            {
+              "$id": 197,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 198,
+                  "$object": {
+                    "letters": "cfLST",
+                    "flags": "2CDhlNuVv",
+                    "subcommands": {
+                      "$id": 199,
+                      "$map": [
+                        [
+                          "new-session",
+                          {
+                            "$id": 200,
+                            "$object": {
+                              "letters": "cefFnstxy",
+                              "flags": "AdDEPX",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 201,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "new",
+                          {
+                            "$id": 202,
+                            "$object": {
+                              "letters": "cefFnstxy",
+                              "flags": "AdDEPX",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 203,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "new-window",
+                          {
+                            "$id": 204,
+                            "$object": {
+                              "letters": "ceFnt",
+                              "flags": "abdEkPS",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 205,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "neww",
+                          {
+                            "$id": 206,
+                            "$object": {
+                              "letters": "ceFnt",
+                              "flags": "abdEkPS",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 207,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "split-window",
+                          {
+                            "$id": 208,
+                            "$object": {
+                              "letters": "BceFlmpRsStT",
+                              "flags": "bdEfhIkPvWZ",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 209,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "splitw",
+                          {
+                            "$id": 210,
+                            "$object": {
+                              "letters": "BceFlmpRsStT",
+                              "flags": "bdEfhIkPvWZ",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 211,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "respawn-pane",
+                          {
+                            "$id": 212,
+                            "$object": {
+                              "letters": "cet",
+                              "flags": "Ek",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 213,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "respawnp",
+                          {
+                            "$id": 214,
+                            "$object": {
+                              "letters": "cet",
+                              "flags": "Ek",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 215,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "respawn-window",
+                          {
+                            "$id": 216,
+                            "$object": {
+                              "letters": "cet",
+                              "flags": "Ek",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 217,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "respawnw",
+                          {
+                            "$id": 218,
+                            "$object": {
+                              "letters": "cet",
+                              "flags": "Ek",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 219,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "display-popup",
+                          {
+                            "$id": 220,
+                            "$object": {
+                              "letters": "bcdehsStTwxy",
+                              "flags": "BCEkN",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 221,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ],
+                        [
+                          "popup",
+                          {
+                            "$id": 222,
+                            "$object": {
+                              "letters": "bcdehsStTwxy",
+                              "flags": "BCEkN",
+                              "textOperands": 0,
+                              "textEnds": {
+                                "$id": 223,
+                                "$array": [
+                                  ";"
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    "texts": {
+                      "$id": 224,
+                      "$object": {
+                        "letters": "c",
+                        "long": {
+                          "$id": 225,
+                          "$array": []
+                        }
+                      }
+                    },
+                    "separator": ";"
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "parallel",
+            {
+              "$id": 226,
+              "$object": {
+                "shell": "sh",
+                "rules": {
+                  "$id": 227,
+                  "$object": {
+                    "letters": "aCdEIjJnNPsLS",
+                    "attachedLetters": "eil",
+                    "flags": "0kmqrtuvXx",
+                    "long": {
+                      "$ref": 121
+                    },
+                    "longFlags": {
+                      "$ref": 122
+                    },
+                    "textOperands": 0,
+                    "textEnds": {
+                      "$id": 228,
+                      "$array": [
+                        ":::",
+                        ":::+",
+                        "::::",
+                        "::::+"
+                      ]
+                    },
+                    "commandArguments": {
+                      "$id": 229,
+                      "$array": [
+                        ":::",
+                        ":::+"
+                      ]
+                    },
+                    "commandFiles": {
+                      "$id": 230,
+                      "$array": [
+                        "::::",
+                        "::::+"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        ]
+      },
+      "SAME_SHELL_PROGRAMS": {
+        "$id": 231,
+        "$map": [
+          [
+            "gsudo",
+            {
+              "$id": 232,
+              "$object": {
+                "letters": "ui",
+                "flags": "nwskd",
+                "long": {
+                  "$ref": 135
+                },
+                "longFlags": {
+                  "$ref": 136
+                },
+                "textOperands": 0
+              }
+            }
+          ]
+        ]
+      },
+      "CMD_START_VALUE_SWITCHES": {
+        "$id": 233,
+        "$array": [
+          "/d",
+          "/node",
+          "/affinity",
+          "/machine"
+        ]
+      }
+    }
+  },
+  "programCount": 45,
+  "textProgramCount": 10,
+  "results": [
+    {
+      "id": "plain",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "printf",
+        "words": [
+          "printf",
+          "ok"
+        ],
+        "written": [
+          "printf",
+          "ok"
+        ],
+        "wordTexts": [
+          "printf",
+          "ok"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "printf",
+          "words": [
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "env-chain",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "env",
+        "words": [
+          "env",
+          "X=y",
+          "nohup",
+          "timeout",
+          "1",
+          "nice",
+          "-n",
+          "1",
+          "dd"
+        ],
+        "written": [
+          "env",
+          "X=y",
+          "nohup",
+          "timeout",
+          "1",
+          "nice",
+          "-n",
+          "1",
+          "dd"
+        ],
+        "wordTexts": [
+          "env",
+          "X=y",
+          "nohup",
+          "timeout",
+          "1",
+          "nice",
+          "-n",
+          "1",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "env",
+          "words": [
+            "env",
+            "X=y",
+            "nohup",
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "written": [
+            "env",
+            "X=y",
+            "nohup",
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "wordTexts": [
+            "env",
+            "X=y",
+            "nohup",
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "nohup",
+          "words": [
+            "nohup",
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "written": [
+            "nohup",
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "wordTexts": [
+            "nohup",
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "timeout",
+          "words": [
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "written": [
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "wordTexts": [
+            "timeout",
+            "1",
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "nice",
+          "words": [
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "written": [
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "wordTexts": [
+            "nice",
+            "-n",
+            "1",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "env-short-argument",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "env",
+        "words": [
+          "env",
+          "-u",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "written": [
+          "env",
+          "-u",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "wordTexts": [
+          "env",
+          "-u",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "env",
+          "words": [
+            "env",
+            "-u",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "env",
+            "-u",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "env",
+            "-u",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "printf",
+          "words": [
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "env-long-equals",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "env",
+        "words": [
+          "env",
+          "--unset=dd",
+          "printf",
+          "ok"
+        ],
+        "written": [
+          "env",
+          "--unset=dd",
+          "printf",
+          "ok"
+        ],
+        "wordTexts": [
+          "env",
+          "--unset=dd",
+          "printf",
+          "ok"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "env",
+          "words": [
+            "env",
+            "--unset=dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "env",
+            "--unset=dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "env",
+            "--unset=dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "printf",
+          "words": [
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "env-split",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "env",
+        "words": [
+          "env",
+          "-S",
+          "timeout 1 dd"
+        ],
+        "written": [
+          "env",
+          "-S",
+          "timeout 1 dd"
+        ],
+        "wordTexts": [
+          "env",
+          "-S",
+          "timeout 1 dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "env",
+          "words": [
+            "env",
+            "-S",
+            "timeout 1 dd"
+          ],
+          "written": [
+            "env",
+            "-S",
+            "timeout 1 dd"
+          ],
+          "wordTexts": [
+            "env",
+            "-S",
+            "timeout 1 dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "timeout",
+          "words": [
+            "timeout",
+            "1",
+            "dd"
+          ],
+          "written": [
+            "timeout",
+            "1",
+            "dd"
+          ],
+          "wordTexts": [
+            "timeout",
+            "1",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "env-split-escaped",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "env",
+        "words": [
+          "env",
+          "-S",
+          "echo one\\_two"
+        ],
+        "written": [
+          "env",
+          "-S",
+          "echo one\\_two"
+        ],
+        "wordTexts": [
+          "env",
+          "-S",
+          "echo one\\_two"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "env",
+          "words": [
+            "env",
+            "-S",
+            "echo one\\_two"
+          ],
+          "written": [
+            "env",
+            "-S",
+            "echo one\\_two"
+          ],
+          "wordTexts": [
+            "env",
+            "-S",
+            "echo one\\_two"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "echo",
+          "words": [
+            "echo",
+            "one",
+            "two"
+          ],
+          "written": [
+            "echo",
+            "one",
+            "two"
+          ],
+          "wordTexts": [
+            "echo",
+            "one",
+            "two"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "env-unknown-option",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "env",
+        "words": [
+          "env",
+          "--unlisted",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "written": [
+          "env",
+          "--unlisted",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "wordTexts": [
+          "env",
+          "--unlisted",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "env",
+          "words": [
+            "env",
+            "--unlisted",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "env",
+            "--unlisted",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "env",
+            "--unlisted",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "printf",
+          "words": [
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "env-runtime-option",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "env",
+        "words": [
+          "env",
+          null,
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "written": [
+          "env",
+          "$DYNAMIC_1",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "wordTexts": [
+          "env",
+          "$DYNAMIC_1",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "env",
+          "words": [
+            "env",
+            null,
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "env",
+            "$DYNAMIC_1",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "env",
+            "$DYNAMIC_1",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "$DYNAMIC_1",
+          "words": [
+            null,
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "$DYNAMIC_1",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "$DYNAMIC_1",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": true
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "printf",
+          "words": [
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "sudo-abbreviated",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "sudo",
+        "words": [
+          "sudo",
+          "--us",
+          "synthetic",
+          "dd"
+        ],
+        "written": [
+          "sudo",
+          "--us",
+          "synthetic",
+          "dd"
+        ],
+        "wordTexts": [
+          "sudo",
+          "--us",
+          "synthetic",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "sudo",
+          "words": [
+            "sudo",
+            "--us",
+            "synthetic",
+            "dd"
+          ],
+          "written": [
+            "sudo",
+            "--us",
+            "synthetic",
+            "dd"
+          ],
+          "wordTexts": [
+            "sudo",
+            "--us",
+            "synthetic",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "sudo-grouped",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "sudo",
+        "words": [
+          "sudo",
+          "-nu",
+          "synthetic",
+          "dd"
+        ],
+        "written": [
+          "sudo",
+          "-nu",
+          "synthetic",
+          "dd"
+        ],
+        "wordTexts": [
+          "sudo",
+          "-nu",
+          "synthetic",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "sudo",
+          "words": [
+            "sudo",
+            "-nu",
+            "synthetic",
+            "dd"
+          ],
+          "written": [
+            "sudo",
+            "-nu",
+            "synthetic",
+            "dd"
+          ],
+          "wordTexts": [
+            "sudo",
+            "-nu",
+            "synthetic",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "timeout-attached",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "timeout",
+        "words": [
+          "timeout",
+          "-sTERM",
+          "5",
+          "dd"
+        ],
+        "written": [
+          "timeout",
+          "-sTERM",
+          "5",
+          "dd"
+        ],
+        "wordTexts": [
+          "timeout",
+          "-sTERM",
+          "5",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "timeout",
+          "words": [
+            "timeout",
+            "-sTERM",
+            "5",
+            "dd"
+          ],
+          "written": [
+            "timeout",
+            "-sTERM",
+            "5",
+            "dd"
+          ],
+          "wordTexts": [
+            "timeout",
+            "-sTERM",
+            "5",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "timeout-unknown",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "timeout",
+        "words": [
+          "timeout",
+          "--synthetic",
+          "5",
+          "dd"
+        ],
+        "written": [
+          "timeout",
+          "--synthetic",
+          "5",
+          "dd"
+        ],
+        "wordTexts": [
+          "timeout",
+          "--synthetic",
+          "5",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "timeout",
+          "words": [
+            "timeout",
+            "--synthetic",
+            "5",
+            "dd"
+          ],
+          "written": [
+            "timeout",
+            "--synthetic",
+            "5",
+            "dd"
+          ],
+          "wordTexts": [
+            "timeout",
+            "--synthetic",
+            "5",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "nice-attached",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "nice",
+        "words": [
+          "nice",
+          "-n2",
+          "dd"
+        ],
+        "written": [
+          "nice",
+          "-n2",
+          "dd"
+        ],
+        "wordTexts": [
+          "nice",
+          "-n2",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "nice",
+          "words": [
+            "nice",
+            "-n2",
+            "dd"
+          ],
+          "written": [
+            "nice",
+            "-n2",
+            "dd"
+          ],
+          "wordTexts": [
+            "nice",
+            "-n2",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "nice-traditional",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "nice",
+        "words": [
+          "nice",
+          "-2",
+          "dd"
+        ],
+        "written": [
+          "nice",
+          "-2",
+          "dd"
+        ],
+        "wordTexts": [
+          "nice",
+          "-2",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "nice",
+          "words": [
+            "nice",
+            "-2",
+            "dd"
+          ],
+          "written": [
+            "nice",
+            "-2",
+            "dd"
+          ],
+          "wordTexts": [
+            "nice",
+            "-2",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "command-query",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "command",
+        "words": [
+          "command",
+          "-v",
+          "dd"
+        ],
+        "written": [
+          "command",
+          "-v",
+          "dd"
+        ],
+        "wordTexts": [
+          "command",
+          "-v",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "command",
+          "words": [
+            "command",
+            "-v",
+            "dd"
+          ],
+          "written": [
+            "command",
+            "-v",
+            "dd"
+          ],
+          "wordTexts": [
+            "command",
+            "-v",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "command-p",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "command",
+        "words": [
+          "command",
+          "-p",
+          "dd"
+        ],
+        "written": [
+          "command",
+          "-p",
+          "dd"
+        ],
+        "wordTexts": [
+          "command",
+          "-p",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "command",
+          "words": [
+            "command",
+            "-p",
+            "dd"
+          ],
+          "written": [
+            "command",
+            "-p",
+            "dd"
+          ],
+          "wordTexts": [
+            "command",
+            "-p",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "exec-alias",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "exec",
+        "words": [
+          "exec",
+          "-a",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "written": [
+          "exec",
+          "-a",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "wordTexts": [
+          "exec",
+          "-a",
+          "dd",
+          "printf",
+          "ok"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "exec",
+          "words": [
+            "exec",
+            "-a",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "exec",
+            "-a",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "exec",
+            "-a",
+            "dd",
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "printf",
+          "words": [
+            "printf",
+            "ok"
+          ],
+          "written": [
+            "printf",
+            "ok"
+          ],
+          "wordTexts": [
+            "printf",
+            "ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "busybox-list",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "busybox",
+        "words": [
+          "busybox",
+          "--list",
+          "dd"
+        ],
+        "written": [
+          "busybox",
+          "--list",
+          "dd"
+        ],
+        "wordTexts": [
+          "busybox",
+          "--list",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "busybox",
+          "words": [
+            "busybox",
+            "--list",
+            "dd"
+          ],
+          "written": [
+            "busybox",
+            "--list",
+            "dd"
+          ],
+          "wordTexts": [
+            "busybox",
+            "--list",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "busybox-applet",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "busybox",
+        "words": [
+          "busybox",
+          "dd"
+        ],
+        "written": [
+          "busybox",
+          "dd"
+        ],
+        "wordTexts": [
+          "busybox",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "busybox",
+          "words": [
+            "busybox",
+            "dd"
+          ],
+          "written": [
+            "busybox",
+            "dd"
+          ],
+          "wordTexts": [
+            "busybox",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "find-exec",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "find",
+        "words": [
+          "find",
+          ".",
+          "-exec",
+          "dd",
+          "{}",
+          ";"
+        ],
+        "written": [
+          "find",
+          ".",
+          "-exec",
+          "dd",
+          "{}",
+          ";"
+        ],
+        "wordTexts": [
+          "find",
+          ".",
+          "-exec",
+          "dd",
+          "{}",
+          ";"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "find",
+          "words": [
+            "find",
+            ".",
+            "-exec",
+            "dd",
+            "{}",
+            ";"
+          ],
+          "written": [
+            "find",
+            ".",
+            "-exec",
+            "dd",
+            "{}",
+            ";"
+          ],
+          "wordTexts": [
+            "find",
+            ".",
+            "-exec",
+            "dd",
+            "{}",
+            ";"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd",
+            "{}"
+          ],
+          "written": [
+            "dd",
+            "{}"
+          ],
+          "wordTexts": [
+            "dd",
+            "{}"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "find-data",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "find",
+        "words": [
+          "find",
+          ".",
+          "-name",
+          "dd"
+        ],
+        "written": [
+          "find",
+          ".",
+          "-name",
+          "dd"
+        ],
+        "wordTexts": [
+          "find",
+          ".",
+          "-name",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "find",
+          "words": [
+            "find",
+            ".",
+            "-name",
+            "dd"
+          ],
+          "written": [
+            "find",
+            ".",
+            "-name",
+            "dd"
+          ],
+          "wordTexts": [
+            "find",
+            ".",
+            "-name",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "find-value-before-exec",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "find",
+        "words": [
+          "find",
+          ".",
+          "-name",
+          "synthetic",
+          "-exec",
+          "dd",
+          "{}",
+          "+"
+        ],
+        "written": [
+          "find",
+          ".",
+          "-name",
+          "synthetic",
+          "-exec",
+          "dd",
+          "{}",
+          "+"
+        ],
+        "wordTexts": [
+          "find",
+          ".",
+          "-name",
+          "synthetic",
+          "-exec",
+          "dd",
+          "{}",
+          "+"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "find",
+          "words": [
+            "find",
+            ".",
+            "-name",
+            "synthetic",
+            "-exec",
+            "dd",
+            "{}",
+            "+"
+          ],
+          "written": [
+            "find",
+            ".",
+            "-name",
+            "synthetic",
+            "-exec",
+            "dd",
+            "{}",
+            "+"
+          ],
+          "wordTexts": [
+            "find",
+            ".",
+            "-name",
+            "synthetic",
+            "-exec",
+            "dd",
+            "{}",
+            "+"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd",
+            "{}"
+          ],
+          "written": [
+            "dd",
+            "{}"
+          ],
+          "wordTexts": [
+            "dd",
+            "{}"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "xargs-group",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "xargs",
+        "words": [
+          "xargs",
+          "-0n1",
+          "dd"
+        ],
+        "written": [
+          "xargs",
+          "-0n1",
+          "dd"
+        ],
+        "wordTexts": [
+          "xargs",
+          "-0n1",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "xargs",
+          "words": [
+            "xargs",
+            "-0n1",
+            "dd"
+          ],
+          "written": [
+            "xargs",
+            "-0n1",
+            "dd"
+          ],
+          "wordTexts": [
+            "xargs",
+            "-0n1",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "xargs-long",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "xargs",
+        "words": [
+          "xargs",
+          "--max-args=1",
+          "dd"
+        ],
+        "written": [
+          "xargs",
+          "--max-args=1",
+          "dd"
+        ],
+        "wordTexts": [
+          "xargs",
+          "--max-args=1",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "xargs",
+          "words": [
+            "xargs",
+            "--max-args=1",
+            "dd"
+          ],
+          "written": [
+            "xargs",
+            "--max-args=1",
+            "dd"
+          ],
+          "wordTexts": [
+            "xargs",
+            "--max-args=1",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "tmux-new-alias",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "tmux",
+        "words": [
+          "tmux",
+          "new",
+          "-d",
+          "dd"
+        ],
+        "written": [
+          "tmux",
+          "new",
+          "-d",
+          "dd"
+        ],
+        "wordTexts": [
+          "tmux",
+          "new",
+          "-d",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "tmux",
+          "words": [
+            "tmux",
+            "new",
+            "-d",
+            "dd"
+          ],
+          "written": [
+            "tmux",
+            "new",
+            "-d",
+            "dd"
+          ],
+          "wordTexts": [
+            "tmux",
+            "new",
+            "-d",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "tmux-prefix-ambiguous",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "tmux",
+        "words": [
+          "tmux",
+          "n",
+          "dd"
+        ],
+        "written": [
+          "tmux",
+          "n",
+          "dd"
+        ],
+        "wordTexts": [
+          "tmux",
+          "n",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "tmux",
+          "words": [
+            "tmux",
+            "n",
+            "dd"
+          ],
+          "written": [
+            "tmux",
+            "n",
+            "dd"
+          ],
+          "wordTexts": [
+            "tmux",
+            "n",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "n",
+          "words": [
+            "n",
+            "dd"
+          ],
+          "written": [
+            "n",
+            "dd"
+          ],
+          "wordTexts": [
+            "n",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "tmux-prefix-unambiguous",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "tmux",
+        "words": [
+          "tmux",
+          "new-s",
+          "dd"
+        ],
+        "written": [
+          "tmux",
+          "new-s",
+          "dd"
+        ],
+        "wordTexts": [
+          "tmux",
+          "new-s",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "tmux",
+          "words": [
+            "tmux",
+            "new-s",
+            "dd"
+          ],
+          "written": [
+            "tmux",
+            "new-s",
+            "dd"
+          ],
+          "wordTexts": [
+            "tmux",
+            "new-s",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "psexec-remote",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "psexec",
+        "words": [
+          "psexec",
+          "\\\\synthetic-server",
+          "dd"
+        ],
+        "written": [
+          "psexec",
+          "\\\\synthetic-server",
+          "dd"
+        ],
+        "wordTexts": [
+          "psexec",
+          "\\\\synthetic-server",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "psexec",
+          "words": [
+            "psexec",
+            "\\\\synthetic-server",
+            "dd"
+          ],
+          "written": [
+            "psexec",
+            "\\\\synthetic-server",
+            "dd"
+          ],
+          "wordTexts": [
+            "psexec",
+            "\\\\synthetic-server",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "runuser-u",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "runuser",
+        "words": [
+          "runuser",
+          "-u",
+          "synthetic",
+          "dd"
+        ],
+        "written": [
+          "runuser",
+          "-u",
+          "synthetic",
+          "dd"
+        ],
+        "wordTexts": [
+          "runuser",
+          "-u",
+          "synthetic",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "runuser",
+          "words": [
+            "runuser",
+            "-u",
+            "synthetic",
+            "dd"
+          ],
+          "written": [
+            "runuser",
+            "-u",
+            "synthetic",
+            "dd"
+          ],
+          "wordTexts": [
+            "runuser",
+            "-u",
+            "synthetic",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "chroot-root",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "chroot",
+        "words": [
+          "chroot",
+          "/tmp/synthetic",
+          "dd"
+        ],
+        "written": [
+          "chroot",
+          "/tmp/synthetic",
+          "dd"
+        ],
+        "wordTexts": [
+          "chroot",
+          "/tmp/synthetic",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "chroot",
+          "words": [
+            "chroot",
+            "/tmp/synthetic",
+            "dd"
+          ],
+          "written": [
+            "chroot",
+            "/tmp/synthetic",
+            "dd"
+          ],
+          "wordTexts": [
+            "chroot",
+            "/tmp/synthetic",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "start-stop-daemon-exec",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "start-stop-daemon",
+        "words": [
+          "start-stop-daemon",
+          "--start",
+          "--exec",
+          "dd"
+        ],
+        "written": [
+          "start-stop-daemon",
+          "--start",
+          "--exec",
+          "dd"
+        ],
+        "wordTexts": [
+          "start-stop-daemon",
+          "--start",
+          "--exec",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "start-stop-daemon",
+          "words": [
+            "start-stop-daemon",
+            "--start",
+            "--exec",
+            "dd"
+          ],
+          "written": [
+            "start-stop-daemon",
+            "--start",
+            "--exec",
+            "dd"
+          ],
+          "wordTexts": [
+            "start-stop-daemon",
+            "--start",
+            "--exec",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "start-stop-daemon-stop",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "start-stop-daemon",
+        "words": [
+          "start-stop-daemon",
+          "--stop",
+          "--exec",
+          "dd"
+        ],
+        "written": [
+          "start-stop-daemon",
+          "--stop",
+          "--exec",
+          "dd"
+        ],
+        "wordTexts": [
+          "start-stop-daemon",
+          "--stop",
+          "--exec",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "start-stop-daemon",
+          "words": [
+            "start-stop-daemon",
+            "--stop",
+            "--exec",
+            "dd"
+          ],
+          "written": [
+            "start-stop-daemon",
+            "--stop",
+            "--exec",
+            "dd"
+          ],
+          "wordTexts": [
+            "start-stop-daemon",
+            "--stop",
+            "--exec",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "wsl-native",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "wsl",
+        "words": [
+          "wsl",
+          "-e",
+          "dd"
+        ],
+        "written": [
+          "wsl",
+          "-e",
+          "dd"
+        ],
+        "wordTexts": [
+          "wsl",
+          "-e",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "wsl",
+          "words": [
+            "wsl",
+            "-e",
+            "dd"
+          ],
+          "written": [
+            "wsl",
+            "-e",
+            "dd"
+          ],
+          "wordTexts": [
+            "wsl",
+            "-e",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "parallel-no-text",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "parallel",
+        "words": [
+          "parallel",
+          ":::",
+          "dd",
+          "printf ok"
+        ],
+        "written": [
+          "parallel",
+          ":::",
+          "dd",
+          "printf ok"
+        ],
+        "wordTexts": [
+          "parallel",
+          ":::",
+          "dd",
+          "printf ok"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "parallel",
+          "words": [
+            "parallel",
+            ":::",
+            "dd",
+            "printf ok"
+          ],
+          "written": [
+            "parallel",
+            ":::",
+            "dd",
+            "printf ok"
+          ],
+          "wordTexts": [
+            "parallel",
+            ":::",
+            "dd",
+            "printf ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": ":::",
+          "words": [
+            ":::",
+            "dd",
+            "printf ok"
+          ],
+          "written": [
+            ":::",
+            "dd",
+            "printf ok"
+          ],
+          "wordTexts": [
+            ":::",
+            "dd",
+            "printf ok"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "doas",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "doas",
+        "words": [
+          "doas",
+          "-u",
+          "synthetic",
+          "dd"
+        ],
+        "written": [
+          "doas",
+          "-u",
+          "synthetic",
+          "dd"
+        ],
+        "wordTexts": [
+          "doas",
+          "-u",
+          "synthetic",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "doas",
+          "words": [
+            "doas",
+            "-u",
+            "synthetic",
+            "dd"
+          ],
+          "written": [
+            "doas",
+            "-u",
+            "synthetic",
+            "dd"
+          ],
+          "wordTexts": [
+            "doas",
+            "-u",
+            "synthetic",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "pkexec",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "pkexec",
+        "words": [
+          "pkexec",
+          "--user",
+          "synthetic",
+          "dd"
+        ],
+        "written": [
+          "pkexec",
+          "--user",
+          "synthetic",
+          "dd"
+        ],
+        "wordTexts": [
+          "pkexec",
+          "--user",
+          "synthetic",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "pkexec",
+          "words": [
+            "pkexec",
+            "--user",
+            "synthetic",
+            "dd"
+          ],
+          "written": [
+            "pkexec",
+            "--user",
+            "synthetic",
+            "dd"
+          ],
+          "wordTexts": [
+            "pkexec",
+            "--user",
+            "synthetic",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "setsid",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "setsid",
+        "words": [
+          "setsid",
+          "-w",
+          "dd"
+        ],
+        "written": [
+          "setsid",
+          "-w",
+          "dd"
+        ],
+        "wordTexts": [
+          "setsid",
+          "-w",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "setsid",
+          "words": [
+            "setsid",
+            "-w",
+            "dd"
+          ],
+          "written": [
+            "setsid",
+            "-w",
+            "dd"
+          ],
+          "wordTexts": [
+            "setsid",
+            "-w",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "stdbuf",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "stdbuf",
+        "words": [
+          "stdbuf",
+          "-oL",
+          "dd"
+        ],
+        "written": [
+          "stdbuf",
+          "-oL",
+          "dd"
+        ],
+        "wordTexts": [
+          "stdbuf",
+          "-oL",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "stdbuf",
+          "words": [
+            "stdbuf",
+            "-oL",
+            "dd"
+          ],
+          "written": [
+            "stdbuf",
+            "-oL",
+            "dd"
+          ],
+          "wordTexts": [
+            "stdbuf",
+            "-oL",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "strace",
+      "shell": "/bin/sh",
+      "found": {
+        "name": "strace",
+        "words": [
+          "strace",
+          "-e",
+          "trace=none",
+          "dd"
+        ],
+        "written": [
+          "strace",
+          "-e",
+          "trace=none",
+          "dd"
+        ],
+        "wordTexts": [
+          "strace",
+          "-e",
+          "trace=none",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "strace",
+          "words": [
+            "strace",
+            "-e",
+            "trace=none",
+            "dd"
+          ],
+          "written": [
+            "strace",
+            "-e",
+            "trace=none",
+            "dd"
+          ],
+          "wordTexts": [
+            "strace",
+            "-e",
+            "trace=none",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    },
+    {
+      "id": "fish-and",
+      "shell": "fish",
+      "found": {
+        "name": "and",
+        "words": [
+          "and",
+          "dd"
+        ],
+        "written": [
+          "and",
+          "dd"
+        ],
+        "wordTexts": [
+          "and",
+          "dd"
+        ],
+        "start": 0,
+        "nameAtRunTime": false
+      },
+      "started": [
+        {
+          "name": "and",
+          "words": [
+            "and",
+            "dd"
+          ],
+          "written": [
+            "and",
+            "dd"
+          ],
+          "wordTexts": [
+            "and",
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        },
+        {
+          "name": "dd",
+          "words": [
+            "dd"
+          ],
+          "written": [
+            "dd"
+          ],
+          "wordTexts": [
+            "dd"
+          ],
+          "start": 0,
+          "nameAtRunTime": false
+        }
+      ]
+    }
+  ],
+  "shellModes": [
+    {
+      "id": "bash-c",
+      "words": [
+        "bash",
+        "-lc",
+        "echo ok"
+      ],
+      "readings": {
+        "operands": [],
+        "texts": [
+          {
+            "text": "echo ok",
+            "at": 2,
+            "after": 3
+          }
+        ],
+        "programs": [],
+        "hidden": false
+      }
+    },
+    {
+      "id": "bash-c-e",
+      "words": [
+        "bash",
+        "-c",
+        "-e",
+        "echo ok"
+      ],
+      "readings": {
+        "operands": [],
+        "texts": [
+          {
+            "text": "echo ok",
+            "at": 3,
+            "after": 4
+          }
+        ],
+        "programs": [],
+        "hidden": false
+      }
+    },
+    {
+      "id": "bash-s",
+      "words": [
+        "bash",
+        "-s",
+        "--",
+        "dd"
+      ],
+      "readings": {
+        "operands": [],
+        "texts": [],
+        "programs": [],
+        "hidden": false
+      }
+    },
+    {
+      "id": "bash-option-value",
+      "words": [
+        "bash",
+        "-euo",
+        "pipefail",
+        "synthetic.sh"
+      ],
+      "readings": {
+        "operands": [
+          3
+        ],
+        "texts": [],
+        "programs": [],
+        "hidden": false
+      }
+    },
+    {
+      "id": "bash-unknown",
+      "words": [
+        "bash",
+        "--synthetic",
+        "dd"
+      ],
+      "readings": {
+        "operands": [
+          2,
+          3
+        ],
+        "texts": [],
+        "programs": [],
+        "hidden": false
+      }
+    },
+    {
+      "id": "bash-dynamic",
+      "words": [
+        "bash",
+        null,
+        "dd"
+      ],
+      "readings": {
+        "operands": [
+          1,
+          2,
+          3
+        ],
+        "texts": [
+          {
+            "text": "dd",
+            "at": 2,
+            "after": 3
+          }
+        ],
+        "programs": [],
+        "hidden": false
+      }
+    },
+    {
+      "id": "fish-c",
+      "words": [
+        "fish",
+        "-C",
+        "echo init",
+        "-c",
+        "echo ok"
+      ],
+      "readings": {
+        "operands": [],
+        "texts": [
+          {
+            "text": "echo init",
+            "at": 2,
+            "after": 3
+          },
+          {
+            "text": "echo ok",
+            "at": 4,
+            "after": 5
+          }
+        ],
+        "programs": [],
+        "hidden": false
+      }
+    }
+  ]
+}

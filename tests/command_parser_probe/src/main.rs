@@ -1,5 +1,7 @@
 //! Test-only parser probe. Never executes shell input; never makes policy decisions.
 mod semantic;
+#[cfg(test)]
+mod wrapper_options;
 
 use brush_parser::{Parser, ParserOptions};
 use serde_json::Value;
