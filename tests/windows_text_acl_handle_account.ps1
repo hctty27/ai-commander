@@ -34,8 +34,12 @@ try{
     $p=[Security.Principal.WindowsPrincipal]::new($id)
     if($id.User.Value -ne $expected -or $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'not actual standard account'}
     Add-Content -LiteralPath $report -Value 'PASS actual normal standard account token'
-    & (Join-Path $base 'probe.exe') native_text_acl_ --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object{Add-Content -LiteralPath $report -Value $_.ToString()}
-    $exit=$LASTEXITCODE
+    $oldError=$ErrorActionPreference
+    $ErrorActionPreference='Continue'
+    try {
+        & (Join-Path $base 'probe.exe') native_text_acl_ --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object{Add-Content -LiteralPath $report -Value $_.ToString()}
+        $exit=$LASTEXITCODE
+    } finally { $ErrorActionPreference=$oldError }
     if($exit -ne 0){throw "Rust native handle test exited $exit"}
     if(-not (Select-String -LiteralPath $report -SimpleMatch 'test result: ok. 2 passed' -Quiet)){throw 'expected exactly two native product tests executed'}
 }catch{Add-Content -LiteralPath $report -Value ('FAIL '+$_.Exception.Message);$failed=$true}
