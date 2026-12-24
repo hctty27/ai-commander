@@ -1,0 +1,78 @@
+name: Text write and edit benchmark
+on:
+  push:
+    branches: [ 'test/text-mutation-performance-20261224' ]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  content:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build dependencies
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools ripgrep iproute2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/x86_64-unknown-linux-musl/release
+          key: aic-text-mutation-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Compile synthetic text mutation driver
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_write_driver
+          cargo +1.91.1 fmt --all --check
+          sha256sum target/x86_64-unknown-linux-musl/release/examples/performance_write_driver
+      - name: Compile original frozen public source
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Measure paired synthetic text mutations
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/aic-text-mutation-perf"
+          mkdir -p "$out"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
+              "$3" "$4/tests/text_mutation_benchmark.py" \
+              --upstream "$4/frozen-upstream" \
+              --bin-dir "$4/target/x86_64-unknown-linux-musl/release" --output "$6"
+          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD" "$RUNNER_TEMP" "$out"
+          cat "$out/summary.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: text-mutation-performance
+          path: ${{ runner.temp }}/aic-text-mutation-perf
+          if-no-files-found: warn
