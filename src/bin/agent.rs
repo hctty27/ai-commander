@@ -94,6 +94,7 @@ impl LocalOptions {
         Ok(options)
     }
 }
+#[cfg(unix)]
 #[path = "agent/install.rs"]
 mod install;
 fn main() -> Result<()> {
@@ -104,11 +105,17 @@ fn main() -> Result<()> {
             ai_commander::pdf_worker::entry()
         }
         Some("--help") => {
+            #[cfg(unix)]
             println!("{USAGE}\n\n{}", install::HELP);
+            #[cfg(windows)]
+            println!("{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory. The Linux install, upgrade, remote, service and uninstall subcommands are not implemented for Windows yet.");
             Ok(())
         }
+        #[cfg(unix)]
         Some("install") => install::install(&args[2..]),
+        #[cfg(unix)]
         Some("upgrade") => install::upgrade(&args[2..]),
+        #[cfg(unix)]
         Some("remote") => {
             if args.get(2).is_some_and(|a| a == "--logout")
                 || args.get(4).is_some_and(|a| a == "--logout")
@@ -159,8 +166,14 @@ fn main() -> Result<()> {
             let store = Arc::new(Store::open_for_root(&state, root)?);
             confirmed_logout(base, store)
         }
+        #[cfg(unix)]
         Some("service") => install::service(&args[2..]),
+        #[cfg(unix)]
         Some("uninstall") => install::uninstall(&args[2..]),
+        #[cfg(windows)]
+        Some("install" | "upgrade" | "remote" | "service" | "uninstall") => anyhow::bail!(
+            "This subcommand is Linux-only; Windows currently supports direct foreground run and logout. Windows installer, upgrade and service lifecycle are not implemented yet."
+        ),
         _ => run(args, None),
     }
 }
