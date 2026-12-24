@@ -1,0 +1,44 @@
+name: Native Windows stopped installer lifecycle
+on:
+  push:
+    branches:
+      - 'test/windows-stopped-installer-20261224'
+permissions:
+  contents: read
+jobs:
+  native-windows-installer:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Format only candidate native installer files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p installer-evidence
+          git rev-parse HEAD > installer-evidence/commit.txt
+          rustc +1.91.1 -vV > installer-evidence/rustc.txt
+          rustfmt +1.91.1 --edition 2024 --config skip_children=true src/agent_state.rs src/agent_state_windows.rs src/agent_state_windows_install.rs src/bin/agent.rs src/bin/agent/install_windows.rs
+          git diff -- src/agent_state.rs src/agent_state_windows.rs src/agent_state_windows_install.rs src/bin/agent.rs src/bin/agent/install_windows.rs > installer-evidence/format.patch
+          git diff --exit-code -- Cargo.toml Cargo.lock src/bin/agent/install.rs
+      - name: Build actual native agent and existing state/history regressions
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee installer-evidence/compiler.txt
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --test windows_state_runtime_probe --test windows_state_history_probe --color never -- --nocapture 2>&1 | tee installer-evidence/state-regression.txt
+      - name: Actual standard-account stopped installation lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File installer-evidence/agent-hash.txt
+          & tests/windows_stopped_installer.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath installer-evidence/installer-transcript.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-installer-evidence
+          path: installer-evidence/
+          if-no-files-found: error
