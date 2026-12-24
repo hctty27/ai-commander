@@ -468,7 +468,11 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
     .to_string();
     // Node/libuv reports size zero for directories on Windows, regardless
     // of the NTFS directory allocation exposed by Rust metadata.
-    let apparent_size = if cfg!(windows) && m.is_dir() { 0 } else { m.len() };
+    let apparent_size = if cfg!(windows) && m.is_dir() {
+        0
+    } else {
+        m.len()
+    };
     // Handler getInfo takes timestamps before content scanning. Access-time
     // updates from classification need not be guessed from the OS clock.
     Ok(format!(
