@@ -37,10 +37,24 @@ jobs:
           COPY reference/ /reference/
           # Use the actual original's explicit Docker renderer mode, in an
           # isolated synthetic test container with no host/production mounts.
-          ENV MCP_CLIENT_DOCKER=true DESKTOP_COMMANDER_DISABLE_TELEMETRY=1
+          RUN mkdir -p /output && chown node:node /output
+          ENV MCP_CLIENT_DOCKER=true DESKTOP_COMMANDER_DISABLE_TELEMETRY=1 AIC_UPSTREAM_PDF_OUTPUT=/output
           USER node
           CMD ["sh","-c","node --version && chromium --version && node /reference/upstream_pdf_link_reference.mjs /upstream"]
           EOF
           docker build --tag aic-frozen-pdf-link-reference "$work"
       - name: Run actual frozen Chromium and pdf-lib without external network
-        run: docker run --rm --network none --shm-size=256m aic-frozen-pdf-link-reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          container=$(docker create --network none --shm-size=256m aic-frozen-pdf-link-reference)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker start -a "$container"
+          mkdir -p "$RUNNER_TEMP/frozen-pdf-output"
+          docker cp "$container:/output/." "$RUNNER_TEMP/frozen-pdf-output/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-upstream-pdf-link-reference
+          path: ${{ runner.temp }}/frozen-pdf-output/
+          if-no-files-found: error
+          retention-days: 14

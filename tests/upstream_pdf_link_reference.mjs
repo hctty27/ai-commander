@@ -73,12 +73,27 @@ try{
     console.log('Original unusual/relative/internal/action annotation probe:',JSON.stringify(await rawAnnotations(unusual)));
     const extra=await render('extra.pdf','[telephone](tel:+15550123456) [custom](custom:example) [unicode](https://example.invalid/中文)');
     console.log('Original extra URI schemes/Unicode probe:',JSON.stringify(await rawAnnotations(extra)));
+    if(process.env.AIC_UPSTREAM_PDF_OUTPUT){
+        const out=process.env.AIC_UPSTREAM_PDF_OUTPUT;
+        await fs.mkdir(out,{recursive:true});
+        for(const file of [original,selected,inserted,unusual,extra])
+            await fs.copyFile(file,path.join(out,path.basename(file)));
+        await fs.writeFile(path.join(out,'annotation-report.json'),JSON.stringify({
+            original:await rawAnnotations(original),
+            selected:await rawAnnotations(selected),
+            inserted:await rawAnnotations(inserted),
+            unusual:await rawAnnotations(unusual),
+            extra:await rawAnnotations(extra)
+        },null,2));
+    }
     assert.deepEqual(normalise(observed),normalise(fixture.expected));
+    assert.equal(observed['1'].filter(u=>u==='https://example.invalid/doc?x=1&y=2').length,3);
     assert.deepEqual(normalise(poppler(selected)),normalise({'1':fixture.expected['2']}));
     assert.deepEqual(normalise(poppler(inserted)),normalise({'1':fixture.expected['1'],'2':['https://example.invalid/inserted'],'3':fixture.expected['2']}));
     if(native){
         const links=poppler(native);
         assert.deepEqual(normalise(links),normalise(observed));
+        assert.equal(links['1'].filter(u=>u==='https://example.invalid/doc?x=1&y=2').length,3);
         const annotations=await rawAnnotations(native);
         assert(annotations.every(a=>a.type==='/Link' && a.actionType==='/URI'
             && a.rect.width>0 && a.rect.height>0));

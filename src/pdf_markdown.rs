@@ -337,7 +337,7 @@ fn link_uri(destination: &str) -> Option<String> {
     let url = url::Url::parse(destination).ok()?;
     match url.scheme() {
         "http" | "https" if url.host_str().is_some() => Some(url.as_str().to_owned()),
-        "mailto" => Some(url.as_str().to_owned()),
+        "mailto" | "tel" => Some(url.as_str().to_owned()),
         _ => None,
     }
 }
@@ -427,18 +427,8 @@ impl Render {
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             return Ok(());
         }
-        // Merge contiguous spans of the same Markdown link on the same text
-        // line. Wraps produce one clickable rectangle per visible line.
-        if let Some(last) = self.links.last_mut() {
-            if last.target == target
-                && (last.rect[1] - rect[1]).abs() < 0.01
-                && (last.rect[3] - rect[3]).abs() < 0.01
-                && (last.rect[2] - rect[0]).abs() < 0.01
-            {
-                last.rect[2] = rect[2];
-                return Ok(());
-            }
-        }
+        // Chromium emits a separate annotation for each styled text
+        // fragment, as well as each line after wrapping.
         // Stay below the existing parsed-PDF object limit even before the
         // final output-size check; annotations are indirect PDF objects.
         ensure!(self.link_count < 8000, "PDF link annotation limit");
@@ -1070,8 +1060,16 @@ mod tests {
         let first = annotations(&doc, 1);
         assert_eq!(
             first.iter().filter(|(u, _)| u.ends_with("/first")).count(),
-            1
+            3
         );
+        let fragments: Vec<_> = first
+            .iter()
+            .filter(|(u, _)| u.ends_with("/first"))
+            .collect();
+        assert!(fragments.windows(2).all(|w| {
+            (w[0].1[2] - w[1].1[0]).abs() < 0.02
+                && (w[0].1[1] - w[1].1[1]).abs() < 0.02
+        }));
         assert_eq!(
             first
                 .iter()
@@ -1095,6 +1093,7 @@ mod tests {
             .unwrap()
             .operations;
         let mut x = None;
+        let mut found = false;
         for op in ops {
             if op.operator == "Tm" {
                 x = Some(op.operands[4].as_float().unwrap() * 1.25);
@@ -1102,11 +1101,12 @@ mod tests {
                 let text = op.operands[0].as_str().unwrap();
                 if text.starts_with(b"alpha") {
                     assert!((x.unwrap() - first[0].1[0]).abs() < 0.02);
+                    found = true;
                     break;
                 }
             }
         }
-        assert!(first[0].1[0] > 14.4);
+        assert!(found && first[0].1[0] > 14.4);
         let second = annotations(&doc, 2);
         assert_eq!(second.len(), 1);
         assert!(second[0].0.ends_with("/page2"));

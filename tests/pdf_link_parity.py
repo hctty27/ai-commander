@@ -46,8 +46,8 @@ def run(root, device, call, check):
     first = actual(name)
     check("PDF actual annotations match source targets and page numbers",
           {p: set(v) for p, v in first.items()} == expected)
-    check("PDF formatted link merged while wrapped link has multiple clickable hitboxes",
-          first[1].count("https://example.invalid/doc?x=1&y=2") == 1
+    check("PDF formatted fragments and wrapped lines have their own clickable hitboxes",
+          first[1].count("https://example.invalid/doc?x=1&y=2") == 3
           and first[1].count("https://example.invalid/wrapped") >= 2)
     source = (root / name).read_bytes()
     (root / name).chmod(0o640)
