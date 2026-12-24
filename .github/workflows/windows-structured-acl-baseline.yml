@@ -1,0 +1,61 @@
+name: Structured document Windows baseline probe
+on:
+  push:
+    branches: ['test/windows-structured-acl-baseline-20261224']
+permissions:
+  contents: read
+jobs:
+  frozen-original-native:
+    runs-on: windows-2022
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Compile exact frozen original
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - name: Actual baseline Windows owner and frozen-original differential
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_structured_acl_baseline.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath structured-acl-baseline.log
+          if (-not $?) { exit 1 }
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File structured-agent-hash.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-structured-acl-baseline-evidence
+          path: |
+            structured-acl-baseline.log
+            structured-agent-hash.txt
