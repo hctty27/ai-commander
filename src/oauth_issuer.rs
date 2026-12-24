@@ -1005,7 +1005,9 @@ async fn prepare_consent(
     // hint, without changing any security-relevant OAuth parameter.
     let query = if let Some(locales) = p.remove("ui_locales") {
         let nonempty_tags = locales.split(' ').all(|tag| !tag.is_empty());
-        let valid = locales.bytes().all(|b| b.is_ascii_alphanumeric() || b" -".contains(&b));
+        let valid = locales
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" -".contains(&b));
         if locales.len() > 256 || !nonempty_tags || !valid {
             return error(StatusCode::BAD_REQUEST, "invalid_request");
         }
