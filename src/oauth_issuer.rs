@@ -747,10 +747,9 @@ fn secure(mut r: Response) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r.headers_mut()
         .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    r.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    r.headers_mut()
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
     r
 }
 fn error(status: StatusCode, code: &str) -> Response {
@@ -1299,6 +1298,13 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
     r.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&csp).expect("validated origin"),
+    );
+    // A no-referrer policy makes browser navigation POSTs send Origin: null.
+    // Keep the real same-origin header for the consent and logout forms while
+    // withholding the full authorization URL from external destinations.
+    r.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
     );
     r
 }

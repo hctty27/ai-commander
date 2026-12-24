@@ -414,6 +414,43 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             return req(issuer+'/token',form={'grant_type':'refresh_token','client_id':cid,'resource':resource,'refresh_token':rt})
         p,v=dynamic_params(dynamic,web_cb+'/altered')
         st,b,h=prepare(p);check('named DCR cannot authorize altered registered redirect',st==400 and 'Location' not in h)
+        if os.environ.get('AIC_RUN_SDK_OAUTH')=='1':
+            # Real Chromium navigation submits the form with browser-generated
+            # Origin, not a test client pretending to be a browser. All cookies,
+            # keys, client identities and callback destinations are fixtures.
+            import shutil
+            from playwright.sync_api import sync_playwright
+            chrome=shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
+            assert chrome,'Chromium/Chrome required for real browser OAuth regression'
+            bp,bv=dynamic_params(dynamic,web_cb)
+            bp['ui_locales']='zh-CN'
+            with sync_playwright() as pw:
+                browser=pw.chromium.launch(executable_path=chrome,headless=True)
+                try:
+                    # This is a local TLS fixture signed by the synthetic CA.
+                    context=browser.new_context(ignore_https_errors=True)
+                    name,value=sess.split('=',1)
+                    context.add_cookies([{'name':name,'value':value,'url':issuer+'/','secure':True,'httpOnly':True,'sameSite':'Lax'}])
+                    page=context.new_page()
+                    callback_pattern=re.compile('^'+re.escape(web_cb)+r'\?')
+                    page.route(callback_pattern,lambda route:route.fulfill(status=200,content_type='text/plain',body='synthetic callback'))
+                    resp=page.goto(issuer+'/authorize?'+urllib.parse.urlencode(bp),wait_until='domcontentloaded')
+                    check('real HTTPS browser sees same-origin consent policy',resp.status==200 and resp.header_value('referrer-policy')=='same-origin')
+                    assert page.locator('text=Verified owner account').is_visible()
+                    browser_nonce=page.locator('form[action="/authorize/browser-decision"] input[name="consent_id"]').input_value()
+                    check('verified browser consent still rejects opaque Origin',decide(browser_nonce,csrf,sess,'null')[0]==403)
+                    with page.expect_response(lambda r:r.url==issuer+'/authorize/browser-decision' and r.request.method=='POST') as posted:
+                        page.locator('button[name="decision"][value="allow"]').click()
+                    actual=posted.value
+                    check('real HTTPS browser submits exact origin and receives redirect',actual.request.header_value('origin')==issuer and actual.status==303)
+                    page.wait_for_url(callback_pattern)
+                    returned=urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query)
+                    check('real browser callback preserves OAuth state and issuer',returned['state']==[bp['state']] and returned['iss']==[issuer] and len(returned['code'])==1)
+                    st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':dynamic,'redirect_uri':web_cb,'resource':resource,'code':returned['code'][0],'code_verifier':bv})
+                    check('real browser grant exchanges to working scoped MCP token',st==200 and mcp(b['access_token'])[0]==200)
+                    check('browser grant revocation remains effective',req(issuer+'/revoke',form={'client_id':dynamic,'token':b['access_token']})[0]==200 and mcp(b['access_token'])[0]==401)
+                finally:
+                    browser.close()
         dyn_access,dyn_refresh=dynamic_issue(dynamic,web_cb)
         check('named DCR explicit signed owner consent produces scoped working MCP token',mcp(dyn_access)[0]==200 and req(issuer+'/devices',headers={'Authorization':'Bearer '+dyn_access})[0]==401)
         check('named DCR different client cannot refresh grant',dynamic_refresh(other,dyn_refresh)[0]==400 and mcp(dyn_access)[0]==200)
