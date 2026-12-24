@@ -269,14 +269,20 @@ fn role(role:&str)->Result<()>{
     match role{
         "--fixture-child"=>{
             let exe=std::env::current_exe()?;
+            let mut out=io::stdout().lock();
+            let data="UTF8_你好🌍\n".as_bytes();
+            // Complete this deliberately separated UTF-8 write before another
+            // writer shares the pipe, otherwise ordinary concurrent byte
+            // interleaving can break a contiguous-marker test.
+            for chunk in data.chunks(2){out.write_all(chunk)?;out.flush()?;thread::sleep(Duration::from_millis(8));}
+            drop(out);
             // A real descendant inherits stdout/stderr; if it survives,
             // parent will not observe EOF after killing the root.
             let _descendant=Command::new(exe).arg("--descendant").spawn()?;
             let mut out=io::stdout().lock();
-            let data="UTF8_你好🌍\n".as_bytes();
-            for chunk in data.chunks(2){out.write_all(chunk)?;out.flush()?;thread::sleep(Duration::from_millis(8));}
             out.write_all(b"CHILD_READY\n")?;out.flush()?;
-            io::stderr().write_all("ERR_世界\n".as_bytes())?;
+            let mut err=io::stderr().lock();
+            err.write_all("ERR_世界\n".as_bytes())?;err.flush()?;
             let mut line=String::new();io::stdin().lock().read_line(&mut line)?;
             expect(line=="ping\n","unexpected fixture stdin")?;
             out.write_all(b"ACK_ping\n")?;out.flush()?;
@@ -308,8 +314,10 @@ fn fixture(root:&Path,exe:&Path,close_only:bool)->Result<()>{
     let now=Instant::now();
     if close_only{p.close_job()?;}else{p.terminate()?;}
     c.finish(&p)?;
+    println!("FIXTURE stdout_hex={} stderr_hex={}",hex(&c.raw[0]),hex(&c.raw[1]));
     let out=String::from_utf8(c.raw[0].clone())?;
     let err=String::from_utf8(c.raw[1].clone())?;
+    println!("FIXTURE decoded stdout={out:?} stderr={err:?}");
     expect(out.contains("UTF8_你好🌍\n") && err.contains("ERR_世界\n") && out.contains("ACK_ping\n"),
            "UTF-8, stderr or stdin fixture corrupted")?;
     println!("PASS {}: root and descendant pipe EOF, UTF-8 split bytes, stdin/stderr, cleanup {}ms",
