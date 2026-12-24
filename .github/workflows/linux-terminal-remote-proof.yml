@@ -1,0 +1,71 @@
+name: Linux hosted terminal parity proof
+on:
+  push:
+    branches:
+      - test/linux-terminal-remote-parity-20261224
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  linux-process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Check formatting (continue to collect independent behavioral evidence)
+        id: fmt
+        run: cargo +1.91.1 fmt --check
+        continue-on-error: true
+      - name: Build exact candidate and run all Rust tests
+        run: |
+          cargo +1.91.1 build --locked
+          cargo +1.91.1 test --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Real MCP terminal permission, prompt, cleanup, timing and timeout regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          for fixture in terminal_permission_parity terminal_prompt_parity terminal_graceful_cleanup terminal_start_timing terminal_optional_timeout; do
+            python3 "tests/$fixture.py"
+          done
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Build exact frozen original (no scripts)
+        working-directory: frozen-upstream
+        run: |
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts
+          npx --no-install tsc
+      - name: Real original and paired Rust MCP remote contract
+        run: python3 tests/terminal_remote_wait.py frozen-upstream
+      - name: Enforce format
+        if: ${{ always() && steps.fmt.outcome == 'failure' }}
+        run: exit 1
