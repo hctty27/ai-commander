@@ -733,8 +733,22 @@ async fn issuer_host_gate(
     next: Next,
 ) -> Response {
     let mut hosts = req.headers().get_all(header::HOST).iter();
-    let expected = s.issuer.split_once("://").expect("validated issuer").1;
-    if hosts.next().and_then(|h| h.to_str().ok()) != Some(expected) || hosts.next().is_some() {
+    let (scheme, expected) = s.issuer.split_once("://").expect("validated issuer");
+    let host = hosts.next();
+    let authority = req.uri().authority().map(|value| value.as_str());
+    let request_scheme = req.uri().scheme_str();
+    let valid_host = if req.version() == axum::http::Version::HTTP_2 {
+        // HTTP/2 identifies the destination with :authority; Host may be
+        // absent. If present, it must agree with the configured authority.
+        authority == Some(expected)
+            && request_scheme == Some(scheme)
+            && host.is_none_or(|value| value.to_str().ok() == Some(expected))
+    } else {
+        host.and_then(|value| value.to_str().ok()) == Some(expected)
+            && authority.is_none_or(|value| value == expected)
+            && request_scheme.is_none_or(|value| value == scheme)
+    };
+    if !valid_host || hosts.next().is_some() {
         return error(StatusCode::BAD_REQUEST, "invalid_host");
     }
     secure(next.run(req).await)

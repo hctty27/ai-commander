@@ -313,6 +313,13 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('named server exposes exactly configured issuer metadata',req(issuer+'/.well-known/oauth-authorization-server')[1]['issuer']==issuer and req(issuer+'/.well-known/oauth-protected-resource/mcp')[1]['resource']==resource)
         check('named mode registration mechanisms disabled by default','registration_endpoint' not in req(issuer+'/.well-known/oauth-authorization-server')[1] and 'client_id_metadata_document_supported' not in req(issuer+'/.well-known/oauth-authorization-server')[1] and req(issuer+'/register',obj={'redirect_uris':[redirect]})[0]==404)
         check('named server refuses foreign Host even with trusted TLS',req(issuer+'/admin/session',headers={'Host':'127.0.0.1:'+str(named_port)})[0]==400)
+        def http2_status(host=None):
+            cmd=['curl','--http2','--noproxy','*','--cacert',str(ca_cert),'-sS','-o','/dev/null','-w','%{http_code} %{http_version}']
+            if host:cmd+=['-H','Host: '+host]
+            return subprocess.check_output(cmd+[issuer+'/.well-known/oauth-authorization-server'],text=True).strip()
+        check('HTTP2 with exact TLS authority succeeds',http2_status()=='200 2')
+        check('HTTP2 foreign authority is rejected',http2_status('foreign.invalid')=='400 2')
+
         check('named mode rejects prior owner bearers for admin and MCP',all(req(issuer+'/devices',headers={'Authorization':'Bearer '+token})[0]==401 and mcp(token)[0]==401 for token in [owner,admin]))
         st,b,h=req(issuer+'/signin/dashboard')
         target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
@@ -435,6 +442,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                     callback_pattern=re.compile('^'+re.escape(web_cb)+r'\?')
                     page.route(callback_pattern,lambda route:route.fulfill(status=200,content_type='text/plain',body='synthetic callback'))
                     resp=page.goto(issuer+'/authorize?'+urllib.parse.urlencode(bp),wait_until='domcontentloaded')
+                    print('Browser consent status:',resp.status,'referrer policy:',resp.header_value('referrer-policy'),flush=True)
+                    if resp.status!=200:
+                        print('Browser consent error:',resp.text()[:200],flush=True)
                     check('real HTTPS browser sees same-origin consent policy',resp.status==200 and resp.header_value('referrer-policy')=='same-origin')
                     assert page.locator('text=Verified owner account').is_visible()
                     browser_nonce=page.locator('form[action="/authorize/browser-decision"] input[name="consent_id"]').input_value()
