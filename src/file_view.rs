@@ -116,6 +116,22 @@ fn binary(buf: &[u8]) -> bool {
     }
     suspect * 100 > scan * 10
 }
+// Existing text writes use the same bounded binary classifier as reads.
+// Open the named leaf without following a last-component symlink and
+// reject non-regular files before looking at its contents.
+pub(crate) fn existing_binary(dir: &Dir, p: &Path) -> Result<bool> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let mut file = dir.open_with(p, &opts)?;
+    ensure!(file.metadata()?.is_file(), "requires a regular file");
+    Ok(binary(&sample(&mut file)?))
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
     Utf8,

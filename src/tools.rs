@@ -256,8 +256,6 @@ impl Executor {
         let mut f = self.dir.open_with(&tmp, &opts)?;
         let result = (|| -> Result<()> {
             f.write_all(content)?;
-            #[cfg(unix)]
-            let mut text_mode_transferred = false;
             if let Some(original) = text_origin {
                 #[cfg(unix)]
                 {
@@ -274,7 +272,6 @@ impl Executor {
                         f.set_permissions(cap_std::fs::Permissions::from_mode(
                             original.mode() & 0o777,
                         ))?;
-                        text_mode_transferred = true;
                     }
                 }
                 #[cfg(not(unix))]
@@ -291,13 +288,18 @@ impl Executor {
                 f.set_permissions(permissions)?;
             }
             f.sync_all()?;
-            #[cfg(unix)]
-            if text_mode_transferred {
-                // Verify the same no-follow metadata again after sync, just
-                // before the existing capability-scoped atomic rename. This
-                // checks mode propagation without changing ordinary rename
-                // semantics or claiming a conditional/inode-CAS rename.
-                self.check_text_origin(path, text_origin.unwrap())?;
+            if let Some(original) = text_origin {
+                // Revalidate the existing text target after staging so a
+                // replaced inode or newly binary source isn't knowingly
+                // overwritten. This is not an inode-CAS rename.
+                #[cfg(unix)]
+                self.check_text_origin(path, original)?;
+                #[cfg(not(unix))]
+                let _ = original;
+                ensure!(
+                    !file_view::existing_binary(&self.dir, path)?,
+                    "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
+                );
             }
             drop(f);
             self.dir.rename(&tmp, &self.dir, path)?;
@@ -714,7 +716,7 @@ impl Executor {
                     return Ok(format!("Successfully wrote to {path}"));
                 }
                 ensure!(
-                    !documents::is_special(&ext),
+                    !documents::is_special(&ext) && file_view::image_mime(&ext, false).is_none(),
                     "unsupported structured format for write_file; original left unchanged"
                 );
                 let original = match self.dir.symlink_metadata(&p) {
@@ -731,6 +733,12 @@ impl Executor {
                     Err(_) if mode == "rewrite" => None,
                     Err(e) => return Err(e.into()),
                 };
+                if original.is_some() {
+                    ensure!(
+                        !file_view::existing_binary(&self.dir, &p)?,
+                        "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
+                    );
+                }
                 let text = if mode == "append" && original.is_some() {
                     let mut text = self.raw_text(path)?;
                     text.push_str(content);
@@ -1224,6 +1232,35 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".ai-commander-")
         }));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn replacement_refuses_source_that_became_binary() {
+        let root = std::env::temp_dir().join(format!("aic-binary-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(root);
+        let ex = Executor::new(&cleanup.0).unwrap().with_write(true);
+        let file = cleanup.0.join("source.dat");
+        std::fs::write(&file, b"text").unwrap();
+        let original = ex.dir.symlink_metadata("source.dat").unwrap();
+        assert!(!file_view::existing_binary(&ex.dir, Path::new("source.dat")).unwrap());
+        // Same inode and mode, but the bytes change before publication.
+        std::fs::write(&file, b"\0binary").unwrap();
+        let result = ex.replace_bytes_inner(Path::new("source.dat"), b"new", None, Some(&original));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Cannot write binary files")
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"\0binary");
+        assert_eq!(std::fs::read_dir(&cleanup.0).unwrap().count(), 1);
     }
     #[test]
     fn default_device_read_only() {
