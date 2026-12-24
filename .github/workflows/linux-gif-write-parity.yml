@@ -50,10 +50,11 @@ jobs:
           python3 - "$RUNNER_TEMP/gif-deps.json" <<'PY'
           import json,sys
           pkgs={p["name"]:p for p in json.load(open(sys.argv[1]))["packages"]}
-          for name,version,license in [("gif","0.14.2","MIT OR Apache-2.0"),("color_quant","1.1.0","MIT")]:
+          for name,version,license in [("gif","0.14.2","MIT OR Apache-2.0"),("weezl","0.1.12","MIT OR Apache-2.0")]:
               p=pkgs[name]
               assert p["version"]==version and p["license"]==license,(name,p["version"],p["license"])
               print("PASS dependency",name,p["version"],p["license"])
+          assert "color_quant" not in pkgs, "unneeded encoder dependency"
           PY
       - name: Compare frozen original and bounded candidate
         run: |

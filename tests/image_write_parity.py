@@ -165,6 +165,15 @@ gif_too_many=gif_header+gif_frame*33+b"\x3b"
 gif_too_many_pixels=gif_header[:6]+struct.pack("<HH",2000,1000)+gif_header[10:]+gif_frame*5+b"\x3b"
 gif_too_wide=gif_header[:6]+struct.pack("<HH",5000,2)+gif_header[10:]+gif_frame+b"\x3b"
 gif_bad_bounds=gif_header+gif_frame[:9]+struct.pack("<HH",1,0)+gif_frame[13:]+b"\x3b"
+gif_one_header=gif_header[:6]+struct.pack("<HH",1,1)+gif_header[10:]
+gif_one_frame=gif_frame[:13]+struct.pack("<HH",1,1)+gif_frame[17:19]
+def one_gif(codes):
+    return gif_one_header+gif_one_frame+bytes([len(codes)])+codes+b"\0\x3b"
+gif_padded=one_gif(b"\x4c\xff")
+gif_no_eoi=one_gif(b"\x0c")
+gif_extra_pixel=one_gif(b"\x4c\x0a")
+gif_extra_compressed=one_gif(b"\x4c\x01\xff")
+gif_bad_index=one_gif(b"\x54\x01")
 gif_rewrite=gif_header+b"\x21\xfe\x01x\x00"+gif_frame+b"\x3b"
 animated=decode(fixture["animated"])
 cases={
@@ -179,7 +188,9 @@ cases={
     "dimension.png":(oversized_png(5000,1),"rewrite"),"pixels.png":(oversized_png(2000,2000),"rewrite"),
     "animated.webp":(animated,"rewrite"),
     "create.gif":(gif,None),"rewrite.gif":(gif_rewrite,"rewrite"),
-    "animated.gif":(gif_animated,None),"cropped.gif":(gif_cropped,None),
+    "animated.gif":(gif_animated,None),"cropped.gif":(gif_cropped,None),"padded.gif":(gif_padded,None),
+    "no-eoi.gif":(gif_no_eoi,"rewrite"),"extra-pixel.gif":(gif_extra_pixel,"rewrite"),
+    "extra-compressed.gif":(gif_extra_compressed,"rewrite"),"bad-index.gif":(gif_bad_index,"rewrite"),
     "keep.gif":(gif_rewrite,None),"append.gif":(gif_rewrite,"append"),
     "truncated.gif":(gif[:-1],"rewrite"),"trailing.gif":(gif+b"trailer","rewrite"),
     "bad-second.gif":(gif_bad_second,"rewrite"),"frames.gif":(gif_too_many,"rewrite"),
@@ -198,14 +209,14 @@ cases={
     "wrong-existing.bmp":(bmp,"rewrite"),
     "wrong-existing.png":(png,"rewrite"),
 }
-success={"create.png","create.jpg","create.jpeg","create.webp","lossy.webp","rewrite.png","rewrite.jpg","rewrite.webp","empty.png","create.bmp","rewrite.bmp","top-down.bmp","indexed.bmp","32-bit.bmp","create.gif","rewrite.gif","animated.gif","cropped.gif"}
+success={"create.png","create.jpg","create.jpeg","create.webp","lossy.webp","rewrite.png","rewrite.jpg","rewrite.webp","empty.png","create.bmp","rewrite.bmp","top-down.bmp","indexed.bmp","32-bit.bmp","create.gif","rewrite.gif","animated.gif","cropped.gif","padded.gif"}
 initial={
     "rewrite.png":tiny_png(),"rewrite.jpg":oldjpeg,"rewrite.webp":lossy,
     "empty.png":b"","keep.png":tiny_png(),"append.jpg":oldjpeg,
     "bad.png":tiny_png(),"bad.jpg":oldjpeg,"bad.webp":lossy,"wrong.png":tiny_png(),
     "trailing.png":tiny_png(),"trailing.jpg":oldjpeg,"dimension.png":tiny_png(),"pixels.png":tiny_png(),
     "animated.webp":lossy,
-    **{name:gif for name in ("rewrite.gif","keep.gif","append.gif","truncated.gif","trailing.gif","bad-second.gif","frames.gif","pixels.gif","dimension.gif","bounds.gif","wrong.gif")},
+    **{name:gif for name in ("rewrite.gif","keep.gif","append.gif","truncated.gif","trailing.gif","bad-second.gif","no-eoi.gif","extra-pixel.gif","extra-compressed.gif","bad-index.gif","frames.gif","pixels.gif","dimension.gif","bounds.gif","wrong.gif")},
     "wrong-existing.gif":b"not a GIF sentinel",
     **{name:bmp for name in ("rewrite.bmp","keep.bmp","append.bmp","short.bmp","trailing.bmp","size.bmp","offset.bmp","dimension.bmp","wrong.bmp","compressed.bmp","palette.bmp")},
     "wrong-existing.bmp":b"not a BMP sentinel",

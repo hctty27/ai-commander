@@ -289,23 +289,88 @@ fn gif_frame_count(bytes: &[u8]) -> Result<(u32, u32, usize)> {
     }
 }
 
+// Validate actual LZW data without relying on a high-level frame reader that
+// can discard the remainder of a stream once its expected pixels are filled.
+// The one extra byte detects an overlong raster without growing allocations.
+fn gif_lzw(data: &[u8], pixels: usize, colors: usize) -> Result<()> {
+    use weezl::{BitOrder, LzwStatus, decode::Decoder};
+    let (&code_size, compressed) = data.split_first().context("empty GIF LZW stream")?;
+    ensure!((2..=8).contains(&code_size), "invalid GIF LZW code size");
+    let mut decoder = Decoder::new(BitOrder::Lsb, code_size);
+    let mut raster = vec![0_u8; pixels + 1];
+    let mut input = 0;
+    let mut output = 0;
+    // Let the decoder use its fast contiguous-input path for most bytes.
+    // Read the final eight one at a time so byte prefetch cannot conceal
+    // extra compressed bytes after the final code. Unused *bits* in the final
+    // byte are legal padding; whole bytes after the end code are not.
+    let bulk_end = compressed.len().saturating_sub(8);
+    loop {
+        let end = if input < bulk_end {
+            bulk_end
+        } else {
+            (input + 1).min(compressed.len())
+        };
+        let result = decoder.decode_bytes(&compressed[input..end], &mut raster[output..]);
+        input += result.consumed_in;
+        output += result.consumed_out;
+        ensure!(output <= pixels, "GIF LZW produced too many pixels");
+        let status = result.status.context("invalid GIF LZW image data")?;
+        if matches!(status, LzwStatus::Done) {
+            ensure!(
+                input == compressed.len() && output == pixels,
+                "GIF LZW end marker or pixel count mismatch"
+            );
+            break;
+        }
+        ensure!(
+            result.consumed_in != 0 || result.consumed_out != 0,
+            "GIF LZW missing end marker or truncated data"
+        );
+    }
+    ensure!(
+        raster[..pixels].iter().all(|&index| usize::from(index) < colors),
+        "GIF LZW pixel index outside color table"
+    );
+    Ok(())
+}
+
 fn validate_gif(bytes: &[u8]) -> Result<()> {
-    use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
+    use gif::{DecodeOptions, MemoryLimit};
+    use std::num::NonZeroU64;
     let (w, h, expected) = gif_frame_count(bytes)?;
-    let mut decoder = GifDecoder::new(Cursor::new(bytes)).context("invalid GIF header")?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DIM);
-    limits.max_image_height = Some(MAX_DIM);
-    limits.max_alloc = Some(MAX_ALLOC as u64);
-    decoder.set_limits(limits)?;
-    ensure!(decoder.dimensions() == (w, h), "GIF dimensions changed during decode");
+    let mut options = DecodeOptions::new();
+    options.check_frame_consistency(true);
+    options.check_lzw_end_code(true);
+    options.set_memory_limit(MemoryLimit::Bytes(
+        NonZeroU64::new(MAX_ALLOC as u64).unwrap(),
+    ));
+    // The actual GIF decoder parses each frame and returns its compressed
+    // raster. Validate it with the same bounded LZW implementation used by
+    // the GIF crate, once per frame; nothing is re-encoded or written here.
+    options.skip_frame_decoding(true);
+    let mut decoder = options.read_info(Cursor::new(bytes)).context("invalid GIF header")?;
+    ensure!(
+        (u32::from(decoder.width()), u32::from(decoder.height())) == (w, h),
+        "GIF dimensions changed during decode"
+    );
+    let global_colors = decoder.global_palette().map_or(0, |p| p.len() / 3);
     let mut count = 0;
-    for frame in decoder.into_frames() {
-        let pixels = frame.context("invalid or oversized GIF frame")?;
-        ensure!(pixels.buffer().dimensions() == (w, h), "invalid GIF decoded frame");
+    while let Some(frame) = decoder.read_next_frame().context("invalid GIF frame")? {
+        let fw = u32::from(frame.width);
+        let fh = u32::from(frame.height);
+        ensure!(
+            fw > 0 && fh > 0 && u32::from(frame.left) + fw <= w && u32::from(frame.top) + fh <= h,
+            "invalid GIF decoded frame bounds"
+        );
+        let colors = frame.palette.as_ref().map_or(global_colors, |p| p.len() / 3);
+        ensure!(
+            colors > 0 && frame.transparent.is_none_or(|index| usize::from(index) < colors),
+            "invalid GIF decoded color table"
+        );
+        gif_lzw(&frame.buffer, (fw * fh) as usize, colors)?;
         count += 1;
         ensure!(count <= expected, "GIF decoded unexpected frames");
-        // Drop each composited frame immediately rather than accumulating it.
     }
     ensure!(count == expected, "GIF decoded frame count mismatch");
     Ok(())
