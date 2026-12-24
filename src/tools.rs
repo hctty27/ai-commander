@@ -879,7 +879,13 @@ mod tests {
         let root = cleanup.0.join("allowed");
         std::fs::create_dir(&root).unwrap();
         let ex = Executor::new(&root).unwrap().with_write(true);
-        let mode = |name: &str| std::fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o7777;
+        let mode = |name: &str| {
+            std::fs::metadata(root.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
         for (name, write_mode, source_mode, expected) in [
             ("rewrite.txt", "rewrite", 0o640, "new"),
             ("append.txt", "append", 0o640, "oldnew"),
@@ -897,7 +903,10 @@ mod tests {
             assert_eq!(std::fs::read_to_string(p).unwrap(), expected);
             assert_eq!(mode(name), source_mode & 0o777);
         }
-        let r = ex.invoke("write_file", &json!({"path":"new.txt","mode":"rewrite","content":"new"}));
+        let r = ex.invoke(
+            "write_file",
+            &json!({"path":"new.txt","mode":"rewrite","content":"new"}),
+        );
         assert_ne!(r["isError"], true, "{r}");
         assert_eq!(mode("new.txt"), 0o600);
 
@@ -907,13 +916,22 @@ mod tests {
         std::fs::write(&outside, "sentinel").unwrap();
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
         std::fs::hard_link(&outside, root.join("hard.txt")).unwrap();
-        let r = ex.invoke("write_file", &json!({"path":"hard.txt","mode":"append","content":"new"}));
+        let r = ex.invoke(
+            "write_file",
+            &json!({"path":"hard.txt","mode":"append","content":"new"}),
+        );
         assert_ne!(r["isError"], true, "{r}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
-        assert_eq!(std::fs::read_to_string(root.join("hard.txt")).unwrap(), "sentinelnew");
+        assert_eq!(
+            std::fs::read_to_string(root.join("hard.txt")).unwrap(),
+            "sentinelnew"
+        );
         assert_eq!(mode("hard.txt"), 0o640);
         std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
-        let r = ex.invoke("write_file", &json!({"path":"link.txt","mode":"rewrite","content":"bad"}));
+        let r = ex.invoke(
+            "write_file",
+            &json!({"path":"link.txt","mode":"rewrite","content":"bad"}),
+        );
         assert_eq!(r["isError"], true, "{r}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
 
@@ -941,11 +959,12 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&prior).unwrap(), "old");
         assert_eq!(mode("previous.txt"), 0o600);
-        assert!(
-            std::fs::read_dir(&root)
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
                 .unwrap()
-                .all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with(".ai-commander-"))
-        );
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ai-commander-")
+        }));
     }
-
 }
