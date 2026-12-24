@@ -1,0 +1,122 @@
+name: Native Windows installed agent to actual Linux relay (isolated QEMU)
+on:
+  push:
+    branches: ['test/windows-real-linux-relay-sixth-20261224']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  actual-native-windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify immutable signed guest inputs and exact sixth static relay
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp="$(cygpath -u "$RUNNER_TEMP")"
+          gh api repos/hctty27/ai-commander/actions/runs/51596943214 --jq .head_sha | tr -d '\r' | grep -Fx '4931b2e786a9667eaf52c6b17b2e5357d163f8b1'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17772548933 --jq .workflow_run.id | tr -d '\r' | grep -Fx '51596943214'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17772548933/zip > "$temp/aic-guest-public.zip"
+          echo 'faa1a37504f784f2ac1faf16899cee46c8efc45b50829779045038bf12ac754e  '"$temp/aic-guest-public.zip" | sha256sum -c
+          mkdir "$temp/aic-guest-public"
+          python -m zipfile -e "$temp/aic-guest-public.zip" "$temp/aic-guest-public"
+          (cd "$temp/aic-guest-public"; sha256sum -c SHA256SUMS)
+          # Replace only the old relay binary after validating the original public bundle.
+          gh api repos/hctty27/ai-commander/actions/runs/51617286587 --jq .head_sha | tr -d '\r' | grep -Fx 'ade331fcdc203f3464ca774827f7c3b8e53a4c88'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17781725292 --jq .workflow_run.id | tr -d '\r' | grep -Fx '51617286587'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17781725292/zip > "$temp/aic-sixth-server.zip"
+          echo 'a8853113c9f3217794e3a5699e1ef3bcb4c0f87e058e597f6eff6fe8b3618800  '"$temp/aic-sixth-server.zip" | sha256sum -c
+          mkdir "$temp/aic-sixth-server"
+          python -m zipfile -e "$temp/aic-sixth-server.zip" "$temp/aic-sixth-server"
+          (cd "$temp/aic-sixth-server"; sha256sum -c SERVER-SHA256SUMS)
+          cp "$temp/aic-sixth-server/server" "$temp/aic-guest-public/server"
+          (cd "$temp/aic-guest-public"; grep -v -E '[ *]server$' SHA256SUMS > replacement-sums; sha256sum server >> replacement-sums; mv replacement-sums SHA256SUMS; sha256sum -c SHA256SUMS)
+          echo 'PASS exact sixth static relay substituted into verified signed kernel guest'
+      - name: Verify MSYS2 trusted package signature policy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bash='C:\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path -LiteralPath $bash)) { throw 'MSYS2 host image missing; no QEMU fallback' }
+          & $bash -lc 'set -e; pacman-conf SigLevel; pacman-conf --repo ucrt64 SigLevel; pacman-key --list-keys'
+          if ($LASTEXITCODE -ne 0) { throw 'MSYS2 trust inspection failed' }
+          # Package signature verification must be required and trusted; no
+          # SigLevel edits, key imports from downloads, or trust overrides.
+          $env:AIC_POLICY_PATH = (Resolve-Path 'tests/msys2_verified_signature_policy.sh').Path
+          & $bash -lc 'bash "$(cygpath -u "$AIC_POLICY_PATH")"'
+          if ($LASTEXITCODE -ne 0) { throw 'MSYS2 package signature policy not strict' }
+      - name: Update official signed MSYS2 environment, first pass
+        shell: pwsh
+        run: |
+          & 'C:\msys64\usr\bin\bash.exe' -lc 'pacman -Syu --noconfirm'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Complete official signed update and install pinned QEMU
+        shell: pwsh
+        run: |
+          $bash='C:\msys64\usr\bin\bash.exe'
+          & $bash -lc 'set -e; pacman -Syu --noconfirm'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:AIC_POLICY_PATH = (Resolve-Path 'tests/msys2_verified_signature_policy.sh').Path
+          & $bash -lc 'set -e; bash "$(cygpath -u "$AIC_POLICY_PATH")"; pacman -S --noconfirm "mingw-w64-ucrt-x86_64-qemu=11.2.0-1"; test "$(pacman -Q mingw-w64-ucrt-x86_64-qemu)" = "mingw-w64-ucrt-x86_64-qemu 11.2.0-1"; pacman -Qk mingw-w64-ucrt-x86_64-qemu'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $qemu='C:\msys64\ucrt64\bin\qemu-system-x86_64.exe'
+          if (-not (Test-Path -LiteralPath $qemu)) { throw 'verified package did not supply emulator' }
+          & $bash -lc 'pacman -Qo /ucrt64/bin/qemu-system-x86_64.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Resolve the official UCRT64 environment instead of invoking the
+          # verified executable under unrelated PowerShell process PATH.
+          $env:MSYSTEM='UCRT64'
+          $env:CHERE_INVOKING='1'
+          $ucrtPath = (& $bash -lc 'cygpath -wp "$PATH"' | Select-Object -Last 1).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $ucrtPath.StartsWith('C:\msys64\ucrt64\bin;', [StringComparison]::OrdinalIgnoreCase)) { throw 'official UCRT64 environment missing expected verified prefix' }
+          $env:AIC_QEMU_PATH=$ucrtPath
+          $env:AIC_QEMU_EXE=$qemu
+          # Read-only PE audit on exact signed executable found this direct
+          # runtime import absent from the official QEMU package dependencies.
+          # Test the predicted absence and real loader failure before fixing it.
+          $dll='C:\msys64\ucrt64\bin\libncursesw6.dll'
+          if (Test-Path -LiteralPath $dll) { throw 'predicted missing runtime DLL already exists; do not assume this cause' }
+          Write-Output 'PASS libncursesw6.dll absent after exact QEMU package installation'
+          python tests/qemu_verified_windows_launch.py --expect-missing-dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Only the concrete signed package supplying the observed import.
+          & $bash -lc 'set -e; bash "$(cygpath -u "$AIC_POLICY_PATH")"; pacman -S --noconfirm "mingw-w64-ucrt-x86_64-ncurses=6.6-5"; test "$(pacman -Q mingw-w64-ucrt-x86_64-ncurses)" = "mingw-w64-ucrt-x86_64-ncurses 6.6-5"; pacman -Qk mingw-w64-ucrt-x86_64-ncurses; pacman -Qo /ucrt64/bin/libncursesw6.dll; echo "1b06207bdd4fb14f9d227775d29527ffc06bb75d7457a4796e00c6480677c432  /var/cache/pacman/pkg/mingw-w64-ucrt-x86_64-ncurses-6.6-5-any.pkg.tar.zst" | sha256sum -c'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $dll)) { throw 'signed package did not supply missing DLL' }
+          $dllHash=(Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash.ToLowerInvariant()
+          if ($dllHash -ne 'e7d6942ebb3f2ca60050ee6bcaf361b2ef2516de308589ee2c49d81df9b83a47') { throw 'installed DLL differs from independently verified official package' }
+          Write-Output 'PASS exact independently verified signed ncurses runtime DLL now exists'
+          python tests/qemu_verified_windows_launch.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "AIC_QEMU_PATH=$ucrtPath" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+          "AIC_QEMU_EXE=$qemu" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+          "AIC_QEMU_RELAY_BUNDLE=$env:RUNNER_TEMP\aic-guest-public" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+          $firmware='C:\msys64\ucrt64\share\qemu'
+          if (Test-Path -LiteralPath $firmware) { "AIC_QEMU_FIRMWARE=$firmware" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV }
+      # Build the unchanged actual native agent only after verified QEMU
+      # launch succeeds. Avoid unnecessary compile when runner cannot emulate.
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - name: Actual native standard account installed remote through isolated guest
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File proof/native-agent-sha256.txt
+          & tests/windows_real_linux_relay.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath proof/acceptance.log
+          if (-not $?) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-real-linux-relay-evidence
+          path: proof/
+          if-no-files-found: warn
