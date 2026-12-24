@@ -603,6 +603,8 @@ Third page marker"""
         check(label,idx==len(res['content']))
     from pdf_palette_parity import run as pdf_palette_parity
     pdf_palette_parity(root, device, call, check, check_pdf_images)
+    from pdf_packed_gray_parity import run as pdf_packed_gray_parity
+    pdf_packed_gray_parity(root, device, call, check, check_pdf_images)
     # Native Markdown image generation from synthetic, explicitly authorized local bytes.
     assets=json.loads((pathlib.Path(__file__).parent/'pdf_markdown_assets.json').read_text())
     asset_root=root/'pdf assets';asset_root.mkdir()
