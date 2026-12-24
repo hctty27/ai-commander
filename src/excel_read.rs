@@ -177,10 +177,9 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
                 count <= MAX_CELLS,
                 "Excel read range exceeds preview cell limit; use pagination"
             );
-            let dates = dates.values()?;
+            let (dates, formulas) = dates.values()?;
             let mut book = open_workbook_auto_from_rs(Cursor::new(bytes))?;
             let data = book.worksheet_range(&sheet)?;
-            let formula = book.worksheet_formula(&sheet)?;
             for r in first..=last {
                 let mut row = Vec::new();
                 for c in start.1..=end.1 {
@@ -201,8 +200,8 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
                         )?);
                         continue;
                     }
+                    let has_formula = formulas.contains(&p);
                     let p = (p.0 - 1, p.1 - 1);
-                    let has_formula = formula.get_value(p).is_some_and(|s| !s.is_empty());
                     row.push(
                         data.get_value(p)
                             .map(|v| val(v, has_formula))
