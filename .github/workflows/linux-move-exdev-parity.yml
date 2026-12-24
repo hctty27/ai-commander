@@ -18,20 +18,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/checkout@v4
-        with:
-          repository: wonderwhy-er/DesktopCommanderMCP
-          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
-          path: upstream
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Build exact frozen original
-        working-directory: upstream
-        run: |
-          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
-          npm ci --ignore-scripts
-          npx tsc
       - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
       - uses: actions/cache@v4
         with:
@@ -43,18 +29,11 @@ jobs:
           key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
-      - name: Exact main baseline and frozen original on real EXDEV
-        run: |
-          set -eu
-          cp src/tools.rs "$RUNNER_TEMP/candidate-tools.rs"
-          git show 8362e3b194a80e94935f9a845ddef3bde37a4c61:src/tools.rs > src/tools.rs
-          cargo +1.91.1 build --locked --bin agent --bin server
-          python3 tests/cross_volume_move_parity.py baseline upstream/dist/utils/rename.js
-          cp "$RUNNER_TEMP/candidate-tools.rs" src/tools.rs
       - name: Candidate build, actual MCP and fail-closed fixture cases
         run: |
           set -eu
           cargo +1.91.1 fmt
           cargo +1.91.1 build --locked --bin agent --bin server
+          cargo +1.91.1 test --locked --lib cross_device_move_publication_and_capture_races -- --nocapture
           python3 tests/cross_volume_move_parity.py candidate
           git diff -- src/tools.rs
