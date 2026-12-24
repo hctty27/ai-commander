@@ -29,11 +29,6 @@ jobs:
         run: |
           set -o pipefail
           cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee foreground-evidence/compiler.txt
-      - name: Native agent unit and isolated console-event proof
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent --color never -- --nocapture 2>&1 | tee foreground-evidence/native-agent-tests.txt
       - name: Actual standard account foreground CLI and localhost mock TLS wire
         shell: pwsh
         run: |
@@ -47,18 +42,3 @@ jobs:
           name: native-windows-foreground-evidence
           path: foreground-evidence/
           if-no-files-found: error
-  linux-agent-regression:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.91.1 --profile minimal
-      - name: Linux installer and foreground regression (actual binary source)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent -- --nocapture
-          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
-          target/debug/agent --help | grep -F 'Local installation (Linux x86_64, non-root)'

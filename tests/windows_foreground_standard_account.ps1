@@ -7,6 +7,23 @@ $fixture = Join-Path "$env:SystemDrive\" ("aic-foreground-" + $nonce)
 $mockDir = Join-Path $env:RUNNER_TEMP ("aic-foreground-mock-" + $nonce)
 $userName = "aic" + $nonce.Substring(0,12)
 $mock = $null; $standard = $null; $local = $null; $sid = $null; $cred = $null
+$primaryFailure = $null
+$cleanupFailures = [Collections.Generic.List[string]]::new()
+$reported = 0
+function Show-Evidence {
+    $reportPath = Join-Path $fixture 'standard-report.txt'
+    if (Test-Path -LiteralPath $reportPath) {
+        $lines = @(Get-Content -LiteralPath $reportPath -ErrorAction SilentlyContinue)
+        if ($lines.Count -gt $script:reported) {
+            $lines | Select-Object -Skip $script:reported | ForEach-Object { Write-Output $_ }
+            $script:reported = $lines.Count
+        }
+    }
+    $statsPath = Join-Path $mockDir 'stats.json'
+    if (Test-Path -LiteralPath $statsPath) {
+        try { $s = Get-Content -LiteralPath $statsPath -Raw | ConvertFrom-Json; Write-Output ("MOCK COUNTS " + ($s | ConvertTo-Json -Compress)) } catch {}
+    }
+}
 function Assert([bool]$Condition,[string]$Label) {
     if (-not $Condition) { throw $Label }
     Write-Output "PASS $Label"
@@ -88,7 +105,14 @@ function Check([bool]$ok,[string]$label) {
 }
 function Invoke-Agent([string[]]$argv) {
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    try { $out = & $agent @argv 2>&1 | Out-String; return @{Code=$LASTEXITCODE;Text=$out} }
+    try {
+        $out = & $agent @argv 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            Add-Content -LiteralPath $report -Value ("AGENT " + ($line -replace '[A-Za-z0-9_-]{40,}','[redacted]'))
+            $line
+        } | Out-String
+        return @{Code=$LASTEXITCODE;Text=$out}
+    }
     finally { $ErrorActionPreference = $old }
 }
 function Require-Private([string]$path) {
@@ -108,11 +132,14 @@ try {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     Check ($identity.User.Value -eq $expectedSid -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'actual fresh local standard account token'
+    Add-Content -LiteralPath $report -Value 'STAGE logout absent state'
     $result = Invoke-Agent @('logout',$origin,$allowed,'--state-dir',$absent)
     Check ($result.Code -ne 0 -and -not (Test-Path -LiteralPath $absent)) 'logout absent state fails without creating state'
+    Add-Content -LiteralPath $report -Value 'STAGE overlap'
     $result = Invoke-Agent @($origin,$allowed,'synthetic-windows-foreground','--state-dir',$forbidden)
     Verify-Result $result $false 'must not overlap' 'actual agent refuses overlapping state/capability before create'
     Check (-not (Test-Path -LiteralPath $forbidden)) 'overlap did not create state'
+    Add-Content -LiteralPath $report -Value 'STAGE initial pairing'
     $result = Invoke-Agent @($origin,$allowed,'synthetic-windows-foreground','--state-dir',$state)
     Verify-Result $result $true 'Device ready' 'actual standard-user agent paired and stopped via loopback mock TLS wire'
     Check (Test-Path -LiteralPath (Join-Path $state 'credential.json')) 'actual local credential persisted'
@@ -120,12 +147,15 @@ try {
     Require-Private $state
     Require-Private (Join-Path $state 'credential.json')
     Require-Private (Join-Path $state 'tool-history.jsonl')
+    Add-Content -LiteralPath $report -Value 'STAGE reconnect'
     $result = Invoke-Agent @($origin,$allowed,'synthetic-windows-foreground','--state-dir',$state)
     Verify-Result $result $true 'Device ready' 'actual agent reopened persisted state and reconnected to mock WSS'
     Check (-not $result.Text.Contains('Pairing code:')) 'reconnect did not pair again'
+    Add-Content -LiteralPath $report -Value 'STAGE mismatched logout receipt'
     $result = Invoke-Agent @('logout',$origin,$allowed,'--state-dir',$state)
     Verify-Result $result $false 'remote logout receipt mismatch' 'mismatched mock receipt rejected'
     Check (Test-Path -LiteralPath (Join-Path $state 'credential.json')) 'mismatch retained actual local credential'
+    Add-Content -LiteralPath $report -Value 'STAGE matching logout receipt'
     $result = Invoke-Agent @('logout',$origin,$allowed,'--state-dir',$state)
     Verify-Result $result $true 'saved credential removed' 'matching mock receipt deleted actual local credential'
     Check (-not (Test-Path -LiteralPath (Join-Path $state 'credential.json'))) 'credential file absent after confirmed logout'
@@ -152,41 +182,77 @@ exit 0
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
     [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
     $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
-    if (-not $standard.WaitForExit(120000)) { throw 'standard-user synthetic agent test timed out' }
-    $reportPath = Join-Path $fixture 'standard-report.txt'
-    if (Test-Path -LiteralPath $reportPath) { Get-Content -LiteralPath $reportPath }
+    Write-Output 'OBSERVATION normal standard-account logon process started'
+    $deadline = [DateTime]::UtcNow.AddSeconds(75)
+    while (-not $standard.WaitForExit(3000)) {
+        Show-Evidence
+        if ([DateTime]::UtcNow -ge $deadline) { throw 'standard-user synthetic agent test timed out' }
+    }
+    Show-Evidence
     if ($standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
     $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
     Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.read -eq 2 -and $counts.escape -eq 2 -and $counts.usage -eq 2 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0) 'loopback MOCK TLS wire counts: one pair, two ready/read/escape/history/shutdown, two revoke receipts, no errors'
     Write-Output 'This was a synthetic mock-wire lifecycle, not the real Linux relay or real service registration.'
+} catch {
+    $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'
+    Write-Output ("FAIL primary: " + $primaryFailure)
+    Show-Evidence
+    $outPath = Join-Path $mockDir 'server.out'
+    if (Test-Path -LiteralPath $outPath) { Get-Content -LiteralPath $outPath | Select-Object -Last 20 }
 } finally {
-    if ($mock -and -not $mock.HasExited) { Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue }
+    if ($mock -and -not $mock.HasExited) {
+        Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
+        if (-not $mock.WaitForExit(10000)) { $cleanupFailures.Add('mock process did not exit') }
+    }
     if ($sid) {
-        # Only processes owned by the exact synthetic local account are stopped.
+        $ownedIds = [Collections.Generic.List[int]]::new()
         Get-CimInstance Win32_Process | ForEach-Object {
             try {
                 $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop
-                if ($owner.Sid -eq $sid) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                if ($owner.Sid -eq $sid) { $ownedIds.Add([int]$_.ProcessId) }
             } catch {}
         }
-        # Normal fixture cleanup is performed by the standard account. Fallback
-        # ownership adjustment is confined to this exact synthetic directory.
+        foreach ($ownedPid in $ownedIds) {
+            Stop-Process -Id $ownedPid -Force -ErrorAction SilentlyContinue
+            try { Wait-Process -Id $ownedPid -Timeout 10 -ErrorAction SilentlyContinue } catch {}
+        }
+        if ($standard -and -not $standard.HasExited -and -not $standard.WaitForExit(10000)) {
+            $cleanupFailures.Add('standard wrapper still running')
+        }
+        # The account's own cleanup runs first normally; on failure, remove
+        # only the known disposable directory after exact-account processes exit.
         if (Test-Path -LiteralPath $fixture) {
             Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $fixture) {
                 & takeown.exe /F $fixture /R /D Y | Out-Null
                 & icacls.exe $fixture /grant '*S-1-5-32-544:(OI)(CI)F' /T /C | Out-Null
-                Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+                for ($i=0; $i -lt 10 -and (Test-Path -LiteralPath $fixture); $i++) {
+                    Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 300
+                }
             }
         }
         Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" | Remove-CimInstance -ErrorAction SilentlyContinue
         Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue
-        if (Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue) { throw 'synthetic account cleanup failed' }
-        if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") { throw 'synthetic profile cleanup failed' }
+        if (Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue) {
+            $cleanupFailures.Add('synthetic account retained')
+        } else { Write-Output 'PASS disposable synthetic account removed' }
+        if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") {
+            $cleanupFailures.Add('synthetic profile retained')
+        } else { Write-Output 'PASS disposable synthetic profile removed' }
     } elseif (Test-Path -LiteralPath $fixture) {
         Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if (Test-Path -LiteralPath $mockDir) { Remove-Item -LiteralPath $mockDir -Recurse -Force -ErrorAction SilentlyContinue }
-    if ((Test-Path -LiteralPath $fixture) -or (Test-Path -LiteralPath $mockDir)) { throw 'synthetic directory cleanup failed' }
-    Write-Output 'PASS disposable synthetic account/profile/files cleaned (if created)'
+    for ($i=0; $i -lt 10 -and (Test-Path -LiteralPath $mockDir); $i++) {
+        Remove-Item -LiteralPath $mockDir -Recurse -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+    }
+    if (Test-Path -LiteralPath $fixture) { $cleanupFailures.Add('synthetic fixture directory retained') }
+    else { Write-Output 'PASS synthetic agent fixture removed' }
+    if (Test-Path -LiteralPath $mockDir) { $cleanupFailures.Add('synthetic mock directory retained') }
+    else { Write-Output 'PASS synthetic local mock directory removed' }
+    foreach ($failure in $cleanupFailures) { Write-Output ("FAIL cleanup: " + $failure) }
+}
+if ($primaryFailure -or $cleanupFailures.Count -gt 0) {
+    throw 'foreground synthetic diagnostic unsuccessful; see stage evidence and cleanup results above'
 }

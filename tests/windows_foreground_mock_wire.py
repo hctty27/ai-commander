@@ -31,9 +31,12 @@ def count(key):
         stats[key] += 1
         (root / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
 
+class FixtureError(Exception):
+    pass
+
 def require(condition, label):
     if not condition:
-        raise ValueError(label)
+        raise FixtureError(label)
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -87,7 +90,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("unexpected mock endpoint")
         except Exception as exc:
             count("errors")
-            print("MOCK POST rejected:", type(exc).__name__, flush=True)
+            print("MOCK POST rejected:", type(exc).__name__, str(exc) if isinstance(exc, FixtureError) else "", flush=True)
             self.out(400, {"error": "mock request rejected"})
 
     def frame(self, opcode, payload):
@@ -150,7 +153,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception as exc:
             count("errors")
-            print("MOCK WebSocket rejected:", type(exc).__name__, flush=True)
+            print("MOCK WebSocket rejected:", type(exc).__name__, str(exc) if isinstance(exc, FixtureError) else "", flush=True)
             self.close_connection = True
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
