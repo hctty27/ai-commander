@@ -376,7 +376,10 @@ fn js_whitespace(c: char) -> bool {
     let n = c as u32;
     (0x09..=0x0d).contains(&n)
         || (0x2000..=0x200a).contains(&n)
-        || [0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff].contains(&n)
+        || [
+            0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+        ]
+        .contains(&n)
 }
 pub(crate) fn metadata(bytes: &[u8]) -> Result<serde_json::Value> {
     use regex::Regex;
