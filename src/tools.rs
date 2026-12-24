@@ -308,6 +308,263 @@ impl Executor {
         }
         result
     }
+    // Cross-volume rename cannot preserve inode identity. Keep the fallback
+    // deliberately regular-file-only and confined to verified, no-follow
+    // parent capabilities, with a bounded copy and no-clobber publication.
+    #[cfg(target_os = "linux")]
+    fn move_cross_device(&self, source: &Path, target: &Path) -> Result<()> {
+        self.move_cross_device_inner(source, target, || {}, || {})
+    }
+    #[cfg(target_os = "linux")]
+    fn move_cross_device_inner(
+        &self,
+        source: &Path,
+        target: &Path,
+        before_publish: impl FnOnce(),
+        before_capture: impl FnOnce(),
+    ) -> Result<()> {
+        use cap_std::fs::{
+            DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt, Permissions, PermissionsExt,
+        };
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        fn open_parent(root: &Dir, path: &Path) -> Result<Dir> {
+            let mut dir = root.try_clone()?;
+            for component in path.parent().unwrap_or(Path::new(".")).components() {
+                match component {
+                    Component::CurDir => (),
+                    Component::Normal(name) => {
+                        use std::os::unix::ffi::OsStrExt;
+                        let name = std::ffi::CString::new(name.as_bytes())?;
+                        // Each lookup is relative to the preceding open directory;
+                        // no intermediate symbolic link is followed.
+                        let fd = unsafe {
+                            libc::openat(
+                                dir.as_raw_fd(),
+                                name.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if fd < 0 {
+                            return Err(std::io::Error::last_os_error().into());
+                        }
+                        dir = Dir::from_std_file(unsafe { std::fs::File::from_raw_fd(fd) });
+                    }
+                    _ => bail!("move parent path traversal denied"),
+                }
+            }
+            Ok(dir)
+        }
+
+        fn same(a: &cap_std::fs::Metadata, b: &cap_std::fs::Metadata, ctime: bool) -> bool {
+            a.is_file()
+                && b.is_file()
+                && a.dev() == b.dev()
+                && a.ino() == b.ino()
+                && a.nlink() == b.nlink()
+                && a.mode() == b.mode()
+                && a.uid() == b.uid()
+                && a.gid() == b.gid()
+                && a.len() == b.len()
+                && a.mtime() == b.mtime()
+                && a.mtime_nsec() == b.mtime_nsec()
+                && (!ctime || (a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()))
+        }
+
+        fn no_attrs(file: &cap_std::fs::File) -> Result<()> {
+            let n = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ENOTSUP) {
+                    return Err(e.into());
+                }
+            }
+            ensure!(
+                n <= 0,
+                "cross-filesystem move does not copy extended attributes"
+            );
+            Ok(())
+        }
+
+        fn private_dir(parent: &Dir) -> Result<(PathBuf, Dir)> {
+            let name = PathBuf::from(format!(".ai-commander-{}.moving", uuid::Uuid::new_v4()));
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700);
+            parent.create_dir_with(&name, &builder)?;
+            match open_parent(parent, &name.join("file")) {
+                Ok(dir) => Ok((name, dir)),
+                Err(e) => {
+                    let _ = parent.remove_dir(&name);
+                    Err(e.into())
+                }
+            }
+        }
+
+        let from = Path::new(source.file_name().context("missing source basename")?);
+        let to = Path::new(target.file_name().context("missing destination basename")?);
+        let source_parent = open_parent(&self.dir, source)?;
+        let target_parent = open_parent(&self.dir, target)?;
+        let original = source_parent.symlink_metadata(from)?;
+        ensure!(
+            original.is_file() && original.nlink() == 1 && original.mode() & 0o7000 == 0,
+            "cross-filesystem move requires a singly linked ordinary regular file"
+        );
+        ensure!(
+            original.len() <= MAX_BYTES,
+            "file exceeds 1 MiB preview limit"
+        );
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        let mut input = source_parent.open_with(from, &opts)?;
+        ensure!(
+            same(&original, &input.metadata()?, true),
+            "source changed before copying"
+        );
+        no_attrs(&input)?;
+        let mut bytes = Vec::new();
+        (&mut input).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == original.len() && same(&original, &input.metadata()?, true),
+            "source changed during copying"
+        );
+
+        let (target_tmp, stage) = private_dir(&target_parent)?;
+        let result = (|| -> Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true).mode(0o600);
+            let mut output = stage.open_with("file", &opts)?;
+            let staged = output.metadata()?;
+            ensure!(
+                staged.uid() == original.uid() && staged.gid() == original.gid(),
+                "cross-filesystem move cannot preserve ownership"
+            );
+            output.write_all(&bytes)?;
+            output.set_permissions(Permissions::from_mode(original.mode() & 0o777))?;
+            no_attrs(&output)?;
+            let times = [
+                libc::timespec {
+                    tv_sec: original.atime() as _,
+                    tv_nsec: original.atime_nsec() as _,
+                },
+                libc::timespec {
+                    tv_sec: original.mtime() as _,
+                    tv_nsec: original.mtime_nsec() as _,
+                },
+            ];
+            ensure!(
+                unsafe { libc::futimens(output.as_raw_fd(), times.as_ptr()) } == 0,
+                "could not preserve source timestamps"
+            );
+            output.sync_all()?;
+            use std::io::{Seek, SeekFrom};
+            output.seek(SeekFrom::Start(0))?;
+            let mut verified = Vec::new();
+            (&mut output)
+                .take(MAX_BYTES + 1)
+                .read_to_end(&mut verified)?;
+            ensure!(verified == bytes, "staged copy verification failed");
+            // Reading back can advance atime; restore it before publication.
+            ensure!(
+                unsafe { libc::futimens(output.as_raw_fd(), times.as_ptr()) } == 0,
+                "could not preserve source timestamps"
+            );
+            output.sync_all()?;
+            let checked = output.metadata()?;
+            ensure!(
+                checked.mode() & 0o777 == original.mode() & 0o777
+                    && checked.mtime() == original.mtime()
+                    && checked.mtime_nsec() == original.mtime_nsec()
+                    && checked.atime() == original.atime()
+                    && checked.atime_nsec() == original.atime_nsec(),
+                "destination filesystem cannot preserve source metadata"
+            );
+            ensure!(
+                same(&original, &source_parent.symlink_metadata(from)?, true)
+                    && same(&original, &input.metadata()?, true),
+                "source changed before publication"
+            );
+            no_attrs(&input)?;
+            // linkat creates the destination atomically or fails if anything
+            // exists there. Never rename over an entry created concurrently.
+            before_publish();
+            stage.hard_link("file", &target_parent, to)?;
+            let published = target_parent.symlink_metadata(to)?;
+            ensure!(
+                same(&output.metadata()?, &published, true),
+                "published copy identity changed; source retained"
+            );
+
+            // Do not unlink the live source pathname after merely stat-ing it:
+            // move its entry into a private source-volume directory and
+            // inspect that captured entry before deleting anything.
+            ensure!(
+                same(&original, &source_parent.symlink_metadata(from)?, true)
+                    && same(&original, &input.metadata()?, true),
+                "source changed after publication; destination retained"
+            );
+            let (source_tmp, hold) = private_dir(&source_parent)?;
+            before_capture();
+            if let Err(e) = source_parent.rename(from, &hold, "file") {
+                let _ = source_parent.remove_dir(&source_tmp);
+                return Err(e.into());
+            }
+            let deletion = (|| -> Result<()> {
+                let held = hold.symlink_metadata("file")?;
+                // Rename changes ctime, so check all other fields, including
+                // inode, size, mode, owning ids and nanosecond mtime.
+                ensure!(
+                    same(&original, &held, false) && same(&held, &input.metadata()?, true),
+                    "captured source identity changed; refusing deletion"
+                );
+                input.seek(SeekFrom::Start(0))?;
+                let mut captured = Vec::new();
+                (&mut input)
+                    .take(MAX_BYTES + 1)
+                    .read_to_end(&mut captured)?;
+                ensure!(
+                    captured == bytes && same(&held, &input.metadata()?, true),
+                    "captured source contents changed; refusing deletion"
+                );
+                no_attrs(&input)?;
+                ensure!(
+                    same(&published, &output.metadata()?, true)
+                        && same(&published, &target_parent.symlink_metadata(to)?, true),
+                    "destination changed; refusing deletion"
+                );
+                hold.remove_file("file")?;
+                Ok(())
+            })();
+            if let Err(e) = deletion {
+                // Restore only through a no-overwrite link. If the name was
+                // occupied or the captured entry cannot be linked, retain the
+                // recovery directory and tell the caller exactly where it is.
+                if hold.symlink_metadata("file").is_ok_and(|m| m.is_file())
+                    && hold.hard_link("file", &source_parent, from).is_ok()
+                {
+                    hold.remove_file("file")?;
+                    source_parent.remove_dir(&source_tmp)?;
+                    return Err(e.context("source restored; destination retained"));
+                }
+                bail!(
+                    "{e}; refusing deletion; recover the captured source entry at {}/file",
+                    source
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .join(&source_tmp)
+                        .display()
+                );
+            }
+            source_parent.remove_dir(&source_tmp)?;
+            Ok(())
+        })();
+        let _ = stage.remove_file("file");
+        let _ = target_parent.remove_dir(&target_tmp);
+        result
+    }
     fn write_tool(&self, name: &str, a: &Value) -> Result<String> {
         ensure!(
             self.allow_write,
@@ -504,7 +761,16 @@ impl Executor {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
-                self.dir.rename(f, &self.dir, t)?;
+                if let Err(e) = self.dir.rename(&f, &self.dir, &t) {
+                    #[cfg(target_os = "linux")]
+                    if e.raw_os_error() == Some(libc::EXDEV) {
+                        self.move_cross_device(&f, &t)?;
+                    } else {
+                        return Err(e.into());
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    return Err(e.into());
+                }
                 Ok(format!("Successfully moved {from} to {to}"))
             }
             "edit_block" => {
@@ -850,6 +1116,78 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_device_move_publication_and_capture_races() {
+        let root = std::env::temp_dir().join(format!("aic-move-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(root);
+        let root = &cleanup.0;
+        let ex = Executor::new(root).unwrap().with_write(true);
+
+        // Deterministic injection immediately before atomic publication:
+        // no-clobber hard-link must fail, source and the raced target survive.
+        std::fs::write(root.join("source"), "source").unwrap();
+        let result = ex.move_cross_device_inner(
+            Path::new("source"),
+            Path::new("destination"),
+            || std::fs::write(root.join("destination"), "raced target").unwrap(),
+            || {},
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(root.join("source")).unwrap(), b"source");
+        assert_eq!(
+            std::fs::read(root.join("destination")).unwrap(),
+            b"raced target"
+        );
+        std::fs::remove_file(root.join("destination")).unwrap();
+
+        // Replace the source name after its final live-path identity check,
+        // directly before the capture rename. The captured replacement must
+        // not be deleted, and restoration cannot overwrite another name.
+        let result = ex.move_cross_device_inner(
+            Path::new("source"),
+            Path::new("destination"),
+            || {},
+            || {
+                std::fs::rename(root.join("source"), root.join("previous")).unwrap();
+                std::fs::write(root.join("source"), "raced source").unwrap();
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("source restored"));
+        assert_eq!(std::fs::read(root.join("source")).unwrap(), b"raced source");
+        assert_eq!(std::fs::read(root.join("previous")).unwrap(), b"source");
+        assert_eq!(std::fs::read(root.join("destination")).unwrap(), b"source");
+        std::fs::remove_file(root.join("destination")).unwrap();
+
+        // Modify the published inode, rather than replacing its name: the
+        // original publication snapshot must detect the write and keep source.
+        let result = ex.move_cross_device_inner(
+            Path::new("source"),
+            Path::new("destination"),
+            || {},
+            || std::fs::write(root.join("destination"), "updated destination").unwrap(),
+        );
+        assert!(result.unwrap_err().to_string().contains("source restored"));
+        assert_eq!(std::fs::read(root.join("source")).unwrap(), b"raced source");
+        assert_eq!(
+            std::fs::read(root.join("destination")).unwrap(),
+            b"updated destination"
+        );
+        assert!(std::fs::read_dir(root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ai-commander-")
+        }));
+    }
     #[test]
     fn default_device_read_only() {
         let root = std::env::temp_dir().join(format!("aic-readonly-{}", uuid::Uuid::new_v4()));

@@ -9,7 +9,6 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    sync::Arc,
     time::Duration,
 };
 
@@ -50,48 +49,7 @@ fn read_bounded(path: &Path, private: bool) -> Result<Vec<u8>> {
     );
     Ok(bytes)
 }
-fn roots() -> Result<Option<Vec<rustls::pki_types::CertificateDer<'static>>>> {
-    let Some(path) = std::env::var_os("AIC_TLS_CA") else {
-        return Ok(None);
-    };
-    let bytes = read_bounded(Path::new(&path), false)?;
-    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(bytes))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    ensure!(
-        !certs.is_empty() && certs.len() <= 32,
-        "invalid explicit CA certificate bundle"
-    );
-    Ok(Some(certs))
-}
-pub fn explicit_ca() -> bool {
-    std::env::var_os("AIC_TLS_CA").is_some()
-}
-pub fn http_builder(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
-    let Some(certs) = roots()? else {
-        return Ok(builder);
-    };
-    let mut builder = builder.tls_built_in_root_certs(false);
-    for cert in certs {
-        builder = builder.add_root_certificate(reqwest::Certificate::from_der(cert.as_ref())?);
-    }
-    Ok(builder)
-}
-pub fn websocket_connector() -> Result<Option<tokio_tungstenite::Connector>> {
-    let Some(certs) = roots()? else {
-        return Ok(None);
-    };
-    let mut store = rustls::RootCertStore::empty();
-    for cert in certs {
-        store.add(cert)?;
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(store)
-    .with_no_client_auth();
-    Ok(Some(tokio_tungstenite::Connector::Rustls(Arc::new(config))))
-}
+pub use crate::tls_client::{explicit_ca, http_builder, websocket_connector};
 pub async fn serve(router: Router, addr: SocketAddr, headline: &str) -> Result<()> {
     ensure!(
         addr.ip().is_loopback(),

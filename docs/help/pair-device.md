@@ -1,3 +1,5 @@
-# Pair a test device
+# Pair a device with AI Commander
 
-The current Rust preview is intentionally loopback-only. Run the relay with a random test owner credential and a private SQLite state directory. Start the Rust agent as a dedicated non-root account with a synthetic test directory and `--state-dir`. Verify the displayed code belongs to that exact process and approve once via the owner-authenticated pairing endpoint. Codes expire after five minutes, and PKCE prevents a different process from exchanging the code. A stored credential resumes the same device after restart. A revoked credential cannot reconnect. Public browser OAuth is not released.
+For a self-hosted named HTTPS relay, verify the Linux x86-64 musl agent checksum first, install as a dedicated non-root account, specify the relay's exact canonical HTTPS origin and explicitly opt in with --allow-remote-https. Keep the private state outside the authorized file root. Run the installed agent remote command, then sign in to the independent relay's Google OIDC owner dashboard and verify the exact device name and pairing code before approving. Pairing codes expire after five minutes. A valid stored credential resumes the same device after restart; revoked credentials never re-pair automatically. Literal loopback HTTP and a test owner bearer are separate isolated fixture modes, not named production login. This does not connect to the vendor's hosted service.
+
+See the [Linux device installation guide](../device-install.md) for local installation, origin, state and permission details.

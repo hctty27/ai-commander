@@ -22,38 +22,38 @@ struct Article {
 const ARTICLES: &[Article] = &[
     Article {
         id: "pair-device",
-        title: "Pair a test device",
-        summary: "Start the Rust agent, match the device code and authorize it once.",
+        title: "Pair a device with AI Commander",
+        summary: "Install the verified Rust agent, start it, match the code and authorize once.",
         tags: "pair code connect device login 配对 验证码 连接 登录",
-        text: "The current development preview is loopback-only. Run server with a private database directory and random test owner token. Start agent with a dedicated test directory and --state-dir. Compare the displayed code to the requested device and approve via the owner-authenticated pairing endpoint. Authorization expires after five minutes. A stored valid credential resumes the same device on restart; revoked credentials never re-pair automatically. Use only synthetic fixtures; production OAuth and browser UI are not yet released.",
+        text: "For a self-hosted named HTTPS relay, verify the Linux x86-64 musl agent checksum first, install as a dedicated non-root account, specify the relay's exact canonical HTTPS origin and explicitly opt in with --allow-remote-https. Keep the private state outside the authorized file root. Run the installed agent remote command, then sign in to the independent relay's Google OIDC owner dashboard and verify the exact device name and pairing code before approving. Pairing codes expire after five minutes. A valid stored credential resumes the same device after restart; revoked credentials never re-pair automatically. Literal loopback HTTP and a test owner bearer are separate isolated fixture modes, not named production login. This does not connect to the vendor's hosted service.",
     },
     Article {
         id: "device-offline",
         title: "Troubleshoot an offline device",
         summary: "Inspect agent process, relay connectivity and device status instead of re-pairing blindly.",
         tags: "offline disconnected connection reconnect device network 在线 离线 无法 连接",
-        text: "Use list_devices to identify the intended device by ID. Check the local agent process and relay address. A stopped agent appears offline. Re-running with the same state directory should restore the same pairing if it has not been revoked. Do not clear credentials without reason. If a call timed out, check get_tool_result; never repeat a side-effecting command while execution may be uncertain.",
+        text: "Use list_devices to identify the intended device by ID. Check the local installed agent process and exact relay origin. A stopped agent appears offline; running the same installed agent remote with its original private state restores the same identity if it has not been revoked. Transient transport failures retry with capped backoff. Certificate, hostname, identity or policy failure must be corrected without disabling TLS verification or falling back to plaintext. Do not clear credentials just to re-pair; an explicit stopped-device logout removes its credential only after server-confirmed revocation. If a call timed out, check get_tool_result using its exact ID rather than repeating a mutating operation.",
     },
     Article {
         id: "call-result",
         title: "Long-running MCP calls",
         summary: "Use call_id to retrieve background call status or results.",
         tags: "tool call result pending executing timeout request 超时 任务 查询 状态",
-        text: "If a tool returns a call_id, use get_tool_result with that exact ID. list_remote_tool_calls lists deferred calls; pending or executing means the operation is not finished. Interrupted means the outcome could be uncertain: inspect the actual state before deciding whether a new operation is safe. Results are bounded and retained in the private relay database.",
+        text: "If a tool returns a call_id, use get_tool_result with that exact ID. list_remote_tool_calls lists retained deferred calls; pending or executing means the operation is not finished. Interrupted means the outcome could be uncertain: inspect the actual state before deciding whether a new operation is safe. Terminal owner review uses its review_id as the exact call_id when approved; do not resubmit the command. Results are bounded and retained separately from metadata-only audit in the private relay database. Retained call counts are not vendor monthly usage or billing quotas.",
     },
     Article {
         id: "permission-review",
         title: "Permission errors and review",
-        summary: "Distinguish owner review from agent-local permissions.",
+        summary: "Distinguish owner review from device-local file and exact command permissions.",
         tags: "permission denied blocked review write shell approval 权限 审批 拒绝 命令",
-        text: "The preview defaults to read-only. File writes require the locally chosen --allow-write option; process starts require exact local --allow-command approval. review_device_call prepares the original blocked call for review without running it. Owner approval consumes the review exactly once and never bypasses the local agent policy. Cancel means nothing is executed. Do not widen directories or command rights through a remote request.",
+        text: "Remote access defaults to read-only and no approved shell commands. File writes require the device's explicitly selected --allow-write option. Use --allow-command for an exact locally approved command, or --review-command for an exact command that always requires one-time owner review. A review-only command cannot run without owner approval. review_device_call requires the original blocked-call or confirmation message and exact arguments; it prepares the review without running anything. An authenticated owner Run consumes the exact terminal approval once and never bypasses device-local policy. Cancel executes nothing. For an approved terminal review, retrieve the result via get_tool_result using its review_id as call_id. Never repeat the command to check status. Local permissions cannot be expanded by remote set_config_value. The independent project does not claim the vendor's broader blocklist or hosted approval implementation.",
     },
     Article {
         id: "legacy-linux",
         title: "Legacy Linux compatibility",
-        summary: "Static binaries avoid Node.js, but actual old kernel validation is still required.",
+        summary: "Verified x86-64 static musl agent on an actual CentOS 7 Linux 3.10 guest kernel.",
         tags: "linux centos kernel glibc node js musl install old older 旧版 系统 安装",
-        text: "The x86-64 musl build does not need Node.js or a Rust installation on the target. Static linkage alone does not guarantee old Linux kernel compatibility; the project has not yet certified CentOS 7 on its actual kernel. Use an isolated target with synthetic fixtures and compare behavior before any production installation.",
+        text: "The x86-64 Linux musl agent does not require Node.js, npm or a Rust installation and was exercised on an actual signed CentOS 7 Linux 3.10 guest kernel, including install, pairing, reconnect, upgrade and logout, with separate CJK-font validation. Download the intended successful GitHub Actions artifact and verify SHA256SUMS before use. Run as a dedicated non-root account with an authorized file root separated from private state. A functioning user-level systemd manager is optional; foreground remote works without it. Static linkage alone does not certify every old distribution, architecture or kernel, and Windows/macOS device support is not established.",
     },
 ];
 const DOC: &str = "https://github.com/hctty27/ai-commander/blob/main/docs/help";

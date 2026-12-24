@@ -1,10 +1,10 @@
-# Linux x86_64 device installation (private preview)
+# Linux x86_64 device installation
 
-The independent Rust agent requires no Node.js, npm, Python, or Rust toolchain on the target. Static musl compatibility is tested separately with a real signed CentOS 7 3.10 kernel. The server remains a loopback-only private preview. The agent also accepts a canonical named HTTPS relay when the installer explicitly elects it locally; this is a transport capability, not a production hosting claim or compatibility with the official Desktop Commander service. **Do not use these instructions to install on a production host until the remote deployment and client acceptance gates are complete.**
+The independent Rust agent requires no Node.js, npm, Python, or Rust toolchain on the target. Static musl compatibility is tested separately with a real signed CentOS 7 3.10 kernel. AI Commander supports independently hosted named HTTPS relays with Google OIDC owner login and scoped OAuth; literal loopback with a test owner token remains a separate fixture mode. The agent accepts a canonical named HTTPS relay only when the installer explicitly elects it locally. This does not imply compatibility with the official Desktop Commander hosted service or certify every target host.
 
 ## Obtain and verify the artifact
 
-Use the successful private GitHub Actions run for the intended commit, and download its `agent-linux-x86_64-musl-preview` artifact containing the executable and `SHA256SUMS`. Check the intended commit/run and verify the checksum before executing any file. A checksum detects a different artifact; it is not an independent publisher signature.
+Use the successful GitHub Actions run for the intended commit, and download its `agent-linux-x86_64-musl-preview` artifact containing the executable and `SHA256SUMS`. Check the intended commit/run and verify the checksum before executing any file. A checksum detects a different artifact; it is not an independent publisher signature.
 
 From the extracted artifact directory, as the dedicated non-root account:
 
@@ -20,9 +20,9 @@ digest="$(awk '{print $1}' SHA256SUMS)"
   --root "$HOME/aic-allowed" --name lab-device
 ```
 
-The relay address is an example for a separately started local test relay. Supply its exact canonical URL. A named HTTPS origin (for example, a private fixture with a trusted DNS certificate) requires the explicit local `--allow-remote-https` flag. HTTP is restricted to literal loopback, no redirects or downgrade are followed, and credentials remain bound to the exact origin. IP-address remote endpoints, URLs with credentials or extra path/query/fragment, and noncanonical host aliases are rejected. Existing version-1 launch files without this option remain opt-out. The option is saved only in the private local configuration and does not authorize any extra file or command access. The installation directory must not overlap the selected authorized filesystem root, in either direction; the prefix parent must exist. The installer refuses root, existing unrelated destinations, wrong checksums, and invalid paths. It copies the verified executable locally and creates a private launch configuration and state directory; it does **not** download another program, configure a service, start the agent, or pair with a service.
+The relay address is an example for a separately started local test relay. Supply its exact canonical URL. A named HTTPS origin for the independent self-hosted service requires the explicit local `--allow-remote-https` flag. HTTP is restricted to literal loopback, no redirects or downgrade are followed, and credentials remain bound to the exact origin. IP-address remote endpoints, URLs with credentials or extra path/query/fragment, and noncanonical host aliases are rejected. Existing version-1 launch files without this option remain opt-out. The option is saved only in the private local configuration and does not authorize any extra file or command access. The installation directory must not overlap the selected authorized filesystem root, in either direction; the prefix parent must exist. The installer refuses root, existing unrelated destinations, wrong checksums, and invalid paths. It copies the verified executable locally and creates a private launch configuration and state directory; it does **not** download another program, configure a service, start the agent, or pair with a service.
 
-By default remote access is read-only, with no approved shell commands. A person who locally installs the device can explicitly select `--allow-write` and repeat `--allow-command 'EXACT COMMAND'` for the exact commands they trust. These settings cannot be widened by remote `set_config_value`. Commands execute locally with the account's normal OS permissions, so use a narrowly scoped dedicated account and root. The same private state holds the device credential; never put it in an authorized file root or share it with an AI.
+By default remote access is read-only, with no approved shell commands. A person who locally installs the device can explicitly select `--allow-write` and repeat `--allow-command 'EXACT COMMAND'` for direct locally approved commands or `--review-command 'EXACT COMMAND'` for exact commands requiring one-time owner review. A review does not bypass the device's local policy. These settings cannot be widened by remote `set_config_value`. Commands execute locally with the account's normal OS permissions, so use a narrowly scoped dedicated account and root. The same private state holds the device credential; never put it in an authorized file root or share it with an AI.
 
 ## Pair and run in the foreground
 
@@ -65,7 +65,7 @@ For a generated unit, choose a prefix composed of ASCII letters, digits, slash, 
 
 ## Explicit local upgrade of an existing installation
 
-Stop the installed device first. Obtain the new private build and its independently supplied checksum, verify it exactly as above, then execute **the new artifact**, not the old installed executable:
+Stop the installed device first. Obtain the intended new build and its independently supplied checksum, verify it exactly as above, then execute **the new artifact**, not the old installed executable:
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -78,4 +78,4 @@ No new root, relay, name, or permission flags are accepted. Upgrade verifies the
 
 Before replacing either file, upgrade writes and fsyncs a private recovery record containing the exact old policy and the intended new checksum. The executable and config are replaced using individually fsynced atomic renames, then verified before the record is removed. These are **recoverable**, not a single multi-file atomic transaction: if interrupted, ordinary lifecycle commands from the upgraded implementation refuse the outstanding record. Retry the exact same verified new artifact and command. The three ordered durable states (neither replacement, binary replaced, both replaced) can complete; unrelated or modified files, checksums, policies, symlinks, multiple hard links or inconsistent states are rejected. Do not edit or remove the journal to force recovery. Preserve the same artifact until the upgrade finishes. No automatic rollback or automatic downloads are performed, and the local account must still trust the new code independently of its checksum.
 
-Secure externally reachable server hosting and actual external client/account acceptance remain release gates. The named HTTPS/WSS transport was exercised with an isolated DNS:localhost certificate, including explicit opt-in, certificate mismatch, credential origin mismatch, and reconnect; no live public server was exposed.
+For independently hosted named HTTPS/WSS, preserve the validated TLS, OIDC, exact origin, authorization and reverse-proxy configuration. The transport was exercised with isolated matching/mismatched certificates, explicit opt-in, credential origin mismatch and reconnect. Use the service's authenticated owner dashboard and independently verified artifact; these instructions do not certify arbitrary installations or claim full hosted-vendor compatibility.

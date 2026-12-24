@@ -68,6 +68,8 @@ jobs:
             python3 tests/terminal_graceful_cleanup.py
             python3 tests/terminal_start_timing.py
             python3 tests/terminal_optional_timeout.py
+            python3 tests/identity_help.py
+            python3 tests/cross_volume_move_parity.py candidate
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &
@@ -86,6 +88,8 @@ jobs:
             fi
           done
           exit "$result"
+      # Cargo discovers tests/windows_state_runtime_probe.rs, including its
+      # real Linux Store lifecycle harness; it must pass with the full suite.
       - run: AIC_TEST_CJK=1 cargo +1.91.1 test --locked
       - run: cargo +1.91.1 build --locked --features url-fixture --bin agent
       - run: AIC_TEST_CJK=1 AIC_RUN_URL_FIXTURE=1 python3 tests/smoke.py
