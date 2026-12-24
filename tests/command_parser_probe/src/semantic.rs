@@ -10,7 +10,7 @@ use std::io::Cursor;
 #[derive(Debug, Default)]
 struct Reading {
     known: Vec<String>,
-    unseen: Vec<String>,
+    unseen: Vec<(String, bool)>,
     unsupported: Vec<String>,
 }
 
@@ -69,6 +69,135 @@ fn read_word(raw: &str, heredoc: bool, reading: &mut Reading) -> Word {
     result
 }
 
+
+// Bounded port of original PROGRAMS/BASH_OPTIONS: only supported known
+// argument forms are compared. Unsupported variants remain explicit.
+fn read_program_arguments(name: &str, args: &[Option<String>], reading: &mut Reading) {
+    let fail = |reading: &mut Reading| reading.unsupported.push(format!("option or mode: {name}"));
+    let known = |i: usize| args.get(i).and_then(Option::as_deref);
+    let mut i = 0;
+    match name {
+        "command" | "exec" | "env" | "timeout" | "nice" | "nohup" | "sudo" => {
+            while i < args.len() {
+                let Some(arg) = known(i) else {
+                    fail(reading);
+                    return;
+                };
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if name == "env" && arg.contains('=') && !arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if !arg.starts_with('-') {
+                    break;
+                }
+                match (name, arg) {
+                    ("command", "-v" | "-V") => return,
+                    ("command", "-p") | ("exec", "-c" | "-l")
+                    | ("env", "-i" | "--ignore-environment")
+                    | ("sudo", "-n" | "--non-interactive") => i += 1,
+                    ("env", "-u" | "--unset" | "-C" | "--chdir")
+                    | ("timeout", "-s" | "--signal" | "-k" | "--kill-after")
+                    | ("nice", "-n" | "--adjustment")
+                    | ("sudo", "-u" | "--user") | ("exec", "-a") => {
+                        if known(i + 1).is_none() {
+                            fail(reading);
+                            return;
+                        }
+                        i += 2;
+                    }
+                    ("timeout", opt) if opt.starts_with("--signal=") || opt.starts_with("--kill-after=") => i += 1,
+                    ("nice", opt) if opt.starts_with("--adjustment=") => i += 1,
+                    (_, "--help" | "--version") => {
+                        fail(reading);
+                        return;
+                    }
+                    // Original unknown long option has two readings (takes a
+                    // value or not). With no remaining operands both produce
+                    // no child program; otherwise that branch is not covered.
+                    (_, opt) if opt.starts_with("--") && i + 1 == args.len() => return,
+                    _ => {
+                        fail(reading);
+                        return;
+                    }
+                }
+            }
+            if name == "timeout" {
+                // Upstream timeout wrapper has one operand before command.
+                i += 1;
+            }
+            if i < args.len() {
+                if let Some(child) = known(i) {
+                    let child = program_name(child);
+                    reading.known.push(child.clone());
+                    read_program_arguments(&child, &args[i + 1..], reading);
+                } else {
+                    fail(reading);
+                }
+            }
+        }
+        "bash" | "sh" | "dash" | "zsh" => {
+            // Original shell mode gives the following word as program text
+            // for -c, including grouped flags such as -lc.
+            while let Some(arg) = known(i) {
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if arg.starts_with('-') && !arg.starts_with("--") &&
+                    arg[1..].chars().all(|c| "abcefhiklmnprstuvxBCDEHPT".contains(c))
+                {
+                    i += 1;
+                    if arg.contains('c') {
+                        if let Some(text) = known(i) {
+                            parse_script(text, reading);
+                        } else {
+                            fail(reading);
+                        }
+                        return;
+                    }
+                } else if arg.starts_with('-') {
+                    fail(reading);
+                    return;
+                } else {
+                    break;
+                }
+            }
+            if i < args.len() {
+                if let Some(file) = known(i) {
+                    reading.unseen.push((file.to_owned(), true));
+                } else {
+                    fail(reading);
+                }
+            }
+        }
+        "source" | "." => {
+            if let Some(file) = known(0) {
+                reading.unseen.push((file.to_owned(), true));
+            } else if !args.is_empty() {
+                fail(reading);
+            }
+        }
+        "eval" => {
+            // Same-shell text from known arguments; runtime expressions are
+            // deliberately left for a later exact diagnostics port.
+            if args.iter().all(Option::is_some) {
+                let text = args.iter().filter_map(Option::as_deref).collect::<Vec<_>>().join(" ");
+                parse_script(&text, reading);
+            } else {
+                fail(reading);
+            }
+        }
+        // Remaining wrapper families and function removers need original
+        // option tables and shell-specific command readers.
+        "su" | "runas" | "unset" => fail(reading),
+        _ => {}
+    }
+}
+
 fn walk(node: &Value, reading: &mut Reading) {
     match node {
         Value::Array(items) => {
@@ -87,7 +216,7 @@ fn walk(node: &Value, reading: &mut Reading) {
                 if let Some(raw) = simple["word_or_name"]["value"].as_str() {
                     let name = read_word(raw, false, reading);
                     if name.dynamic {
-                        reading.unseen.push(raw.into());
+                        reading.unseen.push((raw.into(), false));
                     } else {
                         let normalized = program_name(&name.literal);
                         // Shell brace/glob semantics need the original selected
@@ -96,16 +225,21 @@ fn walk(node: &Value, reading: &mut Reading) {
                             reading.unsupported.push("command expansion".into());
                         } else {
                             reading.known.push(normalized.clone());
-                            // These require the original wrapper, script-file,
-                            // function-removal, and shell mode readers.
-                            if matches!(
-                                normalized.as_str(),
-                                "command" | "exec" | "env" | "timeout" | "nice" | "nohup"
-                                | "eval" | "source" | "." | "bash" | "sh" | "dash" | "zsh"
-                                | "su" | "sudo" | "runas" | "unset"
-                            ) {
-                                reading.unsupported.push(format!("wrapper or special program: {normalized}"));
+                            let mut args = Vec::new();
+                            if let Some(parts) = simple["suffix"].as_array() {
+                                for part in parts {
+                                    let raw = part["Word"]["value"].as_str()
+                                        .or_else(|| part["AssignmentWord"][1]["value"].as_str());
+                                    if let Some(raw) = raw {
+                                        // Retain raw text for runtime-unseen diagnostics.
+                                        // Substitutions are already visited by the AST walker.
+                                        let mut ignored = Reading::default();
+                                        let word = read_word(raw, false, &mut ignored);
+                                        args.push((!word.dynamic && ignored.unsupported.is_empty()).then_some(word.literal));
+                                    }
+                                }
                             }
+                            read_program_arguments(&normalized, &args, reading);
                         }
                     }
                 }
@@ -173,7 +307,7 @@ pub fn compare(row: &Value, ast: Option<&Value>) -> Option<String> {
     if let Some((rule, executable)) = matched {
         Some(format!("blocked:{rule}:{executable}"))
     } else if !reading.unseen.is_empty() {
-        Some(format!("unseen:{}", reading.unseen.iter().map(|w| format!("{w}:false")).collect::<Vec<_>>().join("|")))
+        Some(format!("unseen:{}", reading.unseen.iter().map(|(w, f)| format!("{w}:{f}")).collect::<Vec<_>>().join("|")))
     } else {
         Some("allowed".into())
     }
