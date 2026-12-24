@@ -138,11 +138,12 @@ function Acl([string]$p){return [IO.File]::GetAccessControl($p,$sections)}
 function Sddl([string]$p){return (Acl $p).GetSecurityDescriptorSddlForm($sections)}
 function New-Protected([string]$p,[string]$content) {
     [IO.File]::WriteAllText($p,$content,[Text.UTF8Encoding]::new($false))
-    $s=Acl $p
+    $before=Acl $p
+    Check ($before.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $expectedSid) 'created file owner is actual standard account'
+    $s=[IO.File]::GetAccessControl($p,[Security.AccessControl.AccessControlSections]::Access)
     $s.SetAccessRuleProtection($true,$false)
     foreach($rule in @($s.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))){$s.RemoveAccessRuleAll($rule)}
     $owner=[Security.Principal.SecurityIdentifier]::new($expectedSid)
-    $s.SetOwner($owner)
     $s.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,'FullControl','Allow'))
     $s.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-18'),'FullControl','Allow'))
     [IO.File]::SetAccessControl($p,$s)
@@ -188,7 +189,11 @@ try {
     $beforeAcl=Sddl $dest;$beforeId=[SyntheticFileIdentity]::Id($dest)
     [IO.File]::WriteAllText($temp,'')
     Check ((Acl $temp).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $expectedSid) 'staged file is same owner'
-    [IO.File]::SetAccessControl($temp,(Acl $dest))
+    $access=[Security.AccessControl.AccessControlSections]::Access
+    $sourceAcl=[IO.File]::GetAccessControl($dest,$access)
+    $stageAcl=[IO.File]::GetAccessControl($temp,$access)
+    $stageAcl.SetSecurityDescriptorSddlForm($sourceAcl.GetSecurityDescriptorSddlForm($access),$access)
+    [IO.File]::SetAccessControl($temp,$stageAcl)
     Check ((Sddl $temp) -ceq $beforeAcl) 'native same-owner DACL applied exactly before stage contents'
     [IO.File]::WriteAllText($temp,'replacement')
     $stageId=[SyntheticFileIdentity]::Id($temp)
@@ -210,6 +215,7 @@ exit 0
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
     [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
     $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
+    $null=$standard.Handle
     Write-Output 'OBSERVATION normal standard-account logon process started'
     $deadline = [DateTime]::UtcNow.AddSeconds(110)
     while (-not $standard.WaitForExit(3000)) {
@@ -265,6 +271,7 @@ exit 0
 '@
                 [IO.File]::WriteAllText($ownerScript,$ownerBody.Replace('__FIXTURE__',$fixture),[Text.UTF8Encoding]::new($true))
                 $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
+                $null=$ownerCleanup.Handle
                 if (-not $ownerCleanup.WaitForExit(30000)) {
                     Stop-Process -Id $ownerCleanup.Id -Force -ErrorAction SilentlyContinue
                     [void]$ownerCleanup.WaitForExit(10000)
