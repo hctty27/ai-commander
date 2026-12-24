@@ -219,8 +219,32 @@ exit 0
         if ($standard -and -not $standard.HasExited -and -not $standard.WaitForExit(10000)) {
             $cleanupFailures.Add('standard wrapper still running')
         }
-        # The account's own cleanup runs first normally; on failure, remove
-        # only the known disposable directory after exact-account processes exit.
+        # Give the actual owner a normal short-logon cleanup after stopping
+        # the synthetic agent; even timeout cannot leave inaccessible private
+        # state behind. No credential data is read and no elevation is invoked.
+        if ((Test-Path -LiteralPath $fixture) -and $cred) {
+            try {
+                $ownerScript = Join-Path $fixture 'owner-cleanup.ps1'
+                $ownerBody = @'
+$ErrorActionPreference = 'Stop'
+$base = '__FIXTURE__'
+foreach ($owned in @((Join-Path $base 'PrivateState'), (Join-Path $base 'AbsentState'), (Join-Path $base 'Allowed\Forbidden'))) {
+    if (Test-Path -LiteralPath $owned) { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
+    if (Test-Path -LiteralPath $owned) { throw 'synthetic private state retained' }
+}
+exit 0
+'@
+                [IO.File]::WriteAllText($ownerScript,$ownerBody.Replace('__FIXTURE__',$fixture),[Text.UTF8Encoding]::new($true))
+                $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
+                if (-not $ownerCleanup.WaitForExit(30000)) {
+                    Stop-Process -Id $ownerCleanup.Id -Force -ErrorAction SilentlyContinue
+                    [void]$ownerCleanup.WaitForExit(10000)
+                    $cleanupFailures.Add('standard-owner cleanup timed out')
+                } elseif ($ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed') }
+                else { Write-Output 'PASS actual standard owner verified all protected synthetic state removed' }
+            } catch { $cleanupFailures.Add('standard-owner cleanup logon failed') }
+        }
+        # Normal owner cleanup precedes removing the exact synthetic directory.
         if (Test-Path -LiteralPath $fixture) {
             Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $fixture) {
