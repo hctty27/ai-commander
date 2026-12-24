@@ -693,3 +693,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod standard_module_probe;
+#[cfg(test)]
+mod standard_reparse_probe;
