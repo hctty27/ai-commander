@@ -171,6 +171,13 @@ fn staged_copy(parent: &OwnedHandle, name: &str, original: &Snapshot) -> Result<
             && initial.aces == vec![initial_ace],
             "empty stage is not exact protected owner-only subset")?;
         check(read_bytes(&stage, 1)?.is_empty(), "text stage not empty before ACL")?;
+        // A source with only the identical protected owner ACE may already
+        // match completely at native creation. Avoid an unnecessary setter,
+        // which can normalize descriptor control flags even on the same ACL.
+        // This is the same full verification, not a fallback or weaker match.
+        if verify_same(original, &initial, false).is_ok() {
+            return Ok(());
+        }
         let flags = DACL_SECURITY_INFORMATION |
             if original.control & SE_DACL_PROTECTED != 0 {
                 PROTECTED_DACL_SECURITY_INFORMATION
