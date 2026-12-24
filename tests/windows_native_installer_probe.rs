@@ -1020,21 +1020,109 @@ fn image_names() -> Result<String> {
         else { format!("ERROR({:?})", io::Error::last_os_error().raw_os_error()) };
     Ok(format!("module={module_name}|mapped={mapped}|process={native}"))
 }
+
+fn mapped_name() -> Result<OsString> {
+    let module = unsafe { GetModuleHandleW(ptr::null()) };
+    check(!module.is_null(), "missing current image module")?;
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), module.cast_const(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    check(n > 0 && n < buf.len(), "mapped image name unavailable")?;
+    Ok(OsString::from_wide(&buf[..n]))
+}
+
+fn bind_installed(parent: &OwnedHandle, sid: &str) -> Result<OwnedHandle> {
+    // Caller provides the already anchored private installed prefix and exact
+    // expected binary name. No pathname from current_exe identifies the image.
+    let before = mapped_name()?;
+    let file = open_exec(parent, "agent.exe", sid, GENERIC_READ, SHARE_READ)?;
+    let held_name = final_path(&file, 2)?;
+    check(before == held_name && mapped_name()? == held_name,
+        "mapped executable is not the held installed file")?;
+    Ok(file)
+}
+
+fn bind_source(candidate_drive_path: &Path) -> Result<(DirectoryChain, OwnedHandle)> {
+    // The cached Win32 executable name is used ONLY to obtain a candidate local
+    // drive. The actual file components come from the mapped image NT name.
+    let (drive, _) = local_path(candidate_drive_path)?;
+    let mut chain = local_drive(drive)?;
+    let root_name = final_path(chain.last(), 2)?;
+    let mut root: Vec<u16> = root_name.encode_wide().collect();
+    while root.last() == Some(&(b'\\' as u16)) { root.pop(); }
+    let before = mapped_name()?;
+    let mapped: Vec<u16> = before.encode_wide().collect();
+    check(mapped.starts_with(&root) && mapped.get(root.len()) == Some(&(b'\\' as u16)),
+        "mapped image is outside verified native drive")?;
+    let mut parts: Vec<OsString> = mapped[root.len()+1..]
+        .split(|c| *c == b'\\' as u16).map(OsString::from_wide).collect();
+    let final_name = parts.pop().ok_or_else(|| bad("missing mapped image filename"))?;
+    for part in parts {
+        let h = relative_raw(chain.last(), &part, GENERIC_READ | FILE_TRAVERSE,
+            SHARE_READ | SHARE_WRITE, true, None)?;
+        plain_directory(&h)?;
+        chain.push(h)?;
+    }
+    let source = relative_raw(chain.last(), &final_name, GENERIC_READ,
+        SHARE_READ, false, None)?;
+    let m = info(&source)?;
+    check(m.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0 && m.links == 1,
+        "mapped source is not a single-link regular local file")?;
+    check(identity(&source)?.volume == chain.ids[0].volume, "mapped source volume changed")?;
+    let held_name = final_path(&source, 2)?;
+    check(before == held_name && mapped_name()? == held_name,
+        "mapped source path changed before acquiring held no-write/no-delete handle")?;
+    Ok((chain, source))
+}
+
+fn id_text(id: &FileIdInfo) -> String {
+    let mut text = format!("{:016x}:", id.volume);
+    for byte in id.identifier { text.push_str(&format!("{byte:02x}")); }
+    text
+}
+
 fn child_image() -> Result<()> {
     let own = std::env::current_exe()?;
     check(own.file_name() == Some(OsStr::new("agent.exe")) && own.parent().and_then(Path::file_name)
         .and_then(OsStr::to_str).is_some_and(|n| n.starts_with("aic-native-install-")),
         "child must be the synthetic private executable fixture")?;
+    let sid = current_user_sid()?;
+    let prefix = own.parent().ok_or_else(|| bad("synthetic prefix unavailable"))?;
+    let chain = checked_private_dir(prefix, &sid, None)?;
+    let mut installed: Option<OwnedHandle> = None;
+    let mut held_source: Option<(DirectoryChain, OwnedHandle)> = None;
     println!("IMAGE {}", image_names()?);
     io::stdout().flush()?;
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         match line?.as_str() {
-            "inspect" => { println!("IMAGE {}", image_names()?); io::stdout().flush()?; }
-            "quit" => return Ok(()),
+            "inspect" => println!("IMAGE {}", image_names()?),
+            "bind-installed" => match bind_installed(chain.last(), &sid) {
+                Ok(h) => {
+                    println!("BIND INSTALLED {}", id_text(&identity(&h)?));
+                    installed = Some(h);
+                }
+                Err(e) => println!("BIND REFUSED {}", e.kind() == io::ErrorKind::PermissionDenied),
+            },
+            "release-installed" => { installed = None; println!("BIND RELEASED"); }
+            "bind-source" => match bind_source(&own) {
+                Ok((chain, h)) => {
+                    println!("BIND SOURCE {}", id_text(&identity(&h)?));
+                    held_source = Some((chain, h));
+                }
+                Err(e) => println!("BIND REFUSED {}", e.kind() == io::ErrorKind::PermissionDenied),
+            },
+            "release-source" => { held_source = None; println!("BIND RELEASED"); }
+            "quit" => {
+                drop(installed);
+                drop(held_source);
+                return Ok(());
+            }
             _ => return Err(bad("unexpected synthetic child command")),
         }
+        io::stdout().flush()?;
     }
+    drop(installed);
+    drop(held_source);
     Ok(())
 }
 struct ChildGuard(Child);
@@ -1049,6 +1137,12 @@ fn read_line(reader: &mut impl BufRead) -> Result<String> {
     let mut line = String::new();
     check(reader.read_line(&mut line)? > 0 && line.starts_with("IMAGE "), "synthetic image child unavailable")?;
     Ok(line.trim_end().to_owned())
+}
+fn child_binding(reader: &mut impl BufRead, input: &mut impl Write, cmd: &str, expected: &str) -> Result<()> {
+    writeln!(input, "{cmd}")?;
+    input.flush()?;
+    let mut line = String::new();
+    check(reader.read_line(&mut line)? > 0 && line.trim_end() == expected, "native image binding result mismatch")
 }
 fn publish_checked(parent: &OwnedHandle, temp: &OwnedHandle, temp_name: &str, destination: &str,
                    expected: Option<FileIdInfo>, sid: &str) -> Result<()> {
@@ -1108,6 +1202,12 @@ fn main() -> Result<()> {
     pass("actual private executable started successfully under same local owner");
     let agent_path = prefix.join("agent.exe");
     let moved = prefix.join("agent-old.exe");
+    child_binding(&mut output, &mut input, "bind-installed", &format!("BIND INSTALLED {}", id_text(&image_id)))?;
+    check(fs::rename(&agent_path, &moved).is_err() &&
+        open_exec(parent, "agent.exe", &sid, GENERIC_WRITE | GENERIC_READ, SHARE_READ | SHARE_WRITE | SHARE_DELETE).is_err(),
+        "held verified executing-name file permitted rename/write sharing")?;
+    pass("child's mapped name matched held installed file with original native ID; actual no-write/no-delete share blocked rename and write");
+    child_binding(&mut output, &mut input, "release-installed", "BIND RELEASED")?;
     let renamed = match fs::rename(&agent_path, &moved) {
         Ok(()) => {
             let old = open_exec(parent, "agent-old.exe", &sid, GENERIC_READ, SHARE_READ | SHARE_WRITE | SHARE_DELETE)?;
@@ -1130,6 +1230,16 @@ fn main() -> Result<()> {
             false
         }
     };
+    check(renamed, "expected active image rename was not reproduced; substitution gate not proven")?;
+    child_binding(&mut output, &mut input, "bind-installed", "BIND REFUSED true")?;
+    pass("same-name private executable with different file ID refused by actual mapped-name versus held installed file check");
+    child_binding(&mut output, &mut input, "bind-source", &format!("BIND SOURCE {}", id_text(&image_id)))?;
+    let moved_again = prefix.join("agent-old-second.exe");
+    check(fs::rename(&moved, &moved_again).is_err(), "held mapped source permitted rename during verified read")?;
+    check(open_exec(parent, "agent-old.exe", &sid, GENERIC_WRITE | GENERIC_READ, SHARE_READ | SHARE_WRITE | SHARE_DELETE).is_err(),
+        "held mapped source permitted concurrent write")?;
+    pass("actual mapped-name source reacquired renamed executing file original ID via native local drive and held no-write/no-delete handle");
+    child_binding(&mut output, &mut input, "release-source", "BIND RELEASED")?;
     let active_name = if renamed { "agent-old.exe" } else { "agent.exe" };
     let active_temp = new_exec(parent, ".active-new.tmp", &sid, b"synthetic attempted active-image replacement")?;
     let active_temp_id = identity(&active_temp)?;

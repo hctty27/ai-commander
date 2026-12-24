@@ -31,3 +31,24 @@ installation, running production executable, external network or persistent
 device modification. No changes to Linux or production runtime. Native installer
 design must account for actual running-image/path behavior and require stopped
 lifecycle authorization rather than assuming generic file sharing proves it.
+
+## Additional held-image binding probe
+
+The native child obtains its mapped image name using K32GetMappedFileNameW and
+opens the expected installed binary relative to a retained private directory.
+It compares the native held file name from GetFinalPathNameByHandleW to the
+mapped name before and after opening; the file is held with no write/delete
+sharing. Parent verifies returned volume/128-bit file ID is the original own
+synthetic copy, and attempts rename and write while held. After release the
+actual loaded image is renamed and the old name receives a different-ID private
+substitute; the child must refuse the installed path. It then uses cached
+current_exe only for the candidate local drive, resolves the actual mapped NT
+name by native relative no-reparse local-drive handles, opens with no
+write/delete share, compares mapped and held native names again, and returns
+its actual file ID. Parent verifies that it is the original executing file, not
+the same-name replacement, and that rename/write are blocked while held.
+
+These are actual synthetic native name/handle/identity checks, not an assertion
+that Win32 exposes an authoritative image-section file-ID handle. Unknown drive,
+reparse/unresolved name, changed mapped name or incompatible sharing fail closed.
+SHA-256 streaming and installer journal lifecycle integration remain separate.
