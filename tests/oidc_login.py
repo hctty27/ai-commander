@@ -113,6 +113,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
     modulus=bytes.fromhex(subprocess.check_output(['openssl','rsa','-in',str(key),'-noout','-modulus'],stderr=subprocess.DEVNULL).decode().strip().split('=')[1])
     httpd=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);provider=f'http://127.0.0.1:{httpd.server_port}'
     t=threading.Thread(target=httpd.serve_forever,daemon=True);t.start()
+    browser_callback=None
     env={'AIC_AUTH_SERVER_LOCAL_PREVIEW':'1','AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':'local-owner','AIC_AUTH_TEST_OWNER_TOKEN':owner,'AIC_AUTH_INTROSPECTION_ID':'relay-introspector','AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':oidc_subject,'AIC_OIDC_MOCK_LOOPBACK':'1'}
     try:
         unsafe=env.copy();unsafe.pop('AIC_OIDC_MOCK_LOOPBACK')
@@ -381,7 +382,29 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         # Explicit named DCR and fixture-only CIMD, with a new browser
         # session after restart. Existing grant and paired identity remain.
         device.terminate();device.wait(timeout=5);named_proc.terminate();named_proc.wait(timeout=5)
-        web_cb='https://client.example/cb'
+        # Real, separate loopback HTTPS client callback. Playwright routing
+        # cannot reliably intercept every redirected navigation; exercise a
+        # real receiver rather than a fabricated DNS name.
+        callback_hits=[]
+        class BrowserCallback(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_GET(self):
+                target=urllib.parse.urlparse(self.path)
+                if target.path!='/cb':
+                    self.send_error(404);return
+                callback_hits.append((urllib.parse.parse_qs(target.query),self.headers.get('Referer')))
+                body=b'synthetic OAuth callback received'
+                self.send_response(200)
+                self.send_header('Content-Type','text/plain')
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        browser_callback=http.server.ThreadingHTTPServer(('127.0.0.1',0),BrowserCallback)
+        callback_tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        callback_tls.load_cert_chain(str(named_cert),str(named_key))
+        browser_callback.socket=callback_tls.wrap_socket(browser_callback.socket,server_side=True)
+        threading.Thread(target=browser_callback.serve_forever,daemon=True).start()
+        web_cb=f'https://localhost:{browser_callback.server_port}/cb'
         dynamic_env={**named_env,'AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps([web_cb]),
             'AIC_NAMED_CIMD_FIXTURE_URLS':json.dumps([provider+'/client.json',provider+'/redirect-client.json'])}
         named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
@@ -440,7 +463,6 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                     context.add_cookies([{'name':name,'value':value,'url':issuer+'/','secure':True,'httpOnly':True,'sameSite':'Lax'}])
                     page=context.new_page()
                     callback_pattern=re.compile('^'+re.escape(web_cb)+r'\?')
-                    page.route(callback_pattern,lambda route:route.fulfill(status=200,content_type='text/plain',body='synthetic callback'))
                     resp=page.goto(issuer+'/authorize?'+urllib.parse.urlencode(bp),wait_until='domcontentloaded')
                     print('Browser consent status:',resp.status,'referrer policy:',resp.header_value('referrer-policy'),flush=True)
                     if resp.status!=200:
@@ -460,6 +482,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                     check('real HTTPS browser submits exact origin and receives redirect',actual.request.header_value('origin')==issuer and actual.status in (302,303))
                     page.wait_for_url(callback_pattern)
                     returned=urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query)
+                    check('real loopback HTTPS callback received authorization GET without referrer',len(callback_hits)==1 and callback_hits[0]==(returned,None) and page.locator('body').inner_text()=='synthetic OAuth callback received')
                     check('real browser callback preserves OAuth state and issuer',returned['state']==[bp['state']] and returned['iss']==[issuer] and len(returned['code'])==1)
                     st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':dynamic,'redirect_uri':web_cb,'resource':resource,'code':returned['code'][0],'code_verifier':bv})
                     check('real browser grant exchanges to working scoped MCP token',st==200 and mcp(b['access_token'])[0]==200)
@@ -549,4 +572,6 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
     finally:
         for p in reversed(procs):
             if p.poll() is None:p.terminate();p.wait(timeout=5)
+        if browser_callback is not None:
+            browser_callback.shutdown();browser_callback.server_close()
         httpd.shutdown();httpd.server_close()
