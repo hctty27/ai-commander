@@ -4,6 +4,7 @@ use anyhow::{Result, bail, ensure};
 use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
@@ -166,9 +167,9 @@ fn encoding(s: &[u8]) -> Encoding {
         Encoding::Utf8
     }
 }
-fn decode(bytes: &[u8], enc: Encoding, initial: bool) -> String {
+fn decode(bytes: &[u8], enc: Encoding, initial: bool) -> Cow<'_, str> {
     match enc {
-        Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+        Encoding::Utf8 => String::from_utf8_lossy(bytes),
         Encoding::Utf16Le => {
             let bytes = if initial && bytes.starts_with(&[0xff, 0xfe]) {
                 &bytes[2..]
@@ -179,7 +180,7 @@ fn decode(bytes: &[u8], enc: Encoding, initial: bool) -> String {
                 .chunks_exact(2)
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .collect::<Vec<_>>();
-            String::from_utf16_lossy(&units)
+            Cow::Owned(String::from_utf16_lossy(&units))
         }
     }
 }
@@ -212,6 +213,41 @@ impl<'a> Iterator for Lines<'a> {
         }
     }
 }
+// For an already decoded bounded scan without a reported total, find the
+// exact last N Lines without walking all preceding lines. A terminal line
+// break ends the last line; CRLF is one break, and lone CR is one break.
+fn tail_window(scan: &str, requested: usize) -> (&str, usize) {
+    if requested == 0 || scan.is_empty() {
+        return ("", 0);
+    }
+    let bytes = scan.as_bytes();
+    let mut before = bytes.len();
+    if bytes[before - 1] == b'\n' {
+        before -= 1;
+        if before != 0 && bytes[before - 1] == b'\r' {
+            before -= 1;
+        }
+    } else if bytes[before - 1] == b'\r' {
+        before -= 1;
+    }
+    let mut count = 1;
+    while let Some(i) = bytes[..before]
+        .iter()
+        .rposition(|b| *b == b'\r' || *b == b'\n')
+    {
+        if count == requested {
+            return (&scan[i + 1..], count);
+        }
+        count += 1;
+        before = if bytes[i] == b'\n' && i != 0 && bytes[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
+    }
+    (scan, count)
+}
+
 fn total_lines(f: &mut File, size: u64, enc: Encoding) -> Result<Option<usize>> {
     if size >= META_SCAN {
         return Ok(None);
@@ -260,7 +296,7 @@ pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result
     );
     let complete = size <= META_SCAN && start == 0 && (buf.len() as u64) == size;
     let decoded = decode(&buf, enc, start == 0);
-    let mut scan = decoded.as_str();
+    let mut scan = decoded.as_ref();
     if start > 0 {
         let Some(i) = scan.bytes().position(|b| b == b'\r' || b == b'\n') else {
             bail!("tail scan limit reached before a complete line")
@@ -275,30 +311,38 @@ pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result
     if offset >= 0 && !complete && !scan.ends_with(['\r', '\n']) {
         scan = scan.rfind(['\r', '\n']).map_or("", |i| &scan[..=i]);
     }
-    let count = Lines::new(scan).count();
     let total = if complete && size < META_SCAN {
-        Some(count)
+        Some(Lines::new(scan).count())
     } else {
         None
     };
-    let (first, n) = if offset < 0 {
+    let (scan, first, limit) = if offset < 0 {
         let requested = offset.unsigned_abs() as usize;
-        ensure!(
-            start == 0 || count >= requested,
-            "tail scan limit reached before requested lines"
-        );
-        (count.saturating_sub(requested), requested.min(count))
+        if let Some(count) = total {
+            (scan, count.saturating_sub(requested), requested.min(count))
+        } else {
+            let (tail, count) = tail_window(scan, requested);
+            ensure!(
+                start == 0 || count >= requested,
+                "tail scan limit reached before requested lines"
+            );
+            (tail, 0, count)
+        }
     } else {
-        let first = (offset as usize).min(count);
-        let n = (length as usize).min(count - first);
-        ensure!(
-            complete || length == 0 || (offset as usize).saturating_add(length as usize) <= count,
-            "text scan limit reached before requested range"
-        );
-        (first, n)
+        let first = offset as usize;
+        (scan, first, length as usize)
     };
+    // Preserve the range error before checking response size, even for a
+    // truncated scan. Only the selected, bounded number of line slices is
+    // retained; no full scan clone or second count is needed without a total.
+    let selected: Vec<_> = Lines::new(scan).skip(first).take(limit).collect();
+    let n = selected.len();
+    ensure!(
+        offset < 0 || complete || length == 0 || n == length as usize,
+        "text scan limit reached before requested range"
+    );
     let mut text = String::new();
-    for (i, line) in Lines::new(scan).skip(first).take(n).enumerate() {
+    for (i, line) in selected.into_iter().enumerate() {
         ensure!(
             text.len() + line.len() + usize::from(i > 0) <= PAGE_BYTES,
             "text page exceeds response limit; request fewer lines"
@@ -592,6 +636,49 @@ pub(crate) fn preview_type(path: &Path, directory: bool, image: bool) -> &'stati
                 "text"
             } else {
                 "unsupported"
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::*;
+
+    #[test]
+    fn tail_window_matches_forward_lines() {
+        // Exhaust every short sequence of ordinary bytes, LF and lone CR.
+        // Consecutive delimiters cover empty lines and CRLF boundaries.
+        const ALPHABET: &[u8] = b"a\r\n";
+        for len in 0..=8 {
+            for mut n in 0..3usize.pow(len) {
+                let mut data = Vec::new();
+                for _ in 0..len {
+                    data.push(ALPHABET[n % ALPHABET.len()]);
+                    n /= ALPHABET.len();
+                }
+                let text = std::str::from_utf8(&data).unwrap();
+                let all: Vec<_> = Lines::new(text).collect();
+                for request in 0..=10 {
+                    let (tail, count) = tail_window(text, request);
+                    let expected = &all[all.len().saturating_sub(request)..];
+                    assert_eq!(count, expected.len(), "{text:?}, {request}");
+                    assert_eq!(Lines::new(tail).collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+        for data in [
+            &b"\xff\x80\r\nlast\r"[..],
+            &b"\xe4\xbd\r\n\xa0\xe5\xa5\xbd\n"[..],
+            &b"\r\r\n\n\xff\r"[..],
+        ] {
+            let decoded = decode(data, Encoding::Utf8, false);
+            let all: Vec<_> = Lines::new(&decoded).collect();
+            for request in 0..=8 {
+                let (tail, count) = tail_window(&decoded, request);
+                let expected = &all[all.len().saturating_sub(request)..];
+                assert_eq!(count, expected.len());
+                assert_eq!(Lines::new(tail).collect::<Vec<_>>(), expected);
             }
         }
     }
