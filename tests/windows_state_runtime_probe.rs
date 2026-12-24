@@ -5,6 +5,7 @@ mod agent_state;
 mod device_config;
 
 use agent_state::{Credential, Store};
+use ai_commander::process;
 use device_config::Preferences;
 use std::{
     fs,

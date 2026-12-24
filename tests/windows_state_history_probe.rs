@@ -11,6 +11,7 @@ mod wire {
 }
 
 use agent_state::{Credential, Store};
+use ai_commander::process;
 use history::History;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
