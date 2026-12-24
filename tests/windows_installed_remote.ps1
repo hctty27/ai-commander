@@ -180,6 +180,9 @@ try {
     Check (-not (Test-Path -LiteralPath $credential)) 'all invalid invocations failed before pairing'
     $stdout = Join-Path $base 'installed.out'; $stderr = Join-Path $base 'installed.err'
     $child = Start-Process -FilePath $binary -ArgumentList @('remote') -WorkingDirectory $prefix -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    # Retain the real process handle before the child exits. Start-Process
+    # can otherwise expose an exited process object without its exit code.
+    $null=$child.Handle
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     while (-not (Test-Path -LiteralPath $ready) -and -not $child.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
     if (-not (Test-Path -LiteralPath $ready)) {
@@ -200,9 +203,9 @@ try {
     if ($writer) { $writer.Dispose() }
     Check (-not $writable) 'active installed handle denies same-owner write open'
     $r = Invoke-Agent $source @('uninstall','--prefix',$prefix)
-    Check ($r.Code -ne 0) 'live locked state rejects external uninstall'
+    Verify-Result $r $false 'another process uses this device state' 'live locked state rejects external uninstall'
     $r = Invoke-Agent $source @('upgrade','--prefix',$prefix,'--sha256',$digest)
-    Check ($r.Code -ne 0) 'live locked state rejects external upgrade'
+    Verify-Result $r $false 'another process uses this device state' 'live locked state rejects external upgrade'
     Check ((Digest $binary) -eq $digest -and (Digest $config) -eq $configDigest -and -not (Test-Path -LiteralPath $journal)) 'failed live lifecycle attempts retained exact receipts and image'
     [IO.File]::WriteAllText($release,'continue synthetic mock')
     Check ($child.WaitForExit(25000)) 'actual installed remote exits after mock shutdown'
@@ -211,7 +214,11 @@ try {
         $out += [IO.File]::ReadAllText($log)
         Get-Content -LiteralPath $log | ForEach-Object { Add-Content -LiteralPath $report -Value ("AGENT " + ($_ -replace '[A-Za-z0-9_-]{40,}','[redacted]')) }
     }
-    Check ($child.ExitCode -eq 0 -and $out.Contains('Device ready') -and $out.Contains('Pairing code:')) 'actual installed pairing and shutdown succeeded'
+    $child.WaitForExit()
+    $child.Refresh()
+    $actualExit = $child.ExitCode
+    Add-Content -LiteralPath $report -Value ("OBSERVATION installed child exit code: " + $actualExit)
+    Check ($null -ne $actualExit -and $actualExit -eq 0 -and $out.Contains('Device ready') -and $out.Contains('Pairing code:')) 'actual installed pairing and shutdown succeeded'
     [IO.File]::Move($binary,$moved)
     [IO.File]::Move($moved,$binary)
     Check ((Digest $binary) -eq $digest) 'after shutdown held installed executable rename lock released'
@@ -240,7 +247,10 @@ try {
         catch { $failed=$true }
     }
     if (Test-Path -LiteralPath $prefix) {
-        try { Remove-Item -LiteralPath $prefix -Recurse -Force -ErrorAction Stop }
+        try {
+            if (Test-Path -LiteralPath $state) { Remove-Item -LiteralPath $state -Recurse -Force -ErrorAction Stop }
+            Remove-Item -LiteralPath $prefix -Recurse -Force -ErrorAction Stop
+        }
         catch { Add-Content -LiteralPath $report -Value 'FAIL standard-user fixture cleanup'; $failed=$true }
     }
 }
@@ -253,6 +263,7 @@ exit 0
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
     [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
     $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
+    $null=$standard.Handle
     Write-Output 'OBSERVATION normal standard-account logon process started'
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
     while (-not $standard.WaitForExit(3000)) {
@@ -299,7 +310,7 @@ exit 0
                 $ownerBody = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
-foreach ($owned in @((Join-Path $base 'Installed'))) {
+foreach ($owned in @((Join-Path $base 'Installed\state'),(Join-Path $base 'Installed'))) {
     if (Test-Path -LiteralPath $owned) { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
     if (Test-Path -LiteralPath $owned) { throw 'synthetic private state retained' }
 }
@@ -307,11 +318,12 @@ exit 0
 '@
                 [IO.File]::WriteAllText($ownerScript,$ownerBody.Replace('__FIXTURE__',$fixture),[Text.UTF8Encoding]::new($true))
                 $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
+                $null=$ownerCleanup.Handle
                 if (-not $ownerCleanup.WaitForExit(30000)) {
                     Stop-Process -Id $ownerCleanup.Id -Force -ErrorAction SilentlyContinue
                     [void]$ownerCleanup.WaitForExit(10000)
                     $cleanupFailures.Add('standard-owner cleanup timed out')
-                } elseif ($ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed') }
+                } elseif ($null -eq $ownerCleanup.ExitCode -or $ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed, exit code: ' + $ownerCleanup.ExitCode) }
                 else { Write-Output 'PASS actual standard owner verified all protected synthetic state removed' }
             } catch { $cleanupFailures.Add('standard-owner cleanup logon failed') }
         }
