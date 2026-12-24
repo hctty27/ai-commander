@@ -143,7 +143,16 @@ def tiny_png():
     return b"\x89PNG\r\n\x1a\n"+png_chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0))+png_chunk(b"IDAT",zlib.compress(b"\0\xff\x00\x00"))+png_chunk(b"IEND",b"")
 def oversized_png(w,h):
     return b"\x89PNG\r\n\x1a\n"+png_chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+png_chunk(b"IDAT",zlib.compress(b"\0"))+png_chunk(b"IEND",b"")
-bmp=b"BM"+struct.pack("<IHHI",58,0,0,54)+struct.pack("<IiiHHIIiiII",40,1,1,1,24,0,4,0,0,0,0)+b"\0\0\xff\0"
+def bmp_image(w=1,h=1,bpp=24,pixels=b"\0\0\xff\0",palette=b"",compression=0):
+    offset=54+len(palette)
+    return b"BM"+struct.pack("<IHHI",offset+len(pixels),0,0,offset)+struct.pack("<IiiHHIIiiII",40,w,h,1,bpp,compression,len(pixels),0,0,len(palette)//4,0)+palette+pixels
+bmp=bmp_image()
+bmp_blue=bmp_image(pixels=b"\xff\0\0\0")
+bmp_top_down=bmp_image(w=2,h=-2,pixels=(b"\0\0\xff\xff\0\0\0\0")*2)
+bmp_indexed=bmp_image(bpp=8,palette=b"\0\0\0\0\xff\xff\xff\0",pixels=b"\1\0\0\0")
+bmp_32=bmp_image(bpp=32,pixels=b"\xff\0\0\xff")
+def bmp_patch(data,offset,patch):
+    return data[:offset]+patch+data[offset+len(patch):]
 gif=decode(fixture["gif"])
 animated=decode(fixture["animated"])
 cases={
@@ -157,16 +166,28 @@ cases={
     "trailing.jpg":(jpeg+b"trailer\xff\xd9","rewrite"),
     "dimension.png":(oversized_png(5000,1),"rewrite"),"pixels.png":(oversized_png(2000,2000),"rewrite"),
     "animated.webp":(animated,"rewrite"),
-    "unsupported.gif":(gif,"rewrite"),"unsupported.bmp":(bmp,"rewrite"),
+    "unsupported.gif":(gif,"rewrite"),
+    "create.bmp":(bmp,None),"rewrite.bmp":(bmp_blue,"rewrite"),
+    "top-down.bmp":(bmp_top_down,None),"indexed.bmp":(bmp_indexed,None),"32-bit.bmp":(bmp_32,None),
+    "keep.bmp":(bmp_blue,None),"append.bmp":(bmp_blue,"append"),
+    "short.bmp":(bmp[:-1],"rewrite"),"trailing.bmp":(bmp+b"trailer","rewrite"),
+    "size.bmp":(bmp_patch(bmp,2,struct.pack("<I",0)),"rewrite"),
+    "offset.bmp":(bmp_patch(bmp,10,struct.pack("<I",12)),"rewrite"),
+    "dimension.bmp":(bmp_patch(bmp,18,struct.pack("<i",5000)),"rewrite"),
+    "wrong.bmp":(png,"rewrite"),"compressed.bmp":(bmp_image(compression=1),"rewrite"),
+    "palette.bmp":(bmp_patch(bmp_indexed,46,struct.pack("<I",256)),"rewrite"),
+    "wrong-existing.bmp":(bmp,"rewrite"),
     "wrong-existing.png":(png,"rewrite"),
 }
-success={"create.png","create.jpg","create.jpeg","create.webp","lossy.webp","rewrite.png","rewrite.jpg","rewrite.webp","empty.png"}
+success={"create.png","create.jpg","create.jpeg","create.webp","lossy.webp","rewrite.png","rewrite.jpg","rewrite.webp","empty.png","create.bmp","rewrite.bmp","top-down.bmp","indexed.bmp","32-bit.bmp"}
 initial={
     "rewrite.png":tiny_png(),"rewrite.jpg":oldjpeg,"rewrite.webp":lossy,
     "empty.png":b"","keep.png":tiny_png(),"append.jpg":oldjpeg,
     "bad.png":tiny_png(),"bad.jpg":oldjpeg,"bad.webp":lossy,"wrong.png":tiny_png(),
     "trailing.png":tiny_png(),"trailing.jpg":oldjpeg,"dimension.png":tiny_png(),"pixels.png":tiny_png(),
-    "animated.webp":lossy,"unsupported.gif":gif,"unsupported.bmp":bmp,
+    "animated.webp":lossy,"unsupported.gif":gif,
+    **{name:bmp for name in ("rewrite.bmp","keep.bmp","append.bmp","short.bmp","trailing.bmp","size.bmp","offset.bmp","dimension.bmp","wrong.bmp","compressed.bmp","palette.bmp")},
+    "wrong-existing.bmp":b"not a BMP sentinel",
     "wrong-existing.png":b"non-image data sentinel","invalid-b64.png":tiny_png(),
     "over.png":tiny_png(),"overencoded.png":tiny_png(),"binary.dat":b"\0binary sentinel",
 }
@@ -193,7 +214,7 @@ with tempfile.TemporaryDirectory(prefix="aic-image-write-") as td:
         assert run_ref.returncode==0,(run_ref.stdout,run_ref.stderr)
         expected=json.loads(expected_path.read_text())
         for name,(data,m) in cases.items():
-            if name in ("keep.png","append.jpg"):
+            if name in ("keep.png","append.jpg","keep.bmp","append.bmp"):
                 check("original refuses "+name,expected[name].get("isError") is True and snapshot(refroot,name)==initial[name])
             else:
                 check("original writes supplied bytes "+name,not expected[name].get("isError") and snapshot(refroot,name)==data)
@@ -227,7 +248,7 @@ with tempfile.TemporaryDirectory(prefix="aic-image-write-") as td:
             else:
                 assert response.get("isError") is True,(name,response)
                 check(("baseline unsupported " if mode=="baseline" and name in success else "refusal preserves bytes ")+name,snapshot(root,name)==initial.get(name))
-                if mode=="candidate" and name in ("dimension.png","pixels.png"):
+                if mode=="candidate" and name in ("dimension.png","pixels.png","dimension.bmp"):
                     check("explicit dimension bound "+name,"dimension" in response["content"][0]["text"])
                 if mode=="candidate" and name=="animated.webp":
                     check("explicit animation refusal","animated WebP" in response["content"][0]["text"])

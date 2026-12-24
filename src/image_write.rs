@@ -121,6 +121,83 @@ fn jpeg_frame(bytes: &[u8]) -> Result<()> {
     }
 }
 
+// BMP file headers include a declared byte length and pixel offset that the
+// underlying decoder does not enforce. Permit only fully framed uncompressed
+// raster layouts: the pixel array must occupy the exact remaining bytes.
+fn bmp_frame(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.starts_with(b"BM"), "BMP signature mismatch");
+    let header = bytes.get(..18).context("truncated BMP header")?;
+    let word = |b: &[u8]| u16::from_le_bytes(b.try_into().unwrap());
+    let dword = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    ensure!(
+        dword(&header[2..6]) as usize == bytes.len() && header[6..10] == [0; 4],
+        "invalid BMP file length or reserved bytes"
+    );
+    let offset = dword(&header[10..14]) as usize;
+    let dib_size = dword(&header[14..18]) as usize;
+    ensure!(
+        matches!(dib_size, 12 | 40 | 52 | 56 | 108 | 124),
+        "unsupported BMP DIB header"
+    );
+    let dib = bytes.get(14..14 + dib_size).context("truncated BMP DIB")?;
+    let (w, h, planes, bpp, compression, image_size) = if dib_size == 12 {
+        (
+            u32::from(word(&dib[4..6])),
+            u32::from(word(&dib[6..8])),
+            word(&dib[8..10]),
+            word(&dib[10..12]),
+            0,
+            0,
+        )
+    } else {
+        let width = i32::from_le_bytes(dib[4..8].try_into().unwrap());
+        ensure!(width > 0, "invalid BMP width");
+        let height = i32::from_le_bytes(dib[8..12].try_into().unwrap());
+        (
+            width as u32,
+            height.unsigned_abs(),
+            word(&dib[12..14]),
+            word(&dib[14..16]),
+            dword(&dib[16..20]),
+            dword(&dib[20..24]),
+        )
+    };
+    dimensions(w, h)?;
+    ensure!(
+        planes == 1 && matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32),
+        "invalid BMP plane or pixel depth"
+    );
+    ensure!(compression == 0, "compressed or bitfield BMP not supported");
+    ensure!(
+        offset >= 14 + dib_size && offset <= bytes.len(),
+        "invalid BMP pixel offset"
+    );
+    if bpp <= 8 {
+        let max_colors = 1_u32 << bpp;
+        let declared = if dib_size == 12 {
+            0
+        } else {
+            dword(&dib[32..36])
+        };
+        let colors = if declared == 0 { max_colors } else { declared };
+        ensure!(colors <= max_colors, "invalid BMP palette size");
+        let entry_size = if dib_size == 12 { 3 } else { 4 };
+        ensure!(
+            offset >= 14 + dib_size + colors as usize * entry_size,
+            "truncated BMP palette"
+        );
+    }
+    let row = (u64::from(w) * u64::from(bpp)).div_ceil(32) * 4;
+    let payload = row * u64::from(h);
+    ensure!(
+        payload == (bytes.len() - offset) as u64
+            && (image_size == 0 || u64::from(image_size) == payload),
+        "invalid BMP pixel payload or trailing bytes"
+    );
+    // The real decoder also checks palette and pixel contents.
+    Ok(())
+}
+
 pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_BYTES,
@@ -162,6 +239,10 @@ pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
         "jpg" | "jpeg" => {
             jpeg_frame(bytes)?;
             ImageFormat::Jpeg
+        }
+        "bmp" => {
+            bmp_frame(bytes)?;
+            ImageFormat::Bmp
         }
         _ => bail!("format has no enabled bounded image writer"),
     };
