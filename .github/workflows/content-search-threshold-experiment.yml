@@ -1,0 +1,87 @@
+name: Content search 8 KiB threshold experiment
+on:
+  push:
+    branches: [ 'test/content-search-threshold-20261224' ]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  content:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build dependencies
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools ripgrep iproute2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/x86_64-unknown-linux-musl/release
+          key: aic-content-paired-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Focused search behavior tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib search::tests
+          # Include a rustfmt diff for review without masking test or benchmark results.
+          cargo +1.91.1 fmt --all --check || echo "::warning::rustfmt changes required before merge"
+      - name: Compile paired direct drivers
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          bins="$PWD/target/x86_64-unknown-linux-musl/release"
+          mkdir -p "$RUNNER_TEMP/aic-after/examples" "$RUNNER_TEMP/aic-before/examples" "$RUNNER_TEMP/aic-previous/examples"
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_driver
+          cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-after/examples/"
+          git worktree add --detach "$RUNNER_TEMP/aic-base" b2cb80d0db04a36345dbdaa852dafd9c800d7807
+          (
+            export CARGO_TARGET_DIR="$PWD/target"
+            cd "$RUNNER_TEMP/aic-base"
+            cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_driver
+          )
+          cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-before/examples/"
+          git worktree add --detach "$RUNNER_TEMP/aic-previous-src" 6b18db34c72a719448828fd0c706d5f617d18fe6
+          (
+            export CARGO_TARGET_DIR="$PWD/target"
+            cd "$RUNNER_TEMP/aic-previous-src"
+            cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_driver
+          )
+          cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-previous/examples/"
+          sha256sum "$RUNNER_TEMP"/aic-{before,previous,after}/examples/performance_driver
+      - name: Measure paired search workload
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/aic-search-perf"
+          mkdir -p "$out"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
+              "$3" "$4/tests/content_search_threshold_benchmark.py" \
+              --bin-dir "$5/aic-after" --previous-bin-dir "$5/aic-previous" \
+              --compare-bin-dir "$5/aic-before" --output "$6"
+          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD" "$RUNNER_TEMP" "$out"
+          cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: content-search-threshold
+          path: ${{ runner.temp }}/aic-search-perf
+          if-no-files-found: warn
