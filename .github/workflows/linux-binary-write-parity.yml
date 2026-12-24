@@ -1,0 +1,64 @@
+name: Isolated binary write protection compatibility
+on:
+  push:
+    branches: [test/linux-binary-write-parity]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: upstream
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build exact original
+        working-directory: upstream
+        run: |
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts
+          npx tsc
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Observe original and integration baseline MCP
+        run: |
+          set -eu
+          cp src/tools.rs "$RUNNER_TEMP/candidate-tools.rs"
+          cp src/file_view.rs "$RUNNER_TEMP/candidate-file-view.rs"
+          git show 65d0c228a3c75b1f4ff5a2c83b55219d86b61784:src/tools.rs > src/tools.rs
+          git show 65d0c228a3c75b1f4ff5a2c83b55219d86b61784:src/file_view.rs > src/file_view.rs
+          cargo +1.91.1 build --locked --bin agent --bin server
+          python3 tests/binary_write_parity.py baseline upstream
+          cp "$RUNNER_TEMP/candidate-tools.rs" src/tools.rs
+          cp "$RUNNER_TEMP/candidate-file-view.rs" src/file_view.rs
+      - name: Test corrected behavior through real MCP
+        run: |
+          set -eu
+          cargo +1.91.1 fmt
+          cargo +1.91.1 build --locked --bin agent --bin server
+          cargo +1.91.1 test --locked --lib tools::tests::
+          python3 tests/binary_write_parity.py candidate upstream
+          git diff -- src/tools.rs src/file_view.rs
