@@ -1417,7 +1417,9 @@ mod tests {
             "no match",
             "[x].*?",
         ];
-        for pattern in ["needle", "Kelvin", "你好", "a\nb", "a\r\nb", "[x].*?", "nomatch"] {
+        for pattern in [
+            "needle", "Kelvin", "你好", "a\nb", "a\r\nb", "[x].*?", "nomatch",
+        ] {
             for insensitive in [false, true] {
                 let q = Query::parse(
                     &json!({"literalSearch":true,"ignoreCase":insensitive}),
@@ -1450,10 +1452,9 @@ mod tests {
     }
     #[test]
     fn literal_search_cancellation_is_not_reported_as_completion() {
-        let root = SyntheticRoot(std::env::temp_dir().join(format!(
-            "aic-cancel-search-{}",
-            uuid::Uuid::new_v4()
-        )));
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-cancel-search-{}", uuid::Uuid::new_v4())),
+        );
         std::fs::create_dir(&root.0).unwrap();
         std::fs::write(root.0.join("fixture.txt"), "no matching text").unwrap();
         let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
