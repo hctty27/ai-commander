@@ -76,3 +76,13 @@ faa1a37504f784f2ac1faf16899cee46c8efc45b50829779045038bf12ac754e.
 Source and every contained SHA are verified before launch. This skips
 unrelated Linux build and boot repetition; Windows package and actual
 standard-user lifecycle still must pass.
+
+Run 51598103657 verified the immutable public bundle and strict global
+signature policy inherited by all repositories, updated signed MSYS2, installed
+exact QEMU 11.2.0-1 and checked 294 files with zero missing. Launching the
+console executable under the unrelated PowerShell environment returned 1
+without a version string; no VM was started. One diagnostic retry resolves
+the official UCRT64 environment from MSYS2, verifies package file ownership,
+captures subprocess exit code/stdout/stderr with the exact verified executable
+and working directory, and builds Rust only after version gate. Failure stops
+before any native guest lifecycle. No trust policy or product changes.

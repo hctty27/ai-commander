@@ -13,8 +13,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.91.1 --profile minimal
-      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -61,12 +59,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $qemu='C:\msys64\ucrt64\bin\qemu-system-x86_64.exe'
           if (-not (Test-Path -LiteralPath $qemu)) { throw 'verified package did not supply emulator' }
-          & $qemu --version
+          & $bash -lc 'pacman -Qo /ucrt64/bin/qemu-system-x86_64.exe'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Resolve the official UCRT64 environment instead of invoking the
+          # verified executable under unrelated PowerShell process PATH.
+          $env:MSYSTEM='UCRT64'
+          $env:CHERE_INVOKING='1'
+          $ucrtPath = (& $bash -lc 'cygpath -wp "$PATH"' | Select-Object -Last 1).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $ucrtPath.StartsWith('C:\msys64\ucrt64\bin;', [StringComparison]::OrdinalIgnoreCase)) { throw 'official UCRT64 environment missing expected verified prefix' }
+          $env:AIC_QEMU_PATH=$ucrtPath
+          $env:AIC_QEMU_EXE=$qemu
+          python tests/qemu_verified_windows_launch.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "AIC_QEMU_PATH=$ucrtPath" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
           "AIC_QEMU_EXE=$qemu" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
           "AIC_QEMU_RELAY_BUNDLE=$env:RUNNER_TEMP\aic-guest-public" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
           $firmware='C:\msys64\ucrt64\share\qemu'
           if (Test-Path -LiteralPath $firmware) { "AIC_QEMU_FIRMWARE=$firmware" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV }
+      # Build the unchanged actual native agent only after verified QEMU
+      # launch succeeds. Avoid unnecessary compile when runner cannot emulate.
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
       - name: Actual native standard account installed remote through isolated guest
         shell: powershell
         run: |

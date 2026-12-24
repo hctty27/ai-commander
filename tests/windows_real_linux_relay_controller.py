@@ -4,6 +4,7 @@ Windows host only; synthetic local credentials never written to CI artifacts.
 import hashlib, http.client, json, os, pathlib, re, secrets, socket, ssl, subprocess, sys, time, urllib.error, urllib.request
 from tls_fixture import ca, leaf
 from qemu_relay_guest import make_guest
+from qemu_verified_windows_launch import qemu_env
 
 lab=pathlib.Path(sys.argv[1])
 fixture=pathlib.Path(sys.argv[2]).parent
@@ -119,7 +120,8 @@ try:
           "-device","e1000,netdev=nic"]
     if os.environ.get("AIC_QEMU_FIRMWARE"):args+=["-L",os.environ["AIC_QEMU_FIRMWARE"]]
     with log.open("wb") as output:
-        qemu=subprocess.Popen(args,stdout=output,stderr=subprocess.STDOUT)
+        qemu=subprocess.Popen(args,stdout=output,stderr=subprocess.STDOUT,
+                              env=qemu_env(),cwd=str(qemu_path.parent) if os.name=="nt" else None)
         (lab/"qemu-pid.txt").write_text(str(qemu.pid))
         def dashboard():
             try:return req("/")[0]==200
