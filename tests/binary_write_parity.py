@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix="aic-binary-write-") as td:
             if mode=="baseline":
                 check("baseline writes base64 text instead of BMP "+name,not actual[name].get("isError") and snapshot(root,name)==cases[name][0].encode() and snapshot(root,name)!=newbmp)
             else:
-                check("unsupported BMP writer fails closed "+name,actual[name].get("isError") is True and snapshot(root,name)==initial.get(name))
+                check("validated BMP writer preserves exact bytes "+name,not actual[name].get("isError") and snapshot(root,name)==newbmp)
         if mode=="baseline":
             check("baseline PNG writer unsupported and original intact",actual["old.png"].get("isError") is True and snapshot(root,"old.png")==png)
         else:
