@@ -14,6 +14,8 @@ process.env.USERPROFILE=tmp;
 process.env.DESKTOP_COMMANDER_DISABLE_TELEMETRY='1';
 process.chdir(tmp);
 const rows=[];
+const helperCopy=path.join(upstream,'dist/utils/powershell-commands.aic-reference.mjs');
+let createdHelperCopy=false;
 function add(id,shell,command,options={}){
   rows.push({id,shell,command,reviewed:options.reviewed??[],readerOptions:options.readerOptions??{},blocked:options.blocked});
 }
@@ -90,6 +92,16 @@ try{
   const {configManager}=await import(pathToFileURL(path.join(upstream,'dist/config-manager.js')).href);
   const {commandManager}=await import(pathToFileURL(path.join(upstream,'dist/command-manager.js')).href);
   const {readPowerShellCommands}=await import(pathToFileURL(path.join(upstream,'dist/utils/powershell-commands.js')).href);
+  const {readCmdCommands}=await import(pathToFileURL(path.join(upstream,'dist/utils/cmd-commands.js')).href);
+  const {getCommandEnvironment}=await import(pathToFileURL(path.join(upstream,'dist/utils/shell.js')).href);
+  const helperSource=await fs.readFile(path.join(upstream,'dist/utils/powershell-commands.js'),'utf8');
+  await fs.writeFile(helperCopy,helperSource+'\nexport { HELPER_SCRIPT as AIC_HELPER_SCRIPT, helperArgs as AIC_HELPER_ARGS };\n',{flag:'wx'});
+  createdHelperCopy=true;
+  const helperModule=await import(pathToFileURL(helperCopy).href);
+  const nativeHelper={script:helperModule.AIC_HELPER_SCRIPT, args:{
+      'powershell.exe':helperModule.AIC_HELPER_ARGS('powershell.exe'),
+      'pwsh.exe':helperModule.AIC_HELPER_ARGS('pwsh.exe')
+  }};
   await configManager.init();
   const defaults=(await configManager.getConfig()).blockedCommands;
   assert.equal(defaults.length,33);
@@ -108,16 +120,21 @@ try{
     const blocked=row.blocked??defaults;
     await configManager.setValue('blockedCommands',blocked);
     const decision=await commandManager.checkCommandDetailed(row.command,row.shell,row.readerOptions,new Set(row.reviewed));
-    results.push({...row,blocked,decision});
+    const reading=row.shell===cmd
+      ? await readCmdCommands(row.command,row.readerOptions)
+      : await readPowerShellCommands(row.command,row.shell);
+    results.push({...row,blocked,decision,reading});
   }
   const proof=results.filter(r=>r.id==='cmd:direct'||r.id.endsWith('.exe:direct'));
   assert.equal(proof.length,3);
   for(const r of proof) assert.equal(r.decision.verdict,'blocked',JSON.stringify(r));
   const reference={upstream:'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4',platform:process.platform,
-    reference:'non-executing original commandManager.checkCommandDetailed',nativeReaders,results};
+    reference:'non-executing original commandManager.checkCommandDetailed and native command readers',nativeReaders,nativeHelper,
+    repairedPathext:getCommandEnvironment().PATHEXT,architecture:process.arch,results};
   await fs.writeFile(output,JSON.stringify(reference,null,2)+'\n');
   console.log('Native Windows frozen command matrix: '+results.length+' rows; both PowerShell parsers confirmed active');
 }finally{
+  if(createdHelperCopy) await fs.unlink(helperCopy).catch(()=>{});
   process.chdir(upstream);
   await fs.rm(tmp,{recursive:true,force:true});
 }
