@@ -67,3 +67,5 @@ using only disposable fixture data. The old-kernel guest harness also tests
 the real reviewed-call path.
 
 Optional frozen-upstream reference: `node tests/upstream_terminal_review_reference.mjs /path/to/already-built/DesktopCommanderMCP`. It exercises the actual original normal and post-owner-approval device helpers in a disposable HOME, not the hosted service.
+
+Actual frozen upstream reference passed 3/3 on 2026-12-24 after compiling the exact f293ae3f source and lockfile: normal blocked command refused, owner-reviewed call executed once, and normal call remained refused. Independently used both checksum-verified 55b2ce3 musl CI artifacts to run tests/terminal_permission_parity.py with disposable local authority and device data: 19/19 assertions passed. Exact CI run 51516099147 static and CentOS 7 jobs passed; isolated suite also passed with identical production source and normal CI configuration at experiment commit 1f58dfb7 (run 51517070496). No production device authorization changed.

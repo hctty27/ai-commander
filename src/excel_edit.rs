@@ -161,6 +161,158 @@ fn xml_text(s: &str) -> Result<String> {
     );
     Ok(escape_xml(s))
 }
+// ExcelJS object values are supported only for data that can be represented
+// locally without additional relationships, calculation or external resources.
+fn error_value(v: &Value) -> Result<&str> {
+    let obj = v.as_object().context("invalid Excel error value")?;
+    ensure!(obj.len() == 1, "unsupported Excel error properties");
+    let error = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .context("Excel error must be text")?;
+    ensure!(
+        matches!(
+            error,
+            "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
+        ),
+        "unsupported Excel error"
+    );
+    Ok(error)
+}
+fn limited_cell_text(s: &str) -> Result<String> {
+    ensure!(
+        s.encode_utf16().count() <= 32767,
+        "Excel cell text exceeds character limit"
+    );
+    xml_text(s)
+}
+fn cached_formula(a: &mut Attrs, v: &Value, calc_chain: bool) -> Result<String> {
+    ensure!(
+        !calc_chain,
+        "workbook calculation-chain edit not yet supported"
+    );
+    let obj = v.as_object().context("invalid Excel formula")?;
+    ensure!(
+        obj.keys()
+            .all(|k| matches!(k.as_str(), "formula" | "result")),
+        "shared/array/unknown formula properties not supported"
+    );
+    let formula = obj
+        .get("formula")
+        .and_then(Value::as_str)
+        .context("Excel formula must be text")?;
+    ensure!(
+        !formula.trim().is_empty()
+            && formula.encode_utf16().count() <= 8192
+            && !formula.starts_with('='),
+        "unsupported empty, prefixed, or oversized formula"
+    );
+    // Like the original =formula path, the expression is stored as text.
+    // No calculation or external relationship creation takes place here.
+    let mut out = format!("<f>{}</f>", xml_text(formula)?);
+    match obj.get("result").unwrap_or(&Value::Null) {
+        Value::Null => {}
+        Value::Bool(b) => {
+            set_attr(a, "t", "b".to_owned());
+            out.push_str(if *b { "<v>1</v>" } else { "<v>0</v>" });
+        }
+        Value::Number(n) => {
+            out.push_str(&format!("<v>{n}</v>"));
+        }
+        Value::String(s) => {
+            set_attr(a, "t", "str".to_owned());
+            out.push_str(&format!("<v>{}</v>", limited_cell_text(s)?));
+        }
+        result @ Value::Object(_) => {
+            set_attr(a, "t", "e".to_owned());
+            out.push_str(&format!("<v>{}</v>", xml_text(error_value(result)?)?));
+        }
+        _ => bail!("unsupported Excel formula cached result"),
+    }
+    Ok(out)
+}
+fn rich_text(a: &mut Attrs, v: &Value) -> Result<String> {
+    let runs = v["richText"]
+        .as_array()
+        .context("richText must contain an array of runs")?;
+    ensure!(
+        v.as_object().is_some_and(|o| o.len() == 1) && !runs.is_empty() && runs.len() <= 128,
+        "unsupported or excessive richText runs"
+    );
+    let mut out = String::from("<is>");
+    let mut text_len = 0usize;
+    for run in runs {
+        let obj = run.as_object().context("invalid richText run")?;
+        ensure!(
+            obj.keys().all(|k| matches!(k.as_str(), "text" | "font")),
+            "unsupported richText run property"
+        );
+        let t = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .context("richText run requires text")?;
+        text_len += t.encode_utf16().count();
+        ensure!(text_len <= 32767, "richText exceeds Excel character limit");
+        out.push_str("<r>");
+        if let Some(font) = obj.get("font") {
+            let font = font.as_object().context("invalid richText font")?;
+            ensure!(
+                font.keys().all(|k| matches!(
+                    k.as_str(),
+                    "bold" | "italic" | "strike" | "name" | "color" | "size"
+                )),
+                "unsupported richText font property"
+            );
+            out.push_str("<rPr>");
+            for (name, tag) in [("bold", "b"), ("italic", "i"), ("strike", "strike")] {
+                if let Some(b) = font.get(name) {
+                    ensure!(b.is_boolean(), "richText font flag must be boolean");
+                    if b.as_bool() == Some(true) {
+                        out.push_str(&format!("<{tag}/>"));
+                    }
+                }
+            }
+            if let Some(color) = font.get("color") {
+                let color = color.as_object().context("invalid richText color")?;
+                let argb = color
+                    .get("argb")
+                    .and_then(Value::as_str)
+                    .context("richText color requires ARGB")?;
+                ensure!(
+                    color.len() == 1
+                        && argb.len() == 8
+                        && argb.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "unsupported richText color"
+                );
+                out.push_str(&format!("<color rgb=\"{}\"/>", argb.to_ascii_uppercase()));
+            }
+            if let Some(size) = font.get("size") {
+                let size = size
+                    .as_u64()
+                    .context("richText font size must be an integer")?;
+                ensure!((1..=409).contains(&size), "invalid richText font size");
+                out.push_str(&format!("<sz val=\"{size}\"/>"));
+            }
+            if let Some(name) = font.get("name") {
+                let name = name.as_str().context("richText font name must be text")?;
+                ensure!(
+                    !name.is_empty() && name.encode_utf16().count() <= 128,
+                    "invalid richText font name"
+                );
+                out.push_str(&format!("<rFont val=\"{}\"/>", xml_text(name)?));
+            }
+            out.push_str("</rPr>");
+        }
+        out.push_str(&format!(
+            "<t xml:space=\"preserve\">{}</t></r>",
+            xml_text(t)?
+        ));
+    }
+    ensure!(text_len > 0, "empty richText cell not supported");
+    out.push_str("</is>");
+    set_attr(a, "t", "inlineStr".to_owned());
+    Ok(out)
+}
 fn new_cell(pos: (u32, u32), old: Option<&str>, v: &Value, calc_chain: bool) -> Result<String> {
     let mut a = if let Some(xml) = old {
         let a = attributes(xml, "c")?;
@@ -213,7 +365,13 @@ fn new_cell(pos: (u32, u32), old: Option<&str>, v: &Value, calc_chain: bool) -> 
             set_attr(&mut a, "t", "inlineStr".to_owned());
             format!("<is><t xml:space=\"preserve\">{}</t></is>", xml_text(s)?)
         }
-        _ => bail!("unsupported Excel cell value; use string, number, boolean, null or =formula"),
+        Value::Object(obj) if obj.contains_key("formula") => cached_formula(&mut a, v, calc_chain)?,
+        Value::Object(obj) if obj.contains_key("richText") => rich_text(&mut a, v)?,
+        Value::Object(obj) if obj.contains_key("error") => {
+            set_attr(&mut a, "t", "e".to_owned());
+            format!("<v>{}</v>", xml_text(error_value(v)?)?)
+        }
+        _ => bail!("unsupported Excel cell value"),
     };
     Ok(format!("{}{body}</c>", open_tag("c", &a)))
 }
@@ -239,6 +397,22 @@ fn patch_sheet(
                     .any(|&(r, c)| r >= start.0 && r <= end.0 && c >= start.1 && c <= end.1),
             "editing merged cells may change other cells; refused"
         );
+    }
+    // Complex object support does not yet edit hyperlink relationships.
+    // Leave the existing primitive-value path unchanged.
+    if changes.values().any(Value::is_object) {
+        for link in slices(xml, Some(b"hyperlink"))? {
+            let attrs = attributes(link, "hyperlink")?;
+            let (start, end) = range(attr(&attrs, "ref").context("missing hyperlink reference")?)?;
+            let end = end.unwrap_or(start);
+            ensure!(
+                !whole
+                    && !changes
+                        .keys()
+                        .any(|&(r, c)| r >= start.0 && r <= end.0 && c >= start.1 && c <= end.1),
+                "complex edit of hyperlinked cells requires relationship editing; refused"
+            );
+        }
     }
     let mut rows: BTreeMap<u32, String> = BTreeMap::new();
     let mut bounds: Option<((u32, u32), (u32, u32))> = None;
@@ -576,7 +750,7 @@ fn edit_sheet(
                 );
             }
             ensure!(
-                v.is_string() || v.is_number() || v.is_boolean() || v.is_null(),
+                v.is_string() || v.is_number() || v.is_boolean() || v.is_null() || v.is_object(),
                 "unsupported Excel cell value"
             );
             changes.insert(p, v.clone());

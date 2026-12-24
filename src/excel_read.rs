@@ -37,6 +37,13 @@ fn number(n: f64) -> Value {
 }
 fn val(data: &Data, is_formula: bool) -> Value {
     match data {
+        // ExcelJS FormulaValue::_copyModel omits falsy cached results in its
+        // public cell.value, though the raw OOXML cache is still present.
+        // Match the original read handler's String(cell.value) fallback
+        // without changing literal false/zero or destroying the cached data.
+        Data::Int(0) | Data::Bool(false) if is_formula => json!("[object Object]"),
+        Data::Float(n) if is_formula && *n == 0.0 => json!("[object Object]"),
+        Data::String(s) if is_formula && s.is_empty() => json!("[object Object]"),
         Data::Int(n) => json!(n),
         Data::Float(n) => number(*n),
         Data::Bool(b) => json!(b),
