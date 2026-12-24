@@ -126,6 +126,8 @@ fn main() -> Result<()> {
         Some("install") => install_windows::install(&args[2..]),
         #[cfg(unix)]
         Some("upgrade") => install::upgrade(&args[2..]),
+        #[cfg(windows)]
+        Some("upgrade") => install_windows::upgrade(&args[2..]),
         #[cfg(unix)]
         Some("remote") => {
             if args.get(2).is_some_and(|a| a == "--logout")
@@ -181,8 +183,8 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("uninstall") => install_windows::uninstall(&args[2..]),
         #[cfg(windows)]
-        Some("upgrade" | "remote" | "service") => anyhow::bail!(
-            "This subcommand is not implemented on Windows yet; direct foreground run/logout and stopped-artifact install/uninstall are supported. Windows upgrade, installed remote and service lifecycle remain unsupported."
+        Some("remote" | "service") => anyhow::bail!(
+            "This subcommand is not implemented on Windows yet; direct foreground run/logout and stopped-artifact install/upgrade/uninstall are supported. Windows installed remote and service lifecycle remain unsupported."
         ),
         _ => run(args, None),
     }

@@ -1,4 +1,4 @@
-//! Windows-only, foreground install/uninstall primitives. State ACL remains
+//! Windows-only, foreground install/upgrade/uninstall primitives. State ACL remains
 //! non-executable. Executables have a separate exact private owner DACL.
 //! The mapped-name binding is a checked held-name/identity protocol, not
 //! an authoritative image-section file-ID API.
@@ -222,6 +222,31 @@ impl MappedArtifact {
     }
 }
 
+/// An actual private record held with no-write/no-delete sharing. A journal
+/// record also has DELETE access for identity-bound completion.
+pub struct InstallRecord {
+    name: &'static str,
+    file: OwnedHandle,
+    id: FileIdInfo,
+    bytes: Vec<u8>,
+}
+impl InstallRecord {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+pub struct InstalledExecutable {
+    file: OwnedHandle,
+    id: FileIdInfo,
+    digest: String,
+}
+impl InstalledExecutable {
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
 pub struct WindowsInstallPrefix {
     chain: DirectoryChain,
     authorized: Option<DirectoryChain>,
@@ -395,7 +420,7 @@ impl WindowsInstallPrefix {
     pub fn ensure_idle(&self) -> anyhow::Result<()> {
         ensure!(
             self.absent(JOURNAL)?,
-            "interrupted upgrade: Windows upgrade recovery is not supported in this stage; no lifecycle mutation performed"
+            "interrupted upgrade: retry upgrade with the same verified artifact before other lifecycle operations"
         );
         Ok(())
     }
@@ -404,16 +429,27 @@ impl WindowsInstallPrefix {
         self.absent(BINARY)
     }
 
-    fn publish(
+    fn stage(
         &self,
         name: &str,
         executable: bool,
+        mut old: Option<OwnedHandle>,
         write: impl FnOnce(&OwnedHandle) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            self.absent(name)?,
-            "installation destination already exists"
-        );
+    ) -> anyhow::Result<FileIdInfo> {
+        let expected = if let Some(old) = &old {
+            if executable {
+                private_executable(old, &self.sid)?;
+            } else {
+                private(old, &self.sid, false, true)?;
+            }
+            Some(identity(old)?)
+        } else {
+            ensure!(
+                self.absent(name)?,
+                "installation destination already exists"
+            );
+            None
+        };
         let temp_name = format!(".install-{}.tmp", uuid::Uuid::new_v4());
         let sd = if executable {
             executable_descriptor(&self.sid)?
@@ -437,7 +473,7 @@ impl WindowsInstallPrefix {
             let _ = dispose(&temp);
             return Err(e.into());
         }
-        let result = (|| -> anyhow::Result<()> {
+        let result = (|| -> anyhow::Result<FileIdInfo> {
             write(&temp)?;
             let id = identity(&temp)?;
             let named = if executable {
@@ -463,15 +499,54 @@ impl WindowsInstallPrefix {
                 "installation temporary identity or volume changed"
             );
             drop(named);
-            // No replace flag: concurrent appearance of the final file must fail.
-            rename_relative(&temp, name, false)
-                .context("destination already exists or cannot be published")?;
-            Ok(())
+            if let Some(expected) = expected {
+                // Reopen the exact destination while the original verified
+                // no-write/no-delete handle is still held. Basic native rename
+                // requires closing these destination handles before replacement.
+                let named_old = if executable {
+                    open_executable(
+                        self.parent(),
+                        name,
+                        &self.sid,
+                        GENERIC_READ,
+                        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+                    )?
+                } else {
+                    relative_file(
+                        self.parent(),
+                        name,
+                        &self.sid,
+                        GENERIC_READ,
+                        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+                        false,
+                    )?
+                };
+                ensure!(
+                    identity(&named_old)? == expected && expected.volume == id.volume,
+                    "installation destination identity or volume changed"
+                );
+                drop(named_old);
+                drop(old.take());
+            }
+            // Without an expected old file, never overwrite a concurrently
+            // appearing destination. Existing replacement uses no force flags.
+            rename_relative(&temp, name, expected.is_some())
+                .context("verified installation destination cannot be published")?;
+            Ok(id)
         })();
         if result.is_err() {
             let _ = dispose(&temp);
         }
         result
+    }
+
+    fn publish(
+        &self,
+        name: &str,
+        executable: bool,
+        write: impl FnOnce(&OwnedHandle) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.stage(name, executable, None, write).map(|_| ())
     }
 
     pub fn publish_launch(&self, bytes: &[u8]) -> anyhow::Result<()> {
@@ -495,6 +570,148 @@ impl WindowsInstallPrefix {
             );
             Ok(())
         })
+    }
+
+    fn record(
+        &self,
+        name: &'static str,
+        limit: usize,
+        delete: bool,
+    ) -> anyhow::Result<Option<InstallRecord>> {
+        let access = GENERIC_READ | if delete { DELETE_ACCESS } else { 0 };
+        let file = match relative_file(self.parent(), name, &self.sid, access, SHARE_READ, false) {
+            Ok(h) => h,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let id = identity(&file)?;
+        let bytes = read_bytes(&file, limit)?;
+        Ok(Some(InstallRecord {
+            name,
+            file,
+            id,
+            bytes,
+        }))
+    }
+
+    pub fn launch_record(&self) -> anyhow::Result<InstallRecord> {
+        self.record(CONFIG, MAX_CONFIG, false)?
+            .context("missing private launch configuration")
+    }
+
+    pub fn journal_record(&self) -> anyhow::Result<Option<InstallRecord>> {
+        self.record(JOURNAL, MAX_CONFIG + 1024, true)
+    }
+
+    pub fn publish_journal(&self, bytes: &[u8]) -> anyhow::Result<InstallRecord> {
+        ensure!(
+            bytes.len() <= MAX_CONFIG + 1024,
+            "upgrade journal exceeds size bound"
+        );
+        let id = self.stage(JOURNAL, false, None, |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(
+                read_bytes(temp, MAX_CONFIG + 1024)? == bytes,
+                "upgrade journal copy changed"
+            );
+            Ok(())
+        })?;
+        let journal = self
+            .journal_record()?
+            .context("published upgrade journal missing")?;
+        ensure!(
+            journal.id == id && journal.bytes == bytes,
+            "published upgrade journal identity changed"
+        );
+        Ok(journal)
+    }
+
+    pub fn installed_executable(&self) -> anyhow::Result<InstalledExecutable> {
+        let file = open_executable(self.parent(), BINARY, &self.sid, GENERIC_READ, SHARE_READ)?;
+        ensure!(
+            image_name()? != final_path(&file, 2)?,
+            "cannot upgrade the running installed executable; stop device and invoke a separate artifact"
+        );
+        let id = identity(&file)?;
+        let digest = hash_copy(&file, None)?;
+        Ok(InstalledExecutable { file, id, digest })
+    }
+
+    pub fn replace_binary(
+        &self,
+        old: InstalledExecutable,
+        source: &MappedArtifact,
+        digest: &str,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            identity(&old.file)? == old.id,
+            "verified executable identity changed"
+        );
+        let id = self.stage(BINARY, true, Some(old.file), |temp| {
+            source.copy_to(temp, digest)?;
+            ensure!(
+                hash_copy(temp, None)? == digest,
+                "executable copy checksum mismatch"
+            );
+            Ok(())
+        })?;
+        let installed = self.installed_executable()?;
+        ensure!(
+            installed.id == id && installed.digest == digest,
+            "published upgraded executable identity or checksum changed"
+        );
+        Ok(())
+    }
+
+    pub fn replace_launch(&self, old: InstallRecord, bytes: &[u8]) -> anyhow::Result<()> {
+        ensure!(
+            old.name == CONFIG && identity(&old.file)? == old.id,
+            "verified launch configuration identity changed"
+        );
+        ensure!(bytes.len() <= MAX_CONFIG, "launch configuration too large");
+        let id = self.stage(CONFIG, false, Some(old.file), |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(
+                read_bytes(temp, MAX_CONFIG)? == bytes,
+                "launch configuration copy changed"
+            );
+            Ok(())
+        })?;
+        let config = self.launch_record()?;
+        ensure!(
+            config.id == id && config.bytes == bytes,
+            "published launch configuration identity changed"
+        );
+        Ok(())
+    }
+
+    pub fn finish_journal(&self, receipt: InstallRecord) -> anyhow::Result<()> {
+        ensure!(
+            receipt.name == JOURNAL && identity(&receipt.file)? == receipt.id,
+            "upgrade journal identity changed"
+        );
+        let named = relative_file(
+            self.parent(),
+            JOURNAL,
+            &self.sid,
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+            false,
+        )?;
+        ensure!(
+            identity(&named)? == receipt.id,
+            "upgrade journal name identity changed"
+        );
+        drop(named);
+        dispose(&receipt.file)?;
+        drop(receipt);
+        ensure!(
+            self.absent(JOURNAL)?,
+            "upgrade journal removal not yet visible"
+        );
+        // File contents were flushed and atomic rename/disposition visibility
+        // verified. No power-loss metadata durability is claimed.
+        Ok(())
     }
 
     /// Stopped, external artifact invocation only. Never delete through a
