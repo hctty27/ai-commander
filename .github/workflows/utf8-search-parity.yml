@@ -1,0 +1,62 @@
+name: Focused UTF8 search parity
+on:
+  push:
+    branches:
+      - 'test/utf8-search-parity-20261224'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual-oracle-and-mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get install -y --no-install-recommends ripgrep
+          rg --version
+          cd frozen-upstream
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Build and compare real search pages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/utf8-evidence"
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked
+          cargo +1.91.1 test --locked --lib search::tests 2>&1 | tee "$RUNNER_TEMP/utf8-evidence/units.log"
+          python3 tests/utf8_search_parity.py candidate frozen-upstream | tee "$RUNNER_TEMP/utf8-evidence/utf8.log"
+          python3 tests/utf16_search_parity.py candidate frozen-upstream | tee "$RUNNER_TEMP/utf8-evidence/utf16-regression.log"
+          python3 tests/search_page_parity.py candidate frozen-upstream | tee "$RUNNER_TEMP/utf8-evidence/page-regression.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: utf8-search-parity-evidence
+          path: ${{ runner.temp }}/utf8-evidence
