@@ -20,6 +20,8 @@ mod excel_edit;
 mod excel_read;
 #[cfg(feature = "device-runtime")]
 mod file_view;
+#[cfg(all(feature = "device-runtime", target_os = "linux"))]
+mod image_write;
 #[cfg(feature = "device-runtime")]
 pub mod history;
 #[cfg(feature = "runtime")]
