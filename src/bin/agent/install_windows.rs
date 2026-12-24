@@ -14,7 +14,7 @@ use std::{
 const STATE: &str = "state";
 const BINARY: &str = "agent.exe";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service command is not implemented yet. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only; background runtime is not verified. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -225,7 +225,7 @@ pub fn install(args: &[String]) -> Result<()> {
         prefix.publish_binary(&source, &config.sha256)?;
     }
     println!(
-        "Verified Windows agent installed at {}. Direct foreground run requires explicit local arguments. Run the installed remote subcommand to pair or reconnect. Windows service is not implemented yet. No device was started.",
+        "Verified Windows agent installed at {}. Direct foreground run requires explicit local arguments. Run the installed remote subcommand to pair or reconnect. Use service to print task XML only; background runtime remains unverified. No device was started.",
         prefix.path().join("agent.exe").display()
     );
     Ok(())
@@ -451,4 +451,98 @@ pub fn remote(args: &[String]) -> Result<Remote> {
         _prefix: prefix,
         _image: image,
     })
+}
+
+
+// Task Scheduler expands percent-enclosed environment variables in action
+// fields. Do not print a definition that can reinterpret a verified path.
+// Windows path validation already forbids unsuitable local volume types.
+fn scheduler_path(path: &Path) -> Result<&str> {
+    let text = text_path(path)?;
+    ensure!(!text.contains('%'), "Task Scheduler paths must not contain percent signs");
+    Ok(text)
+}
+
+fn xml_text(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn quoted_windows_arg(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+        } else {
+            out.extend(std::iter::repeat_n('\\', if ch == '"' { slashes * 2 + 1 } else { slashes }));
+            slashes = 0;
+            out.push(ch);
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+fn task_definition(prefix: &Path, sid: &str) -> Result<String> {
+    let exe = prefix.join(BINARY);
+    let command = xml_text(scheduler_path(&exe)?);
+    let dir = scheduler_path(prefix)?;
+    let arguments = xml_text(&format!("remote --prefix {}", quoted_windows_arg(dir)));
+    let working = xml_text(dir);
+    let sid = xml_text(sid);
+    Ok(format!(r#"<?xml version="1.0"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>AI Commander independent device agent (interactive user; manual start)</Description>
+    <SecurityDescriptor>D:P(A;;GA;;;SY)(A;;GA;;;{sid})</SecurityDescriptor>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Owner">
+      <UserId>{sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Owner">
+    <Exec>
+      <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
+      <WorkingDirectory>{working}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>"#))
+}
+
+pub fn service(args: &[String]) -> Result<()> {
+    require_unprivileged("print Windows task definition as the dedicated non-admin device user")?;
+    let path = match args {
+        [] => std::env::current_exe()?.parent().context("executable parent")?.to_owned(),
+        [flag, prefix] if flag == "--prefix" => PathBuf::from(prefix),
+        _ => anyhow::bail!("expected only optional --prefix ABS"),
+    };
+    ensure!(path.is_absolute(), "--prefix must be absolute");
+    text_path(&path)?;
+    let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let initial: Launch = serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    prefix.bind_root(&initial.root)?;
+    validate_config(&initial, &prefix)?;
+    let _lock = prefix.lock_state(false)?;
+    prefix.ensure_idle()?;
+    ensure!(get_config(&prefix)? == initial, "launch configuration changed before lock");
+    let _image = prefix.verify_service_executable(&initial.sha256)?;
+    let definition = task_definition(prefix.path(), prefix.owner_sid())?;
+    prefix.ensure_idle()?;
+    // stdout is XML only; no scheduler contact, file creation or startup.
+    println!("{definition}");
+    Ok(())
 }

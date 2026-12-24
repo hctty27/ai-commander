@@ -35,11 +35,7 @@ function Native([string]$Executable,[string[]]$Arguments) {
 }
 try {
     $help = Native $agentPath @('--help')
-    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 foreground device mode') -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote')) 'native Windows help is truthful'
-    foreach ($command in @('service')) {
-        $result = Native $agentPath @($command)
-        Assert ($result.Code -ne 0 -and $result.Text.Contains('This subcommand is not implemented on Windows yet')) "native Windows $command explicitly unsupported"
-    }
+    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 foreground device mode') -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote') -and $help.Text.Contains('print Windows interactive task XML only')) 'native Windows help is truthful'
     if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
         $wsl = Native 'wsl.exe' @('--list','--quiet')
         Write-Output "OBSERVATION WSL list exited $($wsl.Code); no WSL install/configuration or real relay started"

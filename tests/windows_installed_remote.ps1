@@ -35,11 +35,7 @@ function Native([string]$Executable,[string[]]$Arguments) {
 }
 try {
     $help = Native $agentPath @('--help')
-    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 foreground device mode') -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote')) 'native Windows help is truthful'
-    foreach ($command in @('service')) {
-        $result = Native $agentPath @($command)
-        Assert ($result.Code -ne 0 -and $result.Text.Contains('This subcommand is not implemented on Windows yet')) "native Windows $command explicitly unsupported"
-    }
+    Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 foreground device mode') -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote') -and $help.Text.Contains('print Windows interactive task XML only')) 'native Windows help is truthful'
     if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
         $wsl = Native 'wsl.exe' @('--list','--quiet')
         Write-Output "OBSERVATION WSL list exited $($wsl.Code); no WSL install/configuration or real relay started"
@@ -95,7 +91,7 @@ $expectedSid = '__SID__'
 $digest = '__DIGEST__'
 $source = Join-Path $base 'agent.exe'
 $allowed = Join-Path $base 'Allowed'
-$prefix = Join-Path $base 'Installed'
+$prefix = Join-Path $base 'Installed & space'
 $binary = Join-Path $prefix 'agent.exe'
 $config = Join-Path $prefix 'launch.json'
 $state = Join-Path $prefix 'state'
@@ -153,12 +149,62 @@ try {
     Require-Private $config 0x13019f
     Require-Private $state 0x1f01ff
     $configDigest = Digest $config
+    $scheduler=New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    $folder=$scheduler.GetFolder('\')
+    $taskName='AIC-Published-XML-'+([IO.Path]::GetFileName($base).Split('-')[-1])
+    $beforeNames=@($folder.GetTasks(1) | ForEach-Object {$_.Name})
+    $percentPrefix=Join-Path $base 'Installed %AIC_SYNTHETIC%'
+    $percentInstall=Invoke-Agent $source @('install','--prefix',$percentPrefix,'--sha256',$digest,'--relay',$origin,'--root',$allowed,'--name','synthetic-windows-foreground')
+    Check ($percentInstall.Code -eq 0) 'verified literal percent fixture installed'
+    try {
+        $percent=Invoke-Agent $source @('service','--prefix',$percentPrefix)
+        Verify-Result $percent $false 'must not contain percent signs' 'Task Scheduler environment expansion path refused'
+    } finally {
+        Remove-Item -LiteralPath $percentPrefix -Recurse -Force
+    }
+    $bad=Invoke-Agent $binary @('service','--allow-write')
+    Verify-Result $bad $false 'expected only optional --prefix ABS' 'print-only service refuses extra flags'
+    $r=Invoke-Agent $source @('service','--prefix',$prefix)
+    Check ($r.Code -eq 0) 'native service external invocation prints XML'
+    [xml]$taskXml=$r.Text
+    $ns=[Xml.XmlNamespaceManager]::new($taskXml.NameTable)
+    $ns.AddNamespace('t','http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $command=$taskXml.SelectSingleNode('//t:Command',$ns).InnerText
+    $arguments=$taskXml.SelectSingleNode('//t:Arguments',$ns).InnerText
+    $working=$taskXml.SelectSingleNode('//t:WorkingDirectory',$ns).InnerText
+    Check ($command -ceq ('\\?\'+$binary) -and $working -ceq ('\\?\'+$prefix) -and $arguments -ceq ('remote --prefix "'+$working+'"')) 'printed XML actual literal command/prefix with space and ampersand'
+    Check ($taskXml.SelectSingleNode('//t:UserId',$ns).InnerText -eq $expectedSid -and $taskXml.SelectSingleNode('//t:LogonType',$ns).InnerText -eq 'InteractiveToken' -and $taskXml.SelectSingleNode('//t:RunLevel',$ns).InnerText -eq 'LeastPrivilege') 'printed exact current owner passwordless interactive principal'
+    Check ($null -eq $taskXml.SelectSingleNode('//t:Password',$ns) -and $null -eq $taskXml.SelectSingleNode('//t:Triggers',$ns) -and $null -eq $taskXml.SelectSingleNode('//t:RestartOnFailure',$ns)) 'printed definition no password, automatic trigger or auto restart'
+    Check ((@($folder.GetTasks(1)|ForEach-Object {$_.Name}) -join '|') -ceq ($beforeNames -join '|')) 'print-only did not register task'
+    $own=Invoke-Agent $binary @('service')
+    Check ($own.Code -eq 0 -and $own.Text.Trim() -ceq $r.Text.Trim()) 'installed default prefix prints same exact XML'
+    # CI-only registration of the exact product XML, no Run() invocation:
+    # actual start was unproved on this runner with InteractiveToken.
+    $ownedTask=$null
+    try {
+        $ownedTask=$folder.RegisterTask($taskName,$r.Text,2,$expectedSid,$null,3,$null)
+        Check ($ownedTask.Name -ceq $taskName) 'native Scheduler accepted exact printed XML'
+        $def=$ownedTask.Definition
+        Check ($def.Principal.LogonType -eq 3 -and $def.Principal.RunLevel -eq 0 -and $def.Actions.Count -eq 1 -and $def.Actions.Item(1).Path -ceq $command -and $def.Actions.Item(1).Arguments -ceq $arguments -and $def.Actions.Item(1).WorkingDirectory -ceq $working) 'registered actual exact action/principal, no credential'
+        $sd=[Security.AccessControl.RawSecurityDescriptor]::new($ownedTask.GetSecurityDescriptor(4))
+        $allowedSids=@($sd.DiscretionaryAcl|ForEach-Object {$_.SecurityIdentifier.Value}|Sort-Object -Unique)
+        Check ($allowedSids.Count -eq 2 -and $allowedSids -contains $expectedSid -and $allowedSids -contains 'S-1-5-18') 'registered exact user plus SYSTEM task DACL'
+        Check ($ownedTask.State -eq 3 -and $def.Triggers.Count -eq 0 -and $def.Settings.RestartCount -eq 0) 'native task remains Ready without launch'
+    } finally {
+        if($ownedTask){$folder.DeleteTask($taskName,0)}
+    }
+    Check (-not (@($folder.GetTasks(1)|ForEach-Object {$_.Name}) -contains $taskName)) 'CI owner deleted exact synthetic task'
+    Check ((Digest $config) -eq $configDigest -and -not (Test-Path -LiteralPath $credential)) 'service printing and registration fixture preserved launch and credentials'
+
     $r = Invoke-Agent $source @('remote','--prefix',$prefix)
     Verify-Result $r $false 'actual installed executable' 'external same-byte executable cannot run installed remote'
     $r = Invoke-Agent $binary @('remote','--allow-write')
     Verify-Result $r $false 'expected only optional --prefix ABS' 'remote cannot override installed permissions'
     $journal = Join-Path $prefix '.upgrade.json'
     [IO.File]::WriteAllText($journal,'synthetic pending')
+    $bad = Invoke-Agent $binary @('service')
+    Verify-Result $bad $false 'interrupted upgrade' 'pending journal prevents task print'
     $r = Invoke-Agent $binary @('remote')
     Verify-Result $r $false 'interrupted upgrade' 'pending upgrade prevents remote startup'
     Remove-Item -LiteralPath $journal -Force
@@ -166,6 +212,8 @@ try {
     try {
         $text = [Text.Encoding]::UTF8.GetString($saved)
         [IO.File]::WriteAllText($config,$text.Replace($digest,('0' * 64)),[Text.UTF8Encoding]::new($false))
+        $bad = Invoke-Agent $binary @('service')
+        Verify-Result $bad $false 'checksum mismatch' 'changed receipt prevents task print'
         $r = Invoke-Agent $binary @('remote')
         Verify-Result $r $false 'checksum mismatch' 'wrong launch checksum prevents remote startup'
     } finally { [IO.File]::WriteAllBytes($config,$saved) }
@@ -202,6 +250,8 @@ try {
     $writable = $null -ne $writer
     if ($writer) { $writer.Dispose() }
     Check (-not $writable) 'active installed handle denies same-owner write open'
+    $bad = Invoke-Agent $source @('service','--prefix',$prefix)
+    Verify-Result $bad $false 'another process uses this device state' 'active device refuses stopped-only task print'
     $r = Invoke-Agent $source @('uninstall','--prefix',$prefix)
     Verify-Result $r $false 'another process uses this device state' 'live locked state rejects external uninstall'
     $r = Invoke-Agent $source @('upgrade','--prefix',$prefix,'--sha256',$digest)
@@ -274,7 +324,7 @@ exit 0
     if ($standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
     $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
     Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.read -eq 2 -and $counts.escape -eq 2 -and $counts.usage -eq 2 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0) 'loopback MOCK TLS wire counts: one pair, two ready/read/escape/history/shutdown, two revoke receipts, no errors'
-    Write-Output 'This was a synthetic mock-wire lifecycle, not the real Linux relay or real service registration.'
+    Write-Output 'This was a synthetic mock-wire lifecycle, not the real Linux relay or actual Scheduler task launch; task registration was synthetic only.'
 } catch {
     $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'
     Write-Output ("FAIL primary: " + $primaryFailure)
@@ -310,7 +360,17 @@ exit 0
                 $ownerBody = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
-foreach ($owned in @((Join-Path $base 'Installed\state'),(Join-Path $base 'Installed'))) {
+$name='AIC-Published-XML-'+([IO.Path]::GetFileName($base).Split('-')[-1])
+$svc=New-Object -ComObject 'Schedule.Service';$svc.Connect();$folder=$svc.GetFolder('\')
+$task=$null
+try{$task=$folder.GetTask($name)}catch{
+    if(('{0:X8}' -f ([uint32]([int64]$_.Exception.HResult -band 0xffffffffL))) -notin @('80070002','8004130F')){
+        $inner=$_.Exception.InnerException
+        if(-not $inner -or ('{0:X8}' -f ([uint32]([int64]$inner.HResult -band 0xffffffffL))) -notin @('80070002','8004130F')){throw}
+    }
+}
+if($task){$folder.DeleteTask($name,0)}
+foreach ($owned in @((Join-Path $base 'Installed & space\state'),(Join-Path $base 'Installed & space'),(Join-Path $base 'Installed %AIC_SYNTHETIC%'))) {
     if (Test-Path -LiteralPath $owned) { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
     if (Test-Path -LiteralPath $owned) { throw 'synthetic private state retained' }
 }
