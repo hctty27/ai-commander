@@ -122,9 +122,119 @@ fn jpeg_frame(bytes: &[u8]) -> Result<()> {
     }
 }
 
+// Validate every instruction of the ordinary bottom-up 8-bit BI_RLE8
+// BITMAPINFOHEADER layout before image-rs decodes the pixels. The decoder can
+// otherwise clamp overlong encoded runs, fill undefined palette entries, or
+// finish at the last EOL without consuming EOB/trailing bytes. The cursor
+// moves monotonically within the already bounded canvas. No allocation or
+// expansion to a second raster is needed for this preflight.
+fn bmp_rle8_frame(
+    bytes: &[u8],
+    offset: usize,
+    dib: &[u8],
+    w: u32,
+    h: u32,
+    image_size: u32,
+) -> Result<()> {
+    let dword = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let declared = dword(&dib[32..36]);
+    let colors = if declared == 0 { 256 } else { declared };
+    ensure!(
+        colors <= 256 && dword(&dib[36..40]) <= colors,
+        "invalid RLE8 BMP palette size"
+    );
+    let palette_end = 54 + colors as usize * 4;
+    ensure!(
+        offset == palette_end && offset <= bytes.len(),
+        "invalid RLE8 BMP palette or pixel offset"
+    );
+    let palette = &bytes[54..palette_end];
+    ensure!(
+        palette.chunks_exact(4).all(|entry| entry[3] == 0),
+        "invalid RLE8 BMP palette reserved byte"
+    );
+    ensure!(
+        image_size as usize == bytes.len() - offset && image_size > 0,
+        "invalid RLE8 BMP compressed image size"
+    );
+    // The locked decoder renders unspecified pixels as RGB black. This
+    // agrees with the zero-indexed omitted-pixel interpretation if palette
+    // entry zero is black; otherwise only a fully covered raster is accepted.
+    let zero_black = palette[..3] == [0, 0, 0];
+    let mut pos = offset;
+    let (mut x, mut y) = (0_u32, 0_u32);
+    let mut omitted = false;
+    loop {
+        let pair = bytes
+            .get(pos..pos + 2)
+            .context("missing or truncated RLE8 BMP end/instruction")?;
+        pos += 2;
+        let n = u32::from(pair[0]);
+        let op = u32::from(pair[1]);
+        if n == 0 && op == 1 {
+            ensure!(pos == bytes.len(), "RLE8 BMP trailing bytes after end");
+            omitted |= y < h && (y + 1 < h || x < w);
+            ensure!(
+                !omitted || zero_black,
+                "RLE8 BMP unspecified pixels require black palette index zero"
+            );
+            return Ok(());
+        }
+        ensure!(y < h, "RLE8 BMP rows exceed image bounds");
+        if n != 0 {
+            ensure!(
+                op < colors && n <= w - x,
+                "RLE8 BMP encoded run exceeds row or palette"
+            );
+            x += n;
+            continue;
+        }
+        match op {
+            0 => {
+                omitted |= x < w;
+                x = 0;
+                y += 1;
+            }
+            2 => {
+                let delta = bytes
+                    .get(pos..pos + 2)
+                    .context("truncated RLE8 BMP delta")?;
+                pos += 2;
+                let dx = u32::from(delta[0]);
+                let dy = u32::from(delta[1]);
+                ensure!(
+                    x + dx < w && y + dy < h,
+                    "RLE8 BMP delta exceeds image bounds"
+                );
+                omitted |= dx != 0 || dy != 0;
+                x += dx;
+                y += dy;
+            }
+            count => {
+                ensure!(count <= w - x, "RLE8 BMP absolute run exceeds row");
+                let count = count as usize;
+                let padded = count + (count & 1);
+                let run = bytes
+                    .get(pos..pos + padded)
+                    .context("truncated RLE8 BMP absolute run or padding")?;
+                ensure!(
+                    run[..count].iter().all(|&index| u32::from(index) < colors),
+                    "RLE8 BMP absolute run exceeds palette"
+                );
+                ensure!(
+                    count == padded || run[count] == 0,
+                    "invalid RLE8 BMP absolute padding"
+                );
+                pos += padded;
+                x += count as u32;
+            }
+        }
+    }
+}
+
 // BMP file headers include a declared byte length and pixel offset that the
-// underlying decoder does not enforce. Permit only fully framed uncompressed
-// raster layouts: the pixel array must occupy the exact remaining bytes.
+// underlying decoder does not enforce. Validate the existing uncompressed
+// layout or the narrowly framed ordinary BI_RLE8 stream above.
 fn bmp_frame(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.starts_with(b"BM"), "BMP signature mismatch");
     let header = bytes.get(..18).context("truncated BMP header")?;
@@ -168,6 +278,13 @@ fn bmp_frame(bytes: &[u8]) -> Result<()> {
         planes == 1 && matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32),
         "invalid BMP plane or pixel depth"
     );
+    if compression == 1 {
+        ensure!(
+            dib_size == 40 && bpp == 8 && i32::from_le_bytes(dib[8..12].try_into().unwrap()) > 0,
+            "unsupported RLE8 BMP header, depth or top-down layout"
+        );
+        return bmp_rle8_frame(bytes, offset, dib, w, h, image_size);
+    }
     ensure!(compression == 0, "compressed or bitfield BMP not supported");
     ensure!(
         offset >= 14 + dib_size && offset <= bytes.len(),
@@ -680,4 +797,91 @@ pub(crate) fn validate(format: &str, bytes: &[u8]) -> Result<()> {
         "image dimensions changed during decode"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod rle8_tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::Value;
+
+    #[test]
+    fn bmp_rle8_exact_rgb_oracle() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../tests/bmp_rle8_fixture.json")).unwrap();
+        for (name, fixture) in manifest.as_object().unwrap() {
+            let bytes = STANDARD.decode(fixture["data"].as_str().unwrap()).unwrap();
+            let expected = STANDARD.decode(fixture["rgb"].as_str().unwrap()).unwrap();
+            validate("bmp", &bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut reader = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Bmp);
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_DIM);
+            limits.max_image_height = Some(MAX_DIM);
+            limits.max_alloc = Some(MAX_ALLOC as u64);
+            reader.limits(limits);
+            let pixels = reader.decode().unwrap().to_rgb8();
+            assert_eq!(
+                (pixels.width(), pixels.height()),
+                (
+                    fixture["w"].as_u64().unwrap() as u32,
+                    fixture["h"].as_u64().unwrap() as u32
+                ),
+                "{name}"
+            );
+            assert_eq!(pixels.into_raw(), expected, "{name}");
+            println!("PASS locked image decoder exact RLE8 RGB {name}");
+        }
+    }
+
+    #[test]
+    fn bmp_rle8_worker_bounds_decode_all_pixels() {
+        // Two colors, standard tightly framed 40-byte DIB; decode pixels at
+        // both the exact axis and total-pixel bounds without relaxing either.
+        for (w, h) in [(MAX_DIM, 1_u32), (2000, 1000)] {
+            let mut row = Vec::new();
+            for _ in 0..w / 255 {
+                row.extend([255, 1]);
+            }
+            if w % 255 != 0 {
+                row.extend([(w % 255) as u8, 1]);
+            }
+            row.extend([0, 0]);
+            let stream = row.repeat(h as usize);
+            let offset = 62_u32;
+            let size = stream.len() as u32 + 2;
+            let mut bmp = b"BM".to_vec();
+            bmp.extend((offset + size).to_le_bytes());
+            bmp.extend([0; 4]);
+            bmp.extend(offset.to_le_bytes());
+            bmp.extend(40_u32.to_le_bytes());
+            bmp.extend(w.to_le_bytes());
+            bmp.extend(h.to_le_bytes());
+            bmp.extend(1_u16.to_le_bytes());
+            bmp.extend(8_u16.to_le_bytes());
+            bmp.extend(1_u32.to_le_bytes());
+            bmp.extend(size.to_le_bytes());
+            bmp.extend([0; 8]);
+            bmp.extend(2_u32.to_le_bytes());
+            bmp.extend(0_u32.to_le_bytes());
+            bmp.extend([0, 0, 0, 0, 0, 0, 255, 0]);
+            bmp.extend(stream);
+            bmp.extend([0, 1]);
+            validate("bmp", &bmp).unwrap();
+            let mut reader = ImageReader::with_format(Cursor::new(&bmp), ImageFormat::Bmp);
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_DIM);
+            limits.max_image_height = Some(MAX_DIM);
+            limits.max_alloc = Some(MAX_ALLOC as u64);
+            reader.limits(limits);
+            let pixels = reader.decode().unwrap().to_rgb8();
+            assert_eq!((pixels.width(), pixels.height()), (w, h));
+            assert!(
+                pixels
+                    .as_raw()
+                    .chunks_exact(3)
+                    .all(|rgb| rgb == [255, 0, 0])
+            );
+            println!("PASS locked image decoder exact RLE8 bound pixels {w}x{h}");
+        }
+    }
 }
