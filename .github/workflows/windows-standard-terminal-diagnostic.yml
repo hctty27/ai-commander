@@ -1,7 +1,7 @@
-name: Native standard account PowerShell diagnostic
+name: Native standard account PowerShell controlled variables
 on:
   push:
-    branches: ['test/windows-standard-terminal-diagnostic-20261224']
+    branches: ['test/windows-standard-terminal-controls-20261224']
 permissions:
   contents: read
 jobs:

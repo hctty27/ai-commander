@@ -41,7 +41,7 @@ Add-Content -LiteralPath $report -Value 'PASS actual disposable standard-account
 $env:AIC_NATIVE_PROBE_ROOT=Join-Path $base 'Allowed'
 $old=$ErrorActionPreference;$ErrorActionPreference='Continue'
 try {
-    & (Join-Path $base 'probe.exe') --ignored --exact process::windows::standard_user_diagnostic::actual_standard_user_terminal_diagnostic --nocapture 2>&1 | ForEach-Object {Add-Content -LiteralPath $report -Value $_.ToString()}
+    & (Join-Path $base 'probe.exe') --ignored --exact process::windows::standard_user_diagnostic::actual_standard_user_terminal_controls --nocapture 2>&1 | ForEach-Object {Add-Content -LiteralPath $report -Value $_.ToString()}
     $code=$LASTEXITCODE
 } finally {$ErrorActionPreference=$old}
 exit $code
@@ -55,7 +55,7 @@ exit $code
     $report=Join-Path $base 'report.txt'
     if(Test-Path -LiteralPath $report){Get-Content -LiteralPath $report}
     if($std.ExitCode -ne 0){throw "native diagnostic executable exited $($std.ExitCode)"}
-    if(-not (Select-String -LiteralPath $report -SimpleMatch 'PASS completed exact synthetic diagnostic matrix and owned cleanup')){throw 'actual diagnostic matrix missing'}
+    if(-not (Select-String -LiteralPath $report -SimpleMatch 'PASS completed exact controlled standard-account diagnostic matrix')){throw 'actual diagnostic matrix missing'}
 } finally {
     if($std -and -not $std.HasExited){$std.Kill();$std.WaitForExit()}
     if($sid){

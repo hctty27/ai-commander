@@ -789,4 +789,92 @@ mod standard_user_diagnostic {
         }
         println!("PASS completed exact synthetic diagnostic matrix and owned cleanup");
     }
+    fn controlled_direct(root:&Path, cmd:&str, tag:&str, marker:&str, noninteractive:bool, eof:bool, module_path:bool, cache:bool, home_pair:bool) {
+        let (win,sys)=security::trusted_system().unwrap();
+        let exe=sys.join("WindowsPowerShell/v1.0/powershell.exe");
+        let env=environment(root,&win,&sys,&exe).unwrap();
+        let mut c=Command::new(&exe);
+        c.arg("-NoProfile");
+        if noninteractive {c.arg("-NonInteractive");}
+        c.args(["-Command",cmd]).creation_flags(CREATE_NO_WINDOW)
+            .current_dir(root).env_clear().stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        for e in env.split(|u| *u==0).filter(|s| !s.is_empty()) {
+            let entry=String::from_utf16(e).unwrap();
+            let (key,value)=entry.split_once('=').unwrap();
+            c.env(key,value);
+        }
+        if module_path {
+            let trusted=exe.parent().unwrap().join("Modules");
+            assert!(trusted.is_dir());
+            c.env("PSModulePath",trusted);
+        }
+        if cache {
+            let ordinary=root.to_str().unwrap().strip_prefix(r"\\?\").unwrap_or(root.to_str().unwrap());
+            let cache_dir=Path::new(ordinary).join("analysis-cache");
+            std::fs::create_dir_all(&cache_dir).unwrap();
+            c.env("PSModuleAnalysisCachePath",cache_dir.join(tag));
+        }
+        if home_pair {
+            // Keep home synthetic; derive only its DOS drive and path.
+            let canonical_home=root.to_str().unwrap();
+            let dos_home=canonical_home.strip_prefix(r"\\?\").unwrap_or(canonical_home);
+            assert_eq!(dos_home.as_bytes()[1],b':');
+            c.env("HOMEDRIVE",&dos_home[..2]).env("HOMEPATH",&dos_home[2..]);
+        }
+        let began=Instant::now();
+        let mut child=match c.spawn(){
+            Ok(x)=>x,Err(e)=>{println!("OBS controlled {tag}: spawn_error={:?}",e.raw_os_error());return;}
+        };
+        if eof {drop(child.stdin.take());}
+        let (tx,rx)=mpsc::channel();
+        fn collect(mut r:impl Read+Send+'static, tx:mpsc::Sender<(usize,bool,Vec<u8>)>, stream:usize){
+            thread::spawn(move || {let mut data=Vec::new();let eof=r.read_to_end(&mut data).is_ok();let _=tx.send((stream,eof,data));});
+        }
+        collect(child.stdout.take().unwrap(),tx.clone(),0);
+        collect(child.stderr.take().unwrap(),tx,1);
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let status=loop {
+            if let Some(s)=child.try_wait().unwrap(){break Some(s);}
+            if Instant::now()>=deadline{break None;}
+            thread::sleep(Duration::from_millis(25));
+        };
+        if status.is_none(){child.kill().unwrap();child.wait().unwrap();}
+        drop(child.stdin.take());
+        let mut result=[(false,0,false),(false,0,false)];
+        for _ in 0..2 {
+            if let Ok((stream,eof,data))=rx.recv_timeout(Duration::from_secs(1)){
+                result[stream]=(eof,data.len(),String::from_utf8_lossy(&data).contains(marker));
+            }
+        }
+        println!("OBS controlled {tag}: exit={:?} timed_out={} stdout={:?} stderr={:?} elapsed_ms={}",status.and_then(|x|x.code()),status.is_none(),result[0],result[1],began.elapsed().as_millis());
+    }
+
+    #[test]
+    #[ignore]
+    fn actual_standard_user_terminal_controls(){
+        let dos=PathBuf::from(std::env::var_os("AIC_NATIVE_PROBE_ROOT").unwrap());
+        let root=dos.canonicalize().unwrap();
+        assert_eq!(identity(&dos.join("fixture.txt")),identity(&root.join("fixture.txt")));
+        println!("PASS exact ordinary/extended synthetic file identity");
+        // All commands fixed, no user/host environment inheritance. Change
+        // only the named factor; run repeat baseline after all controls.
+        let pipeline="Write-Output 'AIC_CONFIG_SHELL_OK'";
+        let marker="AIC_CONFIG_SHELL_OK";
+        for (tag,noninteractive,eof,module_path,cache,home_pair) in [
+            ("baseline-first",false,false,false,false,false),
+            ("noninteractive",true,false,false,false,false),
+            ("stdin-eof",false,true,false,false,false),
+            ("noninteractive-eof",true,true,false,false,false),
+            ("trusted-system-modules",false,false,true,false,false),
+            ("synthetic-analysis-cache",false,false,false,true,false),
+            ("module-and-cache",false,false,true,true,false),
+            ("synthetic-home-pair",false,false,false,false,true),
+            ("baseline-repeat",false,false,false,false,false),
+        ] {
+            controlled_direct(&root,pipeline,tag,marker,noninteractive,eof,module_path,cache,home_pair);
+        }
+        controlled_direct(&root,"[Console]::WriteLine('AIC_NATIVE_CONSOLE_OK')","console-control","AIC_NATIVE_CONSOLE_OK",false,false,false,false,false);
+        println!("PASS completed exact controlled standard-account diagnostic matrix");
+    }
 }
