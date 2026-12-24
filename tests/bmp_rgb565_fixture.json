@@ -1,0 +1,44 @@
+{
+  "odd-bottom-up.bmp": {
+    "data": "Qk1SAAAAAAAAAEIAAAAoAAAAAwAAAAIAAAABABAAAwAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAOAHAAAfAAAA//8AABCEpVoA+OAHHwClWg==",
+    "w": 3,
+    "h": 2,
+    "rgb": "/wAAAP8AAAD/////AAAAhIKE"
+  },
+  "odd-top-down.bmp": {
+    "data": "Qk1SAAAAAAAAAEIAAAAoAAAAAwAAAP7///8BABAAAwAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAOAHAAAfAAAAAPjgBx8ApVr//wAAEISlWg==",
+    "w": 3,
+    "h": 2,
+    "rgb": "/wAAAP8AAAD/////AAAAhIKE"
+  },
+  "even-bottom-up.bmp": {
+    "data": "Qk1KAAAAAAAAAEIAAAAoAAAAAgAAAAIAAAABABAAAwAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAOAHAAAfAAAA4Af//x8AAPg=",
+    "w": 2,
+    "h": 2,
+    "rgb": "AAD//wAAAP8A////"
+  },
+  "even-top-down.bmp": {
+    "data": "Qk1KAAAAAAAAAEIAAAAoAAAAAgAAAP7///8BABAAAwAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAOAHAAAfAAAA4Af//x8AAPg=",
+    "w": 2,
+    "h": 2,
+    "rgb": "AP8A////AAD//wAA"
+  },
+  "zero-image-size.bmp": {
+    "data": "Qk1SAAAAAAAAAEIAAAAoAAAAAwAAAAIAAAABABAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAOAHAAAfAAAAEREiIjMzpVo0Es2r8N6lWg==",
+    "w": 3,
+    "h": 2,
+    "rgb": "EEWlrXlr3t+EECCMIUUQMWWc"
+  },
+  "one-pixel-pad.bmp": {
+    "data": "Qk1GAAAAAAAAAEIAAAAoAAAAAQAAAAEAAAABABAAAwAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAOAHAAAfAAAAq1qlWg==",
+    "w": 1,
+    "h": 1,
+    "rgb": "WlVa"
+  },
+  "rounding-levels.bmp": {
+    "data": "Qk1SAAAAAAAAAEIAAAAoAAAABAAAAAIAAAABABAAAwAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAPgAAOAHAAAfAAAAAEAAAggA73sAGGABAwD+7w==",
+    "w": 4,
+    "h": 2,
+    "rgb": "GQAAAC0AAAAZ7//3QgAAAEEAAABCe317"
+  }
+}

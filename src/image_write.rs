@@ -344,9 +344,60 @@ fn bmp_rle4_frame(
     }
 }
 
+// The only newly enabled bitfields layout is ordinary 16-bit RGB565,
+// with the three standard, contiguous, nonoverlapping masks following a
+// 40-byte BITMAPINFOHEADER. Their union covers every bit of each u16, so
+// all packed words are defined; the existing full decoder checks the
+// complete raster. Explicit exact framing excludes palettes, alpha masks,
+// arbitrary gaps, unsupported header variants and trailing bytes.
+fn bmp_rgb565_frame(
+    bytes: &[u8],
+    offset: usize,
+    dib: &[u8],
+    w: u32,
+    h: u32,
+    image_size: u32,
+) -> Result<()> {
+    let dword = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    ensure!(
+        offset == 66 && offset <= bytes.len(),
+        "invalid RGB565 BMP mask or pixel offset"
+    );
+    ensure!(
+        dword(&dib[32..36]) == 0 && dword(&dib[36..40]) == 0,
+        "RGB565 BMP optional color table not supported"
+    );
+    let masks = bytes.get(54..66).context("truncated RGB565 BMP masks")?;
+    ensure!(
+        dword(&masks[0..4]) == 0xf800
+            && dword(&masks[4..8]) == 0x07e0
+            && dword(&masks[8..12]) == 0x001f,
+        "unsupported RGB565 BMP masks"
+    );
+    // Both bottom-up and top-down bitfields are uncompressed, fixed-width
+    // rows. Exactly the required DWORD alignment bytes are part of each
+    // row, not additional pixels. No overflow or extra raster bytes.
+    let row_bytes = u64::from(w)
+        .checked_mul(2)
+        .context("RGB565 BMP row overflow")?;
+    let stride = row_bytes
+        .checked_add(3)
+        .context("RGB565 BMP stride overflow")?
+        & !3;
+    let payload = stride
+        .checked_mul(u64::from(h))
+        .context("RGB565 BMP raster size overflow")?;
+    ensure!(
+        payload == (bytes.len() - offset) as u64
+            && (image_size == 0 || u64::from(image_size) == payload),
+        "invalid RGB565 BMP pixel payload or trailing bytes"
+    );
+    Ok(())
+}
+
 // BMP file headers include a declared byte length and pixel offset that the
 // underlying decoder does not enforce. Validate the existing uncompressed
-// layout or the narrowly framed ordinary BI_RLE8/BI_RLE4 streams above.
+// layout or the narrowly framed ordinary BI_RLE8/BI_RLE4 and RGB565 layouts above.
 fn bmp_frame(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.starts_with(b"BM"), "BMP signature mismatch");
     let header = bytes.get(..18).context("truncated BMP header")?;
@@ -403,6 +454,13 @@ fn bmp_frame(bytes: &[u8]) -> Result<()> {
             "unsupported RLE4 BMP header, depth or top-down layout"
         );
         return bmp_rle4_frame(bytes, offset, dib, w, h, image_size);
+    }
+    if compression == 3 {
+        ensure!(
+            dib_size == 40 && bpp == 16,
+            "unsupported RGB565 BMP header or depth"
+        );
+        return bmp_rgb565_frame(bytes, offset, dib, w, h, image_size);
     }
     ensure!(compression == 0, "compressed or bitfield BMP not supported");
     ensure!(
@@ -1088,6 +1146,119 @@ mod rle4_tests {
                     .all(|rgb| rgb == [255, 0, 0])
             );
             println!("PASS locked image decoder exact RLE4 bound pixels {w}x{h}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rgb565_tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ColorType, RgbImage};
+    use serde_json::Value;
+
+    fn decoded(bytes: &[u8]) -> RgbImage {
+        validate("bmp", bytes).unwrap();
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Bmp);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_DIM);
+        limits.max_image_height = Some(MAX_DIM);
+        limits.max_alloc = Some(MAX_ALLOC as u64);
+        reader.limits(limits);
+        let decoded = reader.decode().unwrap();
+        assert_eq!(decoded.color(), ColorType::Rgb8);
+        decoded.to_rgb8()
+    }
+
+    #[test]
+    fn bmp_rgb565_exact_fixture_pixels() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../tests/bmp_rgb565_fixture.json")).unwrap();
+        for (name, value) in manifest.as_object().unwrap() {
+            let bytes = STANDARD.decode(value["data"].as_str().unwrap()).unwrap();
+            let expected = STANDARD.decode(value["rgb"].as_str().unwrap()).unwrap();
+            let pixels = decoded(&bytes);
+            assert_eq!(
+                (pixels.width(), pixels.height()),
+                (
+                    value["w"].as_u64().unwrap() as u32,
+                    value["h"].as_u64().unwrap() as u32
+                ),
+                "{name}"
+            );
+            assert_eq!(pixels.into_raw(), expected, "{name}");
+            println!("PASS locked decoder exact RGB565 fixture {name}");
+        }
+    }
+
+    // Independently generate packed pixels from displayed coordinates rather
+    // than transcribing the decoder's lookup tables or re-reading its output.
+    fn generated(w: u32, h: u32, top_down: bool, word: impl Fn(u32, u32) -> u16) -> Vec<u8> {
+        let stride = (w * 2 + 3) & !3;
+        let payload = stride * h;
+        let mut bytes = b"BM".to_vec();
+        bytes.extend((66 + payload).to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend(66_u32.to_le_bytes());
+        bytes.extend(40_u32.to_le_bytes());
+        bytes.extend(w.to_le_bytes());
+        let signed_height = if top_down {
+            -i32::try_from(h).unwrap()
+        } else {
+            i32::try_from(h).unwrap()
+        };
+        bytes.extend(signed_height.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(16_u16.to_le_bytes());
+        bytes.extend(3_u32.to_le_bytes());
+        bytes.extend(payload.to_le_bytes());
+        bytes.extend([0; 16]);
+        for mask in [0xf800_u32, 0x07e0, 0x001f] {
+            bytes.extend(mask.to_le_bytes());
+        }
+        for y in 0..h {
+            let row = if top_down { y } else { h - 1 - y };
+            for x in 0..w {
+                bytes.extend(word(x, row).to_le_bytes());
+            }
+            bytes.extend(&[0xa5, 0x5a][..(stride - w * 2) as usize]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn bmp_rgb565_all_packed_words_both_orientations() {
+        // A mathematically normalized nearest intensity oracle; Pillow's
+        // floor conversion differs by at most one 8-bit channel value.
+        let scale = |n: u32, max: u32| ((n * 255 + max / 2) / max) as u8;
+        for top_down in [false, true] {
+            let bytes = generated(256, 256, top_down, |x, y| (y * 256 + x) as u16);
+            let pixels = decoded(&bytes);
+            assert_eq!(pixels.dimensions(), (256, 256));
+            for (word, pixel) in pixels.pixels().enumerate() {
+                let n = word as u32;
+                assert_eq!(
+                    pixel.0,
+                    [
+                        scale((n >> 11) & 31, 31),
+                        scale((n >> 5) & 63, 63),
+                        scale(n & 31, 31)
+                    ],
+                    "packed word {word:04x}, top_down {top_down}"
+                );
+            }
+            println!("PASS locked decoder all 65536 RGB565 words top_down={top_down}");
+        }
+    }
+
+    #[test]
+    fn bmp_rgb565_exact_axis_and_near_byte_limit() {
+        for (w, h) in [(MAX_DIM, 1_u32), (349, 999)] {
+            let bytes = generated(w, h, false, |_, _| 0xf800);
+            let pixels = decoded(&bytes);
+            assert_eq!(pixels.dimensions(), (w, h));
+            assert!(pixels.pixels().all(|p| p.0 == [255, 0, 0]));
+            println!("PASS locked decoder exact RGB565 bounds {w}x{h}");
         }
     }
 }
