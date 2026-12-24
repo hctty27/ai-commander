@@ -204,17 +204,37 @@ impl Executor {
         );
         Ok(bytes)
     }
-    fn replace(&self, path: &Path, content: &str) -> Result<()> {
-        self.replace_bytes(path, content.as_bytes())
-    }
-    fn replace_bytes(&self, path: &Path, content: &[u8]) -> Result<()> {
-        self.replace_bytes_with_permissions(path, content, None)
-    }
     fn replace_bytes_with_permissions(
         &self,
         path: &Path,
         content: &[u8],
         permissions: Option<cap_std::fs::Permissions>,
+    ) -> Result<()> {
+        self.replace_bytes_inner(path, content, permissions, None)
+    }
+    #[cfg(unix)]
+    fn check_text_origin(&self, path: &Path, original: &cap_std::fs::Metadata) -> Result<()> {
+        use cap_std::fs::MetadataExt;
+        let current = self.dir.symlink_metadata(path)?;
+        ensure!(
+            current.is_file()
+                && !current.file_type().is_symlink()
+                && current.dev() == original.dev()
+                && current.ino() == original.ino()
+                && current.uid() == original.uid()
+                && current.gid() == original.gid()
+                && current.mode() == original.mode(),
+            "text file identity or mode changed during replacement"
+        );
+        Ok(())
+    }
+    fn replace_bytes_inner(
+        &self,
+        path: &Path,
+        content: &[u8],
+        permissions: Option<cap_std::fs::Permissions>,
+        // Only ordinary text write_file uses this checked metadata path.
+        text_origin: Option<&cap_std::fs::Metadata>,
     ) -> Result<()> {
         ensure!(
             content.len() as u64 <= MAX_BYTES,
@@ -236,7 +256,30 @@ impl Executor {
         let mut f = self.dir.open_with(&tmp, &opts)?;
         let result = (|| -> Result<()> {
             f.write_all(content)?;
-            if let Some(permissions) = permissions {
+            #[cfg(unix)]
+            let mut text_mode_transferred = false;
+            if let Some(original) = text_origin {
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::{MetadataExt, PermissionsExt};
+                    let created = f.metadata()?;
+                    // Atomic replacement creates a new inode. Never copy group
+                    // or other permissions to a different owner/group. Keep the
+                    // private default if the ownership differs.
+                    if created.uid() == original.uid()
+                        && created.gid() == original.gid()
+                        && created.mode() & 0o777 != original.mode() & 0o777
+                    {
+                        self.check_text_origin(path, original)?;
+                        f.set_permissions(cap_std::fs::Permissions::from_mode(
+                            original.mode() & 0o777,
+                        ))?;
+                        text_mode_transferred = true;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = original;
+            } else if let Some(permissions) = permissions {
                 #[cfg(unix)]
                 {
                     use cap_std::fs::PermissionsExt;
@@ -248,6 +291,14 @@ impl Executor {
                 f.set_permissions(permissions)?;
             }
             f.sync_all()?;
+            #[cfg(unix)]
+            if text_mode_transferred {
+                // Verify the same no-follow metadata again after sync, just
+                // before the existing capability-scoped atomic rename. This
+                // checks mode propagation without changing ordinary rename
+                // semantics or claiming a conditional/inode-CAS rename.
+                self.check_text_origin(path, text_origin.unwrap())?;
+            }
             drop(f);
             self.dir.rename(&tmp, &self.dir, path)?;
             Ok(())
@@ -409,32 +460,28 @@ impl Executor {
                     !documents::is_special(&ext),
                     "unsupported structured format for write_file; original left unchanged"
                 );
-                let text = match mode {
-                    "rewrite" => {
-                        if let Ok(m) = self.dir.symlink_metadata(&p) {
-                            ensure!(
-                                m.is_file() && !m.file_type().is_symlink(),
-                                "not a regular file"
-                            );
-                        }
-                        content.to_owned()
+                let original = match self.dir.symlink_metadata(&p) {
+                    Ok(m) => {
+                        ensure!(
+                            m.is_file() && !m.file_type().is_symlink(),
+                            "not a regular file"
+                        );
+                        Some(m)
                     }
-                    "append" => match self.dir.symlink_metadata(&p) {
-                        Ok(m) => {
-                            ensure!(
-                                m.is_file() && !m.file_type().is_symlink(),
-                                "not a regular file"
-                            );
-                            let mut text = self.raw_text(path)?;
-                            text.push_str(content);
-                            text
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => content.to_owned(),
-                        Err(e) => return Err(e.into()),
-                    },
-                    _ => bail!("invalid write mode"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    // Do not propagate unverified metadata. For rewrite, retain
+                    // the old private-default path if the stat itself fails.
+                    Err(_) if mode == "rewrite" => None,
+                    Err(e) => return Err(e.into()),
                 };
-                self.replace(&p, &text)?;
+                let text = if mode == "append" && original.is_some() {
+                    let mut text = self.raw_text(path)?;
+                    text.push_str(content);
+                    text
+                } else {
+                    content.to_owned()
+                };
+                self.replace_bytes_inner(&p, text.as_bytes(), None, original.as_ref())?;
                 Ok(format!("Successfully wrote to {path}"))
             }
             "create_directory" => {
@@ -816,4 +863,89 @@ mod tests {
         drop(ex);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn text_write_mode_retention_and_raced_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("aic-text-modes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&base).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(base);
+        let root = cleanup.0.join("allowed");
+        std::fs::create_dir(&root).unwrap();
+        let ex = Executor::new(&root).unwrap().with_write(true);
+        let mode = |name: &str| std::fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o7777;
+        for (name, write_mode, source_mode, expected) in [
+            ("rewrite.txt", "rewrite", 0o640, "new"),
+            ("append.txt", "append", 0o640, "oldnew"),
+            ("special.txt", "rewrite", 0o4640, "new"),
+            ("readonly.txt", "rewrite", 0o440, "new"),
+        ] {
+            let p = root.join(name);
+            std::fs::write(&p, "old").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(source_mode)).unwrap();
+            let r = ex.invoke(
+                "write_file",
+                &json!({"path":name,"mode":write_mode,"content":"new"}),
+            );
+            assert_ne!(r["isError"], true, "{r}");
+            assert_eq!(std::fs::read_to_string(p).unwrap(), expected);
+            assert_eq!(mode(name), source_mode & 0o777);
+        }
+        let r = ex.invoke("write_file", &json!({"path":"new.txt","mode":"rewrite","content":"new"}));
+        assert_ne!(r["isError"], true, "{r}");
+        assert_eq!(mode("new.txt"), 0o600);
+
+        // The existing atomic replacement policy changes only the authorized
+        // directory entry, never another name of the old inode.
+        let outside = cleanup.0.join("outside.txt");
+        std::fs::write(&outside, "sentinel").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::hard_link(&outside, root.join("hard.txt")).unwrap();
+        let r = ex.invoke("write_file", &json!({"path":"hard.txt","mode":"append","content":"new"}));
+        assert_ne!(r["isError"], true, "{r}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
+        assert_eq!(std::fs::read_to_string(root.join("hard.txt")).unwrap(), "sentinelnew");
+        assert_eq!(mode("hard.txt"), 0o640);
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+        let r = ex.invoke("write_file", &json!({"path":"link.txt","mode":"rewrite","content":"bad"}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
+
+        // A stale metadata snapshot must not transfer permissions to another
+        // pathname occupant or a concurrently chmod-ed file.
+        let race = root.join("race.txt");
+        std::fs::write(&race, "old").unwrap();
+        std::fs::set_permissions(&race, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let stale = ex.dir.symlink_metadata("race.txt").unwrap();
+        std::fs::rename(&race, root.join("previous.txt")).unwrap();
+        std::fs::write(&race, "replacement").unwrap();
+        std::fs::set_permissions(&race, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            ex.replace_bytes_inner(Path::new("race.txt"), b"bad", None, Some(&stale))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&race).unwrap(), "replacement");
+        assert_eq!(mode("race.txt"), 0o600);
+        let prior = root.join("previous.txt");
+        let stale = ex.dir.symlink_metadata("previous.txt").unwrap();
+        std::fs::set_permissions(&prior, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            ex.replace_bytes_inner(Path::new("previous.txt"), b"bad", None, Some(&stale))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&prior).unwrap(), "old");
+        assert_eq!(mode("previous.txt"), 0o600);
+        assert!(
+            std::fs::read_dir(&root)
+                .unwrap()
+                .all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with(".ai-commander-"))
+        );
+    }
+
 }
