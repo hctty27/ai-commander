@@ -7,6 +7,7 @@ import json
 import math
 import os
 import pathlib
+import resource
 import platform
 import re
 import secrets
@@ -54,13 +55,13 @@ def env_for(home):
 
 class Pipe:
     """Nonblocking line reads with an overall deadline; never silently retry a call."""
-    def __init__(self,argv,home,env):
+    def __init__(self,argv,home,env,merge_stderr=False):
         self.buffer=b""
         self.log_path=home/"stderr.log"
         self.log=open(self.log_path,"wb")
         self.redactions=[v for k,v in env.items() if k=="AIC_TEST_OWNER_TOKEN"]
         self.p=subprocess.Popen([str(x) for x in argv],stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,stderr=self.log,env=env,cwd=home,
+            stdout=subprocess.PIPE,stderr=subprocess.STDOUT if merge_stderr else self.log,env=env,cwd=home,
             bufsize=0,start_new_session=True)
     @property
     def pid(self): return self.p.pid
@@ -344,6 +345,32 @@ def metadata():
         "rounds":3,"search_latency_samples_per_launch":SEARCH_COUNT,"search_capacity_probes":SEARCH_CAPACITY_PROBES,"cache":"warm filesystem; no networking other than isolated loopback",
         "polling_ms":3,"deferred_polling_ms":10}
 
+def startup_matrix(args,base):
+    """Exact same benchmark Pipe on benchmark-compiled and verified CI binary."""
+    print("STARTUP MATRIX stack",resource.getrlimit(resource.RLIMIT_STACK),flush=True)
+    rows=[]
+    for mode,binary in (("benchmark",args.bin_dir/"server"),("known-ci",args.known_server)):
+        digest=subprocess.check_output(["sha256sum",str(binary)],text=True).split()[0]
+        for merged in (False,True):
+            for persistent in (False,True):
+                home=base/f"matrix-{mode}-{merged}-{persistent}"
+                env=env_for(home)
+                env["AIC_TEST_OWNER_TOKEN"]=secrets.token_urlsafe(32)
+                argv=[binary,"127.0.0.1:0"]+([home/"relay.db"] if persistent else [])
+                pipe=Pipe(argv,home,env,merge_stderr=merged)
+                try:
+                    pipe.find(r"(127\.0\.0\.1:\d+)",timeout=10)
+                    detail="ready"
+                except RuntimeError as e:
+                    detail=str(e)
+                finally:
+                    pipe.close()
+                row={"binary":mode,"sha256":digest,"merged_stderr":merged,
+                     "persistent":persistent,"result":detail}
+                rows.append(row)
+                print("STARTUP MATRIX "+json.dumps(row),flush=True)
+    (args.output/"startup-matrix.json").write_text(json.dumps(rows,indent=2)+"\n")
+
 def profile_runtime(args,base,fixture):
     """Diagnostic-only syscall aggregates, never mix with latency benchmarks."""
     require(args.compare_bin_dir is not None,"profile needs before/after binaries")
@@ -359,6 +386,8 @@ def profile_runtime(args,base,fixture):
                 t.close()
             require(trace.exists(),"missing syscall aggregate")
             print(f"PROFILE {mode} {work} calls={count}\n{trace.read_text()}",flush=True)
+    if args.known_server:
+        startup_matrix(args,base)
     # Reproduce only the failed isolated startup under the same UID/namespace.
     for variant,extra in (("exact",{}),("larger-worker-stack",{"RUST_MIN_STACK":"8388608"})):
         home=base/f"diagnostic-{variant}"
@@ -390,12 +419,14 @@ def main():
     ap.add_argument("--output",required=True,type=pathlib.Path)
     ap.add_argument("--group",choices=("direct","transport","all","profile"),default="all")
     ap.add_argument("--compare-bin-dir",type=pathlib.Path)
+    ap.add_argument("--known-server",type=pathlib.Path)
     args=ap.parse_args()
     os.umask(0o077)
     modes={"direct":MODES[:2],"transport":MODES[2:],"all":MODES,"profile":()}[args.group]
     if args.compare_bin_dir and args.group=="direct":
         modes=("rust_before",*modes)
     if args.compare_bin_dir: args.compare_bin_dir=args.compare_bin_dir.resolve()
+    if args.known_server: args.known_server=args.known_server.resolve()
     require(os.geteuid()!=0,"benchmark must execute as unprivileged user")
     links=subprocess.check_output(["ip","-o","link","show"],text=True).splitlines()
     require(len(links)==1 and re.match(r"^\d+: lo:",links[0]) is not None,

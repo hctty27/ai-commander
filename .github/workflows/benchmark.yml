@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   synthetic:
     runs-on: ubuntu-24.04
@@ -72,6 +73,18 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
           rg --version
+      - uses: actions/download-artifact@v4
+        if: startsWith(github.ref_name, 'perf/device-runtime-paths-')
+        with:
+          name: server-linux-x86_64-musl-preview
+          run-id: 51516857867
+          github-token: ${{ github.token }}
+          path: isolated-prior-static
+      - name: Verify the prior static relay artifact solely for startup diagnostics
+        if: startsWith(github.ref_name, 'perf/device-runtime-paths-')
+        run: |
+          (cd isolated-prior-static && sha256sum -c SERVER-SHA256SUMS)
+          chmod 0700 isolated-prior-static/server
       - name: Benchmark direct and local transport paths separately
         shell: bash
         run: |
@@ -80,11 +93,15 @@ jobs:
           failed=0
           bins="$PWD/target/x86_64-unknown-linux-musl/release"
           compare=""
+          known=""
           groups="direct transport"
           if [[ "$GITHUB_REF_NAME" == perf/device-runtime-* ]]; then
             bins="$RUNNER_TEMP/aic-after"
             compare="$RUNNER_TEMP/aic-before"
             groups="direct transport profile"
+          fi
+          if [[ "$GITHUB_REF_NAME" == perf/device-runtime-paths-* ]]; then
+            known="$PWD/isolated-prior-static/server"
           fi
           for group in $groups; do
           python="$(command -v python3)"
@@ -96,8 +113,8 @@ jobs:
               "$3" "$4/tests/performance_benchmark.py" \
               --upstream "$4/frozen-upstream" \
               --bin-dir "$7" \
-              --output "$5/$6" --group "$6" ${8:+--compare-bin-dir "$8"}
-          ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-perf" "$group" "$bins" "$compare" || failed=1
+              --output "$5/$6" --group "$6" ${8:+--compare-bin-dir "$8"} ${9:+--known-server "$9"}
+          ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-perf" "$group" "$bins" "$compare" "$known" || failed=1
           if [[ -f "$RUNNER_TEMP/aic-perf/$group/summary.md" ]]; then
             cat "$RUNNER_TEMP/aic-perf/$group/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -112,4 +129,5 @@ jobs:
             ${{ runner.temp }}/aic-perf/*/summary.json
             ${{ runner.temp }}/aic-perf/*/summary.md
             ${{ runner.temp }}/aic-perf/profile/*.txt
+            ${{ runner.temp }}/aic-perf/profile/startup-matrix.json
           if-no-files-found: error
