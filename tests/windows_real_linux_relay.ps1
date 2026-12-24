@@ -36,10 +36,6 @@ function Native([string]$Executable,[string[]]$Arguments) {
 try {
     $help = Native $agentPath @('--help')
     Assert ($help.Code -eq 0 -and $help.Text.Contains('Windows x64 foreground device mode') -and $help.Text.Contains('Windows x64 local installation') -and $help.Text.Contains('agent.exe upgrade') -and $help.Text.Contains('installed-agent.exe remote')) 'native Windows help is truthful'
-    foreach ($command in @('service')) {
-        $result = Native $agentPath @($command)
-        Assert ($result.Code -ne 0 -and $result.Text.Contains('This subcommand is not implemented on Windows yet')) "native Windows $command explicitly unsupported"
-    }
     if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
         $wsl = Native 'wsl.exe' @('--list','--quiet')
         Write-Output "OBSERVATION WSL list exited $($wsl.Code); no WSL install/configuration or real relay started"
@@ -154,6 +150,27 @@ try {
     Require-Private $config 0x13019f
     Require-Private $state 0x1f01ff
     $configDigest = Digest $config
+    $scheduler=New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    $folder=$scheduler.GetFolder('\')
+    $beforeNames=@($folder.GetTasks(1) | ForEach-Object {$_.Name})
+    $bad=Invoke-Agent $binary @('service','--allow-write')
+    Verify-Result $bad $false 'expected only optional --prefix ABS' 'print-only service refuses extra flags'
+    $r=Invoke-Agent $source @('service','--prefix',$prefix)
+    Check ($r.Code -eq 0) 'native service external invocation prints XML'
+    [xml]$taskXml=$r.Text
+    $ns=[Xml.XmlNamespaceManager]::new($taskXml.NameTable)
+    $ns.AddNamespace('t','http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $command=$taskXml.SelectSingleNode('//t:Command',$ns).InnerText
+    $arguments=$taskXml.SelectSingleNode('//t:Arguments',$ns).InnerText
+    $working=$taskXml.SelectSingleNode('//t:WorkingDirectory',$ns).InnerText
+    Check ($command -ceq ('\\?\'+$binary) -and $working -ceq ('\\?\'+$prefix) -and $arguments -ceq ('remote --prefix "'+$working+'"')) 'printed XML actual literal command/prefix with space and ampersand'
+    Check ($taskXml.SelectSingleNode('//t:UserId',$ns).InnerText -eq $expectedSid -and $taskXml.SelectSingleNode('//t:LogonType',$ns).InnerText -eq 'InteractiveToken' -and $taskXml.SelectSingleNode('//t:RunLevel',$ns).InnerText -eq 'LeastPrivilege') 'printed exact current owner passwordless interactive principal'
+    Check ($null -eq $taskXml.SelectSingleNode('//t:Password',$ns) -and $null -eq $taskXml.SelectSingleNode('//t:Triggers',$ns) -and $null -eq $taskXml.SelectSingleNode('//t:RestartOnFailure',$ns)) 'printed definition no password, automatic trigger or auto restart'
+    Check ((@($folder.GetTasks(1)|ForEach-Object {$_.Name}) -join '|') -ceq ($beforeNames -join '|')) 'print-only did not register task'
+    $own=Invoke-Agent $binary @('service')
+    Check ($own.Code -eq 0 -and $own.Text.Trim() -ceq $r.Text.Trim()) 'installed default prefix prints same exact XML'
+    Check ((Digest $config) -eq $configDigest -and -not (Test-Path -LiteralPath $credential)) 'service printing preserved launch receipt and credentials'
     $r = Invoke-Agent $source @('remote','--prefix',$prefix)
     Verify-Result $r $false 'actual installed executable' 'external same-byte executable cannot run installed remote'
     $r = Invoke-Agent $binary @('remote','--allow-write')
