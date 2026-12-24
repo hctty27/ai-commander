@@ -1,0 +1,3 @@
+# Windows directory metadata parity
+
+Exact frozen DesktopCommanderMCP v0.3.9 `f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4` and actual native Windows standard-account baseline compared in [51605938515](https://github.com/hctty27/ai-commander/actions/runs/51605938515): upstream `getFileInfo` returned directory size 0, permission 666, directory true; Rust baseline returned directory size 4096, same permission and type. Windows directory size now reports 0, while ordinary file byte lengths and Unix metadata are unchanged. This affects display only, not file capability checks or write permissions. Synthetic actual native agent WSS mock checks both directory and regular-file metadata. No document worker, permission change or deployment.
