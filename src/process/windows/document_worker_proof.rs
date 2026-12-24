@@ -8,7 +8,9 @@ use windows_sys::Win32::{
     Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_HANDLE_EOF, ERROR_OPERATION_ABORTED},
     System::JobObjects::{
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_TIME,
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_TIME, JOB_OBJECT_LIMIT_JOB_TIME,
+        JOBOBJECT_END_OF_JOB_TIME_INFORMATION, JobObjectEndOfJobTimeInformation,
+        JOB_OBJECT_TERMINATE_AT_END_OF_JOB,
     },
 };
 const MIB: usize = 1024 * 1024;
@@ -50,29 +52,56 @@ fn limited_job() -> Result<OwnedHandle> {
     let mut limits=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY |
-        JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME;
+        JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME | JOB_OBJECT_LIMIT_JOB_TIME;
     limits.BasicLimitInformation.ActiveProcessLimit=1;
     limits.BasicLimitInformation.PerProcessUserTimeLimit=3*10_000_000;
+    limits.BasicLimitInformation.PerJobUserTimeLimit=3*10_000_000;
     limits.ProcessMemoryLimit=256*MIB;
     limits.JobMemoryLimit=256*MIB;
     api(unsafe{SetInformationJobObject(raw(&job),JobObjectExtendedLimitInformation,
         (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),size_of_val(&limits) as u32)},
         "apply document resource Job")?;
+    // Previous per-process-only native proof 51581412440 was genuinely
+    // over budget (4.96875 seconds user CPU and normal exit). Add the
+    // documented job-wide time limit and explicit kernel terminate action;
+    // do not replace enforcement with a parent-side CPU polling fallback.
+    let end=JOBOBJECT_END_OF_JOB_TIME_INFORMATION{EndOfJobTimeAction:JOB_OBJECT_TERMINATE_AT_END_OF_JOB};
+    api(unsafe{SetInformationJobObject(raw(&job),JobObjectEndOfJobTimeInformation,
+        (&end as *const JOBOBJECT_END_OF_JOB_TIME_INFORMATION).cast(),size_of_val(&end) as u32)},
+        "set explicit terminate-at-end-of-job action")?;
     Ok(job)
+}
+fn limits_info(job:&OwnedHandle)->Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>{
+    let mut extended=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    api(unsafe{QueryInformationJobObject(raw(job),JobObjectExtendedLimitInformation,
+        (&mut extended as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),size_of_val(&extended) as u32,null_mut())},
+        "query document Job resource limits")?;
+    Ok(extended)
+}
+fn verify_limits(job:&OwnedHandle)->Result<()>{
+    let extended=limits_info(job)?;
+    let both=JOB_OBJECT_LIMIT_JOB_TIME|JOB_OBJECT_LIMIT_PROCESS_TIME;
+    ensure!(extended.BasicLimitInformation.ActiveProcessLimit==1 &&
+        extended.BasicLimitInformation.PerProcessUserTimeLimit==3*10_000_000 &&
+        extended.BasicLimitInformation.PerJobUserTimeLimit==3*10_000_000 &&
+        extended.BasicLimitInformation.LimitFlags & both == both &&
+        extended.ProcessMemoryLimit==256*MIB && extended.JobMemoryLimit==256*MIB,
+        "actual Job limits differ before resume");
+    let mut end=JOBOBJECT_END_OF_JOB_TIME_INFORMATION::default();
+    api(unsafe{QueryInformationJobObject(raw(job),JobObjectEndOfJobTimeInformation,
+        (&mut end as *mut JOBOBJECT_END_OF_JOB_TIME_INFORMATION).cast(),size_of_val(&end) as u32,null_mut())},
+        "query actual end-of-job action")?;
+    ensure!(end.EndOfJobTimeAction==JOB_OBJECT_TERMINATE_AT_END_OF_JOB,"unexpected native end-of-job action");
+    Ok(())
 }
 fn job_stats(job:&OwnedHandle)->Result<(u32,i64,usize)>{
     let mut info=JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     api(unsafe{QueryInformationJobObject(raw(job),JobObjectBasicAccountingInformation,
         (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),size_of_val(&info) as u32,null_mut())},
         "query document Job accounting")?;
-    let mut extended=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    api(unsafe{QueryInformationJobObject(raw(job),JobObjectExtendedLimitInformation,
-        (&mut extended as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),size_of_val(&extended) as u32,null_mut())},
-        "query document Job resource limits")?;
-    ensure!(extended.BasicLimitInformation.ActiveProcessLimit==1 &&
-        extended.BasicLimitInformation.PerProcessUserTimeLimit==3*10_000_000 &&
-        extended.ProcessMemoryLimit==256*MIB && extended.JobMemoryLimit==256*MIB,
-        "actual Job limits differ");
+    let extended=limits_info(job)?;
+    // Limits/action were verified before resume; query final accounting
+    // independently even if the OS changes limit state after expiration.
     Ok((info.ActiveProcesses,info.TotalUserTime,extended.PeakProcessMemoryUsed))
 }
 impl Child {
@@ -110,6 +139,11 @@ impl Child {
             unsafe{TerminateProcess(raw(&process),STOP_CODE);}
             let confirmed=wait(&process,1000).unwrap_or(false);
             bail!("assign document fixture Job failed: {e}; owned process ended={confirmed}");
+        }
+        if let Err(e)=verify_limits(&job){
+            drop(job);
+            let ended=wait(&process,1000).unwrap_or(false);
+            bail!("verify actual suspended document Job limits: {e:#}; owned process ended={ended}");
         }
         if unsafe{ResumeThread(raw(&primary))}!=1 {
             drop(job);
@@ -359,15 +393,15 @@ fn native_document_worker_job_proof(){
     let over=transfer(Child::spawn(Role::Oversize,&root.0).unwrap(),&[],Duration::from_secs(6),&||false).unwrap();
     assert_eq!(over.failure,Some("output limit"));assert!(over.bytes.len()<=OUTPUT);
     println!("PASS wall/cancel/oversize terminated owned Job, pending I/O terminal, bounded output");
-    let cpu=transfer(Child::spawn(Role::Cpu,&root.0).unwrap(),&[],Duration::from_secs(6),&||false).unwrap();
-    assert!(cpu.failure.is_none()&&cpu.code!=0&&cpu.user_100ns>25_000_000&&cpu.user_100ns<45_000_000,"{cpu:?}");
-    assert!(!String::from_utf8_lossy(&cpu.bytes).contains("CPU_LIMIT_NOT_ENFORCED"));
-    println!("PASS actual CPU job limit user100ns={} exit={} wall={}ms",cpu.user_100ns,cpu.code,cpu.elapsed_ms);
     let limits=transfer(Child::spawn(Role::Limits,&root.0).unwrap(),&[],Duration::from_secs(6),&||false).unwrap();
     assert!(limits.failure.is_none()&&limits.code==0,"{limits:?}");
     let output=String::from_utf8_lossy(&limits.bytes);
     assert!(output.contains("AIC_LIMIT_MEMORY")&&output.contains("AIC_LIMIT_CHILD")&&output.contains("AIC_LIMIT_GAPS"),"{output}");
     assert_eq!(std::fs::read(root.0.join("job-only-gap.txt")).unwrap(),b"x");
     println!("{output}");
+    let cpu=transfer(Child::spawn(Role::Cpu,&root.0).unwrap(),&[],Duration::from_secs(6),&||false).unwrap();
+    assert!(cpu.failure.is_none()&&cpu.code!=0&&cpu.user_100ns>25_000_000&&cpu.user_100ns<45_000_000,"{cpu:?}");
+    assert!(!String::from_utf8_lossy(&cpu.bytes).contains("CPU_LIMIT_NOT_ENFORCED"));
+    println!("PASS actual compound process+job CPU limit with explicit terminate action user100ns={} exit={} wall={}ms",cpu.user_100ns,cpu.code,cpu.elapsed_ms);
     println!("PASS native Job prerequisite; Windows document runtime remains disabled (FSIZE/NOFILE/address-space differences)");
 }
