@@ -1,0 +1,38 @@
+name: Windows portable-core diagnostic
+on:
+  push:
+    branches:
+      - 'test/windows-portable-core-20261224'
+permissions:
+  contents: read
+jobs:
+  native-pure-core:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Native pure source tests, not an agent build
+        shell: bash
+        run: |
+          set -u
+          mkdir -p portable-core-diagnostic
+          git rev-parse HEAD > portable-core-diagnostic/commit.txt
+          git rev-parse HEAD^ > portable-core-diagnostic/base.txt
+          test "$(git rev-parse HEAD^)" = "84f6f66c192452804e4fd0fb3497ab5eb527c119"
+          git diff --exit-code HEAD^ HEAD -- src Cargo.toml Cargo.lock tests/excel_date_fixture.json
+          rustc +1.91.1 -vV | tee portable-core-diagnostic/rustc.txt
+          set +e
+          cargo +1.91.1 test --locked --manifest-path tests/portable_core/Cargo.toml --color never 2>&1 | tee portable-core-diagnostic/test.txt
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > portable-core-diagnostic/exit.txt
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-portable-core-diagnostic
+          path: portable-core-diagnostic/
+          if-no-files-found: error
