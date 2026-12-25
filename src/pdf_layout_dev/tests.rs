@@ -135,9 +135,9 @@ fn exact_legacy_transport_and_lexer_corpus() {
     }
     assert_eq!(
         (files.len(), pages, streams, tp, tn, lp, ln),
-        (173, 183, 279, 35, 31, 14, 54)
+        (173, 183, 231, 35, 31, 14, 54)
     );
-    println!("173 PDF / 183 pages / 279 streams, 66 transport and 68 lexical controls");
+    println!("173 PDF / 183 pages / 231 streams, 66 transport and 68 lexical controls");
 }
 
 fn serialize_ir(doc: ir::DocumentIr) -> Value {

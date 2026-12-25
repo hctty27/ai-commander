@@ -1,0 +1,557 @@
+{
+  "status_bad_body.pdf": [
+    {
+      "calls": 1,
+      "input": 266,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_bad_checksum.pdf": [
+    {
+      "calls": 1,
+      "input": 49,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_bad_header.pdf": [
+    {
+      "calls": 1,
+      "input": 49,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_concat.pdf": [
+    {
+      "calls": 1,
+      "input": 98,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_double_filter.pdf": [
+    {
+      "calls": 1,
+      "input": 57,
+      "kind": "legacy-only",
+      "strict": false
+    }
+  ],
+  "status_empty_input.pdf": [
+    {
+      "calls": 0,
+      "input": 0,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_empty_zlib.pdf": [
+    {
+      "calls": 1,
+      "input": 8,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 0
+    }
+  ],
+  "status_expanded_16383.pdf": [
+    {
+      "calls": 1,
+      "input": 40,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 16383
+    }
+  ],
+  "status_expanded_16383_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 40,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_expanded_16384.pdf": [
+    {
+      "calls": 1,
+      "input": 40,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 16384
+    }
+  ],
+  "status_expanded_16384_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 40,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_expanded_16385.pdf": [
+    {
+      "calls": 1,
+      "input": 40,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 16385
+    }
+  ],
+  "status_expanded_16385_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 40,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_expanded_32767.pdf": [
+    {
+      "calls": 1,
+      "input": 55,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 32767
+    }
+  ],
+  "status_expanded_32767_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 55,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_expanded_32768.pdf": [
+    {
+      "calls": 1,
+      "input": 53,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 32768
+    }
+  ],
+  "status_expanded_32768_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 53,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_expanded_32769.pdf": [
+    {
+      "calls": 1,
+      "input": 53,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 32769
+    }
+  ],
+  "status_expanded_32769_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 53,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_filter_array.pdf": [
+    {
+      "calls": 1,
+      "input": 49,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 43
+    }
+  ],
+  "status_flate_flate_glue.pdf": [
+    {
+      "calls": 1,
+      "input": 9,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 1
+    },
+    {
+      "calls": 1,
+      "input": 12,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 4
+    }
+  ],
+  "status_flate_flate_whitespace.pdf": [
+    {
+      "calls": 1,
+      "input": 11,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 3
+    },
+    {
+      "calls": 1,
+      "input": 10,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 2
+    }
+  ],
+  "status_mixed_invalid.pdf": [
+    {
+      "calls": 0,
+      "input": 44,
+      "kind": "raw",
+      "strict": true,
+      "valid_output": 44
+    },
+    {
+      "calls": 1,
+      "input": 49,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_no_checksum.pdf": [
+    {
+      "calls": 1,
+      "input": 45,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_params_identity.pdf": [
+    {
+      "calls": 1,
+      "input": 49,
+      "kind": "legacy-only",
+      "strict": false
+    }
+  ],
+  "status_random_0.pdf": [
+    {
+      "calls": 1,
+      "input": 8,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 0
+    }
+  ],
+  "status_random_1.pdf": [
+    {
+      "calls": 1,
+      "input": 9,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 1
+    }
+  ],
+  "status_random_15.pdf": [
+    {
+      "calls": 1,
+      "input": 24,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 15
+    }
+  ],
+  "status_random_16.pdf": [
+    {
+      "calls": 1,
+      "input": 25,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 16
+    }
+  ],
+  "status_random_16384.pdf": [
+    {
+      "calls": 1,
+      "input": 16395,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 16384
+    }
+  ],
+  "status_random_16384_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 16395,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_16384_truncated.pdf": [
+    {
+      "calls": 1,
+      "input": 8197,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_255.pdf": [
+    {
+      "calls": 1,
+      "input": 266,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 255
+    }
+  ],
+  "status_random_255_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 266,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_255_truncated.pdf": [
+    {
+      "calls": 1,
+      "input": 133,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_31.pdf": [
+    {
+      "calls": 1,
+      "input": 42,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 31
+    }
+  ],
+  "status_random_32.pdf": [
+    {
+      "calls": 1,
+      "input": 43,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 32
+    }
+  ],
+  "status_random_32767.pdf": [
+    {
+      "calls": 1,
+      "input": 32783,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 32767
+    }
+  ],
+  "status_random_32768.pdf": [
+    {
+      "calls": 1,
+      "input": 32784,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 32768
+    }
+  ],
+  "status_random_32768_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 32784,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_32768_truncated.pdf": [
+    {
+      "calls": 1,
+      "input": 16392,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_32769.pdf": [
+    {
+      "calls": 1,
+      "input": 32785,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 32769
+    }
+  ],
+  "status_random_32_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 43,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_32_truncated.pdf": [
+    {
+      "calls": 1,
+      "input": 21,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_33.pdf": [
+    {
+      "calls": 1,
+      "input": 44,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 33
+    }
+  ],
+  "status_random_4096.pdf": [
+    {
+      "calls": 1,
+      "input": 4107,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 4096
+    }
+  ],
+  "status_random_63.pdf": [
+    {
+      "calls": 1,
+      "input": 74,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 63
+    }
+  ],
+  "status_random_64.pdf": [
+    {
+      "calls": 1,
+      "input": 75,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 64
+    }
+  ],
+  "status_random_65536.pdf": [
+    {
+      "calls": 1,
+      "input": 65562,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 65536
+    }
+  ],
+  "status_random_65536_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 65562,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_65536_truncated.pdf": [
+    {
+      "calls": 1,
+      "input": 32781,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_8192.pdf": [
+    {
+      "calls": 1,
+      "input": 8203,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 8192
+    }
+  ],
+  "status_random_8192_bad_trailer.pdf": [
+    {
+      "calls": 1,
+      "input": 8203,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_random_8192_truncated.pdf": [
+    {
+      "calls": 1,
+      "input": 4101,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_raw.pdf": [
+    {
+      "calls": 0,
+      "input": 43,
+      "kind": "raw",
+      "strict": true,
+      "valid_output": 43
+    }
+  ],
+  "status_raw_empty.pdf": [
+    {
+      "calls": 0,
+      "input": 0,
+      "kind": "raw",
+      "strict": true,
+      "valid_output": 0
+    }
+  ],
+  "status_raw_flate_glue.pdf": [
+    {
+      "calls": 0,
+      "input": 1,
+      "kind": "raw",
+      "strict": true,
+      "valid_output": 1
+    },
+    {
+      "calls": 1,
+      "input": 12,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 4
+    }
+  ],
+  "status_trailing.pdf": [
+    {
+      "calls": 1,
+      "input": 53,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_truncate.pdf": [
+    {
+      "calls": 1,
+      "input": 24,
+      "kind": "single-flate",
+      "strict": false
+    }
+  ],
+  "status_unknown.pdf": [
+    {
+      "calls": 1,
+      "input": 43,
+      "kind": "legacy-only",
+      "strict": false
+    }
+  ],
+  "status_valid.pdf": [
+    {
+      "calls": 1,
+      "input": 49,
+      "kind": "single-flate",
+      "strict": true,
+      "valid_output": 43
+    }
+  ],
+  "status_zero_filters.pdf": [
+    {
+      "calls": 1,
+      "input": 43,
+      "kind": "legacy-only",
+      "strict": false
+    }
+  ]
+}

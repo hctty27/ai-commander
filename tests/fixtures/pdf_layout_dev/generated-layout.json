@@ -1,0 +1,102 @@
+{
+  "eligible/blocks.pdf": {
+    "pages": 1,
+    "sha256": "834f95a5c6a817caae8058bfed47aa6592f5c5b94d3a960621109099c32fa716",
+    "streams": 1
+  },
+  "eligible/chinese.pdf": {
+    "pages": 1,
+    "sha256": "31b48725c13b06f08651e9e241b8d8c381f34f14bd3e14a97219c89949374692",
+    "streams": 1
+  },
+  "eligible/english.pdf": {
+    "pages": 1,
+    "sha256": "3b4dcbb2983443a8587c057338d28e4863d03efdf34e68e4e42394767930ccc9",
+    "streams": 1
+  },
+  "eligible/layout.pdf": {
+    "pages": 2,
+    "sha256": "7f6604e22ac7740ac81c9f8637f3df831651aaf6b367bd7087e80d1f0f12fd45",
+    "streams": 2
+  },
+  "eligible/mixed.pdf": {
+    "pages": 3,
+    "sha256": "3caca031f7b46be210202645c604bb1c5754cce5623c2dddd8e5c4296a37e589",
+    "streams": 3
+  },
+  "eligible/producer.pdf": {
+    "pages": 3,
+    "sha256": "97750b04d3ceff49c49ac2c536ff85490b82e8b3e27a91fedfc1606ade742cd0",
+    "streams": 24
+  },
+  "eligible/runs.pdf": {
+    "pages": 1,
+    "sha256": "74f177a45520f47c57d8c734ae5dc6ed95327452a5896693417ca7a3cc3c80ce",
+    "streams": 1
+  },
+  "eligible/toc.pdf": {
+    "pages": 6,
+    "sha256": "82ec846314b3680da0e21af25e008954d006465f10e8008072d1f7f3243fd350",
+    "streams": 17
+  },
+  "negative/inconsistent_font_width.pdf": {
+    "pages": 3,
+    "sha256": "5f6150f87770b8b373130cd4140be611cb0e11fbf86e76e710a16496a76f3fb2",
+    "streams": 24
+  },
+  "negative/middle_bad_checksum.pdf": {
+    "pages": 3,
+    "sha256": "3c6e4fa5a78c496522e2a5180a6785ce5f1e215c255a4660a31d8cb8525b760d",
+    "streams": 24
+  },
+  "negative/middle_image.pdf": {
+    "pages": 3,
+    "sha256": "56898b96b0dccaa57b484fd74983266a7c8551dce209a567778071be197be316",
+    "streams": 24
+  },
+  "negative/middle_layout_byte_cap.pdf": {
+    "pages": 3,
+    "sha256": "1426af442603118fee3322f5f8239edf93e738749272b93d72ba0374cbb27173",
+    "streams": 24
+  },
+  "negative/middle_rotation.pdf": {
+    "pages": 3,
+    "sha256": "511091448badf8b81dea9c7eb4a92aa528e8439798f54804f7e59759a869bc7b",
+    "streams": 24
+  },
+  "negative/middle_scaled_matrix.pdf": {
+    "pages": 3,
+    "sha256": "53567a523ad90cdd5b9502f1c625db87cbdda214329ffc6d5fe2f38155a2b731",
+    "streams": 24
+  },
+  "negative/middle_unconsumed_tail.pdf": {
+    "pages": 3,
+    "sha256": "41bcabae63641926c3cc003d3550e63334b0b298b3855bcf6ae0bc37c93b48d2",
+    "streams": 24
+  },
+  "negative/middle_unknown_operator.pdf": {
+    "pages": 3,
+    "sha256": "53b42d6caa90381b5c703a2699954a187e4ce05a6c4e06cc68f2737e9c0e12c0",
+    "streams": 24
+  },
+  "negative/unsupported_cmap_suffix.pdf": {
+    "pages": 3,
+    "sha256": "ff0b70aab4e6631658eb346d5c59e9cb443e78447f2ce656d885704e21b2860b",
+    "streams": 24
+  },
+  "space-oracle/space_kerning.pdf": {
+    "pages": 2,
+    "sha256": "7060f3f7e2fdc9698773647f6a596e2cd7bf00c0aa4f87602707f58a5046448b",
+    "streams": 2
+  },
+  "space-oracle/space_rows.pdf": {
+    "pages": 2,
+    "sha256": "c1fe666eae7add64addca965b86c305d35c1eeabca7c66099b9c71635f8258fc",
+    "streams": 2
+  },
+  "space-oracle/space_switch.pdf": {
+    "pages": 2,
+    "sha256": "97b16b67c7cb6143c2b690ea5c92e0b6857738d9054d1844251c503e08660318",
+    "streams": 2
+  }
+}
