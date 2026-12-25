@@ -251,6 +251,160 @@ fn select_excel_single(value: Value, prior: Option<Value>) -> Value {
     }
 }
 
+type ExampleEdit = (usize, crate::excel_read::SheetExample);
+
+// Applied only after the exact stage40 result, including numeric fallback,
+// has been selected. All spans come from the typed selected-sheet header.
+fn apply_sheet_examples(result: &mut Value, edits: &[ExampleEdit], batch: bool) {
+    if edits.is_empty() || edits.len() > 10 || result["isError"] == true {
+        return;
+    }
+    let Some(content) = result["content"].as_array() else {
+        return;
+    };
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    let mut previous = None;
+    for (index, proof) in edits {
+        if previous.is_some_and(|p| p >= *index) || (batch && *index == 0) {
+            return;
+        }
+        previous = Some(*index);
+        let Some(text) = content.get(*index).and_then(|v| v["text"].as_str()) else {
+            return;
+        };
+        let Some(end) = proof.offset.checked_add(proof.old.len()) else {
+            return;
+        };
+        if text.get(proof.offset..end) != Some(proof.old.as_str()) {
+            return;
+        }
+        let (Ok(old), Ok(new)) = (
+            serde_json::to_string(&proof.old),
+            serde_json::to_string(&proof.new),
+        ) else {
+            return;
+        };
+        removed += old.len();
+        added += new.len();
+    }
+    let adjust = |old: usize| old.checked_sub(removed)?.checked_add(added);
+    let Ok(old) = serialized_value_size(result) else {
+        return;
+    };
+    let Some(new) = adjust(old) else {
+        return;
+    };
+    if old > EXCEL_SINGLE_RETAIN_LIMIT
+        || new > EXCEL_SINGLE_RETAIN_LIMIT
+        || (old > EXCEL_HISTORY_OUTPUT_LIMIT) != (new > EXCEL_HISTORY_OUTPUT_LIMIT)
+    {
+        return;
+    }
+    if batch {
+        let (mut items, mut total) = (JsonArraySize::new(), JsonArraySize::new());
+        for (index, item) in content.iter().enumerate() {
+            if total.append(item).is_err() || (index != 0 && items.append(item).is_err()) {
+                return;
+            }
+        }
+        if items.bytes > 800000
+            || total.bytes > 850000
+            || adjust(items.bytes).is_none_or(|n| n > 800000)
+            || adjust(total.bytes).is_none_or(|n| n > 850000)
+        {
+            return;
+        }
+    }
+    // The old exact stage40 prefix/final gates already succeeded. The
+    // proposed whole item array also fits, hence every prefix fits.
+    let Some(content) = result["content"].as_array_mut() else {
+        return;
+    };
+    for (index, proof) in edits {
+        if let Some(Value::String(text)) = content[*index].get_mut("text") {
+            text.replace_range(proof.offset..proof.offset + proof.old.len(), &proof.new);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sheet_example_tests {
+    use super::*;
+
+    fn proof(old: &str, new: &str) -> crate::excel_read::SheetExample {
+        crate::excel_read::SheetExample {
+            offset: 0,
+            old: old.into(),
+            new: new.into(),
+        }
+    }
+
+    #[test]
+    fn exact_direct_crossings_and_span() {
+        for target in [
+            4095usize, 4096, 4097, 4098, 1048574, 1048575, 1048576, 1048577,
+        ] {
+            for (from, to) in [("A\u{0085}B", "Sheet1"), ("Sheet1", "A\u{0085}B")] {
+                let mut old = ok(from);
+                let fixed = serialized_value_size(&old).unwrap();
+                old["content"][0]["text"] = json!(format!("{from}{}", "X".repeat(target - fixed)));
+                let mut expected = old.clone();
+                let candidate = ok(format!("{to}{}", "X".repeat(target - fixed)));
+                let next = serialized_value_size(&candidate).unwrap();
+                if target <= EXCEL_SINGLE_RETAIN_LIMIT
+                    && next <= EXCEL_SINGLE_RETAIN_LIMIT
+                    && (target > EXCEL_HISTORY_OUTPUT_LIMIT) == (next > EXCEL_HISTORY_OUTPUT_LIMIT)
+                {
+                    expected = candidate;
+                }
+                apply_sheet_examples(&mut old, &[(0, proof(from, to))], false);
+                assert_eq!(old, expected);
+            }
+        }
+        let mut old = ok("unrelated");
+        apply_sheet_examples(&mut old, &[(0, proof("Sheet1", "A"))], false);
+        assert_eq!(old, ok("unrelated"));
+    }
+
+    #[test]
+    fn exact_batch_prefix_and_independent_final_crossings() {
+        for (from, to) in [("A\u{0085}B", "Sheet1"), ("Sheet1", "A\u{0085}B")] {
+            for (item_target, total_target) in [
+                (799998usize, 820000usize),
+                (800000, 820000),
+                (800001, 820000),
+                (790000, 849998),
+                (790000, 850000),
+                (790000, 850001),
+            ] {
+                let body = json!({"type":"text","text":from});
+                let mut size = JsonArraySize::new();
+                size.append(&body).unwrap();
+                let body = json!({"type":"text","text":format!("{from}{}", "X".repeat(item_target-size.bytes))});
+                let summary = json!({"type":"text","text":""});
+                let mut size = JsonArraySize::new();
+                size.append(&summary).unwrap();
+                size.append(&body).unwrap();
+                let summary = json!({"type":"text","text":"X".repeat(total_target-size.bytes)});
+                let mut old = json!({"content":[summary,body]});
+                let mut expected = old.clone();
+                let delta = to.len() as i64 - from.len() as i64;
+                if item_target <= 800000
+                    && total_target <= 850000
+                    && (item_target as i64 + delta) <= 800000
+                    && (total_target as i64 + delta) <= 850000
+                {
+                    let text = expected["content"][1]["text"].as_str().unwrap();
+                    expected["content"][1]["text"] = json!(format!("{to}{}", &text[from.len()..]));
+                }
+                apply_sheet_examples(&mut old, &[(1, proof(from, to))], true);
+                assert_eq!(old, expected);
+            }
+        }
+    }
+}
+
 pub struct Executor {
     root: PathBuf,
     dir: Dir,
@@ -1522,8 +1676,12 @@ impl Executor {
                 "path", "isUrl", "offset", "length", "sheet", "range", "options", "origin",
             ],
         );
-        let (value, _, prior) = self.read_local_typed(a, allow_shrink)?;
-        Ok(select_excel_single(value, prior))
+        let (value, _, prior, example) = self.read_local_typed(a, allow_shrink)?;
+        let mut selected = select_excel_single(value, prior);
+        if let Some(example) = example {
+            apply_sheet_examples(&mut selected, &[(0, example)], false);
+        }
+        Ok(selected)
     }
 
     // Keep the effective dispatch extension private so a batch never
@@ -1532,7 +1690,12 @@ impl Executor {
         &self,
         a: &Value,
         allow_excel_shrink: bool,
-    ) -> Result<(Value, String, Option<Value>)> {
+    ) -> Result<(
+        Value,
+        String,
+        Option<Value>,
+        Option<crate::excel_read::SheetExample>,
+    )> {
         let path = a["path"].as_str().context("missing path")?;
         let p = self.relative(path)?;
         let metadata = self.dir.metadata(&p)?;
@@ -1561,7 +1724,7 @@ impl Executor {
             if ui {
                 result["structuredContent"] = self.ui_metadata(&p, true, false)
             }
-            return Ok((result, file_view::extension(&p), None));
+            return Ok((result, file_view::extension(&p), None, None));
         }
         // Unix ordinary reads already canonicalize/open once. Keep that
         // capability-relative target and its held file for both format
@@ -1605,11 +1768,13 @@ impl Executor {
                     json!({"content":[{"type":"text","text":data}],"structuredContent":info}),
                     ext,
                     None,
+                    None,
                 ));
             }
             return Ok((
                 json!({"content":[{"type":"text","text":format!("Image file: {path} ({mime})\n")},{"type":"image","data":data,"mimeType":mime}]}),
                 ext,
+                None,
                 None,
             ));
         }
@@ -1625,6 +1790,7 @@ impl Executor {
                 .context("length must be a non-negative integer")?,
         };
         let mut prior = None;
+        let mut example = None;
         let mut result = if documents::is_special(&ext) {
             let mut args = a.clone();
             if matches!(ext.as_str(), "xlsx" | "xlsm") {
@@ -1639,6 +1805,7 @@ impl Executor {
                 // display can carry an internal prior result.
                 let read = crate::excel_read::read_with_prior(&bytes, &args, true)?;
                 prior = read.prior;
+                example = read.example;
                 read.value
             } else {
                 documents::read_special(&ext, &bytes, &args)?
@@ -1659,7 +1826,7 @@ impl Executor {
             }
             result["structuredContent"] = metadata;
         }
-        Ok((result, ext, prior))
+        Ok((result, ext, prior, example))
     }
     fn read_multi(&self, a: &Value) -> Result<Value> {
         let paths = a["paths"].as_array().context("paths must be an array")?;
@@ -1671,13 +1838,14 @@ impl Executor {
         // Only shrinking Excel items may need restoration, and only while
         // the current full result can still cross the 4096 history gate.
         let mut prior_items = Vec::new();
+        let mut example_edits = Vec::new();
         let allow_shrink = known_excel_shrink_arguments(a, &["paths"]);
         let read_limit = self.config.read_limit();
         for path in paths {
             let path = path.as_str().context("path must be string")?;
             let result =
                 self.read_local_typed(&json!({"path":path,"length":read_limit}), allow_shrink);
-            let (result, ext, prior) = match result {
+            let (result, ext, prior, example) = match result {
                 Ok(v) => v,
                 Err(e) => {
                     summary.push(format!("{path}: Error - {e:#}"));
@@ -1770,6 +1938,12 @@ impl Executor {
                         _ => item = old_item,
                     }
                 }
+                if let Some(mut example) = example {
+                    if let Some(offset) = example.offset.checked_add(header.len()) {
+                        example.offset = offset;
+                        example_edits.push((items.len() + 1, example));
+                    }
+                }
                 items.push(item);
             }
             for item in &items[before..] {
@@ -1805,6 +1979,7 @@ impl Executor {
                 }
             }
         }
+        apply_sheet_examples(&mut result, &example_edits, true);
         Ok(result)
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {

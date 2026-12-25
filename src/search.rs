@@ -969,9 +969,18 @@ fn extend_rules(
         }
     }
 }
-fn repo_marker(dir: &Dir, p: &Path) -> bool {
-    dir.symlink_metadata(p.join(".git"))
-        .is_ok_and(|m| m.is_dir() || m.is_file())
+fn repo_marker(dir: &Dir, p: &Path, rules: &mut IgnoreRules) -> bool {
+    // The same capability-relative metadata lookup as before. Ordinary
+    // directory markers end inherited Git-only ignore rules. A gitdir
+    // pointer file retains its previous behavior; no pointer is followed.
+    dir.symlink_metadata(p.join(".git")).is_ok_and(|m| {
+        if m.is_dir() {
+            rules.retain(|(kind, _)| *kind != 0);
+            true
+        } else {
+            m.is_file()
+        }
+    })
 }
 fn scan_office(
     dir: &Dir,
@@ -1307,7 +1316,7 @@ fn scan(
     let mut parent_rules = IgnoreRules::new();
     if !root_file && root != Path::new(".") {
         for p in parents {
-            repository |= repo_marker(dir, &p);
+            repository |= repo_marker(dir, &p, &mut parent_rules);
             extend_rules(
                 dir,
                 &p,
@@ -1355,7 +1364,7 @@ fn scan(
                 partial = Some("internal directory depth limit reached".into());
                 continue;
             }
-            repository |= repo_marker(dir, &p);
+            repository |= repo_marker(dir, &p, &mut rules);
             extend_rules(
                 dir,
                 &p,
@@ -2511,6 +2520,50 @@ mod tests {
                 assert!(rule.directory_exclusion.is_none(), "{unproven}");
             }
         }
+    }
+
+    #[test]
+    fn ordinary_git_directory_boundary_preserves_pre_descent_prune_and_non_git_rules() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-git-boundary-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(root.0.join(".git")).unwrap();
+        for name in ["nested", "blocked"] {
+            std::fs::create_dir_all(root.0.join(name).join(".git")).unwrap();
+        }
+        std::fs::write(root.0.join(".gitignore"), "*.log\nblocked/\n").unwrap();
+        std::fs::write(root.0.join(".ignore"), "skip.txt\n").unwrap();
+        std::fs::write(root.0.join(".rgignore"), "rgskip.txt\n").unwrap();
+        for name in [
+            "outer.log",
+            "nested/inner.log",
+            "nested/skip.txt",
+            "nested/rgskip.txt",
+            "blocked/inner.log",
+        ] {
+            std::fs::write(root.0.join(name), "needle\n").unwrap();
+        }
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let q = Query::parse(
+            &json!({"literalSearch":true,"contextLines":0}),
+            "needle",
+            "content",
+        )
+        .unwrap();
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &s, &q).unwrap().0,
+            "completed"
+        );
+        let rows = &s.state.lock().unwrap().rows;
+        assert_eq!(
+            rows,
+            &[format!(
+                "📄 {}:1 - needle",
+                root.0.join("nested/inner.log").display()
+            )]
+        );
     }
 
     #[test]

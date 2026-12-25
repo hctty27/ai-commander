@@ -286,9 +286,21 @@ pub(crate) fn metadata(bytes: &[u8]) -> Result<Vec<Value>> {
         })
         .collect()
 }
+pub(crate) struct SheetExample {
+    pub offset: usize,
+    pub old: String,
+    pub new: String,
+}
+
+// ECMAScript WhiteSpace + LineTerminator, not Rust Unicode White_Space.
+fn js_space(c: char) -> bool {
+    matches!(c, '\u{0009}'..='\u{000D}' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}')
+}
+
 pub(crate) struct ReadWithPrior {
     pub value: Value,
     pub prior: Option<Value>,
+    pub example: Option<SheetExample>,
 }
 
 pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
@@ -451,6 +463,20 @@ pub(crate) fn read_with_prior(
     } else {
         (bounded_payload(&rows)?, None)
     };
+    // Compute the byte offset from the selected-sheet header, never by
+    // searching the caller path or payload. Ordinary names keep the
+    // existing single-allocation display path.
+    let js_example = if sheet.chars().any(js_space) {
+        sheet.as_str()
+    } else {
+        "Sheet1"
+    };
+    let proof = (allow_shrink && example != js_example && example.len() <= 128 && js_example.len() <= 128)
+        .then(|| SheetExample {
+            offset: format!("[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"").len(),
+            old: example.to_owned(),
+            new: js_example.to_owned(),
+        });
     let display = |payload: String| {
         crate::wire::ok(format!(
             "[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"{example}!E5\", content: [[newValue]]}}). read_file accepts the same range form, or pass sheet + range separately.]\n\n{payload}"
@@ -459,6 +485,7 @@ pub(crate) fn read_with_prior(
     Ok(ReadWithPrior {
         value: display(payload),
         prior: prior.map(display),
+        example: proof,
     })
 }
 
