@@ -72,6 +72,7 @@ jobs:
             python3 tests/cross_volume_move_parity.py candidate
             python3 tests/device_metadata_parity.py
             python3 tests/file_response_parity.py candidate
+            python3 tests/read_argument_parity.py candidate
             # Original-source and baseline-byte comparisons were separately
             # validated; generic CI exercises candidate contents and checksums
             # without rebuilding the frozen upstream Node implementation.

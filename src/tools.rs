@@ -18,6 +18,19 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 const MAX_BYTES: u64 = 1024 * 1024;
+
+// Optional origin selectors are typed; a malformed selector must not be
+// treated as an omitted LLM-facing request.
+fn read_origin(args: &Value) -> Result<bool> {
+    match args.get("origin") {
+        None => Ok(false),
+        Some(value) => match value.as_str() {
+            Some("ui") => Ok(true),
+            Some("llm") => Ok(false),
+            _ => bail!("origin must be ui or llm"),
+        },
+    }
+}
 pub const READ_ONLY: &[&str] = &[
     "read_file",
     "read_multiple_files",
@@ -1239,8 +1252,21 @@ impl Executor {
     fn read_local(&self, a: &Value) -> Result<Value> {
         let path = a["path"].as_str().context("missing path")?;
         let p = self.relative(path)?;
-        let ui = a["origin"].as_str() == Some("ui");
-        if self.dir.metadata(&p)?.is_dir() {
+        let metadata = self.dir.metadata(&p)?;
+        if let Some(value) = a.get("isUrl") {
+            ensure!(value.is_boolean(), "isUrl must be boolean");
+        }
+        let ui = read_origin(a)?;
+        // Directory and image results ignore pagination, as before. Reject
+        // only nonnumeric values there; regular-file integer parsing remains
+        // unchanged except that explicit null is no longer an omission.
+        if let Some(value) = a.get("offset") {
+            ensure!(value.is_number(), "offset must be integer");
+        }
+        if let Some(value) = a.get("length") {
+            ensure!(value.is_number(), "length must be a non-negative integer");
+        }
+        if metadata.is_dir() {
             let listing = file_view::list(&self.dir, &p, 2)?;
             let mut result = ok(if ui {
                 listing
@@ -1281,17 +1307,15 @@ impl Executor {
             );
         }
         let default = self.config.read_limit();
-        let offset = if a["offset"].is_null() {
-            0
-        } else {
-            a["offset"].as_i64().context("offset must be integer")?
+        let offset = match a.get("offset") {
+            None => 0,
+            Some(value) => value.as_i64().context("offset must be integer")?,
         };
-        let length = if a["length"].is_null() {
-            default
-        } else {
-            a["length"]
+        let length = match a.get("length") {
+            None => default,
+            Some(value) => value
                 .as_u64()
-                .context("length must be a non-negative integer")?
+                .context("length must be a non-negative integer")?,
         };
         let mut result = if documents::is_special(&ext) {
             let mut args = a.clone();
@@ -1418,16 +1442,16 @@ impl Executor {
             return (|| -> Result<Value> {
                 let path = a["path"].as_str().context("missing path")?;
                 let p = self.relative(path)?;
-                let depth = if a["depth"].is_null() {
-                    2
-                } else {
-                    a["depth"]
+                let depth = match a.get("depth") {
+                    None => 2,
+                    Some(value) => value
                         .as_u64()
-                        .context("depth must be a non-negative integer")?
+                        .context("depth must be a non-negative integer")?,
                 };
+                let ui = read_origin(a)?;
                 let text = file_view::list(&self.dir, &p, depth)?;
                 let mut result = ok(text);
-                if a["origin"].as_str() == Some("ui") {
+                if ui {
                     result["structuredContent"] = self.ui_metadata(&p, true, false)
                 }
                 Ok(result)
@@ -1526,6 +1550,16 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn read_origin_is_strict_optional_enum() {
+        assert!(!read_origin(&json!({})).unwrap());
+        assert!(!read_origin(&json!({"origin":"llm"})).unwrap());
+        assert!(read_origin(&json!({"origin":"ui"})).unwrap());
+        for value in [Value::Null, json!(true), json!(1), json!("unknown")] {
+            assert!(read_origin(&json!({"origin":value})).is_err());
+        }
+    }
+
     #[test]
     fn batch_json_size_exact_escaped_and_boundaries() {
         let mixed = [

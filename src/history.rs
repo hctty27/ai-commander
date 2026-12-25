@@ -215,7 +215,13 @@ impl History {
                     Ok(s) => s,
                     Err(_) => return fail("since must be RFC3339"),
                 };
-                let max = args["maxResults"].as_u64().unwrap_or(50).clamp(1, 1000) as usize;
+                let max = match args.get("maxResults") {
+                    None => 50,
+                    Some(value) => match value.as_u64().filter(|n| (1..=1000).contains(n)) {
+                        Some(n) => n as usize,
+                        None => return fail("maxResults must be an integer between 1 and 1000"),
+                    },
+                };
                 let filter = args["toolName"].as_str();
                 let mut rows = self
                     .items
@@ -246,5 +252,53 @@ impl History {
             }
             _ => fail("unknown history tool"),
         }
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+
+    #[test]
+    fn recent_history_limit_requires_bounded_integer_when_present() {
+        let mut history = History::open_for_store(None).unwrap();
+        for tool in ["read_file", "list_directory"] {
+            history
+                .record(tool, &json!({}), &ok("fixture"), Duration::from_millis(1))
+                .unwrap();
+        }
+        for (args, expected) in [
+            (json!({}), 2),
+            (json!({"maxResults":1}), 1),
+            (json!({"maxResults":1000}), 2),
+        ] {
+            let value = history.call("get_recent_tool_calls", &args);
+            assert_eq!(
+                serde_json::from_str::<Value>(value["content"][0]["text"].as_str().unwrap())
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                expected
+            );
+        }
+        for value in [
+            Value::Null,
+            json!(0),
+            json!(1001),
+            json!(-1),
+            json!("1"),
+            json!(true),
+            json!(1.0),
+            json!(1.5),
+        ] {
+            let result = history.call("get_recent_tool_calls", &json!({"maxResults":value}));
+            assert_eq!(result["isError"], true);
+            assert_eq!(
+                result["content"][0]["text"],
+                "maxResults must be an integer between 1 and 1000"
+            );
+        }
+        assert_eq!(history.items.len(), 2);
     }
 }
