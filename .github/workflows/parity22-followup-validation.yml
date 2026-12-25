@@ -1,0 +1,408 @@
+name: Focused parity 22 follow-up one-shot
+on:
+  push:
+    branches:
+      - 'test/parity22-followup-20261225-fmt-once'
+permissions:
+  contents: read
+concurrency:
+  group: parity22-followup-once-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    outputs:
+      before_sha: ${{ steps.pack.outputs.before_sha }}
+      after_sha: ${{ steps.pack.outputs.after_sha }}
+      agent_sha: ${{ steps.pack.outputs.agent_sha }}
+      server_sha: ${{ steps.pack.outputs.server_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact combined source, eight blobs and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 96cee55b3d81598a230e17c6f7f10e92b152ec35
+          test "$(git rev-parse HEAD^^)" = 36a7a4e49fc97a6b369b9b5df6d69eb31d00d024
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^^)" = b5c9d03ddb3237645db937718fb7b3d90bee4c6f
+          test "$(git show -s --format=%T HEAD^)" = e10f45485c1153244a2c550caa2788b6e1f1117c
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity22-followup-validation.yml
+          printf '%s\n' src/excel_edit.rs src/excel_read.rs src/excel_text_escapes.rs src/search.rs tests/anchored_prefix_benchmark.py tests/excel_escape_edges_parity.py tests/excel_escape_parity.py tests/excel_text_read_benchmark.py | LC_ALL=C sort > "$RUNNER_TEMP/expected-paths"
+          git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort > "$RUNNER_TEMP/actual-paths"
+          cmp "$RUNNER_TEMP/expected-paths" "$RUNNER_TEMP/actual-paths"
+          test "$(git rev-parse 'HEAD^:src/excel_edit.rs')" = 33e976016cb9c1b05364518f9de30c0dba5ad7b7
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 33e976016cb9c1b05364518f9de30c0dba5ad7b7
+          test "$(git rev-parse 'HEAD^:src/excel_read.rs')" = af82cde045461c4ad0e65fb1df923f6d3b22dbe8
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = af82cde045461c4ad0e65fb1df923f6d3b22dbe8
+          test "$(git rev-parse 'HEAD^:src/excel_text_escapes.rs')" = 1e8d807780f185d82d3f895526c90a7f53e88597
+          test "$(git rev-parse 'HEAD:src/excel_text_escapes.rs')" = 1e8d807780f185d82d3f895526c90a7f53e88597
+          test "$(git rev-parse 'HEAD^:src/search.rs')" = 7cd20bd2f128f8f95c9c9a3504de731437f2e218
+          test "$(git rev-parse 'HEAD:src/search.rs')" = 7cd20bd2f128f8f95c9c9a3504de731437f2e218
+          test "$(git rev-parse 'HEAD^:tests/anchored_prefix_benchmark.py')" = b27b5918fc9cf056e870193f3abb7dcc321038d4
+          test "$(git rev-parse 'HEAD:tests/anchored_prefix_benchmark.py')" = b27b5918fc9cf056e870193f3abb7dcc321038d4
+          test "$(git rev-parse 'HEAD^:tests/excel_escape_edges_parity.py')" = 2bb7fea16b87e943b49e66ff15f64e9f565ba4ba
+          test "$(git rev-parse 'HEAD:tests/excel_escape_edges_parity.py')" = 2bb7fea16b87e943b49e66ff15f64e9f565ba4ba
+          test "$(git rev-parse 'HEAD^:tests/excel_escape_parity.py')" = 978ff1cf17ff997750624bed1060540a25862d09
+          test "$(git rev-parse 'HEAD:tests/excel_escape_parity.py')" = 978ff1cf17ff997750624bed1060540a25862d09
+          test "$(git rev-parse 'HEAD^:tests/excel_text_read_benchmark.py')" = 4bd9a482be74a8cf9e15f1203339bb9852e0698d
+          test "$(git rev-parse 'HEAD:tests/excel_text_read_benchmark.py')" = 4bd9a482be74a8cf9e15f1203339bb9852e0698d
+          git rev-parse HEAD HEAD^ HEAD^^
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Fail before compiling if exact committed code does not format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+          python3 -m py_compile tests/anchored_prefix_benchmark.py tests/excel_text_read_benchmark.py tests/excel_escape_parity.py tests/excel_escape_edges_parity.py
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Run focused actual unit tests and build candidate MCP binaries once
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --lib search::tests --color never -- --nocapture | tee "$RUNNER_TEMP/search-unit.txt"
+          grep -F '18 passed; 0 failed' "$RUNNER_TEMP/search-unit.txt"
+          cargo +1.91.1 test --locked --lib text_escapes::tests --color never -- --nocapture | tee "$RUNNER_TEMP/excel-unit.txt"
+          grep -F '3 passed; 0 failed' "$RUNNER_TEMP/excel-unit.txt"
+          cargo +1.91.1 build --locked --bin agent --bin server
+      - name: Build two same-profile exact direct drivers once
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/aic-baseline-src" 36a7a4e49fc97a6b369b9b5df6d69eb31d00d024
+          test "$(git -C "$RUNNER_TEMP/aic-baseline-src" rev-parse HEAD)" = 36a7a4e49fc97a6b369b9b5df6d69eb31d00d024
+          (
+            cd "$RUNNER_TEMP/aic-baseline-src"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/aic-release-before" cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example performance_driver
+          )
+          CARGO_TARGET_DIR="$RUNNER_TEMP/aic-release-after" cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example performance_driver
+      - name: Pack exact same-run synthetic test binaries and checksums
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-focused"
+          mkdir -p "$d/drivers/before/examples" "$d/drivers/after/examples" "$d/mcp"
+          install -m 0755 "$RUNNER_TEMP/aic-release-before/release/examples/performance_driver" "$d/drivers/before/examples/"
+          install -m 0755 "$RUNNER_TEMP/aic-release-after/release/examples/performance_driver" "$d/drivers/after/examples/"
+          install -m 0755 target/debug/agent target/debug/server "$d/mcp/"
+          before="$(sha256sum "$d/drivers/before/examples/performance_driver" | cut -d ' ' -f1)"
+          after="$(sha256sum "$d/drivers/after/examples/performance_driver" | cut -d ' ' -f1)"
+          agent="$(sha256sum "$d/mcp/agent" | cut -d ' ' -f1)"
+          server="$(sha256sum "$d/mcp/server" | cut -d ' ' -f1)"
+          test "$before" != "$after"
+          printf '%s\n' "before_sha=$before" "after_sha=$after" "agent_sha=$agent" "server_sha=$server" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aic-parity22-followup-drivers
+          path: ${{ runner.temp }}/aic-focused/drivers/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aic-parity22-followup-mcp
+          path: ${{ runner.temp }}/aic-focused/mcp/
+          if-no-files-found: error
+          retention-days: 1
+
+  search:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact combined source, eight blobs and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 96cee55b3d81598a230e17c6f7f10e92b152ec35
+          test "$(git rev-parse HEAD^^)" = 36a7a4e49fc97a6b369b9b5df6d69eb31d00d024
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^^)" = b5c9d03ddb3237645db937718fb7b3d90bee4c6f
+          test "$(git show -s --format=%T HEAD^)" = e10f45485c1153244a2c550caa2788b6e1f1117c
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity22-followup-validation.yml
+          printf '%s\n' src/excel_edit.rs src/excel_read.rs src/excel_text_escapes.rs src/search.rs tests/anchored_prefix_benchmark.py tests/excel_escape_edges_parity.py tests/excel_escape_parity.py tests/excel_text_read_benchmark.py | LC_ALL=C sort > "$RUNNER_TEMP/expected-paths"
+          git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort > "$RUNNER_TEMP/actual-paths"
+          cmp "$RUNNER_TEMP/expected-paths" "$RUNNER_TEMP/actual-paths"
+          test "$(git rev-parse 'HEAD^:src/excel_edit.rs')" = 33e976016cb9c1b05364518f9de30c0dba5ad7b7
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 33e976016cb9c1b05364518f9de30c0dba5ad7b7
+          test "$(git rev-parse 'HEAD^:src/excel_read.rs')" = af82cde045461c4ad0e65fb1df923f6d3b22dbe8
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = af82cde045461c4ad0e65fb1df923f6d3b22dbe8
+          test "$(git rev-parse 'HEAD^:src/excel_text_escapes.rs')" = 1e8d807780f185d82d3f895526c90a7f53e88597
+          test "$(git rev-parse 'HEAD:src/excel_text_escapes.rs')" = 1e8d807780f185d82d3f895526c90a7f53e88597
+          test "$(git rev-parse 'HEAD^:src/search.rs')" = 7cd20bd2f128f8f95c9c9a3504de731437f2e218
+          test "$(git rev-parse 'HEAD:src/search.rs')" = 7cd20bd2f128f8f95c9c9a3504de731437f2e218
+          test "$(git rev-parse 'HEAD^:tests/anchored_prefix_benchmark.py')" = b27b5918fc9cf056e870193f3abb7dcc321038d4
+          test "$(git rev-parse 'HEAD:tests/anchored_prefix_benchmark.py')" = b27b5918fc9cf056e870193f3abb7dcc321038d4
+          test "$(git rev-parse 'HEAD^:tests/excel_escape_edges_parity.py')" = 2bb7fea16b87e943b49e66ff15f64e9f565ba4ba
+          test "$(git rev-parse 'HEAD:tests/excel_escape_edges_parity.py')" = 2bb7fea16b87e943b49e66ff15f64e9f565ba4ba
+          test "$(git rev-parse 'HEAD^:tests/excel_escape_parity.py')" = 978ff1cf17ff997750624bed1060540a25862d09
+          test "$(git rev-parse 'HEAD:tests/excel_escape_parity.py')" = 978ff1cf17ff997750624bed1060540a25862d09
+          test "$(git rev-parse 'HEAD^:tests/excel_text_read_benchmark.py')" = 4bd9a482be74a8cf9e15f1203339bb9852e0698d
+          test "$(git rev-parse 'HEAD:tests/excel_text_read_benchmark.py')" = 4bd9a482be74a8cf9e15f1203339bb9852e0698d
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/download-artifact@v4
+        with:
+          name: aic-parity22-followup-drivers
+          path: ${{ runner.temp }}/aic-drivers
+      - name: Verify exact same-run direct drivers
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ needs.build.outputs.before_sha }}
+          AFTER_SHA: ${{ needs.build.outputs.after_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BEFORE_SHA" =~ ^[0-9a-f]{64}$ && "$AFTER_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$BEFORE_SHA" != "$AFTER_SHA"
+          cd "$RUNNER_TEMP/aic-drivers"
+          printf '%s  %s\n' "$BEFORE_SHA" before/examples/performance_driver "$AFTER_SHA" after/examples/performance_driver | sha256sum -c -
+          chmod 0755 before/examples/performance_driver after/examples/performance_driver
+      - name: Check out exact public DesktopCommanderMCP original
+        uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Install isolated benchmark dependencies and compile frozen original
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          test -f dist/index.js
+          rg --version
+      - name: Compare real direct handlers and full completed search timings
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/search-home"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+              "$4" "$5/tests/anchored_prefix_benchmark.py" \
+              --baseline-bin-dir "$6/before" --candidate-bin-dir "$6/after" \
+              --upstream "$5/frozen-upstream" --output "$7"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/search-home" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/aic-drivers" "$RUNNER_TEMP/search-result.json"
+      - name: Apply prereviewed paired timing gate without hiding raw results
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/search-result.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["edge_cases"] == 17
+          assert report["timed_samples"] == 819
+          names = {"positive", "mixed", "negative", "dense_anchored", "small_anchored", "dense_literal_control", "small_literal_control"}
+          modes = {"rust_before", "rust_core", "upstream_handlers"}
+          assert set(report["warm"]) == set(report["cold"]) == names
+          for label, count in (("warm", 36), ("cold", 3)):
+              for mode_stats in report[label].values():
+                  assert set(mode_stats) == modes
+                  assert all(x["n"] == count for x in mode_stats.values())
+          failures = []
+          for name, values in report["warm"].items():
+              before, after = values["rust_before"], values["rust_core"]
+              if name in ("positive", "mixed") and after["p50_ms"] > before["p50_ms"] * 0.90:
+                  failures.append(name + " p50 gain below 10%")
+              for metric in ("p50_ms", "p95_ms"):
+                  if name in ("positive", "mixed") and metric == "p50_ms":
+                      continue
+                  if after[metric] - before[metric] > max(before[metric] * 0.10, 0.3):
+                      failures.append(name + " " + metric + " regression above gate")
+          print("SEARCH TIMING GATE", json.dumps({"failures": failures, "cold_scope": "descriptive only"}))
+          if failures:
+              raise SystemExit("anchored search timing gate failed; do not promote")
+          PY
+
+  excel:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact combined source, eight blobs and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 96cee55b3d81598a230e17c6f7f10e92b152ec35
+          test "$(git rev-parse HEAD^^)" = 36a7a4e49fc97a6b369b9b5df6d69eb31d00d024
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^^)" = b5c9d03ddb3237645db937718fb7b3d90bee4c6f
+          test "$(git show -s --format=%T HEAD^)" = e10f45485c1153244a2c550caa2788b6e1f1117c
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity22-followup-validation.yml
+          printf '%s\n' src/excel_edit.rs src/excel_read.rs src/excel_text_escapes.rs src/search.rs tests/anchored_prefix_benchmark.py tests/excel_escape_edges_parity.py tests/excel_escape_parity.py tests/excel_text_read_benchmark.py | LC_ALL=C sort > "$RUNNER_TEMP/expected-paths"
+          git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort > "$RUNNER_TEMP/actual-paths"
+          cmp "$RUNNER_TEMP/expected-paths" "$RUNNER_TEMP/actual-paths"
+          test "$(git rev-parse 'HEAD^:src/excel_edit.rs')" = 33e976016cb9c1b05364518f9de30c0dba5ad7b7
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 33e976016cb9c1b05364518f9de30c0dba5ad7b7
+          test "$(git rev-parse 'HEAD^:src/excel_read.rs')" = af82cde045461c4ad0e65fb1df923f6d3b22dbe8
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = af82cde045461c4ad0e65fb1df923f6d3b22dbe8
+          test "$(git rev-parse 'HEAD^:src/excel_text_escapes.rs')" = 1e8d807780f185d82d3f895526c90a7f53e88597
+          test "$(git rev-parse 'HEAD:src/excel_text_escapes.rs')" = 1e8d807780f185d82d3f895526c90a7f53e88597
+          test "$(git rev-parse 'HEAD^:src/search.rs')" = 7cd20bd2f128f8f95c9c9a3504de731437f2e218
+          test "$(git rev-parse 'HEAD:src/search.rs')" = 7cd20bd2f128f8f95c9c9a3504de731437f2e218
+          test "$(git rev-parse 'HEAD^:tests/anchored_prefix_benchmark.py')" = b27b5918fc9cf056e870193f3abb7dcc321038d4
+          test "$(git rev-parse 'HEAD:tests/anchored_prefix_benchmark.py')" = b27b5918fc9cf056e870193f3abb7dcc321038d4
+          test "$(git rev-parse 'HEAD^:tests/excel_escape_edges_parity.py')" = 2bb7fea16b87e943b49e66ff15f64e9f565ba4ba
+          test "$(git rev-parse 'HEAD:tests/excel_escape_edges_parity.py')" = 2bb7fea16b87e943b49e66ff15f64e9f565ba4ba
+          test "$(git rev-parse 'HEAD^:tests/excel_escape_parity.py')" = 978ff1cf17ff997750624bed1060540a25862d09
+          test "$(git rev-parse 'HEAD:tests/excel_escape_parity.py')" = 978ff1cf17ff997750624bed1060540a25862d09
+          test "$(git rev-parse 'HEAD^:tests/excel_text_read_benchmark.py')" = 4bd9a482be74a8cf9e15f1203339bb9852e0698d
+          test "$(git rev-parse 'HEAD:tests/excel_text_read_benchmark.py')" = 4bd9a482be74a8cf9e15f1203339bb9852e0698d
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/download-artifact@v4
+        with:
+          name: aic-parity22-followup-drivers
+          path: ${{ runner.temp }}/aic-drivers
+      - uses: actions/download-artifact@v4
+        with:
+          name: aic-parity22-followup-mcp
+          path: ${{ runner.temp }}/aic-candidate-mcp
+      - name: Verify same-run candidate test binaries and paired drivers
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ needs.build.outputs.before_sha }}
+          AFTER_SHA: ${{ needs.build.outputs.after_sha }}
+          AGENT_SHA: ${{ needs.build.outputs.agent_sha }}
+          SERVER_SHA: ${{ needs.build.outputs.server_sha }}
+        run: |
+          set -euo pipefail
+          for hash in "$BEFORE_SHA" "$AFTER_SHA" "$AGENT_SHA" "$SERVER_SHA"; do
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+          done
+          test "$BEFORE_SHA" != "$AFTER_SHA"
+          cd "$RUNNER_TEMP/aic-drivers"
+          printf '%s  %s\n' "$BEFORE_SHA" before/examples/performance_driver "$AFTER_SHA" after/examples/performance_driver | sha256sum -c -
+          chmod 0755 before/examples/performance_driver after/examples/performance_driver
+          cd "$RUNNER_TEMP/aic-candidate-mcp"
+          printf '%s  %s\n' "$AGENT_SHA" agent "$SERVER_SHA" server | sha256sum -c -
+          chmod 0755 agent server
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Generate disposable fixtures and verify frozen ExcelJS oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 unzip
+          d="$RUNNER_TEMP/excel-fixtures"
+          mkdir -p "$d" "$RUNNER_TEMP/excel-home"
+          python3 tests/excel_escape_fixture.py "$d/escapes.xlsx"
+          python3 tests/excel_escape_edges_fixture.py "$d/escapes.xlsx" "$d/edges.xlsx"
+          curl -fsSL --max-time 120 https://registry.npmjs.org/exceljs/-/exceljs-4.4.0.tgz -o "$d/exceljs.tgz"
+          actual="$(openssl dgst -sha512 -binary "$d/exceljs.tgz" | base64 -w0)"
+          test "$actual" = 'XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg=='
+          tar -xOf "$d/exceljs.tgz" package/dist/exceljs.min.js > "$d/exceljs.cjs"
+          printf '%s  %s\n' 7e49da68588e250dbb8bba190d2caa8ab3787cc0284bda1d8b2f805c4df742c9 "$d/exceljs.cjs" | sha256sum -c -
+          oracle() {
+            sudo unshare --net -- bash -ceu '
+              ip link set lo up
+              exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+                "$4" "$5" "$6" "$7" "$8" "$9"
+            ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/excel-home" "$(command -v node)" "$PWD/tests/excel_escape_reference.cjs" "$d/exceljs.cjs" "$1" "$2" "$3"
+          }
+          oracle "$d/escapes.xlsx" "$d/escapes-reference.json" 19
+          oracle "$d/edges.xlsx" "$d/edges-reference.json" 14
+          cmp tests/excel_escape_reference.json "$d/escapes-reference.json"
+          cmp tests/excel_escape_edges_reference.json "$d/edges-reference.json"
+          sha256sum "$d/escapes-reference.json" "$d/edges-reference.json"
+      - name: Retrieve exact immutable integration-22 MCP artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-baseline-mcp"
+          mkdir -p "$d"
+          for id in 17825611373 17824849002; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' 04e4ee95885a492bc4886cf494d6aebaac0558d63e91387c0cb1d7fe23673996 17825611373.zip e0edc517df0b35cdf95e1cf55c63b4ee71bb18ffd987c9bea9ef0d09cc83e633 17824849002.zip | sha256sum -c -
+          unzip -p 17825611373.zip agent > agent
+          unzip -p 17825611373.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17824849002.zip server > server
+          unzip -p 17824849002.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Compare actual candidate and exact22 MCP behavior with regenerated oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/excel-fixtures"
+          run_mcp() {
+            sudo unshare --net -- bash -ceu '
+              ip link set lo up
+              exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_EXCEL_BIN="$4" \
+                "$5" "$6" "$7" "$8" "$9"
+            ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/excel-home" "$1" "$(command -v python3)" "$2" "$3" "$4" "$5"
+          }
+          run_mcp "$RUNNER_TEMP/aic-candidate-mcp" "$PWD/tests/excel_escape_parity.py" candidate "$d/escapes.xlsx" "$d/escapes-reference.json"
+          run_mcp "$RUNNER_TEMP/aic-candidate-mcp" "$PWD/tests/excel_escape_edges_parity.py" candidate "$d/edges.xlsx" "$d/edges-reference.json"
+          run_mcp "$RUNNER_TEMP/aic-baseline-mcp" "$PWD/tests/excel_escape_parity.py" baseline22 "$d/escapes.xlsx" "$d/escapes-reference.json"
+          run_mcp "$RUNNER_TEMP/aic-baseline-mcp" "$PWD/tests/excel_escape_edges_parity.py" baseline22 "$d/edges.xlsx" "$d/edges-reference.json"
+      - name: Compare paired ordinary dense XLSX read timing and memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+              "$4" "$5/tests/excel_text_read_benchmark.py" \
+              "$6/before/examples/performance_driver" "$6/after/examples/performance_driver" "$7"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/excel-home" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/aic-drivers" "$RUNNER_TEMP/excel-timing.json"
+          python3 - "$RUNNER_TEMP/excel-timing.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert len(report) == 4
+          for r in report:
+              assert r["exact_response_parity"]
+              assert len(r["rounds"]) == 3
+              assert all(len(v) == 40 for block in r["rounds"] for v in block["samples_ms"].values())
+              assert not r["timing_gate_failed"]
+          print("EXCEL MEMORY REVIEW", json.dumps([{k:r[k] for k in ("kind", "offset", "length", "VmHWM_KiB", "VmHWM_delta_KiB", "memory_review_needed")} for r in report]))
+          PY
