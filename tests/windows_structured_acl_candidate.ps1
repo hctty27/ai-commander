@@ -12,7 +12,8 @@ $cleanupFailures = [Collections.Generic.List[string]]::new()
 $reported = 0
 function Show-Evidence {
     $reportPath = Join-Path $fixture 'standard-report.txt'
-    if (Test-Path -LiteralPath $reportPath) {
+    # The standard user is the sole report writer. Read only after it has exited.
+    if ($standard -and $standard.HasExited -and (Test-Path -LiteralPath $reportPath)) {
         $lines = @(Get-Content -LiteralPath $reportPath -ErrorAction SilentlyContinue)
         if ($lines.Count -gt $script:reported) {
             $lines | Select-Object -Skip $script:reported | ForEach-Object { Write-Output $_ }
@@ -323,6 +324,7 @@ exit 0
         if ($standard -and -not $standard.HasExited -and -not $standard.WaitForExit(10000)) {
             $cleanupFailures.Add('standard wrapper still running')
         }
+        if ($primaryFailure -and $standard -and $standard.HasExited) { Show-Evidence }
         # Give the actual owner a normal short-logon cleanup after stopping
         # the synthetic agent; even timeout cannot leave inaccessible private
         # state behind. No credential data is read and no elevation is invoked.
