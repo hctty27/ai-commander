@@ -38,6 +38,9 @@ mod office_search;
 mod oidc_login;
 #[cfg(feature = "device-runtime")]
 mod pdf_images;
+// Experiment is compiled only into Linux device-runtime unit tests.
+#[cfg(all(test, target_os = "linux", feature = "device-runtime"))]
+mod pdf_layout_dev;
 #[cfg(feature = "device-runtime")]
 mod pdf_markdown;
 #[cfg(feature = "device-runtime")]
