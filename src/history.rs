@@ -207,13 +207,13 @@ impl History {
     pub fn call(&self, name: &str, args: &Value) -> Value {
         match name {
             "get_recent_tool_calls" => {
-                let since = match args["since"]
-                    .as_str()
-                    .map(DateTime::parse_from_rfc3339)
-                    .transpose()
-                {
-                    Ok(s) => s,
-                    Err(_) => return fail("since must be RFC3339"),
+                let since = match args.get("since") {
+                    None => None,
+                    Some(Value::String(value)) => match DateTime::parse_from_rfc3339(value) {
+                        Ok(date) => Some(date),
+                        Err(_) => return fail("since must be RFC3339"),
+                    },
+                    Some(_) => return fail("since must be a string when provided"),
                 };
                 let max = match args.get("maxResults") {
                     None => 50,
@@ -222,7 +222,11 @@ impl History {
                         None => return fail("maxResults must be an integer between 1 and 1000"),
                     },
                 };
-                let filter = args["toolName"].as_str();
+                let filter = match args.get("toolName") {
+                    None => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return fail("toolName must be a string when provided"),
+                };
                 let mut rows = self
                     .items
                     .iter()
@@ -298,6 +302,41 @@ mod argument_tests {
                 result["content"][0]["text"],
                 "maxResults must be an integer between 1 and 1000"
             );
+        }
+        assert_eq!(history.items.len(), 2);
+    }
+    #[test]
+    fn recent_history_filters_require_strings_when_present() {
+        let mut history = History::open_for_store(None).unwrap();
+        for name in ["read_file", "list_directory"] {
+            history
+                .record(name, &json!({}), &ok("fixture"), Duration::from_millis(1))
+                .unwrap();
+        }
+        for key in ["toolName", "since"] {
+            for value in [Value::Null, json!(0), json!(true), json!([]), json!({})] {
+                let result = history.call("get_recent_tool_calls", &json!({(key):value}));
+                assert_eq!(
+                    result,
+                    fail(&format!("{key} must be a string when provided"))
+                );
+            }
+        }
+        for (args, expected) in [
+            (json!({}), 2),
+            (json!({"toolName":"read_file"}), 1),
+            (json!({"toolName":""}), 0),
+            (json!({"since":"2000-01-01T00:00:00Z"}), 2),
+            (json!({"since":"2000-01-01T01:00:00+01:00"}), 2),
+            (
+                json!({"toolName":"read_file","since":"2000-01-01T00:00:00Z","maxResults":1}),
+                1,
+            ),
+        ] {
+            let result = history.call("get_recent_tool_calls", &args);
+            let rows: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), expected);
         }
         assert_eq!(history.items.len(), 2);
     }

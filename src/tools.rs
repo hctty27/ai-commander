@@ -19,6 +19,28 @@ use std::{
 };
 const MAX_BYTES: u64 = 1024 * 1024;
 
+// Frozen DesktopCommanderMCP chooses the range path when both range and
+// content are provided (even when text replacement arguments also exist).
+// Ordinary text cannot implement that path. Do not silently apply a text
+// mutation when the caller has selected another editing mode.
+fn validate_plain_edit_intent(args: &Value) -> Result<()> {
+    ensure!(
+        args.get("expected_replacements")
+            .is_none_or(|v| !v.is_null()),
+        "expected_replacements must be a positive integer"
+    );
+    let range = args
+        .get("range")
+        .map(|v| v.as_str().context("range must be a string"))
+        .transpose()?;
+    let has_content = args.get("content").is_some_and(|v| v.as_str() != Some(""));
+    ensure!(
+        !(range.is_some_and(|r| !r.is_empty()) && has_content),
+        "Range-based editing not supported for text files. Use old_string and new_string parameters instead."
+    );
+    Ok(())
+}
+
 // Optional origin selectors are typed; a malformed selector must not be
 // treated as an omitted LLM-facing request.
 fn read_origin(args: &Value) -> Result<bool> {
@@ -1174,6 +1196,9 @@ impl Executor {
                     ext == "docx" || !documents::is_special(&ext),
                     "structured document editing is not yet supported; original document left unchanged"
                 );
+                if ext != "docx" {
+                    validate_plain_edit_intent(a)?;
+                }
                 let old = a["old_string"]
                     .as_str()
                     .context("missing old_string; structured range not yet ported")?;
@@ -1550,6 +1575,36 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_edit_intent_rejects_conflicting_and_malformed_fields() {
+        for args in [
+            json!({"expected_replacements": null}),
+            json!({"range": null}),
+            json!({"range": false}),
+            json!({"range": 1}),
+            json!({"range": []}),
+            json!({"range": "A1", "content": null}),
+            json!({"range": "A1", "content": false}),
+            json!({"range": "A1", "content": 0}),
+            json!({"range": "A1", "content": []}),
+            json!({"range": "A1", "content": {}}),
+            json!({"range": " ", "content": "x"}),
+        ] {
+            assert!(validate_plain_edit_intent(&args).is_err());
+        }
+        for args in [
+            json!({}),
+            json!({"expected_replacements": 1}),
+            json!({"range": "A1"}),
+            json!({"content": null}),
+            json!({"range": "", "content": []}),
+            json!({"range": "A1", "content": ""}),
+            json!({"range": "", "content": ""}),
+        ] {
+            assert!(validate_plain_edit_intent(&args).is_ok());
+        }
+    }
+
     #[test]
     fn read_origin_is_strict_optional_enum() {
         assert!(!read_origin(&json!({})).unwrap());
