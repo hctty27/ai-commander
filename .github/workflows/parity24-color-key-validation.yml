@@ -1,0 +1,245 @@
+name: Focused parity 24 PDF color-key one-shot
+on:
+  push:
+    branches:
+      - 'test/parity24-color-key-once'
+permissions:
+  contents: read
+concurrency:
+  group: parity24-color-key-once-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pdf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact24 baseline, five reviewed candidate paths and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 09cb10651ee04db1265d9c84495469ef11418ce2
+          test "$(git rev-parse HEAD^^)" = 9dded2d9c361196edfae3494cf1ac4a79df8f0c4
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^^)" = 4401e36bca27f7108205b39da111ede3ce6f70da
+          test "$(git show -s --format=%T HEAD^)" = 9fd1364b816e136982ab47cb3c29e737bc0723f3
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity24-color-key-validation.yml
+          printf '%s\n' src/pdf_images.rs tests/pdf_explicit_mask_parity.py tests/pdf_color_key_parity.py tests/pdf_color_key_fixture.json tests/upstream_pdf_color_key_reference.mjs | LC_ALL=C sort > "$RUNNER_TEMP/expected-paths"
+          git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort > "$RUNNER_TEMP/actual-paths"
+          cmp "$RUNNER_TEMP/expected-paths" "$RUNNER_TEMP/actual-paths"
+          test "$(git rev-parse 'HEAD^^:src/pdf_images.rs')" = 15563b251d6be4468e41030195b0f9fdd375829f
+          test "$(git rev-parse 'HEAD^^:tests/pdf_explicit_mask_parity.py')" = 6b73bc92910fc30450ec74fcf48560fc833b4527
+          test "$(git rev-parse 'HEAD:src/pdf_images.rs')" = 152df487d8ae626c0a66c06f122f539e9fdfbde6
+          test "$(git rev-parse 'HEAD:tests/pdf_explicit_mask_parity.py')" = 1b57459fd3a0f354deb0144a2a2fef6daeed0ec0
+          test "$(git rev-parse 'HEAD:tests/pdf_color_key_parity.py')" = a1ba92fd9874f5222b41412248f0d970d2f17be7
+          test "$(git rev-parse 'HEAD:tests/pdf_color_key_fixture.json')" = 4b1ab46314dec12371402edfe5f3a1cc23024314
+          test "$(git rev-parse 'HEAD:tests/upstream_pdf_color_key_reference.mjs')" = b3cfd5ce100050cb6a7bb91de017eb6470dc11e9
+          git rev-parse HEAD HEAD^ HEAD^^
+      - name: Check out exact public DesktopCommanderMCP original once
+        uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Verify upstream blobs, install locked dependencies and compile once
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/pdf/extract-images.ts')" = ba523f6496a1fb489462b56d0912d4aee165549d
+          test "$(git rev-parse 'HEAD:src/tools/pdf/utils.ts')" = d35530ecd4ce0d571f7c16087e4dfc2a7842942e
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(git rev-parse 'HEAD:src/tools/schemas.ts')" = bbdb466a2af295e1c20c2f88e09736fb207ead01
+          test "$(git rev-parse 'HEAD:src/tools/edit.ts')" = 61810f58f3a4791903eab60fabf260cbb923141c
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          # npm ci verifies tarball integrity from the exact frozen lock;
+          # reject a different installed decoder or lock dependency.
+          python3 - <<'PY'
+          import json, pathlib
+          locked = json.loads(pathlib.Path("package-lock.json").read_text())["packages"]
+          expected = {
+              "unpdf": ("1.9.1", "sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=="),
+              "sharp": ("0.35.5", "sha512-Ywn4OnzGukp7CDMrp08RQ50YKmuwG47brZgIVPTvBaaAfQlRlygrRqSrxdCiL9M+LlzLBiJ68IR1QqvzHyjC7g=="),
+          }
+          for name, (version, integrity) in expected.items():
+              entry = locked["node_modules/" + name]
+              installed = json.loads((pathlib.Path("node_modules") / name / "package.json").read_text())
+              assert entry["version"] == installed["version"] == version
+              assert installed["name"] == name
+              assert entry["integrity"] == integrity
+              print("PASS installed frozen dependency", name, version, integrity)
+          PY
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/tools/pdf/extract-images.js
+          test -f dist/utils/files/pdf.js
+          test -f dist/tools/edit.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/tools/pdf/extract-images.js dist/utils/files/pdf.js dist/tools/edit.js dist/handlers/filesystem-handlers.js
+      - name: First gate - actual frozen PDF color-key raw samples and WebP
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/pdf-color-key-reference"
+          mkdir -p "$d" "$RUNNER_TEMP/pdf-oracle-home"
+          python3 -m py_compile tests/pdf_explicit_mask_parity.py tests/pdf_color_key_parity.py
+          python3 tests/pdf_color_key_parity.py fixture "$d/fixtures"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" DESKTOP_COMMANDER_DISABLE_TELEMETRY=1 \
+              "$4" "$5/tests/upstream_pdf_color_key_reference.mjs" "$5/frozen-upstream" "$6/fixtures" "$6/oracle"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-oracle-home" "$(command -v node)" "$PWD" "$d" | tee "$d/oracle-log.txt"
+          test "$(grep -c '^PASS frozen raw exact RGBA' "$d/oracle-log.txt")" = 13
+          test "$(grep -c '^PASS frozen handler image and page order' "$d/oracle-log.txt")" = 6
+          test "$(find "$d/oracle" -name '*.json' -type f | wc -l)" = 6
+          (
+            cd "$d"
+            find fixtures oracle -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+          ) > "$d/SHA256SUMS"
+      - name: Install pinned Rust only after the actual frozen PDF gate
+        run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Fail on a formatting delta without changing exact reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Actual native raw-sample unit and existing PDF regression units
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --lib pdf_images::tests --color never -- --nocapture | tee "$RUNNER_TEMP/pdf-unit.txt"
+          grep -F '5 passed; 0 failed' "$RUNNER_TEMP/pdf-unit.txt"
+      - name: Build candidate MCP binaries once
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 build --locked --bin agent --bin server
+          sha256sum target/debug/agent target/debug/server
+      - name: Retrieve only immutable baseline24 artifacts from the verified run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-baseline-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51742306627/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json,sys
+          entries={x["id"]:x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          wanted={
+              17831498954: ("agent-linux-x86_64-musl-preview","sha256:1df9a0e0228ad30642fff8734c4e7f61a9072a594c3361587cbed5f7f9a4320d"),
+              17831543752: ("server-linux-x86_64-musl-preview","sha256:de784166f12694c43229da96a0452361840f3dfee81a3d93f7a51e4ef34e9854"),
+          }
+          for key,(name,sha) in wanted.items():
+              a=entries[key]
+              assert a["name"] == name and a["digest"] == sha and not a["expired"]
+              assert a["workflow_run"]["id"] == 51742306627
+              assert a["workflow_run"]["head_sha"] == "9dded2d9c361196edfae3494cf1ac4a79df8f0c4"
+          print("PASS exact24 run, artifact identifiers and outer digests")
+          PY
+          for id in 17831498954 17831543752; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' 1df9a0e0228ad30642fff8734c4e7f61a9072a594c3361587cbed5f7f9a4320d 17831498954.zip de784166f12694c43229da96a0452361840f3dfee81a3d93f7a51e4ef34e9854 17831543752.zip | sha256sum -c -
+          unzip -p 17831498954.zip agent > agent
+          unzip -p 17831498954.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17831543752.zip server > server
+          unzip -p 17831543752.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Compare exact24 baseline omissions and candidate actual color-key MCP output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pdf-mcp-home"
+          run_pdf() {
+            sudo unshare --net -- bash -ceu '
+              ip link set lo up
+              exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+                "$4" "$5/tests/pdf_color_key_parity.py" "$6" "$7" --bin "$8"
+            ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-mcp-home" "$(command -v python3)" "$PWD" "$1" "$2" "$3"
+          }
+          run_pdf baseline "$RUNNER_TEMP/pdf-baseline-results" "$RUNNER_TEMP/aic-baseline-mcp" | tee "$RUNNER_TEMP/pdf-baseline.txt"
+          run_pdf candidate "$RUNNER_TEMP/pdf-candidate-results" "$PWD/target/debug" | tee "$RUNNER_TEMP/pdf-candidate.txt"
+          test "$(grep -c '^PASS color key exact24 baseline omissions' "$RUNNER_TEMP/pdf-baseline.txt")" = 6
+          test "$(grep -c '^PASS color key candidate' "$RUNNER_TEMP/pdf-candidate.txt")" = 6
+          test "$(grep -c '^PASS bounded color-key refusal' "$RUNNER_TEMP/pdf-candidate.txt")" = 18
+          grep -F 'PASS valid color-key remains readable after denials' "$RUNNER_TEMP/pdf-candidate.txt"
+          grep -F 'PASS outside color-key PDF remains inaccessible and unchanged' "$RUNNER_TEMP/pdf-candidate.txt"
+      - name: Re-run existing explicit-mask candidate regression including the formerly unsupported valid zero range
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+              "$4" "$5/tests/pdf_explicit_mask_parity.py" candidate "$6" --bin "$7"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-mcp-home" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-explicit-results" "$PWD/target/debug" | tee "$RUNNER_TEMP/pdf-explicit.txt"
+          test "$(grep -c '^PASS bounded explicit mask refusal' "$RUNNER_TEMP/pdf-explicit.txt")" = 19
+          grep -F 'PASS valid zero-range RGB color key succeeds and preserves bytes and mode' "$RUNNER_TEMP/pdf-explicit.txt"
+          grep -F 'PASS valid explicit mask remains readable after refusals' "$RUNNER_TEMP/pdf-explicit.txt"
+          grep -F 'PASS outside explicit-mask PDF remains inaccessible and unchanged' "$RUNNER_TEMP/pdf-explicit.txt"
+      - name: Verify unchanged first-gate reference and compare actual native WebP using the same locked installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/pdf-color-key-reference"
+          (
+            cd "$d"
+            sha256sum -c SHA256SUMS
+          )
+          (
+            cd frozen-upstream
+            test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+            test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+            node -e 'const p=require("./node_modules/sharp/package.json"); if(p.version!=="0.35.5" || require("sharp").versions.sharp!=="0.35.5") throw Error("wrong Sharp")'
+          )
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" DESKTOP_COMMANDER_DISABLE_TELEMETRY=1 \
+              "$4" "$5/tests/upstream_pdf_color_key_reference.mjs" "$5/frozen-upstream" "$6/fixtures" "$6/oracle" "$7"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-mcp-home" "$(command -v node)" "$PWD" "$d" "$RUNNER_TEMP/pdf-candidate-results" | tee "$RUNNER_TEMP/pdf-color-key-pixels.txt"
+          grep -F 'PASS actual native MCP and frozen original decoded color-key WebP' "$RUNNER_TEMP/pdf-color-key-pixels.txt"
+          grep -F 'painted: 26' "$RUNNER_TEMP/pdf-color-key-pixels.txt"
