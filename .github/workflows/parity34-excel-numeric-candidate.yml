@@ -1,0 +1,217 @@
+name: Focused exact34 Excel numeric nonshrinking candidate
+on:
+  push:
+    branches:
+      - 'test/parity34-excel-numeric-filler-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: excel-numeric-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage34 and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 0b6b99a69cfad6e5058c70e582799b42d562df9c
+          test "$(git rev-parse HEAD^^)" = 332c8f9a1db7d28358aa37ef779e92dc484fc74a
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = 50ead52b6b88b2e90e6c09204f029926939bb65b
+          test "$(git show -s --format=%T HEAD^^)" = 8a69840c008752835c9ce1f38093acf7b8886ae9
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/excel_read.rs tests/excel_numeric_candidate_parity.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity34-excel-numeric-candidate.yml
+          test "$(git rev-parse 'HEAD:tests/excel_numeric_candidate_parity.py')" = f258758cf3c46f5f3b94d9a9a7af1f2aa8146314
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = dec53e22044698c47103b78513a1de577bdf4c1c
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 8925ec955137590ed9d2a7bf661aa6acf2daca19
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 2487652a4ebda6e64138f737c5064d5e49b31dd7
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          test "$(git rev-parse 'HEAD^^:src/excel_read.rs')" = af82cde045461c4ad0e65fb1df923f6d3b22dbe8
+          test "$(git rev-parse 'HEAD:tests/excel_date_fixture.json')" = 246cef60ba838f11191abe46cad7855a17574e8f
+          test "$(git rev-parse 'HEAD:tests/excel_merged_reference.json')" = 347780f20a98f5254bf57d868e6a6ad5115afd20
+          test "$(git rev-parse 'HEAD:tests/excel_shared_formula_parity.py')" = 06a5186cf25a2af8eca328a6c13ad71add972648
+          test "$(git rev-parse 'HEAD:tests/excel_shared_formula_fixture.json')" = 0e2453d7db29886da17fe7038a6ce1972d95c1ca
+          test "$(git rev-parse 'HEAD:tests/excel_escape_parity.py')" = 978ff1cf17ff997750624bed1060540a25862d09
+          test "$(git rev-parse 'HEAD:tests/excel_escape_edges_parity.py')" = 2bb7fea16b87e943b49e66ff15f64e9f565ba4ba
+          test "$(git rev-parse 'HEAD:tests/excel_escape_fixture.py')" = 16d9012cc38a1e3a16917be3ec0a5f321f91847d
+          test "$(git rev-parse 'HEAD:tests/excel_escape_edges_fixture.py')" = 05452d43a1dd1d4b07e6449811be8f8bfe4e9c09
+          test "$(git rev-parse 'HEAD:tests/excel_escape_reference.json')" = 10638c264aaa0d6f9dd6c58e5ea75a5397e2cb59
+          test "$(git rev-parse 'HEAD:tests/excel_escape_edges_reference.json')" = 083876638fec481aed59682940c745b097fc15b0
+          test "$(git rev-parse 'HEAD:tests/excel_inline_extent_native.py')" = eb5ffb684742cd5766aee03aa4d81263f416b23e
+          python3 -m py_compile tests/excel_numeric_candidate_parity.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream with exact lock and ExcelJS
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/utils/files/excel.ts')" = ac10ecc3ca19fd6a627824e97b0486d9639b160a
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/exceljs/package.json").version')" = 4.4.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/exceljs"].integrity')" = 'sha512-XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/utils/files/excel.js
+      - name: Retrieve only exact stage34 verified artifacts from run 51830344352
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage34-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51830344352/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17866275543: ("agent-linux-x86_64-musl-preview", "sha256:d0f4e535a0d1444d121749de93376ab15e082449dbea45d2d063c6f6f8025421"),
+              17866355321: ("server-linux-x86_64-musl-preview", "sha256:a40965c569b52c7cc8c44d90bbf622bfb3e8ced9110425a45214ea82c39c2dd2"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51830344352
+              assert entry["workflow_run"]["head_sha"] == "332c8f9a1db7d28358aa37ef779e92dc484fc74a"
+          print("PASS exact34 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17866275543 17866355321; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' d0f4e535a0d1444d121749de93376ab15e082449dbea45d2d063c6f6f8025421 17866275543.zip a40965c569b52c7cc8c44d90bbf622bfb3e8ced9110425a45214ea82c39c2dd2 17866355321.zip | sha256sum -c -
+          unzip -p 17866275543.zip agent > agent
+          unzip -p 17866275543.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17866355321.zip server > server
+          unzip -p 17866355321.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Install pinned Rust and matching static target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends musl-tools
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Pinned formatter and single static candidate build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          mkdir -p "$RUNNER_TEMP/excel-numeric-evidence"
+          cargo +1.91.1 fmt
+          cargo +1.91.1 fmt --check
+          git diff --name-only > "$RUNNER_TEMP/excel-numeric-evidence/changed-paths.txt"
+          test -z "$(grep -vE '^src/excel_read\.rs$' "$RUNNER_TEMP/excel-numeric-evidence/changed-paths.txt" || true)"
+          git diff --no-ext-diff -- src/excel_read.rs | tee "$RUNNER_TEMP/excel-numeric-evidence/formatter.patch"
+          git hash-object src/excel_read.rs | tee "$RUNNER_TEMP/excel-numeric-evidence/formatted-blobs.txt"
+          sha256sum "$RUNNER_TEMP/excel-numeric-evidence/formatter.patch"
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          git diff --no-ext-diff -- src/excel_read.rs | cmp - "$RUNNER_TEMP/excel-numeric-evidence/formatter.patch"
+          git diff --name-only > "$RUNNER_TEMP/excel-numeric-evidence/changed-paths.txt"
+          test -z "$(grep -vE '^src/excel_read\.rs$' "$RUNNER_TEMP/excel-numeric-evidence/changed-paths.txt" || true)"
+          git hash-object src/excel_read.rs | cmp - "$RUNNER_TEMP/excel-numeric-evidence/formatted-blobs.txt"
+          cd target/x86_64-unknown-linux-musl/release
+          file agent server
+          ! readelf -l agent | grep -q INTERP
+          ! readelf -l server | grep -q INTERP
+          sha256sum agent server
+      - name: Original-first actual frozen then exact34 old and candidate on same numeric fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/excel-numeric-profile" "$RUNNER_TEMP/excel-numeric-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" AIC_OLD_BIN="$5" \
+              "$6" "$7/tests/excel_numeric_candidate_parity.py" candidate "$7/frozen-upstream" "$8/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/excel-numeric-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$RUNNER_TEMP/aic-stage34-mcp" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/excel-numeric-evidence"
+      - name: Existing synthetic Excel string, shared-formula, merge and escape regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d "$RUNNER_TEMP/aic-excel-numeric-regression-XXXXXX")"
+          python3 tests/excel_escape_fixture.py "$d/escapes.xlsx"
+          python3 tests/excel_escape_edges_fixture.py "$d/escapes.xlsx" "$d/edges.xlsx"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_XLSX_BIN="$4" \
+              "$5" "$6/tests/excel_shared_formula_parity.py" candidate
+            runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_EXCEL_BIN="$4" \
+              "$5" "$6/tests/excel_escape_parity.py" candidate "$7/escapes.xlsx" "$6/tests/excel_escape_reference.json"
+            runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_EXCEL_BIN="$4" \
+              "$5" "$6/tests/excel_escape_edges_parity.py" candidate "$7/edges.xlsx" "$6/tests/excel_escape_edges_reference.json"
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/excel_inline_extent_native.py"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/excel-numeric-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$d"
+      - name: Narrow typed numeric and exact existing outer-budget unit tests
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib numeric_lexeme_tests -- --nocapture
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib batch_json_size_exact_escaped_and_boundaries -- --nocapture
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib excel_edit:: -- --nocapture
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: excel-numeric-candidate-evidence
+          path: ${{ runner.temp }}/excel-numeric-evidence/
+          if-no-files-found: warn
+          retention-days: 1
