@@ -335,27 +335,46 @@ pub(super) fn spawn_reader(pipe: SharedPipe, output: Arc<Output>, stream: usize)
         let mut utf8 = Vec::new();
         let mut closing_at = None;
         let mut error = false;
+        #[cfg(aic_synthetic_terminal_diag)]
+        let mut end_reason = "unknown";
         'reading: loop {
             let closing = output.closing.load(Ordering::Acquire);
             if closing {
                 let start = *closing_at.get_or_insert_with(Instant::now);
                 if start.elapsed() >= Duration::from_millis(100) {
+                    #[cfg(aic_synthetic_terminal_diag)]
+                    { end_reason = "closing_grace"; }
                     break;
                 }
             }
             let mut op = match Io::read(pipe.clone()) {
                 Ok(op) => op,
-                Err(e) if terminal_pipe_error(&e) => break,
+                Err(e) if terminal_pipe_error(&e) => {
+                    #[cfg(aic_synthetic_terminal_diag)]
+                    { end_reason = "pipe_terminal_before_read"; }
+                    break
+                },
                 Err(_) => {
                     error = true;
+                    #[cfg(aic_synthetic_terminal_diag)]
+                    { end_reason = "read_start_error"; }
                     break;
                 }
             };
             let mut cancelling = false;
             loop {
                 match op.poll() {
-                    Ok(Some(0)) => break 'reading,
+                    Ok(Some(0)) => {
+                        #[cfg(aic_synthetic_terminal_diag)]
+                        { end_reason = "zero_byte_eof"; }
+                        break 'reading
+                    },
                     Ok(Some(n)) if n <= CHUNK => {
+                        #[cfg(aic_synthetic_terminal_diag)]
+                        {
+                            let mut b = output.buffer.lock().unwrap();
+                            b.diagnostic_raw_bytes[stream] = b.diagnostic_raw_bytes[stream].saturating_add(n as u64);
+                        }
                         let decoded = decode_chunk(&mut utf8, op.data(n), false);
                         if !decoded.is_empty() {
                             output.buffer.lock().unwrap().append(stream, &decoded);
@@ -365,13 +384,19 @@ pub(super) fn spawn_reader(pipe: SharedPipe, output: Arc<Output>, stream: usize)
                     }
                     Ok(Some(_)) => {
                         error = true;
+                        #[cfg(aic_synthetic_terminal_diag)]
+                        { end_reason = "invalid_read_count"; }
                         break 'reading;
                     }
                     Err(e) if terminal_pipe_error(&e) || cancelling && cancelled(&e) => {
+                        #[cfg(aic_synthetic_terminal_diag)]
+                        { end_reason = if terminal_pipe_error(&e) { "pipe_terminal" } else { "cancelled" }; }
                         break 'reading;
                     }
                     Err(_) => {
                         error = true;
+                        #[cfg(aic_synthetic_terminal_diag)]
+                        { end_reason = "read_completion_error"; }
                         break 'reading;
                     }
                     Ok(None) => {}
@@ -397,6 +422,8 @@ pub(super) fn spawn_reader(pipe: SharedPipe, output: Arc<Output>, stream: usize)
         b.append(stream, &last);
         b.readers = b.readers.saturating_sub(1);
         b.read_error |= error;
+        #[cfg(aic_synthetic_terminal_diag)]
+        { b.diagnostic_reader_end[stream] = Some(end_reason); }
         drop(b);
         output.changed.notify_all();
     });

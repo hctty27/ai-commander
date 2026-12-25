@@ -238,6 +238,21 @@ fn environment(root: &Path, win: &Path, sys: &Path, exe: &Path) -> Result<Vec<u1
         ("USERPROFILE", home.to_owned()),
         ("WINDIR", win.to_owned()),
     ]);
+    #[cfg(aic_synthetic_terminal_diag)]
+    {
+        // The known single system module value only; never print the block.
+        let expected = exe.parent().map(|p| p.join("Modules"));
+        let module_matches = env.get("PSMODULEPATH").is_some_and(|v| {
+            expected.as_ref().is_some_and(|p| Path::new(v) == p.as_path())
+        });
+        let module_exists = expected.as_ref().is_some_and(|p| p.is_dir());
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "AIC_TERMINAL_MODULE {}", serde_json::json!({
+            "matches_trusted_system_modules": module_matches,
+            "trusted_modules_is_dir": module_exists,
+            "trusted_exe_is_file": exe.is_file()
+        }));
+    }
     let mut block = Vec::new();
     for (k, v) in env {
         block.extend(wide(format!("{k}={v}"))?);
@@ -253,6 +268,10 @@ pub(super) struct OwnedChild {
     pending: Option<pipe::Io>,
     exited_at: Option<Instant>,
     termination_requested: bool,
+    #[cfg(aic_synthetic_terminal_diag)]
+    diag_last: Option<Instant>,
+    #[cfg(aic_synthetic_terminal_diag)]
+    diag_enabled: bool,
 }
 pub(super) struct Spawned {
     pub(super) child: OwnedChild,
@@ -345,12 +364,44 @@ pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
             pending: None,
             exited_at: None,
             termination_requested: false,
+            #[cfg(aic_synthetic_terminal_diag)]
+            diag_last: None,
+            #[cfg(aic_synthetic_terminal_diag)]
+            diag_enabled: cmd == "Write-Output 'AIC_CONFIG_SHELL_OK'",
         },
         stdout,
         stderr,
     })
 }
 impl OwnedChild {
+    #[cfg(aic_synthetic_terminal_diag)]
+    pub(super) fn diagnostic_state(&mut self, force: bool) -> Option<serde_json::Value> {
+        let now = Instant::now();
+        if !self.diag_enabled
+            || (!force && self.diag_last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)))
+        {
+            return None;
+        }
+        self.diag_last = Some(now);
+        // Existing, already owned handles only. An unsignaled root is not an
+        // exit; a failing observation is null and never affects product state.
+        let root_signaled = wait(&self.process, 0).ok();
+        let job_active = active(&self.job).ok();
+        let root_exit = if root_signaled == Some(true) {
+            let mut code = 0;
+            (unsafe { GetExitCodeProcess(raw(&self.process), &mut code) } != 0).then_some(code)
+        } else {
+            None
+        };
+        Some(serde_json::json!({
+            "root_signaled": root_signaled,
+            "job_active": job_active,
+            "root_exit": root_exit,
+            "pending_write": self.pending.is_some(),
+            "termination_requested": self.termination_requested,
+        }))
+    }
+
     pub(super) fn poll_end(&mut self) -> Result<Option<ExitStatus>> {
         // Never use a caller-supplied PID for liveness or termination.
         if !wait(&self.process, 0)? {
@@ -377,6 +428,11 @@ impl OwnedChild {
         Ok(Some(ExitStatus::from_raw(code)))
     }
     pub(super) fn request_stop(&mut self, _grace: bool) -> Result<()> {
+        #[cfg(aic_synthetic_terminal_diag)]
+        if let Some(s) = self.diagnostic_state(true) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "AIC_TERMINAL_BEFORE_JOB_STOP {s}");
+        }
         // Windows has no generic POSIX TERM for this non-console Job tree.
         // Terminate only the owned Job; do not fake a graceful POSIX signal.
         api(

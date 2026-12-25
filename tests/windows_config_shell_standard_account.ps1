@@ -2,6 +2,7 @@ param([Parameter(Mandatory=$true)][string]$Agent)
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
 $agentPath = (Resolve-Path -LiteralPath $Agent).Path
+$agentHash = (Get-FileHash -LiteralPath $agentPath -Algorithm SHA256).Hash
 $nonce = [Guid]::NewGuid().ToString('N')
 $fixture = Join-Path "$env:SystemDrive\" ("aic-foreground-" + $nonce)
 $mockDir = Join-Path $env:RUNNER_TEMP ("aic-foreground-mock-" + $nonce)
@@ -67,6 +68,8 @@ try {
     & icacls.exe $fixture /grant "$($principal):(OI)(CI)M" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'synthetic fixture ACL grant failed' }
     Copy-Item -LiteralPath $agentPath -Destination (Join-Path $fixture 'agent.exe')
+    Assert ((Get-FileHash -LiteralPath (Join-Path $fixture 'agent.exe') -Algorithm SHA256).Hash -ceq $agentHash) 'actual compiled and copied agent SHA256 match'
+    Write-Output ('DIAGNOSTIC AGENT SHA256 '+$agentHash)
     New-Item -ItemType Directory -Path (Join-Path $fixture 'Allowed') | Out-Null
     [IO.File]::WriteAllText((Join-Path $fixture 'Allowed\fixture.txt'),"SYNTHETIC WINDOWS FOREGROUND")
     [IO.File]::WriteAllText((Join-Path $fixture 'outside.txt'),"OUTSIDE SENTINEL")
@@ -87,6 +90,7 @@ $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
 $origin = '__ORIGIN__'
 $expectedSid = '__SID__'
+$expectedHash = '__AGENT_SHA256__'
 $agent = Join-Path $base 'agent.exe'
 $allowed = Join-Path $base 'Allowed'
 $state = Join-Path $base 'PrivateState'
@@ -132,6 +136,10 @@ try {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     Check ($identity.User.Value -eq $expectedSid -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'actual fresh local standard account token'
+    $sha=[Security.Cryptography.SHA256]::Create()
+    $stream=[IO.File]::OpenRead($agent)
+    try {$actualHash=([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','')}finally{$stream.Dispose();$sha.Dispose()}
+    Check ($actualHash -ceq $expectedHash) 'actual standard-account diagnostic executable matches compiled SHA256'
     Add-Content -LiteralPath $report -Value 'STAGE logout absent state'
     $result = Invoke-Agent @('logout',$origin,$allowed,'--state-dir',$absent)
     Check ($result.Code -ne 0 -and -not (Test-Path -LiteralPath $absent)) 'logout absent state fails without creating state'
@@ -172,7 +180,7 @@ try {
 if ($failed) { exit 1 }
 exit 0
 '@
-    $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid)
+    $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid).Replace('__AGENT_SHA256__',$agentHash)
     # CreateProcessWithLogonW has a small command-line bound. Use a short
     # -File invocation, not an oversized encoded command. No policy bypass.
     $scriptPath = Join-Path $fixture 'standard-test.ps1'

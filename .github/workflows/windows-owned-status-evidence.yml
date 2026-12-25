@@ -1,0 +1,55 @@
+name: Native owned terminal status diagnostic
+on:
+  push:
+    branches: ['test/windows-owned-status-diagnostic-20261224']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual-native-wss:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact failed source and unchanged mock/command
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse 'HEAD^') -ne '070e3cdf6540bee11d87f95d2c63bee790e30ade') {throw 'wrong exact baseline'}
+          if ((git rev-parse '070e3cdf6540bee11d87f95d2c63bee790e30ade^{tree}') -ne 'ba3a7561b0299e541534a7f649bfdb99e9ffdcf6') {throw 'wrong baseline tree'}
+          git diff --exit-code HEAD^ -- tests/windows_config_shell_mock_wire.py Cargo.toml Cargo.lock src/process/windows/security.rs
+          if (-not $?) {throw 'unexpected baseline change'}
+          git diff HEAD^ -- src/process.rs src/process/windows.rs src/process/windows/pipe.rs tests/windows_config_shell_standard_account.ps1
+          rustup toolchain install 1.91.1 --profile minimal
+      - name: Build isolated marked synthetic diagnostic executable
+        env:
+          RUSTFLAGS: '--cfg aic_synthetic_terminal_diag --check-cfg=cfg(aic_synthetic_terminal_diag)'
+        run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+      - name: Original business assertions with exact owned state evidence
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+          & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath proof/wss-terminal.log
+          if (-not $?) {exit 1}
+      - name: Independent diagnostic completeness verdict
+        if: always()
+        shell: powershell
+        run: |
+          python tests/windows_owned_status_evidence.py proof/wss-terminal.log proof/state-evidence.json
+          if (-not $?) {exit 1}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-owned-terminal-status-evidence
+          path: proof/
+          if-no-files-found: warn
+          retention-days: 7

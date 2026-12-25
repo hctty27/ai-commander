@@ -206,6 +206,10 @@ struct Buffer {
     order: u64,
     readers: usize,
     read_error: bool,
+    #[cfg(all(windows, aic_synthetic_terminal_diag))]
+    diagnostic_raw_bytes: [u64; 2],
+    #[cfg(all(windows, aic_synthetic_terminal_diag))]
+    diagnostic_reader_end: [Option<&'static str>; 2],
     split_lines: usize,
     start_trace: Option<StartTrace>,
 }
@@ -222,6 +226,10 @@ impl Default for Buffer {
             order: 0,
             readers: 2,
             read_error: false,
+            #[cfg(all(windows, aic_synthetic_terminal_diag))]
+            diagnostic_raw_bytes: [0; 2],
+            #[cfg(all(windows, aic_synthetic_terminal_diag))]
+            diagnostic_reader_end: [None; 2],
             split_lines: 0,
             start_trace: None,
         }
@@ -740,11 +748,30 @@ fn output_wait_interval(readers: usize, eof_at: &mut Option<Instant>, now: Insta
     Duration::from_millis(25)
 }
 impl Session {
+    #[cfg(all(windows, aic_synthetic_terminal_diag))]
+    fn diagnostic_snapshot(&self, child: &mut ChildState, stage: &'static str, force: bool) {
+        if let Some(mut state) = child.child.diagnostic_state(force) {
+            let b = self.output.buffer.lock().unwrap();
+            state["stage"] = json!(stage);
+            state["elapsed_ms"] = json!(self.started.elapsed().as_millis() as u64);
+            state["readers"] = json!(b.readers);
+            state["reader_end"] = json!(b.diagnostic_reader_end);
+            state["raw_bytes"] = json!(b.diagnostic_raw_bytes);
+            state["read_error"] = json!(b.read_error);
+            state["closing"] = json!(self.output.closing.load(Ordering::Acquire));
+            drop(b);
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "AIC_TERMINAL_STATUS {state}");
+        }
+    }
+
     fn refresh(&self) -> Result<Option<End>> {
         let mut c = self.child.lock().unwrap();
         if c.end.is_some() {
             return Ok(c.end);
         }
+        #[cfg(all(windows, aic_synthetic_terminal_diag))]
+        self.diagnostic_snapshot(&mut c, "poll", false);
         let Some(status) = c.child.poll_end()? else {
             return Ok(None);
         };
@@ -763,6 +790,8 @@ impl Session {
             at: Instant::now(),
         };
         c.end = Some(end);
+        #[cfg(all(windows, aic_synthetic_terminal_diag))]
+        self.diagnostic_snapshot(&mut c, "session_end", true);
         self.output.closing.store(true, Ordering::Release);
         self.output.changed.notify_all();
         Ok(Some(end))
@@ -782,6 +811,8 @@ impl Session {
             if c.end.is_some() {
                 return Ok(false);
             }
+            #[cfg(all(windows, aic_synthetic_terminal_diag))]
+            self.diagnostic_snapshot(&mut c, "before_explicit_stop", true);
             c.child.request_stop(grace)?;
         }
         // Never block forever waiting for a process stuck in uninterruptible I/O.
