@@ -520,6 +520,222 @@ impl Executor {
         }
         result
     }
+    #[cfg(target_os = "linux")]
+    fn open_move_parent(root: &Dir, path: &Path) -> Result<Dir> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let mut dir = root.try_clone()?;
+        for component in path.parent().unwrap_or(Path::new(".")).components() {
+            match component {
+                Component::CurDir => (),
+                Component::Normal(name) => {
+                    use std::os::unix::ffi::OsStrExt;
+                    let name = std::ffi::CString::new(name.as_bytes())?;
+                    // Each lookup is relative to the preceding open directory;
+                    // no intermediate symbolic link is followed.
+                    let fd = unsafe {
+                        libc::openat(
+                            dir.as_raw_fd(),
+                            name.as_ptr(),
+                            libc::O_RDONLY
+                                | libc::O_DIRECTORY
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    dir = Dir::from_std_file(unsafe { std::fs::File::from_raw_fd(fd) });
+                }
+                _ => bail!("move parent path traversal denied"),
+            }
+        }
+        Ok(dir)
+    }
+
+    // This is an observation-only result for an actually identical ordinary
+    // move. It never performs rename, opens file data, or publishes anything.
+    // Keep all old destination-exists denials when the limited proof fails.
+    // In particular this does not emulate every LSM/path-rename hook or
+    // filesystem-specific rename rule: require ordinary writable parent
+    // authority and stable no-follow handles; do not promise broader rename
+    // semantics or authorize a different destination.
+    #[cfg(target_os = "linux")]
+    fn identical_move_noop(
+        &self,
+        caller: &str,
+        path: &Path,
+        initial: &cap_std::fs::Metadata,
+        before_recheck: impl FnOnce(),
+    ) -> Result<()> {
+        use cap_std::fs::MetadataExt as CapMetadataExt;
+        use std::os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{ffi::OsStrExt, fs::MetadataExt as StdMetadataExt},
+        };
+
+        ensure!(
+            self.allow_write,
+            "file modification not enabled on this device"
+        );
+        // Reject all alternate lexical spellings, not just ParentDir already
+        // rejected by relative(). The absolute spelling must be the exact
+        // canonical capability-root prefix plus the ordinary relative name.
+        let raw = path.as_os_str().as_bytes();
+        ensure!(
+            caller.len() <= 4096
+                && !raw.is_empty()
+                && raw
+                    .split(|&b| b == b'/')
+                    .all(|part| !part.is_empty() && part != b"." && part != b"..")
+                && path.components().count() <= 64,
+            "ambiguous identical move path"
+        );
+        let absolute = self.root.join(path);
+        let spelling = if Path::new(caller).is_absolute() {
+            absolute.as_os_str()
+        } else {
+            path.as_os_str()
+        };
+        ensure!(
+            spelling.as_bytes() == caller.as_bytes(),
+            "ambiguous identical move path"
+        );
+        ensure!(
+            initial.is_file() && initial.nlink() == 1 && initial.mode() & 0o7000 == 0,
+            "identical move requires a singly linked ordinary regular file"
+        );
+        let leaf = std::ffi::CString::new(
+            path.file_name()
+                .context("missing identical move leaf")?
+                .as_bytes(),
+        )?;
+
+        // Reuse the proven cross-volume no-follow traversal. Reopen only
+        // the held directory itself for fstatvfs on kernels whose O_PATH
+        // capabilities cannot query mount flags directly.
+        fn parent(root: &Dir, path: &Path) -> Result<Dir> {
+            let held = Executor::open_move_parent(root, path)?;
+            let fd = unsafe {
+                libc::openat(
+                    held.as_raw_fd(),
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Dir::from_std_file(unsafe { std::fs::File::from_raw_fd(fd) }))
+        }
+
+        fn writable_parent(dir: &Dir, meta: &cap_std::fs::Metadata) -> Result<()> {
+            // A conservative DAC check using the real identity only when
+            // it equals the effective identity. No write or rename probe.
+            ensure!(
+                meta.is_dir()
+                    && meta.mode() & 0o7000 == 0
+                    && unsafe {
+                        libc::getuid() == libc::geteuid()
+                            && libc::getgid() == libc::getegid()
+                            && libc::faccessat(
+                                dir.as_raw_fd(),
+                                c".".as_ptr(),
+                                libc::W_OK | libc::X_OK,
+                                0,
+                            ) == 0
+                    },
+                "identical move parent authority unavailable"
+            );
+            let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            if unsafe { libc::fstatvfs(dir.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            ensure!(
+                unsafe { info.assume_init() }.f_flag & libc::ST_RDONLY as libc::c_ulong == 0,
+                "identical move parent mount is read-only"
+            );
+            Ok(())
+        }
+
+        fn pin(parent: &Dir, leaf: &std::ffi::CStr) -> Result<std::fs::File> {
+            // O_PATH holds an identity without opening data or causing
+            // device/FIFO effects. A raced symlink opens itself, then the
+            // regular-file identity check rejects it.
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    leaf.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+
+        fn same_leaf(a: &cap_std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+            a.is_file()
+                && b.is_file()
+                && a.nlink() == 1
+                && b.nlink() == 1
+                && a.mode() & 0o7000 == 0
+                && a.dev() == b.dev()
+                && a.ino() == b.ino()
+                && a.mode() == b.mode()
+                && a.uid() == b.uid()
+                && a.gid() == b.gid()
+                && a.len() == b.len()
+                && a.mtime() == b.mtime()
+                && a.mtime_nsec() == b.mtime_nsec()
+                && a.ctime() == b.ctime()
+                && a.ctime_nsec() == b.ctime_nsec()
+        }
+
+        fn same_parent(a: &cap_std::fs::Metadata, b: &cap_std::fs::Metadata) -> bool {
+            a.is_dir()
+                && b.is_dir()
+                && a.dev() == b.dev()
+                && a.ino() == b.ino()
+                && a.nlink() == b.nlink()
+                && a.mode() == b.mode()
+                && a.uid() == b.uid()
+                && a.gid() == b.gid()
+                && a.len() == b.len()
+                && a.mtime() == b.mtime()
+                && a.mtime_nsec() == b.mtime_nsec()
+                && a.ctime() == b.ctime()
+                && a.ctime_nsec() == b.ctime_nsec()
+        }
+
+        let first_parent = parent(&self.dir, path)?;
+        let first_parent_meta = first_parent.symlink_metadata(".")?;
+        writable_parent(&first_parent, &first_parent_meta)?;
+        let first = pin(&first_parent, &leaf)?;
+        ensure!(
+            first_parent_meta.dev() == initial.dev() && same_leaf(initial, &first.metadata()?),
+            "identical move source identity changed"
+        );
+        before_recheck();
+        // Rewalk from the root capability, not from the stale parent. Bind
+        // both parent and leaf again while the first handles remain held.
+        let final_parent = parent(&self.dir, path)?;
+        let final_parent_meta = final_parent.symlink_metadata(".")?;
+        writable_parent(&final_parent, &final_parent_meta)?;
+        let final_leaf = pin(&final_parent, &leaf)?;
+        ensure!(
+            same_parent(&first_parent_meta, &final_parent_meta)
+                && same_parent(&first_parent_meta, &first_parent.symlink_metadata(".")?)
+                && same_parent(&first_parent_meta, &final_parent.symlink_metadata(".")?)
+                && same_leaf(initial, &first.metadata()?)
+                && same_leaf(initial, &final_leaf.metadata()?),
+            "identical move path or identity changed"
+        );
+        Ok(())
+    }
+
     // Cross-volume rename cannot preserve inode identity. Keep the fallback
     // deliberately regular-file-only and confined to verified, no-follow
     // parent capabilities, with a bounded copy and no-clobber publication.
@@ -538,38 +754,7 @@ impl Executor {
         use cap_std::fs::{
             DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt, Permissions, PermissionsExt,
         };
-        use std::os::fd::{AsRawFd, FromRawFd};
-
-        fn open_parent(root: &Dir, path: &Path) -> Result<Dir> {
-            let mut dir = root.try_clone()?;
-            for component in path.parent().unwrap_or(Path::new(".")).components() {
-                match component {
-                    Component::CurDir => (),
-                    Component::Normal(name) => {
-                        use std::os::unix::ffi::OsStrExt;
-                        let name = std::ffi::CString::new(name.as_bytes())?;
-                        // Each lookup is relative to the preceding open directory;
-                        // no intermediate symbolic link is followed.
-                        let fd = unsafe {
-                            libc::openat(
-                                dir.as_raw_fd(),
-                                name.as_ptr(),
-                                libc::O_RDONLY
-                                    | libc::O_DIRECTORY
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
-                            )
-                        };
-                        if fd < 0 {
-                            return Err(std::io::Error::last_os_error().into());
-                        }
-                        dir = Dir::from_std_file(unsafe { std::fs::File::from_raw_fd(fd) });
-                    }
-                    _ => bail!("move parent path traversal denied"),
-                }
-            }
-            Ok(dir)
-        }
+        use std::os::fd::AsRawFd;
 
         fn same(a: &cap_std::fs::Metadata, b: &cap_std::fs::Metadata, ctime: bool) -> bool {
             a.is_file()
@@ -606,7 +791,7 @@ impl Executor {
             let mut builder = DirBuilder::new();
             builder.mode(0o700);
             parent.create_dir_with(&name, &builder)?;
-            match open_parent(parent, &name.join("file")) {
+            match Executor::open_move_parent(parent, &name.join("file")) {
                 Ok(dir) => Ok((name, dir)),
                 Err(e) => {
                     let _ = parent.remove_dir(&name);
@@ -617,8 +802,8 @@ impl Executor {
 
         let from = Path::new(source.file_name().context("missing source basename")?);
         let to = Path::new(target.file_name().context("missing destination basename")?);
-        let source_parent = open_parent(&self.dir, source)?;
-        let target_parent = open_parent(&self.dir, target)?;
+        let source_parent = Self::open_move_parent(&self.dir, source)?;
+        let target_parent = Self::open_move_parent(&self.dir, target)?;
         let original = source_parent.symlink_metadata(from)?;
         ensure!(
             original.is_file() && original.nlink() == 1 && original.mode() & 0o7000 == 0,
@@ -1118,7 +1303,18 @@ impl Executor {
                     "cannot move root"
                 );
                 match self.dir.symlink_metadata(&t) {
-                    Ok(_) => bail!("destination exists; preview does not overwrite"),
+                    Ok(existing) => {
+                        #[cfg(target_os = "linux")]
+                        if from == to
+                            && f == t
+                            && self.identical_move_noop(from, &f, &existing, || {}).is_ok()
+                        {
+                            return Ok(format!("Successfully moved {from} to {to}"));
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = existing;
+                        bail!("destination exists; preview does not overwrite");
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -1882,6 +2078,164 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identical_move_noop_keeps_authority_spelling_and_denials() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("aic-move-noop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(root);
+        let root = &cleanup.0;
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("ordinary"), "same").unwrap();
+        std::fs::write(root.join("nested/leaf"), "nested").unwrap();
+        std::fs::write(root.join("other"), "other").unwrap();
+        std::fs::write(root.join("linked"), "hard").unwrap();
+        std::fs::hard_link(root.join("linked"), root.join("hard")).unwrap();
+        symlink("nested", root.join("parent")).unwrap();
+        symlink("ordinary", root.join("link")).unwrap();
+        let read_only = Executor::new(root).unwrap();
+        let args = json!({"source":"ordinary","destination":"ordinary"});
+        assert_eq!(
+            read_only.invoke("move_file", &args)["isError"],
+            true,
+            "identical move never bypasses write enablement"
+        );
+        let ex = Executor::new(root).unwrap().with_write(true);
+        let before = std::fs::metadata(root.join("ordinary")).unwrap();
+        let parent_before = std::fs::metadata(root).unwrap();
+        assert_eq!(
+            ex.invoke("move_file", &args)["content"][0]["text"],
+            "Successfully moved ordinary to ordinary"
+        );
+        let after = std::fs::metadata(root.join("ordinary")).unwrap();
+        let parent_after = std::fs::metadata(root).unwrap();
+        let identity = |m: &std::fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.mode(),
+                m.nlink(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        assert_eq!(identity(&before), identity(&after));
+        assert_eq!(identity(&parent_before), identity(&parent_after));
+        assert_eq!(std::fs::read(root.join("ordinary")).unwrap(), b"same");
+        let absolute = ex.root_path().join("ordinary");
+        assert_eq!(
+            ex.invoke(
+                "move_file",
+                &json!({"source":absolute,"destination":absolute})
+            )["content"][0]["text"],
+            format!(
+                "Successfully moved {} to {}",
+                absolute.display(),
+                absolute.display()
+            )
+        );
+        for (source, destination) in [
+            ("ordinary", "./ordinary"),
+            ("./ordinary", "./ordinary"),
+            ("nested//leaf", "nested//leaf"),
+            ("nested/./leaf", "nested/./leaf"),
+            ("parent/leaf", "parent/leaf"),
+            ("link", "link"),
+            ("nested", "nested"),
+            ("hard", "hard"),
+            ("hard", "linked"),
+            ("ordinary", "other"),
+        ] {
+            let result = ex.invoke(
+                "move_file",
+                &json!({"source":source,"destination":destination}),
+            );
+            assert_eq!(result["isError"], true, "{source} -> {destination}");
+            assert_eq!(
+                result["content"][0]["text"],
+                "destination exists; preview does not overwrite"
+            );
+        }
+        // Unprivileged users must not get a success from the conservative
+        // parent DAC proof when ordinary write authority is absent. Root
+        // legitimately passes DAC; the real MCP fixture is non-root.
+        if unsafe { libc::geteuid() } != 0 {
+            let restrictive = root.join("nested");
+            std::fs::set_permissions(&restrictive, std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+            let result = ex.invoke(
+                "move_file",
+                &json!({"source":"nested/leaf","destination":"nested/leaf"}),
+            );
+            std::fs::set_permissions(&restrictive, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            assert_eq!(result["isError"], true);
+            assert_eq!(
+                result["content"][0]["text"],
+                "destination exists; preview does not overwrite"
+            );
+        }
+        assert_eq!(std::fs::read(root.join("other")).unwrap(), b"other");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identical_move_noop_fails_on_leaf_and_parent_rebinding() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("aic-move-noop-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(root);
+        let root = &cleanup.0;
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("ordinary"), "first").unwrap();
+        std::fs::write(root.join("nested/leaf"), "nested").unwrap();
+        let ex = Executor::new(root).unwrap().with_write(true);
+        let original = ex.dir.symlink_metadata("ordinary").unwrap();
+        let result = ex.identical_move_noop("ordinary", Path::new("ordinary"), &original, || {
+            std::fs::rename(root.join("ordinary"), root.join("previous")).unwrap();
+            std::fs::write(root.join("ordinary"), "replacement").unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(root.join("ordinary")).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(root.join("previous")).unwrap(), b"first");
+
+        let original = ex.dir.symlink_metadata("nested/leaf").unwrap();
+        let result = ex.identical_move_noop(
+            "nested/leaf",
+            Path::new("nested/leaf"),
+            &original,
+            || {
+                std::fs::rename(root.join("nested"), root.join("saved")).unwrap();
+                symlink("saved", root.join("nested")).unwrap();
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(root.join("saved/leaf")).unwrap(), b"nested");
+        assert_eq!(
+            std::fs::read_link(root.join("nested")).unwrap(),
+            Path::new("saved")
+        );
     }
 
     #[cfg(target_os = "linux")]
