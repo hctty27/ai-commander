@@ -107,6 +107,7 @@ jobs:
             python3 tests/crlf_search_parity.py candidate
             python3 tests/search_pagination_null_parity.py
             python3 tests/search_directory_exclusion_native.py
+            python3 tests/search_wildcard_directory_exclusion_native.py
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate
@@ -122,6 +123,7 @@ jobs:
             AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_edges_parity.py candidate "$excel_escape_dir/edges.xlsx" tests/excel_escape_edges_reference.json
             python3 tests/excel_inline_extent_native.py
             python3 tests/excel_numeric_native.py
+            AIC_BIN="$PWD/target/debug" python3 tests/excel_numeric_shrink_native.py
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &

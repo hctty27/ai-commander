@@ -1,9 +1,9 @@
-"""Standalone native regression: bounded nonshrinking Excel numeric wire.
+"""Standalone native regression: bounded Excel numeric wire.
 
 Synthetic source only. Golden lexical arrays captured from real original
 and stage34 old/candidate CI51838415557 (artifact17869146610, verified outer
 SHA256 56ade5bfc6bf84567339a90bb80f1b9b303de6affa0a2fc760b8abc4f55a6ba4).
-Retains shrink-only pages as explicit old residual, not original parity.
+Ordinary pure/net-shrink views now match frozen raw tokens (verified actual\nCI51848657646); prior refusals remain exact. Whole-result boundary cases\nare covered separately by excel_numeric_shrink_native.py.
 No Node, upstream runtime, dynamic eval, or real user data.
 """
 import base64
@@ -356,10 +356,10 @@ def golden_grid(body):
 
 def expected_grid(original, old):
     # Exact captured old and original lexical bytes; no generic formatter
-    # mirrored here. This deliberately keeps old output on shrink-only
-    # views, as required by the current nonshrinking budget contract.
+    # mirrored here. Ordinary known-argument fixtures are well below
+    # prior caps and remain in the same history class.
     a, b = len(payload(old).encode()), len(payload(original).encode())
-    return (original if a <= b <= 500000 else old), a, b
+    return (original if max(a, b) <= 500000 else old), a, b
 
 
 def filler(target, raw, old_token, new_token):
@@ -399,7 +399,7 @@ def response_equal(actual, expected, label):
     check(label, actual == expected)
 
 
-report = {"mode": "native", "golden_run": 51838415557, "ordinary": {}, "near_cap": {}, "batch_bounds": {}}
+report = {"mode": "native", "golden_run": 51838415557, "shrink_golden_run": 51848657646, "ordinary": {}, "near_cap": {}, "batch_bounds": {}}
 with tempfile.TemporaryDirectory(prefix="aic-excel-numeric-candidate-") as td:
     lab = pathlib.Path(td)
     root = lab / "allowed"
@@ -566,15 +566,17 @@ with tempfile.TemporaryDirectory(prefix="aic-excel-numeric-candidate-") as td:
                 wanted, a, b = expected_grid(original, old)
                 response_equal(body, payload(wanted), p.name + " " + name + " exact captured cap-selected lexical output")
                 old_content = [tblock(page_prefix(p, pagination) + payload(old))]
-                check(p.name + " " + name + " encoded output not smaller than captured old",
-                      compact_bytes(actual["content"]) >= compact_bytes(old_content))
-                eligible = a <= b <= 500000
+                expected_content = [tblock(page_prefix(p, pagination) + payload(wanted))]
+                check(p.name + " " + name + " exact captured encoded size",
+                      compact_bytes(actual["content"]) == compact_bytes(expected_content))
+                eligible = max(a, b) <= 500000
                 rec[name]["sizes"] = {"old": a, "original": b, "native": len(body), "eligible": eligible}
                 if name == "full":
                     actual_grids[p] = grid
                 if name in ("unsafe-integers", "shrink-tail", "late-page"):
-                    check(p.name + " " + name + " keeps exact captured old shrink residual",
-                          b < a and body == payload(old))
+                    check(p.name + " " + name + " matches exact frozen shrink output",
+                          b < a and body == payload(original) and
+                          compact_bytes(actual["content"]) < compact_bytes(old_content))
             ui, meta = read(p, ui=True), info(p)
             rec["ui"], rec["meta"] = ui, meta
             response_equal(ui["content"], rec["full"]["native"]["content"], p.name + " native UI payload")
@@ -584,7 +586,7 @@ with tempfile.TemporaryDirectory(prefix="aic-excel-numeric-candidate-") as td:
         ordinary_paths = list(groups)
         actual = batch(ordinary_paths)
         expected = batch_content(ordinary_paths, [payload(originals["small" if len(groups[p][0])==4 else "corpus"]) for p in ordinary_paths])
-        response_equal(actual["content"], expected, "native nonshrinking full mixed batch exact captured frozen")
+        response_equal(actual["content"], expected, "native full mixed batch exact captured frozen")
         previous = batch_content(ordinary_paths, [payload(olds["small" if len(groups[p][0])==4 else "corpus"]) for p in ordinary_paths])
         check("native mixed batch serialized bytes nonshrinking", compact_bytes(actual["content"]) >= compact_bytes(previous))
         report["ordinary_batch"] = actual

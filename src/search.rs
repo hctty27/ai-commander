@@ -76,18 +76,24 @@ impl Rule {
     }
     fn ordinary_filter(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
         // Preserve the existing glob validation and file-selection matcher.
-        // Only a negative, literal directory name/path with a single trailing
-        // slash has independently verified directory-only rg semantics.
+        // Only negative directory globs with a single trailing slash use
+        // this matcher. Keep the independently verified literal names and
+        // ordinary star components, with whole ** only before a final name.
         let mut rule = Self::new(p, insensitive, exclude)?;
         if let Some(directory) = p.strip_suffix('/').filter(|_| exclude) {
             let components = directory.strip_prefix('/').unwrap_or(directory);
-            if components.split('/').all(|part| {
-                !part.is_empty()
-                    && !matches!(part, "." | "..")
-                    && part
-                        .bytes()
-                        .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
-            }) {
+            let last = components.rsplit('/').next().unwrap_or("");
+            if last != "**"
+                && components.split('/').all(|part| {
+                    part == "**"
+                        || (!part.is_empty()
+                            && !matches!(part, "." | ".." | "*")
+                            && part.bytes().filter(|&ch| ch == b'*').count() <= 1
+                            && part
+                                .bytes()
+                                .all(|ch| ch.is_ascii_alphanumeric() || b"_.-*".contains(&ch)))
+                })
+            {
                 let matcher = Self::new(directory, insensitive, true)?;
                 rule.directory_exclusion = Some((matcher.matcher, matcher.by_path));
             }
@@ -2388,7 +2394,7 @@ mod tests {
             assert!(q.select(Path::new("keep/visible.txt"), false, false));
             assert!(!q.select(Path::new("keep/vendor"), false, false));
         }
-        for unproven in ["vendor//", "ven*/", "./vendor/", "../vendor/", "a\\\\/"] {
+        for unproven in ["vendor//", "./vendor/", "../vendor/", "a\\\\/"] {
             if let Ok(rule) = Rule::ordinary_filter(unproven, false, true) {
                 assert!(rule.directory_exclusion.is_none(), "{unproven}");
             }
@@ -2407,6 +2413,104 @@ mod tests {
         )
         .unwrap();
         assert!(q.prune_dir(Path::new("vendor")));
+    }
+
+    #[test]
+    fn ordinary_wildcard_directory_exclusions_keep_file_matcher_and_scope() {
+        let names = [
+            "build",
+            "build-cache",
+            "src/build-debug",
+            "BuildRelease",
+            "rebuild",
+            "node_modules",
+            "src/node_modules",
+            "src/deeper/node_modules",
+            "other/Node_Modules",
+        ];
+        for kind in ["content", "files"] {
+            for insensitive in [false, true] {
+                let case_fold = kind == "files" && insensitive;
+                for (pattern, expected) in [
+                    (
+                        "!build*/",
+                        [
+                            true, true, true, case_fold, false, false, false, false, false,
+                        ],
+                    ),
+                    (
+                        "!/build*/",
+                        [
+                            true, true, false, case_fold, false, false, false, false, false,
+                        ],
+                    ),
+                    (
+                        "!**/node_modules/",
+                        [
+                            false, false, false, false, false, true, true, true, case_fold,
+                        ],
+                    ),
+                    (
+                        "!src/**/node_modules/",
+                        [false, false, false, false, false, false, true, true, false],
+                    ),
+                ] {
+                    let q = Query::parse(
+                        &json!({"filePattern":pattern,"ignoreCase":insensitive}),
+                        if kind == "files" { "*" } else { "needle" },
+                        kind,
+                    )
+                    .unwrap();
+                    for (path, prune) in names.iter().zip(expected) {
+                        assert_eq!(
+                            q.prune_dir(Path::new(path)),
+                            prune,
+                            "{kind} {insensitive} {pattern} {path}"
+                        );
+                    }
+                    assert!(q.select(Path::new("keep/build-cache"), false, false));
+                    assert!(q.select(Path::new("keep/node_modules"), false, false));
+                }
+            }
+        }
+        for literal in [
+            "build*/",
+            "build/*-cache/",
+            "build/ca*che/",
+            "**/node_modules/",
+            "src/**/node_modules/",
+        ] {
+            assert!(
+                Rule::ordinary_filter(literal, false, true)
+                    .unwrap()
+                    .directory_exclusion
+                    .is_some()
+            );
+            assert!(
+                Rule::ordinary_filter(literal, false, false)
+                    .unwrap()
+                    .directory_exclusion
+                    .is_none()
+            );
+        }
+        // Deliberately outside this finite, independently verified syntax
+        // scope: old validation/matcher still applies, not a new glob parser.
+        for unproven in [
+            "*/",
+            "**/",
+            "build/**/",
+            "b**ld/",
+            "b*u*ld/",
+            "build?/",
+            "build[12]/",
+            "build{1,2}/",
+            "build//",
+            "a\\\\/",
+        ] {
+            if let Ok(rule) = Rule::ordinary_filter(unproven, false, true) {
+                assert!(rule.directory_exclusion.is_none(), "{unproven}");
+            }
+        }
     }
 
     #[test]
