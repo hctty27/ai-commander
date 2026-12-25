@@ -79,11 +79,18 @@ impl Rule {
         // Only negative directory globs with a single trailing slash use
         // this matcher. Keep the independently verified literal names and
         // ordinary star components, with whole ** only before a final name.
+        // A single question mark in the final ordinary name was separately
+        // verified against frozen ripgrep; do not expand mixed syntax.
         let mut rule = Self::new(p, insensitive, exclude)?;
         if let Some(directory) = p.strip_suffix('/').filter(|_| exclude) {
             let components = directory.strip_prefix('/').unwrap_or(directory);
             let last = components.rsplit('/').next().unwrap_or("");
             if last != "**"
+                && (!components.contains('?')
+                    || (last != "?"
+                        && last.contains('?')
+                        && !last.contains('*')
+                        && components.bytes().filter(|&ch| ch == b'?').count() == 1))
                 && components.split('/').all(|part| {
                     part == "**"
                         || (!part.is_empty()
@@ -91,7 +98,7 @@ impl Rule {
                             && part.bytes().filter(|&ch| ch == b'*').count() <= 1
                             && part
                                 .bytes()
-                                .all(|ch| ch.is_ascii_alphanumeric() || b"_.-*".contains(&ch)))
+                                .all(|ch| ch.is_ascii_alphanumeric() || b"_.-*?".contains(&ch)))
                 })
             {
                 let matcher = Self::new(directory, insensitive, true)?;
@@ -2484,6 +2491,8 @@ mod tests {
         }
         for literal in [
             "build*/",
+            "build?/",
+            "src/**/build?/",
             "build/*-cache/",
             "build/ca*che/",
             "**/node_modules/",
@@ -2510,7 +2519,10 @@ mod tests {
             "build/**/",
             "b**ld/",
             "b*u*ld/",
-            "build?/",
+            "?/",
+            "build??/",
+            "build?*/",
+            "src?/build/",
             "build[12]/",
             "build{1,2}/",
             "build//",
@@ -2518,6 +2530,35 @@ mod tests {
         ] {
             if let Ok(rule) = Rule::ordinary_filter(unproven, false, true) {
                 assert!(rule.directory_exclusion.is_none(), "{unproven}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_question_directory_exclusion_is_scoped_and_directory_only() {
+        for kind in ["content", "files"] {
+            for case in [false, true] {
+                for (pattern, nested, deep) in [
+                    ("!build?/", true, true),
+                    ("!/build?/", false, false),
+                    ("!src/**/build?/", true, true),
+                ] {
+                    let q = Query::parse(
+                        &json!({"filePattern":pattern,"ignoreCase":case}),
+                        if kind == "files" { "*" } else { "needle" },
+                        kind,
+                    )
+                    .unwrap();
+                    assert_eq!(q.prune_dir(Path::new("src/build1")), nested);
+                    assert_eq!(q.prune_dir(Path::new("src/deep/build2")), deep);
+                    assert_eq!(
+                        q.prune_dir(Path::new("Build3")),
+                        kind == "files" && case && pattern != "!src/**/build?/"
+                    );
+                    assert!(!q.prune_dir(Path::new("src/build")));
+                    assert!(!q.prune_dir(Path::new("src/buildxy")));
+                    assert!(q.select(Path::new("keep/build1"), false, false));
+                }
             }
         }
     }
