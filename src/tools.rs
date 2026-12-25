@@ -1763,6 +1763,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ordinary_single_line_batch_json_growth_is_exact_and_nonshrinking() {
+        // read_multi removes the page marker and serializes compact JSON.
+        // Same old text, one literal space plus three escaped LF bytes.
+        let old_page = json!({"type":"text","text":"Alpha"});
+        let new_page = json!({"type":"text","text":"Alpha \n\n\n"});
+        let growth = 7;
+        assert_eq!(
+            serde_json::to_vec(&new_page).unwrap().len(),
+            serde_json::to_vec(&old_page).unwrap().len() + growth
+        );
+        for target in [799_992usize, 799_993, 799_994, 800_000, 800_001] {
+            let header = json!({"type":"text","text":"\n--- /synthetic/one.pdf contents: ---\n"});
+            let empty_pad = json!({"type":"text","text":""});
+            let fixed = serde_json::to_vec(&[header.clone(), old_page.clone(), empty_pad])
+                .unwrap()
+                .len();
+            let pad = json!({"type":"text","text":"x".repeat(target - fixed)});
+            for (page, delta) in [(&old_page, 0), (&new_page, growth)] {
+                let mut size = JsonArraySize::new();
+                for v in [&header, page, &pad] {
+                    size.append(v).unwrap();
+                }
+                assert_eq!(size.bytes, target + delta);
+                assert_eq!(size.check(800_000).is_ok(), target + delta <= 800_000);
+            }
+        }
+        for target in [849_992usize, 849_993, 849_994, 850_000, 850_001] {
+            let pad = json!({"type":"text","text":"x".repeat(700_000)});
+            let empty_summary = json!({"type":"text","text":""});
+            let fixed = serde_json::to_vec(&[old_page.clone(), pad.clone(), empty_summary])
+                .unwrap()
+                .len();
+            let summary = json!({"type":"text","text":"s".repeat(target - fixed)});
+            for (page, delta) in [(&old_page, 0), (&new_page, growth)] {
+                let mut size = JsonArraySize::new();
+                size.append(page).unwrap();
+                size.append(&pad).unwrap();
+                assert!(size.check(800_000).is_ok());
+                size.append(&summary).unwrap();
+                assert_eq!(size.bytes, target + delta);
+                assert_eq!(size.check(850_000).is_ok(), target + delta <= 850_000);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_absolute_path_keeps_existing_capability_boundary() {

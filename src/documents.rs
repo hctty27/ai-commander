@@ -668,6 +668,170 @@ fn apply_blank_updates(
     budget.emitted = new_raw;
 }
 
+// A separate, deliberately smaller proof for a one-page, one-token
+// ordinary paragraph. Do not extend the blank-page lexer or infer text
+// from the flattened extraction: the source atom and actual parsed
+// operations both must match. The initial tranche excludes comments,
+// compression, arbitrary spacing inside literals, and alternate geometry.
+fn ordinary_single_token(body: &[u8]) -> bool {
+    (1..=32).contains(&body.len())
+        && body.iter().all(u8::is_ascii_alphabetic)
+        && body.iter().any(u8::is_ascii_lowercase)
+}
+
+fn ordinary_single_operations(bytes: &[u8], body: &[u8]) -> bool {
+    let prove = || -> Option<bool> {
+        if bytes.len() > 1024 || !ordinary_single_token(body) {
+            return None;
+        }
+        let mut tokens = bytes
+            .split(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c))
+            .filter(|token| !token.is_empty());
+        if tokens.next()? != b"BT"
+            || tokens.next()? != b"/F1"
+            || tokens.next()? != b"12"
+            || tokens.next()? != b"Tf"
+        {
+            return None;
+        }
+        let coordinate = |token: &[u8], min: i64, max: i64| -> Option<i64> {
+            if token.first() == Some(&b'0') || !token.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let n = std::str::from_utf8(token).ok()?.parse::<i64>().ok()?;
+            (min..=max).contains(&n).then_some(n)
+        };
+        let x = coordinate(tokens.next()?, 36, 200)?;
+        let y = coordinate(tokens.next()?, 50, 700)?;
+        if tokens.next()? != b"Td" {
+            return None;
+        }
+        let literal = tokens.next()?.strip_prefix(b"(")?.strip_suffix(b")")?;
+        if literal != body
+            || tokens.next()? != b"Tj"
+            || tokens.next()? != b"ET"
+            || tokens.next().is_some()
+        {
+            return None;
+        }
+        // The strict raw lexer consumed the entire stream. Confirm the
+        // actual bounded content parser sees exactly the same five ops,
+        // values and token; its general tolerant behavior is not proof.
+        let decoded = lopdf::content::Content::decode(bytes).ok()?;
+        let ops = decoded.operations.as_slice();
+        if ops.len() != 5
+            || !ops
+                .iter()
+                .zip(["BT", "Tf", "Td", "Tj", "ET"])
+                .all(|(op, name)| op.operator == name)
+            || !ops[0].operands.is_empty()
+            || !ops[4].operands.is_empty()
+            || ops[1].operands.len() != 2
+            || ops[1].operands[0].as_name().ok()? != b"F1"
+            || ops[1].operands[1].as_i64().ok()? != 12
+            || ops[2].operands.len() != 2
+            || ops[2].operands[0].as_i64().ok()? != x
+            || ops[2].operands[1].as_i64().ok()? != y
+            || ops[3].operands.len() != 1
+            || ops[3].operands[0].as_str().ok()? != body
+        {
+            return None;
+        }
+        Some(true)
+    };
+    prove().unwrap_or(false)
+}
+
+fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> bool {
+    let prove = || -> Option<bool> {
+        let page = doc.objects.get(&page)?.as_dict().ok()?;
+        if !blank_keys(
+            page,
+            &[
+                b"Type",
+                b"Parent",
+                b"MediaBox",
+                b"CropBox",
+                b"Rotate",
+                b"Resources",
+                b"Contents",
+            ],
+        ) || page.get(b"Type").ok()?.as_name().ok()? != b"Page"
+            || page.get(b"Rotate").ok()?.as_i64().ok()? != 0
+        {
+            return None;
+        }
+        for key in [b"MediaBox".as_slice(), b"CropBox"] {
+            let box_values = page.get(key).ok()?.as_array().ok()?;
+            if box_values.len() != 4
+                || !box_values
+                    .iter()
+                    .zip([0, 0, 612, 792])
+                    .all(|(v, n)| v.as_i64().ok() == Some(n))
+            {
+                return None;
+            }
+        }
+        let resources = page.get(b"Resources").ok()?.as_dict().ok()?;
+        if !blank_keys(resources, &[b"Font"]) {
+            return None;
+        }
+        let fonts = resources.get(b"Font").ok()?.as_dict().ok()?;
+        if !blank_keys(fonts, &[b"F1"]) {
+            return None;
+        }
+        let font_id = fonts.get(b"F1").ok()?.as_reference().ok()?;
+        let font = doc.objects.get(&font_id)?.as_dict().ok()?;
+        if !blank_keys(font, &[b"Type", b"Subtype", b"BaseFont", b"Encoding"])
+            || font.get(b"Type").ok()?.as_name().ok()? != b"Font"
+            || font.get(b"Subtype").ok()?.as_name().ok()? != b"Type1"
+            || font.get(b"BaseFont").ok()?.as_name().ok()? != b"Helvetica"
+            || font.get(b"Encoding").ok()?.as_name().ok()? != b"WinAnsiEncoding"
+        {
+            return None;
+        }
+        let id = page.get(b"Contents").ok()?.as_reference().ok()?;
+        let stream = doc.objects.get(&id)?.as_stream().ok()?;
+        if !blank_keys(&stream.dict, &[b"Length"])
+            || usize::try_from(stream.dict.get(b"Length").ok()?.as_i64().ok()?).ok()?
+                != stream.content.len()
+            || stream.content.len() > 1024
+        {
+            return None;
+        }
+        Some(ordinary_single_operations(&stream.content, body))
+    };
+    prove().unwrap_or(false)
+}
+
+// The proven ordinary Markdown block adds a literal space and three LF
+// bytes (+4 raw, +7 compact JSON). As with blank updates, leave the exact
+// existing old result untouched if growth would exceed either cap; a
+// new per-file worker failure could otherwise shrink a rejected batch.
+fn apply_single_line_update(result: &mut Value, budget: &mut PdfResponseBudget, index: usize) {
+    let Some(new_raw) = budget.emitted.checked_add(4) else {
+        return;
+    };
+    if new_raw > 700_000 || !crate::pdf_worker::blank_response_has_room(result, 7) {
+        return;
+    }
+    let Some(Value::String(text)) = result
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .and_then(|items| items.get_mut(index))
+        .and_then(|item| item.get_mut("text"))
+    else {
+        return;
+    };
+    // The page loop generates a short marker and already proved the
+    // exact body/source match. No user path, metadata or markup parsing.
+    if text.len() > 64 {
+        return;
+    }
+    text.push_str(" \n\n\n");
+    budget.emitted = new_raw;
+}
+
 pub(crate) fn pdf_read_local(
     bytes: &[u8],
     a: &Value,
@@ -693,6 +857,7 @@ pub(crate) fn pdf_read_local(
     };
     let mut blank_budget = LIMIT;
     let mut blank_updates = Vec::new();
+    let mut single_line_update = None;
     let mut content = vec![json!({"type":"text","text":summary})];
     let mut extractor = crate::pdf_images::Extraction::new();
     for i in start..end {
@@ -710,6 +875,14 @@ pub(crate) fn pdf_read_local(
             && body.len() <= 2
             && body.bytes().all(|b| b == b' ')
             && proven_blank_page(&doc, page, &mut blank_budget);
+        let single_line = matches!(presentation, PdfReadPresentation::LegacyLocal)
+            && pages.len() == 1
+            && start == 0
+            && end == 1
+            && images.is_empty()
+            && notes.is_empty()
+            && ordinary_single_token(body.as_bytes())
+            && proven_single_line_page(&doc, page, body.as_bytes());
         for image in images {
             let n = image["data"]
                 .as_str()
@@ -729,10 +902,16 @@ pub(crate) fn pdf_read_local(
         if blank {
             blank_updates.push((content.len(), body.len()));
         }
+        if single_line {
+            single_line_update = Some(content.len());
+        }
         content.push(json!({"type":"text","text":text}));
     }
     let mut result = json!({"content":content});
     apply_blank_updates(&mut result, &mut budget, &blank_updates);
+    if let Some(index) = single_line_update {
+        apply_single_line_update(&mut result, &mut budget, index);
+    }
     Ok(result)
 }
 fn docx_read(bytes: &[u8], a: &Value) -> Result<Value> {
@@ -1195,6 +1374,246 @@ mod pdf_blank_tests {
                     "<!-- Page: 1 -->\n\n"
                 } else {
                     "<!-- Page: 1 -->\n"
+                }
+            );
+            assert_eq!(actual["content"][1], old["content"][1]);
+        }
+    }
+
+    #[test]
+    fn ordinary_single_token_and_whole_stream_proof() {
+        for (raw, token) in [
+            (
+                b"BT /F1 12 Tf 72 700 Td (Alpha) Tj ET".as_slice(),
+                b"Alpha".as_slice(),
+            ),
+            (
+                b"BT /F1 12 Tf 36 50 Td (a) Tj ET".as_slice(),
+                b"a".as_slice(),
+            ),
+            (
+                b"BT /F1 12 Tf 200 700 Td (MixedCase) Tj ET".as_slice(),
+                b"MixedCase".as_slice(),
+            ),
+            (
+                b"BT /F1 12 Tf 200 50 Td (WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWa) Tj ET".as_slice(),
+                b"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWa".as_slice(),
+            ),
+        ] {
+            assert!(ordinary_single_operations(raw, token), "{raw:?}");
+        }
+        for raw in [
+            b"BT /F1 12 Tf 72 700 Td (Beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (ALPHA) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha.) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha) ' ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td [(Alpha)] TJ ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Al\\160ha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha) Tj ET trailing".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha) Tj ET\n% comment".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha) Tj (Beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (Alpha) Tj ET".as_slice(),
+            b"BT /F1 24 Tf 72 700 Td (Alpha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 201 700 Td (Alpha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 35 700 Td (Alpha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 49 Td (Alpha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 701 Td (Alpha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 072 700 Td (Alpha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf +72 700 Td (Alpha) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td ( Alpha ) Tj ET".as_slice(),
+        ] {
+            assert!(!ordinary_single_operations(raw, b"Alpha"), "{raw:?}");
+        }
+        for token in [
+            b"".as_slice(),
+            b"ALPHA",
+            b"123",
+            b"Alpha beta",
+            b"Alpha.",
+            b"abcdefghijklmnopqrstuvwxyzabcdefg",
+            b"\xc3\xa9",
+        ] {
+            assert!(!ordinary_single_token(token), "{token:?}");
+        }
+        for token in [
+            "ALPHA",
+            "123",
+            "Alpha beta",
+            "Alpha.",
+            "abcdefghijklmnopqrstuvwxyzabcdefg",
+        ] {
+            let raw = format!("BT /F1 12 Tf 72 700 Td ({token}) Tj ET");
+            assert!(!ordinary_single_operations(
+                raw.as_bytes(),
+                token.as_bytes()
+            ));
+        }
+        let mut long = b"BT /F1 12 Tf 72 700 Td (Alpha) Tj ET".to_vec();
+        long.resize(1025, b' ');
+        assert!(!ordinary_single_operations(&long, b"Alpha"));
+    }
+
+    #[test]
+    fn ordinary_single_strict_direct_page_geometry_and_font() {
+        let raw = b"BT /F1 12 Tf 72 700 Td (Alpha) Tj ET";
+        let (mut doc, page, font, stream_id) = proof_fixture(raw, false);
+        let box_objects =
+            || Object::Array([0, 0, 612, 792].into_iter().map(Object::Integer).collect());
+        let page_dict = doc.objects.get_mut(&page).unwrap().as_dict_mut().unwrap();
+        page_dict.set("MediaBox", box_objects());
+        page_dict.set("CropBox", box_objects());
+        page_dict.set("Rotate", 0);
+        assert!(proven_single_line_page(&doc, page, b"Alpha"));
+        doc.objects
+            .get_mut(&page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Rotate", 90);
+        assert!(!proven_single_line_page(&doc, page, b"Alpha"));
+        doc.objects
+            .get_mut(&page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Rotate", 0);
+        doc.objects
+            .get_mut(&page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "CropBox",
+                Object::Array(vec![0.into(), 0.into(), 100.into(), 100.into()]),
+            );
+        assert!(!proven_single_line_page(&doc, page, b"Alpha"));
+        doc.objects
+            .get_mut(&page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("CropBox", box_objects());
+        doc.objects
+            .get_mut(&font)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("ToUnicode", Object::Null);
+        assert!(!proven_single_line_page(&doc, page, b"Alpha"));
+        doc.objects
+            .get_mut(&font)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .remove(b"ToUnicode");
+        doc.objects
+            .get_mut(&page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Annots", Object::Array(vec![]));
+        assert!(!proven_single_line_page(&doc, page, b"Alpha"));
+        doc.objects
+            .get_mut(&page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .remove(b"Annots");
+        doc.objects
+            .get_mut(&stream_id)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("Length", 0);
+        assert!(!proven_single_line_page(&doc, page, b"Alpha"));
+        doc.objects
+            .get_mut(&stream_id)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("Length", raw.len() as i64);
+        assert!(proven_single_line_page(&doc, page, b"Alpha"));
+        let bytes = serialized_proof_page(doc, page);
+        let default =
+            pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+        let local = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+        assert_eq!(default["content"][1]["text"], "<!-- Page: 1 -->\nAlpha");
+        assert_eq!(
+            local["content"][1]["text"],
+            "<!-- Page: 1 -->\nAlpha \n\n\n"
+        );
+        for args in [json!({"length":0}), json!({"offset":1,"length":1})] {
+            let old = pdf_read_local(&bytes, &args, PdfReadPresentation::EmbeddedInfo).unwrap();
+            let local = pdf_read_local(&bytes, &args, PdfReadPresentation::LegacyLocal).unwrap();
+            assert_eq!(old, local);
+        }
+        let (doc, page, _, _) = proof_fixture(raw, true);
+        let bytes = serialized_proof_page(doc, page);
+        let default =
+            pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+        let local = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+        assert_eq!(default, local);
+    }
+
+    #[test]
+    fn ordinary_single_deferred_raw_and_exact_worker_caps() {
+        let make = |pad: &str| json!({"content":[{"type":"text","text":"<!-- Page: 1 -->\nAlpha"},{"type":"text","text":pad}]});
+        for old_raw in [699_995usize, 699_996, 699_997, 700_000] {
+            let old = make("");
+            let mut actual = old.clone();
+            let mut budget = PdfResponseBudget {
+                original: 700_000,
+                emitted: old_raw,
+            };
+            apply_single_line_update(&mut actual, &mut budget, 0);
+            assert_eq!(
+                actual["content"][0]["text"],
+                if old_raw + 4 <= 700_000 {
+                    "<!-- Page: 1 -->\nAlpha \n\n\n"
+                } else {
+                    "<!-- Page: 1 -->\nAlpha"
+                }
+            );
+            assert_eq!(budget.original, 700_000);
+            assert_eq!(
+                budget.emitted,
+                if old_raw + 4 <= 700_000 {
+                    old_raw + 4
+                } else {
+                    old_raw
+                }
+            );
+        }
+
+        let envelope = serde_json::to_vec(&json!({"status":"Ok","result":make("")}))
+            .unwrap()
+            .len();
+        let max = 2 * 1024 * 1024usize;
+        for target in [max - 8, max - 7, max - 6, max, max + 1] {
+            let n = target - envelope;
+            let pad = "\u{0000}".repeat(n / 6) + &"x".repeat(n % 6);
+            let old = make(&pad);
+            assert_eq!(
+                serde_json::to_vec(&json!({"status":"Ok","result":&old}))
+                    .unwrap()
+                    .len(),
+                target
+            );
+            let mut actual = old.clone();
+            let mut budget = PdfResponseBudget {
+                original: pad.len() + 100,
+                emitted: pad.len() + 100,
+            };
+            apply_single_line_update(&mut actual, &mut budget, 0);
+            assert_eq!(
+                actual["content"][0]["text"],
+                if target + 7 <= max {
+                    "<!-- Page: 1 -->\nAlpha \n\n\n"
+                } else {
+                    "<!-- Page: 1 -->\nAlpha"
                 }
             );
             assert_eq!(actual["content"][1], old["content"][1]);
