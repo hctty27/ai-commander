@@ -966,6 +966,93 @@ fn ordinary_two_line_operations(bytes: &[u8], body: &[u8]) -> bool {
     prove().unwrap_or(false)
 }
 
+// A bounded general paragraph of 3–8 canonical lines. More than five
+// consecutive one-character lines trigger the frozen vertical-text pass;
+// nine lines would shrink compact JSON, so neither is included here.
+fn ordinary_multi_line_count(body: &[u8]) -> Option<usize> {
+    if !(5..=263).contains(&body.len()) {
+        return None;
+    }
+    let mut count = 0;
+    let mut singletons = 0;
+    for line in body.split(|&b| b == b'\n') {
+        count += 1;
+        if count > 8 || !(ordinary_single_token(line) || ordinary_canonical_phrase(line)) {
+            return None;
+        }
+        singletons = if line.len() == 1 { singletons + 1 } else { 0 };
+        if singletons > 5 {
+            return None;
+        }
+    }
+    (3..=8).contains(&count).then_some(count)
+}
+
+fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
+    let prove = || -> Option<bool> {
+        if bytes.len() > 1024 {
+            return None;
+        }
+        let count = ordinary_multi_line_count(body)?;
+        let mut rest = bytes;
+        let mut positions = [(0i64, 0i64); 8];
+        let mut leading = None;
+        for (i, line) in body.split(|&b| b == b'\n').enumerate() {
+            let (x, y) = ordinary_two_line_group(&mut rest, line)?;
+            if i > 0 {
+                let (previous_x, previous_y) = positions[i - 1];
+                let gap = previous_y - y;
+                if x != previous_x || !(14..=32).contains(&gap) {
+                    return None;
+                }
+                if let Some(old) = leading {
+                    if gap != old {
+                        return None;
+                    }
+                } else {
+                    leading = Some(gap);
+                }
+            }
+            positions[i] = (x, y);
+        }
+        if ordinary_phrase_next(&mut rest).is_some() {
+            return None;
+        }
+        // The bounded raw proof must agree with all 5N actual decoded
+        // operations, exact coordinates and literal bytes.
+        let decoded = lopdf::content::Content::decode(bytes).ok()?;
+        let ops = &decoded.operations;
+        if ops.len() != 5 * count {
+            return None;
+        }
+        for ((group, &(x, y)), line) in ops
+            .chunks_exact(5)
+            .zip(&positions[..count])
+            .zip(body.split(|&b| b == b'\n'))
+        {
+            if !group
+                .iter()
+                .zip(["BT", "Tf", "Td", "Tj", "ET"])
+                .all(|(op, name)| op.operator == name)
+                || !group[0].operands.is_empty()
+                || !group[4].operands.is_empty()
+                || group[1].operands.len() != 2
+                || group[1].operands[0].as_name().ok()? != b"F1"
+                || group[1].operands[1].as_i64().ok()? != 12
+                || group[2].operands.len() != 2
+                || group[2].operands[0].as_i64().ok()? != x
+                || group[2].operands[1].as_i64().ok()? != y
+                || group[3].operands.len() != 1
+                || group[3].operands[0].as_str().ok()? != line
+            {
+                return None;
+            }
+        }
+        Some(true)
+    };
+    prove().unwrap_or(false)
+}
+
 fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> bool {
     let prove = || -> Option<bool> {
         let page = doc.objects.get(&page)?.as_dict().ok()?;
@@ -1027,8 +1114,10 @@ fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -
             ordinary_single_operations(&stream.content, body)
         } else if ordinary_canonical_phrase(body) {
             ordinary_phrase_operations(&stream.content, body)
-        } else {
+        } else if ordinary_two_line_bodies(body).is_some() {
             ordinary_two_line_operations(&stream.content, body)
+        } else {
+            ordinary_multi_line_operations(&stream.content, body)
         })
     };
     prove().unwrap_or(false)
@@ -1095,6 +1184,53 @@ fn apply_two_line_update(result: &mut Value, budget: &mut PdfResponseBudget, ind
     budget.emitted = new_raw;
 }
 
+// Replacing N−1 proven internal LFs with spaces and appending a space
+// plus three LFs costs +4 raw bytes, and exactly 8−N compact JSON bytes.
+// N≤8 ensures outer batch sizes cannot shrink. Keep old successful
+// response if either emitted raw or exact worker wire cap would fail.
+fn apply_multi_line_update(
+    result: &mut Value,
+    budget: &mut PdfResponseBudget,
+    index: usize,
+) {
+    let Some(new_raw) = budget.emitted.checked_add(4) else {
+        return;
+    };
+    if new_raw > 700_000 {
+        return;
+    }
+    const PREFIX: &str = "<!-- Page: 1 -->\n";
+    let Some(body) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.get(index))
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .and_then(|text| text.strip_prefix(PREFIX))
+    else {
+        return;
+    };
+    let Some(count) = ordinary_multi_line_count(body.as_bytes()) else {
+        return;
+    };
+    if !crate::pdf_worker::blank_response_has_room(result, 8 - count) {
+        return;
+    }
+    // Allocation is bounded by the grammar (263 old body bytes +4).
+    let mut new_body = body.replace('\n', " ");
+    new_body.push_str(" \n\n\n");
+    let Some(Value::String(text)) = result
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .and_then(|items| items.get_mut(index))
+        .and_then(|item| item.get_mut("text"))
+    else {
+        return;
+    };
+    text.replace_range(PREFIX.len().., &new_body);
+    budget.emitted = new_raw;
+}
+
 pub(crate) fn pdf_read_local(
     bytes: &[u8],
     a: &Value,
@@ -1122,6 +1258,7 @@ pub(crate) fn pdf_read_local(
     let mut blank_updates = Vec::new();
     let mut single_line_update = None;
     let mut two_line_update = None;
+    let mut multi_line_update = None;
     let mut content = vec![json!({"type":"text","text":summary})];
     let mut extractor = crate::pdf_images::Extraction::new();
     for i in start..end {
@@ -1156,6 +1293,14 @@ pub(crate) fn pdf_read_local(
             && notes.is_empty()
             && ordinary_two_line_bodies(body.as_bytes()).is_some()
             && proven_single_line_page(&doc, page, body.as_bytes());
+        let multi_line = matches!(presentation, PdfReadPresentation::LegacyLocal)
+            && pages.len() == 1
+            && start == 0
+            && end == 1
+            && images.is_empty()
+            && notes.is_empty()
+            && ordinary_multi_line_count(body.as_bytes()).is_some()
+            && proven_single_line_page(&doc, page, body.as_bytes());
         for image in images {
             let n = image["data"]
                 .as_str()
@@ -1181,6 +1326,9 @@ pub(crate) fn pdf_read_local(
         if two_line {
             two_line_update = Some(content.len());
         }
+        if multi_line {
+            multi_line_update = Some(content.len());
+        }
         content.push(json!({"type":"text","text":text}));
     }
     let mut result = json!({"content":content});
@@ -1190,6 +1338,9 @@ pub(crate) fn pdf_read_local(
     }
     if let Some(index) = two_line_update {
         apply_two_line_update(&mut result, &mut budget, index);
+    }
+    if let Some(index) = multi_line_update {
+        apply_multi_line_update(&mut result, &mut budget, index);
     }
     Ok(result)
 }
@@ -2188,6 +2339,117 @@ mod pdf_blank_tests {
                     .len(),
                 target + if fits { 6 } else { 0 }
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_multi_line_exact_uniform_groups() {
+        let make = |lines: &[&str], x: i64, y: i64, gap: i64| {
+            lines.iter().enumerate().map(|(i, line)| {
+                format!("BT /F1 12 Tf {x} {} Td ({line}) Tj ET", y - i as i64 * gap)
+            }).collect::<Vec<_>>().join("\n")
+        };
+        for lines in [
+            vec!["Alpha", "beta", "Gamma"],
+            vec!["A b", "c D", "Alpha beta", "Gamma"],
+            vec!["i", "l", "a", "b", "c"],
+            vec!["a", "b", "c", "d", "e", "Final word"],
+            vec!["a", "b", "c", "Next word", "d", "e", "f"],
+            vec!["Alpha", "beta", "Gamma", "delta", "Epsilon", "zeta", "Eta", "theta"],
+        ] {
+            let body = lines.join("\n");
+            for gap in [14, 16, 32] {
+                let raw = make(&lines, 200, 700, gap);
+                assert!(ordinary_multi_line_operations(raw.as_bytes(), body.as_bytes()), "{raw}");
+            }
+        }
+        let lines = ["Alpha", "beta", "Gamma"];
+        let body = lines.join("\n");
+        let raw = make(&lines, 72, 700, 16);
+        assert_eq!(ordinary_multi_line_count(body.as_bytes()), Some(3));
+        for invalid in [
+            "Alpha\nbeta", "Alpha\nbeta\nGAMMA", "Alpha\n beta\nGamma",
+            "Alpha\nbeta  gamma\nDelta", "Alpha\n2. beta\nGamma",
+            "a\nb\nc\nd\ne\nf", "a\nb\nc\nd\ne\nf\ng",
+            "Alpha\nbeta\nGamma\ndelta\nEpsilon\nzeta\nEta\ntheta\nIota",
+        ] {
+            assert!(ordinary_multi_line_count(invalid.as_bytes()).is_none(), "{invalid:?}");
+        }
+        for invalid in [
+            raw.replace("72 668", "72 667"),
+            raw.replace("72 684", "88 684"),
+            raw.replace("72 668", "72 700"),
+            raw.replace("12 Tf 72 668", "24 Tf 72 668"),
+            raw.replace("(Gamma)", "(Gamm\\141)"),
+            raw.replace("(Gamma) Tj", "[(Gamma)] TJ"),
+            raw.replace("ET\nBT", "ET %comment\nBT"),
+            format!("{raw}\n%comment"),
+            format!("{raw}\nBT /F1 12 Tf 72 652 Td (Extra) Tj ET"),
+            format!("{raw}\0"),
+        ] {
+            assert!(!ordinary_multi_line_operations(invalid.as_bytes(), body.as_bytes()), "{invalid:?}");
+        }
+        let mut long = raw.into_bytes();
+        long.resize(1025, b' ');
+        assert!(!ordinary_multi_line_operations(&long, body.as_bytes()));
+    }
+
+    #[test]
+    fn ordinary_multi_line_actual_page_and_exact_deferred_caps() {
+        for count in 3..=8 {
+            let lines = ["Alpha", "beta", "Gamma", "delta", "Epsilon", "zeta", "Eta", "theta"];
+            let body = lines[..count].join("\n");
+            let raw = lines[..count].iter().enumerate().map(|(i, line)| {
+                format!("BT /F1 12 Tf 72 {} Td ({line}) Tj ET", 700 - i * 16)
+            }).collect::<Vec<_>>().join("\n");
+            let expected_body = lines[..count].join(" ") + " \n\n\n";
+            let old_text = format!("<!-- Page: 1 -->\n{body}");
+            let new_text = format!("<!-- Page: 1 -->\n{expected_body}");
+            let delta = 8 - count;
+            let (doc, page, _, _) = proof_fixture(raw.as_bytes(), false);
+            let bytes = serialized_proof_page(doc, page);
+            let prior = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+            let local = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+            assert_eq!(prior["content"][1]["text"], old_text);
+            assert_eq!(local["content"][1]["text"], new_text);
+            assert_eq!(new_text.len(), old_text.len()+4);
+            assert_eq!(serde_json::to_vec(&local).unwrap().len(), serde_json::to_vec(&prior).unwrap().len()+delta);
+            assert_eq!(
+                serde_json::to_vec(&json!({"type":"text","text":expected_body})).unwrap().len(),
+                serde_json::to_vec(&json!({"type":"text","text":body})).unwrap().len()+delta
+            );
+            let (doc, page, _, _) = proof_fixture(raw.as_bytes(), true);
+            let bytes = serialized_proof_page(doc, page);
+            assert_eq!(
+                pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap(),
+                pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap()
+            );
+            let make = |pad: &str| json!({"content":[{"type":"text","text":old_text},{"type":"text","text":pad}]});
+            for old_raw in [699_996usize, 699_997, 700_000] {
+                let old = make("");
+                let mut actual = old.clone();
+                let mut budget = PdfResponseBudget { original: 700_000, emitted: old_raw };
+                apply_multi_line_update(&mut actual, &mut budget, 0);
+                let fits = old_raw + 4 <= 700_000;
+                assert_eq!(actual["content"][0]["text"], if fits { new_text.as_str() } else { old_text.as_str() });
+                assert_eq!(budget.original, 700_000);
+                assert_eq!(budget.emitted, if fits { old_raw+4 } else { old_raw });
+            }
+            let envelope = serde_json::to_vec(&json!({"status":"Ok","result":make("")})).unwrap().len();
+            let max = 2 * 1024 * 1024usize;
+            for target in [max-delta-1, max-delta, max-delta+1, max+1] {
+                let n = target-envelope;
+                let pad = "\u{0000}".repeat(n/6) + &"x".repeat(n%6);
+                let old = make(&pad);
+                assert_eq!(serde_json::to_vec(&json!({"status":"Ok","result":&old})).unwrap().len(), target);
+                let mut actual = old.clone();
+                let mut budget = PdfResponseBudget { original: pad.len()+100, emitted: pad.len()+100 };
+                apply_multi_line_update(&mut actual, &mut budget, 0);
+                let fits=target+delta<=max;
+                assert_eq!(actual["content"][0]["text"], if fits { new_text.as_str() } else { old_text.as_str() });
+                assert_eq!(actual["content"][1], old["content"][1]);
+                assert_eq!(serde_json::to_vec(&json!({"status":"Ok","result":&actual})).unwrap().len(), target+if fits { delta } else { 0 });
+            }
         }
     }
 }
