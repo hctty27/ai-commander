@@ -77,6 +77,7 @@ jobs:
             python3 tests/read_advisory_parity.py candidate
             python3 tests/internal_symlink_type_native.py
             python3 tests/direct_list_alias_native.py
+            python3 tests/same_path_move_native.py
             python3 tests/hidden_image_type_native.py
             python3 tests/hidden_document_type_native.py
             python3 tests/pdf_public_metadata_native.py
