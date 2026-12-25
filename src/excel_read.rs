@@ -1,10 +1,12 @@
 // Original DesktopCommanderMCP v0.3.9 ExcelJS read/pagination semantics.
 // XLSX/XLSM package inspection is bounded before calamine is used.
-use crate::excel_edit::{Position, date_iso, layout, layout_for_read, workbook_sheets};
+use crate::excel_edit::{
+    Position, date_iso, escaped_strings, has_escape, layout, layout_for_read, workbook_sheets,
+};
 use anyhow::{Context, Result, bail, ensure};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use serde_json::{Value, json};
-use std::io::Cursor;
+use std::{collections::BTreeMap, io::Cursor};
 const MAX_CELLS: u64 = 100000;
 fn cell(s: &str) -> Result<Position> {
     let i = s
@@ -180,6 +182,8 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
             let (dates, formulas) = dates.values()?;
             let mut book = open_workbook_auto_from_rs(Cursor::new(bytes))?;
             let data = book.worksheet_range(&sheet)?;
+            let mut escape_candidates = BTreeMap::new();
+            let mut escape_places = Vec::new();
             for r in first..=last {
                 let mut row = Vec::new();
                 for c in start.1..=end.1 {
@@ -201,20 +205,33 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
                         continue;
                     }
                     let has_formula = formulas.contains(&p);
-                    let p = (p.0 - 1, p.1 - 1);
-                    row.push(
-                        data.get_value(p)
-                            .map(|v| val(v, has_formula))
-                            .unwrap_or_else(|| {
-                                if has_formula {
-                                    json!("[object Object]")
-                                } else {
-                                    Value::Null
-                                }
-                            }),
-                    );
+                    let value = data.get_value((p.0 - 1, p.1 - 1));
+                    if !has_formula
+                        && let Some(Data::String(s)) = value
+                        && has_escape(s)
+                    {
+                        escape_candidates.insert(p, s.as_str());
+                        escape_places.push((rows.len(), row.len(), p));
+                    }
+                    row.push(value.map(|v| val(v, has_formula)).unwrap_or_else(|| {
+                        if has_formula {
+                            json!("[object Object]")
+                        } else {
+                            Value::Null
+                        }
+                    }));
                 }
                 rows.push(row);
+            }
+            // No alternate ZIP/XML parse at all for normal no-marker pages.
+            // Corrections use the same immutable byte snapshot, never a path.
+            if !escape_candidates.is_empty() {
+                let replacements = escaped_strings(bytes, &sheet, &escape_candidates);
+                for (r, c, pos) in escape_places {
+                    if let Some(value) = replacements.get(&pos) {
+                        rows[r][c] = json!(value.as_ref());
+                    }
+                }
             }
         }
     }

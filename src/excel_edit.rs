@@ -13,8 +13,11 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod dates;
 #[path = "excel_hyperlinks.rs"]
 mod hyperlinks;
+#[path = "excel_text_escapes.rs"]
+mod text_escapes;
 pub(crate) use dates::date_iso;
 use dates::{DateScan, DateValues};
+pub(crate) use text_escapes::{escaped_strings, has_escape};
 
 const MAX_CELLS: usize = 10000;
 
