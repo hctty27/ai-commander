@@ -1,0 +1,175 @@
+name: Focused exact42 Excel metadata reuse and same-host measurement
+on:
+  push:
+    branches: ['test/parity42-excel-metadata-reuse-candidate-once']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Verify exact stage42 source, candidate and test-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = c4a05827af891738bce730bdf2b5b05661c3e70a
+          test "$(git rev-parse HEAD^^)" = 2605b9dc20fbac9badb35e89b09ed4a4e6c3d2cb
+          test "$(git show -s --format=%T HEAD^)" = af2cb4250162101b90ee1fa80cf5bac04435ce7c
+          test "$(git show -s --format=%T HEAD^^)" = 4368fd6253222daa8829417e59f16ba34d4a97a8
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity42-excel-metadata-reuse-candidate.yml
+          diff -u <(printf '%s\n' examples/excel_profile_driver.rs src/excel_edit.rs src/excel_read.rs tests/excel_direct_diagnostic.py tests/excel_mcp_performance.py tests/excel_mcp_performance_upstream.mjs tests/excel_metadata_reuse.py) <(git diff --name-only HEAD^^ HEAD^)
+          test "$(git rev-parse 'HEAD^^:src/excel_edit.rs')" = bb53942ee33874d5bde37e7a59c46ee72df7bc99
+          test "$(git rev-parse 'HEAD^^:src/excel_read.rs')" = 95ab8cefbfbcba7eb5453d3d1ec40d2a012c182c
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 9d18127e78693cedab74f9791fcf3cedba073b7a
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = 5a2dadd00a327eaf15d825cd25e3691bcd8e6895
+          test "$(git rev-parse 'HEAD:src/docx_edit.rs')" = c396ba64204dbf132c92971d073ea79e2fcddd5b
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:examples/excel_profile_driver.rs')" = 2d79cd1d24eb651605ceba8aa1b64adc76f24229
+          test "$(git rev-parse 'HEAD:tests/excel_metadata_reuse.py')" = 54cd7b96b132edccb9fe1c1d94b34209988bc967
+          test "$(git rev-parse 'HEAD:tests/excel_mcp_performance.py')" = ceea9272859b95e4769faf7074e6486757d30331
+          test "$(git rev-parse 'HEAD:tests/excel_mcp_performance_upstream.mjs')" = 4cf57484c2a42397ff09e3aaca0b73456f9b49fd
+          test "$(git rev-parse 'HEAD:tests/excel_direct_diagnostic.py')" = 9dcdd7ca2fff1554649cc4c78dcf744d284690ab
+          test "$(git rev-parse 'HEAD:tests/excel_inline_extent_native.py')" = eb5ffb684742cd5766aee03aa4d81263f416b23e
+          test "$(git rev-parse 'HEAD:tests/excel_numeric_native.py')" = 660e8d0757e13c13046553082d38ad4ffcf4eb8b
+          test "$(git rev-parse 'HEAD:tests/excel_numeric_shrink_native.py')" = 44326f6d3204b9d5b85215f1d09ee964375797a3
+          test "$(git rev-parse 'HEAD:tests/excel_sheet_whitespace_native.py')" = 1fada9a6e62c9546af777660d466396a4bdba582
+          test "$(git rev-parse 'HEAD:tests/excel_iso_date_cell_native.py')" = 2b533c48990e53320e723ab497f706e5db348fa9
+          python3 -m py_compile tests/excel_metadata_reuse.py tests/excel_direct_diagnostic.py tests/excel_mcp_performance.py
+      - name: Retrieve exact stage42 verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-metadata-reuse"
+          mkdir -p "$work"/{old-bin,new-bin,agent,server,upstream,evidence}
+          gh api repos/hctty27/ai-commander/actions/artifacts/17878743379 | jq -e '.id == 17878743379 and .name == "agent-linux-x86_64-musl-preview" and .workflow_run.id == 51863146731 and .workflow_run.head_sha == "2605b9dc20fbac9badb35e89b09ed4a4e6c3d2cb" and .expired == false and .digest == "sha256:06fa142b18c765ae4f0eb4ebfbde079fbfaae3090915ff0122f577d76f5f5678"'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17878678724 | jq -e '.id == 17878678724 and .name == "server-linux-x86_64-musl-preview" and .workflow_run.id == 51863146731 and .workflow_run.head_sha == "2605b9dc20fbac9badb35e89b09ed4a4e6c3d2cb" and .expired == false and .digest == "sha256:eb7617a3a138359feaf16161c8e661b830818c9bd6e97689811e2a7f5ef34aef"'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17878743379/zip > "$work/agent.zip"
+          gh api repos/hctty27/ai-commander/actions/artifacts/17878678724/zip > "$work/server.zip"
+          echo "06fa142b18c765ae4f0eb4ebfbde079fbfaae3090915ff0122f577d76f5f5678  $work/agent.zip" | sha256sum -c
+          echo "eb7617a3a138359feaf16161c8e661b830818c9bd6e97689811e2a7f5ef34aef  $work/server.zip" | sha256sum -c
+          unzip -p "$work/agent.zip" agent > "$work/agent/agent"
+          unzip -p "$work/agent.zip" SHA256SUMS > "$work/agent/SHA256SUMS"
+          unzip -p "$work/server.zip" server > "$work/server/server"
+          unzip -p "$work/server.zip" SERVER-SHA256SUMS > "$work/server/SERVER-SHA256SUMS"
+          grep -Ex '[0-9a-f]{64}  agent' "$work/agent/SHA256SUMS"
+          grep -Ex '[0-9a-f]{64}  server' "$work/server/SERVER-SHA256SUMS"
+          (cd "$work/agent" && sha256sum -c SHA256SUMS)
+          (cd "$work/server" && sha256sum -c SERVER-SHA256SUMS)
+          install -m 0755 "$work/agent/agent" "$work/old-bin/agent"
+          install -m 0755 "$work/server/server" "$work/old-bin/server"
+          sha256sum "$work/old-bin/"*
+          git -C "$work/upstream" init
+          git -C "$work/upstream" fetch --depth=1 https://github.com/wonderwhy-er/DesktopCommanderMCP.git f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          git -C "$work/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$work/upstream" rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+      - name: Compile original frozen source with exact lock and ExcelJS
+        shell: bash
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/excel-metadata-reuse/upstream"
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git hash-object package.json)" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git hash-object src/utils/files/excel.ts)" = ac10ecc3ca19fd6a627824e97b0486d9639b160a
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+          git diff --exit-code -- package-lock.json
+          test "$(node --version)" = v22.12.0
+          test "$(node -p 'require("./node_modules/exceljs/package.json").version')" = 4.4.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/exceljs"].integrity')" = 'sha512-XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg=='
+          sha256sum package-lock.json dist/server.js dist/utils/files/excel.js
+      - name: Format and build candidate and exact42 direct driver in identical musl release mode
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-metadata-reuse"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools iproute2 poppler-utils fonts-noto-cjk
+          rustc +1.91.1 --version
+          cargo +1.91.1 fmt --all
+          git diff --binary | tee "$work/evidence/formatter.patch"
+          test -z "$(git diff --name-only | grep -vE '^(src/excel_edit.rs|src/excel_read.rs|examples/excel_profile_driver.rs)$' || true)"
+          for file in src/excel_edit.rs src/excel_read.rs examples/excel_profile_driver.rs; do
+            printf '%s %s\n' "$(git hash-object "$file")" "$file"
+          done | tee "$work/evidence/formatted-blobs.txt"
+          cargo +1.91.1 fmt --all --check
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example excel_profile_driver
+          for exe in agent server examples/excel_profile_driver; do
+            file "target/x86_64-unknown-linux-musl/release/$exe"
+            readelf -l "target/x86_64-unknown-linux-musl/release/$exe" > "$work/$(basename "$exe").readelf"
+            ! grep -q INTERP "$work/$(basename "$exe").readelf"
+          done
+          install -m 0755 target/x86_64-unknown-linux-musl/release/agent "$work/new-bin/agent"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/server "$work/new-bin/server"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/examples/excel_profile_driver "$work/new-bin/driver"
+          git worktree add --detach "$work/exact42" 2605b9dc20fbac9badb35e89b09ed4a4e6c3d2cb
+          cp examples/excel_profile_driver.rs "$work/exact42/examples/excel_profile_driver.rs"
+          cmp examples/excel_profile_driver.rs "$work/exact42/examples/excel_profile_driver.rs"
+          (
+            cd "$work/exact42"
+            test "$(git rev-parse HEAD)" = 2605b9dc20fbac9badb35e89b09ed4a4e6c3d2cb
+            git diff --exit-code
+            CARGO_TARGET_DIR="$work/old-target" cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example excel_profile_driver
+            git diff --exit-code
+          )
+          readelf -l "$work/old-target/x86_64-unknown-linux-musl/release/examples/excel_profile_driver" > "$work/old-driver.readelf"
+          ! grep -q INTERP "$work/old-driver.readelf"
+          install -m 0755 "$work/old-target/x86_64-unknown-linux-musl/release/examples/excel_profile_driver" "$work/old-bin/driver"
+          sha256sum "$work/old-bin/"* "$work/new-bin/"* | tee "$work/evidence/executable-sha256s.txt"
+          git diff --binary > "$work/postbuild.patch"
+          cmp "$work/evidence/formatter.patch" "$work/postbuild.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+      - name: Exact old vs candidate and eligible original same-host nonroot measurement
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          work="$RUNNER_TEMP/excel-metadata-reuse"
+          mkdir -p "$work/profile"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3/profile" python3 "$4/tests/excel_metadata_reuse.py" --old-bin "$3/old-bin" --new-bin "$3/new-bin" --old-driver "$3/old-bin/driver" --new-driver "$3/new-bin/driver" --upstream "$3/upstream" --out "$3/evidence/results.json"
+          ' _ "$(id -un)" "$PATH" "$work" "$PWD"
+      - name: All five prior native Excel regressions and exact source recheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-metadata-reuse"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            for suite in excel_inline_extent_native excel_numeric_native excel_numeric_shrink_native excel_sheet_whitespace_native excel_iso_date_cell_native; do
+              runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3/profile" AIC_BIN="$3/new-bin" python3 "$4/tests/$suite.py"
+            done
+          ' _ "$(id -un)" "$PATH" "$work" "$PWD"
+          git diff --binary > "$work/posttest.patch"
+          cmp "$work/evidence/formatter.patch" "$work/posttest.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parity42-excel-metadata-reuse-evidence
+          path: ${{ runner.temp }}/excel-metadata-reuse/evidence/
+          if-no-files-found: warn
+          retention-days: 1
