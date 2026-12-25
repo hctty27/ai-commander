@@ -1,7 +1,7 @@
 // Original DesktopCommanderMCP v0.3.9 ExcelJS read/pagination semantics.
 // XLSX/XLSM package inspection is bounded before calamine is used.
 use crate::excel_edit::{
-    Position, date_iso, escaped_strings, has_escape, layout, layout_for_read, workbook_sheets,
+    Position, TextCorrection, date_iso, layout, layout_for_read, workbook_sheets,
 };
 use anyhow::{Context, Result, bail, ensure};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
@@ -179,7 +179,7 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
                 count <= MAX_CELLS,
                 "Excel read range exceeds preview cell limit; use pagination"
             );
-            let (dates, formulas) = dates.values()?;
+            let (dates, formulas, mut text_source) = dates.values()?;
             let mut book = open_workbook_auto_from_rs(Cursor::new(bytes))?;
             let data = book.worksheet_range(&sheet)?;
             let mut escape_candidates = BTreeMap::new();
@@ -208,7 +208,7 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
                     let value = data.get_value((p.0 - 1, p.1 - 1));
                     if !has_formula
                         && let Some(Data::String(s)) = value
-                        && has_escape(s)
+                        && text_source.needs_correction(s)
                     {
                         escape_candidates.insert(p, s.as_str());
                         escape_places.push((rows.len(), row.len(), p));
@@ -223,13 +223,17 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
                 }
                 rows.push(row);
             }
-            // No alternate ZIP/XML parse at all for normal no-marker pages.
-            // Corrections use the same immutable byte snapshot, never a path.
+            // No ZIP reopen or worksheet reinflation. Ordinary strings
+            // require no extra XML traversal. For selected exceptional text,
+            // inspect the same already validated worksheet and archive.
             if !escape_candidates.is_empty() {
-                let replacements = escaped_strings(bytes, &sheet, &escape_candidates);
+                let replacements = text_source.corrections(&escape_candidates);
                 for (r, c, pos) in escape_places {
                     if let Some(value) = replacements.get(&pos) {
-                        rows[r][c] = json!(value.as_ref());
+                        rows[r][c] = match value {
+                            TextCorrection::Text(value) => json!(value.as_ref()),
+                            TextCorrection::Null => Value::Null,
+                        };
                     }
                 }
             }

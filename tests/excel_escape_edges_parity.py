@@ -114,7 +114,7 @@ def extract(r):
     return json.loads(r["content"][0]["text"].rsplit("\n\n",1)[1])
 def main():
     global lab,base
-    mode=sys.argv[1];assert mode in ("baseline","candidate")
+    mode=sys.argv[1];assert mode in ("baseline","baseline22","candidate")
     source=pathlib.Path(sys.argv[2]);original=json.loads(pathlib.Path(sys.argv[3]).read_text())
     with tempfile.TemporaryDirectory(prefix="aic-excel-escape-edge-") as td:
         lab=pathlib.Path(td);root=lab/"allowed";root.mkdir();p=root/"escapes-edges.xlsx";shutil.copyfile(source,p)
@@ -134,10 +134,13 @@ def main():
             for i,(a,b) in enumerate(zip(original,read[0])):
                 print(chr(ord("A")+i)+"1",json.dumps(a,ensure_ascii=True),json.dumps(b,ensure_ascii=True),"MATCH" if a==b else "DIFF",flush=True)
             differences={i for i,(a,b) in enumerate(zip(original,read[0])) if a!=b}
-            check("exact known edge differences",differences==(set(range(14)) if mode=="baseline" else {6,13}))
-            # G1 literal CRLF in simple inline, N1 no-marker raw CR remain
-            # independent known unsupported differences (not this correction).
-            check("simple inline/no-marker raw semantics unchanged",read[0][6]=="A\r\nB_x000D_C" and read[0][13]=="uncoded\rline")
+            expected_diffs=(set(range(14)) if mode=="baseline" else {6,13} if mode=="baseline22" else set())
+            check("exact frozen edge differences for selected version",differences==expected_diffs)
+            expected_g1=original[6] if mode=="candidate" else "A\r\nB_x000D_C"
+            expected_n1=original[13] if mode=="candidate" else "uncoded\rline"
+            check("literal inline/shared newline semantics",read[0][6]==expected_g1 and read[0][13]==expected_n1)
+            check("independent simple inline CRLF page",extract(invoke("read_file",path=p.name,range="Escapes!G1:G1"))==[[expected_g1]])
+            check("independent shared CR without escape marker",extract(invoke("read_file",path=p.name,range="Escapes!N1:N1"))==[[expected_n1]])
             check("read preserves source bytes",p.read_bytes()==before)
             merged=extract(invoke("read_file",path=p.name,range="Escapes!J1:J1"))
             check("merged selected child uses same raw master",merged==[[read[0][8]]])
