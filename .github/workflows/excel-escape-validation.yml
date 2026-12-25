@@ -1,0 +1,86 @@
+name: Excel escape parity one-shot
+on:
+  push:
+    branches:
+      - 'test/excel-escapes-20261225-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: excel-escape-once-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  escape-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact parent and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 9bc1b0c7750014c1518a91e9c234b87341b47350
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/excel-escape-validation.yml
+          git rev-parse HEAD HEAD^ HEAD^{tree}
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Compile pinned exact candidate and run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked --lib text_escapes::tests --color never -- --nocapture | tee "$RUNNER_TEMP/excel-escape-unit.txt"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/excel-escape-unit.txt"
+          cargo +1.91.1 build --locked --bin agent --bin server
+          sha256sum target/debug/agent target/debug/server
+      - name: Generate and verify candidate synthetic MCP fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/excel_escape_fixture.py "$RUNNER_TEMP/escapes.xlsx"
+          python3 tests/excel_escape_edges_fixture.py "$RUNNER_TEMP/escapes.xlsx" "$RUNNER_TEMP/edges.xlsx"
+          sha256sum tests/excel_escape_reference.json tests/excel_escape_edges_reference.json
+          AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_parity.py candidate "$RUNNER_TEMP/escapes.xlsx" tests/excel_escape_reference.json
+          AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_edges_parity.py candidate "$RUNNER_TEMP/edges.xlsx" tests/excel_escape_edges_reference.json
+      - name: Verify immutable integration-21 baseline artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-baseline"
+          mkdir -p "$d"
+          for id in 17816689400 17818105419; do
+            if ! curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"; then
+              echo '::warning::Exact21 artifact unavailable; baseline rerun not completed'
+              exit 1
+            fi
+          done
+          cd "$d"
+          printf '%s  %s\n' e0bc2adc07a7f8e3395422d4e2757cfd0570cd399c91290b7ca49a59746a8989 17816689400.zip b89fb10337483a70312bc3ad20b8aadea57c988121fa8cad56d17f5126f7ff9c 17818105419.zip | sha256sum -c -
+          unzip -j 17816689400.zip agent
+          unzip -j 17818105419.zip server
+          printf '%s  %s\n' 6285012ed51db019e46d20733709f035eed8cb7450224f8468dd9345473e645d agent adf7a3724067f6fb4754a1c5ac959d38e6541c12ff3ba3122aab757f7fc4cae1 server | sha256sum -c -
+          chmod 0755 agent server
+      - name: Reconfirm exact baseline deltas through synthetic MCP
+        shell: bash
+        run: |
+          set -euo pipefail
+          AIC_EXCEL_BIN="$RUNNER_TEMP/aic-baseline" python3 tests/excel_escape_parity.py baseline "$RUNNER_TEMP/escapes.xlsx" tests/excel_escape_reference.json
+          AIC_EXCEL_BIN="$RUNNER_TEMP/aic-baseline" python3 tests/excel_escape_edges_parity.py baseline "$RUNNER_TEMP/edges.xlsx" tests/excel_escape_edges_reference.json
