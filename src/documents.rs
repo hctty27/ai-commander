@@ -742,6 +742,121 @@ fn ordinary_single_operations(bytes: &[u8], body: &[u8]) -> bool {
     prove().unwrap_or(false)
 }
 
+// Canonical alphabetic phrases are a separate source-proven tranche.
+// The preceding token lexer remains the original fast path. The only
+// additional literal syntax here is a single ASCII space between words.
+fn ordinary_canonical_phrase(body: &[u8]) -> bool {
+    (3..=32).contains(&body.len())
+        && body.contains(&b' ')
+        && body.iter().any(u8::is_ascii_lowercase)
+        && body
+            .split(|&b| b == b' ')
+            .all(|word| !word.is_empty() && word.iter().all(u8::is_ascii_alphabetic))
+}
+
+fn ordinary_phrase_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+}
+
+fn ordinary_phrase_next<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let n = rest
+        .iter()
+        .take_while(|&&b| ordinary_phrase_space(b))
+        .count();
+    *rest = &(*rest)[n..];
+    let n = rest
+        .iter()
+        .take_while(|&&b| !ordinary_phrase_space(b))
+        .count();
+    if n == 0 {
+        return None;
+    }
+    let (token, tail) = (*rest).split_at(n);
+    *rest = tail;
+    Some(token)
+}
+
+fn ordinary_phrase_operations(bytes: &[u8], body: &[u8]) -> bool {
+    let prove = || -> Option<bool> {
+        if bytes.len() > 1024 || !ordinary_canonical_phrase(body) {
+            return None;
+        }
+        let mut rest = bytes;
+        if ordinary_phrase_next(&mut rest)? != b"BT"
+            || ordinary_phrase_next(&mut rest)? != b"/F1"
+            || ordinary_phrase_next(&mut rest)? != b"12"
+            || ordinary_phrase_next(&mut rest)? != b"Tf"
+        {
+            return None;
+        }
+        let coordinate = |token: &[u8], min: i64, max: i64| -> Option<i64> {
+            if token.first() == Some(&b'0') || !token.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let n = std::str::from_utf8(token).ok()?.parse::<i64>().ok()?;
+            (min..=max).contains(&n).then_some(n)
+        };
+        let x = coordinate(ordinary_phrase_next(&mut rest)?, 36, 200)?;
+        let y = coordinate(ordinary_phrase_next(&mut rest)?, 50, 700)?;
+        if ordinary_phrase_next(&mut rest)? != b"Td" {
+            return None;
+        }
+        // Prefix tokens must have ended at the same PDF whitespace
+        // delimiters as the token path. Consume exactly one raw literal
+        // matching the already-validated native body, not a PDF escape,
+        // alternate spelling or a synthesized concatenation.
+        let n = rest
+            .iter()
+            .take_while(|&&b| ordinary_phrase_space(b))
+            .count();
+        if n == 0 {
+            return None;
+        }
+        rest = &rest[n..];
+        let literal_len = body.len().checked_add(2)?;
+        let literal = rest.get(..literal_len)?;
+        if literal.first() != Some(&b'(')
+            || literal.last() != Some(&b')')
+            || literal.get(1..literal_len - 1)? != body
+        {
+            return None;
+        }
+        rest = rest.get(literal_len..)?;
+        if !rest.first().copied().is_some_and(ordinary_phrase_space)
+            || ordinary_phrase_next(&mut rest)? != b"Tj"
+            || ordinary_phrase_next(&mut rest)? != b"ET"
+            || ordinary_phrase_next(&mut rest).is_some()
+        {
+            return None;
+        }
+
+        // As with the token path, confirm that the actual bounded lopdf
+        // content parser sees exactly the same five operations and operands.
+        let decoded = lopdf::content::Content::decode(bytes).ok()?;
+        let ops = decoded.operations.as_slice();
+        if ops.len() != 5
+            || !ops
+                .iter()
+                .zip(["BT", "Tf", "Td", "Tj", "ET"])
+                .all(|(op, name)| op.operator == name)
+            || !ops[0].operands.is_empty()
+            || !ops[4].operands.is_empty()
+            || ops[1].operands.len() != 2
+            || ops[1].operands[0].as_name().ok()? != b"F1"
+            || ops[1].operands[1].as_i64().ok()? != 12
+            || ops[2].operands.len() != 2
+            || ops[2].operands[0].as_i64().ok()? != x
+            || ops[2].operands[1].as_i64().ok()? != y
+            || ops[3].operands.len() != 1
+            || ops[3].operands[0].as_str().ok()? != body
+        {
+            return None;
+        }
+        Some(true)
+    };
+    prove().unwrap_or(false)
+}
+
 fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> bool {
     let prove = || -> Option<bool> {
         let page = doc.objects.get(&page)?.as_dict().ok()?;
@@ -799,7 +914,11 @@ fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -
         {
             return None;
         }
-        Some(ordinary_single_operations(&stream.content, body))
+        Some(if ordinary_single_token(body) {
+            ordinary_single_operations(&stream.content, body)
+        } else {
+            ordinary_phrase_operations(&stream.content, body)
+        })
     };
     prove().unwrap_or(false)
 }
@@ -881,7 +1000,8 @@ pub(crate) fn pdf_read_local(
             && end == 1
             && images.is_empty()
             && notes.is_empty()
-            && ordinary_single_token(body.as_bytes())
+            && (ordinary_single_token(body.as_bytes())
+                || ordinary_canonical_phrase(body.as_bytes()))
             && proven_single_line_page(&doc, page, body.as_bytes());
         for image in images {
             let n = image["data"]
@@ -1618,5 +1738,118 @@ mod pdf_blank_tests {
             );
             assert_eq!(actual["content"][1], old["content"][1]);
         }
+    }
+
+    #[test]
+    fn ordinary_phrase_canonical_grammar_and_full_operation_proof() {
+        let max_phrase = format!("{} {}a", "W".repeat(15), "W".repeat(15));
+        let many_words = "a b c d e f g h i j k l m n o p";
+        for (text, x, y) in [
+            ("Alpha beta", 72, 700),
+            ("a b c", 72, 700),
+            ("A b", 72, 700),
+            ("ABC def", 72, 700),
+            ("abc DEF", 72, 700),
+            ("a B C d", 72, 700),
+            (max_phrase.as_str(), 200, 50),
+            (many_words, 36, 700),
+        ] {
+            let stream = format!("BT /F1 12 Tf {x} {y} Td ({text}) Tj ET");
+            assert!(ordinary_canonical_phrase(text.as_bytes()));
+            assert!(ordinary_phrase_operations(stream.as_bytes(), text.as_bytes()));
+            // The existing token parser remains a separate, unchanged path.
+            assert!(!ordinary_single_operations(stream.as_bytes(), text.as_bytes()));
+        }
+        assert_eq!(max_phrase.len(), 32);
+        assert_eq!(many_words.len(), 31);
+        for text in [
+            "",
+            "Alpha",
+            "ALPHA BETA",
+            " Alpha beta",
+            "Alpha beta ",
+            "Alpha  beta",
+            "Alpha 2",
+            "Alpha .",
+            "Alpha\tbeta",
+            "Alpha\u{00a0}beta",
+            "Alpha\0beta",
+            "abcdefghijklmnop abcdefghijklmnop",
+        ] {
+            let stream = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+            assert!(!ordinary_canonical_phrase(text.as_bytes()), "{text:?}");
+            assert!(!ordinary_phrase_operations(stream.as_bytes(), text.as_bytes()));
+        }
+        for stream in [
+            b"BT /F1 12 Tf 72 700 Td (Alpha gamma) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha\\040beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha  beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td(Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta)Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET%comment".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET %comment".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET trailing".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET \0".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha ) Tj (beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td [(Alpha beta)] TJ ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (Alpha beta) ' ET".as_slice(),
+            b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (Alpha beta) Tj ET".as_slice(),
+            b"BT /F2 12 Tf 72 700 Td (Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 24 Tf 72 700 Td (Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 35 700 Td (Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 201 700 Td (Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 49 Td (Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 701 Td (Alpha beta) Tj ET".as_slice(),
+            b"BT /F1 12 Tf +72 700 Td (Alpha beta) Tj ET".as_slice(),
+        ] {
+            assert!(
+                !ordinary_phrase_operations(stream, b"Alpha beta"),
+                "{stream:?}"
+            );
+        }
+        let whitespace = b" \tBT\n/F1 12 Tf 72\r700 Td\t(Alpha beta)\nTj ET \r\n";
+        assert!(ordinary_phrase_operations(whitespace, b"Alpha beta"));
+        let mut long = b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET".to_vec();
+        long.resize(1025, b' ');
+        assert!(!ordinary_phrase_operations(&long, b"Alpha beta"));
+    }
+
+    #[test]
+    fn ordinary_phrase_actual_single_page_and_unchanged_token_path() {
+        for (raw, expected_old, expected_local) in [
+            (
+                b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET".as_slice(),
+                "<!-- Page: 1 -->\nAlpha beta",
+                "<!-- Page: 1 -->\nAlpha beta \n\n\n",
+            ),
+            (
+                b"BT /F1 12 Tf 72 700 Td (Alpha) Tj ET".as_slice(),
+                "<!-- Page: 1 -->\nAlpha",
+                "<!-- Page: 1 -->\nAlpha \n\n\n",
+            ),
+            (
+                b"BT /F1 12 Tf 72 700 Td (Alpha  beta) Tj ET".as_slice(),
+                "<!-- Page: 1 -->\nAlpha  beta",
+                "<!-- Page: 1 -->\nAlpha  beta",
+            ),
+        ] {
+            let (doc, page, _, _) = proof_fixture(raw, false);
+            let bytes = serialized_proof_page(doc, page);
+            let prior = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+            let local = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+            assert_eq!(prior["content"][1]["text"], expected_old);
+            assert_eq!(local["content"][1]["text"], expected_local);
+            assert_eq!(
+                serde_json::to_vec(&local).unwrap().len(),
+                serde_json::to_vec(&prior).unwrap().len()
+                    + if expected_old != expected_local { 7 } else { 0 }
+            );
+        }
+        let (doc, page, _, _) = proof_fixture(b"BT /F1 12 Tf 72 700 Td (Alpha beta) Tj ET", true);
+        let bytes = serialized_proof_page(doc, page);
+        let prior = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+        let local = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+        assert_eq!(prior, local);
     }
 }

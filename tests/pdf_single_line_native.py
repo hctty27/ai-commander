@@ -1,6 +1,7 @@
-"""Standalone native-only regression for strictly proven one-token PDF Markdown.
-Synthetic only. Exact final32 baseline and frozen qualifying output observed in
-run 51824269552, job 160218104653. Focused proof: pdf_single_line_candidate.py.
+"""Standalone native-only regression for strictly proven PDF Markdown.
+Synthetic only. Exact final32 baseline and frozen qualifying tokens observed in
+run 51824269552, job 160218104653. The two canonical phrase controls were
+subsequently proven in run 51827978567, job 160229927641.
 """
 import base64
 import datetime
@@ -275,7 +276,8 @@ def pdf_bytes(case):
     return bytes(data)
 
 # Exact actual final32 local page bodies and frozen qualifying bodies.
-# Only five physically one-page single ASCII token fixtures change.
+# Five single-token and two canonical phrase local bodies are proven.
+# BASELINE_FULL remains the exact historical/default worker body map.
 BASELINE_FULL = {
     "alpha.pdf": [
         "Alpha"
@@ -404,11 +406,13 @@ QUALIFIER_FULL = {
     ],
     "max-token.pdf": [
         "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWa \n\n\n"
-    ]
+    ],
+    "phrase.pdf": ["Alpha beta \n\n\n"],
+    "short-phrase.pdf": ["a b c \n\n\n"]
 }
 
 assert set(BASELINE_FULL)==set(CASES)
-assert set(QUALIFIER_FULL)=={name for name,case in CASES.items() if case["group"]=="qualifier"}
+assert set(QUALIFIER_FULL)=={name for name,case in CASES.items() if case["group"] in ("qualifier","phrase")}
 assert sys.platform.startswith("linux") and os.geteuid()!=0, "isolated nonroot Linux required"
 
 def default_bodies(name):
@@ -487,7 +491,7 @@ def expected_batch(paths,images):
             items.extend([*ims,tblock(body)])
     return items
 
-report={"baseline_run":51824269552,"baseline_job":160218104653,"ordinary":{},"negative":{}}
+report={"baseline_run":51824269552,"baseline_job":160218104653,"phrase_run":51827978567,"phrase_job":160229927641,"ordinary":{},"negative":{}}
 with tempfile.TemporaryDirectory(prefix="aic-pdf-single-line-native-") as td:
     lab=pathlib.Path(td);root=lab/"allowed";root.mkdir()
     paths={};initial={}
@@ -552,9 +556,9 @@ with tempfile.TemporaryDirectory(prefix="aic-pdf-single-line-native-") as td:
         nb=batch(batch_paths);report["native_batch"]=nb
         check("native batch exact physical text/images, proof-limited changes only",
               not error(nb) and nb["content"]==expected_batch(batch_paths,image_map) and "structuredContent" not in nb)
-        qualifier_batch_paths=[p for name,p in paths.items() if name in QUALIFIER_FULL]+[paths["phrase.pdf"]]
+        qualifier_batch_paths=[p for name,p in paths.items() if name in QUALIFIER_FULL]
         nq=batch(qualifier_batch_paths);report["native_qualifier_batch"]=nq
-        check("native all five qualifying and excluded phrase batch exact",
+        check("native five token and two proven phrase batch exact",
               not error(nq) and nq["content"]==expected_batch(qualifier_batch_paths,image_map) and "structuredContent" not in nq)
         for label,p in [("outside",outside),("outside-link",alias)]:
             vals={"read":read(p),"ui":read(p,ui=True),"info":info(p),"batch":batch([p])}
@@ -577,8 +581,8 @@ with tempfile.TemporaryDirectory(prefix="aic-pdf-single-line-native-") as td:
               all(fingerprint(p)==v for p,v in negative_initial.items()) and os.readlink(alias)=="../outside.pdf")
         check("native recovery exact actual frozen Alpha paragraph",
               read(paths["alpha.pdf"])["content"]==content(paths["alpha.pdf"],1,[1],QUALIFIER_FULL["alpha.pdf"],[[]]))
-        check("native recovery retains excluded phrase exact old body",
-              read(paths["phrase.pdf"])["content"]==content(paths["phrase.pdf"],1,[1],BASELINE_FULL["phrase.pdf"],[[]]))
+        check("native recovery exact newly proven phrase body",
+              read(paths["phrase.pdf"])["content"]==content(paths["phrase.pdf"],1,[1],QUALIFIER_FULL["phrase.pdf"],[[]]))
     except AssertionError:
         if report["ordinary"]:
             last=next(reversed(report["ordinary"]))
