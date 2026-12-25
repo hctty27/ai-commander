@@ -111,9 +111,8 @@ fn numeric_lexeme(value: &Value) -> Option<(usize, String)> {
 const PAYLOAD_LIMIT: usize = 500000;
 
 // A bounded alternate serializer is needed only if an eligible typed
-// number was found and the aggregate payload cannot shrink. Keeping the
-// old successful payload when the alternative shrinks or grows past the
-// old cap preserves every subsequent batch JSON size boundary.
+// number was found. A shrinking alternate requires the typed prior display
+// path; other callers keep the stage37 nonshrinking behavior.
 struct AlternatePayload {
     bytes: Vec<u8>,
     limit: usize,
@@ -133,7 +132,7 @@ impl std::io::Write for AlternatePayload {
     }
 }
 
-fn alternate_payload(rows: &[Vec<Value>], old: &str) -> Option<String> {
+fn alternate_payload(rows: &[Vec<Value>], old: &str, allow_shrink: bool) -> Option<String> {
     use std::io::Write;
     // Collect only altered typed numeric cells. Ordinary rows require no
     // alternate result allocation or second serialization.
@@ -147,7 +146,10 @@ fn alternate_payload(rows: &[Vec<Value>], old: &str) -> Option<String> {
             }
         }
     }
-    if replacements.is_empty() || length < old.len() || length > PAYLOAD_LIMIT {
+    if replacements.is_empty()
+        || (!allow_shrink && length < old.len())
+        || length > PAYLOAD_LIMIT
+    {
         return None;
     }
     let mut out = AlternatePayload {
@@ -181,13 +183,30 @@ fn alternate_payload(rows: &[Vec<Value>], old: &str) -> Option<String> {
     String::from_utf8(out.bytes).ok()
 }
 
-fn bounded_payload(rows: &[Vec<Value>]) -> Result<String> {
+// Carry the exact prior successful display only for a shrinking alternate.
+// The old raw payload limit is deliberately checked first, including when
+// the smaller alternate would fit. Ordinary callers retain stage37 display.
+fn bounded_payload_with_prior(
+    rows: &[Vec<Value>],
+    allow_shrink: bool,
+) -> Result<(String, Option<String>)> {
     let old = serde_json::to_string(rows)?;
     ensure!(
         old.len() <= PAYLOAD_LIMIT,
         "Excel read response exceeds preview limit"
     );
-    Ok(alternate_payload(rows, &old).unwrap_or(old))
+    let Some(next) = alternate_payload(rows, &old, allow_shrink) else {
+        return Ok((old, None));
+    };
+    if next.len() < old.len() {
+        Ok((next, Some(old)))
+    } else {
+        Ok((next, None))
+    }
+}
+
+fn bounded_payload(rows: &[Vec<Value>]) -> Result<String> {
+    bounded_payload_with_prior(rows, false).map(|(value, _)| value)
 }
 
 fn val(data: &Data, is_formula: bool) -> Value {
@@ -270,7 +289,26 @@ pub(crate) fn metadata(bytes: &[u8]) -> Result<Vec<Value>> {
         })
         .collect()
 }
+pub(crate) struct ReadWithPrior {
+    pub value: Value,
+    pub prior: Option<Value>,
+}
+
 pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
+    read_with_prior(bytes, a, false).map(|read| read.value)
+}
+
+// Local ordinary reads can carry a typed prior display to the outer
+// executor. Preserve the same source byte guard as documents::read_special
+// without changing that independent PDF/URL dispatch path.
+pub(crate) fn read_with_prior(
+    bytes: &[u8],
+    a: &Value,
+    allow_shrink: bool,
+) -> Result<ReadWithPrior> {
+    if allow_shrink {
+        ensure!(bytes.len() <= 1024 * 1024, "file too large");
+    }
     let names = workbook_sheets(bytes)?;
     let spec = a["range"].as_str();
     let (embedded, cells) = match spec.and_then(|r| r.split_once('!')) {
@@ -411,10 +449,20 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
         "Sheet1"
     };
     let path = a["path"].as_str().unwrap_or("");
-    let payload = bounded_payload(&rows)?;
-    Ok(crate::wire::ok(format!(
-        "[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"{example}!E5\", content: [[newValue]]}}). read_file accepts the same range form, or pass sheet + range separately.]\n\n{payload}"
-    )))
+    let (payload, prior) = if allow_shrink {
+        bounded_payload_with_prior(&rows, true)?
+    } else {
+        (bounded_payload(&rows)?, None)
+    };
+    let display = |payload: String| {
+        crate::wire::ok(format!(
+            "[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"{example}!E5\", content: [[newValue]]}}). read_file accepts the same range form, or pass sheet + range separately.]\n\n{payload}"
+        ))
+    };
+    Ok(ReadWithPrior {
+        value: display(payload),
+        prior: prior.map(display),
+    })
 }
 
 #[cfg(test)]
@@ -483,7 +531,7 @@ mod numeric_lexeme_tests {
         assert_eq!(bounded_payload(&shrink_only).unwrap(), old);
         let controls = vec![vec![json!("1e20"), json!(false), number(1.25)]];
         let old = serde_json::to_string(&controls).unwrap();
-        assert!(alternate_payload(&controls, &old).is_none());
+        assert!(alternate_payload(&controls, &old, false).is_none());
         assert_eq!(bounded_payload(&controls).unwrap(), old);
     }
 
@@ -521,6 +569,32 @@ mod numeric_lexeme_tests {
             } else {
                 assert_eq!(
                     bounded_payload(&rows).unwrap_err().to_string(),
+                    "Excel read response exceeds preview limit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_shrink_prior_retains_raw_cap_and_exact_stage37_display() {
+        let rows = vec![vec![number(9007199254740992.0), json!("literal")]];
+        let old = bounded_payload(&rows).unwrap();
+        let (next, prior) = bounded_payload_with_prior(&rows, true).unwrap();
+        assert_eq!(prior.as_deref(), Some(old.as_str()));
+        assert_eq!(next, "[[9007199254740992,\"literal\"]]");
+        let growth = vec![vec![number(1e20), number(9007199254740992.0)]];
+        let (same, prior) = bounded_payload_with_prior(&growth, true).unwrap();
+        assert!(prior.is_none());
+        assert_eq!(same, bounded_payload(&growth).unwrap());
+        for target in [PAYLOAD_LIMIT, PAYLOAD_LIMIT + 1] {
+            let rows = pad_to(number(9007199254740992.0), target);
+            if target == PAYLOAD_LIMIT {
+                let (next, old) = bounded_payload_with_prior(&rows, true).unwrap();
+                assert_eq!(next.len(), target - 2);
+                assert_eq!(old.unwrap().len(), target);
+            } else {
+                assert_eq!(
+                    bounded_payload_with_prior(&rows, true).unwrap_err().to_string(),
                     "Excel read response exceeds preview limit"
                 );
             }
