@@ -7,6 +7,8 @@ Requires previously installed fontTools and PyMuPDF. No dependency install.
 import argparse, hashlib, json, re, runpy, shutil, tempfile
 from pathlib import Path
 import fitz
+from io import BytesIO
+from fontTools.ttLib import TTFont
 
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("output",type=Path);a=ap.parse_args()
@@ -99,22 +101,56 @@ def main():
         doc.xref_set_key(rid,"XObject",f"<< /SyntheticImage {xid} 0 R >>")
         assert doc.xref_get_key(rid,"XObject")[0]=="dict"
     change("middle_image",shared_image)
-    def change_width(doc):
-        font_xref=doc[0].get_fonts()[0][0]
-        typ,desc=doc.xref_get_key(font_xref,"DescendantFonts")
-        assert typ=="array"
+    def mapped_width_snapshot(doc):
+        # Identify the actual synthetic regular font rather than a numeric
+        # object ID. Its CID 1 is U+0020 and occurs in the visible page rows.
+        font=next(f for f in doc[0].get_fonts() if f[4]=="AuditReg")
+        font_xref=font[0]
+        typ,desc=doc.xref_get_key(font_xref,"DescendantFonts"); assert typ=="array"
         cid=int(re.search(r"(\d+) 0 R",desc).group(1))
-        typ,w=doc.xref_get_key(cid,"W")
-        assert typ=="xref"
-        ref=int(w.split()[0])
-        source=doc.xref_object(ref,compressed=True)
-        # First explicit width in a grouped W array, preserve its syntax.
-        m=re.search(r"\[\s*(\d+)\s*\[\s*(\d+)",source)
+        typ,w=doc.xref_get_key(cid,"W"); assert typ=="xref"
+        ref=int(w.split()[0]); source=doc.xref_object(ref,compressed=True)
+        typ,cmap=doc.xref_get_key(font_xref,"ToUnicode"); assert typ=="xref"
+        cmap_bytes=doc.xref_stream(int(cmap.split()[0]))
+        assert re.search(rb"(?m)^<0001>\s+<0020>$",cmap_bytes)
+        typ,descriptor=doc.xref_get_key(cid,"FontDescriptor"); assert typ=="xref"
+        typ,embedded=doc.xref_get_key(int(descriptor.split()[0]),"FontFile2"); assert typ=="xref"
+        font_bytes=doc.xref_stream(int(embedded.split()[0]))
+        ttf=TTFont(BytesIO(font_bytes))
+        glyph=ttf.getBestCmap()[0x20]
+        assert ttf.getGlyphOrder().index(glyph)==1 and ttf["hmtx"].metrics[glyph][0]==250
+        contents=tuple(tuple(doc.xref_stream(sid) for sid in p.get_contents()) for p in doc)
+        used=set()
+        for page in contents:
+            for stream in page:
+                for m in re.finditer(rb"/AuditReg\s+[\d.]+\s+Tf\s*\[(.*?)\]\s*TJ",stream,re.S):
+                    for text in re.findall(rb"<([0-9A-Fa-f]+)>",m.group(1)):
+                        assert len(text)%4==0
+                        used.update(int(text[i:i+4],16) for i in range(0,len(text),4))
+        assert 1 in used and 0 not in used
+        return ref,source,cmap_bytes,font_bytes,contents,used
+    def change_width(doc):
+        before=mapped_width_snapshot(doc)
+        ref,source,*_=before
+        # CID 0 is unmapped .notdef and stays 600. CID 1 is the second
+        # explicit value in the proved group, mapped/used U+0020.
+        m=re.match(r"^\[\s*0\s*\[\s*600\s+(250)\s*\]",source)
         assert m,source
-        start,end=m.span(2)
-        new=source[:start]+str(int(m.group(2))+1)+source[end:]
-        assert new!=source;doc.update_object(ref,new)
-    change("inconsistent_font_width",change_width)
+        start,end=m.span(1)
+        updated=source[:start]+"251"+source[end:]
+        assert updated!=source
+        doc.update_object(ref,updated)
+        return before,updated
+    def verify_width(target,expected):
+        before,updated=expected
+        with fitz.open(target) as doc: after=mapped_width_snapshot(doc)
+        # Independent reparse and TTF proof: exactly the mapped/used CID1
+        # PDF width disagrees (251 vs embedded 250). All other widths,
+        # CMap, font bytes and page content remain identical.
+        assert after[0]==before[0] and after[1]==updated and after[2:]==before[2:]
+        assert re.match(r"^\[\s*0\s*\[\s*600\s+251\s*\]",after[1])
+        print("USED_CID_WIDTH_MISMATCH_PROVED CID1 U+0020 W251 TTF250")
+    change("inconsistent_font_width",change_width,verify_width)
     def cmap_suffix(doc):
         font_xref=doc[0].get_fonts()[0][0]
         typ,cmap=doc.xref_get_key(font_xref,"ToUnicode");assert typ=="xref"

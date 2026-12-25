@@ -30,9 +30,11 @@ jobs:
           evidence="$RUNNER_TEMP/pdf-layout-evidence"
           {
             git rev-parse HEAD HEAD^{tree}
-            test "$(git rev-parse HEAD^)" = 202579f48e18c63d043a8bb54bbe53ccc8ecf3d5
-            test "$(git rev-parse HEAD^^)" = 60733503c3755d50310d3448c6b5bfb48bb1dfaf
-            test "$(git rev-parse HEAD^^^)" = b80811ea8db308a5b429697dda82067c965aaf40
+            test "$(git rev-parse HEAD^)" = 7ed7c6ce5ba2e37e4273dc1d870d373ac8dfb6a5
+            test "$(git rev-parse HEAD^^)" = 202579f48e18c63d043a8bb54bbe53ccc8ecf3d5
+            test "$(git rev-parse HEAD^^^)" = 60733503c3755d50310d3448c6b5bfb48bb1dfaf
+            test "$(git rev-parse HEAD^^^^)" = b80811ea8db308a5b429697dda82067c965aaf40
+            test "$(git rev-parse 7ed7c6ce5ba2e37e4273dc1d870d373ac8dfb6a5^{tree})" = 08ee5557340fe8004f8a5c1c439c820586f653f8
             test "$(git rev-parse b80811ea8db308a5b429697dda82067c965aaf40^{tree})" = 9db86eb17ec32858df7d1d20e08f5c8bebc4e49c
             test "$(git rev-parse 60733503c3755d50310d3448c6b5bfb48bb1dfaf^{tree})" = 9bf255840644ee43e840958e585fbaf2b1de3b7b
             test "$(git rev-parse HEAD^{tree})" != 1071ba1a185a254c407f19c44a275feccd01bdd1
@@ -104,6 +106,7 @@ jobs:
             git diff --exit-code
             echo ORIGINAL_ORACLE_AND_PHYSICAL_INVENTORY_PASS
           } 2>&1 | tee "$evidence/generation.log"
+          grep -F 'USED_CID_WIDTH_MISMATCH_PROVED CID1 U+0020 W251 TTF250' "$evidence/generation.log"
       - name: Verify pinned actual Rust device feature union and run isolated tests
         shell: bash
         run: |
