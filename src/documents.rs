@@ -996,7 +996,7 @@ fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
         let count = ordinary_multi_line_count(body)?;
         let mut rest = bytes;
         let mut positions = [(0i64, 0i64); 8];
-        let mut leading = None;
+        let mut gap_counts = [0u8; 19];
         for (i, line) in body.split(|&b| b == b'\n').enumerate() {
             let (x, y) = ordinary_two_line_group(&mut rest, line)?;
             if i > 0 {
@@ -1005,17 +1005,28 @@ fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
                 if x != previous_x || !(14..=32).contains(&gap) {
                     return None;
                 }
-                if let Some(old) = leading {
-                    if gap != old {
-                        return None;
-                    }
-                } else {
-                    leading = Some(gap);
-                }
+                // N<=8: at most seven positive bounded integer distances.
+                gap_counts[(gap - 14) as usize] += 1;
             }
             positions[i] = (x, y);
         }
         if ordinary_phrase_next(&mut rest).is_some() {
+            return None;
+        }
+        // Frozen CalculateGlobalStats counts descending distances and uses
+        // integer object-key order: equal frequencies choose the smallest.
+        // CompactLines starts a new line at distance >= modal/2; GatherBlocks
+        // keeps same-x untyped lines together only through modal+1.
+        let mut modal = 14i64;
+        for gap in 15..=32 {
+            if gap_counts[(gap - 14) as usize] > gap_counts[(modal - 14) as usize] {
+                modal = gap;
+            }
+        }
+        if positions[..count].windows(2).any(|pair| {
+            let gap = pair[0].1 - pair[1].1;
+            2 * gap < modal || gap > modal + 1
+        }) {
             return None;
         }
         // The bounded raw proof must agree with all 5N actual decoded
@@ -2388,8 +2399,14 @@ mod pdf_blank_tests {
                 "{invalid:?}"
             );
         }
+        // One-unit variable leading is now proven; a two-unit tie still
+        // splits the original paragraph after the smaller modal distance.
+        assert!(ordinary_multi_line_operations(
+            raw.replace("72 668", "72 667").as_bytes(),
+            body.as_bytes()
+        ));
         for invalid in [
-            raw.replace("72 668", "72 667"),
+            raw.replace("72 668", "72 666"),
             raw.replace("72 684", "88 684"),
             raw.replace("72 668", "72 700"),
             raw.replace("12 Tf 72 668", "24 Tf 72 668"),
@@ -2513,6 +2530,85 @@ mod pdf_blank_tests {
                     target + if fits { delta } else { 0 }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ordinary_multi_line_modal_leading_and_exact_group_boundaries() {
+        let lines = [
+            "Alpha", "beta", "Gamma", "delta", "Epsilon", "zeta", "Eta", "theta",
+        ];
+        let make = |gaps: &[i64], x: i64, y: i64| {
+            let mut position = y;
+            let mut groups = Vec::new();
+            for (i, line) in lines[..gaps.len() + 1].iter().enumerate() {
+                if i > 0 {
+                    position -= gaps[i - 1];
+                }
+                groups.push(format!("BT /F1 12 Tf {x} {position} Td ({line}) Tj ET"));
+            }
+            groups.join("\n")
+        };
+        for gaps in [
+            &[14, 15][..],
+            &[31, 32],
+            &[16, 16, 17],
+            &[17, 16, 17],
+            &[14, 15, 14, 15],
+            &[14, 22, 22],
+            &[16, 32, 32],
+            &[16, 16, 17, 16, 17],
+            &[22, 22, 14, 22, 14, 23],
+            &[31, 32, 31, 32, 31, 32, 31],
+        ] {
+            let count = gaps.len() + 1;
+            let body = lines[..count].join("\n");
+            let raw = make(gaps, 72, 700);
+            assert!(
+                ordinary_multi_line_operations(raw.as_bytes(), body.as_bytes()),
+                "{gaps:?}"
+            );
+            let (doc, page, _, _) = proof_fixture(raw.as_bytes(), false);
+            let bytes = serialized_proof_page(doc, page);
+            let prior =
+                pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+            let local =
+                pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+            assert_eq!(
+                prior["content"][1]["text"],
+                format!("<!-- Page: 1 -->\n{body}")
+            );
+            assert_eq!(
+                local["content"][1]["text"],
+                format!("<!-- Page: 1 -->\n{} \n\n\n", lines[..count].join(" "))
+            );
+            assert_eq!(
+                serde_json::to_vec(&local).unwrap().len(),
+                serde_json::to_vec(&prior).unwrap().len() + 8 - count
+            );
+        }
+        for gaps in [
+            &[15, 32, 32][..],
+            &[14, 32, 32],
+            &[16, 16, 18],
+            &[16, 18],
+            &[13, 14],
+            &[32, 33],
+            &[16, -16],
+            &[16, 0],
+        ] {
+            let body = lines[..gaps.len() + 1].join("\n");
+            let raw = make(gaps, 72, 680);
+            assert!(
+                !ordinary_multi_line_operations(raw.as_bytes(), body.as_bytes()),
+                "{gaps:?}"
+            );
+            let (doc, page, _, _) = proof_fixture(raw.as_bytes(), false);
+            let bytes = serialized_proof_page(doc, page);
+            assert_eq!(
+                pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap(),
+                pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap()
+            );
         }
     }
 }

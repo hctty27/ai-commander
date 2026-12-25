@@ -407,6 +407,12 @@ def default_bodies(name):
     return BASELINE_FULL[name]
 
 def expected_bodies(name,numbers,local):
+    # These former exploratory controls are now exact proven variable-leading
+    # local paragraphs. Preserve their historical raw default worker values.
+    if local and name=="irregular-mode.pdf":
+        return ["Alpha beta Gamma delta \n\n\n"] if numbers==[1] else []
+    if local and name=="irregular-tie.pdf":
+        return ["Alpha beta Gamma \n\n\n"] if numbers==[1] else []
     bodies=QUALIFIER_FULL.get(name,BASELINE_FULL[name]) if local else default_bodies(name)
     return [bodies[p-1] for p in numbers]
 
