@@ -1175,6 +1175,48 @@ pub(crate) fn layout_for_read<'a>(
     ))
 }
 
+// ExcelJS leaves an inline string with a sole empty <t> as a null cell.
+// Unlike a shared empty string or a whitespace-containing <t>, it does not
+// extend dataExtent. The caller still tracks its physical coordinate before
+// this classification, and all XML/ZIP/coordinate guards remain in force.
+fn xml_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+fn empty_inline_extent(xml: &str) -> bool {
+    // Most ordinary inline strings have text or rich runs. Only inspect
+    // possible empty final text elements, without scanning their payload.
+    let Some(tail) = xml.strip_suffix("</is>") else {
+        return false;
+    };
+    let tail = tail.trim_end_matches(xml_space);
+    if !tail.ends_with("/>") && !tail.ends_with("></t>") {
+        return false;
+    }
+    let Ok(body) = body_inner(xml) else {
+        return false;
+    };
+    let t = body.trim_matches(xml_space);
+    if !t.starts_with("<t") {
+        return false;
+    }
+    let Some(after_tag) = t.as_bytes().get(2).copied() else {
+        return false;
+    };
+    if !matches!(after_tag, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+        return false;
+    }
+    // Don't reinterpret comments, nested elements, unknown attributes, extra
+    // children or nonempty character data. Only the verified simple shape.
+    matches!(slices(t, None), Ok(parts) if parts.as_slice() == [t])
+        && body_inner(t).is_ok_and(str::is_empty)
+        && attributes(xml, "is").is_ok_and(|a| a.is_empty())
+        && attributes(t, "t").is_ok_and(|a| {
+            a.iter()
+                .all(|(k, v)| k == "xml:space" && matches!(v.as_str(), "default" | "preserve"))
+        })
+}
+
 fn layout_inner<'a>(
     bytes: &'a [u8],
     name: &str,
@@ -1226,18 +1268,24 @@ fn layout_inner<'a>(
             );
             max = (max.0.max(p.0), max.1.max(p.1));
             let mut has_value = false;
-            let kind = if index_for_read {
-                attr(&attrs, "t")
-            } else {
-                None
-            };
-            has_inline |= kind == Some("inlineStr");
-            for child in slices(body_inner(c)?, None)? {
+            let kind = attr(&attrs, "t");
+            has_inline |= index_for_read && kind == Some("inlineStr");
+            let cell_body = body_inner(c)?;
+            let children = slices(cell_body, None)?;
+            let sole_inline = kind == Some("inlineStr") && children.len() == 1;
+            for child in children {
                 let tag = child
                     .trim_start_matches('<')
                     .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
                     .next()
                     .unwrap_or("");
+                if tag == "is"
+                    && sole_inline
+                    && empty_inline_extent(child)
+                    && cell_body.trim_matches(xml_space) == child
+                {
+                    continue;
+                }
                 if matches!(tag, "f" | "is") || (tag == "v" && !body_inner(child)?.is_empty()) {
                     has_value = true;
                 }
@@ -1380,4 +1428,75 @@ pub(crate) fn write(existing: Option<&[u8]>, content: &str, max_bytes: usize) ->
     }
     ensure!(bytes.len() <= max_bytes, "workbook exceeds size limit");
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod inline_extent_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn only_ordinary_empty_inline_text_is_null_for_extent() {
+        for xml in [
+            "<is><t/></is>",
+            "<is><t></t></is>",
+            "<is> <t xml:space=\"preserve\"></t> </is>",
+            "<is>\n<t xml:space='default' />\r</is>",
+        ] {
+            assert!(empty_inline_extent(xml), "{xml}");
+        }
+        for xml in [
+            "<is><t> </t></is>",
+            "<is><t>abc</t></is>",
+            "<is><r><t/></r></is>",
+            "<is><t/><!-- keep --></is>",
+            "<is><t/><t/></is>",
+            "<is><t><![CDATA[]]></t></is>",
+            "<is><t unknown='x'/></is>",
+            "<is><t xml:space='other'/></is>",
+            "<is unknown='x'><t/></is>",
+            "<is/>",
+        ] {
+            assert!(!empty_inline_extent(xml), "{xml}");
+        }
+    }
+
+    fn with_extra_row(row: &str) -> Vec<u8> {
+        let bytes = write(None, r#"[["anchor"]]"#, 1024 * 1024).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            if entry.name() == "xl/worksheets/sheet1.xml" {
+                let options = SimpleFileOptions::default().compression_method(entry.compression());
+                let mut xml = String::new();
+                entry.read_to_string(&mut xml).unwrap();
+                assert!(xml.contains("</sheetData>"));
+                let xml = xml.replace("</sheetData>", &format!("{row}</sheetData>"));
+                out.start_file("xl/worksheets/sheet1.xml", options).unwrap();
+                out.write_all(xml.as_bytes()).unwrap();
+            } else {
+                out.raw_copy_file(entry).unwrap();
+            }
+        }
+        out.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn layout_and_append_share_null_extent_but_keep_physical_guard() {
+        let row = r#"<row r="4"><c r="C4" t="inlineStr"><is><t/></is></c></row>"#;
+        let empty = with_extra_row(row);
+        assert_eq!(layout(&empty, "Sheet1").unwrap().last, (1, 1));
+        assert_eq!(layout_for_read(&empty, "Sheet1").unwrap().0.last, (1, 1));
+        let after = write(Some(&empty), r#"[["next"]]"#, 1024 * 1024).unwrap();
+        assert_eq!(layout(&after, "Sheet1").unwrap().last, (2, 1));
+        let row = r#"<row r="4"><c r="C4" t="inlineStr"><is><t> </t></is></c></row>"#;
+        let whitespace = with_extra_row(row);
+        assert_eq!(layout(&whitespace, "Sheet1").unwrap().last, (4, 3));
+        let row = r#"<row r="40000"><c r="C40000" t="inlineStr"><is><t/></is></c></row>"#;
+        let excessive = with_extra_row(row);
+        assert!(layout(&excessive, "Sheet1").is_err());
+        assert!(layout_for_read(&excessive, "Sheet1").is_err());
+        assert!(write(Some(&excessive), r#"[["next"]]"#, 1024 * 1024).is_err());
+    }
 }
