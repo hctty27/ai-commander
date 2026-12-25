@@ -1,7 +1,7 @@
 // Original DesktopCommanderMCP v0.3.9 ExcelJS read/pagination semantics.
 // XLSX/XLSM package inspection is bounded before calamine is used.
 use crate::excel_edit::{
-    Position, TextCorrection, date_iso, layout, layout_for_read, workbook_sheets,
+    Position, TextCorrection, date_iso, layout_for_read, metadata_layouts, workbook_sheets,
 };
 use anyhow::{Context, Result, bail, ensure};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
@@ -277,14 +277,10 @@ fn read_range(spec: &str) -> Result<(Position, Option<Position>)> {
     }
 }
 pub(crate) fn metadata(bytes: &[u8]) -> Result<Vec<Value>> {
-    let names = workbook_sheets(bytes)?;
-    names
-        .iter()
-        .map(|name| {
-            let e = layout(bytes, name)?.last;
-            Ok(json!({"name":name,"rowCount":e.0,"colCount":e.1}))
-        })
-        .collect()
+    Ok(metadata_layouts(bytes)?
+        .into_iter()
+        .map(|(name, e)| json!({"name":name,"rowCount":e.0,"colCount":e.1}))
+        .collect())
 }
 pub(crate) struct SheetExample {
     pub offset: usize,
