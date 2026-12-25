@@ -1,0 +1,103 @@
+name: Original-only PDF color-key concurrency diagnostic
+on:
+  push:
+    branches:
+      - 'test/parity24-color-key-original-diagnostic-once'
+permissions:
+  contents: read
+concurrency:
+  group: parity24-color-key-original-diagnostic-once-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  original-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact24 stable parent, synthetic-only diagnostic and workflow overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 807362a6d2bdc8585fa605ea6ebca8b3d85a4310
+          test "$(git rev-parse HEAD^^)" = 9dded2d9c361196edfae3494cf1ac4a79df8f0c4
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^^)" = 4401e36bca27f7108205b39da111ede3ce6f70da
+          test "$(git show -s --format=%T HEAD^)" = ee4c19927457cdc473e4f1cd80996e562cf80fba
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity24-pdf-color-key-original-diagnostic.yml
+          printf '%s\n' tests/pdf_color_key_concurrency_fixture.json tests/upstream_pdf_color_key_concurrency_diagnostic.mjs | LC_ALL=C sort > "$RUNNER_TEMP/expected-paths"
+          git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort > "$RUNNER_TEMP/actual-paths"
+          cmp "$RUNNER_TEMP/expected-paths" "$RUNNER_TEMP/actual-paths"
+          test "$(git rev-parse 'HEAD:tests/pdf_color_key_concurrency_fixture.json')" = 54b62b06fa5cc84b23d99af465d350d2f90e5279
+          test "$(git rev-parse 'HEAD:tests/upstream_pdf_color_key_concurrency_diagnostic.mjs')" = 5da9a85445ad072e53e5be8d0f93b2433cc521df
+      - name: Check out the exact frozen original
+        uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Verify the frozen original and locked dependencies
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/pdf/extract-images.ts')" = ba523f6496a1fb489462b56d0912d4aee165549d
+          test "$(git rev-parse 'HEAD:src/tools/pdf/utils.ts')" = d35530ecd4ce0d571f7c16087e4dfc2a7842942e
+          test "$(git rev-parse 'HEAD:src/tools/pdf/markdown.ts')" = ee6cb9d94c686042696234c83cde3bc4cc061fd6
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          if ! command -v ip >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2
+          fi
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          python3 - <<'PY'
+          import json,pathlib
+          locked=json.loads(pathlib.Path("package-lock.json").read_text())["packages"]
+          expected={
+              "unpdf": ("1.9.1","sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=="),
+              "sharp": ("0.35.5","sha512-Ywn4OnzGukp7CDMrp08RQ50YKmuwG47brZgIVPTvBaaAfQlRlygrRqSrxdCiL9M+LlzLBiJ68IR1QqvzHyjC7g=="),
+              "@opendocsg/pdf2md": ("0.3.6","sha512-bq6iZenVAcxZgVnQ/EJsQtBfgj9C+J9qYjvGwFyRTasbkCsN0ehzjhDQPmOmcHL4dN0l3yrrWRtENTp2/CMeDA=="),
+          }
+          for name,(version,integrity) in expected.items():
+              entry=locked["node_modules/"+name]
+              installed=json.loads((pathlib.Path("node_modules")/name/"package.json").read_text())
+              assert entry["version"]==installed["version"]==version
+              assert installed["name"]==name
+              assert entry["integrity"]==integrity
+              print("PASS installed frozen dependency",name,version,integrity)
+          PY
+          test "$(git hash-object node_modules/@opendocsg/pdf2md/lib/util/pdf.js)" = 9af06a75a8f5257cf5b42bf0d3a4a29988d85d97
+          npx --no-install tsc
+          test -f dist/tools/pdf/extract-images.js
+          test -f dist/tools/pdf/lib/pdf2md.js
+          test -f dist/utils/files/pdf.js
+          sha256sum package-lock.json node_modules/@opendocsg/pdf2md/lib/util/pdf.js dist/tools/pdf/extract-images.js dist/tools/pdf/lib/pdf2md.js dist/utils/files/pdf.js
+      - name: Run one original-only synthetic discrepancy diagnostic with isolated loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check tests/upstream_pdf_color_key_concurrency_diagnostic.mjs
+          mkdir -p "$RUNNER_TEMP/pdf-diagnostic-home"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" DESKTOP_COMMANDER_DISABLE_TELEMETRY=1 \
+              "$4" "$5/tests/upstream_pdf_color_key_concurrency_diagnostic.mjs" "$5/frozen-upstream"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-diagnostic-home" "$(command -v node)" "$PWD" | tee "$RUNNER_TEMP/pdf-original-diagnostic.txt"
+          test "$(grep -c '^IMAGE ' "$RUNNER_TEMP/pdf-original-diagnostic.txt")" = 84
+          test "$(grep -c '^BUFFER ' "$RUNNER_TEMP/pdf-original-diagnostic.txt")" = 10
+          test "$(grep -c '^DIAGNOSTIC_SUMMARY ' "$RUNNER_TEMP/pdf-original-diagnostic.txt")" = 1
+          grep -F 'ORIGINAL_ONLY_DIAGNOSTIC_COMPLETE - not a parity gate' "$RUNNER_TEMP/pdf-original-diagnostic.txt"
