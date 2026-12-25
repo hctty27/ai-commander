@@ -1,0 +1,149 @@
+name: Focused stage42 ordinary ISO date cell candidate
+on:
+  push:
+    branches: ['test/parity41-excel-iso-date-cell-candidate-once']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: iso-date-cell-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify candidate and workflow overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 3b55667c7c272beed89ff05c56526f5777a3a69e
+          test "$(git rev-parse HEAD^^)" = 092aad6d1c33d948cb930c4cbed0a0032cbfa9c7
+          test "$(git show -s --format=%T HEAD^)" = 986c3a4882f5d37569a5c2cd5dfbae51db03b72e
+          test "$(git show -s --format=%T HEAD^^)" = 5521de47da3bdb7e18a8d108104184545dd85f7e
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/excel_date.rs src/excel_edit.rs src/excel_read.rs tests/excel_iso_date_cell_candidate.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity41-excel-iso-date-cell-candidate.yml
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 277fe85631eea8b126baade033d2eab9128e729f
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = 92a355efaf865b405a4c5d76a2fe6dcf477119d1
+          test "$(git rev-parse 'HEAD:src/excel_date.rs')" = 081e95e9dc3f61642abe2e7aaf5db5101b489eda
+          test "$(git rev-parse 'HEAD:tests/excel_iso_date_cell_candidate.py')" = 18676e3a44affff873b6d94b3dc482cbf7c58c8d
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = fd640a0c3cca6d2f6cb944dae72b4ea5b95c39e3
+          python3 -m py_compile tests/excel_iso_date_cell_candidate.py
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream with exact lock and ExcelJS
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/utils/files/excel.ts')" = ac10ecc3ca19fd6a627824e97b0486d9639b160a
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/exceljs/package.json").version')" = 4.4.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/exceljs"].integrity')" = 'sha512-XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/utils/files/excel.js
+      - name: Retrieve only exact stage41 verified artifacts from run 51859004291
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage41-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51859004291/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17876879216: ("agent-linux-x86_64-musl-preview", "sha256:e2a07dd58ab8a3d41abf4a617b5604f6e78b76f209fceb4950ec5c37df66f5b7"),
+              17877377059: ("server-linux-x86_64-musl-preview", "sha256:31a829e78bac4a3d199b8eca29183fc7f6acf0f4ef943a4cfe2cc7e32ae0a194"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51859004291
+              assert entry["workflow_run"]["head_sha"] == "092aad6d1c33d948cb930c4cbed0a0032cbfa9c7"
+          print("PASS exact41 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17876879216 17877377059; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' e2a07dd58ab8a3d41abf4a617b5604f6e78b76f209fceb4950ec5c37df66f5b7 17876879216.zip 31a829e78bac4a3d199b8eca29183fc7f6acf0f4ef943a4cfe2cc7e32ae0a194 17877377059.zip | sha256sum -c -
+          unzip -p 17876879216.zip agent > agent
+          unzip -p 17876879216.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17877377059.zip server > server
+          unzip -p 17877377059.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Format and build candidate
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          cargo +1.91.1 fmt
+          git diff -- src/excel_date.rs src/excel_edit.rs src/excel_read.rs | tee "$RUNNER_TEMP/iso-format.patch"
+          git diff --name-only | grep -Ev '^src/excel_(date|edit|read)\.rs$' && exit 1 || :
+          for file in src/excel_date.rs src/excel_edit.rs src/excel_read.rs; do git hash-object "$file"; done
+          git diff > "$RUNNER_TEMP/iso-all.patch"
+          cargo +1.91.1 build --locked
+          cargo +1.91.1 test --locked --lib ordinary_iso_date_shapes_only
+          cargo +1.91.1 test --locked --lib numeric_lexeme_tests
+          cargo +1.91.1 test --locked --lib sheet_example_tests
+          git diff | cmp - "$RUNNER_TEMP/iso-all.patch"
+          cargo +1.91.1 fmt --check
+          sha256sum target/debug/agent target/debug/server
+      - name: Actual threeway isolated comparison plus prior regressions
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/iso-candidate-home" "$RUNNER_TEMP/iso-candidate-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" AIC_CANDIDATE_BIN="$5" "$6" "$7/tests/excel_iso_date_cell_candidate.py" candidate "$7/frozen-upstream" "$8/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/iso-candidate-home" "$RUNNER_TEMP/aic-stage41-mcp" "$PWD/target/debug" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/iso-candidate-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            cd "$4"
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4/target/debug" bash -ceu "python3 tests/excel_numeric_native.py; python3 tests/excel_numeric_shrink_native.py; python3 tests/excel_sheet_whitespace_native.py"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/iso-candidate-home" "$PWD"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iso-date-cell-candidate-evidence
+          path: ${{ runner.temp }}/iso-candidate-evidence/
+          if-no-files-found: warn
+          retention-days: 1
