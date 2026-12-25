@@ -387,6 +387,287 @@ fn pdf_summary(
     (display, budget)
 }
 
+// Conservative local-only proof for the frozen Markdown converter's truly
+// empty page. The flat lopdf text is NOT proof: it ignores quote operators,
+// unsupported fonts and nested form text, and can hide a real glyph.
+fn blank_keys(dict: &lopdf::Dictionary, allowed: &[&[u8]]) -> bool {
+    dict.iter()
+        .all(|(key, _)| allowed.contains(&key.as_slice()))
+}
+
+// Distinguish EOF from invalid lexical input. Consume the entire decoded
+// stream, without allowing the tolerant content parser to ignore a suffix.
+fn blank_token<'a>(rest: &mut &'a [u8]) -> Option<Option<&'a [u8]>> {
+    let space = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c);
+    loop {
+        let n = rest.iter().take_while(|&&b| space(b)).count();
+        *rest = &(*rest)[n..];
+        if rest.first() != Some(&b'%') {
+            break;
+        }
+        let n = rest
+            .iter()
+            .position(|&b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(rest.len());
+        if !rest[..n]
+            .iter()
+            .all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        {
+            return None;
+        }
+        *rest = &(*rest)[n..];
+    }
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let n = if rest[0] == b'(' {
+        let spaces = rest[1..].iter().take_while(|&&b| b == b' ').count();
+        if rest.get(spaces + 1) != Some(&b')') {
+            return None;
+        }
+        spaces + 2
+    } else {
+        rest.iter()
+            .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-'))
+            .count()
+    };
+    if n == 0 {
+        return None;
+    }
+    let (token, tail) = (*rest).split_at(n);
+    *rest = tail;
+    Some(Some(token))
+}
+
+fn blank_integer(rest: &mut &[u8], min: i32, max: i32) -> Option<()> {
+    let token = blank_token(rest)??;
+    let n = std::str::from_utf8(token).ok()?.parse::<i32>().ok()?;
+    (min..=max).contains(&n).then_some(())
+}
+
+fn blank_expect(rest: &mut &[u8], expected: &[u8]) -> Option<()> {
+    (blank_token(rest)?? == expected).then_some(())
+}
+
+fn blank_operations(bytes: &[u8]) -> Option<usize> {
+    let mut rest = bytes;
+    let mut count = 0usize;
+    while let Some(token) = blank_token(&mut rest)? {
+        if token != b"BT" || count >= 4_000 {
+            return None;
+        }
+        blank_expect(&mut rest, b"/F1")?;
+        blank_integer(&mut rest, 1, 1_000)?;
+        blank_expect(&mut rest, b"Tf")?;
+        blank_integer(&mut rest, -100_000, 100_000)?;
+        blank_integer(&mut rest, -100_000, 100_000)?;
+        blank_expect(&mut rest, b"Td")?;
+        let token = blank_token(&mut rest)??;
+        if token.first() != Some(&b'(') || token.last() != Some(&b')') {
+            return None;
+        }
+        blank_expect(&mut rest, b"Tj")?;
+        blank_expect(&mut rest, b"ET")?;
+        count += 1;
+    }
+    // Cross-check the full lexical proof with the same bounded decoded
+    // operator parser used by the existing native extraction.
+    let decoded = lopdf::content::Content::decode(bytes).ok()?;
+    if decoded.operations.len() != count * 5 {
+        return None;
+    }
+    for chunk in decoded.operations.chunks_exact(5) {
+        let operators = ["BT", "Tf", "Td", "Tj", "ET"];
+        if !chunk
+            .iter()
+            .zip(operators)
+            .all(|(op, name)| op.operator == name)
+            || !chunk[0].operands.is_empty()
+            || !chunk[4].operands.is_empty()
+            || chunk[1].operands.len() != 2
+            || chunk[1].operands[0].as_name().ok()? != b"F1"
+            || chunk[1].operands[1].as_i64().is_err()
+            || chunk[2].operands.len() != 2
+            || chunk[2].operands.iter().any(|v| v.as_i64().is_err())
+            || chunk[3].operands.len() != 1
+            || !chunk[3].operands[0]
+                .as_str()
+                .ok()?
+                .iter()
+                .all(|&b| b == b' ')
+        {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+fn proven_blank_page(doc: &Document, page: lopdf::ObjectId, remaining: &mut usize) -> bool {
+    let mut prove = || -> Option<bool> {
+        let page = doc.objects.get(&page)?.as_dict().ok()?;
+        if !blank_keys(
+            page,
+            &[
+                b"Type",
+                b"Parent",
+                b"MediaBox",
+                b"CropBox",
+                b"Rotate",
+                b"Resources",
+                b"Contents",
+            ],
+        ) || page.get(b"Type").ok()?.as_name().ok()? != b"Page"
+        {
+            return None;
+        }
+        let resources = page.get(b"Resources").ok()?.as_dict().ok()?;
+        if !blank_keys(resources, &[b"Font"]) {
+            return None;
+        }
+        let standard_font = match resources.get(b"Font") {
+            Ok(value) => {
+                let fonts = value.as_dict().ok()?;
+                if !blank_keys(fonts, &[b"F1"]) {
+                    return None;
+                }
+                let id = fonts.get(b"F1").ok()?.as_reference().ok()?;
+                let font = doc.objects.get(&id)?.as_dict().ok()?;
+                if !blank_keys(font, &[b"Type", b"Subtype", b"BaseFont", b"Encoding"])
+                    || font.get(b"Type").ok()?.as_name().ok()? != b"Font"
+                    || font.get(b"Subtype").ok()?.as_name().ok()? != b"Type1"
+                    || font.get(b"BaseFont").ok()?.as_name().ok()? != b"Helvetica"
+                    || font.get(b"Encoding").ok()?.as_name().ok()? != b"WinAnsiEncoding"
+                {
+                    return None;
+                }
+                true
+            }
+            Err(_) => false,
+        };
+        // Exactly one ordinary stream reference. Do not use
+        // get_page_content(): it silently skips bad references and falls
+        // back to undecoded bytes when a stream decoder fails.
+        let id = page.get(b"Contents").ok()?.as_reference().ok()?;
+        let stream = doc.objects.get(&id)?.as_stream().ok()?;
+        if !blank_keys(&stream.dict, &[b"Length", b"Filter"])
+            || usize::try_from(stream.dict.get(b"Length").ok()?.as_i64().ok()?).ok()?
+                != stream.content.len()
+        {
+            return None;
+        }
+        let compressed = match stream.dict.get(b"Filter") {
+            Ok(v) if v.as_name().ok()? == b"FlateDecode" => true,
+            Ok(_) => return None,
+            Err(_) => false,
+        };
+        if *remaining == 0 {
+            return None;
+        }
+        let decoded;
+        let bytes = if compressed {
+            let cap = (*remaining).checked_sub(stream.content.len())?;
+            // Failed/over-cap attempts exhaust the new classifier budget;
+            // never keep retrying an expensive failed stream on later pages.
+            *remaining = 0;
+            decoded = crate::pdf_images::bounded_blank_flate(&stream.content, cap).ok()?;
+            *remaining = cap.checked_sub(decoded.len())?;
+            decoded.as_slice()
+        } else {
+            *remaining = (*remaining).checked_sub(stream.content.len())?;
+            stream.content.as_slice()
+        };
+        let count = blank_operations(bytes)?;
+        Some(count == 0 || standard_font)
+    };
+    prove().unwrap_or(false)
+}
+
+// Keep both the historical accounting (including embedded /Info metadata)
+// and actual emitted bytes bounded. A smaller presentation is not a way
+// to admit a formerly oversized result; a new LF cannot cross the cap.
+struct PdfResponseBudget {
+    original: usize,
+    emitted: usize,
+}
+impl PdfResponseBudget {
+    fn add(&mut self, original: usize, emitted: usize) -> Result<()> {
+        self.original = self
+            .original
+            .checked_add(original)
+            .context("PDF response size overflow")?;
+        self.emitted = self
+            .emitted
+            .checked_add(emitted)
+            .context("PDF response size overflow")?;
+        ensure!(
+            self.original <= 700_000 && self.emitted <= 700_000,
+            "extracted PDF exceeds preview response limit"
+        );
+        Ok(())
+    }
+}
+
+// Apply all proven updates only after the exact old result has passed its
+// historical byte checks. If either the raw emitted or serialized worker
+// cap would be crossed, retain the whole old payload. A newly refused
+// per-file result could otherwise shrink read_multiple_files by replacing
+// previously large content with a short error summary.
+fn apply_blank_updates(
+    result: &mut Value,
+    budget: &mut PdfResponseBudget,
+    updates: &[(usize, usize)],
+) {
+    if updates.is_empty()
+        || updates.len() > MAX_PAGES
+        || updates.iter().any(|(_, bytes)| *bytes > 2)
+        || updates.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    {
+        return;
+    }
+    let old_body_bytes: usize = updates.iter().map(|(_, bytes)| *bytes).sum();
+    let Some(new_raw) = budget
+        .emitted
+        .checked_sub(old_body_bytes)
+        .and_then(|n| n.checked_add(updates.len()))
+    else {
+        return;
+    };
+    let Some(wire_growth) = (updates.len() * 2).checked_sub(old_body_bytes) else {
+        return;
+    };
+    if new_raw > 700_000 || !crate::pdf_worker::blank_response_has_room(result, wire_growth) {
+        return;
+    }
+    let Some(items) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    // Indices and lengths originate only from the existing page loop.
+    // Validate and prepare all tiny replacements before mutating; no
+    // partial fallback or panic. A generated page marker is short.
+    let Some(replacements) = updates
+        .iter()
+        .map(|&(index, bytes)| {
+            let text = items.get(index)?.get("text")?.as_str()?;
+            let end = text.len().checked_sub(bytes)?;
+            if end > 64 || !text.as_bytes()[end..].iter().all(|&b| b == b' ') {
+                return None;
+            }
+            let mut replacement = text.get(..end)?.to_owned();
+            replacement.push('\n');
+            Some((index, replacement))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    for (index, replacement) in replacements {
+        if let Some(text) = items.get_mut(index).and_then(|v| v.get_mut("text")) {
+            *text = Value::String(replacement);
+        }
+    }
+    budget.emitted = new_raw;
+}
+
 pub(crate) fn pdf_read_local(
     bytes: &[u8],
     a: &Value,
@@ -400,44 +681,59 @@ pub(crate) fn pdf_read_local(
         a["length"].as_u64().unwrap_or(1000),
     );
     let meta = pdf_info(&doc, pages.len());
-    let (summary, mut total) = pdf_summary(
+    let (summary, original_summary_bytes) = pdf_summary(
         a["path"].as_str().unwrap_or("URL"),
         pages.len(),
         &meta,
         presentation,
     );
+    let mut budget = PdfResponseBudget {
+        original: original_summary_bytes,
+        emitted: summary.len(),
+    };
+    let mut blank_budget = LIMIT;
+    let mut blank_updates = Vec::new();
     let mut content = vec![json!({"type":"text","text":summary})];
     let mut extractor = crate::pdf_images::Extraction::new();
     for i in start..end {
         let p = (i + 1) as u32;
         let t = doc.extract_text(&[p])?;
-        let (images, notes) = extractor.page(&doc, pages[i].as_reference()?);
+        let page = pages[i].as_reference()?;
+        let (images, notes) = extractor.page(&doc, page);
+        let body = t.trim_end_matches('\n');
+        // LF occupies exactly two JSON string bytes. Up to two literal
+        // ASCII spaces (or empty) are nonshrinking in batch serialization;
+        // longer whitespace is a separate gap requiring outer-cap proof.
+        let blank = matches!(presentation, PdfReadPresentation::LegacyLocal)
+            && images.is_empty()
+            && notes.is_empty()
+            && body.len() <= 2
+            && body.bytes().all(|b| b == b' ')
+            && proven_blank_page(&doc, page, &mut blank_budget);
         for image in images {
-            total += image["data"]
+            let n = image["data"]
                 .as_str()
                 .context("PDF image block missing data")?
                 .len();
-            ensure!(
-                total <= 700_000,
-                "extracted PDF exceeds preview response limit"
-            );
+            budget.add(n, n)?;
             content.push(image);
         }
-        let mut text = format!("<!-- Page: {p} -->\n{}", t.trim_end_matches('\n'));
+        let mut text = format!("<!-- Page: {p} -->\n{body}");
         if !notes.is_empty() {
             text.push_str(&format!(
                 "\n[PDF image extraction incomplete: {}]",
                 notes.join("; ")
             ));
         }
-        total += text.len();
-        ensure!(
-            total <= 700_000,
-            "extracted PDF exceeds preview response limit"
-        );
+        budget.add(text.len(), text.len())?;
+        if blank {
+            blank_updates.push((content.len(), body.len()));
+        }
         content.push(json!({"type":"text","text":text}));
     }
-    Ok(json!({"content":content}))
+    let mut result = json!({"content":content});
+    apply_blank_updates(&mut result, &mut budget, &blank_updates);
+    Ok(result)
 }
 fn docx_read(bytes: &[u8], a: &Value) -> Result<Value> {
     let offset = a["offset"].as_i64().unwrap_or(0);
@@ -597,5 +893,311 @@ mod pdf_summary_tests {
             pdf_summary(path, 2, &empty, PdfReadPresentation::EmbeddedInfo),
             pdf_summary(path, 2, &empty, PdfReadPresentation::LegacyLocal)
         );
+    }
+}
+
+#[cfg(test)]
+mod pdf_blank_tests {
+    use super::*;
+    use lopdf::{Dictionary, Stream, dictionary};
+    use std::io::Write;
+
+    #[test]
+    fn full_consumption_and_exact_ascii_operations() {
+        for raw in [
+            b"".as_slice(),
+            b" \t\r\n% comment\n".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td () Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (   ) Tj ET\nBT /F1 12 Tf 72 684 Td ( ) Tj ET".as_slice(),
+        ] {
+            assert!(blank_operations(raw).is_some(), "{raw:?}");
+        }
+        for raw in [
+            b"BT /F1 12 Tf 72 700 Td ( ) Tj ET trailing".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (\\000) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (\\240) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (\\011) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td (a) Tj ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td ( ) ' ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td [( )] TJ ET".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td 3 Tr ( ) Tj ET".as_slice(),
+            b"BT /Missing 12 Tf 72 700 Td ( ) Tj ET".as_slice(),
+            b"q /Fm Do Q".as_slice(),
+            b"q 20 20 50 50 re f Q".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td ( ) Tj".as_slice(),
+            b"BT /F1 12 Tf 72 700 Td ( ) Tj ET \x00".as_slice(),
+        ] {
+            assert!(blank_operations(raw).is_none(), "{raw:?}");
+        }
+    }
+
+    fn proof_fixture(
+        raw: &[u8],
+        compressed: bool,
+    ) -> (Document, lopdf::ObjectId, lopdf::ObjectId, lopdf::ObjectId) {
+        let mut doc = Document::new();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding"
+        });
+        let resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+        let mut stream = if compressed {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(raw).unwrap();
+            Stream::new(
+                dictionary! {"Filter" => "FlateDecode"},
+                encoder.finish().unwrap(),
+            )
+        } else {
+            Stream::new(Dictionary::new(), raw.to_vec())
+        };
+        stream.dict.set("Length", stream.content.len() as i64);
+        let stream_id = doc.add_object(stream);
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Resources" => resources, "Contents" => stream_id
+        });
+        (doc, page, font, stream_id)
+    }
+
+    fn proves(doc: &Document, page: lopdf::ObjectId) -> bool {
+        let mut remaining = LIMIT;
+        proven_blank_page(doc, page, &mut remaining)
+    }
+
+    #[test]
+    fn direct_stream_font_and_budget_proof() {
+        for compressed in [false, true] {
+            let (mut doc, page, font, stream_id) =
+                proof_fixture(b"% comment\nBT /F1 12 Tf 72 700 Td (  ) Tj ET", compressed);
+            assert!(proves(&doc, page));
+            let mut tiny = 1;
+            assert!(!proven_blank_page(&doc, page, &mut tiny));
+            doc.objects
+                .get_mut(&font)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("ToUnicode", lopdf::Object::Null);
+            assert!(!proves(&doc, page));
+            doc.objects
+                .get_mut(&font)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .remove(b"ToUnicode");
+            doc.objects
+                .get_mut(&page)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Annots", lopdf::Object::Array(vec![]));
+            assert!(!proves(&doc, page));
+            doc.objects
+                .get_mut(&page)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .remove(b"Annots");
+            doc.objects
+                .get_mut(&stream_id)
+                .unwrap()
+                .as_stream_mut()
+                .unwrap()
+                .dict
+                .set("Length", 0);
+            assert!(!proves(&doc, page));
+        }
+        let raw = b"% ordinary comment\n";
+        let (mut doc, page, _, stream_id) = proof_fixture(raw, true);
+        let stream = doc
+            .objects
+            .get_mut(&stream_id)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap();
+        stream.content.extend_from_slice(b"junk");
+        stream.dict.set("Length", stream.content.len() as i64);
+        assert!(!proves(&doc, page));
+    }
+
+    fn serialized_proof_page(mut doc: Document, page: lopdf::ObjectId) -> Vec<u8> {
+        doc.version = "1.7".to_string();
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1
+        });
+        let page_dict = doc.objects.get_mut(&page).unwrap().as_dict_mut().unwrap();
+        page_dict.set("Parent", pages);
+        page_dict.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn blank_flate_requires_complete_checksum_and_exact_input() {
+        let raw = b"% synthetic ordinary blank comment\n";
+        let (doc, page, _, stream_id) = proof_fixture(raw, true);
+        let compressed = doc.objects[&stream_id].as_stream().unwrap().content.clone();
+        assert_eq!(
+            crate::pdf_images::bounded_blank_flate(&compressed, raw.len())
+                .unwrap()
+                .as_slice(),
+            raw
+        );
+        // Establish that the exact same serialized PDF structure succeeds
+        // before corrupting any compressed content bytes.
+        let valid = serialized_proof_page(doc, page);
+        let prior = pdf_read_local(&valid, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+        let local = pdf_read_local(&valid, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+        assert_eq!(prior["content"][1]["text"], "<!-- Page: 1 -->\n");
+        assert_eq!(local["content"][1]["text"], "<!-- Page: 1 -->\n\n");
+        assert!(crate::pdf_images::bounded_blank_flate(&compressed, raw.len() - 1).is_err());
+        assert!(crate::pdf_images::bounded_blank_flate(&compressed, usize::MAX).is_err());
+        // Every missing suffix, including each byte of Adler32.
+        // Corrupt checksum and trailing bytes/another stream must also fail.
+        let mut invalid: Vec<Vec<u8>> = (0..compressed.len())
+            .map(|end| compressed[..end].to_vec())
+            .collect();
+        let mut corrupt = compressed.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        invalid.push(corrupt);
+        let mut trailing = compressed.clone();
+        trailing.push(0);
+        invalid.push(trailing);
+        let mut concatenated = compressed.clone();
+        concatenated.extend_from_slice(&compressed);
+        invalid.push(concatenated);
+        for data in invalid {
+            assert!(
+                crate::pdf_images::bounded_blank_flate(&data, raw.len()).is_err(),
+                "accepted invalid blank flate stream of {} bytes",
+                data.len()
+            );
+            let (mut doc, page, _, id) = proof_fixture(raw, true);
+            let stream = doc.objects.get_mut(&id).unwrap().as_stream_mut().unwrap();
+            stream.content = data;
+            stream.dict.set("Length", stream.content.len() as i64);
+            assert!(!proves(&doc, page));
+            // Same ordinary PDF reader, actual parsed malformed stream;
+            // LegacyLocal must preserve the pre-existing default read
+            // result or exact refusal (these fixtures have no /Info).
+            let bytes = serialized_proof_page(doc, page);
+            let args = json!({});
+            let prior = pdf_read_local(&bytes, &args, PdfReadPresentation::EmbeddedInfo);
+            let local = pdf_read_local(&bytes, &args, PdfReadPresentation::LegacyLocal);
+            match (prior, local) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b),
+                (Err(a), Err(b)) => assert_eq!(format!("{a:#}"), format!("{b:#}")),
+                (a, b) => {
+                    panic!("blank classifier changed old invalid stream result: {a:?}, {b:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn response_budget_checks_historical_and_emitted_bytes_independently() {
+        for boundary in [699_999usize, 700_000, 700_001] {
+            for (old, new) in [(boundary, boundary), (boundary, 1), (1, boundary)] {
+                let mut budget = PdfResponseBudget {
+                    original: 0,
+                    emitted: 0,
+                };
+                assert_eq!(budget.add(old, new).is_ok(), boundary <= 700_000);
+            }
+        }
+        // The old embedded-summary charge, page markers, existing image
+        // bytes and notes all count. A one-byte blank expansion must not
+        // exceed the emitted limit, nor can whitespace shrink admit an
+        // originally over-limit cumulative response.
+        let meta = json!({"title":"old title","author":"old author"});
+        let (summary, old) = pdf_summary("URL", 2, &meta, PdfReadPresentation::LegacyLocal);
+        let mut historical = PdfResponseBudget {
+            original: old,
+            emitted: summary.len(),
+        };
+        historical.add(100, 100).unwrap();
+        historical.add(700_000 - old - 100, 1).unwrap();
+        assert!(historical.add(1, 1).is_err());
+        let mut emitted = PdfResponseBudget {
+            original: old,
+            emitted: summary.len(),
+        };
+        emitted.add(100, 100).unwrap();
+        // First page's whitespace shrink leaves old budget higher.
+        emitted.add(20, 1).unwrap();
+        // Independent emitted counter at its boundary after accounting
+        // for a preexisting old summary charge is tested without inventing
+        // impossible page bytes through the classifier.
+        let mut growth = PdfResponseBudget {
+            original: 699_999,
+            emitted: 699_999,
+        };
+        growth.add(0, 1).unwrap();
+        assert!(growth.add(0, 1).is_err());
+        assert!(emitted.original > emitted.emitted);
+    }
+    #[test]
+    fn deferred_blank_updates_preserve_old_success_at_both_limits() {
+        let f = || json!({"content":[{"type":"text","text":"summary"},{"type":"text","text":"<!-- Page: 1 -->\n"},{"type":"text","text":"<!-- Page: 2 -->\n  "}]});
+        let mut r = f();
+        let mut budget = PdfResponseBudget {
+            original: 700_000,
+            emitted: 700_000,
+        };
+        apply_blank_updates(&mut r, &mut budget, &[(1, 0)]);
+        assert_eq!(r, f()); // old raw passed; one LF would exceed limit
+        apply_blank_updates(&mut r, &mut budget, &[(1, 0), (2, 2)]);
+        assert_eq!(r["content"][1]["text"], "<!-- Page: 1 -->\n\n");
+        assert_eq!(r["content"][2]["text"], "<!-- Page: 2 -->\n\n");
+        assert_eq!(budget.original, 700_000);
+        assert_eq!(budget.emitted, 700_000);
+
+        // Derive exact serialized Response::Ok length for a small raw
+        // string with many escaped characters, using the same envelope
+        // that the actual worker's independent unit test verifies.
+        let make = |pad: &str| json!({"content":[{"type":"text","text":"<!-- Page: 1 -->\n"},{"type":"text","text":pad}]});
+        let empty = make("");
+        let envelope = serde_json::to_vec(&json!({"status":"Ok","result":empty}))
+            .unwrap()
+            .len();
+        let max = 2 * 1024 * 1024usize;
+        for target in [max - 2, max - 1, max, max + 1] {
+            let n = target - envelope;
+            let pad = "\u{0000}".repeat(n / 6) + &"x".repeat(n % 6);
+            let old = make(&pad);
+            assert_eq!(
+                serde_json::to_vec(&json!({"status":"Ok","result":&old}))
+                    .unwrap()
+                    .len(),
+                target
+            );
+            let mut actual = old.clone();
+            let mut budget = PdfResponseBudget {
+                original: pad.len() + 100,
+                emitted: pad.len() + 100,
+            };
+            apply_blank_updates(&mut actual, &mut budget, &[(0, 0)]);
+            assert_eq!(
+                actual["content"][0]["text"],
+                if target + 2 <= max {
+                    "<!-- Page: 1 -->\n\n"
+                } else {
+                    "<!-- Page: 1 -->\n"
+                }
+            );
+            assert_eq!(actual["content"][1], old["content"][1]);
+        }
     }
 }
