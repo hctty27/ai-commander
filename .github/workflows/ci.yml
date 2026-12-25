@@ -85,6 +85,8 @@ jobs:
             python3 tests/document_response_parity.py candidate "$doc_digest_dir/baseline.json"
             pdf_mask_dir="$(mktemp -d "$RUNNER_TEMP/aic-pdf-mask-XXXXXX")"
             python3 tests/pdf_explicit_mask_parity.py candidate "$pdf_mask_dir" --bin "$PWD/target/debug"
+            pdf_color_key_dir="$(mktemp -d "$RUNNER_TEMP/aic-pdf-color-key-XXXXXX")"
+            python3 tests/pdf_color_key_stable_parity.py candidate "$pdf_color_key_dir" --bin "$PWD/target/debug"
             python3 tests/docx_whitespace_parity.py candidate
             python3 tests/docx_heading_parity.py candidate
             python3 tests/search_page_parity.py candidate

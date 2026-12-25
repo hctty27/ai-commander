@@ -217,6 +217,21 @@ def fixture(mode="good"):
     return serialize(objects), pages
 
 
+def zero_color_key_fixture():
+    # This was previously a deliberately unsupported *valid* array. Its
+    # all-zero RGB key matches none of A's nonblack samples, so A is opaque.
+    # Keep the original synthetic PDF bytes and explicitly change only the
+    # expected alpha; leave B/C's established stencil behavior untouched.
+    data, pages = fixture("color_key")
+    for page in pages:
+        for img in page["images"]:
+            if img["name"] == "A":
+                _, raw = expected_samples(img["width"], img["height"], 3, False, False)
+                img["masked"] = False
+                img["raw"] = base64.b64encode(raw).decode()
+    return data, pages
+
+
 def good_fixture():
     # The checked-in bytes are fixed across different zlib builds. The
     # independently generated expectations must still agree in every pixel.
@@ -313,10 +328,20 @@ def run(root, device, call, baseline=False, output=None):
     if not baseline:
         for name, reason in BAD.items():
             bad = root / f"explicit-mask-{name}.pdf"
-            data, _ = fixture(name)
+            if name == "color_key":
+                data, expected_color_key = zero_color_key_fixture()
+            else:
+                data, _ = fixture(name)
             bad.write_bytes(data)
             bad.chmod(0o640)
             result = read(bad, offset=0, length=1)
+            if name == "color_key":
+                # The exact24 refusal remains covered by the separate color-key
+                # baseline differential; this one legal case now succeeds.
+                validate_good(result, expected_color_key[:1])
+                check("valid zero-range RGB color key succeeds and preserves bytes and mode",
+                      bad.read_bytes() == data and bad.stat().st_mode & 0o777 == 0o640)
+                continue
             images = [x for x in result.get("content", []) if x["type"] == "image"]
             texts = "\n".join(x.get("text", "") for x in result.get("content", []))
             check("bounded explicit mask refusal " + name,
