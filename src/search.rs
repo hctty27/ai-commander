@@ -57,6 +57,7 @@ struct Rule {
     matcher: GlobMatcher,
     by_path: bool,
     exclude: bool,
+    directory_exclusion: Option<(GlobMatcher, bool)>,
 }
 impl Rule {
     fn new(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
@@ -70,7 +71,41 @@ impl Rule {
             matcher,
             by_path: p.contains('/'),
             exclude,
+            directory_exclusion: None,
         })
+    }
+    fn ordinary_filter(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
+        // Preserve the existing glob validation and file-selection matcher.
+        // Only a negative, literal directory name/path with a single trailing
+        // slash has independently verified directory-only rg semantics.
+        let mut rule = Self::new(p, insensitive, exclude)?;
+        if let Some(directory) = p.strip_suffix('/').filter(|_| exclude) {
+            let components = directory.strip_prefix('/').unwrap_or(directory);
+            if components.split('/').all(|part| {
+                !part.is_empty()
+                    && !matches!(part, "." | "..")
+                    && part
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
+            }) {
+                let matcher = Self::new(directory, insensitive, true)?;
+                rule.directory_exclusion = Some((matcher.matcher, matcher.by_path));
+            }
+        }
+        Ok(rule)
+    }
+    fn matches_directory(&self, path: &Path) -> bool {
+        match &self.directory_exclusion {
+            Some((matcher, by_path)) => {
+                if *by_path {
+                    matcher.is_match(path)
+                } else {
+                    path.file_name()
+                        .is_some_and(|n| matcher.is_match(Path::new(n)))
+                }
+            }
+            None => self.matches(path),
+        }
     }
     fn matches(&self, path: &Path) -> bool {
         if self.by_path {
@@ -191,7 +226,11 @@ impl Query {
             for g in f.split('|').map(str::trim).filter(|s| !s.is_empty()) {
                 ensure!(filters.len() < 64, "too many file globs");
                 let (exclude, glob) = g.strip_prefix('!').map_or((false, g), |g| (true, g));
-                filters.push(Rule::new(glob, kind == "files" && insensitive, exclude)?);
+                filters.push(Rule::ordinary_filter(
+                    glob,
+                    kind == "files" && insensitive,
+                    exclude,
+                )?);
                 if kind == "content" {
                     let dir_only = glob.ends_with('/');
                     let office_glob = glob.trim_end_matches('/');
@@ -316,12 +355,15 @@ impl Query {
     }
     fn prune_dir(&self, path: &Path) -> bool {
         if self.filename.is_some() {
-            return self.filters.iter().any(|r| r.exclude && r.matches(path));
+            return self
+                .filters
+                .iter()
+                .any(|r| r.exclude && r.matches_directory(path));
         }
         self.filters
             .iter()
             .rev()
-            .find(|r| r.matches(path))
+            .find(|r| r.matches_directory(path))
             .is_some_and(|r| r.exclude)
     }
     fn overrides_dir(&self, path: &Path) -> bool {
@@ -331,7 +373,7 @@ impl Query {
         self.filters
             .iter()
             .rev()
-            .find(|r| r.matches(path))
+            .find(|r| r.matches_directory(path))
             .is_some_and(|r| !r.exclude)
     }
     fn explicit_file(&self, path: &Path) -> bool {
@@ -2303,6 +2345,78 @@ mod tests {
         #[cfg(unix)]
         assert!(bounded_file(&dir, Path::new("link"), 8).is_err());
     }
+    #[test]
+    fn ordinary_negative_directory_filter_only_prunes_matching_directories() {
+        for kind in ["content", "files"] {
+            for (pattern, root, nested, upper) in [
+                ("!vendor/", true, true, false),
+                ("!/vendor/", true, false, false),
+                ("!src/vendor/", false, true, false),
+                ("!vendor", true, true, false),
+                ("vendor/", false, false, false),
+            ] {
+                let q = Query::parse(
+                    &json!({"filePattern":pattern,"ignoreCase":false}),
+                    if kind == "files" { "*" } else { "needle" },
+                    kind,
+                )
+                .unwrap();
+                assert_eq!(
+                    q.prune_dir(Path::new("vendor")),
+                    root,
+                    "{kind} {pattern}"
+                );
+                assert_eq!(
+                    q.prune_dir(Path::new("src/vendor")),
+                    nested,
+                    "{kind} {pattern}"
+                );
+                assert_eq!(
+                    q.prune_dir(Path::new("Vendor")),
+                    upper,
+                    "{kind} {pattern}"
+                );
+                assert!(!q.prune_dir(Path::new("vendored")));
+                if pattern.starts_with('!') {
+                    assert_eq!(
+                        q.select(Path::new("keep/vendor"), false, false),
+                        pattern != "!vendor",
+                        "{kind} {pattern}"
+                    );
+                }
+            }
+            let q = Query::parse(
+                &json!({"filePattern":"*.txt|!vendor/","ignoreCase":true}),
+                if kind == "files" { "*" } else { "needle" },
+                kind,
+            )
+            .unwrap();
+            assert!(q.prune_dir(Path::new("vendor")));
+            assert_eq!(q.prune_dir(Path::new("Vendor")), kind == "files");
+            assert!(q.select(Path::new("keep/visible.txt"), false, false));
+            assert!(!q.select(Path::new("keep/vendor"), false, false));
+        }
+        for unproven in ["vendor//", "ven*/", "./vendor/", "../vendor/", "a\\\\/"] {
+            if let Ok(rule) = Rule::ordinary_filter(unproven, false, true) {
+                assert!(rule.directory_exclusion.is_none(), "{unproven}");
+            }
+        }
+        let q = Query::parse(
+            &json!({"filePattern":"!vendor/|vendor","ignoreCase":false}),
+            "needle",
+            "content",
+        )
+        .unwrap();
+        assert!(!q.prune_dir(Path::new("vendor")));
+        let q = Query::parse(
+            &json!({"filePattern":"vendor|!vendor/","ignoreCase":false}),
+            "needle",
+            "content",
+        )
+        .unwrap();
+        assert!(q.prune_dir(Path::new("vendor")));
+    }
+
     #[test]
     fn query_argument_validation() {
         assert!(Query::parse(&json!({"contextLines":101}), "a", "content").is_err());
