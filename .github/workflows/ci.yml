@@ -82,10 +82,12 @@ jobs:
             doc_digest_dir="$(mktemp -d "$RUNNER_TEMP/aic-doc-digest-XXXXXX")"
             python3 tests/document_response_parity.py candidate "$doc_digest_dir/baseline.json"
             python3 tests/docx_whitespace_parity.py candidate
+            python3 tests/docx_heading_parity.py candidate
             python3 tests/search_page_parity.py candidate
             python3 tests/utf16_search_parity.py candidate
             python3 tests/utf8_search_parity.py candidate
             python3 tests/crlf_search_parity.py candidate
+            python3 tests/search_pagination_null_parity.py
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate

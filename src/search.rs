@@ -515,11 +515,14 @@ impl Searches {
                     self.sessions.lock().unwrap().get(id).cloned().context(
                         "search session not found (expired or evicted; start a new search)",
                     )?;
-                let off = if a["offset"].is_null() {
-                    0
-                } else {
-                    a["offset"].as_i64().context("offset must be integer")?
+                let off = match a.get("offset") {
+                    None => 0,
+                    Some(value) => value.as_i64().context("offset must be integer")?,
                 };
+                ensure!(
+                    !a.get("length").is_some_and(Value::is_null),
+                    "length must be an integer"
+                );
                 let len = integer(a, "length", 100, 1)?.min(MAX_ROWS as u64) as usize;
                 *s.last_read.lock().unwrap() = Instant::now();
                 let state = s.state.lock().unwrap();
@@ -1548,6 +1551,48 @@ mod tests {
                 .contains("terminated successfully")
         );
         id
+    }
+    #[test]
+    fn pagination_null_is_invalid_without_refreshing_retention() {
+        let name = format!("aic-search-{}", uuid::Uuid::new_v4());
+        let root = SyntheticRoot(std::env::temp_dir().join(name));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("needle.txt"), "synthetic fixture").unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let searches = Searches::new();
+        let id = completed_search(&searches, &dir, &root.0);
+        let session = searches.sessions.lock().unwrap()[&id].clone();
+        let last_read = Instant::now() - Duration::from_secs(1);
+        *session.last_read.lock().unwrap() = last_read;
+        for (args, message) in [
+            (
+                json!({"sessionId":id,"offset":null}),
+                "offset must be integer",
+            ),
+            (
+                json!({"sessionId":id,"length":null}),
+                "length must be an integer",
+            ),
+            (
+                json!({"sessionId":id,"offset":null,"length":null}),
+                "offset must be integer",
+            ),
+        ] {
+            let result = searches.invoke("get_more_search_results", &args, &dir, &root.0, None);
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["content"][0]["text"], message);
+            assert!(result.get("structuredContent").is_none());
+            assert_eq!(*session.last_read.lock().unwrap(), last_read);
+        }
+        let default = searches.invoke(
+            "get_more_search_results",
+            &json!({"sessionId":id}),
+            &dir,
+            &root.0,
+            None,
+        );
+        assert_eq!(default["structuredContent"]["returnedCount"], 1);
+        assert!(*session.last_read.lock().unwrap() > last_read);
     }
     #[test]
     fn sustained_searches_evict_only_least_recently_read_completed_results() {

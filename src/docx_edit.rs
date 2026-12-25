@@ -581,7 +581,9 @@ pub(crate) fn create(text: &str, max_bytes: usize) -> Result<Vec<u8>> {
                 || c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'),
         "invalid XML character in DOCX input"
     );
-    let heading = regex::Regex::new(r"^(#{1,6})\s+(.+)")?;
+    // JS's unanchored heading text capture stops at CR, LF, LS and PS.
+    // Do not normalize the original body lines, which preserve CR verbatim.
+    let heading = regex::Regex::new(r"^(#{1,6})\s+([^\r\n\x{2028}\x{2029}]+)")?;
     let mut paragraphs = String::new();
     for line in text.split('\n') {
         let p = if let Some(c) = heading.captures(line) {
