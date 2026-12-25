@@ -1,0 +1,142 @@
+name: Focused exact38 PDF variable-leading paragraph baseline
+on:
+  push:
+    branches:
+      - 'test/parity38-pdf-variable-leading-baseline-batchcap-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pdf-variable-leading-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage38 and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = cdd123268125ea6b1e2c018d747f74fb85f352e6
+          test "$(git rev-parse HEAD^^)" = ce9d54133494d3d51fac063f6654060e6b56ee5a
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = ae4abe23faa7c8ad10ca2df4f4e93229cc8e3478
+          test "$(git show -s --format=%T HEAD^^)" = e76bfd6175ede9f338945a27ab2c5a28c49f35a5
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' tests/pdf_variable_leading_baseline.py tests/pdf_variable_leading_probe.mjs)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity38-pdf-variable-leading-baseline.yml
+          test "$(git rev-parse 'HEAD:tests/pdf_variable_leading_baseline.py')" = 0d3e2a8be67b5983c07ae67719083da428fe94e1
+          test "$(git rev-parse 'HEAD:tests/pdf_variable_leading_probe.mjs')" = 7f233c058b7584ac5dcdee4f35bb63db26f6c7e4
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 9d4a283928b7ba59c20e014ace8c97dfe3547533
+          test "$(git rev-parse 'HEAD:src/url_read.rs')" = 931a583d07589b104be4660ed28ac426bf3b2ffb
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = 8ebda45441d7ec88640485e5c0cfb2b2be16b45a
+          test "$(git rev-parse 'HEAD:src/pdf_images.rs')" = 9a60dc14e521127f8bb626eda090da4a18e10ba9
+          python3 -m py_compile tests/pdf_variable_leading_baseline.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - run: node --check tests/pdf_variable_leading_probe.mjs
+      - name: Build actual frozen upstream with exact lock and PDF parser
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/@opendocsg/pdf2md/package.json").version')" = 0.3.6
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@opendocsg/pdf2md"].integrity')" = 'sha512-bq6iZenVAcxZgVnQ/EJsQtBfgj9C+J9qYjvGwFyRTasbkCsN0ehzjhDQPmOmcHL4dN0l3yrrWRtENTp2/CMeDA=='
+          test "$(node -p 'require("./node_modules/unpdf/package.json").version')" = 1.9.1
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/unpdf"].integrity')" = 'sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/tools/pdf/lib/pdf2md.js
+      - name: Retrieve only exact stage38 verified artifacts from run 51845141919
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage38-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51845141919/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17871324890: ("agent-linux-x86_64-musl-preview", "sha256:4a4f88de4e788ee381b30dc3361b354c44cf4a52adf56bc06b9b0419186aa81e"),
+              17872071488: ("server-linux-x86_64-musl-preview", "sha256:35b5e00d365192803d3942c1da9f230323769041de7fd1ab08c40a25fa16653d"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51845141919
+              assert entry["workflow_run"]["head_sha"] == "ce9d54133494d3d51fac063f6654060e6b56ee5a"
+          print("PASS exact38 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17871324890 17872071488; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' 4a4f88de4e788ee381b30dc3361b354c44cf4a52adf56bc06b9b0419186aa81e 17871324890.zip 35b5e00d365192803d3942c1da9f230323769041de7fd1ab08c40a25fa16653d 17872071488.zip | sha256sum -c -
+          unzip -p 17871324890.zip agent > agent
+          unzip -p 17871324890.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17872071488.zip server > server
+          unzip -p 17872071488.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Original-first actual MCP and exact38 native synthetic PDF variable-leading paragraph comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/pdf-variable-leading-profile" "$RUNNER_TEMP/pdf-variable-leading-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/pdf_variable_leading_baseline.py" baseline "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-variable-leading-profile" "$RUNNER_TEMP/aic-stage38-mcp" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-variable-leading-evidence"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-variable-leading-baseline-evidence
+          path: ${{ runner.temp }}/pdf-variable-leading-evidence/
+          if-no-files-found: warn
+          retention-days: 1
