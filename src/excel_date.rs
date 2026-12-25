@@ -110,6 +110,10 @@ impl DateScan {
         })
     }
 
+    pub(super) fn default_date_style(&self) -> bool {
+        self.styles.contains(&0)
+    }
+
     pub(super) fn has_styles(&self) -> bool {
         !self.styles.is_empty()
     }

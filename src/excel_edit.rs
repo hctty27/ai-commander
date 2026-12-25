@@ -1113,6 +1113,7 @@ pub(crate) struct DateSource<'a> {
     numeric: Vec<NumericCell>,
     formulas: Vec<FormulaHint>,
     has_inline: bool,
+    iso: BTreeMap<Position, (String, u32)>,
 }
 
 // Retain the one validated, bounded worksheet and archive already opened by
@@ -1121,9 +1122,17 @@ pub(crate) struct TextSource<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
     xml: String,
     has_inline: bool,
+    iso: BTreeMap<Position, (String, u32)>,
 }
 
 impl TextSource<'_> {
+    pub(crate) fn iso_year(&self, pos: Position, text: &str) -> Option<u32> {
+        self.iso
+            .get(&pos)
+            .filter(|(raw, _)| raw == text)
+            .map(|(_, year)| *year)
+    }
+
     pub(crate) fn needs_correction(&self, text: &str) -> bool {
         text_escapes::needs_text_correction(text, self.has_inline)
     }
@@ -1146,6 +1155,9 @@ impl<'a> DateSource<'a> {
                 scan.capture(c.pos, c.style.as_deref(), &self.xml[c.span])?;
             }
         }
+        if scan.default_date_style() {
+            self.iso.clear();
+        }
         Ok((
             scan.into_values(),
             formulas,
@@ -1153,6 +1165,7 @@ impl<'a> DateSource<'a> {
                 archive: self.archive,
                 xml: self.xml,
                 has_inline: self.has_inline,
+                iso: self.iso,
             },
         ))
     }
@@ -1217,6 +1230,44 @@ fn empty_inline_extent(xml: &str) -> bool {
         })
 }
 
+// Only the source-proven ordinary unstyled date/UTC shapes. No arbitrary parseFloat.
+fn ordinary_iso_year(raw: &str) -> Option<u32> {
+    let b = raw.as_bytes();
+    if !matches!(b.len(), 10 | 20 | 24) || !b[..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let year = raw.get(..4)?.parse::<u32>().ok()?;
+    if year == 0 {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(raw.get(..10)?, "%Y-%m-%d").ok()?;
+    if date.format("%Y-%m-%d").to_string() != raw.get(..10)? {
+        return None;
+    }
+    if b.len() != 10 {
+        if b[10] != b'T'
+            || b[b.len() - 1] != b'Z'
+            || (b.len() == 24 && b[19] != b'.')
+            || raw.get(17..19)?.parse::<u8>().ok()? >= 60
+        {
+            return None;
+        }
+        let dt = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+        if dt.to_rfc3339_opts(
+            if b.len() == 20 {
+                chrono::SecondsFormat::Secs
+            } else {
+                chrono::SecondsFormat::Millis
+            },
+            true,
+        ) != raw
+        {
+            return None;
+        }
+    }
+    Some(year)
+}
+
 fn layout_inner<'a>(
     bytes: &'a [u8],
     name: &str,
@@ -1238,6 +1289,7 @@ fn layout_inner<'a>(
                 numeric: Vec::new(),
                 formulas: Vec::new(),
                 has_inline: false,
+                iso: BTreeMap::new(),
             }),
         ));
     };
@@ -1255,6 +1307,7 @@ fn layout_inner<'a>(
     let mut numeric = Vec::new();
     let mut formulas = Vec::new();
     let mut has_inline = false;
+    let mut iso = BTreeMap::new();
     for row in slices(body_inner(data[0])?, None)? {
         let a = attributes(row, "row")?;
         let r: u32 = attr(&a, "r").context("row reference required")?.parse()?;
@@ -1273,6 +1326,18 @@ fn layout_inner<'a>(
             let cell_body = body_inner(c)?;
             let children = slices(cell_body, None)?;
             let sole_inline = kind == Some("inlineStr") && children.len() == 1;
+            if index_for_read && kind == Some("d") && attrs.len() == 2 && children.len() == 1 {
+                if let Some(v) = children[0]
+                    .strip_prefix("<v>")
+                    .and_then(|v| v.strip_suffix("</v>"))
+                {
+                    if cell_body == children[0]
+                        && let Some(year) = ordinary_iso_year(v)
+                    {
+                        iso.insert(p, (v.to_owned(), year));
+                    }
+                }
+            }
             for child in children {
                 let tag = child
                     .trim_start_matches('<')
@@ -1345,6 +1410,7 @@ fn layout_inner<'a>(
             numeric,
             formulas,
             has_inline,
+            iso,
         }),
     ))
 }
@@ -1434,6 +1500,30 @@ pub(crate) fn write(existing: Option<&[u8]>, content: &str, max_bytes: usize) ->
 mod inline_extent_tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn ordinary_iso_date_shapes_only() {
+        for (s, y) in [
+            ("2026-12-25T20:10:30Z", 2026),
+            ("1998-02-03T04:05:06.123Z", 1998),
+            ("0001-01-01", 1),
+            ("9999-12-31", 9999),
+        ] {
+            assert_eq!(ordinary_iso_year(s), Some(y));
+        }
+        for s in [
+            "0",
+            "0000-01-01",
+            "2025-02-29",
+            "2026-1-01",
+            "2026-12-25T20:10:30+00:00",
+            "2026-12-25T20:10:30.1Z",
+            "2026-12-25T20:10:60Z",
+            "2026-12-25<script>",
+        ] {
+            assert_eq!(ordinary_iso_year(s), None);
+        }
+    }
 
     #[test]
     fn only_ordinary_empty_inline_text_is_null_for_extent() {

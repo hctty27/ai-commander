@@ -338,6 +338,7 @@ pub(crate) fn read_with_prior(
         embedded.as_deref().filter(|s| !s.is_empty()),
     )?;
     let mut rows = vec![];
+    let mut iso_places = Vec::new();
     let mut total = 0u64;
     let mut first_row = 1u64;
     if !names.is_empty() {
@@ -406,6 +407,15 @@ pub(crate) fn read_with_prior(
                     }
                     let has_formula = formulas.contains(&p);
                     let value = data.get_value((p.0 - 1, p.1 - 1));
+                    if allow_shrink
+                        && !has_formula
+                        && p == pos
+                        && !current.merges.iter().any(|(lo, _)| *lo == p)
+                        && let Some(Data::DateTimeIso(s)) = value
+                        && let Some(year) = text_source.iso_year(p, s)
+                    {
+                        iso_places.push((rows.len(), row.len(), year));
+                    }
                     if !has_formula
                         && let Some(Data::String(s)) = value
                         && text_source.needs_correction(s)
@@ -471,12 +481,31 @@ pub(crate) fn read_with_prior(
     } else {
         "Sheet1"
     };
-    let proof = (allow_shrink && example != js_example && example.len() <= 128 && js_example.len() <= 128)
+    let mut proof = (allow_shrink && example != js_example && example.len() <= 128 && js_example.len() <= 128)
         .then(|| SheetExample {
             offset: format!("[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"").len(),
             old: example.to_owned(),
             new: js_example.to_owned(),
         });
+    // Apply the typed ISO payload only after the stage41 selection and guards.
+    // Mixed numeric or sheet-name alternates retain the already proven stage41 path.
+    if proof.is_none()
+        && example == js_example
+        && !iso_places.is_empty()
+        && prior.is_none()
+        && !rows.iter().flatten().any(|v| numeric_lexeme(v).is_some())
+    {
+        for (r, c, year) in iso_places {
+            rows[r][c] = json!(year);
+        }
+        let next = serde_json::to_string(&rows)?;
+        if next.len() < payload.len() && next.len() <= PAYLOAD_LIMIT {
+            proof = Some(SheetExample {
+                offset: format!("[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"{example}!E5\", content: [[newValue]]}}). read_file accepts the same range form, or pass sheet + range separately.]\n\n").len(),
+                old: payload.clone(), new: next,
+            });
+        }
+    }
     let display = |payload: String| {
         crate::wire::ok(format!(
             "[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"{example}!E5\", content: [[newValue]]}}). read_file accepts the same range form, or pass sheet + range separately.]\n\n{payload}"
