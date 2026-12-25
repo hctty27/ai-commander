@@ -1379,7 +1379,12 @@ impl Executor {
                 args["length"] = json!(length);
                 args["path"] = json!(self.root.join(&p).to_string_lossy());
             }
-            documents::read_special(&ext, &read_bytes(held, MAX_BYTES)?, &args)?
+            let bytes = read_bytes(held, MAX_BYTES)?;
+            if ext == "pdf" {
+                crate::pdf_worker::read_local_display(&bytes, &args)?
+            } else {
+                documents::read_special(&ext, &bytes, &args)?
+            }
         } else {
             let text = match held {
                 Some(file) => {

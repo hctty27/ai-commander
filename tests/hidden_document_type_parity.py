@@ -2,7 +2,8 @@
 Only synthetic regular files and read-only device capability; no writes via MCP.
 Baseline explicitly witnesses hidden suffix misdispatch and the pre-existing PDF
 metadata and markdown formatting differences. Candidate-dispatch retains these
-independent residual differences; candidate requires fully exact public output.
+independent residual differences; candidate-metadata fixes only the public
+metadata residual; candidate requires fully exact public output.
 """
 import base64
 import datetime
@@ -154,7 +155,7 @@ def error(result):
 
 
 MODE = sys.argv[1]
-assert MODE in ("baseline", "candidate-dispatch", "candidate")
+assert MODE in ("baseline", "candidate-dispatch", "candidate-metadata", "candidate")
 assert sys.platform.startswith("linux") and os.geteuid() != 0, "isolated nonroot Linux required"
 sha = subprocess.check_output(["git", "-C", str(UPSTREAM), "rev-parse", "HEAD"], text=True).strip()
 assert sha == "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4", sha
@@ -263,7 +264,7 @@ def excel_page(path, rows):
             + json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
 
 
-def read_expected(path, kind, hidden_misdispatch=False, pdf_native_residual=False, limited=False):
+def read_expected(path, kind, hidden_misdispatch=False, pdf_native_residual=False, limited=False, pdf_native_metadata=None):
     if hidden_misdispatch:
         return [tblock(BINARY_MESSAGE.format(name=path.name))]
     if kind == "docx":
@@ -277,9 +278,12 @@ def read_expected(path, kind, hidden_misdispatch=False, pdf_native_residual=Fals
         # MCP output for all three names. The underlying fixture metadata
         # is not exposed by this original public adapter; markdown includes
         # a space and three terminal newlines. Exact29 native instead
-        # includes author/title and has no terminal whitespace.
+        # includes author/title and has no terminal whitespace. The public
+        # metadata candidate changes only the header, not the page body.
+        if pdf_native_metadata is None:
+            pdf_native_metadata = pdf_native_residual
         header = (f"PDF file: {path}, Author: Test Author, Title: Destination (3 pages) \n"
-                  if pdf_native_residual else f"PDF file: {path} (3 pages) \n")
+                  if pdf_native_metadata else f"PDF file: {path} (3 pages) \n")
         suffix = "" if pdf_native_residual else " \n\n\n"
         pages = [(2, "Beta")] if limited else [(1, "Alpha"), (2, "Beta"), (3, "Gamma")]
         return [tblock(header), *[tblock(f"<!-- Page: {n} -->\n{text}{suffix}") for n, text in pages]]
@@ -350,6 +354,17 @@ def expected_batch(records, baseline=False, pdf_gap=False):
 def fingerprint(path):
     return (hashlib.sha256(path.read_bytes()).hexdigest(),
             stat.S_IMODE(path.stat().st_mode), path.stat().st_mtime_ns)
+
+
+def internal_pdf_metadata(p):
+    payload = {"op": "Metadata", "pdf": base64.b64encode(p.read_bytes()).decode("ascii")}
+    child = subprocess.run([str(BIN / "agent"), "--internal-pdf-worker"],
+                           input=json.dumps(payload).encode(), capture_output=True,
+                           check=True, timeout=15, cwd="/", env={})
+    assert len(child.stdout) <= 2 * 1024 * 1024
+    response = json.loads(child.stdout)
+    assert response.get("status") == "Ok", response
+    return response["result"]
 
 
 def sentinels_ok(result):
@@ -626,33 +641,39 @@ process.exit(0);
             report["active_probe"] = p.name
             wrong = MODE == "baseline" and hidden
             pdf_gap = MODE != "candidate" and kind == "pdf" and not wrong
+            metadata_gap = pdf_gap and MODE != "candidate-metadata"
             orig = report["ordinary"][p.name]
             llm, ui, meta = read(p), read(p, True), info(p)
-            expected = read_expected(p, kind, wrong, pdf_gap)
+            expected = read_expected(p, kind, wrong, pdf_gap, pdf_native_metadata=metadata_gap)
             orig["native"] = [llm, ui, meta]
             orig["expected_native_llm_ui"] = expected
-            orig["expected_native_info"] = expected_info(p, kind, wrong, pdf_gap)
+            orig["expected_native_info"] = expected_info(p, kind, wrong, metadata_gap)
             label = "known hidden dispatch mismatch" if wrong else (
-                "independent PDF metadata and markdown mismatch" if pdf_gap else "exact frozen")
+                "independent PDF metadata and markdown mismatch" if metadata_gap else (
+                    "independent PDF markdown mismatch" if pdf_gap else "exact frozen"))
             check("native " + p.name + " " + label + " LLM",
                   not error(llm) and llm["content"] == expected and "structuredContent" not in llm)
             check("native " + p.name + " " + label + " UI payload and caller metadata",
                   not error(ui) and ui["content"] == expected and ui.get("structuredContent") == orig["original"][2]["structuredContent"])
             check("native " + p.name + " exact selected ordered metadata",
-                  info_view(meta) == expected_info(p, kind, wrong, pdf_gap))
+                  info_view(meta) == expected_info(p, kind, wrong, metadata_gap))
             check("native " + p.name + " expected original LLM equality",
                   (llm["content"] == orig["original"][0]["content"]) == (not wrong and not pdf_gap))
             check("native " + p.name + " expected original info equality",
-                  (info_view(meta) == info_view(orig["original"][3])) == (not wrong and not pdf_gap))
+                  (info_view(meta) == info_view(orig["original"][3])) == (not wrong and not metadata_gap))
             if kind != "text":
                 limited = read(p, limited=True)
                 orig["native_limited"] = limited
-                orig["expected_native_limited"] = read_expected(p, kind, wrong, pdf_gap, limited=True)
+                orig["expected_native_limited"] = read_expected(p, kind, wrong, pdf_gap, limited=True, pdf_native_metadata=metadata_gap)
                 check("native " + p.name + " " + label + " raw/range/page control",
                       not error(limited) and limited["content"] == orig["expected_native_limited"])
             if kind == "pdf":
+                orig["native_embedded_metadata"] = internal_pdf_metadata(p)
+                check("native " + p.name + " internal PDF Metadata retains original embedded title/author",
+                      orig["native_embedded_metadata"] == {"isPdf": True, "totalPages": 3,
+                          "title": PDF_REF["original"]["title"], "author": PDF_REF["original"]["author"]})
                 only = read(p, metadata_only=True)
-                zero_expected = read_expected(p, kind, wrong, pdf_gap)[:1]
+                zero_expected = read_expected(p, kind, wrong, pdf_gap, pdf_native_metadata=metadata_gap)[:1]
                 orig["native_metadata_only"] = only
                 orig["expected_native_metadata_only"] = zero_expected
                 check("native " + p.name + " exact selected zero-page metadata-only control",
