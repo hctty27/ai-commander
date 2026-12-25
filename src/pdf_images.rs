@@ -187,6 +187,25 @@ fn bounded_flate(bytes: &[u8], cap: usize) -> Result<Vec<u8>> {
     ensure!(data.len() <= cap, "PDF image/content expansion limit");
     Ok(data)
 }
+// Strict local blank proof only. In the locked flate2 1.1.11 Read API,
+// EOF without StreamEnd is UnexpectedEof (zio::read); the cap+1 Take
+// ensures a successful <=cap read reached that verified end, not its
+// own byte limit. Require exact compressed input consumption as well.
+pub(crate) fn bounded_blank_flate(bytes: &[u8], cap: usize) -> Result<Vec<u8>> {
+    let read_limit = cap.checked_add(1).context("PDF blank content limit")?;
+    let mut data = Vec::new();
+    let mut decoder = ZlibDecoder::new(bytes);
+    (&mut decoder)
+        .take(read_limit as u64)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= cap, "PDF image/content expansion limit");
+    ensure!(
+        decoder.total_in() == bytes.len() as u64 && decoder.total_out() == data.len() as u64,
+        "invalid PDF blank content stream"
+    );
+    Ok(data)
+}
+
 fn bounded_stream(stream: &Stream, cap: usize) -> Result<Vec<u8>> {
     if stream.dict.get(b"Filter").is_err() {
         ensure!(stream.content.len() <= cap, "PDF content expansion limit");

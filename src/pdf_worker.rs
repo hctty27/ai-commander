@@ -76,6 +76,41 @@ enum Response {
     Error { message: String },
 }
 
+// Count exactly the serde_json worker envelope without creating a second
+// large serialized response. The existing entry() output limit remains
+// authoritative; a speculative local blank LF is simply not applied if it
+// would move a previously successful result over that limit.
+#[derive(Serialize)]
+#[serde(tag = "status")]
+enum BorrowedResponse<'a> {
+    Ok { result: &'a Value },
+}
+
+struct ResponseSize(usize);
+impl Write for ResponseSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .filter(|n| *n <= MAX_OUTPUT)
+            .ok_or_else(|| std::io::Error::other("PDF worker output limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn blank_response_has_room(result: &Value, growth: usize) -> bool {
+    let mut size = ResponseSize(0);
+    serde_json::to_writer(&mut size, &BorrowedResponse::Ok { result }).is_ok()
+        && size
+            .0
+            .checked_add(growth)
+            .is_some_and(|n| n <= MAX_OUTPUT)
+}
+
 fn encode(bytes: &[u8]) -> Result<String> {
     ensure!(bytes.len() <= MIB, "PDF input exceeds preview limit");
     Ok(STANDARD.encode(bytes))
@@ -716,5 +751,47 @@ mod presentation_tests {
         ));
         let invalid = r#"{"op":"Read","pdf":"","offset":0,"length":0,"presentation":"unexpected"}"#;
         assert!(serde_json::from_str::<Request>(invalid).is_err());
+    }
+}
+
+#[cfg(test)]
+mod blank_output_size_tests {
+    use super::*;
+
+    #[test]
+    fn exact_worker_envelope_counts_escaped_text_and_limit() {
+        let fixture = json!({"content":[{"type":"text","text":"中文🙂 \n\r\t\u{0000} \"\\"},{"type":"image","mimeType":"image/webp","data":"YWJj"}]});
+        let expected = serde_json::to_vec(&Response::Ok {
+            result: fixture.clone(),
+        })
+        .unwrap();
+        let mut counted = ResponseSize(0);
+        serde_json::to_writer(&mut counted, &BorrowedResponse::Ok { result: &fixture }).unwrap();
+        assert_eq!(counted.0, expected.len());
+
+        for exact in [MAX_OUTPUT - 1, MAX_OUTPUT, MAX_OUTPUT + 1] {
+            let skeleton = json!({"content":[{"type":"text","text":""}]});
+            let base = serde_json::to_vec(&Response::Ok { result: skeleton })
+                .unwrap()
+                .len();
+            let value = json!({"content":[{"type":"text","text":"x".repeat(exact - base)}]});
+            assert_eq!(
+                serde_json::to_vec(&Response::Ok {
+                    result: value.clone()
+                })
+                .unwrap()
+                .len(),
+                exact
+            );
+            for growth in 0..=2 {
+                assert_eq!(
+                    blank_response_has_room(&value, growth),
+                    exact + growth <= MAX_OUTPUT
+                );
+            }
+        }
+        // Small raw size can still exceed the serialized bound after escaping.
+        let escaped = json!({"content":[{"type":"text","text":"\u{0000}".repeat(400_000)}]});
+        assert!(!blank_response_has_room(&escaped, 0));
     }
 }
