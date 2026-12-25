@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from docx_metadata_parity import DOCX_KEYS, LEGACY_KEYS, public_info_fields, worker_metadata, run as metadata_regression
 
 BIN = pathlib.Path(os.environ.get("AIC_BIN", pathlib.Path(__file__).resolve().parents[1] / "target/debug")).resolve()
 UPSTREAM = pathlib.Path(sys.argv[2]).resolve()
@@ -150,7 +151,7 @@ def error(result):
 
 
 MODE = sys.argv[1]
-assert MODE in ("baseline", "candidate")
+assert MODE in ("baseline", "candidate", "info-candidate")
 assert sys.platform.startswith("linux") and os.geteuid() != 0, "isolated nonroot Linux required"
 sha = subprocess.check_output(["git", "-C", str(UPSTREAM), "rev-parse", "HEAD"], text=True).strip()
 assert sha == "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4", sha
@@ -235,26 +236,10 @@ def success(r):
     assert not error(r), r
     return text(r)
 
-COMMON_INFO = ("size", "permissions", "fileType")
-DOCX_INFO = ("isDocx", "paragraphCount", "tableCount", "imageCount", "wordCount")
-
-def metadata(r, original=False):
-    t = success(r)
-    fields = {}
-    for line in t.splitlines():
-        if ": " in line:
-            k, v = line.split(": ", 1)
-            fields[k] = v
-    # Public frozen get_file_info flattens only specified legacy metadata;
-    # DOCX handler counts are omitted. Native currently exposes them. Keep
-    # that second independently observable difference explicit.
-    if original:
-        assert not any(k in fields for k in DOCX_INFO), fields
-        return {k: fields[k] for k in COMMON_INFO}
-    return {k: fields[k] for k in COMMON_INFO + DOCX_INFO}
-
 def expected_docx_counts(child):
-    return {"isDocx":"true","paragraphCount":"2" if child else "1","tableCount":"0","imageCount":"1" if child else "0","wordCount":"1"}
+    return {"isDocx": True, "paragraphCount": 2 if child else 1,
+            "tableCount": 0, "imageCount": 1 if child else 0, "wordCount": 1}
+
 
 def read(p, orig=False, raw=False):
     args = {"path": str(p)}
@@ -332,11 +317,11 @@ with tempfile.TemporaryDirectory(prefix="aic-docx-kb-") as td:
             before = fingerprint(p)
             outline = success(read(p,True))
             raw = success(read(p,True,True))
-            meta = metadata(info(p,True), original=True)
+            meta = public_info_fields(info(p,True), p)
             assert_outline_size(name+" original exact decimal labels",outline,good,child[0] if child else None)
             check(name+" original outline body text count", "DOCX Outline: "+("2 body children, 2 paragraphs, 0 tables, 1 images" if child else "1 body children, 1 paragraphs, 0 tables, 0 images") in outline)
             check(name+" original raw XML contains unchanged paragraph and document tags","[DOCX XML:" in raw and "<w:t>" in raw and "</w:document>" in raw)
-            check(name+" original legacy metadata exact expected and DOCX-specific fields absent",meta=={"size":str(p.stat().st_size),"permissions":"640","fileType":"docx"})
+            check(name+" original legacy metadata exact expected and DOCX-specific fields absent",tuple(meta) == LEGACY_KEYS and all(k not in meta for k in DOCX_KEYS))
             check(name+" original read/info preserve bytes mode mtime",fingerprint(p)==before)
             report["original"][name]={"outline":outline,"raw":raw,"metadata":meta,"fingerprint":before}
         print("PASS all actual original-first gates",flush=True)
@@ -360,16 +345,31 @@ with tempfile.TemporaryDirectory(prefix="aic-docx-kb-") as td:
             reference=report["original"][name]
             outline=success(read(p))
             raw=success(read(p,False,True))
-            meta=metadata(info(p))
+            meta=public_info_fields(info(p), p, historical=MODE!="info-candidate")
             expected=baseline_outline(reference["outline"],good,old,child) if MODE=="baseline" else reference["outline"]
             check(name+" native exact selected outline",outline==expected)
             check(name+" native raw unchanged",raw==reference["raw"])
-            check(name+" native legacy metadata matches original",{k:meta[k] for k in COMMON_INFO}==reference["metadata"])
-            check(name+" native existing DOCX-specific fields exact and explicitly differ from original",{k:meta[k] for k in DOCX_INFO}==expected_docx_counts(child) and all(k not in reference["metadata"] for k in DOCX_INFO))
+            check(name+" native legacy metadata matches original",
+                  {k:meta[k] for k in LEGACY_KEYS}==reference["metadata"])
+            if MODE == "info-candidate":
+                check(name+" native exact public legacy metadata, no DOCX-only fields",
+                      meta==reference["metadata"] and tuple(meta)==LEGACY_KEYS
+                      and all(k not in meta for k in DOCX_KEYS))
+            else:
+                check(name+" historical native DOCX-only fields exactly differ from original",
+                      {k:meta[k] for k in DOCX_KEYS}==
+                      {k:(str(v).lower() if type(v) is bool else str(v)) for k,v in expected_docx_counts(child).items()}
+                      and all(k not in reference["metadata"] for k in DOCX_KEYS))
+            check(name+" native internal DOCX-specific counts exactly retained",
+                  worker_metadata(BIN/"agent",p)=={"status":"Ok","result":expected_docx_counts(child)})
             check(name+" native reads preserve bytes mode mtime",fingerprint(p)==reference["fingerprint"])
             should_differ=MODE=="baseline" and (good!=old or child is not None)
             check(name+" native mismatch only expected decimal labels",(outline!=reference["outline"])==should_differ)
             report["native"][name]={"outline":outline,"raw":raw,"metadata":meta}
+        if MODE == "info-candidate":
+            # Existing smoke fixture tests retain every internal metadata
+            # count/guard gate, plus public omission for each fixture.
+            metadata_regression(root, device, invoke, check, agent=BIN/"agent")
         outside_before=fingerprint(outsider)
         check("native outside read denied",error(read(outsider)))
         check("native outside info denied",error(info(outsider)))

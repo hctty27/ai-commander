@@ -10,6 +10,7 @@ import time
 import sys
 import urllib.error
 import urllib.request
+from docx_metadata_parity import DOCX_KEYS, LEGACY_KEYS, public_info_fields, worker_metadata
 
 BIN = pathlib.Path(os.environ.get("AIC_DOCX_BIN", pathlib.Path(__file__).resolve().parents[1] / "target/debug"))
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -150,14 +151,16 @@ def test(root, device, call, check, reference, baseline=False):
     check("no-BOM document remains unchanged",no_bom.read_bytes()==no_bom_before)
     if baseline:
         check("baseline treats BOM as text and NEL as whitespace", "[1] w:p\n  <w:t xml:space=\"preserve\">\ufeff</w:t>" in plain and "[2] w:p (empty)" in plain)
-    fields = {}
     info = invoke("get_file_info", path=target.name)
-    assert not info.get("isError"), info
-    for line in info["content"][0]["text"].splitlines():
-        if ": " in line:
-            key, value = line.split(": ", 1)
-            fields[key] = value
-    check("DOCX metadata exact raw counts unchanged", all(fields.get(k) == (str(v).lower() if type(v) is bool else str(v)) for k,v in reference["metadata"].items()))
+    fields = public_info_fields(info, target, historical=baseline)
+    if baseline:
+        # This path remains reproducible for the historical whitespace baseline.
+        check("historical public DOCX metadata exact raw counts", all(fields.get(k) == (str(v).lower() if type(v) is bool else str(v)) for k,v in reference["metadata"].items()))
+    else:
+        check("DOCX public info matches frozen legacy fields and omits internal counts",
+              tuple(fields) == LEGACY_KEYS and not any(k in fields for k in DOCX_KEYS))
+    check("DOCX internal metadata exact raw counts unchanged",
+          worker_metadata(BIN/"agent", target) == {"status": "Ok", "result": reference["metadata"]})
     check("DOCX read-only and mode unchanged", target.read_bytes()==before and target.stat().st_mode&0o777==0o640)
 
     def edit(old, new, expected=1, path=target.name):

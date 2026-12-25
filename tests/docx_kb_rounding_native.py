@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from docx_metadata_parity import DOCX_KEYS, LEGACY_KEYS, public_info_fields, worker_metadata
 
 BIN = pathlib.Path(os.environ.get("AIC_BIN", pathlib.Path(__file__).resolve().parents[1] / "target/debug")).resolve()
 
@@ -179,21 +180,10 @@ def success(r):
     assert not error(r), r
     return text(r)
 
-COMMON_INFO = ("size", "permissions", "fileType")
-DOCX_INFO = ("isDocx", "paragraphCount", "tableCount", "imageCount", "wordCount")
-
-def metadata(r):
-    t = success(r)
-    fields = {}
-    for line in t.splitlines():
-        if ": " in line:
-            k, v = line.split(": ", 1)
-            fields[k] = v
-    # Current native regression contract, including existing DOCX fields.
-    return {k: fields[k] for k in COMMON_INFO + DOCX_INFO}
-
 def expected_docx_counts(child):
-    return {"isDocx":"true","paragraphCount":"2" if child else "1","tableCount":"0","imageCount":"1" if child else "0","wordCount":"1"}
+    return {"isDocx": True, "paragraphCount": 2 if child else 1,
+            "tableCount": 0, "imageCount": 1 if child else 0, "wordCount": 1}
+
 
 def read(p, raw=False):
     args = {"path": str(p)}
@@ -283,12 +273,14 @@ with tempfile.TemporaryDirectory(prefix="aic-docx-kb-native-") as td:
             expected_outline,expected_raw=expected_read(xml,good,child)
             outline=success(read(p))
             raw=success(read(p,raw=True))
-            meta=metadata(info(p))
+            meta=public_info_fields(info(p), p)
             assert_outline_size(name+" native exact decimal labels",outline,good,child[0] if child else None)
             check(name+" native exact frozen outline",outline==expected_outline)
             check(name+" native exact frozen raw XML",raw==expected_raw)
-            check(name+" native common metadata exact",{k:meta[k] for k in COMMON_INFO}=={"size":str(p.stat().st_size),"permissions":"640","fileType":"docx"})
-            check(name+" native existing DOCX-specific metadata exact",{k:meta[k] for k in DOCX_INFO}==expected_docx_counts(child))
+            check(name+" native public metadata exact legacy order and absence of DOCX fields",
+                  tuple(meta)==LEGACY_KEYS and all(k not in meta for k in DOCX_KEYS))
+            check(name+" native internal DOCX-specific metadata exact",
+                  worker_metadata(BIN/"agent",p)=={"status":"Ok","result":expected_docx_counts(child)})
             check(name+" native reads preserve bytes mode mtime",fingerprint(p)==snapshots[name])
         outside_before=fingerprint(outsider)
         check("native outside read denied",error(read(outsider)))
