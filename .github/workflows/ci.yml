@@ -76,12 +76,15 @@ jobs:
             python3 tests/read_argument_parity.py candidate
             python3 tests/read_advisory_parity.py candidate
             python3 tests/edit_intent_parity.py candidate
+            python3 tests/write_origin_parity.py candidate
             python3 tests/history_filter_parity.py
             # Original-source and baseline-byte comparisons were separately
             # validated; generic CI exercises candidate contents and checksums
             # without rebuilding the frozen upstream Node implementation.
             doc_digest_dir="$(mktemp -d "$RUNNER_TEMP/aic-doc-digest-XXXXXX")"
             python3 tests/document_response_parity.py candidate "$doc_digest_dir/baseline.json"
+            pdf_mask_dir="$(mktemp -d "$RUNNER_TEMP/aic-pdf-mask-XXXXXX")"
+            python3 tests/pdf_explicit_mask_parity.py candidate "$pdf_mask_dir" --bin "$PWD/target/debug"
             python3 tests/docx_whitespace_parity.py candidate
             python3 tests/docx_heading_parity.py candidate
             python3 tests/search_page_parity.py candidate
