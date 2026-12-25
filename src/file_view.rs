@@ -78,6 +78,30 @@ pub(crate) fn image_mime(ext: &str, ui: bool) -> Option<&'static str> {
         _ => None,
     }
 }
+// The frozen image handler uses a case-insensitive suffix match. A file
+// named exactly ".png" (or another supported image suffix) is therefore
+// treated as an image even though Path::extension reports no extension.
+// Restrict this to ordinary read/info dispatch; write/edit/document/search
+// callers keep the existing extension semantics.
+pub(crate) fn ordinary_read_extension(p: &Path) -> String {
+    let ext = extension(p);
+    if !ext.is_empty() {
+        return ext;
+    }
+    let Some(suffix) = p
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix('.'))
+    else {
+        return ext;
+    };
+    let suffix = suffix.to_ascii_lowercase();
+    if image_mime(&suffix, true).is_some() {
+        suffix
+    } else {
+        ext
+    }
+}
 fn sample(f: &mut File) -> Result<Vec<u8>> {
     let mut b = vec![];
     f.seek(SeekFrom::Start(0))?;
@@ -459,9 +483,12 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
     let (ext, mut held) = if linked && m.is_file() {
         let (target, file) = open_regular_target(dir, p)?;
         m = file.metadata()?;
-        (extension(ordinary_dispatch_path(p, &target)), Some(file))
+        (
+            ordinary_read_extension(ordinary_dispatch_path(p, &target)),
+            Some(file),
+        )
     } else {
-        (extension(p), None)
+        (ordinary_read_extension(p), None)
     };
     let mut source = || match held.take() {
         Some(file) => Ok(file),
@@ -787,6 +814,60 @@ mod pagination_tests {
                 assert_eq!(count, expected.len());
                 assert_eq!(Lines::new(tail).collect::<Vec<_>>(), expected);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_read_extension_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_image_read_extension_matches_suffix_handler() {
+        for (name, expected) in [
+            (".png", "png"),
+            (".PNG", "png"),
+            (".jpg", "jpg"),
+            (".jpeg", "jpeg"),
+            (".GIF", "gif"),
+            (".webp", "webp"),
+            (".bmp", "bmp"),
+            (".svg", "svg"),
+            ("nested/.png", "png"),
+        ] {
+            let path = Path::new(name);
+            assert_eq!(extension(path), "", "{name}");
+            assert_eq!(ordinary_read_extension(path), expected, "{name}");
+        }
+        assert_eq!(
+            image_mime(&ordinary_read_extension(Path::new(".svg")), false),
+            None
+        );
+        assert_eq!(
+            image_mime(&ordinary_read_extension(Path::new(".svg")), true),
+            Some("image/svg+xml")
+        );
+    }
+
+    #[test]
+    fn ordinary_read_extension_preserves_other_names() {
+        for name in [
+            ".png.txt",
+            "a.PNG",
+            "a.",
+            ".png/leaf",
+            ".json",
+            ".pdf",
+            ".docx",
+            ".xlsx",
+            ".md",
+            ".env",
+            ".jpegish",
+            "png",
+            "ordinary",
+        ] {
+            let path = Path::new(name);
+            assert_eq!(ordinary_read_extension(path), extension(path), "{name}");
         }
     }
 }

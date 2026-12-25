@@ -77,6 +77,7 @@ jobs:
             python3 tests/read_advisory_parity.py candidate
             python3 tests/internal_symlink_type_native.py
             python3 tests/direct_list_alias_native.py
+            python3 tests/hidden_image_type_native.py
             python3 tests/edit_intent_parity.py candidate
             python3 tests/write_origin_parity.py candidate
             python3 tests/history_filter_parity.py
@@ -91,6 +92,7 @@ jobs:
             python3 tests/pdf_color_key_stable_parity.py candidate "$pdf_color_key_dir" --bin "$PWD/target/debug"
             python3 tests/docx_whitespace_parity.py candidate
             python3 tests/docx_heading_parity.py candidate
+            python3 tests/docx_kb_rounding_native.py
             python3 tests/search_page_parity.py candidate
             python3 tests/utf16_search_parity.py candidate
             python3 tests/utf8_search_parity.py candidate

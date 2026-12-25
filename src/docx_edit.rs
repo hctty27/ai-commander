@@ -356,7 +356,10 @@ fn js_truncate(s: &str, n: usize) -> String {
     String::from_utf16_lossy(&s.encode_utf16().take(n).collect::<Vec<_>>())
 }
 fn size_kb(s: &str) -> String {
-    format!("{:.1}", js_len(s) as f64 / 1024.0)
+    // JS toFixed(1) rounds exact positive half ties up, unlike Rust's
+    // floating formatter. Lengths are bounded by XML_LIMIT.
+    let tenths = (js_len(s) * 10 + 512) / 1024;
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 fn append(out: &mut String, line: &str) -> Result<()> {
     ensure!(
@@ -635,4 +638,38 @@ pub(crate) fn create(text: &str, max_bytes: usize) -> Result<Vec<u8>> {
         "DOCX document roundtrip mismatch"
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod kb_rounding_tests {
+    use super::*;
+
+    #[test]
+    fn positive_half_ties_and_neighbors() {
+        for (len, expected) in [
+            (0, "0.0"),
+            (51, "0.0"),
+            (52, "0.1"),
+            (255, "0.2"),
+            (256, "0.3"),
+            (257, "0.3"),
+            (767, "0.7"),
+            (768, "0.8"),
+            (769, "0.8"),
+            (1279, "1.2"),
+            (1280, "1.3"),
+            (1281, "1.3"),
+            (1792, "1.8"),
+            (XML_LIMIT, "1024.0"),
+        ] {
+            assert_eq!(size_kb(&"a".repeat(len)), expected);
+        }
+    }
+
+    #[test]
+    fn counts_utf16_not_utf8_or_scalars() {
+        assert_eq!(size_kb(&"中".repeat(256)), "0.3");
+        assert_eq!(size_kb(&"🙂".repeat(128)), "0.3");
+        assert_eq!(size_kb(&"🙂".repeat(127)), "0.2");
+    }
 }
