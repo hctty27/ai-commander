@@ -86,6 +86,7 @@ struct Query {
     regex: Option<Regex>,
     literal: bool,
     single_line_literal: bool,
+    anchored_whole: Option<Regex>,
     filters: Vec<Rule>,
     office_filters: Vec<(Rule, bool)>,
     office_patterns: Vec<String>,
@@ -127,6 +128,23 @@ fn literal_glob(p: &str) -> String {
         out.push(c)
     }
     out
+}
+// Only nonempty whole-line literals with the exact optional CR suffix
+// can use a second multiline matcher. The original per-line regex remains
+// authoritative for dense scans/rendering. No other regex syntax participates.
+fn anchored_literal_whole_regex(pattern: &str, insensitive: bool) -> Option<Regex> {
+    let body = pattern.strip_prefix('^')?.strip_suffix('$')?;
+    let body = body.strip_suffix(r"\r?").unwrap_or(body);
+    if body.is_empty() || body.contains(['\r', '\n']) || regex::escape(body) != body {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(insensitive)
+        .multi_line(true)
+        .crlf(false)
+        .size_limit(1 << 20)
+        .build()
+        .ok()
 }
 impl Query {
     fn parse(a: &Value, p: &str, kind: &str) -> Result<Self> {
@@ -199,6 +217,11 @@ impl Query {
             regex,
             literal: plain_literal,
             single_line_literal: plain_literal && !p.is_empty() && !p.contains(['\r', '\n']),
+            anchored_whole: if kind == "content" && !literal {
+                anchored_literal_whole_regex(p, insensitive)
+            } else {
+                None
+            },
             filters,
             office_filters,
             office_patterns,
@@ -214,7 +237,19 @@ impl Query {
         // Every existing per-line match is also a match in the full string,
         // including Unicode case folding. A whole-file positive is only a
         // possibility, never an emitted result (it can span line boundaries).
-        self.literal && self.regex.as_ref().is_some_and(|r| !r.is_match(text))
+        let regex = if self.literal {
+            self.regex.as_ref()
+        } else {
+            self.anchored_whole.as_ref()
+        };
+        regex.is_some_and(|r| !r.is_match(text))
+    }
+    fn whole_line_regex(&self) -> Option<&Regex> {
+        if self.single_line_literal {
+            self.regex.as_ref()
+        } else {
+            self.anchored_whole.as_ref()
+        }
     }
     fn office_target(&self, root: &Path, extensions: &[&str]) -> bool {
         if self.filename.is_some() {
@@ -1069,8 +1104,9 @@ fn scan_office(
 }
 
 // A nonempty escaped literal with no CR/LF cannot cross a line boundary.
-// Searching the full valid UTF-8 string yields the same first match per line
-// as searching each line independently, including regex Unicode case folding.
+// For a strictly anchored literal, LF-based multiline anchors (and an optional
+// explicit CR suffix) preserve the existing per-line regex's match boundaries.
+// Whole-string matching preserves Unicode case folding and first-match spans.
 // After a match, advance to its line end. Dense matches switch back to the
 // ordinary loop to avoid a per-match binary-search overhead.
 // All callers have already enforced the one-MiB file limit.
@@ -1078,20 +1114,20 @@ fn collect_line_matches<'a>(
     text: &'a str,
     lines: &[&'a str],
     regex: &Regex,
-    single_line_literal: bool,
+    whole_regex: Option<&Regex>,
     remaining: usize,
     s: &Session,
 ) -> std::result::Result<Vec<(usize, &'a str)>, &'static str> {
     let mut matches = Vec::new();
     let mut first = 0;
-    if single_line_literal && remaining > 0 {
+    if let Some(whole_regex) = whole_regex.filter(|_| remaining > 0) {
         let base = text.as_ptr() as usize;
         let mut offset = 0;
         while offset < text.len() {
             if let Some(o) = stop(s) {
                 return Err(o);
             }
-            let found = regex.find_at(text, offset);
+            let found = whole_regex.find_at(text, offset);
             if let Some(o) = stop(s) {
                 return Err(o);
             }
@@ -1308,7 +1344,7 @@ fn scan(
         let regex = q.regex.as_ref().unwrap();
         let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
         let matches =
-            match collect_line_matches(text, &lines, regex, q.single_line_literal, remaining, s) {
+            match collect_line_matches(text, &lines, regex, q.whole_line_regex(), remaining, s) {
                 Ok(matches) => matches,
                 Err(o) => return Ok((o, None)),
             };
@@ -1724,7 +1760,7 @@ mod tests {
                 .lines()
                 .any(|line| q.regex.as_ref().unwrap().is_match(line))
         );
-        // Anchored patterns are deliberately excluded from this fast path.
+        // The anchored multiline prefilter must retain a line match.
         let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
         assert!(!q.literal_file_has_no_match("x\nneedle\ny"));
     }
@@ -1744,13 +1780,13 @@ mod tests {
             ("$", vec![(0, ""), (1, ""), (2, ""), (3, ""), (4, "")]),
         ] {
             let re = Regex::new(pattern).unwrap();
-            let matches = collect_line_matches(text, &lines, &re, false, 100, &s).unwrap();
+            let matches = collect_line_matches(text, &lines, &re, None, 100, &s).unwrap();
             assert_eq!(matches, expected);
         }
         let re = Regex::new("needle").unwrap();
         assert_eq!(
-            collect_line_matches(text, &lines, &re, true, 100, &s).unwrap(),
-            collect_line_matches(text, &lines, &re, false, 100, &s).unwrap()
+            collect_line_matches(text, &lines, &re, Some(&re), 100, &s).unwrap(),
+            collect_line_matches(text, &lines, &re, None, 100, &s).unwrap()
         );
     }
     #[test]
@@ -1791,8 +1827,9 @@ mod tests {
                     for text in &fixtures {
                         let lines = text.split_inclusive('\n').collect::<Vec<_>>();
                         assert_eq!(
-                            collect_line_matches(text, &lines, regex, true, limit, &s).unwrap(),
-                            collect_line_matches(text, &lines, regex, false, limit, &s).unwrap(),
+                            collect_line_matches(text, &lines, regex, Some(regex), limit, &s)
+                                .unwrap(),
+                            collect_line_matches(text, &lines, regex, None, limit, &s).unwrap(),
                             "pattern={pattern:?}, insensitive={insensitive}, limit={limit}"
                         );
                     }
@@ -1818,10 +1855,229 @@ mod tests {
         let text = "needle";
         let lines = text.split_inclusive('\n').collect::<Vec<_>>();
         assert_eq!(
-            collect_line_matches(text, &lines, q.regex.as_ref().unwrap(), true, 5, &s),
+            collect_line_matches(
+                text,
+                &lines,
+                q.regex.as_ref().unwrap(),
+                q.regex.as_ref(),
+                5,
+                &s
+            ),
             Err("stopped")
         );
     }
+    #[test]
+    fn anchored_literal_whole_search_matches_every_line_span() {
+        let fragments = [
+            "",
+            "\r",
+            "needle",
+            "needle\r",
+            "NEEDLE",
+            "x\rneedle",
+            "needle\rneedle",
+            "Kelvin",
+            "Kelvin\r",
+            "KELVIN",
+            "你好",
+            "你好\r",
+            "σ",
+            "ς",
+            "Σ\r",
+            "a",
+            "a\r",
+            "prefix needle",
+            "needle suffix",
+            "\u{feff}needle",
+        ];
+        let mut texts = vec![String::new()];
+        for a in fragments {
+            for b in fragments {
+                for suffix in ["", "\n"] {
+                    texts.push(format!("{a}\n{b}{suffix}"));
+                }
+            }
+        }
+        texts.extend([
+            "needle\r\n".repeat(300),
+            (0..1500)
+                .map(|i| {
+                    if i % 317 == 0 {
+                        "needle\r\n"
+                    } else {
+                        "nothing\r\n"
+                    }
+                })
+                .collect(),
+            "needle\r\nneedle\nneedle\r".to_string(),
+            "Kelvin\nKelvin\r\nKELVIN".to_string(),
+        ]);
+        let spans = |text: &str, matches: Vec<(usize, &str)>| -> Vec<(usize, usize, usize)> {
+            let base = text.as_ptr() as usize;
+            matches
+                .into_iter()
+                .map(|(n, m)| (n, m.as_ptr() as usize - base, m.len()))
+                .collect()
+        };
+        for token in ["needle", "Kelvin", "你好", "σ", "a", "nonmatch"] {
+            for ending in ["", r"\r?"] {
+                let pattern = format!("^{token}{ending}$");
+                for insensitive in [true, false] {
+                    let q = Query::parse(&json!({"ignoreCase":insensitive}), &pattern, "content")
+                        .unwrap();
+                    let original = q.regex.as_ref().unwrap();
+                    let whole = q.anchored_whole.as_ref().unwrap();
+                    assert!(!q.single_line_literal);
+                    assert!(!original.is_match(""));
+                    for text in &texts {
+                        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+                        let mut s = session(Duration::ZERO);
+                        s.time_ms = 5000;
+                        let all =
+                            collect_line_matches(text, &lines, original, None, usize::MAX, &s)
+                                .unwrap();
+                        let a = spans(text, all);
+                        let m = whole
+                            .find_iter(text)
+                            .map(|v| (v.start(), v.len()))
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            a.iter()
+                                .map(|(_, start, len)| (*start, *len))
+                                .collect::<Vec<_>>(),
+                            m,
+                            "pattern={pattern:?} text={text:?} insensitive={insensitive}"
+                        );
+                        assert!(a.iter().all(|(_, _, len)| *len > 0));
+                        assert_eq!(q.literal_file_has_no_match(text), a.is_empty());
+                        for limit in [1, 3, 16, 17, 129, 1000] {
+                            let expected = spans(
+                                text,
+                                collect_line_matches(text, &lines, original, None, limit, &s)
+                                    .unwrap(),
+                            );
+                            let actual = spans(
+                                text,
+                                collect_line_matches(
+                                    text,
+                                    &lines,
+                                    original,
+                                    Some(whole),
+                                    limit,
+                                    &s,
+                                )
+                                .unwrap(),
+                            );
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
+        for excluded in [
+            "^$",
+            "^a.*$",
+            r"^a\d$",
+            r"\Aneedle\z",
+            "a|b",
+            "^a|b$",
+            "(?m)^a$",
+            "^a\nb$",
+            "^a\rb$",
+            r"^\r?$",
+        ] {
+            assert!(
+                anchored_literal_whole_regex(excluded, false).is_none(),
+                "{excluded:?}"
+            );
+        }
+        let q = Query::parse(&json!({"literalSearch":true}), "^needle$", "content").unwrap();
+        assert!(q.anchored_whole.is_none());
+        assert!(Query::parse(&json!({}), "^[$", "content").is_err());
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        s.cancel.store(true, Ordering::Release);
+        let text = "needle\nneedle";
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        assert_eq!(
+            collect_line_matches(
+                text,
+                &lines,
+                q.regex.as_ref().unwrap(),
+                q.whole_line_regex(),
+                10,
+                &s
+            ),
+            Err("stopped")
+        );
+    }
+    #[test]
+    fn anchored_literal_scan_preserves_full_context_termination_and_decoding() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-anchored-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        let body = "first\nneedle\r\n\nNEEDLE\nnear needle\nneedle\r\nend\nneedle";
+        let mut bom = vec![0xef, 0xbb, 0xbf];
+        bom.extend_from_slice(body.as_bytes());
+        std::fs::write(root.0.join("utf8-bom.txt"), bom).unwrap();
+        for (name, le) in [("utf16le.txt", true), ("utf16be.txt", false)] {
+            let mut bytes = if le {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for unit in body.encode_utf16() {
+                bytes.extend(if le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            std::fs::write(root.0.join(name), bytes).unwrap();
+        }
+        std::fs::write(root.0.join("plain.txt"), body).unwrap();
+        std::fs::write(root.0.join("binary.txt"), b"\0needle").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("plain.txt", root.0.join("link.txt")).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        for context in [0, 1, 2, 5] {
+            for max in [1, 3, 17, 100] {
+                for pattern in ["^needle$", r"^needle\r?$"] {
+                    let args =
+                        json!({"ignoreCase":true,"contextLines":context,"filePattern":"*.txt"});
+                    let mut old = Query::parse(&args, pattern, "content").unwrap();
+                    old.anchored_whole = None;
+                    let candidate = Query::parse(&args, pattern, "content").unwrap();
+                    let mut a = session(Duration::ZERO);
+                    a.time_ms = 5000;
+                    a.max = max;
+                    a.requested_max = max as u64;
+                    let mut b = session(Duration::ZERO);
+                    b.time_ms = 5000;
+                    b.max = max;
+                    b.requested_max = max as u64;
+                    let ra = scan(&dir, &root.0, Path::new("."), &a, &old).unwrap();
+                    let rb = scan(&dir, &root.0, Path::new("."), &b, &candidate).unwrap();
+                    assert_eq!(ra, rb);
+                    let a = a.state.lock().unwrap();
+                    let b = b.state.lock().unwrap();
+                    assert_eq!(a.rows, b.rows);
+                    assert_eq!((a.bytes, a.matches), (b.bytes, b.matches));
+                }
+            }
+        }
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        s.cancel.store(true, Ordering::Release);
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &s, &q).unwrap().0,
+            "stopped"
+        );
+    }
+
     #[test]
     fn literal_search_cancellation_is_not_reported_as_completion() {
         let root = SyntheticRoot(

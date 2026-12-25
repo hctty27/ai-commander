@@ -1061,13 +1061,26 @@ impl Processes {
         let begin = Instant::now();
         let id = pid(a)?;
         let s = self.owned(id)?;
+        // Optional arguments default only when absent. Invalid reads must not
+        // consume an owned session's incremental output cursor.
+        ensure!(
+            !a.get("timeout_ms").is_some_and(Value::is_null),
+            "timeout_ms must be a non-negative integer"
+        );
         let timeout = integer(a, "timeout_ms", 5000, u64::MAX)?;
-        let offset = if a["offset"].is_null() {
-            0
-        } else {
-            a["offset"].as_i64().context("offset must be an integer")?
+        let offset = match a.get("offset") {
+            None => 0,
+            Some(value) => value.as_i64().context("offset must be an integer")?,
         };
+        ensure!(
+            !a.get("length").is_some_and(Value::is_null),
+            "length must be a non-negative integer"
+        );
         let length = integer(a, "length", default_limit, 10000)? as usize;
+        ensure!(
+            !a.get("verbose_timing").is_some_and(Value::is_null),
+            "verbose_timing must be boolean"
+        );
         let verbose = boolean(a, "verbose_timing", false)?;
         let end = if offset == 0 {
             s.wait(timeout, |b| b.unread())?.0

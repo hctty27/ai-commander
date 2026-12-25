@@ -68,6 +68,7 @@ jobs:
             python3 tests/terminal_graceful_cleanup.py
             python3 tests/terminal_start_timing.py
             python3 tests/terminal_optional_timeout.py
+            python3 tests/terminal_pagination_null_parity.py
             python3 tests/identity_help.py
             python3 tests/cross_volume_move_parity.py candidate
             python3 tests/device_metadata_parity.py
