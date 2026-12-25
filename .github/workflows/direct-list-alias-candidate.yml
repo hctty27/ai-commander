@@ -1,0 +1,136 @@
+name: Direct-file list alias candidate
+on:
+  push:
+    branches:
+      - 'test/direct-list-alias-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: direct-list-alias-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact26 and reviewed candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = d32956b10b53032107080d06e5a2014452d9d90d
+          test "$(git rev-parse HEAD^^)" = 8bcb553eabd7e14ee4e6801f81f7c54d07ab02e9
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = e06aedb855c05e401cf9b096a92a018be6563336
+          test "$(git show -s --format=%T HEAD^^)" = 935da6dc268e4afb1d6c6b8ecaf23af0e14c1619
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/file_view.rs tests/direct_list_alias_parity.py tests/direct_list_alias_race.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/direct-list-alias-candidate.yml
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = 89ca5ea6a0f5cb8aa39337adde9c34a4abd321d5
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 15a064c812aba4c591af42e4e71a3fcf3e532547
+          test "$(git rev-parse 'HEAD:tests/direct_list_alias_parity.py')" = c664af84d188ebd42926c0fb9b150b257f679ce9
+          test "$(git rev-parse 'HEAD:tests/direct_list_alias_race.py')" = 24c7aafecc1cc8bbad3c51b35b89067532add457
+          git rev-parse HEAD HEAD^ HEAD^^
+          python3 -m py_compile tests/direct_list_alias_parity.py tests/direct_list_alias_race.py
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream using its unchanged exact lock
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/utils/files/factory.ts')" = 7facab073afa3868c654144914743ac13ad58d29
+          test "$(git rev-parse 'HEAD:src/utils/files/image.ts')" = 03b801da604b66dbe64ea9c026c9f182aa17fbe7
+          test "$(git rev-parse 'HEAD:src/utils/files/text.ts')" = 479447e855968e97afa83b21aa16b67bb2e3567b
+          test "$(git rev-parse 'HEAD:src/utils/files/binary.ts')" = 245bb01f4cb00491cbd22b60dc96c487869d4f36
+          test "$(git rev-parse 'HEAD:src/ui/file-preview/shared/preview-file-types.ts')" = bff829eff18be956cfb9bf0cefd1a178101e7f61
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep musl-tools
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js
+      - name: Install pinned Rust and matching static target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Format check and a single static candidate build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          git diff --exit-code -- Cargo.lock Cargo.toml src tests
+          cd target/x86_64-unknown-linux-musl/release
+          file agent server
+          ! readelf -l agent | grep -q INTERP
+          ! readelf -l server | grep -q INTERP
+          sha256sum agent server
+      - name: Actual frozen and candidate read-only direct listing differential
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/list-alias-profile" "$RUNNER_TEMP/list-alias-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/direct_list_alias_parity.py" candidate "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/list-alias-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/list-alias-evidence"
+      - name: Native-only bounded synthetic alias retarget safety
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/direct_list_alias_race.py" candidate "$6/frozen-upstream" "$7/retarget-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/list-alias-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/list-alias-evidence"
+      - name: Preserve actual synthetic responses if generated
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-list-alias-candidate-evidence
+          path: ${{ runner.temp }}/list-alias-evidence/
+          if-no-files-found: warn
+          retention-days: 1
