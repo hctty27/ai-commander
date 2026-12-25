@@ -1706,6 +1706,158 @@ fn list_tools() -> Vec<Tool> {
         ),
     ]
 }
+// Presentation-only advice for a closed set of ordinary read-tool typos.
+// The strings are copied from static public field names, never caller values
+// or arbitrary caller-controlled property names.
+fn read_argument_advisory(tool: &str, args: &Value) -> Option<Value> {
+    let supported: &[&str] = match tool {
+        "read_file" => &[
+            "path", "isUrl", "offset", "length", "sheet", "range", "options", "origin",
+        ],
+        "get_file_info" => &["path"],
+        "list_directory" => &["path", "depth", "origin"],
+        "read_multiple_files" => &["paths"],
+        _ => return None,
+    };
+    // Preserve the widget's first content block and all public URL behavior.
+    if args
+        .get("origin")
+        .is_some_and(|v| v.as_str() != Some("llm"))
+        || args["isUrl"] == true
+    {
+        return None;
+    }
+    const SAFE_NAMES: &[&str] = &[
+        "view_range",
+        "recursive",
+        "includeHash",
+        "path",
+        "isUrl",
+        "offset",
+        "length",
+        "sheet",
+        "range",
+        "options",
+        "origin",
+        "depth",
+        "paths",
+    ];
+    let mut ignored = Vec::new();
+    for key in args.as_object()?.keys() {
+        if key == "deviceId" || supported.contains(&key.as_str()) {
+            continue;
+        }
+        if ignored.len() >= 8
+            || key.len() > 64
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+        // Any unrecognized or sensitive-looking field suppresses the whole
+        // advisory. Even a reflected property name must come from this list.
+        ignored.push(
+            SAFE_NAMES
+                .iter()
+                .copied()
+                .find(|name| *name == key.as_str())?,
+        );
+    }
+    if ignored.is_empty() {
+        return None;
+    }
+    // serde_json maps are sorted. Use explicit stable order without changing
+    // request parsing or the durable history's existing representation.
+    ignored.sort_unstable();
+    let text = format!(
+        "You sent parameters not supported by this tool, which were ignored: {}. Supported parameters for {tool}: {}.",
+        ignored.join(", "),
+        supported.join(", "),
+    );
+    (text.len() <= 1024).then(|| json!({"type":"text","text":text}))
+}
+
+fn advisory_fits(value: &Value, extra: usize, limit: usize) -> bool {
+    serde_json::to_vec(value)
+        .ok()
+        .and_then(|bytes| bytes.len().checked_add(extra))
+        .is_some_and(|size| size <= limit)
+}
+
+fn present_read_advisory(tool: &str, result: &mut Value, warning: Value) {
+    // This is called only on the immediate returned result after dispatch
+    // has retained its original result and written its normal audit record.
+    // The deferred retrieval envelope, errors, and partial/guarded results
+    // must never be changed.
+    if result
+        .get("isError")
+        .is_some_and(|v| v.as_bool() != Some(false))
+        || result["structuredContent"].get("call_id").is_some()
+    {
+        return;
+    }
+    let Some(content) = result["content"].as_array() else {
+        return;
+    };
+    if content.is_empty() {
+        return;
+    }
+    let mut text_bytes = 0usize;
+    for block in content {
+        // Only ordinary text results are covered. Leave image/PDF binary
+        // content and instruction/error/partial listing responses untouched.
+        if block["type"] != "text" {
+            return;
+        }
+        let Some(text) = block["text"].as_str() else {
+            return;
+        };
+        if text.contains("Cannot read binary file as text:")
+            || text.lines().any(|line| {
+                line.starts_with("[DENIED]")
+                    || line.starts_with("[NOT_FOUND]")
+                    || line.starts_with("[WARNING]")
+                    || line.starts_with("errorMessage:")
+                    || line == "isBinary: true"
+            })
+            || (tool == "read_multiple_files" && text.contains(": Error - "))
+        {
+            return;
+        }
+        let Some(total) = text_bytes.checked_add(text.len()) else {
+            return;
+        };
+        text_bytes = total;
+    }
+    let Some(warning_text) = warning["text"].as_str() else {
+        return;
+    };
+    // Never replace existing content to make room for advice. Conservatively
+    // respect the ordinary text page size and exact aggregate/retention caps.
+    if tool == "read_file"
+        && text_bytes
+            .checked_add(warning_text.len())
+            .is_none_or(|size| size > 128 * 1024)
+    {
+        return;
+    }
+    let Some(extra) = serde_json::to_vec(&warning)
+        .ok()
+        .and_then(|bytes| bytes.len().checked_add(1))
+    // one new array comma
+    else {
+        return;
+    };
+    if extra > 1100
+        || !advisory_fits(result, extra, 1024 * 1024)
+        || (tool == "read_multiple_files" && !advisory_fits(&result["content"], extra, 850000))
+    {
+        return;
+    }
+    if let Some(content) = result["content"].as_array_mut() {
+        content.insert(0, warning);
+    }
+}
+
 impl ServerHandler for Mcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -1749,7 +1901,12 @@ impl ServerHandler for Mcp {
                 let id = self.0.select_device(a.get("deviceId"));
                 if let Some(id) = id {
                     a.as_object_mut().unwrap().remove("deviceId");
-                    self.0.dispatch(id, tool.to_owned(), a).await
+                    let warning = read_argument_advisory(name, &a);
+                    let mut result = self.0.dispatch(id, tool.to_owned(), a).await;
+                    if let Some(warning) = warning {
+                        present_read_advisory(name, &mut result, warning);
+                    }
+                    result
                 } else {
                     fail(
                         "deviceId is required when no or multiple devices are online, or provided ID is invalid",
@@ -1835,5 +1992,123 @@ mod transport_host_tests {
         let unauthorized = req("commander.example").send().await.unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
         task.abort();
+    }
+}
+
+#[cfg(test)]
+mod read_advisory_tests {
+    use super::*;
+
+    #[test]
+    fn only_static_names_are_advised_and_ambiguous_arguments_are_skipped() {
+        let warning = read_argument_advisory("read_file", &json!({"path":"fixture","view_range":[1,2],"deviceId":"fixture","options":{"unknown":true}})).unwrap();
+        assert_eq!(
+            warning["text"],
+            "You sent parameters not supported by this tool, which were ignored: view_range. Supported parameters for read_file: path, isUrl, offset, length, sheet, range, options, origin."
+        );
+        let multi =
+            read_argument_advisory("read_file", &json!({"recursive":true,"includeHash":false}))
+                .unwrap();
+        assert!(
+            multi["text"]
+                .as_str()
+                .unwrap()
+                .contains("includeHash, recursive.")
+        );
+        for args in [
+            json!({"path":"fixture","options":{"unknown":true}}),
+            json!({"view_range":1,"secret":2}),
+            json!({"view_range":1,"unknown":2}),
+            json!({"view_range":1,"origin":"ui"}),
+            json!({"view_range":1,"isUrl":true}),
+            json!({"view_range":1,"path":"fixture","origin":"invalid"}),
+            json!({"view_range":1,"bad\nname":0}),
+        ] {
+            assert!(read_argument_advisory("read_file", &args).is_none());
+        }
+        assert!(read_argument_advisory("get_file_info", &json!({"view_range":1,"recursive":1,"includeHash":1,"isUrl":false,"offset":1,"length":1,"sheet":1,"range":1,"options":1})).is_none());
+        assert!(
+            read_argument_advisory("get_file_info", &json!({"view_range":1,("a".repeat(65)):1}))
+                .is_none()
+        );
+        assert!(read_argument_advisory("write_file", &json!({"view_range":1})).is_none());
+    }
+
+    #[test]
+    fn serialized_advisory_respects_exact_existing_caps() {
+        for (tool, cap) in [
+            ("get_file_info", 1024 * 1024),
+            ("read_multiple_files", 850000),
+        ] {
+            let warning = read_argument_advisory(tool, &json!({"view_range":1})).unwrap();
+            let extra = serde_json::to_vec(&warning).unwrap().len() + 1;
+            for target in [cap - 1, cap, cap + 1] {
+                let mut result = ok("");
+                let measured = if tool == "read_multiple_files" {
+                    &result["content"]
+                } else {
+                    &result
+                };
+                let pad = target - extra - serde_json::to_vec(measured).unwrap().len();
+                result["content"][0]["text"] = json!("x".repeat(pad));
+                let before = result.clone();
+                present_read_advisory(tool, &mut result, warning.clone());
+                if target <= cap {
+                    let measured = if tool == "read_multiple_files" {
+                        &result["content"]
+                    } else {
+                        &result
+                    };
+                    assert_eq!(serde_json::to_vec(measured).unwrap().len(), target);
+                    assert_eq!(result["content"][0], warning);
+                    assert_eq!(result["content"][1], before["content"][0]);
+                } else {
+                    assert_eq!(result, before);
+                }
+            }
+        }
+        let warning = read_argument_advisory("read_file", &json!({"view_range":1})).unwrap();
+        let warning_len = warning["text"].as_str().unwrap().len();
+        for target in [128 * 1024 - 1, 128 * 1024, 128 * 1024 + 1] {
+            let mut result = ok("x".repeat(target - warning_len));
+            let before = result.clone();
+            present_read_advisory("read_file", &mut result, warning.clone());
+            assert_eq!(
+                result["content"].as_array().unwrap().len(),
+                if target <= 128 * 1024 { 2 } else { 1 }
+            );
+            if target > 128 * 1024 {
+                assert_eq!(result, before);
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_partial_binary_and_deferred_results_are_immutable() {
+        for (tool, mut value) in [
+            ("read_file", fail("denied")),
+            ("read_file", ok("Cannot read binary file as text: fixture")),
+            (
+                "read_file",
+                json!({"content":[{"type":"image","data":"AA==","mimeType":"image/png"}]}),
+            ),
+            ("list_directory", ok("[DENIED] fixture")),
+            ("list_directory", ok("[NOT_FOUND] fixture")),
+            ("list_directory", ok("[WARNING] bounded")),
+            (
+                "get_file_info",
+                ok("fileType: text\nerrorMessage: unavailable"),
+            ),
+            ("read_multiple_files", ok("fixture: Error - denied")),
+            (
+                "read_file",
+                json!({"content":[{"type":"text","text":"pending"}],"structuredContent":{"call_id":"synthetic","status":"pending"}}),
+            ),
+        ] {
+            let warning = read_argument_advisory(tool, &json!({"view_range":1})).unwrap();
+            let before = value.clone();
+            present_read_advisory(tool, &mut value, warning);
+            assert_eq!(value, before);
+        }
     }
 }
