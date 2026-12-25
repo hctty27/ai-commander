@@ -1,0 +1,192 @@
+name: Focused exact35 ordinary directory-exclusion search candidate
+on:
+  push:
+    branches:
+      - 'test/parity35-directory-search-ordered-verified-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: directory-search-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage35 and narrow candidate overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = c6c6e12e6656a0d535cf12a735d3d806a04e6bb1
+          test "$(git rev-parse HEAD^^)" = 6ac7b5138b1e9cfbaf18372a12e4f44e48752e18
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = cbb83082ab9c53247411f0186cf0e3c818d70ce4
+          test "$(git show -s --format=%T HEAD^^)" = 010c7fd38ef3a74ce4469fe8ad946dbce84268e8
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/search.rs tests/search_directory_exclusion_parity.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity35-directory-search-candidate.yml
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 9d4a283928b7ba59c20e014ace8c97dfe3547533
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          test "$(git rev-parse 'HEAD^^:src/search.rs')" = 7cd20bd2f128f8f95c9c9a3504de731437f2e218
+          test "$(git rev-parse 'HEAD:src/search.rs')" = 3d2297d13fe075306d162bd11fee6ea7b8caeef7
+          test "$(git rev-parse 'HEAD:tests/search_directory_exclusion_parity.py')" = 11503a41f243336e528a38d9d2a95895ac3c113d
+          python3 -m py_compile tests/search_directory_exclusion_parity.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream with exact lock and packaged ripgrep
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/search-manager.ts')" = f37df7539d4853e66b76be73a463ef33bcba1d0d
+          test "$(git rev-parse 'HEAD:src/handlers/search-handlers.ts')" = d89d37d680d80340f59ae75de7a3198379c9d168
+          test "$(git rev-parse 'HEAD:src/handlers/search-answers.ts')" = 4a35080726aeccda7736fed5055d5e2f933106a5
+          test "$(git rev-parse 'HEAD:src/utils/internal-facts.ts')" = 760d819376c1f04098e0f726c6616eb906e96ea7
+          test "$(git rev-parse 'HEAD:src/utils/ripgrep-resolver.ts')" = 2fdf6a48da1f2216fe02fb4e972e6ab71eea249c
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep=14.1.0-1 unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/@vscode/ripgrep/package.json").version')" = 1.18.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@vscode/ripgrep"].integrity')" = 'sha512-ns5lWe44tSfbTMbVUsyB+I1819PVSw4AdpgK0RNkzfWfwy6+3IUNSxwSrfTno1/oWaS/hERNz+XLWVyga2aJBQ=='
+          test "$(node -p 'require("./node_modules/@vscode/ripgrep-linux-x64/package.json").version')" = 1.18.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@vscode/ripgrep-linux-x64"].integrity')" = 'sha512-mQ3bVrUpnD2vs7QT0vX90Lt0cnUq467uFtEktIdsJJmW296RoSULRGqWgzG1AKxyBpNDD6l4ZO4qKf6SgyC23Q=='
+          test -f node_modules/@vscode/ripgrep-linux-x64/bin/rg
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          test -f dist/search-manager.js
+          test -f dist/handlers/search-handlers.js
+          test -f dist/handlers/search-answers.js
+          test -f dist/utils/ripgrep-resolver.js
+          sha256sum package-lock.json dist/server.js dist/search-manager.js dist/handlers/search-handlers.js node_modules/@vscode/ripgrep-linux-x64/bin/rg
+      - name: Retrieve only exact stage35 verified artifacts from run 51831941769
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage35-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51831941769/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17866462675: ("agent-linux-x86_64-musl-preview", "sha256:c52303f170cce409d74ac6cc0430cfcffdcf128bb3c072b5bd719b3660dfc532"),
+              17866537355: ("server-linux-x86_64-musl-preview", "sha256:cdcf9f25dbcab56ec2e521be2610c2a426097a626349adeb57d343673160922f"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51831941769
+              assert entry["workflow_run"]["head_sha"] == "6ac7b5138b1e9cfbaf18372a12e4f44e48752e18"
+          print("PASS exact35 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17866462675 17866537355; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' c52303f170cce409d74ac6cc0430cfcffdcf128bb3c072b5bd719b3660dfc532 17866462675.zip cdcf9f25dbcab56ec2e521be2610c2a426097a626349adeb57d343673160922f 17866537355.zip | sha256sum -c -
+          unzip -p 17866462675.zip agent > agent
+          unzip -p 17866462675.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17866537355.zip server > server
+          unzip -p 17866537355.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Build exact candidate static binaries and run narrow query units
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y musl-tools
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Compile and identify candidate with exact static toolchain
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/directory-search-evidence"
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt
+          cargo +1.91.1 fmt --check
+          git diff --name-only > "$RUNNER_TEMP/directory-search-evidence/changed-paths.txt"
+          test -z "$(grep -vE '^src/search\.rs$' "$RUNNER_TEMP/directory-search-evidence/changed-paths.txt" || true)"
+          git diff --no-ext-diff -- src/search.rs | tee "$RUNNER_TEMP/directory-search-evidence/formatter.patch"
+          git hash-object src/search.rs | tee "$RUNNER_TEMP/directory-search-evidence/formatted-blobs.txt"
+          sha256sum "$RUNNER_TEMP/directory-search-evidence/formatter.patch"
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib ordinary_negative_directory_filter_only_prunes_matching_directories
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+          git diff --no-ext-diff -- src/search.rs | cmp - "$RUNNER_TEMP/directory-search-evidence/formatter.patch"
+          git diff --name-only > "$RUNNER_TEMP/directory-search-evidence/changed-paths.txt"
+          test -z "$(grep -vE '^src/search\.rs$' "$RUNNER_TEMP/directory-search-evidence/changed-paths.txt" || true)"
+          git hash-object src/search.rs | cmp - "$RUNNER_TEMP/directory-search-evidence/formatted-blobs.txt"
+          cd target/x86_64-unknown-linux-musl/release
+          for executable in agent server; do
+            file "$executable"
+            readelf -l "$executable" > "$RUNNER_TEMP/$executable-candidate-readelf.txt"
+            ! grep -q INTERP "$RUNNER_TEMP/$executable-candidate-readelf.txt"
+            sha256sum "$executable"
+          done
+      - name: Original-first actual MCP then exact35 and candidate native comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/directory-search-profile" "$RUNNER_TEMP/directory-search-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_OLD_BIN="$4" AIC_BIN="$6/target/x86_64-unknown-linux-musl/release" \
+              "$5" "$6/tests/search_directory_exclusion_parity.py" threeway "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/directory-search-profile" "$RUNNER_TEMP/aic-stage35-mcp" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/directory-search-evidence"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: directory-search-candidate-evidence
+          path: ${{ runner.temp }}/directory-search-evidence/
+          if-no-files-found: warn
+          retention-days: 1
