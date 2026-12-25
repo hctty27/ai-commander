@@ -1,0 +1,95 @@
+name: Focused Excel direct vs relay attribution stage40
+on:
+  push:
+    branches: ['test/excel-direct-diagnostic-stage40-worker-dispatch']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired-direct-relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Verify exact source, artifacts and frozen original
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = d7647de3fd081fbb5a5db6a7c6c234707f89dfc6
+          test "$(git rev-parse 'HEAD^^{tree}')" = fe09483586a9bc8d016db29bc6be53e2eb1ca06b
+          git diff --exit-code HEAD^ HEAD -- src Cargo.toml Cargo.lock
+          git diff --name-only HEAD^ HEAD
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:src/bin/agent.rs')" = ea104f6214f7e6cf9a868ea955a97b9c27acb845
+          python3 -m py_compile tests/excel_direct_diagnostic.py
+          work="$RUNNER_TEMP/excel-direct-diag"
+          mkdir -p "$work"/{bin,agent,server,upstream}
+          for id in 17875050346 17874214348; do
+            gh api "repos/hctty27/ai-commander/actions/artifacts/$id" | jq -e --argjson id "$id" '.id == $id and .workflow_run.id == 51852250196 and .workflow_run.head_sha == "d7647de3fd081fbb5a5db6a7c6c234707f89dfc6" and .expired == false'
+          done
+          gh api repos/hctty27/ai-commander/actions/artifacts/17875050346/zip > "$work/agent.zip"
+          gh api repos/hctty27/ai-commander/actions/artifacts/17874214348/zip > "$work/server.zip"
+          echo "e3f50361bc5cffb63a8669741d07066b390022a770048adb31ec6dc1cae7af4f  $work/agent.zip" | sha256sum -c
+          echo "a3c4b735e491a178b5dc1898eed6fb4646768ebdfbffa9f50da02422610266eb  $work/server.zip" | sha256sum -c
+          unzip -q "$work/agent.zip" -d "$work/agent"
+          unzip -q "$work/server.zip" -d "$work/server"
+          (cd "$work/agent" && sha256sum -c SHA256SUMS)
+          (cd "$work/server" && sha256sum -c SERVER-SHA256SUMS)
+          install -m 0755 "$work/agent/agent" "$work/bin/agent"
+          install -m 0755 "$work/server/server" "$work/bin/server"
+          sha256sum "$work/bin/agent" "$work/bin/server"
+          git -C "$work/upstream" init
+          git -C "$work/upstream" fetch --depth=1 https://github.com/wonderwhy-er/DesktopCommanderMCP.git f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          git -C "$work/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$work/upstream" rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+      - name: Compile frozen original with exact locked dependencies
+        run: |
+          cd "$RUNNER_TEMP/excel-direct-diag/upstream"
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          npm ci --ignore-scripts
+          ./node_modules/.bin/tsc
+          git diff --exit-code -- package-lock.json
+          node --version
+          sha256sum package-lock.json node_modules/exceljs/package.json
+          node -e 'const lock=require("./package-lock.json").packages["node_modules/exceljs"]; const pkg=require("./node_modules/exceljs/package.json"); if (!lock || lock.version!==pkg.version || lock.version!=="4.4.0" || lock.integrity!=="sha512-XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg==") throw Error("ExcelJS lock mismatch"); console.log(JSON.stringify({version:pkg.version,integrity:lock.integrity}));'
+          test "$(node --version)" = v22.12.0
+      - name: Compile test-only direct Executor example using matching release musl toolchain
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustc +1.91.1 --version
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example excel_profile_driver
+          driver=target/x86_64-unknown-linux-musl/release/examples/excel_profile_driver
+          file "$driver"
+          readelf -l "$driver" > "$RUNNER_TEMP/excel-direct-diag/driver-readelf.txt"
+          ! grep -q INTERP "$RUNNER_TEMP/excel-direct-diag/driver-readelf.txt"
+          install -m 0755 "$driver" "$RUNNER_TEMP/excel-direct-diag/bin/driver"
+          sha256sum "$RUNNER_TEMP/excel-direct-diag/bin/driver"
+          git diff --exit-code HEAD^ HEAD -- src Cargo.toml Cargo.lock
+          git diff --exit-code -- src Cargo.toml Cargo.lock
+      - name: Run synthetic paired Excel attribution
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- env PATH="$2" python3 "${@:3}"' bash "$(id -un)" "$PATH" "$PWD/tests/excel_direct_diagnostic.py" --driver "$RUNNER_TEMP/excel-direct-diag/bin/driver" --bin "$RUNNER_TEMP/excel-direct-diag/bin" --upstream "$RUNNER_TEMP/excel-direct-diag/upstream" --out "$RUNNER_TEMP/excel-direct-diag/results.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: excel-direct-diagnostic-stage40
+          path: ${{ runner.temp }}/excel-direct-diag/results.json
+          if-no-files-found: warn
