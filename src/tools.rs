@@ -1700,6 +1700,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blank_pdf_batch_json_is_never_smaller_at_either_limit() {
+        // The actual read_multi strips the PDF page comment before the
+        // same compact serializer counts each text block. A LF costs two
+        // JSON bytes; the scope never changes a body larger than two
+        // unescaped ASCII spaces or an empty body.
+        for old_spaces in 0..=2 {
+            let old_page = json!({"type":"text","text":" ".repeat(old_spaces)});
+            let new_page = json!({"type":"text","text":"\n"});
+            let growth = 2 - old_spaces;
+            assert_eq!(
+                serde_json::to_vec(&new_page).unwrap().len(),
+                serde_json::to_vec(&old_page).unwrap().len() + growth
+            );
+            for target in [799_999usize, 800_000, 800_001] {
+                let header =
+                    json!({"type":"text","text":"\n--- /synthetic/blank.pdf contents: ---\n"});
+                let empty_pad = json!({"type":"text","text":""});
+                let fixed = serde_json::to_vec(&[header.clone(), old_page.clone(), empty_pad])
+                    .unwrap()
+                    .len();
+                let pad = json!({"type":"text","text":"x".repeat(target - fixed)});
+                for (page, delta) in [(&old_page, 0), (&new_page, growth)] {
+                    let mut size = JsonArraySize::new();
+                    for v in [&header, page, &pad] {
+                        size.append(v).unwrap();
+                    }
+                    assert_eq!(size.bytes, target + delta);
+                    assert_eq!(size.check(800_000).is_ok(), target + delta <= 800_000);
+                }
+            }
+            // The per-file items fit the initial 800k gate. Only after
+            // inserting the exact summary may the 850k gate reject.
+            for target in [849_999usize, 850_000, 850_001] {
+                let pad = json!({"type":"text","text":"x".repeat(700_000)});
+                let empty_summary = json!({"type":"text","text":""});
+                let fixed = serde_json::to_vec(&[old_page.clone(), pad.clone(), empty_summary])
+                    .unwrap()
+                    .len();
+                let summary = json!({"type":"text","text":"s".repeat(target - fixed)});
+                for (page, delta) in [(&old_page, 0), (&new_page, growth)] {
+                    let mut size = JsonArraySize::new();
+                    size.append(page).unwrap();
+                    size.append(&pad).unwrap();
+                    assert!(size.check(800_000).is_ok());
+                    size.append(&summary).unwrap();
+                    assert_eq!(size.bytes, target + delta);
+                    assert_eq!(size.check(850_000).is_ok(), target + delta <= 850_000);
+                }
+            }
+        }
+        // Explicitly keep the prior three-space (and longer) controls
+        // ineligible, since their old serialized body would shrink.
+        assert!(
+            serde_json::to_vec(&json!({"type":"text","text":"   "}))
+                .unwrap()
+                .len()
+                > serde_json::to_vec(&json!({"type":"text","text":"\n"}))
+                    .unwrap()
+                    .len()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_absolute_path_keeps_existing_capability_boundary() {
