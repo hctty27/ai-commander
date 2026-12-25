@@ -1171,6 +1171,66 @@ fn collect_line_matches<'a>(
     Ok(matches)
 }
 
+// Strictly anchored nonempty matches span a complete LF-delimited line.
+// Count only the skipped prefixes, avoiding the full line index when no
+// context or zero-width fallback is needed. The dense cutoff is unchanged.
+fn anchored_prefix_matches<'a>(
+    text: &'a str,
+    regex: &Regex,
+    whole: &Regex,
+    remaining: usize,
+    check_stop: impl Fn() -> Option<&'static str>,
+) -> std::result::Result<Vec<(usize, &'a str)>, &'static str> {
+    debug_assert!(remaining > 0);
+    let bytes = text.as_bytes();
+    let mut matches = Vec::new();
+    let mut offset = 0;
+    let mut first = 0;
+    while offset < text.len() {
+        if let Some(o) = check_stop() {
+            return Err(o);
+        }
+        let found = whole.find_at(text, offset);
+        if let Some(o) = check_stop() {
+            return Err(o);
+        }
+        let Some(m) = found else {
+            return Ok(matches);
+        };
+        debug_assert!(!m.as_str().is_empty());
+        let n = first
+            + bytes[offset..m.start()]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+        matches.push((n, m.as_str()));
+        if matches.len() >= remaining {
+            return Ok(matches);
+        }
+        first = n + 1;
+        offset = m.end();
+        if offset < text.len() {
+            debug_assert_eq!(bytes[offset], b'\n');
+            offset += 1;
+        }
+        if matches.len() == 16 && first <= matches.len() * 8 {
+            break;
+        }
+    }
+    for (i, line) in text[offset..].split_inclusive('\n').enumerate() {
+        if let Some(o) = check_stop() {
+            return Err(o);
+        }
+        if let Some(m) = regex.find(line.strip_suffix('\n').unwrap_or(line)) {
+            matches.push((first + i, m.as_str()));
+            if matches.len() >= remaining {
+                break;
+            }
+        }
+    }
+    Ok(matches)
+}
+
 fn scan(
     dir: &Dir,
     base: &Path,
@@ -1336,13 +1396,35 @@ fn scan(
         if no_literal_match {
             continue;
         }
+        let regex = q.regex.as_ref().unwrap();
+        let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
+        if let Some(whole) = q
+            .anchored_whole
+            .as_ref()
+            .filter(|_| q.context == 0 && remaining > 0)
+        {
+            let matches = match anchored_prefix_matches(text, regex, whole, remaining, || stop(s)) {
+                Ok(matches) => matches,
+                Err(o) => return Ok((o, None)),
+            };
+            for (n, found) in matches {
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                if !push(s, format!("📄 {file}:{} - {}", n + 1, shown(found)), true) {
+                    return Ok(("partial", Some("internal result size limit reached".into())));
+                }
+            }
+            if capped(s) {
+                return Ok(max_outcome(s));
+            }
+            continue;
+        }
         // ripgrep's default line terminator is LF, not CRLF. Keep
         // borrowed raw lines for zero-width snippet fallback and strip
         // only their LF in per-line matching. The literal fast path
         // still sees exactly the same line start addresses.
         let lines = text.split_inclusive('\n').collect::<Vec<_>>();
-        let regex = q.regex.as_ref().unwrap();
-        let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
         let matches =
             match collect_line_matches(text, &lines, regex, q.whole_line_regex(), remaining, s) {
                 Ok(matches) => matches,
@@ -1900,6 +1982,10 @@ mod tests {
         }
         texts.extend([
             "needle\r\n".repeat(300),
+            format!("{}{}", "\n".repeat(112), "needle\r\n".repeat(300)),
+            format!("{}{}", "\n".repeat(113), "needle\r\n".repeat(300)),
+            "needle\n".to_string(),
+            "needle".to_string(),
             (0..1500)
                 .map(|i| {
                     if i % 317 == 0 {
@@ -1969,6 +2055,18 @@ mod tests {
                                 .unwrap(),
                             );
                             assert_eq!(actual, expected);
+                            let actual = spans(
+                                text,
+                                anchored_prefix_matches(
+                                    text,
+                                    original,
+                                    whole,
+                                    limit,
+                                    || stop(&s),
+                                )
+                                .unwrap(),
+                            );
+                            assert_eq!(actual, expected);
                         }
                     }
                 }
@@ -2012,6 +2110,98 @@ mod tests {
             Err("stopped")
         );
     }
+    #[test]
+    fn anchored_prefix_cancels_between_sparse_matches() {
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        let text = format!("needle\n{}needle\n", "你好\r\n".repeat(25000));
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        let checks = std::cell::Cell::new(0);
+        let result = anchored_prefix_matches(
+            &text,
+            q.regex.as_ref().unwrap(),
+            q.anchored_whole.as_ref().unwrap(),
+            100,
+            || {
+                let count = checks.get() + 1;
+                checks.set(count);
+                // First match has been collected, second whole-file find
+                // has returned, but no rows may be committed after cancel.
+                if count == 4 {
+                    s.cancel.store(true, Ordering::Release);
+                }
+                stop(&s)
+            },
+        );
+        assert_eq!(result, Err("stopped"));
+        assert_eq!(checks.get(), 4);
+        s.cancel.store(false, Ordering::Release);
+        s.time_ms = 0;
+        assert_eq!(
+            anchored_prefix_matches(
+                &text,
+                q.regex.as_ref().unwrap(),
+                q.anchored_whole.as_ref().unwrap(),
+                100,
+                || stop(&s),
+            ),
+            Err("timed_out")
+        );
+    }
+
+    #[test]
+    fn anchored_prefix_scan_preserves_result_caps() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-anchored-caps-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("dense.txt"), "needle\n".repeat(MAX_MATCHES + 1)).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let args = json!({"contextLines":0,"ignoreCase":false,"filePattern":"*.txt"});
+        let mut old = Query::parse(&args, "^needle$", "content").unwrap();
+        old.anchored_whole = None;
+        let q = Query::parse(&args, "^needle$", "content").unwrap();
+        for (max, requested, pre_matches, pre_bytes, expected) in [
+            (17, 17, 0, 0, ("max_results", None)),
+            (17, 17, 7, 0, ("max_results", None)),
+            (
+                MAX_MATCHES,
+                0,
+                0,
+                0,
+                ("partial", Some("internal match limit reached".into())),
+            ),
+            (
+                17,
+                17,
+                0,
+                MAX_RESULT_BYTES - 1,
+                ("partial", Some("internal result size limit reached".into())),
+            ),
+        ] {
+            let run = |query: &Query| {
+                let mut s = session(Duration::ZERO);
+                s.time_ms = 5000;
+                s.max = max;
+                s.requested_max = requested;
+                {
+                    let mut v = s.state.lock().unwrap();
+                    v.rows = vec!["previous fixture match".to_string(); pre_matches];
+                    v.matches = pre_matches;
+                    v.bytes = pre_bytes + v.rows.iter().map(String::len).sum::<usize>();
+                }
+                let outcome = scan(&dir, &root.0, Path::new("."), &s, query).unwrap();
+                let v = s.state.into_inner().unwrap();
+                (outcome, v.rows, v.bytes, v.matches)
+            };
+            let a = run(&old);
+            let b = run(&q);
+            assert_eq!(a.0, expected);
+            assert_eq!(a.3, if pre_bytes == 0 { max } else { 0 });
+            assert_eq!(a, b);
+        }
+    }
+
     #[test]
     fn anchored_literal_scan_preserves_full_context_termination_and_decoding() {
         let root = SyntheticRoot(

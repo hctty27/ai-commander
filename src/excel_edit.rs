@@ -17,7 +17,7 @@ mod hyperlinks;
 mod text_escapes;
 pub(crate) use dates::date_iso;
 use dates::{DateScan, DateValues};
-pub(crate) use text_escapes::{escaped_strings, has_escape};
+pub(crate) use text_escapes::TextCorrection;
 
 const MAX_CELLS: usize = 10000;
 
@@ -1112,10 +1112,33 @@ pub(crate) struct DateSource<'a> {
     xml: String,
     numeric: Vec<NumericCell>,
     formulas: Vec<FormulaHint>,
+    has_inline: bool,
 }
 
-impl DateSource<'_> {
-    pub(crate) fn values(mut self) -> Result<(DateValues, HashSet<Position>)> {
+// Retain the one validated, bounded worksheet and archive already opened by
+// layout. Exceptional text corrections inspect this same XML, never reopen bytes.
+pub(crate) struct TextSource<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    xml: String,
+    has_inline: bool,
+}
+
+impl TextSource<'_> {
+    pub(crate) fn needs_correction(&self, text: &str) -> bool {
+        text_escapes::needs_text_correction(text, self.has_inline)
+    }
+
+    pub(crate) fn corrections(
+        &mut self,
+        selected: &BTreeMap<Position, &str>,
+    ) -> BTreeMap<Position, TextCorrection> {
+        let result = text_escapes::inspect(&mut self.archive, &self.xml, selected);
+        result.unwrap_or_default()
+    }
+}
+
+impl<'a> DateSource<'a> {
+    pub(crate) fn values(mut self) -> Result<(DateValues, HashSet<Position>, TextSource<'a>)> {
         let formulas = formula_positions(&self.xml, self.formulas)?;
         let mut scan = DateScan::new(&mut self.archive, &self.names)?;
         if scan.has_styles() {
@@ -1123,7 +1146,15 @@ impl DateSource<'_> {
                 scan.capture(c.pos, c.style.as_deref(), &self.xml[c.span])?;
             }
         }
-        Ok((scan.into_values(), formulas))
+        Ok((
+            scan.into_values(),
+            formulas,
+            TextSource {
+                archive: self.archive,
+                xml: self.xml,
+                has_inline: self.has_inline,
+            },
+        ))
     }
 }
 
@@ -1164,6 +1195,7 @@ fn layout_inner<'a>(
                 xml: String::new(),
                 numeric: Vec::new(),
                 formulas: Vec::new(),
+                has_inline: false,
             }),
         ));
     };
@@ -1180,6 +1212,7 @@ fn layout_inner<'a>(
     let mut seen = HashSet::new();
     let mut numeric = Vec::new();
     let mut formulas = Vec::new();
+    let mut has_inline = false;
     for row in slices(body_inner(data[0])?, None)? {
         let a = attributes(row, "row")?;
         let r: u32 = attr(&a, "r").context("row reference required")?.parse()?;
@@ -1193,6 +1226,12 @@ fn layout_inner<'a>(
             );
             max = (max.0.max(p.0), max.1.max(p.1));
             let mut has_value = false;
+            let kind = if index_for_read {
+                attr(&attrs, "t")
+            } else {
+                None
+            };
+            has_inline |= kind == Some("inlineStr");
             for child in slices(body_inner(c)?, None)? {
                 let tag = child
                     .trim_start_matches('<')
@@ -1210,7 +1249,7 @@ fn layout_inner<'a>(
                     });
                 }
             }
-            if index_for_read && matches!(attr(&attrs, "t"), None | Some("n")) {
+            if index_for_read && matches!(kind, None | Some("n")) {
                 // attributes() already decoded the style. Move it rather than
                 // reparsing or cloning it; preserve even malformed raw hints
                 // for exactly the same later date validation.
@@ -1257,6 +1296,7 @@ fn layout_inner<'a>(
             xml,
             numeric,
             formulas,
+            has_inline,
         }),
     ))
 }

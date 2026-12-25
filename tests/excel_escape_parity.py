@@ -114,7 +114,7 @@ def extract(r):
     return json.loads(r["content"][0]["text"].rsplit("\n\n",1)[1])
 def main():
     global lab,base
-    mode=sys.argv[1];assert mode in ("baseline","candidate")
+    mode=sys.argv[1];assert mode in ("baseline","baseline22","candidate")
     source=pathlib.Path(sys.argv[2]);original=json.loads(pathlib.Path(sys.argv[3]).read_text())
     with tempfile.TemporaryDirectory(prefix="aic-excel-escape-") as td:
         lab=pathlib.Path(td);root=lab/"allowed";root.mkdir();p=root/"escapes.xlsx";shutil.copyfile(source,p)
@@ -135,11 +135,13 @@ def main():
             for i,(a,b) in enumerate(zip(original,actual)):
                 print(chr(ord("A")+i)+"1",json.dumps(a,ensure_ascii=True),json.dumps(b,ensure_ascii=True),"MATCH" if a==b else "DIFF",flush=True)
             known_escape_diffs={0,1,6,7,13}
-            # S1 is an independent empty-inline discrepancy; this correction
-            # deliberately leaves it untouched and does not claim full parity.
             differences={i for i,(a,b) in enumerate(zip(original,actual)) if a!=b}
-            check("exact known differences",differences==({18}|known_escape_diffs if mode=="baseline" else {18}))
-            check("empty inline S1 intentionally unchanged",original[18] is None and actual[18]=="")
+            expected_diffs=({18}|known_escape_diffs if mode=="baseline" else {18} if mode=="baseline22" else set())
+            check("exact frozen differences for selected version",differences==expected_diffs)
+            expected_s1=None if mode=="candidate" else ""
+            check("simple inline empty matches selected version",original[18] is None and actual[18]==expected_s1)
+            check("independent simple inline empty page",extract(invoke("read_file",path=p.name,range="Escapes!S1:S1"))==[[expected_s1]])
+            check("independent shared empty page stays literal empty",extract(invoke("read_file",path=p.name,range="Escapes!K1:K1"))==[[""]])
             check("normal marker-free page",extract(invoke("read_file",path=p.name,range="Escapes!J1:K1"))==[[" ordinary spaced ",""]])
             check("simple inline and split rich tokens remain literal",actual[2:6]==original[2:6])
             check("plain t=str and formula cache remain literal",actual[11:13]==original[11:13])

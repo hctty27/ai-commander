@@ -1,11 +1,16 @@
 // Read-only decoding of the exact ExcelJS text-run escape convention.
 // No path access, writes, formula evaluation or mutation. All inspection uses
 // the same immutable workbook bytes already authorized and read by the caller.
-use super::{Position, attr, attributes, cell, worksheet_path};
-use crate::docx_edit::{archive_parts, body_inner, read_xml, slices, validate_xml};
+use super::{Position, attr, attributes, cell};
+use crate::docx_edit::{body_inner, read_xml, slices, validate_xml};
 use anyhow::{Result, ensure};
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 use zip::ZipArchive;
+
+pub(crate) enum TextCorrection {
+    Text(Arc<str>),
+    Null,
+}
 
 fn code(token: &[u8]) -> Option<u16> {
     if token.len() < 7 || !token.starts_with(b"_x") || token[6] != b'_' {
@@ -23,6 +28,14 @@ fn code(token: &[u8]) -> Option<u16> {
 
 pub(crate) fn has_escape(text: &str) -> bool {
     text.contains("_x") && text.as_bytes().windows(7).any(|w| code(w).is_some())
+}
+
+pub(super) fn needs_text_correction(text: &str, has_inline: bool) -> bool {
+    if text.is_empty() {
+        has_inline
+    } else {
+        text.contains('\r') || has_escape(text)
+    }
 }
 
 // Only the verified ordinary scalar subset is admitted. Do not reinterpret
@@ -114,11 +127,11 @@ fn decoded_runs(parts: &[&str], calamine: &str) -> Option<String> {
     for part in parts {
         let plain = quick_xml::escape::unescape(part).ok()?;
         raw.push_str(&plain);
-        qualified |= has_escape(&plain);
+        qualified |= has_escape(&plain) || part.contains('\r');
         // The original SAX XML parser normalizes literal CRLF/CR to LF
         // *before* entity expansion. Preserve raw Calamine equality above.
         // Numeric &#13; and &#xD; references are not literal line endings.
-        // Apply this normalization only to qualified escape-bearing cells.
+        // Qualify literal line endings independently of the escape marker.
         if part.contains('\r') {
             let normalized = part.replace("\r\n", "\n").replace('\r', "\n");
             let normalized = quick_xml::escape::unescape(&normalized).ok()?;
@@ -128,6 +141,46 @@ fn decoded_runs(parts: &[&str], calamine: &str) -> Option<String> {
         }
     }
     (qualified && raw == calamine && decoded != raw).then_some(decoded)
+}
+
+// ExcelJS reads a sole inline <t> directly, not via TextXform. Correct
+// only a source-proven empty simple inline cell or literal line ending;
+// shared/rich empty values and formula caches are not interchangeable.
+fn inline_value(xml: &str, calamine: &str) -> Result<Option<TextCorrection>> {
+    let content = body_inner(xml)?;
+    let children = slices(content, None)?;
+    if children.len() == 1 && tag(children[0]) == "t" {
+        let child = children[0];
+        let start = child.as_ptr() as usize - content.as_ptr() as usize;
+        let xml_space = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+        let before = &content[..start];
+        let after = &content[start + child.len()..];
+        let whitespace_only = |s: &str| s.trim_matches(xml_space).is_empty();
+        if !whitespace_only(before) || !whitespace_only(after) {
+            return Ok(None);
+        }
+        let Some(body) = text_body(child)? else {
+            return Ok(None);
+        };
+        let raw = quick_xml::escape::unescape(body)?;
+        if raw != calamine {
+            return Ok(None);
+        }
+        if body.is_empty() {
+            return Ok(Some(TextCorrection::Null));
+        }
+        if body.contains('\r') {
+            let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+            let normalized = quick_xml::escape::unescape(&normalized)?;
+            if normalized != raw {
+                return Ok(Some(TextCorrection::Text(Arc::from(normalized.as_ref()))));
+            }
+        }
+        return Ok(None);
+    }
+    Ok(runs(xml, false)?
+        .and_then(|parts| decoded_runs(&parts, calamine))
+        .map(|decoded| TextCorrection::Text(Arc::from(decoded))))
 }
 
 fn shared_values(
@@ -173,76 +226,63 @@ fn shared_values(
     Ok(out)
 }
 
-fn inspect(
-    bytes: &[u8],
-    sheet: &str,
+pub(super) fn inspect(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    xml: &str,
     selected: &BTreeMap<Position, &str>,
-) -> Result<BTreeMap<Position, Arc<str>>> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    archive_parts(&mut archive)?;
-    let Some(path) = worksheet_path(&mut archive, sheet)? else {
-        return Ok(BTreeMap::new());
-    };
-    let xml = read_xml(&mut archive, &path)?;
-    ensure!(
-        validate_xml(&xml)? == b"worksheet",
-        "unsupported worksheet root"
-    );
-    let data = slices(&xml, Some(b"sheetData"))?;
+) -> Result<BTreeMap<Position, TextCorrection>> {
+    let data = slices(xml, Some(b"sheetData"))?;
     ensure!(data.len() == 1, "ambiguous sheetData");
     let mut out = BTreeMap::new();
     let mut indexes = BTreeMap::<usize, Vec<Position>>::new();
-    for row in slices(body_inner(data[0])?, None)? {
+    let mut remaining = selected.len();
+    // The existing layout already validated the XML, coordinates, extent and
+    // unique cells. Revisit only selected exceptional cells in that same XML.
+    'rows: for row in slices(body_inner(data[0])?, None)? {
         for fragment in slices(body_inner(row)?, None)? {
             let a = attributes(fragment, "c")?;
             let pos = cell(attr(&a, "r").unwrap_or(""))?;
-            let Some(raw) = selected.get(&pos) else {
-                continue;
-            };
-            // The normal renderer already excludes formula-derived strings;
-            // independently confirm there is no formula here.
-            let parts = slices(body_inner(fragment)?, None)?;
-            if parts.len() != 1 {
-                continue;
-            }
-            match attr(&a, "t") {
-                Some("s") if tag(parts[0]) == "v" => {
-                    let idx = body_inner(parts[0])?;
-                    if !idx.is_empty()
-                        && idx.bytes().all(|b| b.is_ascii_digit())
-                        && let Ok(i) = idx.parse::<usize>()
-                    {
-                        indexes.entry(i).or_default().push(pos);
+            if let Some(raw) = selected.get(&pos) {
+                remaining -= 1;
+                let parts = slices(body_inner(fragment)?, None)?;
+                if parts.len() == 1 {
+                    // No formula or additional child may participate.
+                    match attr(&a, "t") {
+                        Some("s") if !raw.is_empty() && tag(parts[0]) == "v" => {
+                            let idx = body_inner(parts[0])?;
+                            if !idx.is_empty()
+                                && idx.bytes().all(|b| b.is_ascii_digit())
+                                && let Ok(i) = idx.parse::<usize>()
+                            {
+                                indexes.entry(i).or_default().push(pos);
+                            }
+                        }
+                        Some("inlineStr") if tag(parts[0]) == "is" => {
+                            if let Some(value) = inline_value(parts[0], raw)? {
+                                out.insert(pos, value);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Some("inlineStr") if tag(parts[0]) == "is" => {
-                    if let Some(parts) = runs(parts[0], false)?
-                        && let Some(decoded) = decoded_runs(&parts, raw)
-                    {
-                        out.insert(pos, Arc::<str>::from(decoded));
-                    }
+                if remaining == 0 {
+                    break 'rows;
                 }
-                _ => {}
             }
         }
     }
     if !indexes.is_empty() {
-        // Oversized, unavailable, malformed or unsupported shared-string
-        // parts retain prior display output; inline results remain independent.
-        out.extend(shared_values(&mut archive, selected, &indexes).unwrap_or_default());
+        // Empty shared strings are not null; do not read a shared part for
+        // them. Oversized, unavailable, malformed or unsupported shared parts
+        // retain prior display output; inline results remain independent.
+        out.extend(
+            shared_values(archive, selected, &indexes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(pos, value)| (pos, TextCorrection::Text(value))),
+        );
     }
     Ok(out)
-}
-
-pub(crate) fn escaped_strings(
-    bytes: &[u8],
-    sheet: &str,
-    selected: &BTreeMap<Position, &str>,
-) -> BTreeMap<Position, Arc<str>> {
-    if selected.is_empty() {
-        return BTreeMap::new();
-    }
-    inspect(bytes, sheet, selected).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -300,7 +340,43 @@ mod tests {
             decoded_runs(&["A\rB", "_x000D_C"], "A\rB_x000D_C").as_deref(),
             Some("A\nB\rC")
         );
-        assert_eq!(decoded_runs(&["A\r_x00", "0D_B"], "A\r_x000D_B"), None);
-        assert_eq!(decoded_runs(&["A\rB"], "A\rB"), None);
+        assert_eq!(
+            decoded_runs(&["A\r_x00", "0D_B"], "A\r_x000D_B").as_deref(),
+            Some("A\n_x000D_B")
+        );
+        assert_eq!(decoded_runs(&["A\rB"], "A\rB").as_deref(), Some("A\nB"));
+        assert_eq!(decoded_runs(&["A&#13;B"], "A\rB"), None);
+    }
+
+    #[test]
+    fn inline_literal_newlines_and_empty_are_source_proven() {
+        assert!(matches!(
+            inline_value("<is><t/></is>", "").unwrap(),
+            Some(TextCorrection::Null)
+        ));
+        assert!(matches!(
+            inline_value("<is><t></t></is>", "").unwrap(),
+            Some(TextCorrection::Null)
+        ));
+        assert!(matches!(
+            inline_value("<is><t>A\r\nB_x000D_C</t></is>", "A\r\nB_x000D_C").unwrap(),
+            Some(TextCorrection::Text(value)) if value.as_ref() == "A\nB_x000D_C"
+        ));
+        for (xml, raw) in [
+            ("<is><t>A&#13;B</t></is>", "A\rB"),
+            ("<is><t>A_x000D_B</t></is>", "A_x000D_B"),
+            ("<is><t/></is>", "different"),
+            ("<is><r><t/></r></is>", ""),
+            ("<is><t><!--comment--></t></is>", ""),
+            ("<is><t>&amp;</t></is>", ""),
+            ("<is>unexpected<t/></is>", ""),
+            ("<is><t/><!--comment--></is>", ""),
+        ] {
+            assert!(inline_value(xml, raw).unwrap().is_none(), "{xml}");
+        }
+        assert!(!needs_text_correction("ordinary text", true));
+        assert!(!needs_text_correction("", false));
+        assert!(needs_text_correction("", true));
+        assert!(needs_text_correction("a\rb", false));
     }
 }
