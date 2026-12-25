@@ -1,0 +1,275 @@
+name: Focused exact26 ordinary internal symlink type candidate
+on:
+  push:
+    branches:
+      - 'test/internal-symlink-type-candidate-20261225-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: internal-symlink-type-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage25, reviewed candidate and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 97f47561090899ac3650ebb28f0bacaa1150decf
+          test "$(git rev-parse HEAD^^)" = 9659019bbf383ef790677f6ed8a7f093a776ad23
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = 07b597a5f2c030b6b690455cf614bf87ef228325
+          test "$(git show -s --format=%T HEAD^^)" = d1a104077c592a101a45ff27314ec1fb904ca171
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/file_view.rs src/tools.rs tests/internal_symlink_type_parity.py)"
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = 6ad44bdca3a24f0d414ab4e88299411f13d0a08e
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 15a064c812aba4c591af42e4e71a3fcf3e532547
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/internal-symlink-type-candidate.yml
+          test "$(git rev-parse 'HEAD^:tests/internal_symlink_type_parity.py')" = e10039bf4297434d8aa41cb3791c48fdc2da0783
+          test "$(git rev-parse 'HEAD:tests/internal_symlink_type_parity.py')" = e10039bf4297434d8aa41cb3791c48fdc2da0783
+          git rev-parse HEAD HEAD^ HEAD^^
+          python3 -m py_compile tests/internal_symlink_type_parity.py
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream using its unchanged exact lock
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/utils/files/factory.ts')" = 7facab073afa3868c654144914743ac13ad58d29
+          test "$(git rev-parse 'HEAD:src/utils/files/image.ts')" = 03b801da604b66dbe64ea9c026c9f182aa17fbe7
+          test "$(git rev-parse 'HEAD:src/utils/files/text.ts')" = 479447e855968e97afa83b21aa16b67bb2e3567b
+          test "$(git rev-parse 'HEAD:src/utils/files/binary.ts')" = 245bb01f4cb00491cbd22b60dc96c487869d4f36
+          test "$(git rev-parse 'HEAD:src/ui/file-preview/shared/preview-file-types.ts')" = bff829eff18be956cfb9bf0cefd1a178101e7f61
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip musl-tools
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js
+      - name: Retrieve only exact stage25 verified artifacts from run 51756946074
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage25-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51756946074/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17837109140: ("agent-linux-x86_64-musl-preview", "sha256:1289ee9e035f36d6fb0eb036135452b5ec0647c918a30bff8f278faf3f03ecf2"),
+              17837447682: ("server-linux-x86_64-musl-preview", "sha256:58a57ca6e254385c1a5e2fa5644c8d8807d012837c109c4073a0e1b816e627f1"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51756946074
+              assert entry["workflow_run"]["head_sha"] == "9659019bbf383ef790677f6ed8a7f093a776ad23"
+          print("PASS exact25 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17837109140 17837447682; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' 1289ee9e035f36d6fb0eb036135452b5ec0647c918a30bff8f278faf3f03ecf2 17837109140.zip 58a57ca6e254385c1a5e2fa5644c8d8807d012837c109c4073a0e1b816e627f1 17837447682.zip | sha256sum -c -
+          unzip -p 17837109140.zip agent > agent
+          unzip -p 17837109140.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17837447682.zip server > server
+          unzip -p 17837447682.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Install pinned Rust and matching static target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Format check and a single like-for-like static candidate build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          git diff --exit-code -- Cargo.lock Cargo.toml src tests
+          cd target/x86_64-unknown-linux-musl/release
+          file agent server
+          ! readelf -l agent | grep -q INTERP
+          ! readelf -l server | grep -q INTERP
+          sha256sum agent server
+      - name: Actual original and exact26 ordinary relative-leaf symlink differential
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/symlink-profile" "$RUNNER_TEMP/symlink-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/internal_symlink_type_parity.py" candidate "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/symlink-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/symlink-evidence"
+      - name: Same-run nonalias timing controls (descriptive, no speed threshold)
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/symlink-profile/benchmark.py" <<'PY'
+          import json, pathlib, statistics, sys, time
+          checkout, baseline, candidate, output = map(pathlib.Path, sys.argv[1:])
+          harness = checkout / "tests/internal_symlink_type_parity.py"
+          # Read only the exact verified harness definitions; do not run or
+          # change its test body. The separate benchmark starts only native
+          # loopback peers and uses two ordinary files without aliases.
+          body = harness.read_text()
+          marker = 'with tempfile.TemporaryDirectory(prefix="aic-internal-symlink-type-") as td:'
+          assert body.count(marker) == 1
+          sys.argv = [str(harness), "candidate", str(checkout / "frozen-upstream")]
+          ns = {"__file__": str(harness), "__name__": "aic_benchmark_helpers"}
+          exec(compile(body.split(marker)[0], str(harness), "exec"), ns)
+          env = dict(ns["os"].environ, DESKTOP_COMMANDER_DISABLE_TELEMETRY="1",
+                     HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+                     ALL_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost")
+          init = {"protocolVersion": "2025-11-25", "capabilities": {},
+                  "clientInfo": {"name": "desktop-commander-client", "version": "1"}}
+          samples = {n: {} for n in ("baseline", "candidate")}
+          for name, bin_dir in (("baseline", baseline), ("candidate", candidate),
+                                ("candidate", candidate), ("baseline", baseline)):
+              with ns["tempfile"].TemporaryDirectory(prefix="aic-nonalias-bench-") as d:
+                  lab = pathlib.Path(d)
+                  root = lab / "allowed"
+                  root.mkdir()
+                  picture, message = root / "snapshot.png", root / "message.txt"
+                  for path, payload in ((picture, ns["IMAGE_BYTES"]), (message, ns["TEXT_BYTES"])):
+                      path.write_bytes(payload)
+                      path.chmod(0o640)
+                  ns.update(lab=lab, procs=[], logs=[], seq=0, session=None,
+                            protocol="2025-11-25")
+                  # req() captures the same private synthetic owner as default;
+                  # keep the helper token unchanged across isolated test peers.
+                  try:
+                      server_log = ns["bounded_logs"](bin_dir / "server", ["127.0.0.1:0", lab / "relay.db"],
+                          "isolated preview", dict(env, AIC_TEST_OWNER_TOKEN=ns["owner"]))
+                      ns["base"] = "http://" + ns["re"].search(r"127\.0\.0\.1:\d+", server_log).group(0)
+                      agent_log = ns["bounded_logs"](bin_dir / "agent",
+                          [ns["base"], root, "internal-symlink-readonly", "--state-dir", lab / "agent-state"],
+                          "Pairing code:", env)
+                      code = ns["re"].search(r"Pairing code: ([A-Z0-9]+)", agent_log).group(1)
+                      assert ns["req"]("/device/approve", {"user_code": code})[0] == 200
+                      deadline = time.monotonic() + 30
+                      while time.monotonic() < deadline:
+                          device = next((d["id"] for d in ns["req"]("/devices")[1]
+                                        if d["device_name"] == "internal-symlink-readonly" and d["status"] == "online"), None)
+                          if device:
+                              break
+                          time.sleep(.05)
+                      assert device
+                      ns["device"] = device
+                      ns["rpc"]("initialize", init)
+                      ns["req"]("/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, mcp=True)
+                      ops = [
+                          ("png-read", "read_file", {"path": str(picture)}, ns["image_read"](picture), False),
+                          ("text-read", "read_file", {"path": str(message)}, [ns["tblock"](ns["TEXT_PAGE"])], False),
+                          ("png-info", "get_file_info", {"path": str(picture)}, ns["expected_info"]("image", ns["IMAGE_BYTES"]), True),
+                          ("text-info", "get_file_info", {"path": str(message)}, ns["expected_info"]("text", ns["TEXT_BYTES"]), True),
+                          ("mixed-direct-batch", "read_multiple_files", {"paths": [str(picture), str(message)]},
+                                  ns["batch_expected"]([(picture, "image"), (message, "text")]), False),
+                      ]
+                      # Warm up two complete rounds, then ten observations per
+                      # operation. ABBA process order balances cold/run-order effects.
+                      for turn in range(12):
+                          for label, tool, args, expected, info in ops:
+                              t0 = time.perf_counter_ns()
+                              result = ns["invoke"](tool, args)
+                              elapsed = (time.perf_counter_ns() - t0) / 1e6
+                              assert not ns["error"](result), (name, label)
+                              actual = ns["ordinary_info"](result) if info else result["content"]
+                              assert actual == expected, (name, label, actual)
+                              if turn >= 2:
+                                  samples[name].setdefault(label, []).append(elapsed)
+                  finally:
+                      for process in reversed(ns["procs"]):
+                          if process.poll() is None:
+                              process.terminate()
+                              try:
+                                  process.wait(timeout=5)
+                              except ns["subprocess"].TimeoutExpired:
+                                  process.kill()
+                                  process.wait()
+                      for stream in ns["logs"]:
+                          stream.close()
+          summary = {}
+          for name, series in samples.items():
+              summary[name] = {}
+              for label, values in series.items():
+                  assert len(values) == 20
+                  ordered = sorted(values)
+                  summary[name][label] = {"n": len(values), "p50_ms": statistics.median(values),
+                                          "p95_ms": ordered[18]}
+          result = {"scope": "loopback MCP end-to-end, tiny direct files, warm calls; static musl release",
+                    "order": ["baseline", "candidate", "candidate", "baseline"],
+                    "summary": summary, "samples_ms": samples}
+          output.write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps(summary, indent=2), flush=True)
+          PY
+          python3 -m py_compile "$RUNNER_TEMP/symlink-profile/benchmark.py"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+              "$4" "$3/benchmark.py" "$5" "$6" "$7" "$8"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/symlink-profile" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/aic-stage25-mcp" "$PWD/target/x86_64-unknown-linux-musl/release" "$RUNNER_TEMP/symlink-evidence/nonalias-timing.json"
+      - name: Preserve actual synthetic responses if generated
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: internal-symlink-type-candidate-evidence
+          path: ${{ runner.temp }}/symlink-evidence/
+          if-no-files-found: warn
+          retention-days: 1
