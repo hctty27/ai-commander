@@ -518,14 +518,44 @@ async fn main() -> Result<()> {
         )
         .await?;
     check(
-        "legacy front matter title selected page and ignored path",
-        selected["content"][0]["text"]
-            .as_str()
-            .is_some_and(|t| t.contains("Legacy front") && t.contains("(1 pages)"))
+        "legacy front matter public summary, selected page and ignored path",
+        selected["content"][0]["text"] == "PDF file: legacy-front.pdf (1 pages) \n"
             && selected["content"][1]["text"]
                 .as_str()
                 .is_some_and(|t| t.contains("Selected page") && !t.contains("First page"))
             && !allowed.join("ignored.pdf").exists(),
+    )?;
+    // The frozen public PDF read omits title/author. Preserve the earlier
+    // embedded-title assertion against the actual bounded agent worker.
+    let front_bytes = fs::read(allowed.join("legacy-front.pdf"))?;
+    let metadata_request = json!({
+        "op": "Metadata",
+        "pdf": STANDARD.encode(front_bytes)
+    });
+    let mut metadata_worker = Command::new(&installed_bin)
+        .arg("--internal-pdf-worker")
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    metadata_worker
+        .stdin
+        .take()
+        .context("legacy PDF metadata worker stdin")?
+        .write_all(&serde_json::to_vec(&metadata_request)?)?;
+    let metadata_output = metadata_worker.wait_with_output()?;
+    ensure!(
+        metadata_output.status.success(),
+        "legacy PDF metadata worker failed"
+    );
+    let embedded: Value = serde_json::from_slice(&metadata_output.stdout)?;
+    check(
+        "legacy front matter title retained in actual bounded worker",
+        embedded["status"] == "Ok"
+            && embedded["result"]["isPdf"] == true
+            && embedded["result"]["totalPages"] == 1
+            && embedded["result"]["title"] == "Legacy front",
     )?;
     let chinese=h.call("write_pdf",json!({"deviceId":device,"path":"legacy-cjk.pdf","content":"# 中文标题\n\n你好 Rust，繁體字。**重点内容**。\n\n别名：㶷𤈎，不不。"})).await?;
     if std::path::Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").exists() {
