@@ -187,8 +187,9 @@ exit 0
     [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
     $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
+    # The standard wrapper appends its evidence with Add-Content. Do not
+    # open that same report from the parent until its sole writer has exited.
     while (-not $standard.WaitForExit(3000)) {
-        Show-Report
         if ([DateTime]::UtcNow -ge $deadline) { throw 'standard-user installer test timed out' }
     }
     Show-Report
@@ -196,7 +197,6 @@ exit 0
 } catch {
     $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'
     Write-Output ("FAIL primary: " + $primaryFailure)
-    Show-Report
 } finally {
     if ($sid) {
         $ownedIds = [Collections.Generic.List[int]]::new()
@@ -211,6 +211,9 @@ exit 0
             try { Wait-Process -Id $ownedPid -Timeout 10 -ErrorAction SilentlyContinue } catch {}
         }
         if ($standard -and -not $standard.HasExited -and -not $standard.WaitForExit(10000)) { $cleanupFailures.Add('standard wrapper still running') }
+        # On a timeout/failure, retain partial evidence only after the writer
+        # has stopped. The report reader must never contend with Add-Content.
+        if ($standard -and $standard.HasExited) { Show-Report }
         if ((Test-Path -LiteralPath $fixture) -and $cred) {
             try {
                 $cleanupScript = Join-Path $fixture 'owner-cleanup.ps1'
