@@ -1,0 +1,167 @@
+name: Focused exact30 PDF public metadata candidate
+on:
+  push:
+    branches:
+      - 'test/parity30-pdf-public-metadata-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pdf-public-metadata-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage30 candidate and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 347d9cbf5e2cca6c4c14a07066d74637b60af77a
+          test "$(git rev-parse HEAD^^)" = 44670017b0f700c00616dbf79d43e4f44b53fefb
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = 61fd00a417c6e75411711ecdfdc6de083b48b2cb
+          test "$(git show -s --format=%T HEAD^^)" = e029c014173274ccdb4e71a1268c1598616d559d
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/documents.rs src/file_view.rs src/pdf_worker.rs src/tools.rs tests/hidden_document_type_native.py tests/hidden_document_type_parity.py tests/pdf_public_metadata_parity.py tests/pdf_public_metadata_probe.mjs tests/smoke.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity30-pdf-public-metadata-candidate.yml
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = b954399927583e219574b6eef3907f425b06e9ce
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = a072b189db49a8115d7cc451d1780a2e728f97b4
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 71a18dff1409183c0cb0e895ea21139ca7380a14
+          test "$(git rev-parse 'HEAD:tests/hidden_document_type_native.py')" = b3e305f3b1a361170e3d710863cc780b035be959
+          test "$(git rev-parse 'HEAD:tests/hidden_document_type_parity.py')" = b22499b745eb2abd6150789cc3eb0677c62bc6a9
+          test "$(git rev-parse 'HEAD:tests/pdf_public_metadata_parity.py')" = e21000a51abc9f28a29c0aefb14008cca330c416
+          test "$(git rev-parse 'HEAD:tests/pdf_public_metadata_probe.mjs')" = a8bc25fa5994e84cb50b5765a6588a9cc162f0a9
+          test "$(git rev-parse 'HEAD:tests/smoke.py')" = a855be705c99bd405421cac546991a17dc08f886
+          test "$(git rev-parse 'HEAD:src/url_read.rs')" = 931a583d07589b104be4660ed28ac426bf3b2ffb
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          python3 -m py_compile tests/pdf_public_metadata_parity.py tests/hidden_document_type_parity.py tests/hidden_document_type_native.py tests/smoke.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - run: node --check tests/pdf_public_metadata_probe.mjs
+      - name: Build actual frozen upstream with exact lock and PDF parser
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip fonts-noto-cjk poppler-utils
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/@opendocsg/pdf2md/package.json").version')" = 0.3.6
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@opendocsg/pdf2md"].integrity')" = 'sha512-bq6iZenVAcxZgVnQ/EJsQtBfgj9C+J9qYjvGwFyRTasbkCsN0ehzjhDQPmOmcHL4dN0l3yrrWRtENTp2/CMeDA=='
+          test "$(node -p 'require("./node_modules/unpdf/package.json").version')" = 1.9.1
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/unpdf"].integrity')" = 'sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/tools/pdf/lib/pdf2md.js
+      - name: Install pinned Rust and matching static target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends musl-tools
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Format check, narrow summary/default tests and static candidate build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib pdf_summary_tests
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib presentation_tests
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          git diff --exit-code -- Cargo.lock Cargo.toml src tests
+          cd target/x86_64-unknown-linux-musl/release
+          file agent server
+          ! readelf -l agent | grep -q INTERP
+          ! readelf -l server | grep -q INTERP
+          sha256sum agent server
+      - name: Actual frozen original-first PDF metadata and affected hidden document comparisons
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/pdf-meta-profile" "$RUNNER_TEMP/pdf-meta-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/pdf_public_metadata_parity.py" candidate "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-meta-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-meta-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/hidden_document_type_parity.py" candidate-metadata "$6/frozen-upstream" "$7/hidden-differential.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-meta-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-meta-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/hidden_document_type_native.py" "$7/hidden-native.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-meta-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-meta-evidence"
+      - name: Existing affected native smoke and independent Poppler metadata preservation
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The existing smoke harness locates builds at target/debug. Copy
+          # the exact already verified static candidate, no second build.
+          mkdir -p target/debug "$RUNNER_TEMP/pdf-native-output"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/agent target/debug/agent
+          install -m 0755 target/x86_64-unknown-linux-musl/release/server target/debug/server
+          cmp target/debug/agent target/x86_64-unknown-linux-musl/release/agent
+          cmp target/debug/server target/x86_64-unknown-linux-musl/release/server
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_TEST_CJK=1 AIC_PDF_MARKDOWN_OUTPUT="$4" \
+              "$5" "$6/tests/smoke.py"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-meta-profile" "$RUNNER_TEMP/pdf-native-output" "$(command -v python3)" "$PWD"
+          python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/pdf-native-output"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-public-metadata-candidate-evidence
+          path: ${{ runner.temp }}/pdf-meta-evidence/
+          if-no-files-found: warn
+          retention-days: 1
