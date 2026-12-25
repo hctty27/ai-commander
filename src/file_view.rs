@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 const META_SCAN: u64 = 10 * 1024 * 1024;
 const PAGE_BYTES: usize = 128 * 1024;
@@ -14,6 +14,10 @@ pub(crate) const SAMPLE: usize = 515;
 const MAX_ENTRIES: usize = 1000;
 const MAX_COUNT: usize = 10000;
 pub(crate) fn open_regular(dir: &Dir, p: &Path) -> Result<File> {
+    Ok(open_regular_target(dir, p)?.1)
+}
+
+pub(crate) fn open_regular_target(dir: &Dir, p: &Path) -> Result<(PathBuf, File)> {
     // Resolve within the directory capability, then forbid a last-component
     // symlink race and blocking device/FIFO opens. An internal symlink may
     // resolve to an authorized regular file; an external target cannot.
@@ -28,10 +32,15 @@ pub(crate) fn open_regular(dir: &Dir, p: &Path) -> Result<File> {
     ensure!(dir.metadata(&actual)?.is_file(), "requires a regular file");
     let f = dir.open_with(&actual, &opts)?;
     ensure!(f.metadata()?.is_file(), "requires a regular file");
-    Ok(f)
+    // Carry the capability-relative name used for this open with the held
+    // file. A later dispatch must not resolve or reopen the caller's alias.
+    Ok((actual, f))
 }
 pub(crate) fn bytes(dir: &Dir, p: &Path, max: u64) -> Result<Vec<u8>> {
-    let f = open_regular(dir, p)?;
+    bytes_open(open_regular(dir, p)?, max)
+}
+
+pub(crate) fn bytes_open(f: File, max: u64) -> Result<Vec<u8>> {
     ensure!(f.metadata()?.len() <= max, "file exceeds bounded read size");
     let mut data = Vec::new();
     f.take(max + 1).read_to_end(&mut data)?;
@@ -44,6 +53,20 @@ pub(crate) fn extension(p: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase()
 }
+// Only ordinary file type dispatch is reconciled here. Document alias
+// parsing/payload semantics are not changed by this read-only correction.
+pub(crate) fn ordinary_dispatch_path<'a>(requested: &'a Path, target: &'a Path) -> &'a Path {
+    if !cfg!(unix) || requested == target {
+        return requested;
+    }
+    let document = |ext: &str| matches!(ext, "pdf" | "docx" | "xlsx" | "xls" | "xlsm");
+    if document(&extension(requested)) || document(&extension(target)) {
+        requested
+    } else {
+        target
+    }
+}
+
 pub(crate) fn image_mime(ext: &str, ui: bool) -> Option<&'static str> {
     match ext {
         "png" => Some("image/png"),
@@ -264,6 +287,16 @@ fn total_lines(f: &mut File, size: u64, enc: Encoding) -> Result<Option<usize>> 
     Ok(Some(Lines::new(&decode(&b, enc, true)).count()))
 }
 pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result<String> {
+    text_read_held(dir, p, None, offset, length)
+}
+
+pub(crate) fn text_read_held(
+    dir: &Dir,
+    p: &Path,
+    held: Option<File>,
+    offset: i64,
+    length: u64,
+) -> Result<String> {
     ensure!(
         length <= 10000 && offset.unsigned_abs() <= usize::MAX as u64,
         "text pagination argument exceeds bound"
@@ -271,7 +304,10 @@ pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result
     if offset < 0 {
         ensure!(offset.unsigned_abs() <= 10000, "tail line limit is 10000")
     }
-    let mut f = open_regular(dir, p)?;
+    let mut f = match held {
+        Some(file) => file,
+        None => open_regular(dir, p)?,
+    };
     let size = f.metadata()?.len();
     let s = sample(&mut f)?;
     if binary(&s) {
@@ -405,15 +441,40 @@ fn created(m: &Metadata) -> String {
     "null".into()
 }
 pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
-    let m = dir.metadata(p)?;
-    let ext = extension(p);
+    // For ordinary non-link leaves, retain the existing metadata-only
+    // path (including image/directory info). Follow an internal link only
+    // using the directory capability; bind regular-file metadata to its
+    // held target before classifying or sampling the target.
+    #[cfg(unix)]
+    let (mut m, linked) = {
+        let m = dir.symlink_metadata(p)?;
+        if m.file_type().is_symlink() {
+            (dir.metadata(p)?, true)
+        } else {
+            (m, false)
+        }
+    };
+    #[cfg(not(unix))]
+    let (mut m, linked) = (dir.metadata(p)?, false);
+    let (ext, mut held) = if linked && m.is_file() {
+        let (target, file) = open_regular_target(dir, p)?;
+        m = file.metadata()?;
+        (extension(ordinary_dispatch_path(p, &target)), Some(file))
+    } else {
+        (extension(p), None)
+    };
+    let mut source = || match held.take() {
+        Some(file) => Ok(file),
+        None => open_regular(dir, p),
+    };
     let mut extra = String::new();
     let kind = if m.is_dir() {
         "directory"
     } else if !m.is_file() {
         "text"
     } else if ext == "docx" {
-        let meta = bytes(dir, p, 1024 * 1024)
+        let meta = source()
+            .and_then(|f| bytes_open(f, 1024 * 1024))
             .and_then(|b| crate::pdf_worker::docx_metadata(&b))
             .unwrap_or(json!({"isDocx":true}));
         extra += "\nisDocx: true";
@@ -424,7 +485,8 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
         }
         "docx"
     } else if ext == "pdf" {
-        let meta = bytes(dir, p, 1024 * 1024)
+        let meta = source()
+            .and_then(|f| bytes_open(f, 1024 * 1024))
             .and_then(|b| crate::pdf_worker::metadata(&b))
             .unwrap_or(json!({"isPdf":true}));
         extra += "\nisPdf: true\ntotalPages: ";
@@ -444,7 +506,9 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
                 "binary XLS workbook metadata is not supported by the original ExcelJS reader"
             ))
         } else {
-            bytes(dir, p, 1024 * 1024).and_then(|b| crate::pdf_worker::excel_metadata(&b))
+            source()
+                .and_then(|f| bytes_open(f, 1024 * 1024))
+                .and_then(|b| crate::pdf_worker::excel_metadata(&b))
         };
         match sheets {
             Ok(sheets) => {
@@ -475,7 +539,7 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
         extra += "\nisImage: true";
         "image"
     } else {
-        match open_regular(dir, p).and_then(|mut f| {
+        match source().and_then(|mut f| {
             let sample = sample(&mut f)?;
             Ok((f, sample))
         }) {
