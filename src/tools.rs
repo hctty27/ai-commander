@@ -186,8 +186,12 @@ impl JsonArraySize {
     }
 
     fn check(&self, limit: usize) -> Result<()> {
+        self.check_with_prior_extra(limit, 0)
+    }
+
+    fn check_with_prior_extra(&self, limit: usize, extra: usize) -> Result<()> {
         ensure!(
-            self.bytes <= limit,
+            self.bytes.checked_add(extra).is_some_and(|n| n <= limit),
             "aggregate file response exceeds preview limit"
         );
         Ok(())
@@ -205,6 +209,45 @@ impl Write for JsonArraySize {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+// Count the existing compact serializer exactly without allocating another
+// complete envelope or copying escaped text.
+fn serialized_value_size(value: &Value) -> Result<usize> {
+    let mut size = JsonArraySize { bytes: 0, count: 0 };
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.bytes)
+}
+
+// The relay's supported ordinary-read argument sets. Suppress only the
+// new shrinking presentation on unknown arguments: the relay may append
+// an immediate advisory whose prior size decision must stay unchanged.
+fn known_excel_shrink_arguments(args: &Value, supported: &[&str]) -> bool {
+    args.as_object()
+        .is_some_and(|object| object.keys().all(|key| supported.contains(&key.as_str())))
+}
+
+const EXCEL_SINGLE_RETAIN_LIMIT: usize = 1024 * 1024;
+const EXCEL_HISTORY_OUTPUT_LIMIT: usize = 4096;
+
+// Exact old and new whole ordinary Excel results (including UI metadata).
+// Their static keys are unaffected by History::redact. Return the actual
+// old result on a retention or history omission crossing, allowing the
+// old relay/history layers to produce their original outcomes.
+fn select_excel_single(value: Value, prior: Option<Value>) -> Value {
+    let Some(prior) = prior else {
+        return value;
+    };
+    match (serialized_value_size(&prior), serialized_value_size(&value)) {
+        (Ok(old), Ok(new))
+            if old <= EXCEL_SINGLE_RETAIN_LIMIT
+                && new <= old
+                && (old > EXCEL_HISTORY_OUTPUT_LIMIT) == (new > EXCEL_HISTORY_OUTPUT_LIMIT) =>
+        {
+            value
+        }
+        _ => prior,
     }
 }
 
@@ -1473,12 +1516,23 @@ impl Executor {
         json!({"fileName":full.file_name().unwrap_or_default().to_string_lossy(),"filePath":full.to_string_lossy(),"fileType":file_view::preview_type(&full,directory,image)})
     }
     fn read_local(&self, a: &Value) -> Result<Value> {
-        self.read_local_typed(a).map(|(value, _)| value)
+        let allow_shrink = known_excel_shrink_arguments(
+            a,
+            &[
+                "path", "isUrl", "offset", "length", "sheet", "range", "options", "origin",
+            ],
+        );
+        let (value, _, prior) = self.read_local_typed(a, allow_shrink)?;
+        Ok(select_excel_single(value, prior))
     }
 
     // Keep the effective dispatch extension private so a batch never
     // re-resolves the caller's alias or guesses its type from its spelling.
-    fn read_local_typed(&self, a: &Value) -> Result<(Value, String)> {
+    fn read_local_typed(
+        &self,
+        a: &Value,
+        allow_excel_shrink: bool,
+    ) -> Result<(Value, String, Option<Value>)> {
         let path = a["path"].as_str().context("missing path")?;
         let p = self.relative(path)?;
         let metadata = self.dir.metadata(&p)?;
@@ -1507,7 +1561,7 @@ impl Executor {
             if ui {
                 result["structuredContent"] = self.ui_metadata(&p, true, false)
             }
-            return Ok((result, file_view::extension(&p)));
+            return Ok((result, file_view::extension(&p), None));
         }
         // Unix ordinary reads already canonicalize/open once. Keep that
         // capability-relative target and its held file for both format
@@ -1550,11 +1604,13 @@ impl Executor {
                 return Ok((
                     json!({"content":[{"type":"text","text":data}],"structuredContent":info}),
                     ext,
+                    None,
                 ));
             }
             return Ok((
                 json!({"content":[{"type":"text","text":format!("Image file: {path} ({mime})\n")},{"type":"image","data":data,"mimeType":mime}]}),
                 ext,
+                None,
             ));
         }
         let default = self.config.read_limit();
@@ -1568,6 +1624,7 @@ impl Executor {
                 .as_u64()
                 .context("length must be a non-negative integer")?,
         };
+        let mut prior = None;
         let mut result = if documents::is_special(&ext) {
             let mut args = a.clone();
             if matches!(ext.as_str(), "xlsx" | "xlsm") {
@@ -1577,6 +1634,12 @@ impl Executor {
             let bytes = read_bytes(held, MAX_BYTES)?;
             if ext == "pdf" {
                 crate::pdf_worker::read_local_display(&bytes, &args)?
+            } else if allow_excel_shrink && matches!(ext.as_str(), "xlsx" | "xlsm") {
+                // Same bounded source/read arguments; only the Excel
+                // display can carry an internal prior result.
+                let read = crate::excel_read::read_with_prior(&bytes, &args, true)?;
+                prior = read.prior;
+                read.value
             } else {
                 documents::read_special(&ext, &bytes, &args)?
             }
@@ -1590,9 +1653,13 @@ impl Executor {
             ok(text)
         };
         if ui && !result["isError"].as_bool().unwrap_or(false) {
-            result["structuredContent"] = self.ui_metadata(&p, false, false)
+            let metadata = self.ui_metadata(&p, false, false);
+            if let Some(value) = &mut prior {
+                value["structuredContent"] = metadata.clone();
+            }
+            result["structuredContent"] = metadata;
         }
-        Ok((result, ext))
+        Ok((result, ext, prior))
     }
     fn read_multi(&self, a: &Value) -> Result<Value> {
         let paths = a["paths"].as_array().context("paths must be an array")?;
@@ -1600,11 +1667,17 @@ impl Executor {
         let mut summary = vec![];
         let mut items = vec![];
         let mut size = JsonArraySize::new();
+        let mut prior_extra = 0usize;
+        // Only shrinking Excel items may need restoration, and only while
+        // the current full result can still cross the 4096 history gate.
+        let mut prior_items = Vec::new();
+        let allow_shrink = known_excel_shrink_arguments(a, &["paths"]);
         let read_limit = self.config.read_limit();
         for path in paths {
             let path = path.as_str().context("path must be string")?;
-            let result = self.read_local_typed(&json!({"path":path,"length":read_limit}));
-            let (result, ext) = match result {
+            let result =
+                self.read_local_typed(&json!({"path":path,"length":read_limit}), allow_shrink);
+            let (result, ext, prior) = match result {
                 Ok(v) => v,
                 Err(e) => {
                     summary.push(format!("{path}: Error - {e:#}"));
@@ -1673,17 +1746,63 @@ impl Executor {
                     "text/plain"
                 };
                 summary.push(format!("{path}: {mime} (text)"));
-                items.push(json!({"type":"text","text":format!("{header}{text}")}));
+                let mut item = json!({"type":"text","text":format!("{header}{text}")});
+                if let Some(prior) = prior {
+                    // Only the typed Excel success may carry a prior text
+                    // block. Compare the exact compact serialized batch
+                    // item including caller path/header, not raw lengths.
+                    let old_text = prior["content"][0]["text"]
+                        .as_str()
+                        .context("missing prior Excel text result")?;
+                    let old_item = json!({"type":"text","text":format!("{header}{old_text}")});
+                    match (serialized_value_size(&old_item), serialized_value_size(&item)) {
+                        (Ok(old), Ok(new)) if old >= new => {
+                            prior_extra = prior_extra
+                                .checked_add(old - new)
+                                .context("JSON array size overflow")?;
+                            if size.bytes <= EXCEL_HISTORY_OUTPUT_LIMIT {
+                                prior_items.push((items.len(), old_item));
+                            }
+                        }
+                        _ => item = old_item,
+                    }
+                }
+                items.push(item);
             }
             for item in &items[before..] {
                 size.append(item)?;
             }
+            // Keep the prior stage37 prefix gate at exactly this point in
+            // the loop, before looking at any later path. No shrink bypass.
             size.check(800000)?;
+            size.check_with_prior_extra(800000, prior_extra)?;
+            if size.bytes > EXCEL_HISTORY_OUTPUT_LIMIT {
+                prior_items.clear();
+            }
         }
         items.insert(0, json!({"type":"text","text":summary.join("\n")}));
         size.append(&items[0])?;
         size.check(850000)?;
-        Ok(json!({"content":items}))
+        size.check_with_prior_extra(850000, prior_extra)?;
+        let mut result = json!({"content":items});
+        if !prior_items.is_empty() {
+            let actual = serialized_value_size(&result)?;
+            let prior = actual
+                .checked_add(prior_extra)
+                .context("JSON array size overflow")?;
+            // The exact prior content cap already keeps both whole result
+            // envelopes below relay retention. Restore on a history class
+            // crossing, with the same array index plus inserted summary.
+            if actual <= EXCEL_HISTORY_OUTPUT_LIMIT && prior > EXCEL_HISTORY_OUTPUT_LIMIT {
+                let content = result["content"]
+                    .as_array_mut()
+                    .context("missing batch content")?;
+                for (index, old) in prior_items {
+                    content[index + 1] = old;
+                }
+            }
+        }
+        Ok(result)
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
         if PROCESS_TOOLS.contains(&name) {
@@ -1848,6 +1967,81 @@ mod tests {
         assert!(read_origin(&json!({"origin":"ui"})).unwrap());
         for value in [Value::Null, json!(true), json!(1), json!("unknown")] {
             assert!(read_origin(&json!({"origin":value})).is_err());
+        }
+    }
+
+    #[test]
+    fn excel_single_shrink_preserves_exact_retention_and_history_classes() {
+        for (target, use_new) in [
+            (4095usize, true),
+            (4096, true),
+            (4097, false),
+            (4098, false),
+            (4099, true),
+            (1024 * 1024, true),
+            (1024 * 1024 + 1, false),
+        ] {
+            let seed = json!({"content":[{"type":"text","text":"中文 \"\\\n"}],
+                              "structuredContent":{"fileName":"\u{1}.xlsx","filePath":"\u{1}.xlsx","fileType":"unsupported"}});
+            let fixed = serialized_value_size(&seed).unwrap();
+            let mut old = seed.clone();
+            let mut new = seed;
+            old["content"][0]["text"] = json!(format!("中文 \"\\\n{}", "x".repeat(target - fixed)));
+            new["content"][0]["text"] =
+                json!(format!("中文 \"\\\n{}", "x".repeat(target - fixed - 2)));
+            assert_eq!(serialized_value_size(&old).unwrap(), target);
+            assert_eq!(serialized_value_size(&new).unwrap(), target - 2);
+            assert_eq!(
+                serialized_value_size(&old).unwrap(),
+                serde_json::to_vec(&old).unwrap().len()
+            );
+            assert_eq!(
+                select_excel_single(new.clone(), Some(old.clone())),
+                if use_new { new } else { old }
+            );
+        }
+        assert!(known_excel_shrink_arguments(
+            &json!({"path":"a","length":1}),
+            &["path", "length"]
+        ));
+        assert!(!known_excel_shrink_arguments(
+            &json!({"path":"a","view_range":"ignored"}),
+            &["path", "length"]
+        ));
+        assert!(!known_excel_shrink_arguments(
+            &json!({"paths":["a"],"offset":0}),
+            &["paths"]
+        ));
+    }
+
+    #[test]
+    fn excel_batch_prior_extra_retains_exact_prefix_and_final_bounds() {
+        let prior = json!({"type":"text","text":"中文 \"\\\n[[9007199254740992.0]]"});
+        let smaller = json!({"type":"text","text":"中文 \"\\\n[[9007199254740992]]"});
+        // A stage37 already-grown item is not subtracted from the old
+        // display budget, even when another Excel item gets smaller.
+        let grown = json!({"type":"text","text":"[[100000000000000000000]]"});
+        let extra =
+            serialized_value_size(&prior).unwrap() - serialized_value_size(&smaller).unwrap();
+        assert_eq!(extra, 2);
+        for limit in [800000usize, 850000] {
+            for target in [limit - 1, limit, limit + 1] {
+                let empty = json!({"type":"text","text":""});
+                let fixed = serde_json::to_vec(&[prior.clone(), grown.clone(), empty])
+                    .unwrap()
+                    .len();
+                let pad = json!({"type":"text","text":"x".repeat(target - fixed)});
+                let mut actual = JsonArraySize::new();
+                actual.append(&smaller).unwrap();
+                actual.append(&grown).unwrap();
+                actual.append(&pad).unwrap();
+                assert_eq!(actual.bytes, target - extra);
+                assert!(actual.check(limit).is_ok());
+                assert_eq!(
+                    actual.check_with_prior_extra(limit, extra).is_ok(),
+                    target <= limit
+                );
+            }
         }
     }
 
