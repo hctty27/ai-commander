@@ -102,6 +102,28 @@ pub(crate) fn ordinary_read_extension(p: &Path) -> String {
         ext
     }
 }
+// Hidden document basenames need suffix dispatch only for direct regular
+// Linux files. The caller supplies the capability-relative target from
+// open_regular_target; aliases retain their prior format selection.
+pub(crate) fn direct_hidden_document_extension(
+    requested: &Path,
+    target: &Path,
+) -> Option<&'static str> {
+    if !cfg!(target_os = "linux") || requested != target {
+        return None;
+    }
+    let suffix = requested.file_name()?.to_str()?.strip_prefix('.')?;
+    ["docx", "xlsx", "xlsm", "pdf"]
+        .into_iter()
+        .find(|ext| suffix.eq_ignore_ascii_case(ext))
+}
+
+pub(crate) fn ordinary_held_read_extension(requested: &Path, target: &Path) -> String {
+    direct_hidden_document_extension(requested, target)
+        .map(str::to_owned)
+        .unwrap_or_else(|| ordinary_read_extension(ordinary_dispatch_path(requested, target)))
+}
+
 fn sample(f: &mut File) -> Result<Vec<u8>> {
     let mut b = vec![];
     f.seek(SeekFrom::Start(0))?;
@@ -464,6 +486,50 @@ fn created(m: &Metadata) -> String {
     }
     "null".into()
 }
+// Only this new hidden-document metadata case needs direct-target evidence.
+// Keep initial metadata (including access time) and reuse the held file.
+// If opening fails, retain the old ordinary metadata fallback, without
+// a second attempt. A detected retarget must fail closed.
+fn hidden_document_info_source(
+    dir: &Dir,
+    p: &Path,
+    initial: &Metadata,
+) -> Result<Option<(String, Result<File>)>> {
+    #[cfg(target_os = "linux")]
+    {
+        use cap_std::fs::MetadataExt;
+        if initial.is_file() && direct_hidden_document_extension(p, p).is_some() {
+            return Ok(Some(match open_regular_target(dir, p) {
+                Ok((target, file)) => {
+                    let actual = file.metadata()?;
+                    ensure!(
+                        initial.dev() == actual.dev() && initial.ino() == actual.ino(),
+                        "hidden document info target changed"
+                    );
+                    let ext = direct_hidden_document_extension(p, &target)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| ordinary_read_extension(p));
+                    (ext, Ok(file))
+                }
+                Err(error) => {
+                    if let Ok(current) = dir.symlink_metadata(p) {
+                        ensure!(
+                            current.is_file()
+                                && current.dev() == initial.dev()
+                                && current.ino() == initial.ino(),
+                            "hidden document info target changed"
+                        );
+                    }
+                    (ordinary_read_extension(p), Err(error))
+                }
+            }));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (dir, p, initial);
+    Ok(None)
+}
+
 pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
     // For ordinary non-link leaves, retain the existing metadata-only
     // path (including image/directory info). Follow an internal link only
@@ -485,13 +551,15 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
         m = file.metadata()?;
         (
             ordinary_read_extension(ordinary_dispatch_path(p, &target)),
-            Some(file),
+            Some(Ok(file)),
         )
+    } else if let Some((ext, file)) = hidden_document_info_source(dir, p, &m)? {
+        (ext, Some(file))
     } else {
         (ordinary_read_extension(p), None)
     };
     let mut source = || match held.take() {
-        Some(file) => Ok(file),
+        Some(result) => result,
         None => open_regular(dir, p),
     };
     let mut extra = String::new();
@@ -844,6 +912,81 @@ mod ordinary_read_extension_tests {
             image_mime(&ordinary_read_extension(Path::new(".svg")), true),
             Some("image/svg+xml")
         );
+    }
+
+    #[test]
+    fn held_direct_hidden_documents_only_on_linux() {
+        for (name, expected) in [
+            (".docx", "docx"),
+            (".DOCX", "docx"),
+            (".xlsx", "xlsx"),
+            (".XLSM", "xlsm"),
+            ("nested/.PDF", "pdf"),
+        ] {
+            let path = Path::new(name);
+            assert_eq!(extension(path), "");
+            assert_eq!(ordinary_read_extension(path), "");
+            assert_eq!(
+                ordinary_held_read_extension(path, path),
+                if cfg!(target_os = "linux") {
+                    expected
+                } else {
+                    ""
+                }
+            );
+            assert_eq!(
+                ordinary_held_read_extension(path, Path::new("elsewhere/normal.docx")),
+                ordinary_read_extension(ordinary_dispatch_path(
+                    path,
+                    Path::new("elsewhere/normal.docx")
+                ))
+            );
+            assert_eq!(
+                ordinary_held_read_extension(path, Path::new("elsewhere/.docx")),
+                ordinary_read_extension(ordinary_dispatch_path(
+                    path,
+                    Path::new("elsewhere/.docx")
+                ))
+            );
+        }
+        for name in [".xls", ".docx.txt", "normal.pdf", ".png", ".env", "."] {
+            let path = Path::new(name);
+            assert_eq!(direct_hidden_document_extension(path, path), None);
+            assert_eq!(
+                ordinary_held_read_extension(path, path),
+                ordinary_read_extension(path)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hidden_info_uses_held_direct_file_and_rejects_stale_metadata() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("aic-hidden-info-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+            std::fs::write(root.join(".docx"), b"direct")?;
+            std::fs::write(root.join("other"), b"other")?;
+            std::fs::create_dir(root.join("real"))?;
+            std::fs::write(root.join("real/.docx"), b"parent alias")?;
+            std::os::unix::fs::symlink("real", root.join("parent-link"))?;
+            let direct = Path::new(".docx");
+            let initial = dir.symlink_metadata(direct)?;
+            let (ext, held) = hidden_document_info_source(&dir, direct, &initial)?.unwrap();
+            assert_eq!(ext, "docx");
+            assert_eq!(bytes_open(held?, 1024)?, b"direct".to_vec());
+            let alias = Path::new("parent-link/.docx");
+            let initial = dir.symlink_metadata(alias)?;
+            let (ext, held) = hidden_document_info_source(&dir, alias, &initial)?.unwrap();
+            assert_eq!(ext, "");
+            assert_eq!(bytes_open(held?, 1024)?, b"parent alias".to_vec());
+            let stale = dir.symlink_metadata("other")?;
+            assert!(hidden_document_info_source(&dir, direct, &stale).is_err());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
     }
 
     #[test]
