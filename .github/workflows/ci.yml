@@ -97,6 +97,11 @@ jobs:
             python3 tests/bmp_rgb565_parity.py candidate
             python3 tests/bmp_standard_bitfields_parity.py candidate
             python3 tests/excel_shared_formula_parity.py candidate
+            excel_escape_dir="$(mktemp -d "$RUNNER_TEMP/aic-excel-escape-XXXXXX")"
+            python3 tests/excel_escape_fixture.py "$excel_escape_dir/escapes.xlsx"
+            python3 tests/excel_escape_edges_fixture.py "$excel_escape_dir/escapes.xlsx" "$excel_escape_dir/edges.xlsx"
+            AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_parity.py candidate "$excel_escape_dir/escapes.xlsx" tests/excel_escape_reference.json
+            AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_edges_parity.py candidate "$excel_escape_dir/edges.xlsx" tests/excel_escape_edges_reference.json
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &
