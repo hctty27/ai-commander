@@ -119,6 +119,7 @@ jobs:
             AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_parity.py candidate "$excel_escape_dir/escapes.xlsx" tests/excel_escape_reference.json
             AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_edges_parity.py candidate "$excel_escape_dir/edges.xlsx" tests/excel_escape_edges_reference.json
             python3 tests/excel_inline_extent_native.py
+            python3 tests/excel_numeric_native.py
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &

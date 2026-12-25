@@ -37,6 +37,159 @@ fn number(n: f64) -> Value {
         json!(n)
     }
 }
+// Change only the wire spelling of a selected, finite typed f64. The
+// existing serializer supplies the shortest digits; no cell re-parsing,
+// global JSON formatting, or string substitution is performed.
+fn numeric_lexeme(value: &Value) -> Option<(usize, String)> {
+    let n = value.as_number()?;
+    if !n.is_f64() {
+        return None;
+    }
+    let f = n.as_f64()?;
+    let magnitude = f.abs();
+    // Broad cheap prefilter; the actual old lexical shape below is the
+    // authority, including rounding neighbors at a decimal threshold.
+    if !f.is_finite()
+        || !((1e-7..=1e-5).contains(&magnitude) || (9007199254740991.0..=1e21).contains(&magnitude))
+    {
+        return None;
+    }
+    let old = n.to_string();
+    let replacement = if let Some((mantissa, exp)) = old.split_once('e') {
+        let exp = exp.parse::<i32>().ok()?;
+        if exp != -6 && !(16..=20).contains(&exp) {
+            return None;
+        }
+        let (sign, mantissa) = match mantissa.strip_prefix('-') {
+            Some(m) => ("-", m),
+            None => ("", mantissa),
+        };
+        let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        if whole.is_empty()
+            || !whole
+                .bytes()
+                .chain(frac.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let digits = format!("{whole}{frac}");
+        let point = whole.len() as i32 + exp;
+        let mut out = String::from(sign);
+        if point <= 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', (-point) as usize));
+            out.push_str(&digits);
+        } else if point as usize >= digits.len() {
+            out.push_str(&digits);
+            out.extend(std::iter::repeat_n('0', point as usize - digits.len()));
+        } else {
+            let point = point as usize;
+            out.push_str(&digits[..point]);
+            out.push('.');
+            out.push_str(&digits[point..]);
+        }
+        out
+    } else if magnitude > 9007199254740991.0 && f.fract() == 0.0 {
+        let integer = old.strip_suffix(".0")?;
+        let unsigned = integer.strip_prefix('-').unwrap_or(integer);
+        if unsigned.is_empty() || !unsigned.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        integer.to_owned()
+    } else {
+        return None;
+    };
+    // Never accept a changed binary64 value. The bounded original-first
+    // corpus separately verifies the frozen JS shortest digit convention.
+    if replacement == old || replacement.parse::<f64>().ok()?.to_bits() != f.to_bits() {
+        return None;
+    }
+    Some((old.len(), replacement))
+}
+
+const PAYLOAD_LIMIT: usize = 500000;
+
+// A bounded alternate serializer is needed only if an eligible typed
+// number was found and the aggregate payload cannot shrink. Keeping the
+// old successful payload when the alternative shrinks or grows past the
+// old cap preserves every subsequent batch JSON size boundary.
+struct AlternatePayload {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for AlternatePayload {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other("alternate Excel payload bound"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn alternate_payload(rows: &[Vec<Value>], old: &str) -> Option<String> {
+    use std::io::Write;
+    // Collect only altered typed numeric cells. Ordinary rows require no
+    // alternate result allocation or second serialization.
+    let mut replacements = Vec::new();
+    let mut length = old.len();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, value) in row.iter().enumerate() {
+            if let Some((prior, next)) = numeric_lexeme(value) {
+                length = length.checked_sub(prior)?.checked_add(next.len())?;
+                replacements.push((r, c, next));
+            }
+        }
+    }
+    if replacements.is_empty() || length < old.len() || length > PAYLOAD_LIMIT {
+        return None;
+    }
+    let mut out = AlternatePayload {
+        bytes: Vec::with_capacity(length),
+        limit: length,
+    };
+    let mut replacements = replacements.into_iter().peekable();
+    out.write_all(b"[").ok()?;
+    for (r, row) in rows.iter().enumerate() {
+        if r > 0 {
+            out.write_all(b",").ok()?;
+        }
+        out.write_all(b"[").ok()?;
+        for (c, value) in row.iter().enumerate() {
+            if c > 0 {
+                out.write_all(b",").ok()?;
+            }
+            if replacements.peek().is_some_and(|v| (v.0, v.1) == (r, c)) {
+                let (_, _, next) = replacements.next()?;
+                out.write_all(next.as_bytes()).ok()?;
+            } else {
+                serde_json::to_writer(&mut out, value).ok()?;
+            }
+        }
+        out.write_all(b"]").ok()?;
+    }
+    out.write_all(b"]").ok()?;
+    if replacements.next().is_some() || out.bytes.len() != length {
+        return None;
+    }
+    String::from_utf8(out.bytes).ok()
+}
+
+fn bounded_payload(rows: &[Vec<Value>]) -> Result<String> {
+    let old = serde_json::to_string(rows)?;
+    ensure!(
+        old.len() <= PAYLOAD_LIMIT,
+        "Excel read response exceeds preview limit"
+    );
+    Ok(alternate_payload(rows, &old).unwrap_or(old))
+}
+
 fn val(data: &Data, is_formula: bool) -> Value {
     match data {
         // ExcelJS FormulaValue::_copyModel omits falsy cached results in its
@@ -258,12 +411,157 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
         "Sheet1"
     };
     let path = a["path"].as_str().unwrap_or("");
-    let payload = serde_json::to_string(&rows)?;
-    ensure!(
-        payload.len() <= 500000,
-        "Excel read response exceeds preview limit"
-    );
+    let payload = bounded_payload(&rows)?;
     Ok(crate::wire::ok(format!(
         "[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"{example}!E5\", content: [[newValue]]}}). read_file accepts the same range form, or pass sheet + range separately.]\n\n{payload}"
     )))
+}
+
+#[cfg(test)]
+mod numeric_lexeme_tests {
+    use super::*;
+
+    #[test]
+    fn typed_number_lexemes_only_and_bit_roundtrip() {
+        for (value, expected) in [
+            (1e-6, "0.000001"),
+            (-1e-6, "-0.000001"),
+            (1.2345678901234567e-6, "0.0000012345678901234567"),
+            (1e16, "10000000000000000"),
+            (1e20, "100000000000000000000"),
+            (-1e20, "-100000000000000000000"),
+            (9007199254740992.0, "9007199254740992"),
+            (-9007199254740992.0, "-9007199254740992"),
+        ] {
+            let (prior, next) = numeric_lexeme(&number(value)).unwrap();
+            assert_eq!(prior, number(value).to_string().len());
+            assert_eq!(next, expected);
+            assert_eq!(next.parse::<f64>().unwrap().to_bits(), value.to_bits());
+        }
+        for value in [
+            number(0.0),
+            number(-0.0),
+            number(1e-7),
+            number(1e-5),
+            number(1e21),
+            number(1.25),
+            json!("1e20"),
+            json!("9007199254740992.0"),
+            json!({"error":"#VALUE!"}),
+            json!(false),
+            Value::Null,
+            json!(9007199254740992_i64),
+        ] {
+            assert!(numeric_lexeme(&value).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn aggregate_growth_preserves_strings_and_shrink_only_remains_old() {
+        let rows = vec![vec![
+            number(1e20),
+            number(9007199254740992.0),
+            json!("1e20 \" \\ \n 中文"),
+            json!({"error":"#VALUE!"}),
+            Value::Null,
+            json!(false),
+        ]];
+        let old = serde_json::to_string(&rows).unwrap();
+        let new = bounded_payload(&rows).unwrap();
+        assert!(new.starts_with("[[100000000000000000000,9007199254740992,"));
+        assert_eq!(new.len(), old.len() + 14);
+        assert_eq!(
+            serde_json::from_str::<Value>(&old).unwrap()[0]
+                .as_array()
+                .unwrap()[2..],
+            serde_json::from_str::<Value>(&new).unwrap()[0]
+                .as_array()
+                .unwrap()[2..]
+        );
+        let shrink_only = vec![vec![number(9007199254740992.0), json!("literal")]];
+        let old = serde_json::to_string(&shrink_only).unwrap();
+        assert_eq!(bounded_payload(&shrink_only).unwrap(), old);
+        let controls = vec![vec![json!("1e20"), json!(false), number(1.25)]];
+        let old = serde_json::to_string(&controls).unwrap();
+        assert!(alternate_payload(&controls, &old).is_none());
+        assert_eq!(bounded_payload(&controls).unwrap(), old);
+    }
+
+    fn pad_to(value: Value, target: usize) -> Vec<Vec<Value>> {
+        let mut rows = vec![vec![value, json!("")]];
+        let fixed = serde_json::to_string(&rows).unwrap().len();
+        rows[0][1] = json!("x".repeat(target - fixed));
+        rows
+    }
+
+    #[test]
+    fn exact_payload_bounds_keep_old_guard_and_new_fallback() {
+        for target in [PAYLOAD_LIMIT - 17, PAYLOAD_LIMIT - 16, PAYLOAD_LIMIT - 15] {
+            let rows = pad_to(number(1e20), target);
+            let old = serde_json::to_string(&rows).unwrap();
+            assert_eq!(old.len(), target);
+            let next = bounded_payload(&rows).unwrap();
+            if target + 16 <= PAYLOAD_LIMIT {
+                assert_eq!(next.len(), target + 16);
+                assert!(next.starts_with("[[100000000000000000000,"));
+            } else {
+                assert_eq!(next, old);
+            }
+        }
+        let old_exact = pad_to(number(1e20), PAYLOAD_LIMIT);
+        assert_eq!(
+            bounded_payload(&old_exact).unwrap(),
+            serde_json::to_string(&old_exact).unwrap()
+        );
+        for target in [PAYLOAD_LIMIT, PAYLOAD_LIMIT + 1, PAYLOAD_LIMIT + 2] {
+            let rows = pad_to(number(9007199254740992.0), target);
+            let old = serde_json::to_string(&rows).unwrap();
+            if target <= PAYLOAD_LIMIT {
+                assert_eq!(bounded_payload(&rows).unwrap(), old);
+            } else {
+                assert_eq!(
+                    bounded_payload(&rows).unwrap_err().to_string(),
+                    "Excel read response exceeds preview limit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_serialized_outer_numeric_growth_at_both_budget_boundaries() {
+        let rows = vec![vec![number(1e20), number(9007199254740992.0)]];
+        let old = serde_json::to_string(&rows).unwrap();
+        let new = bounded_payload(&rows).unwrap();
+        let old = json!({"type":"text","text":format!("Excel hint\n\n{old}")});
+        let new = json!({"type":"text","text":format!("Excel hint\n\n{new}")});
+        let growth =
+            serde_json::to_vec(&new).unwrap().len() - serde_json::to_vec(&old).unwrap().len();
+        assert_eq!(growth, 14);
+        // Existing tools::batch_json_size_exact_escaped_and_boundaries
+        // checks these exact limits with the actual JsonArraySize counter.
+        // Demonstrate the numeric-only string's precise monotonic delta.
+        for limit in [800000usize, 850000] {
+            for target in [
+                limit - growth - 1,
+                limit - growth,
+                limit - growth + 1,
+                limit,
+            ] {
+                let seed = json!({"type":"text","text":"summary \n \""});
+                let empty = json!({"type":"text","text":""});
+                let fixed = serde_json::to_vec(&[seed.clone(), old.clone(), empty])
+                    .unwrap()
+                    .len();
+                let pad = json!({"type":"text","text":"x".repeat(target - fixed)});
+                let old_len = serde_json::to_vec(&[seed.clone(), old.clone(), pad.clone()])
+                    .unwrap()
+                    .len();
+                let new_len = serde_json::to_vec(&[seed, new.clone(), pad]).unwrap().len();
+                assert_eq!(old_len, target);
+                assert_eq!(new_len, target + growth);
+                assert!(new_len >= old_len);
+                assert_eq!(new_len <= limit, target + growth <= limit);
+            }
+        }
+    }
 }
