@@ -442,6 +442,17 @@ try:
     supp=call('search_remote_support',{'kind':'problem','query':'device offline'});sc=supp['structuredContent']['support_case_id'];arts=supp['structuredContent']['articles'];check('local support search works without device connection',any(x['article_id']=='device-offline' for x in arts))
     check('read independent support article',not call('read_remote_support_article',{'article_id':'device-offline','support_case_id':sc}).get('isError'))
     check('record local support outcome',not call('report_remote_support_outcome',{'support_case_id':sc,'outcome':'resolved','resolution':'Synthetic test confirmed device connectivity','attempted_article_ids':['device-offline']}).get('isError'))
+    def embedded_pdf_metadata(path):
+        # The frozen public adapter intentionally omits these display labels.
+        # Preserve the previous write/operation metadata assertion against the
+        # same bounded internal parser, not the changed public rendering.
+        payload={'op':'Metadata','pdf':base64.b64encode(path.read_bytes()).decode('ascii')}
+        child=subprocess.run([str(BIN/'agent'),'--internal-pdf-worker'],input=json.dumps(payload).encode(),
+                             capture_output=True,check=True,timeout=15,cwd='/',env={})
+        assert len(child.stdout)<=2*1024*1024
+        response=json.loads(child.stdout)
+        assert response.get('status')=='Ok',response
+        return response['result']
     pdftext='first page\n\n<div class="page-break"></div>\n\nsecond page'
     check('write basic PDF through MCP',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','content':pdftext}).get('isError'))
     rich_md="# Heading\n\n**Bold** and *italic* with `code`.\n\n- First\n- Second\n\n| A | B |\n|---|---|\n| One | Two |"
@@ -480,12 +491,12 @@ Third page marker"""
     check('write_pdf parses bounded YAML front matter and drops unsafe output/launch options',not call('write_pdf',{'deviceId':device,'path':'front.pdf','content':front_md,'options':front_options}).get('isError'))
     front_read=call('read_file',{'deviceId':device,'path':'front.pdf'})
     front_text=' '.join(x.get('text','') for x in front_read['content'])
-    check('front matter title and pageRanges override call and dedupe into document order', 'Title: Front Matter' in front_text and '(2 pages)' in front_text and front_text.index('First page marker')<front_text.index('Third page marker') and 'Second private marker' not in front_text)
+    check('front matter title and pageRanges override call and dedupe into document order', embedded_pdf_metadata(root/'front.pdf')['title']=='Front Matter' and front_read['content'][0]['text']=='PDF file: front.pdf (2 pages) \n' and front_text.index('First page marker')<front_text.index('Third page marker') and 'Second private marker' not in front_text)
     check('front matter alternate paths were never written',not any((root.parent/f).exists() for f in ['ignored-front-path.pdf','ignored-front-dest.pdf','ignored-call-path.pdf','ignored-call-dest.pdf']))
     front_before=(root/'front.pdf').read_bytes()
     for bad in ['---js\nthrow new Error("bad")\n---\nText','---\nfoo: &a 1\nbar: *a\n---\nText','---\nfoo: !include /etc/passwd\n---\nText','---\nkey: 1\nkey: 2\n---\nText','---\nfoo: '+('['*20)+'0'+(']'*20)+'\n---\nText','---\nx: '+('x'*17000)+'\n---\nText','---\npdf_options: {pageRanges: "999"}\n---\nText','---\npdf_options: {scale: 3}\n---\nText']:
         check('unsafe or invalid PDF front matter rejected atomically',call('write_pdf',{'deviceId':device,'path':'front.pdf','content':bad}).get('isError') is True and (root/'front.pdf').read_bytes()==front_before)
-    check('JSON front matter is a data-only parser',not call('write_file',{'deviceId':device,'path':'json-front.pdf','content':'---json\n{"document_title":"JSON title","pdf_options":{"format":"a6"}}\n---\nJSON body'}).get('isError') and 'JSON title' in call('read_file',{'deviceId':device,'path':'json-front.pdf'})['content'][0]['text'])
+    check('JSON front matter is a data-only parser',not call('write_file',{'deviceId':device,'path':'json-front.pdf','content':'---json\n{"document_title":"JSON title","pdf_options":{"format":"a6"}}\n---\nJSON body'}).get('isError') and embedded_pdf_metadata(root/'json-front.pdf')['title']=='JSON title' and call('read_file',{'deviceId':device,'path':'json-front.pdf'})['content'][0]['text']=='PDF file: json-front.pdf (1 pages) \n')
     if os.environ.get('AIC_PDF_MARKDOWN_OUTPUT'):
         pathlib.Path(os.environ['AIC_PDF_MARKDOWN_OUTPUT'],'front.pdf').write_bytes(front_before)
     if os.environ.get('AIC_TEST_CJK')=='1':
@@ -494,7 +505,7 @@ Third page marker"""
         check('generate actual Unicode Markdown fonts in isolated PDF worker',not cjk_result.get('isError'))
         cjk_read=call('read_file',{'deviceId':device,'path':'unicode.pdf'})
         cjk_text=' '.join(x.get('text','') for x in cjk_read['content'])
-        check('Unicode PDF extracts CJK and mixed ASCII with real ToUnicode',not cjk_read.get('isError') and all(v in cjk_text for v in ['中文标题','你好 Rust，繁體字。','重点内容','斜体','㶷𤈎','不不','城市','深圳','第二页内容','中文文档']))
+        check('Unicode PDF extracts CJK and mixed ASCII with real ToUnicode',not cjk_read.get('isError') and all(v in cjk_text for v in ['中文标题','你好 Rust，繁體字。','重点内容','斜体','㶷𤈎','不不','城市','深圳','第二页内容']) and cjk_read['content'][0]['text']=='PDF file: unicode.pdf (2 pages) \n' and embedded_pdf_metadata(root/'unicode.pdf')['title']=='中文文档')
         check('Unicode metadata and pagination',call('read_file',{'deviceId':device,'path':'unicode.pdf','offset':1,'length':1})['content'][1]['text'].strip().endswith('第二页内容'))
         check('Unicode PDF embeds real font subset, not entire font', (root/'unicode.pdf').stat().st_size<256*1024)
         check('insert Chinese Markdown page into existing PDF',not call('write_pdf',{'deviceId':device,'path':'unicode.pdf','outputPath':'unicode-insert.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'插入中文页面'}]}).get('isError'))
@@ -512,6 +523,10 @@ Third page marker"""
         before=len(url_seen)
         ans=urlcall(fixture_base+'/fixture.pdf')
         check('URL PDF parsed from fetched bytes without second fetch',not ans.get('isError') and any('first page' in x.get('text','') for x in ans['content']) and len(url_seen)==before+1)
+        url_pdf=(root/'front.pdf').read_bytes()
+        before=len(url_seen)
+        ans=urlcall(fixture_base+'/fixture.pdf')
+        check('URL PDF keeps existing embedded title presentation and single fetch',not ans.get('isError') and 'Title: Front Matter' in ans['content'][0]['text'] and '(2 pages)' in ans['content'][0]['text'] and any('First page marker' in x.get('text','') for x in ans['content']) and len(url_seen)==before+1)
 
     check('PDF page deletion writes separate output',not call('write_pdf',{'deviceId':device,'path':'preview.pdf','outputPath':'trimmed.pdf','content':[{'type':'delete','pageIndexes':[0]}]}).get('isError'))
     text='\n'.join(x.get('text','') for x in call('read_file',{'deviceId':device,'path':'trimmed.pdf'})['content']);check('PDF deletion preserved remaining content','second page' in text and 'first page' not in text)
@@ -531,19 +546,19 @@ Third page marker"""
         assert not r.get('isError'),r
         return r['content'][0]['text'],[x['text'].split(' -->\n',1)[1].strip() for x in r['content'][1:] if x['type']=='text']
     summary,pages=pdf_pages('nested.pdf')
-    check('nested PDF reads inherited fonts/page text and original metadata',pages==pdf_fixture['original']['pages'] and summary=='PDF file: nested.pdf, Author: Test Author, Title: Destination (3 pages) \n')
+    check('nested PDF reads inherited fonts/page text and keeps embedded original metadata',pages==pdf_fixture['original']['pages'] and summary=='PDF file: nested.pdf (3 pages) \n' and embedded_pdf_metadata(main_pdf)=={'isPdf':True,'totalPages':3,'title':pdf_fixture['original']['title'],'author':pdf_fixture['original']['author']})
     check('PDF negative offset ignores length',pdf_pages('nested.pdf',{'offset':-2,'length':1})[1]==pdf_fixture['original']['pages'][-2:])
     check('PDF length zero is metadata only',pdf_pages('nested.pdf',{'length':0})[1]==[])
     check('PDF offset past end is metadata only',pdf_pages('nested.pdf',{'offset':99})[1]==[])
     info=call('get_file_info',{'deviceId':device,'path':'nested.pdf'})['content'][0]['text']
-    check('PDF get_file_info includes author title page count',all(x in info for x in ['isPdf: true','totalPages: 3','title: Destination','author: Test Author']))
+    check('PDF public get_file_info matches frozen page count without embedded author/title',all(x in info for x in ['isPdf: true','totalPages: 3']) and 'title:' not in info and 'author:' not in info)
     for i,c in enumerate(pdf_fixture['cases']):
         out=f'pdf-case-{i}.pdf'
         ops=c['ops'] if i!=1 else json.dumps(c['ops'])
         r=call('write_pdf',{'deviceId':device,'path':'nested.pdf','outputPath':out,'content':ops})
         check(f'PDF upstream nested operation {i+1} succeeds',not r.get('isError'))
         sm,pg=pdf_pages(out)
-        check(f'PDF upstream nested operation {i+1} retains text/order and metadata',pg==c['expected']['pages'] and f"({len(pg)} pages)" in sm and 'Title: Destination' in sm and 'Author: Test Author' in sm)
+        check(f'PDF upstream nested operation {i+1} retains text/order and embedded metadata',pg==c['expected']['pages'] and sm==f'PDF file: {out} ({len(pg)} pages) \n' and embedded_pdf_metadata(root/out)=={'isPdf':True,'totalPages':len(pg),'title':pdf_fixture['original']['title'],'author':pdf_fixture['original']['author']})
         if os.environ.get('AIC_PDF_REFERENCE_OUTPUT'):
             pathlib.Path(os.environ['AIC_PDF_REFERENCE_OUTPUT'],out).write_bytes((root/out).read_bytes())
     check('insert Markdown with first-page layout and scoped override',not call('write_pdf',{'deviceId':device,'path':'nested.pdf','outputPath':'layout-insert.pdf','content':[{'type':'insert','pageIndex':1,'markdown':'Layout marker','pdfOptions':{'height':'8in'}}],'options':{'pdf_options':{'width':'6in'}}}).get('isError'))

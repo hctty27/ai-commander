@@ -12,6 +12,15 @@ const MAX_INPUT: usize = 7 * MIB;
 const MAX_OUTPUT: usize = 2 * MIB;
 pub const MODE: &str = "--internal-pdf-worker";
 
+// The local public tool matches the frozen adapter. Other callers,
+// including URL reads and existing internal requests, keep their prior format.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(crate) enum PdfReadPresentation {
+    #[default]
+    EmbeddedInfo,
+    LegacyLocal,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum Request {
@@ -46,6 +55,8 @@ enum Request {
         pdf: String,
         offset: i64,
         length: u64,
+        #[serde(default)]
+        presentation: PdfReadPresentation,
     },
     Metadata {
         pdf: String,
@@ -171,9 +182,11 @@ fn execute(request: Request) -> Result<Value> {
             pdf,
             offset,
             length,
+            presentation,
         } => crate::documents::pdf_read_local(
             &decode(&pdf)?,
             &json!({"offset":offset,"length":length}),
+            presentation,
         ),
         Request::Metadata { pdf } => crate::documents::pdf_metadata_local(&decode(&pdf)?),
         Request::Modify {
@@ -500,10 +513,23 @@ pub(crate) fn office_search(
 }
 
 pub fn read(bytes: &[u8], args: &Value) -> Result<Value> {
+    read_with_presentation(bytes, args, PdfReadPresentation::EmbeddedInfo)
+}
+
+pub(crate) fn read_local_display(bytes: &[u8], args: &Value) -> Result<Value> {
+    read_with_presentation(bytes, args, PdfReadPresentation::LegacyLocal)
+}
+
+fn read_with_presentation(
+    bytes: &[u8],
+    args: &Value,
+    presentation: PdfReadPresentation,
+) -> Result<Value> {
     let mut result = run(Request::Read {
         pdf: encode(bytes)?,
         offset: args["offset"].as_i64().unwrap_or(0),
         length: args["length"].as_u64().unwrap_or(1000),
+        presentation,
     })?;
     // Keep the user path in the parent; only substitute the display header.
     let summary = result["content"][0]["text"]
@@ -663,4 +689,32 @@ pub fn modify(
         "invalid PDF worker output signature"
     );
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn read_presentation_defaults_to_previous_worker_behavior() {
+        let old = r#"{"op":"Read","pdf":"","offset":0,"length":0}"#;
+        let request = serde_json::from_str::<Request>(old).unwrap();
+        assert!(matches!(
+            request,
+            Request::Read {
+                presentation: PdfReadPresentation::EmbeddedInfo,
+                ..
+            }
+        ));
+        let local = r#"{"op":"Read","pdf":"","offset":0,"length":0,"presentation":"LegacyLocal"}"#;
+        assert!(matches!(
+            serde_json::from_str::<Request>(local).unwrap(),
+            Request::Read {
+                presentation: PdfReadPresentation::LegacyLocal,
+                ..
+            }
+        ));
+        let invalid = r#"{"op":"Read","pdf":"","offset":0,"length":0,"presentation":"unexpected"}"#;
+        assert!(serde_json::from_str::<Request>(invalid).is_err());
+    }
 }

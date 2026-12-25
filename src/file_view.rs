@@ -586,11 +586,8 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
             .get("totalPages")
             .map(Value::to_string)
             .unwrap_or("undefined".into());
-        for k in ["title", "author"] {
-            if let Some(v) = meta[k].as_str().filter(|s| !s.is_empty()) {
-                extra += &format!("\n{k}: {v}")
-            }
-        }
+        // The frozen public PDF adapter does not forward embedded /Info
+        // title/author. The bounded Metadata worker retains both fields.
         "binary"
     } else if matches!(ext.as_str(), "xlsx" | "xlsm" | "xls") {
         let sheets = if ext == "xls" {

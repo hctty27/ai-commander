@@ -1,4 +1,4 @@
-use crate::wire::ok;
+use crate::{pdf_worker::PdfReadPresentation, wire::ok};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use lopdf::{Document, Object};
@@ -364,7 +364,34 @@ pub(crate) fn pdf_metadata_local(bytes: &[u8]) -> Result<Value> {
     let (_, pages) = flatten_pages(&mut doc)?;
     Ok(pdf_info(&doc, pages.len()))
 }
-pub(crate) fn pdf_read_local(bytes: &[u8], a: &Value) -> Result<Value> {
+fn pdf_summary(
+    path: &str,
+    count: usize,
+    meta: &Value,
+    presentation: PdfReadPresentation,
+) -> (String, usize) {
+    let mut embedded = format!("PDF file: {path}");
+    for (key, label) in [("author", "Author"), ("title", "Title")] {
+        if let Some(v) = meta[key].as_str().filter(|v| !v.is_empty()) {
+            embedded.push_str(&format!(", {label}: {v}"));
+        }
+    }
+    embedded.push_str(&format!(" ({count} pages) \n"));
+    // Retain the previous response-byte budget even when the frozen
+    // local public presentation omits embedded /Info author and title.
+    let budget = embedded.len();
+    let display = match presentation {
+        PdfReadPresentation::EmbeddedInfo => embedded,
+        PdfReadPresentation::LegacyLocal => format!("PDF file: {path} ({count} pages) \n"),
+    };
+    (display, budget)
+}
+
+pub(crate) fn pdf_read_local(
+    bytes: &[u8],
+    a: &Value,
+    presentation: PdfReadPresentation,
+) -> Result<Value> {
     let mut doc = checked_pdf(bytes)?;
     let (_, pages) = flatten_pages(&mut doc)?;
     let (start, end) = bounds(
@@ -373,15 +400,13 @@ pub(crate) fn pdf_read_local(bytes: &[u8], a: &Value) -> Result<Value> {
         a["length"].as_u64().unwrap_or(1000),
     );
     let meta = pdf_info(&doc, pages.len());
-    let mut summary = format!("PDF file: {}", a["path"].as_str().unwrap_or("URL"));
-    for (key, label) in [("author", "Author"), ("title", "Title")] {
-        if let Some(v) = meta[key].as_str().filter(|v| !v.is_empty()) {
-            summary.push_str(&format!(", {label}: {v}"));
-        }
-    }
-    summary.push_str(&format!(" ({} pages) \n", pages.len()));
+    let (summary, mut total) = pdf_summary(
+        a["path"].as_str().unwrap_or("URL"),
+        pages.len(),
+        &meta,
+        presentation,
+    );
     let mut content = vec![json!({"type":"text","text":summary})];
-    let mut total = summary.len();
     let mut extractor = crate::pdf_images::Extraction::new();
     for i in start..end {
         let p = (i + 1) as u32;
@@ -545,4 +570,32 @@ pub fn is_special(ext: &str) -> bool {
         ext,
         "pdf" | "docx" | "xlsx" | "xls" | "xlsm" | "png" | "jpg" | "jpeg" | "gif" | "webp"
     )
+}
+
+#[cfg(test)]
+mod pdf_summary_tests {
+    use super::*;
+
+    #[test]
+    fn local_omits_only_display_metadata_and_retains_old_budget() {
+        let path = "local (7 pages), Title path.pdf";
+        let title = "中文🙂 (9 pages) \n, Author: unusual";
+        let author = "作者 (2 pages) \nTitle: unusual";
+        let meta = json!({"title":title,"author":author});
+        let (full, full_budget) = pdf_summary(path, 2, &meta, PdfReadPresentation::EmbeddedInfo);
+        let (local, local_budget) = pdf_summary(path, 2, &meta, PdfReadPresentation::LegacyLocal);
+        assert_eq!(
+            full,
+            format!("PDF file: {path}, Author: {author}, Title: {title} (2 pages) \n")
+        );
+        assert_eq!(local, format!("PDF file: {path} (2 pages) \n"));
+        assert_eq!(local_budget, full_budget);
+        assert_eq!(full_budget, full.len());
+        assert!(local.len() < local_budget);
+        let empty = json!({"title":"","author":""});
+        assert_eq!(
+            pdf_summary(path, 2, &empty, PdfReadPresentation::EmbeddedInfo),
+            pdf_summary(path, 2, &empty, PdfReadPresentation::LegacyLocal)
+        );
+    }
 }

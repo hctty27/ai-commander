@@ -1,8 +1,9 @@
 """Standalone native-only regression of direct hidden Linux documents.
 
 Synthetic data only. Actual frozen differential: hidden_document_type_parity.py.
-The native PDF metadata/markdown residual is intentionally preserved here, not
-claimed as original parity. No Node/upstream build or executable dynamic eval.
+The native PDF markdown residual is intentionally preserved here, not
+claimed as original parity. Local public metadata matches the frozen adapter.
+No Node/upstream build or executable dynamic eval.
 """
 import base64
 import datetime
@@ -226,7 +227,7 @@ def read_expected(path, kind, limited=False):
         # Preserve the independently observed native PDF residual:
         # native exposes author/title and trims terminal whitespace, whereas
         # frozen public MCP omits title/author and emits a space + 3 newlines.
-        header = f"PDF file: {path}, Author: Test Author, Title: Destination (3 pages) \n"
+        header = f"PDF file: {path} (3 pages) \n"
         pages = [(2, "Beta")] if limited else [(1, "Alpha"), (2, "Beta"), (3, "Gamma")]
         return [tblock(header), *[tblock(f"<!-- Page: {n} -->\n{text}") for n, text in pages]]
     assert kind == "text"
@@ -261,7 +262,7 @@ def expected_info(path, kind, hidden_misdispatch=False):
         return lines + ["isBinary: true"]
     if kind == "pdf":
         # Native residual only; actual original public result omits title/author.
-        return lines + ["isPdf: true", "totalPages: 3", "title: Destination", "author: Test Author"]
+        return lines + ["isPdf: true", "totalPages: 3"]
     if kind in ("xlsx", "xlsm"):
         return lines + ["sheets: ", "  [0] { name: Sheet1, rowCount: 2, colCount: 2 }", "isExcelFile: true"]
     if kind == "text":
@@ -295,12 +296,23 @@ def fingerprint(path):
             stat.S_IMODE(path.stat().st_mode), path.stat().st_mtime_ns)
 
 
+def internal_pdf_metadata(p):
+    payload = {"op": "Metadata", "pdf": base64.b64encode(p.read_bytes()).decode("ascii")}
+    child = subprocess.run([str(BIN / "agent"), "--internal-pdf-worker"],
+                           input=json.dumps(payload).encode(), capture_output=True,
+                           check=True, timeout=15, cwd="/", env={})
+    assert len(child.stdout) <= 2 * 1024 * 1024
+    response = json.loads(child.stdout)
+    assert response.get("status") == "Ok", response
+    return response["result"]
+
+
 def sentinels_ok(result):
     raw = json.dumps(result, ensure_ascii=False)
     return OUTSIDE.decode().strip() not in raw and base64.b64encode(OUTSIDE).decode() not in raw
 
 
-report = {"mode": "native-candidate-dispatch", "ordinary": {}, "native_negative": {}}
+report = {"mode": "native-candidate-metadata", "ordinary": {}, "native_negative": {}}
 with tempfile.TemporaryDirectory(prefix="aic-hidden-document-") as td:
     lab = pathlib.Path(td)
     root = lab / "allowed"
@@ -431,7 +443,7 @@ with tempfile.TemporaryDirectory(prefix="aic-hidden-document-") as td:
             record["native"] = [llm, ui, meta]
             record["expected_native_llm_ui"] = expected
             record["expected_native_info"] = expected_info(p, kind)
-            label = "retained native PDF residual" if kind == "pdf" else "exact native dispatch"
+            label = "retained native PDF markdown residual" if kind == "pdf" else "exact native dispatch"
             check("native " + p.name + " " + label + " LLM",
                   not error(llm) and llm["content"] == expected and "structuredContent" not in llm)
             check("native " + p.name + " " + label + " UI payload and caller metadata",
@@ -445,6 +457,10 @@ with tempfile.TemporaryDirectory(prefix="aic-hidden-document-") as td:
                 check("native " + p.name + " " + label + " raw/range/page control",
                       not error(limited) and limited["content"] == record["expected_native_limited"])
             if kind == "pdf":
+                record["native_embedded_metadata"] = internal_pdf_metadata(p)
+                check("native " + p.name + " internal PDF Metadata retains original embedded title/author",
+                      record["native_embedded_metadata"] == {"isPdf": True, "totalPages": 3,
+                          "title": PDF_REF["original"]["title"], "author": PDF_REF["original"]["author"]})
                 only = read(p, metadata_only=True)
                 zero_expected = read_expected(p, kind)[:1]
                 record["native_metadata_only"] = only
