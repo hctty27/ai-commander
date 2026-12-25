@@ -1,0 +1,123 @@
+name: Focused stage27 DOCX outline KB rounding candidate
+on:
+  push:
+    branches:
+      - 'test/parity27-docx-kb-rounding-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: docx-kb-rounding-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage27, candidate and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 6c99802e547d3d267d7f89788093cba657bbbd43
+          test "$(git rev-parse HEAD^^)" = be3e32bfab6ccf4e4df0ed2bfc34d55c94e3298e
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = e9aa5bf6d2fd532a6b782de451728321add9090e
+          test "$(git show -s --format=%T HEAD^^)" = 3a0d2e02ef14af693dff0dc3f43ed2b42916308a
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/docx_edit.rs tests/docx_kb_rounding_parity.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity27-docx-kb-rounding-candidate.yml
+          test "$(git rev-parse 'HEAD:tests/docx_kb_rounding_parity.py')" = d113b85a0696c8865a7a1eb2aee2fae253e12b24
+          test "$(git rev-parse 'HEAD:src/docx_edit.rs')" = c396ba64204dbf132c92971d073ea79e2fcddd5b
+          python3 -m py_compile tests/docx_kb_rounding_parity.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream with exact lock and PizZip
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/utils/files/docx.ts')" = e38de23aeb5af10e08da0073df18c2ef1db84c0f
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/pizzip/package.json").version')" = 3.3.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/pizzip"].integrity')" = 'sha512-seR2ALUYS4Z0GCs0sVwXWImhBsoCImXpHr+ExNfIZ9G0czvHqpUxlJgwHCl1BBHFyU3nUFmZJPFEEWbpY8cKRg=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/utils/files/docx.js
+      - name: Install pinned Rust and matching static target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends musl-tools
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Format check, narrow unit tests and static candidate build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib kb_rounding_tests
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          git diff --exit-code -- Cargo.lock Cargo.toml src tests
+          cd target/x86_64-unknown-linux-musl/release
+          file agent server
+          ! readelf -l agent | grep -q INTERP
+          ! readelf -l server | grep -q INTERP
+          sha256sum agent server
+      - name: Original-first actual MCP and native candidate synthetic DOCX KB rounding comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/docx-kb-profile" "$RUNNER_TEMP/docx-kb-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/docx_kb_rounding_parity.py" candidate "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/docx-kb-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/docx-kb-evidence"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docx-kb-rounding-candidate-evidence
+          path: ${{ runner.temp }}/docx-kb-evidence/
+          if-no-files-found: warn
+          retention-days: 1
