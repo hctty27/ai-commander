@@ -1,0 +1,216 @@
+name: Focused exact33 PDF canonical phrase candidate
+on:
+  push:
+    branches:
+      - 'test/parity33-pdf-canonical-phrase-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pdf-canonical-phrase-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage33 candidate and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 76d1d1f2dd0047e986096855fe0c314d15f92ac8
+          test "$(git rev-parse HEAD^^)" = bc04c19c86d8fe1cc397184fa4e69b7d6e9baec1
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = df8b20f37f5f05b28e13e84c704000238565f5b7
+          test "$(git show -s --format=%T HEAD^^)" = 43886dc2ad192b2f069502bcc502c2a33e8b3ff5
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/documents.rs tests/pdf_canonical_phrase_baseline.py tests/pdf_canonical_phrase_candidate.py tests/pdf_canonical_phrase_probe.mjs tests/pdf_single_line_native.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity33-pdf-canonical-phrase-candidate.yml
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = a346342b696fdb7ce573d2a2b6de278051eaa422
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 2487652a4ebda6e64138f737c5064d5e49b31dd7
+          test "$(git rev-parse 'HEAD:tests/pdf_canonical_phrase_baseline.py')" = 664e8d2fe66abf765628dd394125186f6c2ce3a2
+          test "$(git rev-parse 'HEAD:tests/pdf_canonical_phrase_candidate.py')" = 64943e118805f70e33986bb56e13e23710e39c91
+          test "$(git rev-parse 'HEAD:tests/pdf_canonical_phrase_probe.mjs')" = fa617793e4c1686a5e9d4bd250fe228cb48a2735
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:src/pdf_images.rs')" = 9a60dc14e521127f8bb626eda090da4a18e10ba9
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:src/url_read.rs')" = 931a583d07589b104be4660ed28ac426bf3b2ffb
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          test "$(git rev-parse 'HEAD:tests/pdf_single_line_native.py')" = 1c9e28020ce673a220450c447dc3a7157a1f7e63
+          python3 -m py_compile tests/pdf_canonical_phrase_baseline.py tests/pdf_canonical_phrase_candidate.py tests/pdf_single_line_native.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - run: node --check tests/pdf_canonical_phrase_probe.mjs
+      - name: Build actual frozen upstream with exact lock and PDF parser
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/@opendocsg/pdf2md/package.json").version')" = 0.3.6
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@opendocsg/pdf2md"].integrity')" = 'sha512-bq6iZenVAcxZgVnQ/EJsQtBfgj9C+J9qYjvGwFyRTasbkCsN0ehzjhDQPmOmcHL4dN0l3yrrWRtENTp2/CMeDA=='
+          test "$(node -p 'require("./node_modules/unpdf/package.json").version')" = 1.9.1
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/unpdf"].integrity')" = 'sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/tools/pdf/lib/pdf2md.js
+      - name: Retrieve only exact stage33 verified artifacts from run 51826990786
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage33-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51826990786/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17864531853: ("agent-linux-x86_64-musl-preview", "sha256:c9e5063647c2eb08d1839fb9450ebf8dfba996c026dba43054a90688f759efe8"),
+              17864451927: ("server-linux-x86_64-musl-preview", "sha256:ec3b717e85be89f2aa028511be947ed08005ba11b3e683fd70b32b7892c51557"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51826990786
+              assert entry["workflow_run"]["head_sha"] == "bc04c19c86d8fe1cc397184fa4e69b7d6e9baec1"
+          print("PASS exact33 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17864531853 17864451927; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' c9e5063647c2eb08d1839fb9450ebf8dfba996c026dba43054a90688f759efe8 17864531853.zip ec3b717e85be89f2aa028511be947ed08005ba11b3e683fd70b32b7892c51557 17864451927.zip | sha256sum -c -
+          unzip -p 17864531853.zip agent > agent
+          unzip -p 17864531853.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17864451927.zip server > server
+          unzip -p 17864451927.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Install pinned Rust and matching static target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends musl-tools fonts-noto-cjk poppler-utils
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Pinned formatter exact source, narrow unit tests and static build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          mkdir -p "$RUNNER_TEMP/pdf-canonical-phrase-evidence"
+          # Record deterministic formatter-only differences, rather than
+          # requiring a second CI run for whitespace. No other files may change.
+          cargo +1.91.1 fmt
+          cargo +1.91.1 fmt --check
+          git diff --name-only > "$RUNNER_TEMP/pdf-canonical-phrase-evidence/changed-paths.txt"
+          test -z "$(grep -vE '^src/documents\.rs$' "$RUNNER_TEMP/pdf-canonical-phrase-evidence/changed-paths.txt" || true)"
+          git diff --no-ext-diff -- src/documents.rs | tee "$RUNNER_TEMP/pdf-canonical-phrase-evidence/formatter.patch"
+          git hash-object src/documents.rs | tee "$RUNNER_TEMP/pdf-canonical-phrase-evidence/formatted-blobs.txt"
+          sha256sum "$RUNNER_TEMP/pdf-canonical-phrase-evidence/formatter.patch"
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib pdf_blank_tests
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib blank_output_size_tests
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib ordinary_single_line_batch_json_growth_is_exact_and_nonshrinking
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib blank_pdf_batch_json_is_never_smaller_at_either_limit
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          git diff --no-ext-diff -- src/documents.rs | cmp - "$RUNNER_TEMP/pdf-canonical-phrase-evidence/formatter.patch"
+          git diff --name-only > "$RUNNER_TEMP/pdf-canonical-phrase-evidence/changed-paths.txt"
+          test -z "$(grep -vE '^src/documents\.rs$' "$RUNNER_TEMP/pdf-canonical-phrase-evidence/changed-paths.txt" || true)"
+          git hash-object src/documents.rs | cmp - "$RUNNER_TEMP/pdf-canonical-phrase-evidence/formatted-blobs.txt"
+          cd target/x86_64-unknown-linux-musl/release
+          file agent server
+          ! readelf -l agent | grep -q INTERP
+          ! readelf -l server | grep -q INTERP
+          sha256sum agent server
+      - name: Actual frozen original and exact33 same-path candidate differential
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/pdf-canonical-phrase-profile" "$RUNNER_TEMP/pdf-canonical-phrase-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BASELINE_BIN="$4" AIC_BIN="$5" "$6" "$7/tests/pdf_canonical_phrase_candidate.py" candidate "$7/frozen-upstream" "$8/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-canonical-phrase-profile" "$RUNNER_TEMP/aic-stage33-mcp" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-canonical-phrase-evidence"
+      - name: Existing PDF blank, metadata and hidden-doc regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in pdf_single_line_native pdf_blank_native pdf_public_metadata_native hidden_document_type_native; do
+            sudo unshare --net -- bash -ceu '
+              ip link set lo up
+              test "$(id -u "$1")" -ne 0
+              exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" "$5" "$6/tests/$8.py" "$7/$8.json"
+            ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-canonical-phrase-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-canonical-phrase-evidence" "$script"
+          done
+      - name: Existing native smoke and independent Poppler output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug "$RUNNER_TEMP/pdf-native-output"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/agent target/debug/agent
+          install -m 0755 target/x86_64-unknown-linux-musl/release/server target/debug/server
+          cmp target/debug/agent target/x86_64-unknown-linux-musl/release/agent
+          cmp target/debug/server target/x86_64-unknown-linux-musl/release/server
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_TEST_CJK=1 AIC_PDF_MARKDOWN_OUTPUT="$4" "$5" "$6/tests/smoke.py"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-canonical-phrase-profile" "$RUNNER_TEMP/pdf-native-output" "$(command -v python3)" "$PWD"
+          python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/pdf-native-output"
+      - name: Preserve actual synthetic evidence and exact formatter patch
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-canonical-phrase-candidate-evidence
+          path: ${{ runner.temp }}/pdf-canonical-phrase-evidence/
+          if-no-files-found: warn
+          retention-days: 1
