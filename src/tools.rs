@@ -1278,6 +1278,12 @@ impl Executor {
         json!({"fileName":full.file_name().unwrap_or_default().to_string_lossy(),"filePath":full.to_string_lossy(),"fileType":file_view::preview_type(&full,directory,image)})
     }
     fn read_local(&self, a: &Value) -> Result<Value> {
+        self.read_local_typed(a).map(|(value, _)| value)
+    }
+
+    // Keep the effective dispatch extension private so a batch never
+    // re-resolves the caller's alias or guesses its type from its spelling.
+    fn read_local_typed(&self, a: &Value) -> Result<(Value, String)> {
         let path = a["path"].as_str().context("missing path")?;
         let p = self.relative(path)?;
         let metadata = self.dir.metadata(&p)?;
@@ -1306,12 +1312,29 @@ impl Executor {
             if ui {
                 result["structuredContent"] = self.ui_metadata(&p, true, false)
             }
-            return Ok(result);
+            return Ok((result, file_view::extension(&p)));
         }
-        let ext = file_view::extension(&p);
+        // Unix ordinary reads already canonicalize/open once. Keep that
+        // capability-relative target and its held file for both format
+        // selection and bytes. Windows retains its existing dispatch.
+        let (resolved, held) = if cfg!(unix) {
+            let (target, file) = file_view::open_regular_target(&self.dir, &p)?;
+            (Some(target), Some(file))
+        } else {
+            (None, None)
+        };
+        let dispatch = match resolved.as_deref() {
+            Some(target) => file_view::ordinary_dispatch_path(&p, target),
+            None => p.as_path(),
+        };
+        let ext = file_view::extension(dispatch);
+        let read_bytes = |file, max| match file {
+            Some(file) => file_view::bytes_open(file, max),
+            None => file_view::bytes(&self.dir, &p, max),
+        };
         if let Some(mime) = file_view::image_mime(&ext, ui) {
             use base64::{Engine, engine::general_purpose::STANDARD};
-            let bytes = file_view::bytes(&self.dir, &p, 700000)?;
+            let bytes = read_bytes(held, 700000)?;
             let valid = match ext.as_str() {
                 "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
                 "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8]),
@@ -1326,13 +1349,15 @@ impl Executor {
             if ui {
                 let mut info = self.ui_metadata(&p, false, true);
                 info["mimeType"] = json!(mime);
-                return Ok(
+                return Ok((
                     json!({"content":[{"type":"text","text":data}],"structuredContent":info}),
-                );
+                    ext,
+                ));
             }
-            return Ok(
+            return Ok((
                 json!({"content":[{"type":"text","text":format!("Image file: {path} ({mime})\n")},{"type":"image","data":data,"mimeType":mime}]}),
-            );
+                ext,
+            ));
         }
         let default = self.config.read_limit();
         let offset = match a.get("offset") {
@@ -1351,14 +1376,20 @@ impl Executor {
                 args["length"] = json!(length);
                 args["path"] = json!(self.root.join(&p).to_string_lossy());
             }
-            documents::read_special(&ext, &self.raw_bytes(path)?, &args)?
+            documents::read_special(&ext, &read_bytes(held, MAX_BYTES)?, &args)?
         } else {
-            ok(file_view::text_read(&self.dir, &p, offset, length)?)
+            let text = match held {
+                Some(file) => {
+                    file_view::text_read_held(&self.dir, dispatch, Some(file), offset, length)?
+                }
+                None => file_view::text_read(&self.dir, &p, offset, length)?,
+            };
+            ok(text)
         };
         if ui && !result["isError"].as_bool().unwrap_or(false) {
             result["structuredContent"] = self.ui_metadata(&p, false, false)
         }
-        Ok(result)
+        Ok((result, ext))
     }
     fn read_multi(&self, a: &Value) -> Result<Value> {
         let paths = a["paths"].as_array().context("paths must be an array")?;
@@ -1369,8 +1400,8 @@ impl Executor {
         let read_limit = self.config.read_limit();
         for path in paths {
             let path = path.as_str().context("path must be string")?;
-            let result = self.read_local(&json!({"path":path,"length":read_limit}));
-            let result = match result {
+            let result = self.read_local_typed(&json!({"path":path,"length":read_limit}));
+            let (result, ext) = match result {
                 Ok(v) => v,
                 Err(e) => {
                     summary.push(format!("{path}: Error - {e:#}"));
@@ -1392,7 +1423,6 @@ impl Executor {
                 .context("missing file result")?
                 .clone();
             let header = format!("\n--- {path} contents: ---\n");
-            let ext = file_view::extension(Path::new(path));
             if ext == "pdf"
                 && file_items
                     .first()
