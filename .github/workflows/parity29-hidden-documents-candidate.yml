@@ -1,0 +1,151 @@
+name: Focused exact29 hidden direct document dispatch candidate
+on:
+  push:
+    branches:
+      - 'test/parity29-hidden-documents-fmt-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hidden-documents-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage29 and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 2ba4023afc717921f709cb46bbba88d9980684dd
+          test "$(git rev-parse HEAD^^)" = 9c51eeb913782400664d7e2096cb019700afe82c
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = a8d918eb4d30f2aac9a9fd21a6c61250b96c2ab6
+          test "$(git show -s --format=%T HEAD^^)" = 6f823991f55d31f07a5bf05b37dc158f8e2ee02f
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/file_view.rs src/tools.rs tests/hidden_document_type_parity.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity29-hidden-documents-candidate.yml
+          test "$(git rev-parse 'HEAD:tests/hidden_document_type_parity.py')" = 646010692cb5ad76fea87a264c2d3e92635500d6
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = 6ad9bcc8098d7d9e92efaa6f68740d80c065f047
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = d487675dc7a33ea8db57f320d63a0b08196badf9
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = df6f3a42852a918911fe56da6fa8ed7349e3fa74
+          test "$(git rev-parse 'HEAD:tests/pdf_page_fixture.json')" = 8c89bdf0d5223998ea09f6f6bda43c2194d9393b
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          python3 -m py_compile tests/hidden_document_type_parity.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream with exact lock and document packages
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/utils/files/docx.ts')" = e38de23aeb5af10e08da0073df18c2ef1db84c0f
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(git rev-parse 'HEAD:src/utils/files/excel.ts')" = ac10ecc3ca19fd6a627824e97b0486d9639b160a
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/pizzip/package.json").version')" = 3.3.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/pizzip"].integrity')" = 'sha512-seR2ALUYS4Z0GCs0sVwXWImhBsoCImXpHr+ExNfIZ9G0czvHqpUxlJgwHCl1BBHFyU3nUFmZJPFEEWbpY8cKRg=='
+          node --input-type=commonjs <<'JS'
+          const fs = require('node:fs');
+          const lock = require('./package-lock.json');
+          const pkgs = [
+            ['exceljs', '4.4.0', 'sha512-XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg=='],
+            ['@opendocsg/pdf2md', '0.3.6', 'sha512-bq6iZenVAcxZgVnQ/EJsQtBfgj9C+J9qYjvGwFyRTasbkCsN0ehzjhDQPmOmcHL4dN0l3yrrWRtENTp2/CMeDA=='],
+            ['unpdf', '1.9.1', 'sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA==']
+          ];
+          for (const [name, version, integrity] of pkgs) {
+            const key = 'node_modules/' + name;
+            if (JSON.parse(fs.readFileSync(key + '/package.json')).version !== version
+                || lock.packages[key].integrity !== integrity) throw Error('package mismatch: ' + name);
+            console.log(name, version, integrity);
+          }
+          JS
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/utils/files/docx.js
+      - name: Install pinned Rust and matching static target
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends musl-tools
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Format check and single static candidate build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          git diff --exit-code -- Cargo.lock Cargo.toml src tests
+          cd target/x86_64-unknown-linux-musl/release
+          file agent server
+          ! readelf -l agent | grep -q INTERP
+          ! readelf -l server | grep -q INTERP
+          sha256sum agent server
+      - name: Original-first actual MCP and native synthetic hidden-document dispatch candidate comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/hidden-docs-profile" "$RUNNER_TEMP/hidden-docs-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/hidden_document_type_parity.py" candidate-dispatch "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/hidden-docs-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/hidden-docs-evidence"
+      - name: Narrow native unit regression for held direct dispatch and stale metadata
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib ordinary_read_extension_tests -- --nocapture
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hidden-documents-candidate-evidence
+          path: ${{ runner.temp }}/hidden-docs-evidence/
+          if-no-files-found: warn
+          retention-days: 1
