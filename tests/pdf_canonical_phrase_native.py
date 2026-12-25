@@ -408,6 +408,9 @@ def default_bodies(name):
     return BASELINE_FULL[name]
 
 def expected_bodies(name,numbers,local):
+    # Stage35 exact two-line paragraph; historical default body remains in BASELINE_FULL.
+    if local and name=="paragraph.pdf":
+        return ["Alpha beta \n\n\n"] if numbers==[1] else []
     bodies=QUALIFIER_FULL.get(name,BASELINE_FULL[name]) if local else default_bodies(name)
     return [bodies[p-1] for p in numbers]
 
