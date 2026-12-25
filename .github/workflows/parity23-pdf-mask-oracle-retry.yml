@@ -1,0 +1,238 @@
+name: Focused parity 23 PDF mask oracle cleanup retry
+on:
+  push:
+    branches:
+      - 'test/parity23-pdf-mask-oracle-retry-once'
+permissions:
+  contents: read
+concurrency:
+  group: parity23-pdf-mask-oracle-retry-once-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pdf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - name: Verify exact combined candidate and two test-only cleanup lines
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 0153b6b5e0b289803b1eee0a1989e4d8d3b8a731
+          test "$(git rev-parse HEAD^^)" = c7ec55808f2e4439f5a0be0b144fcb2d183aeb34
+          test "$(git rev-parse HEAD^^^)" = 96cee55b3d81598a230e17c6f7f10e92b152ec35
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^^^)" = e10f45485c1153244a2c550caa2788b6e1f1117c
+          test "$(git show -s --format=%T HEAD^^)" = b3a3d1b0e3c0cd676c84d3f43420b1dd41e92f5d
+          test "$(git show -s --format=%T HEAD^)" = 0c00c3cb6097a6fb8492a4d8b2e8341e9a7879a8
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity23-pdf-mask-oracle-retry.yml
+          test "$(git diff --name-only HEAD^^ HEAD^)" = tests/upstream_pdf_explicit_mask_reference.mjs
+          printf '%s\n' src/tools.rs src/relay.rs tests/write_origin_parity.py src/pdf_images.rs tests/pdf_explicit_mask_parity.py tests/pdf_mask_fixture.json tests/upstream_pdf_explicit_mask_reference.mjs | LC_ALL=C sort > "$RUNNER_TEMP/expected-paths"
+          git diff --name-only HEAD^^^ HEAD^^ | LC_ALL=C sort > "$RUNNER_TEMP/actual-paths"
+          cmp "$RUNNER_TEMP/expected-paths" "$RUNNER_TEMP/actual-paths"
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 0ebb18b17907fa70d67b8f2052d445b3b31ce63a
+          test "$(git rev-parse 'HEAD:src/relay.rs')" = 3293d863d432214c271efae77322132ff3929593
+          test "$(git rev-parse 'HEAD:tests/write_origin_parity.py')" = 3f0d984f50a501ed23ec1051783520ffc922ba9c
+          test "$(git rev-parse 'HEAD:src/pdf_images.rs')" = 15563b251d6be4468e41030195b0f9fdd375829f
+          test "$(git rev-parse 'HEAD:tests/pdf_explicit_mask_parity.py')" = 6b73bc92910fc30450ec74fcf48560fc833b4527
+          test "$(git rev-parse 'HEAD:tests/pdf_mask_fixture.json')" = 1cdbf3a2cf6d0af9f0adca0728eb68fad1b2937b
+          test "$(git rev-parse 'HEAD^^:tests/upstream_pdf_explicit_mask_reference.mjs')" = 88458dc6bff5361ad5a7e7fe127c7770fdbd4b96
+          test "$(git rev-parse 'HEAD:tests/upstream_pdf_explicit_mask_reference.mjs')" = 359566a2ab32268cdebc7920b7e6449b78821553
+          git show HEAD^^:tests/upstream_pdf_explicit_mask_reference.mjs | sed -e 's/await doc\.destroy();/await doc.loadingTask.destroy();/' -e 's/await noneDoc\.destroy();/await noneDoc.loadingTask.destroy();/' | cmp - tests/upstream_pdf_explicit_mask_reference.mjs
+          git rev-parse HEAD HEAD^ HEAD^^ HEAD^^^
+      - name: Check out exact public DesktopCommanderMCP original once
+        uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Verify upstream blobs, install locked dependencies and compile once
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/pdf/extract-images.ts')" = ba523f6496a1fb489462b56d0912d4aee165549d
+          test "$(git rev-parse 'HEAD:src/tools/pdf/utils.ts')" = d35530ecd4ce0d571f7c16087e4dfc2a7842942e
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(git rev-parse 'HEAD:src/tools/schemas.ts')" = bbdb466a2af295e1c20c2f88e09736fb207ead01
+          test "$(git rev-parse 'HEAD:src/tools/edit.ts')" = 61810f58f3a4791903eab60fabf260cbb923141c
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          # npm ci verifies tarball integrity from the exact frozen lock;
+          # reject a different installed decoder or lock dependency.
+          python3 - <<'PY'
+          import json, pathlib
+          locked = json.loads(pathlib.Path("package-lock.json").read_text())["packages"]
+          expected = {
+              "unpdf": ("1.9.1", "sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=="),
+              "sharp": ("0.35.5", "sha512-Ywn4OnzGukp7CDMrp08RQ50YKmuwG47brZgIVPTvBaaAfQlRlygrRqSrxdCiL9M+LlzLBiJ68IR1QqvzHyjC7g=="),
+          }
+          for name, (version, integrity) in expected.items():
+              entry = locked["node_modules/" + name]
+              installed = json.loads((pathlib.Path("node_modules") / name / "package.json").read_text())
+              assert entry["version"] == installed["version"] == version
+              assert installed["name"] == name
+              assert entry["integrity"] == integrity
+              print("PASS installed frozen dependency", name, version, integrity)
+          PY
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/tools/pdf/extract-images.js
+          test -f dist/utils/files/pdf.js
+          test -f dist/tools/edit.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/tools/pdf/extract-images.js dist/utils/files/pdf.js dist/tools/edit.js dist/handlers/filesystem-handlers.js
+      - name: First gate - actual frozen PDF raw samples and WebP
+        id: pdf_oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/pdf-reference"
+          mkdir -p "$d" "$RUNNER_TEMP/pdf-oracle-home"
+          python3 -m py_compile tests/pdf_explicit_mask_parity.py
+          python3 tests/pdf_explicit_mask_parity.py fixture "$d/fixtures"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" DESKTOP_COMMANDER_DISABLE_TELEMETRY=1 \
+              "$4" "$5/tests/upstream_pdf_explicit_mask_reference.mjs" "$5/frozen-upstream" "$6/fixtures" "$6/oracle"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-oracle-home" "$(command -v node)" "$PWD" "$d"
+          # Reuse the actual locked decoder from this installation, not a
+          # second registry fetch or a separately selected decoder version.
+          tar -C frozen-upstream -czf "$d/decoder.tar.gz" package.json package-lock.json node_modules/sharp node_modules/@img node_modules/detect-libc node_modules/semver
+          mkdir -p "$RUNNER_TEMP/decoder-probe"
+          tar -xzf "$d/decoder.tar.gz" -C "$RUNNER_TEMP/decoder-probe"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            cd "$4"
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+              "$5" -e '"'"'const s=require("sharp"); if(s.versions.sharp!=="0.35.5") throw Error("wrong Sharp"); s({create:{width:2,height:2,channels:4,background:"red"}}).webp().toBuffer().then(x=>s(x).raw().toBuffer()).then(x=>{if(!x.length)throw Error("empty");console.log("PASS exact locked decoder archive",s.versions.sharp)}).catch(e=>{console.error(e);process.exitCode=1})'"'"'
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-oracle-home" "$RUNNER_TEMP/decoder-probe" "$(command -v node)"
+          (
+            cd "$d"
+            find fixtures oracle -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            sha256sum decoder.tar.gz
+          ) > "$d/SHA256SUMS"
+          test "$(find "$d/oracle" -name 'case-*.json' -type f | wc -l)" = 3
+          manifest="$(sha256sum "$d/SHA256SUMS" | cut -d ' ' -f1)"
+          printf '%s\n' "manifest_sha=$manifest" | tee -a "$GITHUB_OUTPUT"
+      - name: Install pinned Rust only after the actual frozen PDF gate
+        run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Fail on a formatting delta without changing exact reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Focused PDF raw-sample and existing regression units (only after oracle)
+        id: pdf_unit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --lib pdf_images::tests --color never -- --nocapture | tee "$RUNNER_TEMP/pdf-unit.txt"
+          grep -F '4 passed; 0 failed' "$RUNNER_TEMP/pdf-unit.txt"
+      - name: Retrieve the immutable verified previous-run baseline and candidate MCP archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-focused-mcp"
+          mkdir -p "$d/baseline" "$d/candidate"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51739350623/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json,sys
+          entries={x["id"]:x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          a=entries[17830572501]
+          assert a["name"] == "aic-parity23-followup-mcp"
+          assert a["digest"] == "sha256:36dbbd93bddc2e88716e03a83a18b90b49748a98e0e2dc0f04341f2790e5bdb9"
+          assert not a["expired"]
+          assert a["workflow_run"]["id"] == 51739350623
+          assert a["workflow_run"]["head_sha"] == "ed2ee5f0dfb938de656e82fb02908d182c33b656"
+          print("PASS exact previous-run MCP artifact identifier, head and outer digest")
+          PY
+          curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/17830572501/zip' -o "$d/17830572501.zip"
+          cd "$d"
+          printf '%s  %s\n' 36dbbd93bddc2e88716e03a83a18b90b49748a98e0e2dc0f04341f2790e5bdb9 17830572501.zip | sha256sum -c -
+          unzip -p 17830572501.zip SHA256SUMS > SHA256SUMS
+          printf '%s  %s\n' \
+            f844161804b7bbc44d389cd256b05dc249cb684620401fae6fa72d3b9e179025 baseline/agent \
+            a0cdd12e43139634281640cd24ce22b1385d9cae74f9bef23246f017e4ea4ee9 baseline/server \
+            dfcd63ff432fdfe48012223ab585d6968902d2c9a311796893832db918aafeb9 candidate/agent \
+            d1ad96b386bfce6e4f62999ba19263970517ecc9505690f0ca729c215f410955 candidate/server > expected-SHA256SUMS
+          cmp expected-SHA256SUMS SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 4
+          for binary in baseline/agent baseline/server candidate/agent candidate/server; do
+            unzip -p 17830572501.zip "$binary" > "$binary"
+          done
+          sha256sum -c SHA256SUMS
+          chmod 0755 baseline/agent baseline/server candidate/agent candidate/server
+          sha256sum baseline/agent baseline/server candidate/agent candidate/server
+      - name: Verify actual same-run PDF reference and locked decoder
+        shell: bash
+        env:
+          PDF_MANIFEST: ${{ steps.pdf_oracle.outputs.manifest_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PDF_MANIFEST" =~ ^[0-9a-f]{64}$ ]]
+          cd "$RUNNER_TEMP/pdf-reference"
+          printf '%s  %s\n' "$PDF_MANIFEST" SHA256SUMS | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          test "$(find oracle -name 'case-*.json' -type f | wc -l)" = 3
+          mkdir -p "$RUNNER_TEMP/frozen-decoder"
+          tar -xzf decoder.tar.gz -C "$RUNNER_TEMP/frozen-decoder"
+      - name: Compare exact23 baseline omissions and candidate full actual MCP output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pdf-mcp-home"
+          run_pdf() {
+            sudo unshare --net -- bash -ceu '
+              ip link set lo up
+              exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" \
+                "$4" "$5/tests/pdf_explicit_mask_parity.py" "$6" "$7" --bin "$8"
+            ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-mcp-home" "$(command -v python3)" "$PWD" "$1" "$2" "$3"
+          }
+          run_pdf baseline "$RUNNER_TEMP/pdf-baseline-results" "$RUNNER_TEMP/aic-focused-mcp/baseline"
+          run_pdf candidate "$RUNNER_TEMP/pdf-candidate-results" "$RUNNER_TEMP/aic-focused-mcp/candidate"
+      - name: Decode native actual WebP with the same locked original decoder and enforce gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/pdf-reference"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" DESKTOP_COMMANDER_DISABLE_TELEMETRY=1 \
+              "$4" "$5/tests/upstream_pdf_explicit_mask_reference.mjs" "$6" "$7/fixtures" "$7/oracle" "$8"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-mcp-home" "$(command -v node)" "$PWD" "$RUNNER_TEMP/frozen-decoder" "$d" "$RUNNER_TEMP/pdf-candidate-results"
