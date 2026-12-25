@@ -1,0 +1,176 @@
+name: Focused exact42 ordinary ignore-file BOM candidate
+on:
+  push:
+    branches:
+      - 'test/parity42-ignore-bom-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ignore-bom-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage42 and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 5ffaac65279b6afe0bc12c58c382a414d0f822dc
+          test "$(git rev-parse HEAD^^)" = 2605b9dc20fbac9badb35e89b09ed4a4e6c3d2cb
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = 5a308e3ac86522e74ff74cbc07bd05c3aa4f3395
+          test "$(git show -s --format=%T HEAD^^)" = 4368fd6253222daa8829417e59f16ba34d4a97a8
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/search.rs tests/search_ignore_bom_parity.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity42-ignore-bom-candidate.yml
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = fd640a0c3cca6d2f6cb944dae72b4ea5b95c39e3
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          test "$(git rev-parse 'HEAD:src/search.rs')" = 304e060476ed9562f89ceed08027d5ba643f1d6c
+          test "$(git rev-parse 'HEAD:tests/search_directory_exclusion_native.py')" = d46102e90a439529f87e567b1c7419005535cd99
+          test "$(git rev-parse 'HEAD:tests/search_wildcard_directory_exclusion_native.py')" = da296c451923ea06c144ca12f3ac1350b4f2681f
+          test "$(git rev-parse 'HEAD:tests/search_ignore_bom_parity.py')" = f38cd02e5a3b7942ee99c579f3f3d0b3494c4a64
+          test "$(git rev-parse 'HEAD:tests/search_nested_git_boundary_native.py')" = 589cda96936b19911471f4adf3d85ad4f132149f
+          test "$(git rev-parse 'HEAD:tests/search_question_directory_exclusion_native.py')" = 55d756595a788466e79bd03253db968b56202a1f
+          python3 -m py_compile tests/search_ignore_bom_parity.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream with exact lock and packaged ripgrep
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/search-manager.ts')" = f37df7539d4853e66b76be73a463ef33bcba1d0d
+          test "$(git rev-parse 'HEAD:src/handlers/search-handlers.ts')" = d89d37d680d80340f59ae75de7a3198379c9d168
+          test "$(git rev-parse 'HEAD:src/handlers/search-answers.ts')" = 4a35080726aeccda7736fed5055d5e2f933106a5
+          test "$(git rev-parse 'HEAD:src/utils/internal-facts.ts')" = 760d819376c1f04098e0f726c6616eb906e96ea7
+          test "$(git rev-parse 'HEAD:src/utils/ripgrep-resolver.ts')" = 2fdf6a48da1f2216fe02fb4e972e6ab71eea249c
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep=14.1.0-1 unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/@vscode/ripgrep/package.json").version')" = 1.18.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@vscode/ripgrep"].integrity')" = 'sha512-ns5lWe44tSfbTMbVUsyB+I1819PVSw4AdpgK0RNkzfWfwy6+3IUNSxwSrfTno1/oWaS/hERNz+XLWVyga2aJBQ=='
+          test "$(node -p 'require("./node_modules/@vscode/ripgrep-linux-x64/package.json").version')" = 1.18.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@vscode/ripgrep-linux-x64"].integrity')" = 'sha512-mQ3bVrUpnD2vs7QT0vX90Lt0cnUq467uFtEktIdsJJmW296RoSULRGqWgzG1AKxyBpNDD6l4ZO4qKf6SgyC23Q=='
+          test -f node_modules/@vscode/ripgrep-linux-x64/bin/rg
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          test -f dist/search-manager.js
+          test -f dist/handlers/search-handlers.js
+          test -f dist/handlers/search-answers.js
+          test -f dist/utils/ripgrep-resolver.js
+          sha256sum package-lock.json dist/server.js dist/search-manager.js dist/handlers/search-handlers.js node_modules/@vscode/ripgrep-linux-x64/bin/rg
+      - name: Retrieve only exact stage42 verified artifacts from run 51863146731
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage42-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51863146731/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17878743379: ("agent-linux-x86_64-musl-preview", "sha256:06fa142b18c765ae4f0eb4ebfbde079fbfaae3090915ff0122f577d76f5f5678"),
+              17878678724: ("server-linux-x86_64-musl-preview", "sha256:eb7617a3a138359feaf16161c8e661b830818c9bd6e97689811e2a7f5ef34aef"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51863146731
+              assert entry["workflow_run"]["head_sha"] == "2605b9dc20fbac9badb35e89b09ed4a4e6c3d2cb"
+          print("PASS exact42 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17878743379 17878678724; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' 06fa142b18c765ae4f0eb4ebfbde079fbfaae3090915ff0122f577d76f5f5678 17878743379.zip eb7617a3a138359feaf16161c8e661b830818c9bd6e97689811e2a7f5ef34aef 17878678724.zip | sha256sum -c -
+          unzip -p 17878743379.zip agent > agent
+          unzip -p 17878743379.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17878678724.zip server > server
+          unzip -p 17878678724.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Build exact candidate and record formatter patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          cargo +1.91.1 fmt
+          git diff -- src/search.rs | tee "$RUNNER_TEMP/ignore-bom-format.patch"
+          git hash-object src/search.rs | tee "$RUNNER_TEMP/ignore-bom-formatted.sha"
+          git diff --exit-code -- . ':!src/search.rs'
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked
+          cargo +1.91.1 test --locked --lib search::tests::bounded_ignore_bom_is_first_line_only -- --exact --nocapture
+          git diff -- src/search.rs | cmp "$RUNNER_TEMP/ignore-bom-format.patch" -
+          git hash-object src/search.rs | tee "$RUNNER_TEMP/ignore-bom-postbuild.sha"
+          cmp "$RUNNER_TEMP/ignore-bom-formatted.sha" "$RUNNER_TEMP/ignore-bom-postbuild.sha"
+          git diff --exit-code -- . ':!src/search.rs'
+      - name: Original-first actual MCP and exact42 ignore-file BOM comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/ignore-bom-profile" "$RUNNER_TEMP/ignore-bom-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" AIC_CANDIDATE_BIN="$6/target/debug" \
+              "$5" "$6/tests/search_ignore_bom_parity.py" candidate "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/ignore-bom-profile" "$RUNNER_TEMP/aic-stage42-mcp" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/ignore-bom-evidence"
+      - name: Preserve earlier literal wildcard nested git and question regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            for suite in search_directory_exclusion_native search_wildcard_directory_exclusion_native search_nested_git_boundary_native search_question_directory_exclusion_native; do
+              runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4/target/debug" "$5" "$4/tests/$suite.py"
+            done
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/ignore-bom-profile" "$PWD" "$(command -v python3)"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ignore-bom-candidate-evidence
+          path: ${{ runner.temp }}/ignore-bom-evidence/
+          if-no-files-found: warn
+          retention-days: 1
