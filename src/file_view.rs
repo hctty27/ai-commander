@@ -531,8 +531,48 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
         m.is_file()
     ))
 }
+// Specialized synthetic profiling only. Unmarked builds expand to the
+// original expression, preserving every operation and its ordering.
+#[cfg(aic_dir_profile)]
+thread_local! {
+    static DIRECTORY_PROFILE: std::cell::RefCell<[(u64, u128); 9]> = const {
+        std::cell::RefCell::new([(0, 0); 9])
+    };
+}
+#[cfg(aic_dir_profile)]
+pub fn directory_profile_take() -> Value {
+    const LABELS: [&str; 9] = [
+        "initial_metadata", "read_dir_open", "iteration_names", "sort_names",
+        "path_join", "entry_metadata", "render_row", "final_join", "canonicalize",
+    ];
+    let counts = DIRECTORY_PROFILE.with(|p| std::mem::replace(&mut *p.borrow_mut(), [(0, 0); 9]));
+    json!(LABELS.into_iter().zip(counts).map(|(label, (calls, ns))| {
+        json!({"stage": label, "calls": calls, "elapsed_ns": ns})
+    }).collect::<Vec<_>>())
+}
+#[cfg(aic_dir_profile)]
+macro_rules! list_profile {
+    ($slot:expr, $work:expr) => {{
+        let start = std::time::Instant::now();
+        let value = $work;
+        let ns = start.elapsed().as_nanos();
+        DIRECTORY_PROFILE.with(|p| {
+            let mut p = p.borrow_mut();
+            p[$slot].0 += 1;
+            p[$slot].1 += ns;
+        });
+        value
+    }}
+}
+#[cfg(not(aic_dir_profile))]
+macro_rules! list_profile {
+    ($slot:expr, $work:expr) => { $work }
+}
+
 pub(crate) fn list(dir: &Dir, p: &Path, depth: u64) -> Result<String> {
-    if let Ok(m) = dir.metadata(p) {
+    #[cfg(aic_dir_profile)]
+    DIRECTORY_PROFILE.with(|p| *p.borrow_mut() = [(0, 0); 9]);
+    if let Ok(m) = list_profile!(0, dir.metadata(p)) {
         if m.is_file() {
             return Ok(format!(
                 "[FILE] {}",
@@ -542,7 +582,7 @@ pub(crate) fn list(dir: &Dir, p: &Path, depth: u64) -> Result<String> {
     }
     let mut rows = Vec::new();
     walk(dir, p, Path::new(""), depth.min(5), true, &mut rows)?;
-    Ok(rows.join("\n"))
+    Ok(list_profile!(7, rows.join("\n")))
 }
 fn walk(
     dir: &Dir,
@@ -563,7 +603,7 @@ fn walk(
     } else {
         display.to_string_lossy().into_owned()
     };
-    let entries = match dir.read_dir(p) {
+    let entries = match list_profile!(1, dir.read_dir(p)) {
         Ok(e) => e,
         Err(e) => {
             rows.push(if e.kind()==std::io::ErrorKind::NotFound{format!("[NOT_FOUND] {label} — path does not exist")}else{format!("[DENIED] {label} — not accessible (permission denied, cloud-only file, or Full Disk Access not granted)")});
@@ -571,13 +611,15 @@ fn walk(
         }
     };
     let mut names = Vec::new();
-    for e in entries.take(MAX_COUNT + 1) {
-        let e = e?;
-        names.push(e.file_name())
-    }
+    list_profile!(2, {
+        for e in entries.take(MAX_COUNT + 1) {
+            let e = e?;
+            names.push(e.file_name())
+        }
+    });
     let overflow = names.len() > MAX_COUNT;
     names.truncate(MAX_COUNT);
-    names.sort();
+    list_profile!(3, names.sort());
     let total = names.len();
     let take = if top {
         total.min(MAX_ENTRIES)
@@ -589,18 +631,17 @@ fn walk(
             rows.push("[WARNING] directory listing reached bounded result limit".into());
             return Ok(());
         }
-        let full = p.join(&name);
-        let rel = display.join(&name);
+        let (full, rel) = list_profile!(4, (p.join(&name), display.join(&name)));
         // Capability metadata may follow an internal symlink, never an external
         // one. Do not recurse into a target that cannot be safely resolved.
-        let directory = dir.metadata(&full).is_ok_and(|m| m.is_dir());
-        rows.push(format!(
+        let directory = list_profile!(5, dir.metadata(&full)).is_ok_and(|m| m.is_dir());
+        list_profile!(6, rows.push(format!(
             "{} {}",
             if directory { "[DIR]" } else { "[FILE]" },
             rel.display()
-        ));
+        )));
         if directory && depth > 1 {
-            if let Ok(actual) = dir.canonicalize(&full) {
+            if let Ok(actual) = list_profile!(8, dir.canonicalize(&full)) {
                 walk(dir, &actual, &rel, depth - 1, false, rows)?
             }
         }

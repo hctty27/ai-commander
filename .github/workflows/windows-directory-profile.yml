@@ -1,0 +1,90 @@
+name: Windows native directory capability-stage cost profile
+on:
+  push:
+    branches: ['test/windows-directory-profile-20261225']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-directory-profile:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact unchanged capability dependency and native machine
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse 'HEAD^') -ne '98e9af11bdac3ab06a492b50a57b0a8d4511a33d') { throw 'incorrect current parent' }
+          if ((git rev-parse '98e9af11bdac3ab06a492b50a57b0a8d4511a33d^{tree}') -ne '123ec926dc7e7d1580f06c3c8f9fdc009e827a56') { throw 'incorrect exact source tree' }
+          git diff --exit-code HEAD^ -- Cargo.toml Cargo.lock
+          if (-not $?) { throw 'unexpected dependency change' }
+          $changed=@(git diff --name-only HEAD^ -- src)
+          if (($changed -join ',') -cne 'src/file_view.rs,src/tools.rs') { throw 'unexpected source changes' }
+          git diff HEAD^ -- src
+          Select-String Cargo.lock -Pattern 'name = "cap-primitives"','name = "cap-std"' -Context 0,3
+          git worktree add --detach "$env:RUNNER_TEMP\aic-dir-clean-source" 98e9af11bdac3ab06a492b50a57b0a8d4511a33d
+          if (-not $?) {throw 'exact clean checkout failed'}
+          Copy-Item examples/windows_directory_profile.rs "$env:RUNNER_TEMP\aic-dir-clean-source\examples\windows_directory_profile.rs"
+          if ((Get-FileHash examples/windows_directory_profile.rs).Hash -cne (Get-FileHash "$env:RUNNER_TEMP\aic-dir-clean-source\examples\windows_directory_profile.rs").Hash) {throw 'driver mismatch'}
+          if ((git -C frozen-upstream rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'wrong frozen reference' }
+          git hash-object examples/windows_directory_profile.rs tests/windows_directory_profile_reference.mjs tests/windows_directory_profile.py
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,TotalVisibleMemorySize
+          node --version
+          python --version
+          rustup toolchain install 1.91.1 --profile minimal
+      - name: Build real frozen public handlers
+        working-directory: frozen-upstream
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          .\node_modules\.bin\tsc.cmd
+      - name: Build distinct exact clean and marked release drivers
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:CARGO_TARGET_DIR="$env:RUNNER_TEMP\aic-dir-clean-target"
+          Push-Location "$env:RUNNER_TEMP\aic-dir-clean-source"
+          try {
+            cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example windows_directory_profile --color never
+            if (-not $?) {throw 'clean build failed'}
+          } finally {Pop-Location}
+          Copy-Item "$env:CARGO_TARGET_DIR\release\examples\windows_directory_profile.exe" "$env:RUNNER_TEMP\aic-dir-clean.exe"
+          $env:CARGO_TARGET_DIR="$env:RUNNER_TEMP\aic-dir-profile-target"
+          $env:RUSTFLAGS='--cfg aic_dir_profile --check-cfg=cfg(aic_dir_profile)'
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --example windows_directory_profile --color never
+          if (-not $?) {throw 'profile build failed'}
+          Copy-Item "$env:CARGO_TARGET_DIR\release\examples\windows_directory_profile.exe" "$env:RUNNER_TEMP\aic-dir-profile.exe"
+          if ((Get-FileHash "$env:RUNNER_TEMP\aic-dir-clean.exe").Hash -ceq (Get-FileHash "$env:RUNNER_TEMP\aic-dir-profile.exe").Hash) {throw 'binary collision'}
+      - name: Same real standard account synthetic NTFS comparison
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force -Path proof | Out-Null
+          & tests/windows_directory_profile_standard_account.ps1 -Driver "$env:RUNNER_TEMP\aic-dir-clean.exe" -Profile "$env:RUNNER_TEMP\aic-dir-profile.exe" -Upstream frozen-upstream -Evidence proof | Tee-Object -FilePath proof/console.log
+          if (-not $?) {exit 1}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-windows-directory-stage-profile
+          path: proof/
+          if-no-files-found: ignore
+          retention-days: 7

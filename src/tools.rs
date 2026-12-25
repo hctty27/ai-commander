@@ -17,6 +17,8 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
+#[cfg(aic_dir_profile)]
+pub use crate::file_view::directory_profile_take;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 // Optional origin selectors are typed; a malformed selector must not be
