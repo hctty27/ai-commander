@@ -1327,7 +1327,10 @@ impl Executor {
             Some(target) => file_view::ordinary_dispatch_path(&p, target),
             None => p.as_path(),
         };
-        let ext = file_view::ordinary_read_extension(dispatch);
+        let ext = match resolved.as_deref() {
+            Some(target) => file_view::ordinary_held_read_extension(&p, target),
+            None => file_view::ordinary_read_extension(dispatch),
+        };
         let read_bytes = |file, max| match file {
             Some(file) => file_view::bytes_open(file, max),
             None => file_view::bytes(&self.dir, &p, max),
