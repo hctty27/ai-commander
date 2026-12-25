@@ -233,9 +233,9 @@ fn image_geometry(
         "unsupported PDF image stencil mask"
     );
     if stream.dict.get(b"Mask").is_ok() {
-        // A stencil associated with an ordinary direct 8-bit image is the
-        // only additional mask case. In particular a soft mask may never
-        // itself gain a nested explicit mask through this geometry check.
+        // Only masks associated with an ordinary direct 8-bit image are
+        // eligible. In particular a soft mask may never gain a nested mask
+        // through this geometry check.
         ensure!(
             allow_explicit_mask
                 && bits == 8
@@ -256,8 +256,8 @@ fn image_geometry(
     Ok((w, h, n))
 }
 
-// The explicit mask path deliberately excludes predictor parameters and all
-// filters except raw and single Flate, on both the base and its stencil.
+// Both ordinary mask paths deliberately exclude predictor parameters and
+// all filters except raw and single Flate; also used for the stencil stream.
 fn explicit_mask_filter(stream: &Stream) -> Result<()> {
     for key in [
         b"DecodeParms".as_slice(),
@@ -285,7 +285,7 @@ fn explicit_mask_filter(stream: &Stream) -> Result<()> {
 }
 
 // Only same-sized 1-bit ImageMask XObjects with no nested masks, color
-// space or matte. Do not apply color-key arrays or PDF.js resizing fallbacks.
+// space or matte. Color-key arrays are handled separately.
 fn explicit_mask<'a>(
     doc: &'a Document,
     stream: &'a Stream,
@@ -771,10 +771,97 @@ fn png_predictor(raw: &[u8], row: usize, h: usize, bpp: usize, pred: i64) -> Res
     }
     Ok(out)
 }
+enum ResolvedMask<'a> {
+    Stencil(&'a Stream, bool),
+    ColorKey([[u8; 2]; 3]),
+}
+
+// PDF.js tests inclusive color-key ranges on raw samples before Decode.
+// Our bounded 8-bit decoder applies only identity/reverse mapping in-place.
+// Translate each reversed closed range to the decoded sample domain, so
+// alpha can be evaluated without a second full sample buffer or decoding.
+fn color_key_ranges(
+    doc: &Document,
+    stream: &Stream,
+    n: usize,
+    bounds: &[Object],
+) -> Result<[[u8; 2]; 3]> {
+    ensure!(
+        bounds.len() == n * 2,
+        "invalid PDF color-key mask range count"
+    );
+    let mut ranges = [[0u8; 2]; 3];
+    for (range, pair) in ranges.iter_mut().zip(bounds.chunks_exact(2)) {
+        let (Object::Integer(lo), Object::Integer(hi)) = (&pair[0], &pair[1]) else {
+            bail!("invalid PDF color-key mask bounds");
+        };
+        ensure!(
+            0 <= *lo && *lo <= *hi && *hi <= 255,
+            "invalid PDF color-key mask bounds"
+        );
+        *range = [*lo as u8, *hi as u8];
+    }
+    if let Ok(decode) = stream.dict.get(b"Decode") {
+        let pairs = resolve(doc, decode)?.as_array()?;
+        ensure!(pairs.len() == n * 2, "invalid PDF image decode array");
+        let number = |o: &Object| match o {
+            Object::Integer(x) => Some(*x as f64),
+            Object::Real(x) => Some(*x as f64),
+            _ => None,
+        };
+        for (range, pair) in ranges.iter_mut().zip(pairs.chunks_exact(2)) {
+            match (
+                number(resolve(doc, &pair[0])?),
+                number(resolve(doc, &pair[1])?),
+            ) {
+                (Some(0.0), Some(1.0)) => {}
+                (Some(1.0), Some(0.0)) => *range = [255 - range[1], 255 - range[0]],
+                _ => bail!("unsupported PDF image decode array"),
+            }
+        }
+    }
+    Ok(ranges)
+}
+
+fn apply_color_key(
+    ranges: &[[u8; 2]; 3],
+    w: u32,
+    h: u32,
+    n: usize,
+    data: &[u8],
+) -> Result<DynamicImage> {
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for pixel in data.chunks_exact(n) {
+        if n == 1 {
+            rgba.extend_from_slice(&[pixel[0]; 3]);
+        } else {
+            rgba.extend_from_slice(pixel);
+        }
+        let inside = pixel
+            .iter()
+            .zip(ranges)
+            .all(|(v, range)| range[0] <= *v && *v <= range[1]);
+        rgba.push(if inside { 0 } else { 255 });
+    }
+    Ok(DynamicImage::ImageRgba8(
+        ImageBuffer::from_raw(w, h, rgba).context("invalid PDF RGBA samples")?,
+    ))
+}
+
 fn decode_image(doc: &Document, stream: &Stream) -> Result<DynamicImage> {
     let (w, h, n) = image_geometry(doc, stream, true)?;
-    let explicit = if stream.dict.get(b"Mask").is_ok() {
-        Some(explicit_mask(doc, stream, w, h)?)
+    let resolved_mask = if stream.dict.get(b"Mask").is_ok() {
+        Some(match get(doc, stream, b"Mask")? {
+            Object::Array(bounds) => {
+                let ranges = color_key_ranges(doc, stream, n, bounds)?;
+                ResolvedMask::ColorKey(ranges)
+            }
+            Object::Stream(_) => {
+                let (mask, reverse) = explicit_mask(doc, stream, w, h)?;
+                ResolvedMask::Stencil(mask, reverse)
+            }
+            _ => bail!("unsupported PDF image color-key/explicit mask"),
+        })
     } else {
         None
     };
@@ -788,8 +875,13 @@ fn decode_image(doc: &Document, stream: &Stream) -> Result<DynamicImage> {
             (decode_samples(doc, stream, w, h, n)?, n)
         }
     };
-    if let Some((mask, reverse)) = explicit {
-        return apply_explicit_mask(mask, reverse, w, h, n, &data);
+    if let Some(mask) = resolved_mask {
+        return match mask {
+            ResolvedMask::Stencil(mask, reverse) => {
+                apply_explicit_mask(mask, reverse, w, h, n, &data)
+            }
+            ResolvedMask::ColorKey(ranges) => apply_color_key(&ranges, w, h, n, &data),
+        };
     }
     if let Ok(mask) = stream.dict.get(b"SMask") {
         // /None explicitly means no soft mask.
@@ -860,6 +952,39 @@ fn encode_webp(mut img: DynamicImage) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_key_raw_pixels_match_independent_fixtures() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/pdf_color_key_fixture.json")).unwrap();
+        for record in fixture.as_array().unwrap() {
+            let bytes = STANDARD
+                .decode(record["initial"].as_str().unwrap())
+                .unwrap();
+            let doc = Document::load_mem(&bytes).unwrap();
+            for page in record["pages"].as_array().unwrap() {
+                for image in page["images"].as_array().unwrap() {
+                    let id = image["id"].as_u64().unwrap() as u32;
+                    let stream = doc.get_object((id, 0)).unwrap().as_stream().unwrap();
+                    let raw = decode_image(&doc, stream).unwrap().to_rgba8();
+                    assert_eq!(
+                        raw.dimensions(),
+                        (
+                            image["width"].as_u64().unwrap() as u32,
+                            image["height"].as_u64().unwrap() as u32,
+                        )
+                    );
+                    assert_eq!(
+                        raw.into_raw(),
+                        STANDARD.decode(image["raw"].as_str().unwrap()).unwrap()
+                    );
+                    if image["color_key"].as_bool().unwrap() {
+                        assert!(image_geometry(&doc, stream, false).is_err());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn explicit_mask_raw_pixels_match_independent_fixture() {
         let fixture: Value =
