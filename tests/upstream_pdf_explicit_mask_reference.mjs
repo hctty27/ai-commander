@@ -84,7 +84,7 @@ try {
     }
    }
   } finally {
-   await doc.destroy();
+   await doc.loadingTask.destroy();
   }
   await fs.mkdir(oracle,{recursive:true});
   const handler=new PdfFileHandler();
@@ -126,7 +126,7 @@ try {
   } catch(e) {
    console.log('Frozen SMask None conflict observation: error',String(e));
   } finally {
-   if(noneDoc) await noneDoc.destroy();
+   if(noneDoc) await noneDoc.loadingTask.destroy();
   }
  } else {
   let painted=0,maxRGB=0,maxVisible=0,maxAlpha=0;
