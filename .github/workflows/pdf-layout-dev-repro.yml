@@ -1,0 +1,134 @@
+name: PDF layout reproducibility (test-only)
+on:
+  push:
+    branches:
+      - 'test/pdf-layout-dev-repro-20261225'
+permissions:
+  contents: read
+concurrency:
+  group: pdf-layout-dev-repro
+  cancel-in-progress: true
+jobs:
+  isolated-python-original-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact recovered source and unchanged original dependency manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pdf-layout-evidence"
+          evidence="$RUNNER_TEMP/pdf-layout-evidence"
+          {
+            git rev-parse HEAD HEAD^{tree}
+            test "$(git rev-parse HEAD^)" = 202579f48e18c63d043a8bb54bbe53ccc8ecf3d5
+            test "$(git rev-parse HEAD^^)" = 60733503c3755d50310d3448c6b5bfb48bb1dfaf
+            test "$(git rev-parse HEAD^^^)" = b80811ea8db308a5b429697dda82067c965aaf40
+            test "$(git rev-parse b80811ea8db308a5b429697dda82067c965aaf40^{tree})" = 9db86eb17ec32858df7d1d20e08f5c8bebc4e49c
+            test "$(git rev-parse 60733503c3755d50310d3448c6b5bfb48bb1dfaf^{tree})" = 9bf255840644ee43e840958e585fbaf2b1de3b7b
+            test "$(git rev-parse HEAD^{tree})" != 1071ba1a185a254c407f19c44a275feccd01bdd1
+            test "$(git rev-parse 202579f48e18c63d043a8bb54bbe53ccc8ecf3d5^{tree})" = 1071ba1a185a254c407f19c44a275feccd01bdd1
+            printf '%s\n' \
+              '0782e96e687b034439616d5371c0a46834c5b99ae2f9a7fd2395f508c0b0fa01  Cargo.toml' \
+              'f3914a10b236312954984373af22e1a01250418e78b121e67fd2c772c73bf56d  Cargo.lock' \
+              'f1a2f28a33caab6347663f29b5b64e5c0529f49f366194218cc2f503e2fba6d0  src/lib.rs' \
+              'bf05ca91812e63bb518e1ba13d3bcbaf704533ae80a9a169a4ceb3cd8bb91f5b  src/pdf_layout_dev/mod.rs' \
+              '1ac25e54469b1595dad7886b91da848d886b5bc65f49db0babca6de36e19da00  src/pdf_layout_dev/legacy.rs' \
+              '3ec0f7424a5aa8324887d97d26adddc40a9ac8783034bea00eed20b7ac5ac87b  src/pdf_layout_dev/lexer.rs' \
+              'b76e96a0aae3318df1a086efdde84ac79c2a551800bc810d91574f122489ebde  src/pdf_layout_dev/ir.rs' \
+              '25211e60c6bd5ebe1165d5ed6a0debbc702292fa7245625eba1e6ae4cfd56fe5  src/pdf_layout_dev/tests.rs' \
+              '2fb01e6708ea9d53e8b7e74bd82af23bce5256f19f4de93915027a53173c50d8  src/pdf_layout_dev/THIRD_PARTY_lopdf_LICENSE' \
+              '41c396154fc86e57d2a3144269a32d02125010a368b68bc664af2838e76aaabe  src/pdf_layout_dev/THIRD_PARTY_pdf2md_LICENSE' | sha256sum -c -
+            sha256sum -c tests/fixtures/pdf_layout_dev/REGENERATED_SHA256SUMS
+            git diff --check b80811ea8db308a5b429697dda82067c965aaf40 HEAD -- . ':(exclude)tests/fixtures/pdf_layout_dev/RECOVERY.md'
+            # One historical recovery-note blank line contains two spaces; leave its recorded bytes unchanged.
+            git diff --check
+            git diff --name-only b80811ea8db308a5b429697dda82067c965aaf40 HEAD | tee "$evidence/changed-paths.txt"
+            test -z "$(grep -Ev '^src/lib\.rs$|^src/pdf_layout_dev/|^tests/fixtures/pdf_layout_dev/|^\.github/workflows/pdf-layout-dev-repro\.yml$' "$evidence/changed-paths.txt")"
+            git diff --exit-code b80811ea8db308a5b429697dda82067c965aaf40 HEAD -- Cargo.toml Cargo.lock src/documents.rs src/pdf_worker.rs
+          } 2>&1 | tee "$evidence/source-proof.log"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Install only checksum-pinned test generator wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/pdf-layout-evidence"
+          printf '%s\n' \
+            'fonttools==4.61.1 --hash=sha256:10d88e55330e092940584774ee5e8a6971b01fc2f4d3466a1d6c158230880796' \
+            'PyMuPDF==1.26.6 --hash=sha256:7777d0b7124c2ebc94849536b6a1fb85d158df3b9d873935e63036559391534c' > "$evidence/generator-requirements.txt"
+          python -m venv "$RUNNER_TEMP/pdf-layout-venv"
+          py="$RUNNER_TEMP/pdf-layout-venv/bin/python"
+          "$py" -m pip --disable-pip-version-check install --index-url https://pypi.org/simple --only-binary=:all: --no-deps --require-hashes -r "$evidence/generator-requirements.txt" 2>&1 | tee "$evidence/python-install.log"
+          "$py" -c 'import fitz,fontTools,sys; assert fitz.VersionBind=="1.26.6" and fontTools.__version__=="4.61.1";print(sys.version,fitz.VersionBind,fontTools.__version__)' | tee "$evidence/versions.txt"
+          test "$(node --version)" = v24.24.0
+          node --version | tee -a "$evidence/versions.txt"
+      - name: Generate synthetic corpus and verify actual original oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/pdf-layout-evidence"
+          generated="$evidence/generated"
+          reference="$RUNNER_TEMP/pdf-layout-reference"
+          py="$RUNNER_TEMP/pdf-layout-venv/bin/python"
+          fixture="$GITHUB_WORKSPACE/tests/fixtures/pdf_layout_dev"
+          {
+            "$py" "$fixture/generate_corpus.py" "$generated"
+            "$py" "$fixture/generate_eligible.py" "$generated"
+            "$py" "$fixture/verify_generated_inventory.py" "$generated" "$fixture/SHA256SUMS"
+            "$py" "$fixture/prepare_reference.py" "$reference"
+            node "$fixture/generate_oracle.mjs" "$generated" "$reference" "$fixture/historical-typed-ir-original.json"
+            cmp "$generated/transport-manifest.json" "$fixture/transport-manifest.json"
+            cmp "$generated/lexer-manifest.json" "$fixture/lexer-manifest.json"
+            cmp "$generated/typed-ir-original.json" "$fixture/typed-ir-original.json"
+            cmp "$generated/space-oracle/raw-oracle.log" "$fixture/space-oracle/raw-oracle.log"
+            test "$(find "$generated" -type f -name '*.pdf' | wc -l)" -eq 185
+            (cd "$generated" && find . -type f -name '*.pdf' -print0 | sort -z | xargs -0 sha256sum) > "$evidence/generated-pdfs.sha256"
+            for d in corpus eligible negative space-oracle; do
+              mkdir -p "$fixture/$d"
+              find "$generated/$d" -maxdepth 1 -type f -name '*.pdf' -exec cp -- {} "$fixture/$d/" \;
+            done
+            git diff --exit-code
+            echo ORIGINAL_ORACLE_AND_PHYSICAL_INVENTORY_PASS
+          } 2>&1 | tee "$evidence/generation.log"
+      - name: Verify pinned actual Rust device feature union and run isolated tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/pdf-layout-evidence"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustc +1.91.1 --version | tee -a "$evidence/versions.txt"
+          cargo +1.91.1 tree --locked --no-default-features --features device-runtime -e features -i flate2 | tee "$evidence/flate2-features.log"
+          grep -q 'zlib-rs' "$evidence/flate2-features.log"
+          cargo +1.91.1 fmt --all -- --check 2>&1 | tee "$evidence/fmt.log"
+          git diff --check
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib pdf_layout_dev -- --test-threads=1 --nocapture 2>&1 | tee "$evidence/typed-test.log"
+          grep -F '5 passed; 0 failed' "$evidence/typed-test.log"
+      - name: Default non-test build check (only after isolated gate passes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/pdf-layout-evidence"
+          cargo +1.91.1 check --locked 2>&1 | tee "$evidence/default-check.log"
+          git diff --exit-code
+          echo DEFAULT_NON_TEST_CHECK_PASS | tee "$evidence/default-check-result.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdf-layout-dev-repro-evidence
+          path: ${{ runner.temp }}/pdf-layout-evidence
+          if-no-files-found: error
+          retention-days: 14
