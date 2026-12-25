@@ -85,6 +85,7 @@ jobs:
             python3 tests/pdf_single_line_native.py
             python3 tests/pdf_canonical_phrase_native.py
             python3 tests/pdf_two_line_native.py
+            python3 tests/pdf_multi_line_native.py
             python3 tests/edit_intent_parity.py candidate
             python3 tests/write_origin_parity.py candidate
             python3 tests/history_filter_parity.py
@@ -105,6 +106,7 @@ jobs:
             python3 tests/utf8_search_parity.py candidate
             python3 tests/crlf_search_parity.py candidate
             python3 tests/search_pagination_null_parity.py
+            python3 tests/search_directory_exclusion_native.py
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate
