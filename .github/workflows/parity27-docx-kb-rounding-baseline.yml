@@ -1,0 +1,131 @@
+name: Focused exact27 DOCX outline KB rounding baseline
+on:
+  push:
+    branches:
+      - 'test/parity27-docx-kb-rounding-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: docx-kb-rounding-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage27 and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = ec598a759ef8e24a8f079080d050f8fdd6d393fa
+          test "$(git rev-parse HEAD^^)" = be3e32bfab6ccf4e4df0ed2bfc34d55c94e3298e
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = b148e67b21df72d450cf39d77dd276017efdfd68
+          test "$(git show -s --format=%T HEAD^^)" = 3a0d2e02ef14af693dff0dc3f43ed2b42916308a
+          test "$(git diff --name-only HEAD^^ HEAD^)" = tests/docx_kb_rounding_parity.py
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity27-docx-kb-rounding-baseline.yml
+          test "$(git rev-parse 'HEAD:tests/docx_kb_rounding_parity.py')" = 40cc210eb60bb70258d547f512817b48da82e271
+          test "$(git rev-parse 'HEAD:src/docx_edit.rs')" = 2ef137f5d1317062e9dbc6581b39e00e43c7dad3
+          python3 -m py_compile tests/docx_kb_rounding_parity.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build actual frozen upstream with exact lock and PizZip
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/utils/files/docx.ts')" = e38de23aeb5af10e08da0073df18c2ef1db84c0f
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/pizzip/package.json").version')" = 3.3.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/pizzip"].integrity')" = 'sha512-seR2ALUYS4Z0GCs0sVwXWImhBsoCImXpHr+ExNfIZ9G0czvHqpUxlJgwHCl1BBHFyU3nUFmZJPFEEWbpY8cKRg=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/utils/files/docx.js
+      - name: Retrieve only exact stage27 verified artifacts from run 51797429370
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage27-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51797429370/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17852074617: ("agent-linux-x86_64-musl-preview", "sha256:2971b6a93d40b1fbdb7b34a8c7709b6d2f486849fbc0dfdf40ca062e14987c31"),
+              17852019740: ("server-linux-x86_64-musl-preview", "sha256:85fc1bfa785c7c636e630ec42fe28480e4e75b5f75ee4450726ee942439c4201"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51797429370
+              assert entry["workflow_run"]["head_sha"] == "be3e32bfab6ccf4e4df0ed2bfc34d55c94e3298e"
+          print("PASS exact27 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17852074617 17852019740; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' 2971b6a93d40b1fbdb7b34a8c7709b6d2f486849fbc0dfdf40ca062e14987c31 17852074617.zip 85fc1bfa785c7c636e630ec42fe28480e4e75b5f75ee4450726ee942439c4201 17852019740.zip | sha256sum -c -
+          unzip -p 17852074617.zip agent > agent
+          unzip -p 17852074617.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17852019740.zip server > server
+          unzip -p 17852019740.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Original-first actual MCP and exact27 native synthetic DOCX KB rounding comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/docx-kb-profile" "$RUNNER_TEMP/docx-kb-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/docx_kb_rounding_parity.py" baseline "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/docx-kb-profile" "$RUNNER_TEMP/aic-stage27-mcp" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/docx-kb-evidence"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docx-kb-rounding-baseline-evidence
+          path: ${{ runner.temp }}/docx-kb-evidence/
+          if-no-files-found: warn
+          retention-days: 1
