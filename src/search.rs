@@ -928,7 +928,14 @@ fn load_ignore(dir: &Dir, folder: &Path, filename: &str) -> Result<Option<Gitign
         text.lines().count() <= 512,
         "ignore file pattern limit reached"
     );
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
+        // One UTF-8 encoding BOM at the start of the ignore file is not
+        // part of its first glob. Later U+FEFF remains literal pattern text.
+        let line = if index == 0 {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
         builder.add_line(None, line)?;
     }
     Ok(Some(builder.build()?))
@@ -2560,6 +2567,30 @@ mod tests {
                     assert!(q.select(Path::new("keep/build1"), false, false));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bounded_ignore_bom_is_first_line_only() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-ignore-bom-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&root.0).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        for name in [".gitignore", ".ignore", ".rgignore"] {
+            std::fs::write(root.0.join(name), "\u{feff}blocked.txt\nsecond.txt\n\u{feff}later.txt\n")
+                .unwrap();
+            let rules = load_ignore(&dir, Path::new("."), name).unwrap().unwrap();
+            for n in ["blocked.txt", "second.txt", "\u{feff}later.txt"] {
+                assert!(rules.matched(Path::new(n), false).is_ignore());
+            }
+            for n in ["\u{feff}blocked.txt", "later.txt", "visible.txt"] {
+                assert!(rules.matched(Path::new(n), false).is_none());
+            }
+            std::fs::write(root.0.join(name), "\u{feff}x\n".repeat(513)).unwrap();
+            assert!(load_ignore(&dir, Path::new("."), name).is_err());
+            std::fs::write(root.0.join(name), "x".repeat(64 * 1024 + 1)).unwrap();
+            assert!(load_ignore(&dir, Path::new("."), name).is_err());
         }
     }
 
