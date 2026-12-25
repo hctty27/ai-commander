@@ -76,6 +76,7 @@ jobs:
             python3 tests/read_argument_parity.py candidate
             python3 tests/read_advisory_parity.py candidate
             python3 tests/internal_symlink_type_native.py
+            python3 tests/direct_list_alias_native.py
             python3 tests/edit_intent_parity.py candidate
             python3 tests/write_origin_parity.py candidate
             python3 tests/history_filter_parity.py
@@ -108,6 +109,7 @@ jobs:
             python3 tests/excel_escape_edges_fixture.py "$excel_escape_dir/escapes.xlsx" "$excel_escape_dir/edges.xlsx"
             AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_parity.py candidate "$excel_escape_dir/escapes.xlsx" tests/excel_escape_reference.json
             AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_edges_parity.py candidate "$excel_escape_dir/edges.xlsx" tests/excel_escape_edges_reference.json
+            python3 tests/excel_inline_extent_native.py
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &

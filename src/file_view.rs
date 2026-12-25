@@ -595,13 +595,47 @@ pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
         m.is_file()
     ))
 }
+// Direct-file listing reports the resolved target basename in the frozen
+// original. Keep this metadata-only: ordinary directory traversal and
+// recursive alias labels still use the caller's directory entries.
+#[cfg(unix)]
+fn direct_file_label(dir: &Dir, p: &Path, initial: &Metadata) -> Result<String> {
+    use cap_std::fs::MetadataExt;
+    fn same_regular(initial: &Metadata, m: &Metadata) -> bool {
+        m.is_file() && m.dev() == initial.dev() && m.ino() == initial.ino()
+    }
+    const CHANGED: &str = "direct file listing target changed";
+    const INACCESSIBLE: &str = "direct file listing target changed or is not accessible";
+    let denied = || anyhow::anyhow!("{INACCESSIBLE}");
+    let leaf = dir.symlink_metadata(p).map_err(|_| denied())?;
+    if same_regular(initial, &leaf) {
+        // No final-component alias: even when a parent is an internal
+        // symlink, the ordinary leaf basename is already the target label.
+        let basename = p.file_name().unwrap_or_default();
+        return Ok(basename.to_string_lossy().into_owned());
+    }
+    ensure!(leaf.file_type().is_symlink(), "{CHANGED}");
+    let actual = dir.canonicalize(p).map_err(|_| denied())?;
+    let target = dir.symlink_metadata(&actual).map_err(|_| denied())?;
+    ensure!(same_regular(initial, &target), "{CHANGED}");
+    // Revalidate the alias and regular-file identity before emitting only
+    // the authorized in-capability basename. No contents or ambient paths
+    // are opened, and a detected retarget/resolution failure is an error.
+    let confirmed = dir.canonicalize(p).map_err(|_| denied())?;
+    let confirmed_meta = dir.symlink_metadata(&confirmed).map_err(|_| denied())?;
+    let stable = actual == confirmed && same_regular(initial, &confirmed_meta);
+    ensure!(stable, "{CHANGED}");
+    let basename = actual.file_name().unwrap_or_default();
+    Ok(basename.to_string_lossy().into_owned())
+}
 pub(crate) fn list(dir: &Dir, p: &Path, depth: u64) -> Result<String> {
     if let Ok(m) = dir.metadata(p) {
         if m.is_file() {
-            return Ok(format!(
-                "[FILE] {}",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            ));
+            #[cfg(unix)]
+            let label = direct_file_label(dir, p, &m)?;
+            #[cfg(not(unix))]
+            let label = p.file_name().unwrap_or_default().to_string_lossy();
+            return Ok(format!("[FILE] {label}"));
         }
     }
     let mut rows = Vec::new();
