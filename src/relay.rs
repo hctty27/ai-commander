@@ -1449,6 +1449,7 @@ fn list_tools() -> Vec<Tool> {
     let mut write = path_props();
     write["content"] = json!({"type":"string"});
     write["mode"] = json!({"type":"string","enum":["rewrite","append"]});
+    write["origin"] = json!({"type":"string","enum":["ui","llm"]});
     let mut edit = device_props();
     edit["file_path"] = json!({"type":"string"});
     edit["old_string"] = json!({"type":"string"});
@@ -1457,6 +1458,7 @@ fn list_tools() -> Vec<Tool> {
     edit["range"] = json!({"type":"string"});
     edit["content"] = json!({});
     edit["options"] = json!({"type":"object"});
+    edit["origin"] = json!({"type":"string","enum":["ui","llm"]});
     let mut mv = device_props();
     mv["source"] = json!({"type":"string"});
     mv["destination"] = json!({"type":"string"});

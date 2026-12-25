@@ -782,6 +782,9 @@ impl Executor {
             self.allow_write,
             "file modification not enabled on this device"
         );
+        if matches!(name, "write_file" | "edit_block") {
+            read_origin(a)?;
+        }
         match name {
             "write_pdf" => {
                 let path = a["path"].as_str().context("missing path")?;
