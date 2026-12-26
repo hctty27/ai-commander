@@ -994,6 +994,41 @@ pub(crate) fn workbook_sheets(bytes: &[u8]) -> Result<Vec<String>> {
     workbook_sheet_names(&mut archive)
 }
 
+// A single read request owns one immutable, fully validated ZIP context.
+// The archive and ordered part names cannot be supplied by outside callers.
+pub(crate) struct ReadWorkbook<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    part_names: Vec<String>,
+    sheet_names: Vec<String>,
+}
+
+impl<'a> ReadWorkbook<'a> {
+    pub(crate) fn open(bytes: &'a [u8]) -> Result<Self> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+        let part_names = archive_parts(&mut archive)?;
+        let sheet_names = workbook_sheet_names(&mut archive)?;
+        Ok(Self {
+            archive,
+            part_names,
+            sheet_names,
+        })
+    }
+
+    pub(crate) fn sheet_names(&self) -> &[String] {
+        &self.sheet_names
+    }
+
+    // Called only after the original sheet-selection step succeeds. Keep
+    // worksheet XML/relationship and later date/Calamine validation unchanged.
+    pub(crate) fn selected_layout(self, name: &str) -> Result<(SheetLayout, DateSource<'a>)> {
+        let (layout, source) = layout_from_archive(self.archive, self.part_names, name, true)?;
+        Ok((
+            layout,
+            source.context("missing validated worksheet source")?,
+        ))
+    }
+}
+
 fn workbook_sheet_names(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>> {
     let xml = read_xml(archive, "xl/workbook.xml")?;
     ensure!(validate_xml(&xml)? == b"workbook", "invalid workbook root");
@@ -1181,15 +1216,12 @@ pub(crate) fn layout(bytes: &[u8], name: &str) -> Result<SheetLayout> {
 
 // Keep styles/epoch/date parsing after the layout and range checks. A request
 // for an empty page, or metadata/edit callers, never reads the date styles.
+#[cfg(test)]
 pub(crate) fn layout_for_read<'a>(
     bytes: &'a [u8],
     name: &str,
 ) -> Result<(SheetLayout, DateSource<'a>)> {
-    let (layout, source) = layout_inner(bytes, name, true)?;
-    Ok((
-        layout,
-        source.context("missing validated worksheet source")?,
-    ))
+    ReadWorkbook::open(bytes)?.selected_layout(name)
 }
 
 // ExcelJS leaves an inline string with a sole empty <t> as a null cell.
@@ -1303,6 +1335,15 @@ fn layout_inner<'a>(
 ) -> Result<(SheetLayout, Option<DateSource<'a>>)> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let names = archive_parts(&mut archive)?;
+    layout_from_archive(archive, names, name, index_for_read)
+}
+
+fn layout_from_archive<'a>(
+    mut archive: ZipArchive<Cursor<&'a [u8]>>,
+    names: Vec<String>,
+    name: &str,
+    index_for_read: bool,
+) -> Result<(SheetLayout, Option<DateSource<'a>>)> {
     let (layout, index) = scan_layout(&mut archive, name, index_for_read)?;
     Ok((
         layout,

@@ -1,8 +1,6 @@
 // Original DesktopCommanderMCP v0.3.9 ExcelJS read/pagination semantics.
 // XLSX/XLSM package inspection is bounded before calamine is used.
-use crate::excel_edit::{
-    Position, TextCorrection, date_iso, layout_for_read, metadata_layouts, workbook_sheets,
-};
+use crate::excel_edit::{Position, ReadWorkbook, TextCorrection, date_iso, metadata_layouts};
 use anyhow::{Context, Result, bail, ensure};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use serde_json::{Value, json};
@@ -314,7 +312,8 @@ pub(crate) fn read_with_prior(
     if allow_shrink {
         ensure!(bytes.len() <= 1024 * 1024, "file too large");
     }
-    let names = workbook_sheets(bytes)?;
+    let workbook = ReadWorkbook::open(bytes)?;
+    let names = workbook.sheet_names();
     let spec = a["range"].as_str();
     let (embedded, cells) = match spec.and_then(|r| r.split_once('!')) {
         Some((s, c)) => (
@@ -329,7 +328,7 @@ pub(crate) fn read_with_prior(
     };
     let explicit = a["sheet"].as_str();
     let sheet = sheet_name(
-        &names,
+        names,
         explicit,
         embedded.as_deref().filter(|s| !s.is_empty()),
     )?;
@@ -339,7 +338,7 @@ pub(crate) fn read_with_prior(
     let mut total = 0u64;
     let mut first_row = 1u64;
     if !names.is_empty() {
-        let (current, dates) = layout_for_read(bytes, &sheet)?;
+        let (current, dates) = workbook.selected_layout(&sheet)?;
         let mut start = (1, 1);
         let mut end = (current.last.0.max(1), current.last.1.max(1));
         if let Some(spec) = cells.filter(|s| !s.is_empty()) {
