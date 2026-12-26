@@ -4,7 +4,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Us
 $tag=[Guid]::NewGuid().ToString('N').Substring(0,12)
 $root="C:\aic-bootprobe-$tag"; $user="aicp$tag"; $name="aic-token-$tag"
 $reports=Join-Path $root 'reports'; $exe=Join-Path $root 'probe.exe'
-$account=$null; $task=$null; $folder=$null; $serviceCreated=$false
+$account=$null; $task=$null; $folder=$null; $addedBatchRight=$false
 function Check($condition,[string]$label) { if(-not $condition) { throw "FAIL: $label" }; Write-Host "PASS: $label" }
 function Report-TaskDiagnostic([string]$path) {
  if($null -ne $task) {
@@ -87,6 +87,27 @@ try {
  Write-Host "Owned task settings: enabled=$($registered.Settings.Enabled), demand=$($registered.Settings.AllowDemandStart), idle=$($registered.Settings.RunOnlyIfIdle), network=$($registered.Settings.RunOnlyIfNetworkAvailable), batteries=$($registered.Settings.DisallowStartIfOnBatteries)"
  Check ($registered.Triggers.Count -eq 1 -and $registered.Triggers.Item(1).Type -eq 8) 'registered BootTrigger'
  Check ($registered.Principal.LogonType -eq 1 -and $registered.Principal.RunLevel -eq 0) 'registered Password LeastPrivilege'
+ $registeredUser=$registered.Principal.UserId
+ if($registeredUser.StartsWith('.\')){$registeredUser=$env:COMPUTERNAME+$registeredUser.Substring(1)}
+ $registeredSid=if($registeredUser.StartsWith('S-1-')){([System.Security.Principal.SecurityIdentifier]::new($registeredUser)).Value}else{([System.Security.Principal.NTAccount]::new($registeredUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value}
+ Check ($registeredSid -eq $account.SID.Value -and $registered.Actions.Count -eq 1 -and $registered.Actions.Item(1).Path -ceq $exe -and $registered.Actions.Item(1).Arguments -ceq $action.Arguments) 'registered exact synthetic SID and action'
+ Add-Type -Path (Join-Path $PSScriptRoot 'windows_boot_logon_rights.cs') -ErrorAction Stop
+ $sid=$account.SID.Value
+ $before=@([SyntheticLogonRights]::Rights($user,$sid))
+ Write-Host "Owned direct rights: batch=$($before -contains 'SeBatchLogonRight'), batch deny=$($before -contains 'SeDenyBatchLogonRight'), count=$($before.Count)"
+ $interactive=[SyntheticLogonRights]::Logon($user,$sid,$secure,2)
+ $batch=[SyntheticLogonRights]::Logon($user,$sid,$secure,4)
+ Write-Host "Owned native logon statuses: interactive=$interactive batch=$batch"
+ Check ($interactive -eq 0) 'synthetic credential accepted for interactive token only'
+ if($batch -eq 1385 -and $before -notcontains 'SeBatchLogonRight' -and $before -notcontains 'SeDenyBatchLogonRight'){
+   $addedBatchRight=$true
+   [SyntheticLogonRights]::ChangeBatchRight($user,$sid,$true)
+   $after=@([SyntheticLogonRights]::Rights($user,$sid))
+   Check (($after -contains 'SeBatchLogonRight') -and (($after | Where-Object {$_ -ne 'SeBatchLogonRight'} | Sort-Object) -join ',' -ceq (($before | Sort-Object) -join ','))) 'only synthetic batch logon right added'
+   $batch=[SyntheticLogonRights]::Logon($user,$sid,$secure,4)
+   Write-Host "Owned batch logon after single right: $batch"
+ }
+ Check ($batch -eq 0) 'batch logon permitted without changing deny policy'
  # Native supported CLI avoids COM null-variant invocation ambiguity.
  $taskPath="\$name"
  $savedPreference=$ErrorActionPreference
@@ -105,20 +126,13 @@ try {
  Report-TaskDiagnostic $taskReport
  Write-Host "Task native facts: elevated=$($r.elevated), IL=$($r.integrity), guard=$($r.guard). Manual demand-start, NOT reboot proof."
  Check ($r.guard -eq 'true') 'task token satisfies unchanged agent guard'
- $cred=New-Object System.Management.Automation.PSCredential($principal,$secure)
- $serviceReport=Join-Path $reports 'service.txt'; $image='"'+$exe+'" service '+$name+' '+$account.SID.Value+' '+$serviceReport
- $serviceStarted=$false
- try {
-   New-Service -Name $name -BinaryPathName $image -Credential $cred -StartupType Manual | Out-Null
-   $serviceCreated=$true
-   Start-Service -Name $name
-   $serviceStarted=$true
- } catch { Write-Host 'SCM comparison unavailable without rights changes; no rights explicitly added.' }
- if($serviceStarted) {
-   $s=Read-Probe $serviceReport
-   Write-Host "SCM native facts: elevated=$($s.elevated), IL=$($s.integrity), guard=$($s.guard). Diagnostic only."
-   Stop-Service -Name $name -ErrorAction Stop
- }
+ $deadline=(Get-Date).AddSeconds(15)
+ do {
+   $completed=$folder.GetTask($name)
+   if((Get-Date)-gt $deadline){throw 'Owned task completion timeout'}
+   if($completed.State -eq 4){Start-Sleep -Milliseconds 250}
+ } while($completed.State -eq 4)
+ Check ($completed.State -eq 3 -and $completed.LastTaskResult -eq 0) 'actual task completed successfully'
  Check ((Get-FileHash -LiteralPath $exe).Hash -eq $hash) 'executable bytes unchanged'
 } finally {
  $plain=$null; $secure=$null; $cred=$null
@@ -127,18 +141,17 @@ try {
    $deadline=(Get-Date).AddSeconds(15)
    while($task.State -eq 4){if((Get-Date)-gt $deadline){throw 'Task fixture still running'}; Start-Sleep -Milliseconds 250}
    $folder.DeleteTask($name,0)
- }
- $svc=Get-Service -Name $name -ErrorAction SilentlyContinue
- if($null -ne $svc) {
-   if($svc.Status -ne 'Stopped'){Stop-Service -Name $name -ErrorAction Stop}
-   $svc.Dispose(); $svc=$null
-   & sc.exe delete $name | Out-Null
-   if($LASTEXITCODE -ne 0){throw 'SCM fixture removal failed'}
-   $deadline=(Get-Date).AddSeconds(15)
-   while($null -ne ($pending=Get-Service -Name $name -ErrorAction SilentlyContinue)){$pending.Dispose(); if((Get-Date)-gt $deadline){throw 'SCM fixture still present'}; Start-Sleep -Milliseconds 250}
+   Check ($null -eq (Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue)) 'owned task removed'
  }
  if($null -ne $account){
    $sid=$account.SID.Value
+   if($addedBatchRight){
+      $current=@([SyntheticLogonRights]::Rights($user,$sid))
+      if($current -contains 'SeBatchLogonRight'){[SyntheticLogonRights]::ChangeBatchRight($user,$sid,$false)}
+      $remaining=@([SyntheticLogonRights]::Rights($user,$sid))
+      Check ($remaining -notcontains 'SeBatchLogonRight') 'only granted synthetic batch right removed'
+      $addedBatchRight=$false
+   }
    Remove-LocalUser -SID $account.SID
    Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" | Remove-CimInstance
  }
