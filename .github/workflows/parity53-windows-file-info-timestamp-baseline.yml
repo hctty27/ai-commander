@@ -1,0 +1,89 @@
+name: Focused exact50 Windows file-info timestamp attribution
+on:
+  push:
+    branches:
+      - 'test/parity53-windows-file-info-timestamp-baseline-once'
+permissions:
+  contents: read
+concurrency:
+  group: windows-file-info-timestamp-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify pinned detached test-only revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = c118a8a95718a40912df975e1259de5a7921e1c4
+          test "$(git rev-parse HEAD^^)" = aa7a6d5866209dfdfd1a78e8994d708841cfdff3
+          test "$(git show -s --format=%T HEAD^)" = 0dc53099fdbe06ff38bf996ee1f01670510bcb83
+          test "$(git show -s --format=%T HEAD^^)" = df6ca83b39afd5a8455b6239f349e8b4b1b222e4
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' tests/windows_file_info_timestamp_fixtures.ps1 tests/windows_file_info_timestamp_reference.mjs tests/windows_file_info_timestamp_standard_account.ps1)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity53-windows-file-info-timestamp-baseline.yml
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:examples/file_view_reference.rs')" = 2b185bbad34122eb7b3adb87e7e252632daa2ea6
+          test "$(git rev-parse 'HEAD:tests/windows_file_info_timestamp_fixtures.ps1')" = 8f81291c734afd315488caa4d7156d28b1d97080
+          test "$(git rev-parse 'HEAD:tests/windows_file_info_timestamp_reference.mjs')" = 7bf401cfa4c34e79cf682b24b98c3e914e13d7c1
+          test "$(git rev-parse 'HEAD:tests/windows_file_info_timestamp_standard_account.ps1')" = e2dba445b1bfd65d31bfea02152de365537f90e8
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Build exact unchanged native Windows reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt --all --check
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --example file_view_reference
+          git diff --exit-code
+          sha256sum target/debug/examples/file_view_reference.exe
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build exact frozen original
+        working-directory: frozen-upstream
+        shell: bash
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          ./node_modules/.bin/tsc
+          sha256sum package-lock.json dist/handlers/filesystem-handlers.js
+      - name: Check test script grammar before standard login
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($p in @('tests/windows_file_info_timestamp_fixtures.ps1','tests/windows_file_info_timestamp_standard_account.ps1')){
+            $errors=$null;$tokens=$null
+            [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $p).Path,[ref]$tokens,[ref]$errors)
+            if($errors.Count -ne 0){throw ($errors|Out-String)}
+          }
+          node --check tests/windows_file_info_timestamp_reference.mjs
+          if($LASTEXITCODE -ne 0){exit 1}
+      - name: Native Windows standard-account positive NTFS 100ns timestamp attribution
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_file_info_timestamp_standard_account.ps1 -Reference target/debug/examples/file_view_reference.exe
+          if(-not $?){exit 1}
