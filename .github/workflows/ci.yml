@@ -89,6 +89,7 @@ jobs:
             python3 tests/pdf_variable_leading_native.py
             python3 tests/pdf_split_paragraph_native.py
             python3 tests/pdf_selected_range_native.py
+            python3 tests/pdf_short_selected_range_native.py
             python3 tests/edit_intent_parity.py candidate
             python3 tests/write_origin_parity.py candidate
             python3 tests/history_filter_parity.py
