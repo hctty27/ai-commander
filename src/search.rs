@@ -85,7 +85,28 @@ impl Rule {
         if let Some(directory) = p.strip_suffix('/').filter(|_| exclude) {
             let components = directory.strip_prefix('/').unwrap_or(directory);
             let last = components.rsplit('/').next().unwrap_or("");
-            if last != "**"
+            // Only a whole final component with two ordinary literal alternatives.
+            // A single negative directory glob can then use the existing
+            // glob matcher, without changing file matching or traversal rules.
+            // Mixed syntax, anchored slash, empty or nested alternatives
+            // retain the historical path until separately verified.
+            let ordinary_name = |name: &str| {
+                !name.is_empty()
+                    && !matches!(name, "." | "..")
+                    && name
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
+            };
+            let final_brace = directory == components
+                && last
+                    .strip_prefix('{')
+                    .and_then(|value| value.strip_suffix('}'))
+                    .and_then(|value| value.split_once(','))
+                    .is_some_and(|(first, second)| ordinary_name(first) && ordinary_name(second))
+                && components
+                    .rsplit_once('/')
+                    .is_none_or(|(prefix, _)| prefix.split('/').all(ordinary_name));
+            if final_brace || (last != "**"
                 && (!components.contains('?')
                     || (last != "?"
                         && last.contains('?')
@@ -99,7 +120,7 @@ impl Rule {
                             && part
                                 .bytes()
                                 .all(|ch| ch.is_ascii_alphanumeric() || b"_.-*?".contains(&ch)))
-                })
+                }))
             {
                 let matcher = Self::new(directory, insensitive, true)?;
                 rule.directory_exclusion = Some((matcher.matcher, matcher.by_path));
@@ -2538,6 +2559,57 @@ mod tests {
             if let Ok(rule) = Rule::ordinary_filter(unproven, false, true) {
                 assert!(rule.directory_exclusion.is_none(), "{unproven}");
             }
+        }
+    }
+
+    #[test]
+    fn ordinary_brace_directory_exclusion_only_prunes_matching_directories() {
+        for kind in ["content", "files"] {
+            for insensitive in [false, true] {
+                for (pattern, root, nested) in [
+                    ("!{build,dist}/", true, true),
+                    ("!src/{build,dist}/", false, true),
+                    ("!{tmp,cache}/", false, false),
+                ] {
+                    let q = Query::parse(
+                        &json!({"filePattern":pattern,"ignoreCase":insensitive}),
+                        if kind == "files" { "*" } else { "needle" },
+                        kind,
+                    )
+                    .unwrap();
+                    for name in ["build", "dist"] {
+                        assert_eq!(q.prune_dir(Path::new(name)), root);
+                        assert_eq!(q.prune_dir(Path::new(&format!("src/{name}"))), nested);
+                        assert!(q.select(Path::new(&format!("loose/{name}")), false, false));
+                    }
+                    assert_eq!(q.prune_dir(Path::new("BUILD")), root && kind == "files" && insensitive);
+                    assert!(!q.prune_dir(Path::new("builds")));
+                    assert!(!q.prune_dir(Path::new("src/dist-old")));
+                }
+            }
+        }
+        for pattern in [
+            "{build,dist}/", "src/{build,dist}/",
+        ] {
+            assert!(Rule::ordinary_filter(pattern, false, false).unwrap().directory_exclusion.is_none());
+        }
+        // Brace syntax outside the tested ordinary final component remains
+        // on the existing matcher; validation still occurs in Rule::new.
+        for pattern in [
+            "/{build,dist}/", "{build,dist,cache}/", "build{1,2}/",
+            "src*/{build,dist}/", "{build,dist}/cache/", "{build*,dist}/",
+            "{build?,dist}/", "{build,}/", "{.,dist}/", "src//{build,dist}/",
+        ] {
+            if let Ok(rule) = Rule::ordinary_filter(pattern, false, true) {
+                assert!(rule.directory_exclusion.is_none(), "{pattern}");
+            }
+        }
+        for (pattern, expected) in [
+            ("!{build,dist}/|build", false),
+            ("build|!{build,dist}/", true),
+        ] {
+            let q = Query::parse(&json!({"filePattern":pattern,"ignoreCase":false}), "needle", "content").unwrap();
+            assert_eq!(q.prune_dir(Path::new("build")), expected);
         }
     }
 
