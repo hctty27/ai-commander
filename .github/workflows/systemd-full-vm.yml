@@ -1,7 +1,7 @@
 name: Full Ubuntu 22.04 VM systemd boot proof
 on:
   push:
-    branches: [test/ubuntu22-full-systemd-boot-once]
+    branches: [test/ubuntu22-full-systemd-boot-retry]
 permissions:
   contents: read
 concurrency:
@@ -15,16 +15,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 6
       - name: Identify exact source
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = "bfd3338f4b95a00a81fad65147fcf94fc7ba9d86"
-          test "$(git rev-parse HEAD^^)" = "cc11583a8d3bff39c7dc4dbe196c32d54005108a"
-          test "$(git rev-parse HEAD^^^)" = "d9287e3b5cb2070178bd807a6ca1d292de24ad5d"
-          test "$(git rev-parse HEAD^{tree} >/dev/null; git rev-parse HEAD^^{tree})" = "8f310cb8c420952685fb92eabf880119e48016ff"
-          test "$(git rev-parse HEAD:tests/systemd_boot_guest.py)" = "f898c7f8c572988f84be1ac68040f0d7be60ec08"
-          test "$(git rev-parse HEAD:tests/systemd_boot_vm.sh)" = "e770a50f81c915ad09eb862069d824d5c3ac782f"
+          test "$(git rev-parse HEAD^)" = "3e8ae91af5eb7e9278f809e08a0e2b9c96e84618"
+          test "$(git rev-parse HEAD^^)" = "f26d9641ddf364526c60af2ee470313599b44af2"
+          test "$(git rev-parse HEAD^^^)" = "bfd3338f4b95a00a81fad65147fcf94fc7ba9d86"
+          test "$(git rev-parse HEAD^^^^)" = "cc11583a8d3bff39c7dc4dbe196c32d54005108a"
+          test "$(git rev-parse HEAD^^^^^)" = "d9287e3b5cb2070178bd807a6ca1d292de24ad5d"
+          test "$(git rev-parse HEAD^^{tree})" = "7e4ffc7ab4303ef6737963a7077cf92647a27b42"
+          test "$(git rev-parse HEAD:tests/systemd_boot_guest.py)" = "abaca31612182021e72d94b2710dc30c0dcea797"
+          test "$(git rev-parse HEAD:tests/systemd_boot_vm.sh)" = "6d7c8c1116e9d8cf8771e8ffbf3e431de8161f13"
           test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/systemd-full-vm.yml"
           mkdir -p boot-evidence
           git rev-parse HEAD > boot-evidence/commit.txt
