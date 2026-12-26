@@ -204,7 +204,7 @@ try {
     $unpairedBoot=Invoke-Agent $binary @('service','--boot')
     Verify-Result $unpairedBoot $false 'requires existing paired device credential' 'unpaired boot definition refused'
     $r = Invoke-Agent $binary @('remote','--allow-write')
-    Verify-Result $r $false 'expected only optional --prefix ABS' 'remote cannot override installed permissions'
+    Verify-Result $r $false 'expected remote [--resume-only | --logout] [--prefix ABS]' 'remote cannot override installed permissions'
     $journal = Join-Path $prefix '.upgrade.json'
     [IO.File]::WriteAllText($journal,'synthetic pending')
     $bad = Invoke-Agent $binary @('service')
