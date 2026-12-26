@@ -490,7 +490,7 @@ pub(crate) fn text_read_held(
 }
 // Match Node 22.12 fs.Stats: conversion of the two timespec fields to
 // f64 milliseconds, then Math.round (half toward positive infinity).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn node_date_stamp(t: chrono::DateTime<chrono::Utc>) -> String {
     let ms = t.timestamp() as f64 * 1000.0 + t.timestamp_subsec_nanos() as f64 / 1_000_000.0;
     let floor = ms.floor();
@@ -510,6 +510,10 @@ fn stamp(t: std::io::Result<cap_std::time::SystemTime>) -> String {
             #[cfg(target_os = "linux")]
             {
                 node_date_stamp(date)
+            }
+            #[cfg(windows)]
+            if (0..=i64::from(u32::MAX)).contains(&date.timestamp()) {
+                return node_date_stamp(date);
             }
             #[cfg(not(target_os = "linux"))]
             {
