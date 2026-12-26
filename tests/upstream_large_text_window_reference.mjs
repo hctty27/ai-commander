@@ -11,6 +11,8 @@ import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import crypto from 'node:crypto';
 const upstream=path.resolve(process.argv[2]),driver=path.resolve(process.argv[3]);
+const evidence=process.argv[4]?path.resolve(process.argv[4]):null;
+if(evidence)await fs.mkdir(evidence,{recursive:true});
 const lab=await fs.mkdtemp(path.join(os.tmpdir(),'aic-log-window-'));
 const root=path.join(lab,'allowed');await fs.mkdir(root);
 process.env.HOME=lab;process.env.USERPROFILE=lab;process.env.DESKTOP_COMMANDER_DISABLE_TELEMETRY='1';
@@ -56,10 +58,21 @@ try {
   {c:caseOf('sparse.log',-3,1),reason:'tail scan limit reached before requested lines'},
   {c:caseOf('normal.log',0,10001),reason:'text pagination argument exceeds bound'}
  ];
- const stable=native([...eq,...refusals.map(x=>x.c)]);
+ // Collect and publish frozen reference observations before running any
+ // native differential call. Never infer goldens from a modified product.
+ const originals=[];
+ for(const c of eq){
+   let ref;try{ref=await handleReadFile(c.args)}catch(e){ref={thrown:String(e)}}
+   originals.push(ref);
+ }
+ const labeled=(cases,results)=>cases.map((c,i)=>({case:{path:path.basename(c.args.path),offset:c.args.offset,length:c.args.length},wire:results[i]}));
+ if(evidence)await fs.writeFile(path.join(evidence,'original-wires.json'),JSON.stringify(labeled(eq,originals),null,2));
+ console.log('PASS frozen original wire snapshots captured first',originals.length);
+ const nativeCases=[...eq,...refusals.map(x=>x.c)];
+ const stable=native(nativeCases);
+ if(evidence)await fs.writeFile(path.join(evidence,'native-wires.json'),JSON.stringify(labeled(nativeCases,stable),null,2));
  for(let i=0;i<eq.length;i++){
-   const c=eq[i],actual=stable[i]; let ref;
-   try {ref=await handleReadFile(c.args)} catch(e){ref={thrown:String(e)}}
+   const c=eq[i],actual=stable[i],ref=originals[i];
    const same=isDeepStrictEqual(actual,ref);
    console.log(JSON.stringify({kind:'wire',label:path.basename(c.args.path)+':'+c.args.offset+':'+c.args.length,same,nativeError:failed(actual),nativeHash:sha(JSON.stringify(actual)),originalHash:sha(JSON.stringify(ref)),nativeHead:text(actual)?.slice(0,150),originalHead:text(ref)?.slice(0,150)}));
    // This is baseline evidence, not a claim of equivalence where an untested
@@ -99,12 +112,13 @@ try {
  child.stdout.on('data',x=>{stdout+=x});child.stderr.on('data',x=>{stderr+=x});
  child.stdin.end(JSON.stringify(Array(24).fill(c)));
  const exit=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});
+ const raceTimer=setTimeout(()=>child.kill(),60000);
  try {
   for(let i=0;i<12;i++){const tmp=path.join(root,'race.swap');await fs.writeFile(tmp,i%2?a:z);await fs.rename(tmp,race);}
   assert.equal(await exit,0,stderr);const v=JSON.parse(stdout);assert.equal(v.length,24);
   for(const r of v) assert.ok(failed(r)||['[Reading 1 lines from start]\n\nAAAA','[Reading 1 lines from start]\n\nBBBB'].includes(text(r)),JSON.stringify(r));
   console.log('PASS concurrent authorized inode replacement coherent or refused',v.filter(failed).length,'refusals');
- } finally { if(child.exitCode===null){child.kill();await exit.catch(()=>{});} }
+ } finally { clearTimeout(raceTimer);if(child.exitCode===null){child.kill();await exit.catch(()=>{});} }
  // In-place size changes have no deterministic schedule. Preserve the
  // existing size recheck, classify outcomes without pretending overlap is
  // guaranteed, and keep the first returned line immutable and tiny.
@@ -115,13 +129,14 @@ try {
  mut.stdout.on('data',x=>{gout+=x});mut.stderr.on('data',x=>{gerr+=x});
  mut.stdin.end(JSON.stringify(Array(24).fill(g)));
  const gexit=new Promise((resolve,reject)=>{mut.once('error',reject);mut.once('close',resolve);});
+ const growthTimer=setTimeout(()=>mut.kill(),60000);
  try{
   for(let i=0;i<32;i++){await fs.appendFile(growth,Buffer.alloc(4096,97));await fs.truncate(growth,a.length);}
   assert.equal(await gexit,0,gerr);
   const v=JSON.parse(gout);assert.equal(v.length,24);
   for(const r of v) assert.ok(failed(r)||text(r)==='[Reading 1 lines from start]\n\nAAAA',JSON.stringify(r));
   console.log('PASS concurrent in-place size change coherent or refused',v.filter(failed).length,'refusals (timing dependent)');
- } finally {if(mut.exitCode===null){mut.kill();await gexit.catch(()=>{});}}
+ } finally {clearTimeout(growthTimer);if(mut.exitCode===null){mut.kill();await gexit.catch(()=>{});}}
  for(const [n,rec] of files) assert.equal(sha(await fs.readFile(path.join(root,n))),rec.sha,n+' modified by read');
  console.log('PASS synthetic immutable input files',files.size);
 } finally {await fs.rm(lab,{recursive:true,force:true});}
