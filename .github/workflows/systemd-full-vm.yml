@@ -1,6 +1,7 @@
 name: Full Ubuntu 22.04 VM systemd boot proof
 on:
-  workflow_dispatch:
+  push:
+    branches: [test/ubuntu22-full-systemd-boot-once]
 permissions:
   contents: read
 concurrency:
@@ -14,9 +15,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 4
       - name: Identify exact source
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "bfd3338f4b95a00a81fad65147fcf94fc7ba9d86"
+          test "$(git rev-parse HEAD^^)" = "cc11583a8d3bff39c7dc4dbe196c32d54005108a"
+          test "$(git rev-parse HEAD^^^)" = "d9287e3b5cb2070178bd807a6ca1d292de24ad5d"
+          test "$(git rev-parse HEAD^{tree} >/dev/null; git rev-parse HEAD^^{tree})" = "8f310cb8c420952685fb92eabf880119e48016ff"
+          test "$(git rev-parse HEAD:tests/systemd_boot_guest.py)" = "f898c7f8c572988f84be1ac68040f0d7be60ec08"
+          test "$(git rev-parse HEAD:tests/systemd_boot_vm.sh)" = "e770a50f81c915ad09eb862069d824d5c3ac782f"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/systemd-full-vm.yml"
           mkdir -p boot-evidence
           git rev-parse HEAD > boot-evidence/commit.txt
       - run: rustup toolchain install 1.91.1 --profile minimal
