@@ -49,16 +49,23 @@ $name="AI-Commander-Boot-$id"
 $svc=New-Object -ComObject Schedule.Service;$svc.Connect();$folder=$svc.GetFolder('\')
 $existing=$null
 try{$existing=$folder.GetTask($name)}catch{if($_.Exception.HResult -ne -2147024894){throw}}
-function Confirm-Exact($task){
- $acl=[Security.AccessControl.RawSecurityDescriptor]::new($task.GetSecurityDescriptor(4))
- $expectedMasks=@{'S-1-5-18'=0x10000000;'S-1-5-32-544'=0x10000000;$sid=0xA0000000}
- if($acl.DiscretionaryAcl.Count -ne 3 -or -not ($acl.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)){throw 'Unexpected task DACL'}
+# Scheduler normalizes GA to FILE_ALL_ACCESS and GRGX to
+# FILE_GENERIC_READ | FILE_GENERIC_EXECUTE. Compare the exact native masks:
+# the ordinary device account must never gain write/delete/ACL-change access.
+function Confirm-TaskDacl($acl,[string]$sid){
+ $expectedMasks=@{'S-1-5-18'=0x001F01FF;'S-1-5-32-544'=0x001F01FF}
+ $expectedMasks[$sid]=0x001200A9
+ if(!$acl.Owner -or $acl.Owner.Value -ne 'S-1-5-32-544' -or $acl.DiscretionaryAcl.Count -ne 3 -or -not ($acl.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)){throw 'Unexpected task DACL owner or shape'}
  foreach($ace in $acl.DiscretionaryAcl){
    $who=$ace.SecurityIdentifier.Value
-   if(!$expectedMasks.ContainsKey($who) -or $ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or ([int64]$ace.AccessMask -band 0xffffffffL) -ne ([int64]$expectedMasks[$who] -band 0xffffffffL)){throw 'Unexpected task ACE'}
+   if(!$expectedMasks.ContainsKey($who) -or $ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or $ace.AceFlags -ne [Security.AccessControl.AceFlags]::None -or ([int64]$ace.AccessMask -band 0xffffffffL) -ne $expectedMasks[$who]){throw 'Unexpected task ACE'}
    $expectedMasks.Remove($who)
  }
  if($expectedMasks.Count){throw 'Missing expected task ACE'}
+}
+function Confirm-Exact($task){
+ $acl=[Security.AccessControl.RawSecurityDescriptor]::new($task.GetSecurityDescriptor(5))
+ Confirm-TaskDacl $acl $sid
  $d=$task.Definition
  $actual=$d.Principal.UserId
  if($actual.StartsWith('.\')){$actual=$env:COMPUTERNAME+$actual.Substring(1)}
