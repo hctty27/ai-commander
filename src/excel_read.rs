@@ -311,10 +311,14 @@ pub(crate) fn read_with_prior(
     a: &Value,
     allow_shrink: bool,
 ) -> Result<ReadWithPrior> {
+    #[cfg(test)]
+    let mut phase_clock = phase_diagnostic::Clock::start();
     if allow_shrink {
         ensure!(bytes.len() <= 1024 * 1024, "file too large");
     }
     let names = workbook_sheets(bytes)?;
+    #[cfg(test)]
+    phase_clock.mark("workbook_names");
     let spec = a["range"].as_str();
     let (embedded, cells) = match spec.and_then(|r| r.split_once('!')) {
         Some((s, c)) => (
@@ -333,6 +337,8 @@ pub(crate) fn read_with_prior(
         explicit,
         embedded.as_deref().filter(|s| !s.is_empty()),
     )?;
+    #[cfg(test)]
+    phase_clock.mark("sheet_selection");
     let mut rows = vec![];
     let mut iso_places = Vec::new();
     let mut pair_places = Vec::new();
@@ -340,6 +346,8 @@ pub(crate) fn read_with_prior(
     let mut first_row = 1u64;
     if !names.is_empty() {
         let (current, dates) = layout_for_read(bytes, &sheet)?;
+        #[cfg(test)]
+        phase_clock.mark("layout");
         let mut start = (1, 1);
         let mut end = (current.last.0.max(1), current.last.1.max(1));
         if let Some(spec) = cells.filter(|s| !s.is_empty()) {
@@ -377,9 +385,17 @@ pub(crate) fn read_with_prior(
                 count <= MAX_CELLS,
                 "Excel read range exceeds preview cell limit; use pagination"
             );
+            #[cfg(test)]
+            phase_clock.mark("range_checks");
             let (dates, formulas, mut text_source) = dates.values()?;
+            #[cfg(test)]
+            phase_clock.mark("date_formula_values");
             let mut book = open_workbook_auto_from_rs(Cursor::new(bytes))?;
+            #[cfg(test)]
+            phase_clock.mark("calamine_open");
             let data = book.worksheet_range(&sheet)?;
+            #[cfg(test)]
+            phase_clock.mark("calamine_sheet");
             let mut escape_candidates = BTreeMap::new();
             let mut escape_places = Vec::new();
             for r in first..=last {
@@ -450,6 +466,8 @@ pub(crate) fn read_with_prior(
                     }
                 }
             }
+            #[cfg(test)]
+            phase_clock.mark("row_render");
         }
     }
     let count = rows.len() as u64;
@@ -716,5 +734,124 @@ mod numeric_lexeme_tests {
                 assert_eq!(new_len <= limit, target + growth <= limit);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod phase_diagnostic {
+    use super::*;
+    use std::{cell::RefCell, path::PathBuf, time::Instant};
+
+    type Samples = Vec<(&'static str, u64)>;
+    thread_local! {
+        static PHASES: RefCell<Option<Samples>> = const { RefCell::new(None) };
+    }
+
+    // Test-only; no production worker instrumentation or changes to its wire.
+    pub(super) struct Clock(Option<Instant>);
+    impl Clock {
+        pub(super) fn start() -> Self {
+            Self(PHASES.with(|s| s.borrow().as_ref().map(|_| Instant::now())))
+        }
+        pub(super) fn mark(&mut self, label: &'static str) {
+            if let Some(previous) = self.0 {
+                let now = Instant::now();
+                PHASES.with(|s| {
+                    s.borrow_mut().as_mut().unwrap()
+                        .push((label, now.duration_since(previous).as_nanos() as u64))
+                });
+                self.0 = Some(now);
+            }
+        }
+    }
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            self.mark("payload_display_and_drops");
+        }
+    }
+
+    fn read_result(bytes: &[u8], args: &Value, profile: bool) -> (Value, u64, Samples) {
+        PHASES.with(|s| *s.borrow_mut() = profile.then(|| Vec::with_capacity(12)));
+        let start = Instant::now();
+        let result = read_with_prior(bytes, args, true);
+        let elapsed = start.elapsed().as_nanos() as u64;
+        let samples = PHASES.with(|s| s.borrow_mut().take().unwrap_or_default());
+        let result = match result {
+            Ok(r) => json!({
+                "value": r.value,
+                "prior": r.prior,
+                "example": r.example.map(|p| json!({"offset":p.offset,"old":p.old,"new":p.new})),
+            }),
+            Err(e) => json!({"value":{"content":[{"type":"text","text":e.to_string()}],"isError":true},"prior":null,"example":null}),
+        };
+        (result, elapsed, samples)
+    }
+
+    #[test]
+    #[ignore = "requires separately generated bounded synthetic phase manifest"]
+    fn phase_diagnostic() {
+        let path = PathBuf::from(std::env::var_os("AIC_EXCEL_PHASE_MANIFEST").expect("synthetic manifest"));
+        let manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let root = path.parent().unwrap().join("allowed").canonicalize().unwrap();
+        let mut cases = Vec::new();
+        for item in manifest["cases"].as_array().unwrap() {
+            let name = item["name"].as_str().unwrap().to_owned();
+            let args = item["args"].clone();
+            let path = PathBuf::from(args["path"].as_str().unwrap());
+            assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(path.canonicalize().unwrap().parent().unwrap(), root);
+            assert!(path.metadata().unwrap().is_file());
+            assert!(path.metadata().unwrap().len() <= 1024 * 1024);
+            let bytes = std::fs::read(path).unwrap();
+            let plain = read_result(&bytes, &args, false).0;
+            let traced = read_result(&bytes, &args, true).0;
+            assert_eq!(plain, traced, "{name}: phase probes changed response");
+            assert_eq!(plain["value"], item["expected"], "{name}: actual stable worker differs");
+            assert!(plain["prior"].is_null() && plain["example"].is_null(), "{name}: unexpected typed alternative");
+            println!("PASS phase control {name}: exact stable worker + unprofiled/profiled");
+            if item["measure"].as_bool().unwrap() {
+                assert_ne!(plain["value"]["isError"], true);
+                cases.push((name, args, bytes, plain));
+            }
+        }
+        assert_eq!(cases.len(), 12);
+        let mut state = 20261226_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 32
+        };
+        let mut measurements = vec![Vec::<Value>::new(); cases.len()];
+        for iteration in -2..24 {
+            let mut order: Vec<_> = (0..cases.len()).collect();
+            for j in (1..order.len()).rev() {
+                order.swap(j, (next() as usize) % (j + 1));
+            }
+            for i in order {
+                let (name, args, bytes, expected) = &cases[i];
+                let mut row = serde_json::Map::new();
+                let profile_first = next() % 2 == 0;
+                for profile in [profile_first, !profile_first] {
+                    let (result, wall, samples) = read_result(bytes, args, profile);
+                    assert_eq!(&result, expected, "{name}: repeated exact result");
+                    if profile {
+                        let names: Vec<_> = samples.iter().map(|(n, _)| *n).collect();
+                        assert_eq!(names, ["workbook_names","sheet_selection","layout","range_checks","date_formula_values","calamine_open","calamine_sheet","row_render","payload_display_and_drops"]);
+                        let sum: u64 = samples.iter().map(|(_, ns)| *ns).sum();
+                        assert!(sum <= wall);
+                        row.insert("profiled_wall_ns".to_owned(), json!(wall));
+                        row.insert("phases_ns".to_owned(), json!(samples));
+                    } else {
+                        assert!(samples.is_empty());
+                        row.insert("plain_wall_ns".to_owned(), json!(wall));
+                    }
+                }
+                if iteration >= 0 {
+                    measurements[i].push(Value::Object(row));
+                }
+            }
+        }
+        let report: BTreeMap<_,_> = cases.iter().enumerate()
+            .map(|(i,(name,_,_,_))| (name, &measurements[i])).collect();
+        println!("EXCEL_PHASE_DIAGNOSTIC {}", serde_json::to_string(&report).unwrap());
     }
 }
