@@ -282,6 +282,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee foreground-evidence/compiler.txt
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --example file_view_reference
           cargo +1.91.1 test --locked --no-default-features --features device-runtime --test windows_state_runtime_probe --test windows_state_history_probe --color never -- --nocapture 2>&1 | tee foreground-evidence/state-regression.txt
       - name: Actual standard account foreground CLI and localhost mock TLS wire
         shell: powershell
@@ -296,6 +297,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/shell-metadata-console.log
+          if (-not $?) { exit 1 }
+      - name: Actual standard account native file-info timestamps
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_file_info_timestamp_native_account.ps1 -Candidate target/debug/examples/file_view_reference.exe | Tee-Object -FilePath foreground-evidence/timestamp-native.log
           if (-not $?) { exit 1 }
       - uses: actions/checkout@v4
         with:
