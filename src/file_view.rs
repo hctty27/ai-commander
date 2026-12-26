@@ -361,6 +361,153 @@ fn total_lines(f: &mut File, size: u64, enc: Encoding) -> Result<Option<usize>> 
     );
     Ok(Some(raw_line_count(&b, enc)))
 }
+// For large files only, the existing presentation has no line total.
+// Prove a small page from a strict, complete head or suffix window. If
+// decoding, line boundaries, or the requested range are ambiguous, retain
+// the full legacy bounded scan (including its error precedence).
+const FAST_TEXT_WINDOW: u64 = 8 * 1024;
+const FAST_TEXT_LINES: u64 = 256;
+
+// Skip a speculative read for deep pages, or when the requested number
+// of lines cannot justify a tiny probe. The legacy scan remains unchanged.
+fn fast_text_page_eligible(size: u64, offset: i64, length: u64) -> bool {
+    size >= META_SCAN
+        && if offset < 0 {
+            offset.unsigned_abs() <= FAST_TEXT_LINES
+        } else {
+            length != 0 && (offset as u64).saturating_add(length) <= FAST_TEXT_LINES
+        }
+}
+
+fn proven_large_text_page(bytes: &[u8], enc: Encoding, offset: i64, length: u64) -> Option<String> {
+    let initial = offset >= 0;
+    let decoded = match enc {
+        Encoding::Utf8 => Cow::Borrowed(std::str::from_utf8(bytes).ok()?),
+        Encoding::Utf16Le => {
+            let bytes = if initial {
+                bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes)
+            } else {
+                bytes
+            };
+            // A trailing odd byte at EOF was already ignored by decode().
+            // For the head the caller always reads an even-length window.
+            let units: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            Cow::Owned(String::from_utf16(&units).ok()?)
+        }
+    };
+    let scan = decoded.as_ref();
+    let (scan, first, wanted) = if initial {
+        if length == 0 {
+            return None;
+        }
+        let first = usize::try_from(offset).ok()?;
+        let wanted = usize::try_from(length).ok()?;
+        if first.checked_add(wanted)? > MAX_COUNT {
+            return None;
+        }
+        // Never accept an unterminated line at the probe boundary.
+        let end = scan.rfind(['\r', '\n'])?;
+        (&scan[..=end], first, wanted)
+    } else {
+        // The suffix starts later than the original ten-MiB window.
+        // Discard the first possibly partial line, even if the suffix
+        // begins on a real line boundary. Enough remaining complete
+        // lines (including the actual EOF) proves the same tail.
+        let i = scan.bytes().position(|b| b == b'\r' || b == b'\n')?;
+        let width = if scan.as_bytes()[i] == b'\r' && scan.as_bytes().get(i + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        };
+        let wanted = usize::try_from(offset.unsigned_abs()).ok()?;
+        let (tail, count) = tail_window(&scan[i + width..], wanted);
+        if count != wanted {
+            return None;
+        }
+        (tail, 0, wanted)
+    };
+    let mut body = String::new();
+    let mut n = 0;
+    for line in Lines::new(scan).skip(first).take(wanted) {
+        if body.len() + line.len() + usize::from(n > 0) > PAGE_BYTES {
+            return None;
+        }
+        if n > 0 {
+            body.push('\n');
+        }
+        body.push_str(line);
+        n += 1;
+    }
+    if n != wanted {
+        return None;
+    }
+    let status = if offset < 0 {
+        format!("[Reading last {n} lines]")
+    } else if offset == 0 {
+        format!("[Reading {n} lines from start]")
+    } else {
+        format!("[Reading {n} lines from line {offset}]")
+    };
+    Some(format!("{status}\n\n{body}"))
+}
+
+// Keep probe stack storage and decode work out of the legacy scan's
+// function body and do not perturb its large-buffer allocation on failure.
+#[inline(never)]
+fn try_large_text_page(
+    f: &mut File,
+    size: u64,
+    enc: Encoding,
+    offset: i64,
+    length: u64,
+) -> Result<Option<String>> {
+    debug_assert!(fast_text_page_eligible(size, offset, length));
+    let mut start = if offset < 0 {
+        size - FAST_TEXT_WINDOW
+    } else {
+        0
+    };
+    if matches!(enc, Encoding::Utf16Le) && start % 2 != 0 {
+        start += 1;
+    }
+    let count = if offset < 0 {
+        size - start
+    } else {
+        FAST_TEXT_WINDOW
+    };
+    // A speculative probe error must not replace the legacy scan's error.
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; FAST_TEXT_WINDOW as usize];
+    let wanted = count as usize;
+    let mut read = 0;
+    while read < wanted {
+        match f.read(&mut bytes[read..wanted]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        }
+    }
+    ensure!(
+        f.metadata()?.len() == size,
+        "file size changed during bounded read; read again explicitly"
+    );
+    if read != wanted {
+        return Ok(None);
+    }
+    Ok(proven_large_text_page(
+        &bytes[..wanted],
+        enc,
+        offset,
+        length,
+    ))
+}
+
 pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result<String> {
     text_read_held(dir, p, None, offset, length)
 }
@@ -392,6 +539,11 @@ pub(crate) fn text_read_held(
         ));
     }
     let enc = encoding(&s);
+    if fast_text_page_eligible(size, offset, length) {
+        if let Some(page) = try_large_text_page(&mut f, size, enc, offset, length)? {
+            return Ok(page);
+        }
+    }
     let mut start = if offset < 0 {
         size.saturating_sub(META_SCAN)
     } else {
@@ -892,6 +1044,131 @@ pub(crate) fn preview_type(path: &Path, directory: bool, image: bool) -> &'stati
 #[cfg(test)]
 mod pagination_tests {
     use super::*;
+
+    #[test]
+    fn large_text_probe_eligibility_stays_small_and_bounded() {
+        assert!(!fast_text_page_eligible(META_SCAN - 1, 0, 1));
+        assert!(fast_text_page_eligible(META_SCAN, 0, 1));
+        assert!(fast_text_page_eligible(META_SCAN, 255, 1));
+        assert!(!fast_text_page_eligible(META_SCAN, 256, 1));
+        assert!(!fast_text_page_eligible(META_SCAN, 0, 257));
+        assert!(!fast_text_page_eligible(META_SCAN, 0, 0));
+        assert!(!fast_text_page_eligible(META_SCAN, i64::MAX, u64::MAX));
+        assert!(fast_text_page_eligible(META_SCAN, -256, u64::MAX));
+        assert!(!fast_text_page_eligible(META_SCAN, -257, 1));
+        assert!(!fast_text_page_eligible(META_SCAN, i64::MIN, 1));
+    }
+
+    #[test]
+    fn large_text_page_requires_complete_proven_ranges() {
+        let b = b"first\r\nsecond\rthird\npartial";
+        let p = |offset, length| proven_large_text_page(b, Encoding::Utf8, offset, length);
+        assert_eq!(
+            p(0, 1).as_deref(),
+            Some("[Reading 1 lines from start]\n\nfirst")
+        );
+        assert_eq!(
+            p(1, 2).as_deref(),
+            Some("[Reading 2 lines from line 1]\n\nsecond\nthird")
+        );
+        assert!(p(0, 4).is_none());
+        assert!(p(3, 1).is_none());
+        assert!(p(0, 0).is_none());
+        assert!(p(i64::MAX, 1).is_none());
+        assert_eq!(
+            p(-1, 1).as_deref(),
+            Some("[Reading last 1 lines]\n\npartial")
+        );
+        assert_eq!(
+            p(-3, 1).as_deref(),
+            Some("[Reading last 3 lines]\n\nsecond\nthird\npartial")
+        );
+        assert!(p(-4, 1).is_none());
+        assert!(proven_large_text_page(b"no break", Encoding::Utf8, -1, 1).is_none());
+        assert!(proven_large_text_page(b"valid\n\xff", Encoding::Utf8, 0, 1).is_none());
+        assert!(proven_large_text_page(b"\x80\nvalid", Encoding::Utf8, -1, 1).is_none());
+    }
+
+    #[test]
+    fn large_text_page_utf16_alignment_and_odd_eof() {
+        let encoded = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut head = vec![0xff, 0xfe];
+        head.extend(encoded("甲\r\n乙\n未完"));
+        assert_eq!(
+            proven_large_text_page(&head, Encoding::Utf16Le, 0, 2).as_deref(),
+            Some("[Reading 2 lines from start]\n\n甲\n乙")
+        );
+        assert!(proven_large_text_page(&head, Encoding::Utf16Le, 0, 3).is_none());
+        let mut tail = encoded("部分\r\n甲\n尾\r\n");
+        tail.push(0xff);
+        assert_eq!(
+            proven_large_text_page(&tail, Encoding::Utf16Le, -2, 1).as_deref(),
+            Some("[Reading last 2 lines]\n\n甲\n尾")
+        );
+        assert!(proven_large_text_page(&tail, Encoding::Utf16Le, -3, 1).is_none());
+        head.extend([0x00, 0xd8]);
+        assert!(proven_large_text_page(&head, Encoding::Utf16Le, 0, 1).is_none());
+    }
+
+    #[test]
+    fn proven_large_pages_match_legacy_lines_exhaustively() {
+        for len in 1..=6 {
+            for mut code in 0..3usize.pow(len) {
+                let mut data = Vec::new();
+                for _ in 0..len {
+                    data.push(b"a\r\n"[code % 3]);
+                    code /= 3;
+                }
+                let full = std::str::from_utf8(&data).unwrap();
+                let lines: Vec<_> = Lines::new(full).collect();
+                for cut in 0..data.len() {
+                    for first in 0..=3 {
+                        for wanted in 1..=3 {
+                            if let Some(page) = proven_large_text_page(
+                                &data[..cut],
+                                Encoding::Utf8,
+                                first as i64,
+                                wanted as u64,
+                            ) {
+                                let pos = if first == 0 {
+                                    "start".to_owned()
+                                } else {
+                                    format!("line {first}")
+                                };
+                                assert_eq!(
+                                    page,
+                                    format!(
+                                        "[Reading {wanted} lines from {pos}]\n\n{}",
+                                        lines[first..first + wanted].join("\n")
+                                    )
+                                );
+                            }
+                        }
+                    }
+                    for wanted in 1..=3 {
+                        if let Some(page) = proven_large_text_page(
+                            &data[cut..],
+                            Encoding::Utf8,
+                            -(wanted as i64),
+                            1,
+                        ) {
+                            assert_eq!(
+                                page,
+                                format!(
+                                    "[Reading last {wanted} lines]\n\n{}",
+                                    lines[lines.len() - wanted..].join("\n")
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn tail_window_matches_forward_lines() {
