@@ -11,6 +11,13 @@ $primaryFailure = $null
 $cleanupFailures = [Collections.Generic.List[string]]::new()
 $reported = 0
 $bootTask=$null;$batchGranted=$false;$bootDone=$false
+function Show-OwnedProfile([string]$stage) {
+    if(!$sid){return}
+    $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
+    if($profile -and ($profile.SID -ne $sid -or $profile.Special)){throw 'Unexpected nonfixture profile'}
+    $hive=Test-Path -LiteralPath ("Registry::HKEY_USERS\"+$sid)
+    Write-Output "Owned profile stage=$stage exists=$([bool]$profile) loaded=$($profile.Loaded) refCount=$($profile.RefCount) hivePresent=$hive"
+}
 function Show-Evidence {
     $reportPath = Join-Path $fixture 'standard-report.txt'
     # The standard-account child appends to its report. Never open it while
@@ -327,12 +334,14 @@ exit 0
     # -File invocation, not an oversized encoded command. No policy bypass.
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
     [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
-    $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
+    Show-OwnedProfile 'before-standard-wrapper'
+    $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
     $null=$standard.Handle
     Write-Output 'OBSERVATION normal standard-account logon process started'
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
     while (-not $standard.WaitForExit(1000)) {
         if(!$bootDone -and (Test-Path -LiteralPath (Join-Path $fixture 'boot.ready'))){
+           Show-OwnedProfile 'before-task'
            Add-Type -Path (Resolve-Path 'tests/windows_boot_task_test_rights.cs')
            $prior=@([SyntheticLogonRights]::Rights($userName,$sid))
            $batch=[SyntheticLogonRights]::Logon($userName,$sid,$cred.Password,4)
@@ -413,12 +422,14 @@ exit 0
            Assert ($bootTask.State -eq 3 -and $bootTask.LastTaskResult -eq 0 -and $counts.ws -eq 2 -and $counts.start -eq 1 -and $counts.shutdown -eq 2 -and $counts.errors -eq 0) 'actual paired remote task completed mock wire once without pairing'
            & { function Read-Host { param([string]$Prompt,[switch]$AsSecureString) return 'YES' }; & $registration -Definition $def -Sha256 $expected -Action Remove }
            $bootTask=$null
+           Show-OwnedProfile 'after-task-removal'
            [IO.File]::WriteAllText((Join-Path $fixture 'boot.done'),'done')
            $bootDone=$true
         }
         Show-Evidence
         if ([DateTime]::UtcNow -ge $deadline) { throw 'standard-user synthetic agent test timed out' }
     }
+    Show-OwnedProfile 'after-standard-wrapper-exit'
     Show-Evidence
     if ($standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
     $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
@@ -470,7 +481,8 @@ foreach ($owned in @((Join-Path $base 'Installed & space\state'),(Join-Path $bas
 exit 0
 '@
                 [IO.File]::WriteAllText($ownerScript,$ownerBody.Replace('__FIXTURE__',$fixture),[Text.UTF8Encoding]::new($true))
-                $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
+                Show-OwnedProfile 'before-owner-cleanup'
+                $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
                 $null=$ownerCleanup.Handle
                 if (-not $ownerCleanup.WaitForExit(30000)) {
                     Stop-Process -Id $ownerCleanup.Id -Force -ErrorAction SilentlyContinue
@@ -479,6 +491,7 @@ exit 0
                 } elseif ($null -eq $ownerCleanup.ExitCode -or $ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed, exit code: ' + $ownerCleanup.ExitCode) }
                 else { Write-Output 'PASS actual standard owner verified all protected synthetic state removed' }
                 if($ownerCleanup.HasExited){$ownerCleanup.Dispose()}
+                Show-OwnedProfile 'after-owner-cleanup-exit'
             } catch { $cleanupFailures.Add('standard-owner cleanup logon failed') }
         }
         # Normal owner cleanup precedes removing the exact synthetic directory.
