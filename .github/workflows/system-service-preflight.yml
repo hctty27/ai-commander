@@ -1,6 +1,7 @@
 name: Linux reconnect-only and system service preflight
 on:
-  workflow_dispatch:
+  push:
+    branches: ['test/linux-system-service-preflight-fmt-once']
 permissions:
   contents: read
 concurrency:
@@ -15,8 +16,21 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Verify exact checkout
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact checkout and detached candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = cc11583a8d3bff39c7dc4dbe196c32d54005108a
+          test "$(git show -s --format=%T HEAD^)" = b2de5d9d425a8fe6fbf90991e323554b579d66f5
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:src/bin/agent.rs')" = 0060d7196d69b9240bddaf5dc0f1d5110b5b7310
+          test "$(git rev-parse 'HEAD:src/bin/agent/install.rs')" = 095577855a594cf604d5408b04b0f624dc1c16c8
+          test "$(git rev-parse 'HEAD:scripts/install-linux.sh')" = 3a5c481183e7da74c92ea98bfab563579dd1edea
+          test "$(git rev-parse 'HEAD:tests/system_service_install.py')" = 2372599a84bcb7205adbc94cf1c33888cbc6331d
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/system-service-preflight.yml
       - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
       - run: cargo +1.91.1 fmt --check
       - run: cargo +1.91.1 build --locked --bin agent --bin server
