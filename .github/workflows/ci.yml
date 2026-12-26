@@ -145,7 +145,7 @@ jobs:
             AIC_BIN="$PWD/target/debug" python3 tests/excel_borrowed_attributes_native.py
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
-          python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &
+          (set -e; python3 -u tests/install.py; python3 -u tests/system_service_install.py) 2>&1 | sed -u 's/^/[install] /' &
           install_pid=$!
           python3 -u tests/logout.py 2>&1 | sed -u 's/^/[logout] /' &
           logout_pid=$!

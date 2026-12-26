@@ -200,16 +200,12 @@ with tempfile.TemporaryDirectory(prefix="aic-terminal-remote-wait-") as td:
         denied=call("start_process",args)
         check("review-only cap fixture did not run without approval",denied.get("isError") and not (root/"marker.txt").exists())
         review=call("review_device_call",{"tool_name":"start_process","arguments":args,"client_error":denied["content"][0]["text"],"summary":"Exact synthetic capped process"})
-        rid=review["structuredContent"]["review_id"]
-        pending=next(r for r in req("/review/pending")[1] if r["review_id"]==rid)
-        check("review stores exact capped arguments",pending["arguments"]=={k:v for k,v in args.items() if k!="deviceId"})
-        approval=timed(lambda:req("/review/decision",{"review_id":rid,"run":True}))
-        assert approval["r"][0]==200,approval
-        completed=poll(lambda:result_for(rid))
-        check("owner review returned actual 3s capped process",completed["structuredContent"]["waitLimitMs"]==3000 and completed["structuredContent"]["waitCapped"] and completed["structuredContent"]["status"]=="running" and (root/"marker.txt").read_text()=="review exact\n")
-        check("approval call returned below relay budget",approval["ms"]<8000)
-        call("force_terminate",{"deviceId":device,"pid":completed["structuredContent"]["pid"]})
-        check("review is not persistent",call("start_process",args).get("isError") and (root/"marker.txt").read_text()=="review exact\n")
+        check("capped review-only command returns explicit unavailable without queue",
+              review.get("isError") is True and review["structuredContent"]["status"]=="review_unavailable"
+              and "review_id" not in review["structuredContent"] and req("/review/pending")[1]==[]
+              and not (root/"marker.txt").exists())
+        check("unavailable review does not confer persistent approval",
+              call("start_process",args).get("isError") and not (root/"marker.txt").exists())
     finally:
         for p in reversed(procs):p.terminate()
         for p in reversed(procs):

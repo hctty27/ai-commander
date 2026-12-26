@@ -33,7 +33,7 @@ Statuses are not a release claim. `preview` means only the explicitly implemente
 | force_terminate | preview | Terminate owned process session |
 | list_processes | preview | System process metadata |
 | kill_process | preview | Scope and validate PID, protect agent |
-| review_device_call | preview | Original local review / one-time approvals; no server bypass |
+| review_device_call | pending | Tool retained, returns review_unavailable without execution; trusted in-chat one-time approval not yet implemented; no server bypass |
 | shutdown | preview | Graceful shutdown of selected authorized device |
 | ping | preview | Documented probe |
 | set_config_value | preview | Settings update, local security policy |

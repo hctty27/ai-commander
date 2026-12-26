@@ -131,8 +131,7 @@ def prepare(args, error):
         "tool_name": "start_process", "arguments": args,
         "client_error": error, "summary": "Run exact synthetic approved command",
     })
-    assert not r.get("isError") and r["structuredContent"]["status"] == "awaiting_user", r
-    return r["structuredContent"]["review_id"]
+    return r
 
 
 
@@ -210,18 +209,14 @@ with tempfile.TemporaryDirectory(prefix="aic-terminal-default-") as td:
                     "summary":"Synthetic missing block message"})
         check("omitting client_error cannot create review",
               bad_review.get("isError") and not req("/review/pending")[1])
-        rid = prepare(allowed, denied["content"][0]["text"])
-        pending = next(row for row in req("/review/pending")[1] if row["review_id"]==rid)
-        check("review retains omitted timeout exactly with nothing executed",
-              pending["arguments"]=={"command":reviewed} and not (root/"marker.txt").exists())
-        assert req("/review/decision", {"review_id":rid,"run":True})[0]==200
-        approved=poll(lambda:result_for(rid))
-        check("owner-approved exact omitted-timeout call executes once",
-              approved["structuredContent"]["status"]=="finished"
-              and (root/"marker.txt").read_text()=="review fixture\n")
+        review = prepare(allowed, denied["content"][0]["text"])
+        check("review with omitted timeout creates no request or side effect",
+              review.get("isError") is True and review["structuredContent"]["status"]=="review_unavailable"
+              and "review_id" not in review["structuredContent"] and req("/review/pending")[1]==[]
+              and not (root/"marker.txt").exists())
         again=call("start_process", allowed)
-        check("approval is not persistent and direct retry remains denied",
-              again.get("isError") and (root/"marker.txt").read_text()=="review fixture\n")
+        check("direct retry remains denied",
+              again.get("isError") and not (root/"marker.txt").exists())
     finally:
         for p in reversed(procs):
             if p.poll() is None:

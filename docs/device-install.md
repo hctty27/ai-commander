@@ -22,7 +22,7 @@ digest="$(awk '{print $1}' SHA256SUMS)"
 
 The relay address is an example for a separately started local test relay. Supply its exact canonical URL. A named HTTPS origin for the independent self-hosted service requires the explicit local `--allow-remote-https` flag. HTTP is restricted to literal loopback, no redirects or downgrade are followed, and credentials remain bound to the exact origin. IP-address remote endpoints, URLs with credentials or extra path/query/fragment, and noncanonical host aliases are rejected. Existing version-1 launch files without this option remain opt-out. The option is saved only in the private local configuration and does not authorize any extra file or command access. The installation directory must not overlap the selected authorized filesystem root, in either direction; the prefix parent must exist. The installer refuses root, existing unrelated destinations, wrong checksums, and invalid paths. It copies the verified executable locally and creates a private launch configuration and state directory; it does **not** download another program, configure a service, start the agent, or pair with a service.
 
-By default remote access is read-only, with no approved shell commands. A person who locally installs the device can explicitly select `--allow-write` and repeat `--allow-command 'EXACT COMMAND'` for direct locally approved commands or `--review-command 'EXACT COMMAND'` for exact commands requiring one-time owner review. A review does not bypass the device's local policy. These settings cannot be widened by remote `set_config_value`. Commands execute locally with the account's normal OS permissions, so use a narrowly scoped dedicated account and root. The same private state holds the device credential; never put it in an authorized file root or share it with an AI.
+By default remote access is read-only, with no approved shell commands. A person who locally installs the device can explicitly select `--allow-write` and repeat `--allow-command 'EXACT COMMAND'` for direct locally approved commands or `--review-command 'EXACT COMMAND'` for exact commands requiring one-time owner review. The current relay has no dashboard review panel and cannot create a new one-time review; existing review-only commands remain denied. ChatGPT confirmation is not a substitute for device-local policy. A review never bypasses the device's local policy. These settings cannot be widened by remote `set_config_value`. Commands execute locally with the account's normal OS permissions, so use a narrowly scoped dedicated account and root. The same private state holds the device credential; never put it in an authorized file root or share it with an AI.
 
 ## Pair and run in the foreground
 
@@ -31,6 +31,114 @@ By default remote access is read-only, with no approved shell commands. A person
 ```
 
 On the first run the device prints a short pairing code. In the independent relay's authenticated device dashboard, verify the device name and the exact code before authorizing it. The executable reports `Device ready` after successful connection. On later runs it uses the saved credential instead of requiring a new pairing. A transient transport interruption triggers capped retry of the same credential; identity rejection, revocation, explicit device shutdown, and local termination stop it. Ctrl+C stops the agent, cleans up owned process and search sessions and preserves the device authorization.
+
+## Optional one-command offline install helper
+
+The preview package can also include `install-linux.sh` next to `agent`.
+Verify the package and independent expected digest first. The helper asks for
+explicit local terminal confirmation; it does not fetch a binary, use sudo,
+start a daemon, pair or modify systemd. The non-root install and policy checks
+are the same as the direct command above.
+
+```sh
+sh ./install-linux.sh install --sha256 "$digest" --prefix "$prefix" \
+  --relay http://127.0.0.1:8765 --root "$HOME/aic-allowed" --name lab-device
+```
+
+## Optional system boot service (no interactive login)
+
+Use an existing dedicated non-root account with a stable nonzero UID and
+primary GID, a private installation/state directory outside the authorized
+root, and only the OS permissions intended for the device. On a host where
+systemd is PID 1, system scope can run that same account before login. No
+account is created, and the agent never runs as root. First explicitly pair
+in the foreground, wait for **Device ready**, stop it with Ctrl+C, and confirm
+the foreground process has exited. Run the following as that non-root account:
+
+```sh
+staged="$HOME/ai-commander.system-unit"
+sh ./install-linux.sh stage-system-unit "$prefix" "$staged"
+cat "$staged"
+```
+
+The stage command checks the stopped, verified installed device, private local
+state and saved exact-origin credential; it refuses an active process,
+unpaired state, unsafe path or existing output file. It atomically writes
+only the exact generated unit bytes, after an explicit local prompt. No
+network request or system service action occurs when staging. The generator
+is also available directly as `"$prefix/agent" service --system` (print only).
+
+The reviewed unit has fixed numeric nonzero `User=` and `Group=`, no
+privileged pre/post commands and no credential in its text. It uses
+`remote --resume-only`, so a missing, malformed or wrong-origin saved credential
+fails without contacting the relay or trying to pair. A locally valid but
+server-revoked credential is refused by the relay and is never replaced
+automatically. The unit wants/starts after network-online.target and is
+enabled under multi-user.target; the agent's existing reconnect logic applies.
+Restart=no is intentional: explicit revocation or shutdown must not start a
+new device. It does not change allowed files, write access, commands or approval
+policy.
+
+Only an administrator explicitly choosing persistent boot operation should
+install and start the reviewed unit. No elevation is performed by the helper
+or agent. Check that no existing effective unit or drop-ins of this name
+exist in system scope; do not replace unrelated services. Review the exact
+staged bytes, including paths and UID/GID, before choosing to install.
+A no-clobber adoption example (system scope, trusted systemd directory):
+
+```sh
+sudo systemctl cat ai-commander.service  # if any unit/drop-ins are shown, stop here
+sudo sh -c '
+  set -eu
+  d=/etc/systemd/system
+  temp=$(mktemp "$d/.ai-commander-unit.XXXXXXXX")
+  trap '"'"'rm -f -- "$temp"'"'"' EXIT
+  cat > "$temp"
+  chown root:root "$temp"
+  chmod 0644 "$temp"
+  ln -T -- "$temp" "$d/ai-commander.service"
+' < "$staged"
+sudo cmp "$staged" /etc/systemd/system/ai-commander.service
+sudo systemctl daemon-reload
+sudo systemctl cat ai-commander.service
+sudo systemctl show ai-commander.service -p User -p Group -p ExecStart -p NoNewPrivileges
+```
+
+Review the effective unit and refuse any override. Explicitly enable and
+start only after the above checks succeed and the reviewed foreground
+device is stopped:
+
+```sh
+sudo systemctl enable ai-commander.service
+sudo systemctl start ai-commander.service
+sudo systemctl status ai-commander.service
+```
+
+The unit's process should remain under the dedicated account. Check the
+authenticated device in the dashboard and verify an allowed operation.
+If SELinux or other host policy prevents activation, do not disable that
+policy; resolve the host's approved service execution configuration or run
+in foreground. Creating a unit or testing in a container does not certify
+real boot operation. Actual boot validation needs the target OS with real
+systemd PID 1 and a reboot; the existing minimal CentOS7 kernel guest and
+container tests do not establish that. Do not use system and user unit
+simultaneously.
+
+To stop and disable persistent boot without revoking authorization:
+
+```sh
+sudo systemctl stop ai-commander.service
+sudo systemctl disable ai-commander.service
+# Only remove the exact reviewed unit; preserve unrelated/edited files:
+if sudo cmp -s "$staged" /etc/systemd/system/ai-commander.service; then
+  sudo rm -- /etc/systemd/system/ai-commander.service
+  sudo systemctl daemon-reload
+fi
+```
+
+Credential, launch config and authorized data are not deleted by these steps.
+The local installer still performs uninstall/upgrade only after stopping
+and explicitly reviewing/disabling the service; no automatic upgrade occurs.
 
 ## Optional user-managed systemd unit
 
@@ -50,7 +158,7 @@ systemctl --user start ai-commander.service
 systemctl --user status ai-commander.service
 ```
 
-For a generated unit, choose a prefix composed of ASCII letters, digits, slash, dot, underscore, hyphen or space; systemd rejects some other characters even in quoted executable paths. For another valid UTF-8 path, use foreground remote instead. The generated unit runs the verified installed executable as the current user, uses a restrictive umask and `NoNewPrivileges=true`, and deliberately sets `Restart=no` because the device itself reconnects after transient errors. It does not restart a revoked or explicitly stopped device. Do not enable startup persistently unless desired. If the user manager is unavailable on the old Linux distribution, use the foreground command; the device does not need systemd. Unit generation is exercised in the isolated tests; a generated quoted path with spaces was also independently parsed successfully by `systemd-analyze --user verify` under a disposable HOME and runtime directory. Actual systemd activation is not claimed. For a test private CA set the explicitly trusted `AIC_TLS_CA` in the local environment (or a separately reviewed systemd user environment). No credentials are written in the unit.
+For a generated unit, choose a prefix composed of ASCII letters, digits, slash, dot, underscore, hyphen or space; systemd rejects some other characters even in quoted executable paths. For another valid UTF-8 path, use foreground remote instead. The generated unit runs the verified installed executable as the current user, uses a restrictive umask and `NoNewPrivileges=true`, and deliberately sets `Restart=no` because the device itself reconnects after transient errors. It does not restart a revoked or explicitly stopped device. Do not enable startup persistently unless desired. If the user manager is unavailable on the old Linux distribution, use the foreground command; the device does not need systemd. User-unit generation is exercised in the isolated tests; a generated quoted path with spaces was also independently parsed successfully by `systemd-analyze --user verify` under a disposable HOME and runtime directory. Actual systemd activation of that user-unit mode is not claimed. For a test private CA set the explicitly trusted `AIC_TLS_CA` in the local environment (or a separately reviewed systemd user environment). No credentials are written in the unit.
 
 ## Stop, revoke, remove, and reinstall
 

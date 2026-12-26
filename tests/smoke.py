@@ -61,10 +61,12 @@ try:
     st,_,_=req('/mcp',{'jsonrpc':'2.0','id':1,'method':'tools/list'},None,True);check('unauthenticated MCP denied',st==401)
     st,body,hdr=req('/')
     check('dashboard HTML served without credentials',st==200 and 'AI Commander' in body['raw'] and secret not in body['raw'])
+    check('dashboard has no duplicate reviews panel','Pending reviews' not in body['raw'] and 'review-rows' not in body['raw'])
     check('dashboard prevents caching and inline scripts',hdr.get('Cache-Control')=='no-store' and "script-src 'self'" in hdr.get('Content-Security-Policy',''))
     for path,mime in [('/assets/dashboard.css','text/css'),('/assets/dashboard.js','text/javascript')]:
         st,body,hdr=req(path);check('dashboard asset '+path,st==200 and hdr.get('Content-Type','').startswith(mime) and secret not in body['raw'])
-    check('dashboard pending reviews requires owner',req('/review/pending')[0]==401)
+    check('dashboard JS does not poll or decide reviews','/review/pending' not in body['raw'] and '/review/decision' not in body['raw'] and 'review-rows' not in body['raw'])
+    check('legacy pending review route requires owner',req('/review/pending')[0]==401)
     check('dashboard disconnect requires owner',req('/device/disconnect',{'device_id':str(uuid.uuid4())})[0]==401)
     verifier=secrets.token_urlsafe(32);challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     st,p,_=req('/device/start',{'name':'negative-test','code_challenge':challenge});assert st==200
@@ -293,20 +295,18 @@ try:
     check('new file read default limit applies',call('read_file',a)['content'][0]['text']=='[Reading 1 lines from start (total: 2 lines, 1 remaining)]\n\nAI Commander fixture')
     check('security config cannot silently expand access',call('set_config_value',{'deviceId':device,'key':'allowedDirectories','value':['/']}).get('isError') is True)
     call('set_config_value',{'deviceId':device,'key':'fileReadLineLimit','value':1000})
-    review=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':device,'path':'review.txt','content':'approved exact contents'},'client_error':'This tool call was blocked','summary':'Write exact fixture'});rid=review['structuredContent']['review_id']
-    check('review preparation performs no side effect',not (root/'review.txt').exists() and review['structuredContent']['status']=='awaiting_user')
-    pending=req('/review/pending',token=secret)[1]
-    review=next(r for r in pending if r['review_id']==rid)
-    check('dashboard pending review contains exact device and arguments',review['device_id']==device and review['device_name']=='synthetic-agent' and review['tool_name']=='write_file' and review['arguments']['path']=='review.txt' and review['arguments']['content']=='approved exact contents' and not (root/'review.txt').exists())
-    check('review decision requires owner',req('/review/decision',{'review_id':rid,'run':True})[0]==401)
-    check('owner approves exact reviewed call',req('/review/decision',{'review_id':rid,'run':True},secret)[0]==200 and (root/'review.txt').read_text()=='approved exact contents')
-    check('dashboard approved review disappears',all(r['review_id']!=rid for r in req('/review/pending',token=secret)[1]))
-    check('review approval cannot be reused',req('/review/decision',{'review_id':rid,'run':True},secret)[0]==404)
-    blocked=call('review_device_call',{'tool_name':'start_process','arguments':{'deviceId':device,'command':'echo unapproved','timeout_ms':100},'client_error':'This call was blocked','summary':'Run blocked process'});bd=blocked['structuredContent']['review_id']
-    _,denied,_=req('/review/decision',{'review_id':bd,'run':True},secret);check('owner review does not bypass local agent policy',denied.get('isError') is True)
-    cancel=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':device,'path':'cancelled.txt','content':'never write'},'client_error':'This call was blocked','summary':'Write cancelled fixture'});cid=cancel['structuredContent']['review_id']
-    check('review cancellation never executes',req('/review/decision',{'review_id':cid,'run':False},secret)[1]['status']=='cancelled' and not (root/'cancelled.txt').exists())
-    check('dashboard cancelled review disappears',all(r['review_id']!=cid for r in req('/review/pending',token=secret)[1]))
+    # The duplicate dashboard approval feature is intentionally unavailable.
+    # Requests, even with allowed file permissions, must not queue or dispatch.
+    review=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':device,'path':'review.txt','content':'approved exact contents'},'client_error':'This tool call was blocked','summary':'Write exact fixture'})
+    check('review unavailable without side effects or review ID',review.get('isError') is True and review['structuredContent']['status']=='review_unavailable' and 'review_id' not in review['structuredContent'] and not (root/'review.txt').exists())
+    check('no pending review created',req('/review/pending',token=secret)[1]==[])
+    rid=str(uuid.uuid4())
+    check('legacy review decision still requires owner',req('/review/decision',{'review_id':rid,'run':True})[0]==401)
+    check('owner cannot approve nonexistent request',req('/review/decision',{'review_id':rid,'run':True},secret)[0]==404 and not (root/'review.txt').exists())
+    blocked=call('review_device_call',{'tool_name':'start_process','arguments':{'deviceId':device,'command':'echo unapproved','timeout_ms':100},'client_error':'This call was blocked','summary':'Run blocked process'})
+    check('terminal review unavailable without queue',blocked.get('isError') is True and blocked['structuredContent']['status']=='review_unavailable' and 'review_id' not in blocked['structuredContent'] and req('/review/pending',token=secret)[1]==[])
+    direct=call('write_file',{'deviceId':device,'path':'review.txt','content':'ordinary authorized contents'})
+    check('ordinary preauthorized write works without duplicate dashboard approval',not direct.get('isError') and (root/'review.txt').read_text()=='ordinary authorized contents')
     check('unapproved process command rejected',call('start_process',{'deviceId':device,'command':'echo unapproved','timeout_ms':100}).get('isError') is True)
     p=call('start_process',{'deviceId':device,'command':approved_cmd,'timeout_ms':100});check('locally preapproved command executed',p['structuredContent']['status']=='finished' and 'Initial output:\napproved command' in p['content'][0]['text'])
     cat=call('start_process',{'deviceId':device,'command':'cat','timeout_ms':100});catpid=cat['structuredContent']['pid']

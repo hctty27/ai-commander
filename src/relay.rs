@@ -532,7 +532,7 @@ impl Relay {
         let Some(raw) = a["arguments"].as_object() else {
             return fail("exact original arguments required");
         };
-        let Some(summary) = a["summary"]
+        let Some(_summary) = a["summary"]
             .as_str()
             .filter(|v| !v.is_empty() && v.len() <= 512)
         else {
@@ -554,43 +554,23 @@ impl Relay {
         let Some(device) = self.select_device(raw.get("deviceId")) else {
             return fail("select an online device");
         };
-        let mut args = raw.clone();
-        args.remove("deviceId");
-        let id = Uuid::new_v4();
+        // ChatGPT's native confirmation is a client action, not a trusted
+        // server-side review authorization. Do not create an inaccessible
+        // dashboard request or dispatch a blocked call on that basis.
         let mut i = self.inner.lock().unwrap();
         i.reviews.retain(|_, r| r.deadline > Instant::now());
-        if i.reviews.len() >= 64 {
-            return fail("review capacity reached");
-        };
         let Some(d) = i.devices.get(&device).filter(|d| !d.revoked) else {
             return fail("device unavailable");
         };
-        let generation = if tool == "start_process" {
-            let Some(conn) = d.conn.as_ref() else {
-                return fail("device unavailable for terminal review");
-            };
-            Some(conn.generation)
-        } else {
-            None
-        };
-        i.reviews.insert(
-            id,
-            Review {
-                device,
-                generation,
-                tool: tool.to_owned(),
-                args: Value::Object(args),
-                summary: summary.to_owned(),
-                deadline: Instant::now() + Duration::from_secs(300),
-            },
-        );
-        audit(&mut i, Some(device), "review", Some(tool), "awaiting_user");
-        let message = if tool == "start_process" {
-            "Awaiting owner review of the exact call; nothing has run. Wait for the owner. If approved, retrieve the result using get_tool_result with this review_id as call_id; do not resubmit the command."
-        } else {
-            "Awaiting owner review of the exact call; nothing has run."
-        };
-        json!({"content":[{"type":"text","text":message}],"structuredContent":{"review_id":id,"status":"awaiting_user","tool_name":tool,"device_id":device,"summary":summary,"likely_reason":a.get("likely_reason"),"after_client_error":true}})
+        if tool == "start_process" && d.conn.is_none() {
+            return fail("device unavailable for terminal review");
+        }
+        audit(&mut i, Some(device), "review", Some(tool), "unavailable");
+        json!({
+            "isError": true,
+            "content": [{"type":"text","text":"One-time device-local review is unavailable in this relay. No pending review was created and nothing ran. ChatGPT confirmation does not override local device permissions. Do not retry a blocked call or widen permissions remotely. The device owner can check the existing local file permissions or exact-command policy (see permission-review help)."}],
+            "structuredContent": {"status":"review_unavailable","tool_name":tool,"device_id":device}
+        })
     }
     fn remember(i: &mut Inner, c: RecordedCall) -> bool {
         if let Some(db) = &i.db {
@@ -1678,7 +1658,7 @@ fn list_tools() -> Vec<Tool> {
         ),
         tool(
             "review_device_call",
-            "Prepare an exact blocked tool call for one-time owner review; runs nothing itself",
+            "Report that one-time device-local review is unavailable; no pending call is created or executed",
             json!({"tool_name":{"type":"string"},"arguments":{"type":"object"},"client_error":{"type":"string"},"summary":{"type":"string"},"likely_reason":{"type":"string"}}),
             vec!["tool_name", "arguments", "client_error", "summary"],
         ),
@@ -1921,6 +1901,90 @@ impl ServerHandler for Mcp {
             CallToolResult::error(vec![ContentBlock::text("invalid tool result")])
         });
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod legacy_review_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_decision_auth_expiry_generation_and_one_use_remain_guarded() {
+        let token = secret();
+        let relay = Relay::new(&token).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let device = Uuid::new_v4();
+        let insert = |generation, deadline| {
+            let id = Uuid::new_v4();
+            relay.inner.lock().unwrap().reviews.insert(
+                id,
+                Review {
+                    device,
+                    generation,
+                    tool: "start_process".into(),
+                    args: json!({"command":"fixture"}),
+                    summary: "fixture".into(),
+                    deadline,
+                },
+            );
+            id
+        };
+        let live = Instant::now() + Duration::from_secs(300);
+        let cancelled = insert(None, live);
+        let decision = |id, run| Json(ReviewDecision { review_id: id, run });
+        assert_eq!(
+            review_decision(
+                State(relay.clone()),
+                HeaderMap::new(),
+                decision(cancelled, true)
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            review_decision(
+                State(relay.clone()),
+                headers.clone(),
+                decision(cancelled, false)
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            review_decision(
+                State(relay.clone()),
+                headers.clone(),
+                decision(cancelled, true)
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        let expired = insert(None, Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            review_decision(
+                State(relay.clone()),
+                headers.clone(),
+                decision(expired, true)
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        let stale = insert(Some(Uuid::new_v4()), live);
+        assert_eq!(
+            review_decision(State(relay.clone()), headers.clone(), decision(stale, true))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert!(relay.inner.lock().unwrap().reviews.is_empty());
     }
 }
 
