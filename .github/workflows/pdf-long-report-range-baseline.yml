@@ -1,0 +1,74 @@
+name: Long PDF report selected-page baseline (isolated)
+on:
+  push:
+    branches: [test/pdf-long-report-range-baseline-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact test-only ancestry and file blobs
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = aa291681c5931d6e5d865683de72bb1669781917
+          test "$(git rev-parse HEAD^^)" = 59769e7feac09d0b129d630ef27bbaf4503226e7
+          test "$(git rev-parse 'aa291681c5931d6e5d865683de72bb1669781917^{tree}')" = 1aec524e3a9f2f89c2c648079edcd6ceb9656532
+          test "$(git rev-parse '59769e7feac09d0b129d630ef27bbaf4503226e7^{tree}')" = 112b1ac77acdadb7cce459a7d36a7535f92eaa27
+          test "$(git diff --name-only HEAD^^ HEAD^)" = tests/upstream_pdf_long_report_range_baseline.mjs
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/pdf-long-report-range-baseline.yml
+          test "$(git rev-parse 'HEAD:tests/upstream_pdf_long_report_range_baseline.mjs')" = 7052b8ed2ab1c6d35084d8562c675fb4a067596e
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = aa10606bcaa617843abb3e6c38e3ee217ba54046
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          git rev-parse HEAD^{tree} > evidence/tree.txt
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+      - name: Build pinned original with locked dependencies
+        working-directory: frozen-upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          git rev-parse HEAD > ../evidence/upstream-commit.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build unchanged native example and original-first snapshot
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 build --locked --release --example file_view_reference
+          sha256sum target/release/examples/file_view_reference > evidence/binary-sha256.txt
+          node --check tests/upstream_pdf_long_report_range_baseline.mjs
+          node tests/upstream_pdf_long_report_range_baseline.mjs "$PWD/frozen-upstream" "$PWD/target/release/examples/file_view_reference" "$PWD/evidence" | tee evidence/baseline.log
+          test -s evidence/original-wires.json
+          test -s evidence/native-wires.json
+          test -s evidence/fixtures-sha256.json
+          sha256sum evidence/*.json evidence/baseline.log > evidence/wires-sha256.txt
+          git diff --exit-code
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pdf-long-report-range-baseline
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
