@@ -349,6 +349,7 @@ exit 0
            $bootSvc=New-Object -ComObject Schedule.Service;$bootSvc.Connect();$bootFolder=$bootSvc.GetFolder('\')
            $registration=(Resolve-Path 'scripts/windows-boot-task.ps1').Path
            # Read-only exact synthetic-path probes; do not open private state or change ACL.
+           $adminHashDenied=$false
            foreach($probe in @('definition','prefix','image','image-hash','scheduler-open')){
               try {
                   switch($probe){
@@ -359,10 +360,12 @@ exit 0
                     'scheduler-open' { $readOnlyScheduler=New-Object -ComObject Schedule.Service; $readOnlyScheduler.Connect(); $null=$readOnlyScheduler.GetFolder('\') }
                   }
                   Write-Host "Owned diagnostic $probe succeeded"
+                  if($probe -eq 'image-hash'){throw 'Unexpected admin read access to owner protected image'}
               } catch {
-                  $ex=$_.Exception; while($ex){Write-Host ('Owned diagnostic '+$probe+' type='+$ex.GetType().FullName+' HRESULT=0x'+$ex.HResult.ToString('X8'));$ex=$ex.InnerException}
+                  $ex=$_.Exception; while($ex){if($probe -eq 'image-hash' -and (($ex.HResult -band 0xffffffffL) -eq 0x80070005L)){$adminHashDenied=$true};Write-Host ('Owned diagnostic '+$probe+' type='+$ex.GetType().FullName+' HRESULT=0x'+$ex.HResult.ToString('X8'));$ex=$ex.InnerException}
               }
            }
+           Assert $adminHashDenied 'administrator cannot read privately owned installed image directly'
            # Mock only interactive prompts, using this disposable account secure password in memory.
            try {
                & { function Read-Host { param([string]$Prompt,[switch]$AsSecureString) if($AsSecureString){return $cred.Password.Copy()};return 'YES' }; & $registration -Definition $def -Sha256 $expected }

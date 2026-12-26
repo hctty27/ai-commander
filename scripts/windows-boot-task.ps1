@@ -40,16 +40,8 @@ $resolved=(Resolve-Path -LiteralPath $localPrefix).Path
 if($resolved -cne $localPrefix){throw 'Use exact canonical paired prefix'}
 $exe=$prefix+'\agent.exe'
 $localExe=Join-Path $localPrefix 'agent.exe'
-# No path component may be a junction, symlink or other reparse point.
-$current=$localPrefix.Substring(0,3)
-foreach($part in $parts){
- $current=Join-Path $current $part
- if((Get-Item -LiteralPath $current).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse prefix component prohibited'}
-}
-if((Get-Item -LiteralPath $localExe).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse executable prohibited'}
 $expectedArgs='remote --resume-only --prefix "'+$prefix+'"'
 if((Node '/t:Task/t:Actions/t:Exec/t:Command') -cne $exe -or (Node '/t:Task/t:Actions/t:Exec/t:Arguments') -cne $expectedArgs -or (Node '/t:Task/t:Principals/t:Principal/t:LogonType') -cne 'Password' -or (Node '/t:Task/t:Principals/t:Principal/t:RunLevel') -cne 'LeastPrivilege' -or (Node '/t:Task/t:Triggers/t:BootTrigger/t:Enabled') -cne 'true'){throw 'Not an exact paired boot definition'}
-if((Get-FileHash -LiteralPath $localExe -Algorithm SHA256).Hash -ine $Sha256){throw 'Installed executable checksum mismatch'}
 # Never execute supplied XML or the supplied binary as administrator.
 $principal="$env:COMPUTERNAME\$($account.Name)"
 $sha=[Security.Cryptography.SHA256]::Create();try{$id=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid+'|'+$prefix))).Replace('-','').Substring(0,24)}finally{$sha.Dispose()}
@@ -84,6 +76,79 @@ if($Action -eq 'Remove'){
  return
 }
 if($existing){throw 'Task already exists. No overwrite.'}
+# Compile only this embedded trusted helper. No supplied script/binary executes elevated.
+if(-not ('AicBootOwnerVerification' -as [type])){
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+public static class AicBootOwnerVerification {
+ [DllImport("advapi32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)] static extern bool LogonUserW(string user,string domain,IntPtr password,int logon,int provider,out IntPtr token);
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr buffer,int size,out int count);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)] static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder path,uint length,uint flags);
+ [StructLayout(LayoutKind.Sequential)] struct NativeFileInfo {
+  public uint attributes,creationLow,creationHigh,accessLow,accessHigh,writeLow,writeHigh,volume,sizeHigh,sizeLow,links,indexHigh,indexLow;
+ }
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle file,out NativeFileInfo info);
+ static int TokenInt(IntPtr token,int kind){
+  int n;GetTokenInformation(token,kind,IntPtr.Zero,0,out n);
+  if(n<4||n>65536)throw new Win32Exception();
+  IntPtr p=Marshal.AllocHGlobal(n);
+  try{
+   if(!GetTokenInformation(token,kind,p,n,out n))throw new Win32Exception();
+   if(kind==20)return Marshal.ReadInt32(p);
+   SecurityIdentifier sid=new SecurityIdentifier(Marshal.ReadIntPtr(p));
+   string[] values=sid.Value.Split('-');return Int32.Parse(values[values.Length-1]);
+  }finally{Marshal.FreeHGlobal(p);}
+ }
+ public static FileStream Verify(string user,string domain,string sid,IntPtr password,string localPrefix,string expectedFinal,string expectedHash){
+  IntPtr token; if(!LogonUserW(user,domain,password,4,0,out token))throw new Win32Exception(Marshal.GetLastWin32Error());
+  FileStream file=null;
+  string caller;using(WindowsIdentity entry=WindowsIdentity.GetCurrent())caller=entry.User.Value;
+  try{
+   using(WindowsIdentity identity=new WindowsIdentity(token)){
+    if(identity.User.Value!=sid || new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator) || TokenInt(token,20)!=0 || TokenInt(token,25)>=0x3000)throw new UnauthorizedAccessException("Owner batch token is not the exact ordinary device account");
+    using(WindowsImpersonationContext scope=identity.Impersonate()){
+     using(WindowsIdentity effective=WindowsIdentity.GetCurrent())if(effective.User.Value!=sid)throw new UnauthorizedAccessException("Owner token was not applied");
+     string current=Path.GetPathRoot(localPrefix);
+     foreach(string part in localPrefix.Substring(current.Length).Split('\\')){
+      current=Path.Combine(current,part);
+      FileAttributes attributes=File.GetAttributes(current);
+      if((attributes&FileAttributes.ReparsePoint)!=0 || (attributes&FileAttributes.Directory)==0)throw new IOException("Invalid owner prefix component");
+     }
+     string image=Path.Combine(localPrefix,"agent.exe");
+     FileAttributes flags=File.GetAttributes(image);
+     if((flags&(FileAttributes.ReparsePoint|FileAttributes.Directory))!=0)throw new IOException("Invalid owner executable");
+     file=new FileStream(image,FileMode.Open,FileAccess.Read,FileShare.Read);
+     NativeFileInfo info;
+     if(!GetFileInformationByHandle(file.SafeFileHandle,out info))throw new Win32Exception();
+     if(info.links!=1||(info.attributes&0x400)!=0)throw new IOException("Executable must be a single-link ordinary file");
+     SecurityIdentifier owner=(SecurityIdentifier)file.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+     if(owner.Value!=sid)throw new UnauthorizedAccessException("Executable owner differs from device account");
+     StringBuilder final=new StringBuilder(32768);
+     uint length=GetFinalPathNameByHandleW(file.SafeFileHandle,final,(uint)final.Capacity,0);
+     if(length==0||length>=final.Capacity)throw new Win32Exception();
+     if(!String.Equals(final.ToString(),expectedFinal,StringComparison.Ordinal))throw new IOException("Opened image differs from exact canonical task image");
+     using(SHA256 hash=SHA256.Create()){
+      string actual=BitConverter.ToString(hash.ComputeHash(file)).Replace("-","");
+      if(!String.Equals(actual,expectedHash,StringComparison.OrdinalIgnoreCase))throw new IOException("Installed executable checksum mismatch");
+     }
+    }
+   }
+   using(WindowsIdentity restored=WindowsIdentity.GetCurrent())if(restored.User.Value!=caller)throw new UnauthorizedAccessException("Caller token was not restored");
+   FileStream result=file;file=null;return result;
+  }finally{if(file!=null)file.Dispose();CloseHandle(token);}
+ }
+}
+'@ -ErrorAction Stop
+}
+
 $d=$svc.NewTask(0)
 $d.RegistrationInfo.Description='AI Commander dedicated standard account; resume only'
 $d.Principal.UserId=$sid;$d.Principal.LogonType=1;$d.Principal.RunLevel=0
@@ -95,8 +160,10 @@ $exec=$d.Actions.Create(0);$exec.Path=$exe;$exec.Arguments=$expectedArgs;$exec.W
 $sddl="D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;$sid)"
 $secure=Read-Host "Password for $principal (local Task Scheduler only)" -AsSecureString
 $ptr=[Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($secure)
-$plain=$null;$registered=$null
+$plain=$null;$registered=$null;$heldImage=$null
 try{
+ $heldImage=[AicBootOwnerVerification]::Verify($account.Name,$env:COMPUTERNAME,$sid,$ptr,$localPrefix,('\\?\'+$localExe),$Sha256)
+ Write-Host 'Verified exact installed image as ordinary device owner; administrator token restored.'
  $plain=[Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
  $registered=$folder.RegisterTaskDefinition($name,$d,18,$principal,$plain,1,$sddl)
  Confirm-Exact $registered
@@ -105,5 +172,6 @@ try{
  if($registered){$folder.DeleteTask($name,0)}
  throw
 }finally{
+ if($heldImage){$heldImage.Dispose()}
  $plain=$null;[Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr);$secure.Dispose()
 }
