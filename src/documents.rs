@@ -1379,7 +1379,104 @@ fn report_font(doc: &Document, id: &Object, bold: bool) -> Option<()> {
 // override. flatten_pages subsequently supplies missing CropBox and Rotate
 // from the existing PDF defaults. Explicit nondefault geometry is rejected
 // by the leaf proof, not silently normalized here.
-fn report_flat_tree(doc: &Document) -> Option<()> {
+// Additional pre-flatten proof for unselected leaves of a long report.
+// Examine only bounded, already-loaded uncompressed bytes; do not decode
+// operations, render, extract images/text or accumulate font statistics.
+fn report_long_unselected_leaf(doc: &Document, leaf: &lopdf::Dictionary) -> Option<()> {
+    if !blank_keys(
+        leaf,
+        &[
+            b"Type",
+            b"Parent",
+            b"MediaBox",
+            b"CropBox",
+            b"Rotate",
+            b"Resources",
+            b"Contents",
+        ],
+    ) {
+        return None;
+    }
+    for key in [b"MediaBox".as_slice(), b"CropBox"] {
+        if key == b"CropBox" && leaf.get(key).is_err() {
+            continue;
+        }
+        let rect = leaf.get(key).ok()?.as_array().ok()?;
+        if rect.len() != 4
+            || !rect
+                .iter()
+                .zip([0, 0, 612, 792])
+                .all(|(v, n)| v.as_i64().ok() == Some(n))
+        {
+            return None;
+        }
+    }
+    if let Ok(value) = leaf.get(b"Rotate") {
+        if value.as_i64().ok()? != 0 {
+            return None;
+        }
+    }
+    let resources = leaf.get(b"Resources").ok()?.as_dict().ok()?;
+    let fonts = resources.get(b"Font").ok()?.as_dict().ok()?;
+    if !blank_keys(resources, &[b"Font"]) || !blank_keys(fonts, &[b"F1", b"F2"]) {
+        return None;
+    }
+    report_font(doc, fonts.get(b"F1").ok()?, false)?;
+    if let Ok(font) = fonts.get(b"F2") {
+        report_font(doc, font, true)?;
+    }
+    let stream = doc
+        .objects
+        .get(&leaf.get(b"Contents").ok()?.as_reference().ok()?)?
+        .as_stream()
+        .ok()?;
+    if !blank_keys(&stream.dict, &[b"Length"])
+        || stream.dict.get(b"Length").ok()?.as_i64().ok()? != stream.content.len() as i64
+        || stream.content.len() > 4096
+    {
+        return None;
+    }
+    let raw = std::str::from_utf8(&stream.content).ok()?.strip_suffix('\n')?;
+    let mut count = 0;
+    for line in raw.split('\n') {
+        count += 1;
+        if count > 16 {
+            return None;
+        }
+        let (font_size, position) = line.strip_prefix("BT /")?.split_once(" Tf 1 0 0 1 ")?;
+        let (font, size) = font_size.split_once(' ')?;
+        if !matches!(size, "12" | "16" | "24")
+            || !(font == "F1" || (font == "F2" && fonts.get(b"F2").is_ok()))
+        {
+            return None;
+        }
+        let (xy, body) = position.split_once(" Tm (")?;
+        let (x, y) = xy.split_once(' ')?;
+        let x_num = x.parse::<i64>().ok()?;
+        let y_num = y.parse::<i64>().ok()?;
+        if x_num.to_string() != x
+            || y_num.to_string() != y
+            || !(36..=180).contains(&x_num)
+            || !(72..=744).contains(&y_num)
+        {
+            return None;
+        }
+        let text = body.strip_suffix(") Tj ET")?;
+        if !(3..=96).contains(&text.len())
+            || text.starts_with(' ')
+            || text.ends_with(' ')
+            || text.contains("  ")
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b.is_ascii_digit() || b == b' ' || b == b'.')
+        {
+            return None;
+        }
+    }
+    (6..=16).contains(&count).then_some(())
+}
+
+fn report_flat_tree(doc: &Document, offset: i64, length: u64) -> Option<()> {
     let catalog = doc.catalog().ok()?;
     if !blank_keys(catalog, &[b"Type", b"Pages"]) {
         return None;
@@ -1392,17 +1489,24 @@ fn report_flat_tree(doc: &Document) -> Option<()> {
         return None;
     }
     let kids = root.get(b"Kids").ok()?.as_array().ok()?;
-    if !(1..=4).contains(&kids.len())
+    if !(1..=20).contains(&kids.len())
         || root.get(b"Count").ok()?.as_i64().ok()? != kids.len() as i64
     {
         return None;
     }
-    for kid in kids {
+    let (start, end) = bounds(kids.len(), offset, length);
+    if !(1..=4).contains(&(end - start)) {
+        return None;
+    }
+    for (i, kid) in kids.iter().enumerate() {
         let leaf = doc.objects.get(&kid.as_reference().ok()?)?.as_dict().ok()?;
         if leaf.get(b"Type").ok()?.as_name().ok()? != b"Page"
             || leaf.get(b"Parent").ok()?.as_reference().ok()? != root_id
         {
             return None;
+        }
+        if kids.len() > 4 && !(start..end).contains(&i) {
+            report_long_unselected_leaf(doc, leaf)?;
         }
     }
     Some(())
@@ -1797,7 +1901,12 @@ pub(crate) fn pdf_read_local(
     let selected_range = ordinary_range == Some(false);
     let one_nonempty_range = ordinary_range == Some(true);
     let report_tree = matches!(presentation, PdfReadPresentation::LegacyLocal)
-        && report_flat_tree(&doc).is_some();
+        && report_flat_tree(
+            &doc,
+            a["offset"].as_i64().unwrap_or(0),
+            a["length"].as_u64().unwrap_or(1000),
+        )
+        .is_some();
     let (_, pages) = flatten_pages(&mut doc)?;
     let (start, end) = bounds(
         pages.len(),
@@ -1869,7 +1978,12 @@ pub(crate) fn pdf_read_local(
         if report_tree && (1..=4).contains(&(end - start)) && images.is_empty() && notes.is_empty()
         {
             if let Some(lines) = report_page_lines(&doc, page, body) {
-                report_updates.push((content.len(), p, lines));
+                // Long reports are proven only for the mixed-size heading
+                // inventory. Uniform selected pages may be classified
+                // differently by the reference's multi-page statistics.
+                if pages.len() <= 4 || report_inventory(&lines) == Some(1) {
+                    report_updates.push((content.len(), p, lines));
+                }
             }
         }
         for image in images {
