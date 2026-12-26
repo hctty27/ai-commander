@@ -63,20 +63,21 @@ fi
 set +e
 timeout --signal=TERM --kill-after=20s 18m qemu-system-x86_64 \
   "${accel[@]}" -m 2048 -smp 2 -display none -monitor none \
-  -serial "file:$evidence/console.log" -nic user,restrict=on,model=virtio-net-pci \
+  -serial "file:$evidence/console.log" -serial "file:$evidence/proof-serial.log" -nic user,restrict=on,model=virtio-net-pci \
   -drive file=guest.qcow2,if=virtio,format=qcow2 \
   -drive file=seed.iso,if=virtio,format=raw,readonly=on \
   -drive file=payload.ext4,if=virtio,format=raw,readonly=on
 rc=$?
 set -e
 # Keep only synthetic console proof, not the VM disk, tokens or credential.
-tr -d '\r' < "$evidence/console.log" | grep -E 'AIC-BOOT (PASS|FIRST ACTIVATION|REBOOT ACTIVATION|FULL VM SUCCESS|FAILURE)' > "$evidence/result.txt" || true
+tr -d '\r' < "$evidence/proof-serial.log" | grep -E 'AIC-BOOT (PASS|FIRST ACTIVATION|REBOOT ACTIVATION|FULL VM SUCCESS|FAILURE|OBSERVER ENTERED|DIAGNOSTIC)' > "$evidence/result.txt" || true
 cat "$evidence/result.txt"
 test "$rc" -eq 0
 ! grep -q 'AIC-BOOT FAILURE' "$evidence/result.txt"
 test "$(grep -c 'AIC-BOOT FIRST ACTIVATION COMPLETE' "$evidence/result.txt")" -eq 1
 test "$(grep -c 'AIC-BOOT REBOOT ACTIVATION AND REVOCATION COMPLETE' "$evidence/result.txt")" -eq 1
 test "$(grep -c 'AIC-BOOT FULL VM SUCCESS' "$evidence/result.txt")" -eq 1
+test "$(grep -c 'AIC-BOOT OBSERVER ENTERED' "$evidence/result.txt")" -eq 2
 test "$(grep -c 'AIC-BOOT PASS genuine reboot changed kernel boot ID' "$evidence/result.txt")" -eq 2
 test "$(grep -c 'AIC-BOOT PASS no dedicated account login session' "$evidence/result.txt")" -eq 3
 test "$(grep -c 'AIC-BOOT PASS actual agent uid/gid nonroot, no privilege gain' "$evidence/result.txt")" -eq 2

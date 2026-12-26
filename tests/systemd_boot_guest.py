@@ -21,6 +21,9 @@ PREFIX = Path("/home/aicdev/device")
 CRED = PREFIX / "state" / "credential.json"
 UNIT = Path("/etc/systemd/system/ai-commander.service")
 OBS = Path("/etc/systemd/system/aic-boot-observer.service")
+OBS_TIMER = Path("/etc/systemd/system/aic-boot-observer.timer")
+WATCH = Path("/etc/systemd/system/aic-boot-watchdog.service")
+WATCH_TIMER = Path("/etc/systemd/system/aic-boot-watchdog.timer")
 RELAY = Path("/etc/systemd/system/aic-boot-relay.service")
 RELAY_ENV = Path("/etc/aic-boot-relay.env")
 STATE = PROOF / "expected.json"
@@ -31,9 +34,20 @@ session = None
 protocol = "2025-11-25"
 seq = 0
 
+def emit(message):
+    # Linux ttyS0 is also the kernel/getty console. A separate unclaimed
+    # serial device keeps proof observable without systemd tty ownership.
+    print(message, flush=True)
+    fd = os.open("/dev/ttyS1", os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        data = (message + "\n").encode()
+        assert os.write(fd, data) == len(data), "short proof serial write"
+    finally:
+        os.close(fd)
+
 def check(label, condition):
     assert condition, label
-    print("AIC-BOOT PASS " + label, flush=True)
+    emit("AIC-BOOT PASS " + label)
 
 def run(*args, must=True, **kwargs):
     p = subprocess.run([str(a) for a in args], text=True, capture_output=True,
@@ -226,16 +240,44 @@ WantedBy=multi-user.target
 """)
     write_new(OBS, f"""[Unit]
 Description=Disposable VM boot proof observer (fixture only)
-After=aic-boot-relay.service ai-commander.service
+Wants=systemd-logind.service
+After=dbus.service systemd-logind.service network-online.target aic-boot-relay.service ai-commander.service
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 {FIXTURE}/systemd_boot_guest.py observe
-TimeoutStartSec=240
-StandardOutput=tty
-StandardError=tty
-TTYPath=/dev/ttyS0
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+""")
+    # Start the observer after normal boot jobs; not a multi-user target
+    # dependency. It must never compete for the serial getty's terminal.
+    write_new(OBS_TIMER, """[Unit]
+Description=Disposable VM boot observer trigger (fixture only)
+[Timer]
+OnBootSec=100s
+AccuracySec=1s
+Unit=aic-boot-observer.service
 [Install]
-WantedBy=multi-user.target
+WantedBy=timers.target
+""")
+    # A bounded diagnostic on any stuck observer; never just wait for host timeout.
+    write_new(WATCH, f"""[Unit]
+Description=Disposable VM boot observer watchdog (fixture only)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {FIXTURE}/systemd_boot_guest.py watchdog
+TimeoutStartSec=60
+StandardOutput=journal
+StandardError=journal
+""")
+    write_new(WATCH_TIMER, """[Unit]
+Description=Disposable VM boot proof deadline (fixture only)
+[Timer]
+OnBootSec=330s
+AccuracySec=1s
+Unit=aic-boot-watchdog.service
+[Install]
+WantedBy=timers.target
 """)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "--now", "aic-boot-relay.service")
@@ -274,11 +316,12 @@ WantedBy=multi-user.target
     run("systemctl", "start", "ai-commander.service")
     service_identity(device, cred_hash)
     save_state({"stage": 2, "boot": boot_id(), "device": device, "credential": cred_hash})
-    run("systemctl", "enable", "aic-boot-observer.service")
-    print("AIC-BOOT FIRST ACTIVATION COMPLETE", flush=True)
+    run("systemctl", "enable", "aic-boot-observer.timer", "aic-boot-watchdog.timer")
+    emit("AIC-BOOT FIRST ACTIVATION COMPLETE")
     run("systemctl", "--no-block", "reboot")
 
 def observe():
+    emit("AIC-BOOT OBSERVER ENTERED")
     manager()
     expected = json.loads(STATE.read_text())
     check("genuine reboot changed kernel boot ID", boot_id() != expected["boot"])
@@ -303,24 +346,38 @@ def observe():
         run("systemctl", "stop", "ai-commander.service")
         run("systemctl", "disable", "ai-commander.service")
         save_state({**expected, "stage": 3, "boot": boot_id()})
-        print("AIC-BOOT REBOOT ACTIVATION AND REVOCATION COMPLETE", flush=True)
+        emit("AIC-BOOT REBOOT ACTIVATION AND REVOCATION COMPLETE")
         run("systemctl", "--no-block", "reboot")
     elif expected["stage"] == 3:
         check("disabled boot does not run product",
               run("systemctl", "is-enabled", "ai-commander.service", must=False).stdout.strip() == "disabled"
               and prop("MainPID") == "0" and prop("ActiveState") == "inactive"
               and offline(device) and digest(CRED) == cred_hash)
-        print("AIC-BOOT FULL VM SUCCESS", flush=True)
+        emit("AIC-BOOT FULL VM SUCCESS")
         run("systemctl", "--no-block", "poweroff")
     else:
         raise AssertionError("unknown proof stage")
 
+def watchdog():
+    emit("AIC-BOOT FAILURE observer deadline reached")
+    for name in ("aic-boot-observer.service", "aic-boot-observer.timer",
+                 "ai-commander.service", "aic-boot-relay.service", "systemd-logind.service"):
+        p = run("systemctl", "show", name, "-p", "LoadState", "-p", "ActiveState",
+                "-p", "SubState", "-p", "Result", "-p", "MainPID", "-p", "ExecMainStatus",
+                must=False)
+        emit("AIC-BOOT DIAGNOSTIC " + name + " " + p.stdout.strip().replace("\n", " "))
+    # Deliberately omit auth/credential data, arbitrary service log output.
+    run("systemctl", "--no-block", "poweroff")
+
 try:
     assert os.geteuid() == 0 and len(sys.argv) == 2
-    {"setup": setup, "observe": observe}[sys.argv[1]]()
+    {"setup": setup, "observe": observe, "watchdog": watchdog}[sys.argv[1]]()
 except BaseException as exc:
     # Do not print credential or arbitrary server response data.
-    print("AIC-BOOT FAILURE " + type(exc).__name__, flush=True)
+    try:
+        emit("AIC-BOOT FAILURE " + type(exc).__name__)
+    except Exception:
+        print("AIC-BOOT FAILURE proof serial unavailable", flush=True)
     try:
         run("systemctl", "--no-block", "poweroff")
     finally:
