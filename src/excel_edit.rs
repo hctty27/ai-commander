@@ -1851,3 +1851,270 @@ mod ordinary_worksheet_tests {
         assert!(OrdinaryWorksheet::inspect(&xml).is_none());
     }
 }
+
+#[cfg(test)]
+mod layout_attr_diagnostic {
+    use super::*;
+    use std::{borrow::Cow, hint::black_box, time::Instant};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Missing,
+        Numeric,
+        Inline,
+        Iso,
+        Other,
+    }
+    fn kind(t: Option<&str>) -> Kind {
+        match t {
+            None => Kind::Missing,
+            Some("n") => Kind::Numeric,
+            Some("inlineStr") => Kind::Inline,
+            Some("d") => Kind::Iso,
+            _ => Kind::Other,
+        }
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    enum Fields {
+        Row(u32),
+        Cell {
+            position: Position,
+            kind: Kind,
+            attribute_count: usize,
+            raw_style: Option<String>,
+        },
+    }
+
+    // The actual stage45 owned parser and the fields consumed by scan_layout.
+    // Keep the raw style undecoded until the existing later DateScan.
+    fn baseline(fragment: &str, tag: &str) -> Result<Fields> {
+        let attrs = attributes(fragment, tag)?;
+        if tag == "row" {
+            let row: u32 = attr(&attrs, "r").context("row reference required")?.parse()?;
+            ensure!((1..=1048576).contains(&row), "invalid worksheet row");
+            return Ok(Fields::Row(row));
+        }
+        let position = cell(attr(&attrs, "r").context("cell reference required")?)?;
+        let kind = kind(attr(&attrs, "t"));
+        let attribute_count = attrs.len();
+        let raw_style = if matches!(kind, Kind::Missing | Kind::Numeric) {
+            attrs.into_iter().find_map(|(k, v)| (k == "s").then_some(v))
+        } else {
+            None
+        };
+        Ok(Fields::Cell { position, kind, attribute_count, raw_style })
+    }
+
+    // Test-only trial: use the same QuickXML parse and validate every
+    // attribute before interpreting coordinates, but accept only known
+    // ASCII unescaped shapes whose raw and decoded values match.
+    // On ANY unexpected shape/error return None and invoke the original
+    // owned parser; do not manufacture different validation/error text.
+    fn borrowed(fragment: &str, tag: &str) -> Option<Result<Fields>> {
+        let mut reader = Reader::from_str(fragment);
+        let e = match reader.read_event().ok()? {
+            Event::Start(e) | Event::Empty(e) => e,
+            _ => return None,
+        };
+        if e.name().as_ref() != tag.as_bytes() || !matches!(tag, "row" | "c") {
+            return None;
+        }
+        let (mut reference, mut cell_type, mut style) = (None, None, None);
+        let mut attribute_count = 0;
+        for a in e.attributes() {
+            let a = a.ok()?;
+            let key = a.key.as_ref();
+            if !key.is_ascii() || !a.value.is_ascii() || a.value.contains(&b'&') {
+                return None;
+            }
+            // Keep old unescape validation even for the eligible literal
+            // case. Only an identical borrowed value is eligible.
+            let decoded = a.unescape_value().ok()?;
+            if decoded.as_bytes() != a.value.as_ref() {
+                return None;
+            }
+            drop(decoded);
+            let Cow::Borrowed(raw) = a.value else {
+                return None;
+            };
+            let value = std::str::from_utf8(raw).ok()?;
+            attribute_count += 1;
+            match (tag, key) {
+                (_, b"r") => reference = Some(value),
+                ("c", b"t") if matches!(value, "n" | "s" | "b" | "e" | "str" | "d" | "inlineStr") => cell_type = Some(value),
+                ("c", b"s") => style = Some(value),
+                ("row", b"spans" | b"x14ac:dyDescent") => {}
+                _ => return None,
+            }
+        }
+        if tag == "row" {
+            return Some((|| {
+                let row: u32 = reference.context("row reference required")?.parse()?;
+                ensure!((1..=1048576).contains(&row), "invalid worksheet row");
+                Ok(Fields::Row(row))
+            })());
+        }
+        // No validation of style content and no coordinate parse until the
+        // entire original attribute iterator has succeeded.
+        Some((|| {
+            let position = cell(reference.context("cell reference required")?)?;
+            let kind = kind(cell_type);
+            let raw_style = if matches!(kind, Kind::Missing | Kind::Numeric) {
+                style.map(str::to_owned)
+            } else {
+                None
+            };
+            Ok(Fields::Cell { position, kind, attribute_count, raw_style })
+        })())
+    }
+
+    fn candidate(fragment: &str, tag: &str) -> Result<Fields> {
+        borrowed(fragment, tag).unwrap_or_else(|| baseline(fragment, tag))
+    }
+
+    fn assert_equivalent(fragment: &str, tag: &str, expected_fast: bool) {
+        assert_eq!(borrowed(fragment, tag).is_some(), expected_fast, "eligibility {fragment}");
+        match (baseline(fragment, tag), candidate(fragment, tag)) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "{fragment}"),
+            (Err(a), Err(b)) => {
+                assert_eq!(a.to_string(), b.to_string(), "{fragment}");
+                assert_eq!(format!("{a:#}"), format!("{b:#}"), "{fragment}");
+                assert_eq!(a.chain().map(ToString::to_string).collect::<Vec<_>>(),
+                           b.chain().map(ToString::to_string).collect::<Vec<_>>(), "{fragment}");
+            }
+            (a, b) => panic!("result changed {fragment}: {a:?}, {b:?}"),
+        }
+    }
+
+    #[test]
+    fn exact_attribute_fields_and_fallbacks() {
+        for (tag, xml, fast) in [
+            ("row", "<row r=\"1\" spans=\"1:16\" x14ac:dyDescent=\"0.25\"/>", true),
+            ("row", "<row r=\"1048576\"/>", true),
+            ("row", "<row r=\"0\"/>", true),
+            ("row", "<row r=\"malformed\"/>", true),
+            ("row", "<row/>", true),
+            ("row", "<row customHeight=\"1\" r=\"1\"/>", false),
+            ("row", "<row r=\"&#49;\"/>", false),
+            ("row", "<row r=\"中文\"/>", false),
+            ("row", "<row r=\"1\" r=\"2\"/>", false),
+            ("row", "<row r='1' invalid/>", false),
+            ("row", "<r r=\"1\"/>", false),
+            ("c", "<c r=\"A1\"/>", true),
+            ("c", "<c r=\"XFD1048576\" t=\"s\"/>", true),
+            ("c", "<c t=\"d\" r=\"A1\"/>", true),
+            ("c", "<c t=\"d\" r=\"A1\" s=\"0\"/>", true),
+            ("c", "<c t=\"d\" r=\"A1\" extra=\"x\"/>", false),
+            ("c", "<c r=\"A1\" t=\"inlineStr\"/>", true),
+            ("c", "<c r=\"A1\" t=\"n\" s=\"malformed\"/>", true),
+            ("c", "<c r=\"A1\" s=\"malformed\"/>", true),
+            ("c", "<c r=\"A1\" s=\"\"/>", true),
+            ("c", "<c r=\"A1\" t=\"s\" s=\"malformed\"/>", true),
+            ("c", "<c r=\"A1\" t=\"b\"/>", true),
+            ("c", "<c r=\"A1\" t=\"e\"/>", true),
+            ("c", "<c r=\"A1\" t=\"str\"/>", true),
+            ("c", "<c r=\"A1\" t=\"unknown\"/>", false),
+            ("c", "<c r=\"A1\" custom=\"x\"/>", false),
+            ("c", "<c r=\"A1\" 属性=\"x\"/>", false),
+            ("c", "<c r=\"A1\" s=\"中文\"/>", false),
+            ("c", "<c r=\"A1\" s=\"1&amp;2\"/>", false),
+            ("c", "<c r=\"&#65;1\"/>", false),
+            ("c", "<c r=\"A1\" t=\"&#110;\"/>", false),
+            ("c", "<c r=\"A1\" t=\"s\" t=\"n\"/>", false),
+            ("c", "<c r=\"A1\" r=\"A2\"/>", false),
+            ("c", "<c r=\"A1\" invalid/>", false),
+            ("c", "<c r=\"A1\" s=\"&unknown;\"/>", false),
+            ("c", "<c r=\"bad\" s=\"&unknown;\"/>", false),
+            ("c", "<c r=\"bad\" unexpected=\"x\"/>", false),
+            ("c", "<c r=\"A0\"/>", true),
+            ("c", "<c r=\"XFE1\"/>", true),
+            ("c", "<c r=\"bad\"/>", true),
+            ("c", "<c/>", true),
+            ("c", "<other r=\"A1\"/>", false),
+            ("c", "<c r='A1' t='n'> <v>1</v></c>", true),
+        ] {
+            assert_equivalent(xml, tag, fast);
+            println!("PASS borrowed attribute shape {tag} fast={fast} {xml}");
+        }
+    }
+
+    fn corpus(rows: u32, cols: u32, sparse: bool) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for r in 1..=rows {
+            out.push(("row", format!(r#"<row r="{r}" spans="1:{cols}" x14ac:dyDescent="0.25">"#)));
+            for c in 1..=cols {
+                if sparse && r != rows && c != 1 && (r + c) % 17 != 0 {
+                    continue;
+                }
+                let address = reference((r, c));
+                let cell = if (r + c) % 3 == 0 {
+                    format!(r#"<c r="{address}" t="s"><v>1</v></c>"#)
+                } else {
+                    format!(r#"<c r="{address}"><v>{}</v></c>"#, r * 100 + c)
+                };
+                out.push(("c", cell));
+            }
+        }
+        out
+    }
+
+    fn timed(corpus: &[(&str, String)], use_borrowed: bool) -> u64 {
+        let start = Instant::now();
+        if use_borrowed {
+            for (tag, fragment) in corpus {
+                let fields = candidate(black_box(fragment.as_str()), black_box(tag)).unwrap();
+                black_box(fields);
+            }
+        } else {
+            for (tag, fragment) in corpus {
+                let fields = baseline(black_box(fragment.as_str()), black_box(tag)).unwrap();
+                black_box(fields);
+            }
+        }
+        start.elapsed().as_nanos() as u64
+    }
+
+    #[test]
+    #[ignore = "optimized synthetic microdiagnostic, not production timing"]
+    fn attribute_microdiagnostic() {
+        let mut state = 20261226_u64;
+        let mut random = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 32
+        };
+        for (name, rows, cols, sparse, expected_cells) in [
+            ("dense", 350, 16, false, 5600),
+            ("sparse", 900, 20, true, 1924),
+            ("small", 20, 5, false, 100),
+        ] {
+            let fragments = corpus(rows, cols, sparse);
+            assert_eq!(fragments.len(), (rows + expected_cells) as usize);
+            for (tag, fragment) in &fragments {
+                assert_equivalent(fragment, tag, true);
+            }
+            // Randomized paired order, 24 measured pairs after two warm-ups.
+            // This is only the attribute parser and field mapping; no worker,
+            // ZIP, layout, or Calamine timing claim and no allocation counter.
+            let mut pairs = Vec::new();
+            for iteration in -2..24 {
+                let borrowed_first = random() % 2 == 0;
+                let mut sample = [0_u64; 2];
+                for fast in [borrowed_first, !borrowed_first] {
+                    sample[if fast { 1 } else { 0 }] = timed(&fragments, fast);
+                }
+                if iteration >= 0 {
+                    pairs.push(sample);
+                }
+            }
+            for (tag, fragment) in &fragments {
+                assert_equivalent(fragment, tag, true);
+            }
+            println!("ATTR_MICRODIAGNOSTIC {}", serde_json::json!({
+                "scope":"synthetic attribute parsing/semantic field mapping only; no production or allocation measurement",
+                "name":name,"rows":rows,"cells":expected_cells,
+                "fragments":fragments.len(),"fast_eligible":fragments.len(),
+                "pairs_ns":pairs,"pair_columns":["baseline_ns","borrowed_ns"]
+            }));
+        }
+    }
+}
