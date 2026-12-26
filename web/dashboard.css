@@ -148,3 +148,11 @@ html{scroll-padding-block:12px max(76px,env(safe-area-inset-bottom))}
  #app{padding-top:20px}
  .intro{margin-bottom:16px}
 }
+
+/* Keep short action labels and count chips readable on compact screens.
+   Allow the heading block to take a separate line if enlarged text requires it. */
+@media(max-width:480px){
+ .intro,.section-head{flex-wrap:wrap}
+ .intro>div,.section-head>div{flex:1 1 170px}
+ .intro #reload,.section-head .count{flex:none;max-width:100%;white-space:nowrap;overflow-wrap:normal}
+}

@@ -84,6 +84,19 @@ def assert_layout(page, label, touch=True):
     assert not metrics["bad"], (label,metrics)
     if touch:
         assert not metrics["small"], (label,metrics)
+    if page.locator("#app").is_visible():
+        lines=page.evaluate("""() => {
+          const result={};
+          for (const selector of ['#reload [data-i18n="Refresh"]','#device-count']){
+            const element=document.querySelector(selector);
+            const range=document.createRange();
+            range.selectNodeContents(element);
+            result[selector]=[...range.getClientRects()].map(r=>({top:r.top,height:r.height}));
+          }
+          return result;
+        }""")
+        for selector,rects in lines.items():
+            assert len(rects)==1,(label,selector,"label wrapped across lines",rects)
 
 def text_scaling(page):
     # Simulate increased text metrics, without pretending to change the device's OS setting.
@@ -155,7 +168,7 @@ def mobile_matrix(browser, engine, device):
                 page.reload()
                 page.locator("#app").wait_for(state="visible")
                 assert page.locator("html").get_attribute("lang")==alternate
-                if width==390 or width==768:
+                if width in (320,390,768):
                     # One screenshot for each engine / language / orientation, after persistence.
                     page.screenshot(path=OUT/f"{engine}-{w}x{h}-{alternate}.png",full_page=True)
                 if width==320 and not landscape:
