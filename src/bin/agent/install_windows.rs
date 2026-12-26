@@ -14,7 +14,7 @@ use std::{
 const STATE: &str = "state";
 const BINARY: &str = "agent.exe";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only; background runtime is not verified. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -494,24 +494,40 @@ fn quoted_windows_arg(arg: &str) -> String {
     out
 }
 
-fn task_definition(prefix: &Path, sid: &str) -> Result<String> {
+fn task_definition(prefix: &Path, sid: &str, boot: bool) -> Result<String> {
     let exe = prefix.join(BINARY);
     let command = xml_text(scheduler_path(&exe)?);
     let dir = scheduler_path(prefix)?;
-    let arguments = xml_text(&format!("remote --prefix {}", quoted_windows_arg(dir)));
+    let mode = if boot {
+        "remote --resume-only --prefix"
+    } else {
+        "remote --prefix"
+    };
+    let arguments = xml_text(&format!("{mode} {}", quoted_windows_arg(dir)));
+    let description = if boot {
+        "AI Commander independent device agent (password boot task; resume only)"
+    } else {
+        "AI Commander independent device agent (interactive user; manual start)"
+    };
+    let logon = if boot { "Password" } else { "InteractiveToken" };
+    let triggers = if boot {
+        "  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>\n"
+    } else {
+        ""
+    };
     let working = xml_text(dir);
     let sid = xml_text(sid);
     Ok(format!(
         r#"<?xml version="1.0"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>AI Commander independent device agent (interactive user; manual start)</Description>
+    <Description>{description}</Description>
     <SecurityDescriptor>D:P(A;;GA;;;SY)(A;;GA;;;{sid})</SecurityDescriptor>
   </RegistrationInfo>
-  <Principals>
+{triggers}  <Principals>
     <Principal id="Owner">
       <UserId>{sid}</UserId>
-      <LogonType>InteractiveToken</LogonType>
+      <LogonType>{logon}</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>
@@ -537,6 +553,11 @@ fn task_definition(prefix: &Path, sid: &str) -> Result<String> {
 
 pub fn service(args: &[String]) -> Result<()> {
     require_unprivileged("print Windows task definition as the dedicated non-admin device user")?;
+    let (boot, args) = if args.first().is_some_and(|flag| flag == "--boot") {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
     let path = match args {
         [] => std::env::current_exe()?
             .parent()
@@ -559,7 +580,14 @@ pub fn service(args: &[String]) -> Result<()> {
         "launch configuration changed before lock"
     );
     let _image = prefix.verify_service_executable(&initial.sha256)?;
-    let definition = task_definition(prefix.path(), prefix.owner_sid())?;
+    if boot {
+        let base = validate_relay(&initial.relay, initial.allow_remote_https)?;
+        ensure!(
+            _lock.load(base.as_str())?.is_some(),
+            "boot task requires existing paired device credential"
+        );
+    }
+    let definition = task_definition(prefix.path(), prefix.owner_sid(), boot)?;
     prefix.ensure_idle()?;
     // stdout is XML only; no scheduler contact, file creation or startup.
     println!("{definition}");
