@@ -1347,6 +1347,438 @@ fn apply_multi_line_update(
     budget.emitted = new_raw;
 }
 
+// Structured, text-only report pages: a deliberately conservative source
+// proof for the ordinary single-column Helvetica/WinAnsi layout. Preserve
+// the legacy extraction unless every selected page has the same proven
+// font-size inventory and modal leading. No PDF resources are loaded here.
+#[derive(Clone)]
+struct ReportLine {
+    x: i64,
+    y: i64,
+    size: i64,
+    bold: bool,
+    text: String,
+}
+
+fn report_font(doc: &Document, id: &Object, bold: bool) -> Option<()> {
+    let font = doc.objects.get(&id.as_reference().ok()?)?.as_dict().ok()?;
+    let face: &[u8] = if bold {
+        b"Helvetica-Bold"
+    } else {
+        b"Helvetica"
+    };
+    (blank_keys(font, &[b"Type", b"Subtype", b"BaseFont", b"Encoding"])
+        && font.get(b"Type").ok()?.as_name().ok()? == b"Font"
+        && font.get(b"Subtype").ok()?.as_name().ok()? == b"Type1"
+        && font.get(b"BaseFont").ok()?.as_name().ok()? == face
+        && font.get(b"Encoding").ok()?.as_name().ok()? == b"WinAnsiEncoding")
+        .then_some(())
+}
+
+// Require a flat original tree with no inherited resource or geometry
+// override. flatten_pages subsequently supplies missing CropBox and Rotate
+// from the existing PDF defaults. Explicit nondefault geometry is rejected
+// by the leaf proof, not silently normalized here.
+fn report_flat_tree(doc: &Document) -> Option<()> {
+    let catalog = doc.catalog().ok()?;
+    if !blank_keys(catalog, &[b"Type", b"Pages"]) {
+        return None;
+    }
+    let root_id = catalog.get(b"Pages").ok()?.as_reference().ok()?;
+    let root = doc.objects.get(&root_id)?.as_dict().ok()?;
+    if !blank_keys(root, &[b"Type", b"Kids", b"Count"])
+        || root.get(b"Type").ok()?.as_name().ok()? != b"Pages"
+    {
+        return None;
+    }
+    let kids = root.get(b"Kids").ok()?.as_array().ok()?;
+    if !(1..=4).contains(&kids.len())
+        || root.get(b"Count").ok()?.as_i64().ok()? != kids.len() as i64
+    {
+        return None;
+    }
+    for kid in kids {
+        let leaf = doc.objects.get(&kid.as_reference().ok()?)?.as_dict().ok()?;
+        if leaf.get(b"Type").ok()?.as_name().ok()? != b"Page"
+            || leaf.get(b"Parent").ok()?.as_reference().ok()? != root_id
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn report_page_lines(doc: &Document, id: lopdf::ObjectId, body: &str) -> Option<Vec<ReportLine>> {
+    let page = doc.objects.get(&id)?.as_dict().ok()?;
+    if !blank_keys(
+        page,
+        &[
+            b"Type",
+            b"Parent",
+            b"MediaBox",
+            b"CropBox",
+            b"Rotate",
+            b"Resources",
+            b"Contents",
+        ],
+    ) || page.get(b"Type").ok()?.as_name().ok()? != b"Page"
+        || page.get(b"Rotate").ok()?.as_i64().ok()? != 0
+    {
+        return None;
+    }
+    for key in [b"MediaBox".as_slice(), b"CropBox"] {
+        let rect = page.get(key).ok()?.as_array().ok()?;
+        if rect.len() != 4
+            || !rect
+                .iter()
+                .zip([0, 0, 612, 792])
+                .all(|(v, n)| v.as_i64().ok() == Some(n))
+        {
+            return None;
+        }
+    }
+    let resources = page.get(b"Resources").ok()?.as_dict().ok()?;
+    let fonts = resources.get(b"Font").ok()?.as_dict().ok()?;
+    if !blank_keys(resources, &[b"Font"]) || !blank_keys(fonts, &[b"F1", b"F2"]) {
+        return None;
+    }
+    report_font(doc, fonts.get(b"F1").ok()?, false)?;
+    if let Ok(font) = fonts.get(b"F2") {
+        report_font(doc, font, true)?;
+    }
+    let stream = doc
+        .objects
+        .get(&page.get(b"Contents").ok()?.as_reference().ok()?)?
+        .as_stream()
+        .ok()?;
+    if !blank_keys(&stream.dict, &[b"Length"])
+        || stream.dict.get(b"Length").ok()?.as_i64().ok()? != stream.content.len() as i64
+        || stream.content.len() > 4096
+    {
+        return None;
+    }
+    let decoded = lopdf::content::Content::decode(&stream.content).ok()?;
+    let count = decoded.operations.len().checked_div(5)?;
+    if !(6..=16).contains(&count) || decoded.operations.len() != count * 5 {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut raw = String::new();
+    for group in decoded.operations.chunks_exact(5) {
+        if !group
+            .iter()
+            .zip(["BT", "Tf", "Tm", "Tj", "ET"])
+            .all(|(op, name)| op.operator == name)
+            || !group[0].operands.is_empty()
+            || !group[4].operands.is_empty()
+            || group[1].operands.len() != 2
+            || group[2].operands.len() != 6
+            || group[3].operands.len() != 1
+            || !group[2].operands[..4]
+                .iter()
+                .zip([1, 0, 0, 1])
+                .all(|(v, n)| v.as_i64().ok() == Some(n))
+        {
+            return None;
+        }
+        let bold = match group[1].operands[0].as_name().ok()? {
+            b"F1" => false,
+            b"F2" if fonts.get(b"F2").is_ok() => true,
+            _ => return None,
+        };
+        let size = group[1].operands[1].as_i64().ok()?;
+        let x = group[2].operands[4].as_i64().ok()?;
+        let y = group[2].operands[5].as_i64().ok()?;
+        let text = std::str::from_utf8(group[3].operands[0].as_str().ok()?).ok()?;
+        if !matches!(size, 12 | 16 | 24)
+            || !(36..=180).contains(&x)
+            || !(72..=744).contains(&y)
+            || !(3..=96).contains(&text.len())
+            || text.starts_with(' ')
+            || text.ends_with(' ')
+            || text.contains("  ")
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b.is_ascii_digit() || b == b' ' || b == b'.')
+        {
+            return None;
+        }
+        // Canonical raw bytes must agree with every parsed operation.
+        // No comments, escapes, unexamined suffix or alternate spellings.
+        use std::fmt::Write as _;
+        writeln!(
+            raw,
+            "BT /{} {size} Tf 1 0 0 1 {x} {y} Tm ({text}) Tj ET",
+            if bold { "F2" } else { "F1" }
+        )
+        .ok()?;
+        lines.push(ReportLine {
+            x,
+            y,
+            size,
+            bold,
+            text: text.into(),
+        });
+    }
+    if raw.as_bytes() != stream.content.as_slice()
+        || lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            != body
+    {
+        return None;
+    }
+    Some(lines)
+}
+
+fn report_modal(lines: &[ReportLine]) -> Option<i64> {
+    let mut gaps = [0usize; 65];
+    for pair in lines.windows(2) {
+        let gap = pair[0].y - pair[1].y;
+        if !(14..=64).contains(&gap) {
+            return None;
+        }
+        gaps[gap as usize] += 1;
+    }
+    let modal = (14..=64).max_by_key(|&gap| (gaps[gap], 64 - gap))?;
+    // The frozen report baseline establishes this ordinary leading, not
+    // arbitrary font distance or line grouping heuristics.
+    (modal == 16 && gaps[modal] >= 2).then_some(modal as i64)
+}
+
+fn report_inventory(lines: &[ReportLine]) -> Option<u8> {
+    let mut counts = [0usize; 3];
+    for line in lines {
+        counts[match line.size {
+            12 => 0,
+            16 => 1,
+            24 => 2,
+            _ => return None,
+        }] += 1;
+    }
+    if counts[0] <= counts[1] + counts[2] {
+        return None;
+    }
+    match (counts[1], counts[2]) {
+        (0, 0) => Some(0),
+        (n, 1) if n >= 1 => Some(1),
+        _ => None,
+    }
+}
+
+fn report_number(text: &str) -> Option<usize> {
+    let (number, tail) = text.split_once(". ")?;
+    if number.starts_with('0') || number.len() > 2 || tail.len() < 3 {
+        return None;
+    }
+    number.parse().ok()
+}
+
+fn render_report(lines: &[ReportLine]) -> Option<String> {
+    let modal = report_modal(lines)?;
+    let inventory = report_inventory(lines)?;
+    let base_x = lines.first()?.x;
+    let mut out = String::new();
+    let mut list = 0usize;
+    let mut list_x = 0;
+    let mut paragraph = false;
+    for (i, line) in lines.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| lines.get(j));
+        let gap = prev.map_or(64, |p| p.y - line.y);
+        let next_gap = lines.get(i + 1).map_or(64, |n| line.y - n.y);
+        let number = report_number(&line.text);
+        if line.x != base_x {
+            let indent = line.x - base_x;
+            let n = number?;
+            if line.size != 12
+                || line.bold
+                || !(10..=24).contains(&indent)
+                || (list == 0 && (n != 1 || gap <= modal + 1))
+                || (list > 0 && (n != list + 1 || line.x != list_x || gap != modal))
+            {
+                return None;
+            }
+            if paragraph {
+                out.push_str(" \n\n");
+                paragraph = false;
+            }
+            list = n;
+            list_x = line.x;
+            out.push_str(&line.text);
+            // Frozen Markdown transformation emits each numbered item as a separate block.
+            out.push_str(" \n\n");
+            continue;
+        }
+        if number.is_some() {
+            return None;
+        }
+        if list != 0 {
+            if list < 2 || gap <= modal + 1 {
+                return None;
+            }
+            list = 0;
+        }
+        if line.size > 12 || line.bold {
+            if gap <= modal + 1
+                || next_gap <= modal + 1
+                || line.text.ends_with('.')
+                || line.text.len() > 48
+                || (line.size == 24 && i != 0)
+                || (inventory == 1 && line.size == 12)
+            {
+                return None;
+            }
+            if paragraph {
+                out.push_str(" \n\n");
+                paragraph = false;
+            }
+            match line.size {
+                24 => out.push_str("# "),
+                16 => out.push_str("## "),
+                _ => out.push_str("**"),
+            }
+            out.push_str(&line.text);
+            if line.size == 12 {
+                out.push_str("**");
+            }
+            out.push_str(" \n\n");
+        } else {
+            if paragraph {
+                if gap <= modal + 1 {
+                    out.push(' ');
+                } else {
+                    out.push_str(" \n\n");
+                }
+            }
+            out.push_str(&line.text);
+            paragraph = true;
+        }
+    }
+    if list != 0 {
+        // End-of-page list punctuation has not yet been established.
+        return None;
+    }
+    if !paragraph {
+        return None;
+    }
+    out.push_str(" \n\n\n");
+    Some(out)
+}
+
+#[cfg(test)]
+mod report_structure_tests {
+    use super::*;
+
+    fn row(text: &str, y: i64, size: i64, bold: bool, x: i64) -> ReportLine {
+        ReportLine {
+            x,
+            y,
+            size,
+            bold,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn report_heading_and_numbered_list_proof() {
+        let rows = vec![
+            row("Release plan", 710, 24, true, 72),
+            row("Prepare tasks", 670, 16, true, 72),
+            row("Check the build.", 644, 12, false, 72),
+            row("1. Inspect logs.", 612, 12, false, 86),
+            row("2. Verify results.", 596, 12, false, 86),
+            row("3. Save notes.", 580, 12, false, 86),
+            row("Follow up", 536, 16, true, 72),
+            row("Open the report.", 510, 12, false, 72),
+            row("Share the result.", 494, 12, false, 72),
+        ];
+        assert_eq!(
+            render_report(&rows).as_deref(),
+            Some(
+                "# Release plan \n\n## Prepare tasks \n\nCheck the build. \n\n1. Inspect logs. \n\n2. Verify results. \n\n3. Save notes. \n\n## Follow up \n\nOpen the report. Share the result. \n\n\n"
+            )
+        );
+        let mut bad = rows.clone();
+        bad[4].text = "8. Verify results.".into();
+        assert!(render_report(&bad).is_none());
+        bad = rows.clone();
+        bad[4].x += 1;
+        assert!(render_report(&bad).is_none());
+        bad = rows.clone();
+        bad[2].size = 10;
+        assert!(render_report(&bad).is_none());
+        bad = rows.clone();
+        bad.truncate(6);
+        assert!(render_report(&bad).is_none());
+    }
+}
+
+fn apply_report_updates(
+    result: &mut Value,
+    budget: &mut PdfResponseBudget,
+    reports: &[(usize, u32, Vec<ReportLine>)],
+    selected: usize,
+) {
+    if reports.len() != selected || !(1..=4).contains(&selected) {
+        return;
+    }
+    let Some(inventory) = report_inventory(&reports[0].2) else {
+        return;
+    };
+    if reports
+        .iter()
+        .any(|(_, _, lines)| report_inventory(lines) != Some(inventory))
+    {
+        return;
+    }
+    let Some(items) = result.get("content").and_then(Value::as_array) else {
+        return;
+    };
+    let Some(replacements) = reports
+        .iter()
+        .map(|(index, p, lines)| {
+            let old = items.get(*index)?.get("text")?.as_str()?;
+            let marker = format!("<!-- Page: {p} -->\n");
+            if old.strip_prefix(marker.as_str())?
+                != lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            {
+                return None;
+            }
+            let new = marker + &render_report(lines)?;
+            let growth = new.len().checked_sub(old.len())?;
+            let wire_growth = serde_json::to_string(&new)
+                .ok()?
+                .len()
+                .checked_sub(serde_json::to_string(old).ok()?.len())?;
+            Some((*index, new, growth, wire_growth))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let raw_growth: usize = replacements.iter().map(|r| r.2).sum();
+    let wire_growth: usize = replacements.iter().map(|r| r.3).sum();
+    let Some(new_raw) = budget.emitted.checked_add(raw_growth) else {
+        return;
+    };
+    if new_raw > 700_000 || !crate::pdf_worker::blank_response_has_room(result, wire_growth) {
+        return;
+    }
+    let Some(items) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for (index, new, _, _) in replacements {
+        items[index]["text"] = Value::String(new);
+    }
+    budget.emitted = new_raw;
+}
+
 pub(crate) fn pdf_read_local(
     bytes: &[u8],
     a: &Value,
@@ -1364,6 +1796,8 @@ pub(crate) fn pdf_read_local(
     };
     let selected_range = ordinary_range == Some(false);
     let one_nonempty_range = ordinary_range == Some(true);
+    let report_tree = matches!(presentation, PdfReadPresentation::LegacyLocal)
+        && report_flat_tree(&doc).is_some();
     let (_, pages) = flatten_pages(&mut doc)?;
     let (start, end) = bounds(
         pages.len(),
@@ -1386,6 +1820,7 @@ pub(crate) fn pdf_read_local(
     let mut single_line_update = None;
     let mut two_line_update = None;
     let mut multi_line_update = None;
+    let mut report_updates = Vec::new();
     let mut content = vec![json!({"type":"text","text":summary})];
     let mut extractor = crate::pdf_images::Extraction::new();
     for i in start..end {
@@ -1431,6 +1866,12 @@ pub(crate) fn pdf_read_local(
         } else {
             None
         };
+        if report_tree && (1..=4).contains(&(end - start)) && images.is_empty() && notes.is_empty()
+        {
+            if let Some(lines) = report_page_lines(&doc, page, body) {
+                report_updates.push((content.len(), p, lines));
+            }
+        }
         for image in images {
             let n = image["data"]
                 .as_str()
@@ -1472,6 +1913,7 @@ pub(crate) fn pdf_read_local(
     if let Some((index, splits, p)) = multi_line_update {
         apply_multi_line_update(&mut result, &mut budget, index, splits, p);
     }
+    apply_report_updates(&mut result, &mut budget, &report_updates, end - start);
     Ok(result)
 }
 fn docx_read(bytes: &[u8], a: &Value) -> Result<Value> {
