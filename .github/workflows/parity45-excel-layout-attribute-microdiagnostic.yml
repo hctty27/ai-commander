@@ -1,0 +1,131 @@
+name: Exact45 test-only Excel layout attribute microdiagnostic
+on:
+  push:
+    branches: ['test/parity45-excel-layout-attribute-microdiagnostic-once']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact45 source and sole test-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 28e82d5997597f838630766df72b35f9d72fb5f4
+          test "$(git rev-parse HEAD^^)" = 56f1273a7950c5753dcd406b588b3debda6ee7f0
+          test "$(git show -s --format=%T HEAD^)" = ce73ca10e930f53c29210c6134c5b56b500e3a55
+          test "$(git show -s --format=%T HEAD^^)" = 3f50a50b8f0474994bd39b228c65cf5b3174c28f
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity45-excel-layout-attribute-microdiagnostic.yml
+          test "$(git diff --name-only HEAD^^ HEAD^)" = src/excel_edit.rs
+          test "$(git rev-parse 'HEAD^^:src/excel_edit.rs')" = 8c3883b570f62d1ec925171a7d6c7e5d4755cee0
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 8cbf1657a951b41f575821e4976b0dc43bb3e3c9
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:Cargo.toml')" = ac65da0f45b0af5f4eb2aa29f20ec740391c59c6
+      - name: Build only optimized locked library test executable
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-layout-attribute-microdiagnostic"
+          mkdir -p "$work/evidence"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools iproute2
+          rustc +1.91.1 --version
+          git show HEAD^^:src/excel_edit.rs > "$work/original.rs"
+          cat > "$work/check-source.py" <<'PY'
+          import pathlib,sys
+          old=pathlib.Path(sys.argv[1]).read_bytes()
+          source=pathlib.Path("src/excel_edit.rs").read_bytes()
+          assert source.startswith(old)
+          extra=source[len(old):]
+          assert extra.startswith(b"\n#[cfg(test)]\nmod layout_attr_diagnostic {")
+          assert extra.rstrip().endswith(b"}")
+          assert extra.count(b"mod layout_attr_diagnostic {")==1
+          print("PASS exact45 production source byte prefix unchanged; appended cfg(test) module only")
+          PY
+          python3 "$work/check-source.py" "$work/original.rs"
+          cargo +1.91.1 fmt --all
+          git diff --binary | tee "$work/evidence/formatter.patch"
+          test -z "$(git diff --name-only | grep -vE '^src/excel_edit.rs$' || true)"
+          python3 "$work/check-source.py" "$work/original.rs"
+          printf '%s %s\n' "$(git hash-object src/excel_edit.rs)" src/excel_edit.rs | tee "$work/evidence/formatted-blobs.txt"
+          cargo +1.91.1 fmt --all --check
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib --no-run --message-format=json | tee "$work/compiler-messages.jsonl"
+          exe="$(jq -ser '[.[] | select(.reason=="compiler-artifact" and .target.kind==["lib"] and .target.name=="ai_commander" and .profile.test==true and (.executable|type=="string")) | .executable] | if length==1 then .[0] else error("expected exactly one optimized library test executable") end' "$work/compiler-messages.jsonl")"
+          test -x "$exe"
+          test "$(realpath "$exe")" = "$exe"
+          file "$exe"
+          readelf -l "$exe" > "$work/test-executable.readelf"
+          ! grep -q INTERP "$work/test-executable.readelf"
+          install -m 0755 "$exe" "$work/attribute-test"
+          sha256sum "$work/attribute-test" | tee "$work/evidence/executable-sha256.txt"
+          git diff --binary > "$work/postbuild.patch"
+          cmp "$work/evidence/formatter.patch" "$work/postbuild.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+      - name: Exact typed fields and fallback error chains then same-host diagnostic pairs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          work="$RUNNER_TEMP/excel-layout-attribute-microdiagnostic"
+          mkdir -p "$work/profile"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3/profile" "$3/attribute-test" --exact excel_edit::layout_attr_diagnostic::exact_attribute_fields_and_fallbacks --nocapture --test-threads=1
+          ' _ "$(id -un)" "$PATH" "$work" | tee "$work/evidence/controls.txt"
+          test "$(grep -c 'PASS borrowed attribute shape' "$work/evidence/controls.txt")" -eq 43
+          grep -F 'test result: ok. 1 passed' "$work/evidence/controls.txt"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3/profile" "$3/attribute-test" --exact excel_edit::layout_attr_diagnostic::attribute_microdiagnostic --ignored --nocapture --test-threads=1
+          ' _ "$(id -un)" "$PATH" "$work" | tee "$work/evidence/microdiagnostic.txt"
+          grep -F 'test result: ok. 1 passed' "$work/evidence/microdiagnostic.txt"
+          python3 - "$work/evidence" <<'PY'
+          import json,math,pathlib,statistics,sys
+          root=pathlib.Path(sys.argv[1])
+          rows=[json.loads(line.split("ATTR_MICRODIAGNOSTIC ",1)[1]) for line in (root/"microdiagnostic.txt").read_text().splitlines() if "ATTR_MICRODIAGNOSTIC " in line]
+          assert len(rows)==3
+          expected={"dense":(350,5600),"sparse":(900,1924),"small":(20,100)}
+          assert {r["name"] for r in rows}==set(expected)
+          result={"scope":"synthetic optimized cfg(test) attribute field parsing only; no worker, layout, production or allocation timing claim","samples_per_case":24,"cases":{}}
+          def stats(values):
+              return {"p50_ns":statistics.median(values),"p95_nearest_rank_ns":sorted(values)[math.ceil(.95*len(values))-1]}
+          for row in rows:
+              name=row["name"]
+              r,c=expected[name]
+              assert (row["rows"],row["cells"])==(r,c)
+              assert row["fragments"]==row["fast_eligible"]==r+c
+              assert row["pair_columns"]==["baseline_ns","borrowed_ns"]
+              pairs=row["pairs_ns"]
+              assert len(pairs)==24 and all(len(x)==2 and all(isinstance(v,int) and v>0 for v in x) for x in pairs)
+              summary={"baseline":stats([a for a,b in pairs]),"borrowed":stats([b for a,b in pairs]),"paired_median_borrowed_over_baseline":statistics.median(b/a for a,b in pairs)}
+              result["cases"][name]={"raw":row,"summary":summary}
+              print("ATTR_MICRODIAGNOSTIC_SUMMARY",name,json.dumps(summary),flush=True)
+          (root/"results.json").write_text(json.dumps(result,indent=2))
+          PY
+          sha256sum -c "$work/evidence/executable-sha256.txt"
+          git diff --binary > "$work/posttest.patch"
+          cmp "$work/evidence/formatter.patch" "$work/posttest.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+          python3 "$work/check-source.py" "$work/original.rs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parity45-excel-layout-attribute-microdiagnostic-evidence
+          path: ${{ runner.temp }}/excel-layout-attribute-microdiagnostic/evidence/
+          if-no-files-found: warn
+          retention-days: 1
