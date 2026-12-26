@@ -1,0 +1,125 @@
+name: Stage53 device preview packages
+on:
+  push:
+    branches:
+      - 'test/stage53-private-preview-package-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage53-preview-package-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source and successful generic CI gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = d9287e3b5cb2070178bd807a6ca1d292de24ad5d
+          test "$(git show -s --format=%T HEAD^)" = d220324201ce4c8878758e18c679fe2c476f2341
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/stage53-device-preview.yml docs/stage53-device-preview.md)"
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          gh api repos/hctty27/ai-commander/actions/runs/51945503409 --jq '[.head_sha,.conclusion]|join(" ")' | grep -Fx '5ffcc05b2a6731bdc0173324001cb019c1e0f86b success'
+          gh api repos/hctty27/ai-commander/actions/runs/51945619889 > "$RUNNER_TEMP/stage53-run.json"
+          jq -e '.head_sha=="d9287e3b5cb2070178bd807a6ca1d292de24ad5d" and .conclusion=="success"' "$RUNNER_TEMP/stage53-run.json"
+          gh api repos/hctty27/ai-commander/actions/runs/51945619889/artifacts --paginate --jq '.artifacts[] | select(.name=="agent-linux-x86_64-musl-preview" and .expired==false)' > "$RUNNER_TEMP/stage53-agent.json"
+          jq -se 'length==1 and (.[0].digest|test("^sha256:[0-9a-f]{64}$")) and .[0].workflow_run.head_sha=="d9287e3b5cb2070178bd807a6ca1d292de24ad5d"' "$RUNNER_TEMP/stage53-agent.json"
+          id="$(jq -r .id "$RUNNER_TEMP/stage53-agent.json")"
+          digest="$(jq -r .digest "$RUNNER_TEMP/stage53-agent.json" | cut -d: -f2)"
+          gh api "repos/hctty27/ai-commander/actions/artifacts/$id/zip" > "$RUNNER_TEMP/stage53-agent.zip"
+          echo "$digest  $RUNNER_TEMP/stage53-agent.zip" | sha256sum -c -
+          export RUNNER_TEMP
+          mkdir -p preview-linux
+          python3 - <<'PY'
+          import os, pathlib, zipfile
+          with zipfile.ZipFile(pathlib.Path(os.environ["RUNNER_TEMP"])/"stage53-agent.zip") as z:
+              assert len(z.namelist())==2 and set(z.namelist())=={"agent","SHA256SUMS"}
+              for name in ("agent","SHA256SUMS"):
+                  pathlib.Path("preview-linux",name).write_bytes(z.read(name))
+          PY
+          cd preview-linux
+          test "$(wc -l < SHA256SUMS)" = 1
+          grep -Eq '^[[:xdigit:]]{64}  agent$' SHA256SUMS
+          sha256sum -c SHA256SUMS
+          chmod 0755 agent
+          readelf -h agent | grep 'Advanced Micro Devices X86-64'
+          readelf -l agent > "$RUNNER_TEMP/aic-stage53-readelf.txt"
+          ! grep -q INTERP "$RUNNER_TEMP/aic-stage53-readelf.txt"
+          cp ../LICENSE LICENSE
+          cp ../docs/stage53-device-preview.md README.md
+          sha256sum agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-commander-stage53-linux-x86_64
+          path: preview-linux/
+          if-no-files-found: error
+          retention-days: 7
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact source and successful generic CI gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = d9287e3b5cb2070178bd807a6ca1d292de24ad5d
+          test "$(git show -s --format=%T HEAD^)" = d220324201ce4c8878758e18c679fe2c476f2341
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/stage53-device-preview.yml docs/stage53-device-preview.md)"
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          gh api repos/hctty27/ai-commander/actions/runs/51945503409 --jq '[.head_sha,.conclusion]|join(" ")' | grep -Fx '5ffcc05b2a6731bdc0173324001cb019c1e0f86b success'
+          gh api repos/hctty27/ai-commander/actions/runs/51945619889 --jq '[.head_sha,.conclusion]|join(" ")' | grep -Fx 'd9287e3b5cb2070178bd807a6ca1d292de24ad5d success'
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build exact Windows x64 release device executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 -vV
+          cargo +1.91.1 fmt --all --check
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent
+          git diff --exit-code
+          file target/release/agent.exe | grep -E '(PE32\+.*x86-64|PE32\+.*x86_64)'
+          sha256sum target/release/agent.exe > "$RUNNER_TEMP/stage53-windows.sha256"
+      - name: Actual release executable standard-user synthetic foreground and installed lifecycle
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_foreground_standard_account.ps1 -Agent target/release/agent.exe -SharedFormulaFixture tests/excel_shared_formula_fixture.json
+          if (-not $?) { exit 1 }
+          & tests/windows_installed_remote.ps1 -Agent target/release/agent.exe
+          if (-not $?) { exit 1 }
+      - name: Package exactly the tested binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c "$RUNNER_TEMP/stage53-windows.sha256"
+          mkdir preview-windows
+          cp target/release/agent.exe preview-windows/agent.exe
+          cmp target/release/agent.exe preview-windows/agent.exe
+          cp LICENSE preview-windows/LICENSE
+          cp docs/stage53-device-preview.md preview-windows/README.md
+          cd preview-windows
+          sha256sum agent.exe > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-commander-stage53-windows-x64
+          path: preview-windows/
+          if-no-files-found: error
+          retention-days: 7
