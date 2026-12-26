@@ -16,9 +16,24 @@ function Report-TaskDiagnostic([string]$path) {
    if(Test-Path -LiteralPath $p){Write-Host "Owned report $suffix present"; if($suffix -eq '.error'){Write-Host (Get-Content -LiteralPath $p -Raw)}}
  }
 }
+function Report-OwnedTaskEvents {
+ # Only the exact randomly named fixture. Do not enable or change global auditing.
+ $logName='Microsoft-Windows-TaskScheduler/Operational'
+ try {
+   $logInfo=Get-WinEvent -ListLog $logName -ErrorAction Stop
+   if(-not $logInfo.IsEnabled){Write-Host 'Task Scheduler Operational log disabled (unchanged)'; return}
+   $xpath="*[EventData[Data[@Name='TaskName']='\$name']]"
+   $events=Get-WinEvent -LogName $logName -FilterXPath $xpath -MaxEvents 20 -ErrorAction Stop
+   foreach($event in $events) {
+     $xml=[xml]$event.ToXml()
+     $codes=@($xml.Event.EventData.Data | Where-Object { $_.Name -in @('ResultCode','ErrorValue','ErrorCode') } | ForEach-Object { $_.'#text' }) -join ','
+     Write-Host "Owned scheduler event id=$($event.Id) result=$codes"
+   }
+ } catch { Write-Host ('Owned scheduler events unavailable: '+$_.Exception.GetType().Name) }
+}
 function Read-Probe([string]$path) {
  $deadline=(Get-Date).AddSeconds(40)
- while(!(Test-Path -LiteralPath $path)) { if((Get-Date)-gt $deadline){Report-TaskDiagnostic $path; throw "Probe timeout"}; Start-Sleep -Milliseconds 250 }
+ while(!(Test-Path -LiteralPath $path)) { if((Get-Date)-gt $deadline){Report-TaskDiagnostic $path; Report-OwnedTaskEvents; throw "Probe timeout"}; Start-Sleep -Milliseconds 250 }
  $r=@{}; Get-Content -LiteralPath $path | ForEach-Object { $p=$_ -split '=',2; $r[$p[0]]=$p[1] }
  Check ($r.Count -eq 8) 'native token report complete'
  Check ($r.owner -eq 'true' -and $r.admin -eq 'false' -and $r.builtin -eq 'false') 'actual dedicated nonadmin identity'
@@ -69,11 +84,23 @@ try {
  $taskReport=Join-Path $reports 'task.txt'; $action.Arguments="task $($account.SID.Value) $taskReport"
  $task=$folder.RegisterTaskDefinition($name,$definition,6,$principal,$plain,1,$null)
  $registered=$task.Definition
+ Write-Host "Owned task settings: enabled=$($registered.Settings.Enabled), demand=$($registered.Settings.AllowDemandStart), idle=$($registered.Settings.RunOnlyIfIdle), network=$($registered.Settings.RunOnlyIfNetworkAvailable), batteries=$($registered.Settings.DisallowStartIfOnBatteries)"
  Check ($registered.Triggers.Count -eq 1 -and $registered.Triggers.Item(1).Type -eq 8) 'registered BootTrigger'
  Check ($registered.Principal.LogonType -eq 1 -and $registered.Principal.RunLevel -eq 0) 'registered Password LeastPrivilege'
- $running=$task.Run($null)
- Write-Host ('Owned running task initial state={0}' -f $running.State)
+ # Native supported CLI avoids COM null-variant invocation ambiguity.
+ $taskPath="\$name"
+ $savedPreference=$ErrorActionPreference
+ try {
+   $ErrorActionPreference="Continue"
+   $launchOutput=& "$env:SystemRoot\System32\schtasks.exe" /Run /TN $taskPath 2>&1
+   $launchCode=$LASTEXITCODE
+ } finally {$ErrorActionPreference=$savedPreference}
+ Write-Host "Owned schtasks /Run exit=$launchCode"
+ # CLI text contains only the synthetic fixture task path and Windows result.
+ $launchOutput | ForEach-Object { Write-Host $_ }
  Report-TaskDiagnostic $taskReport
+ if($launchCode -ne 0){Report-OwnedTaskEvents; throw 'Owned schtasks launch failed'}
+ Report-OwnedTaskEvents
  $r=Read-Probe $taskReport
  Report-TaskDiagnostic $taskReport
  Write-Host "Task native facts: elevated=$($r.elevated), IL=$($r.integrity), guard=$($r.guard). Manual demand-start, NOT reboot proof."
