@@ -47,7 +47,7 @@ with sync_playwright() as p:
  assert page.locator('#device-count').inner_text()=='2 台设备'
  assert page.get_by_text('在线',exact=True).is_visible()
  page.locator('#copy-endpoint').click()
- assert page.locator('#message').inner_text()=='已复制'
+ page.get_by_text('已复制',exact=True).wait_for()
  assert page.evaluate('navigator.clipboard.readText()')=='https://dashboard.test/mcp'
  page.locator('#pair-code').fill('bad');page.locator('#pair-form button').click()
  page.get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
@@ -78,6 +78,20 @@ with sync_playwright() as p:
  assert [x[2] for x in calls if x[0]=='/device/disconnect']==[{'device_id':'fixture-1'}]
  assert [x[2] for x in calls if x[0]=='/device/revoke']==[{'device_id':'fixture-2'}]
  assert [x[4] for x in calls if x[0]=='/signin/logout']==['csrf=fixture-csrf&consent_id=']
+ # Same route fixture exercises the local credential flow separately.
+ state.clear();state['mode']='local'
+ page.set_viewport_size({'width':1280,'height':900})
+ page.reload()
+ page.locator('#local-auth').wait_for(state='visible')
+ assert page.locator('html').get_attribute('lang')=='zh-CN'
+ page.locator('#credential').fill('fixture-owner')
+ page.locator('#signin-form button').click()
+ page.locator('#app').wait_for(state='visible')
+ assert page.locator('#credential').input_value()==''
+ assert page.evaluate('Object.keys(localStorage)')==['ai-commander.dashboard.locale']
+ assert any(path=='/devices' and headers.get('authorization')=='Bearer fixture-owner' and 'x-aic-csrf' not in headers for path,method,body,headers,post in calls)
+ page.screenshot(path='aic-dashboard-zh-desktop.png',full_page=True)
+ page.locator('#signout').click();page.locator('#signin').wait_for(state='visible')
  assert not errors,errors
- print('Synthetic Chromium PASS: language, reload persistence, status, endpoint copy, safe error, verify/approve/cancel, disconnect/revoke, refresh, OIDC signout, CSP, no overflow 390/320',len(calls),'requests')
+ print('Synthetic Chromium PASS: language, reload persistence, status, endpoint copy, safe error, verify/approve/cancel, disconnect/revoke, refresh, OIDC signout, local sign-in, CSP, no overflow 390/320',len(calls),'requests')
  browser.close()

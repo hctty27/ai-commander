@@ -1,0 +1,31 @@
+name: Dashboard i18n proof
+on:
+  push:
+    paths:
+      - '.github/workflows/dashboard-i18n-proof.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install isolated browser test dependencies
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium
+      - name: Verify only synthetic device and auth flows
+        run: python tests/dashboard_i18n.py
+      - name: Upload synthetic UI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-i18n-synthetic
+          path: aic-dashboard-*.png
+          if-no-files-found: warn
+          retention-days: 3
