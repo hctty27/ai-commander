@@ -1,0 +1,112 @@
+name: Focused exact49 text metadata counting candidate
+on:
+  push:
+    branches:
+      - 'test/parity51-text-metadata-count-candidate-fmt-once'
+permissions:
+  contents: read
+concurrency:
+  group: text-metadata-count-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage49 and candidate overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 00e4b1b8b7a6d8d7355ec8c6055ef6f22245e0c0
+          test "$(git rev-parse HEAD^^)" = 7de547376aa18505c8ac93269f63087f561a8395
+          test "$(git show -s --format=%T HEAD^)" = 3db5a9c30b5522a39b1ed82e273a35ff7437ae7d
+          test "$(git show -s --format=%T HEAD^^)" = 816d3755dbc41ee9e2fb98afd4e73c548193b882
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' examples/text_metadata_count_driver.rs src/file_view.rs tests/text_metadata_count_probe.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity51-text-metadata-count-candidate.yml
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = 35cfab9490d0aa4667c4d0d8b23f5c9457ec0a6a
+          test "$(git rev-parse 'HEAD:examples/file_view_reference.rs')" = 2b185bbad34122eb7b3adb87e7e252632daa2ea6
+          test "$(git rev-parse 'HEAD:tests/text_metadata_count_probe.py')" = 00d385e06877273cb42e8e8b4ed6f3db34a75a06
+          test "$(git rev-parse 'HEAD:examples/text_metadata_count_driver.rs')" = d7252cf956d5f7465f810bc8ba71c7e5fcafc74c
+          python3 -m py_compile tests/text_metadata_count_probe.py
+      - uses: actions/checkout@v4
+        with:
+          ref: 8c6489e948f10e3b9449753924292a5c6f5c4ce8
+          path: exact-old
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Exact old source direct metadata driver and reference build
+        working-directory: exact-old
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 8c6489e948f10e3b9449753924292a5c6f5c4ce8
+          test "$(git rev-parse HEAD^)" = 7de547376aa18505c8ac93269f63087f561a8395
+          test "$(git show -s --format=%T HEAD)" = 4d6e92716e4bd9aa1fb3a65ed5041fb783ce4d75
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' examples/text_metadata_count_driver.rs tests/text_metadata_count_probe.py)"
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:examples/file_view_reference.rs')" = 2b185bbad34122eb7b3adb87e7e252632daa2ea6
+          test "$(git rev-parse 'HEAD:examples/text_metadata_count_driver.rs')" = 4da7e0e3a93e1501e5a2ce3e0f53ec055c8e7ec1
+          cargo +1.91.1 build --locked --release --example file_view_reference --example text_metadata_count_driver
+          git diff --exit-code
+          sha256sum target/release/examples/{file_view_reference,text_metadata_count_driver}
+      - name: Candidate direct metadata driver and reference build
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt --all --check
+          cargo +1.91.1 build --locked --release --example file_view_reference --example text_metadata_count_driver
+          git diff --exit-code
+          sha256sum target/release/examples/{file_view_reference,text_metadata_count_driver}
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build exact frozen original
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          npx --no-install tsc
+          sha256sum package-lock.json dist/handlers/filesystem-handlers.js
+      - name: Exact old counting versus actual candidate raw kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/text-count-profile"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" HOME="$3" LANG=C.UTF-8 TZ=UTC "$4" "$5/tests/text_metadata_count_probe.py" micro --source "$5/exact-old/src/file_view.rs" --candidate-source "$5/src/file_view.rs" --rustc "$6"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/text-count-profile" "$(command -v python3)" "$PWD" "$(rustup which --toolchain 1.91.1 rustc)"
+      - name: Actual frozen original, exact49 and candidate full wire; paired direct handler timing
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" HOME="$3" LANG=C.UTF-8 TZ=UTC "$4" "$5/tests/text_metadata_count_probe.py" wire --upstream "$5/frozen-upstream" --old "$5/exact-old/target/release/examples/file_view_reference" --candidate "$5/target/release/examples/file_view_reference" --old-driver "$5/exact-old/target/release/examples/text_metadata_count_driver" --candidate-driver "$5/target/release/examples/text_metadata_count_driver"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/text-count-profile" "$(command -v python3)" "$PWD"
