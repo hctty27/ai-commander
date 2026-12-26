@@ -1127,7 +1127,7 @@ fn ordinary_page_font(doc: &Document, page: lopdf::ObjectId) -> Option<lopdf::Ob
 // shared canonical F1 resource is in the selected-page tranche. Check
 // before flatten_pages materializes inherited/default attributes. The
 // unselected streams are never decoded by this proof.
-fn ordinary_selected_range(doc: &Document, offset: i64, length: u64) -> Option<()> {
+fn ordinary_selected_range(doc: &Document, offset: i64, length: u64) -> Option<bool> {
     let catalog = doc.catalog().ok()?;
     if !blank_keys(catalog, &[b"Type", b"Pages"]) {
         return None;
@@ -1146,11 +1146,13 @@ fn ordinary_selected_range(doc: &Document, offset: i64, length: u64) -> Option<(
         return None;
     }
     let (start, end) = bounds(kids.len(), offset, length);
-    if end.checked_sub(start)? != 1 {
+    let selected_count = end.checked_sub(start)?;
+    if selected_count == 0 {
         return None;
     }
     let mut shared = None;
-    for kid in kids {
+    let mut nonempty = None;
+    for (index, kid) in kids.iter().enumerate() {
         let id = kid.as_reference().ok()?;
         let font = ordinary_page_font(doc, id)?;
         if shared.is_some_and(|prior| prior != font) {
@@ -1170,8 +1172,21 @@ fn ordinary_selected_range(doc: &Document, offset: i64, length: u64) -> Option<(
         {
             return None;
         }
+        // Multiple selected pages are only supported for the short-body
+        // tranche when all other physical streams are genuinely empty.
+        if selected_count > 1 && !stream.content.is_empty() {
+            if nonempty.replace(index).is_some() {
+                return None;
+            }
+        }
     }
-    Some(())
+    if selected_count == 1 {
+        Some(false)
+    } else if nonempty.is_some_and(|index| (start..end).contains(&index)) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 fn proven_ordinary_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> Option<u8> {
@@ -1338,13 +1353,17 @@ pub(crate) fn pdf_read_local(
     presentation: PdfReadPresentation,
 ) -> Result<Value> {
     let mut doc = checked_pdf(bytes)?;
-    let selected_range = matches!(presentation, PdfReadPresentation::LegacyLocal)
-        && ordinary_selected_range(
+    let ordinary_range = if matches!(presentation, PdfReadPresentation::LegacyLocal) {
+        ordinary_selected_range(
             &doc,
             a["offset"].as_i64().unwrap_or(0),
             a["length"].as_u64().unwrap_or(1000),
         )
-        .is_some();
+    } else {
+        None
+    };
+    let selected_range = ordinary_range == Some(false);
+    let one_nonempty_range = ordinary_range == Some(true);
     let (_, pages) = flatten_pages(&mut doc)?;
     let (start, end) = bounds(
         pages.len(),
@@ -1386,7 +1405,8 @@ pub(crate) fn pdf_read_local(
             && proven_blank_page(&doc, page, &mut blank_budget);
         let single_line = matches!(presentation, PdfReadPresentation::LegacyLocal)
             && ((pages.len() == 1 && start == 0 && end == 1)
-                || (selected_range && end.checked_sub(start) == Some(1)))
+                || (selected_range && end.checked_sub(start) == Some(1))
+                || one_nonempty_range)
             && images.is_empty()
             && notes.is_empty()
             && (ordinary_single_token(body.as_bytes())
@@ -1394,7 +1414,8 @@ pub(crate) fn pdf_read_local(
             && proven_single_line_page(&doc, page, body.as_bytes());
         let two_line = matches!(presentation, PdfReadPresentation::LegacyLocal)
             && ((pages.len() == 1 && start == 0 && end == 1)
-                || (selected_range && end.checked_sub(start) == Some(1)))
+                || (selected_range && end.checked_sub(start) == Some(1))
+                || one_nonempty_range)
             && images.is_empty()
             && notes.is_empty()
             && ordinary_two_line_bodies(body.as_bytes()).is_some()
