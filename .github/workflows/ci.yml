@@ -112,6 +112,7 @@ jobs:
             python3 tests/search_nested_git_boundary_native.py
             python3 tests/search_question_directory_exclusion_native.py
             python3 tests/search_ignore_bom_native.py
+            python3 tests/search_brace_directory_exclusion_native.py
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate
