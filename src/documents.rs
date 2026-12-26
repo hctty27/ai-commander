@@ -988,8 +988,8 @@ fn ordinary_multi_line_count(body: &[u8]) -> Option<usize> {
     (3..=8).contains(&count).then_some(count)
 }
 
-fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
-    let prove = || -> Option<bool> {
+fn ordinary_multi_line_partitions(bytes: &[u8], body: &[u8]) -> Option<u8> {
+    let prove = || -> Option<u8> {
         if bytes.len() > 1024 {
             return None;
         }
@@ -1023,11 +1023,15 @@ fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
                 modal = gap;
             }
         }
-        if positions[..count].windows(2).any(|pair| {
+        let mut splits = 0u8;
+        for (i, pair) in positions[..count].windows(2).enumerate() {
             let gap = pair[0].1 - pair[1].1;
-            2 * gap < modal || gap > modal + 1
-        }) {
-            return None;
+            if 2 * gap < modal {
+                return None;
+            }
+            if gap > modal + 1 {
+                splits |= 1 << i;
+            }
         }
         // The bounded raw proof must agree with all 5N actual decoded
         // operations, exact coordinates and literal bytes.
@@ -1059,13 +1063,18 @@ fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
                 return None;
             }
         }
-        Some(true)
+        Some(splits)
     };
-    prove().unwrap_or(false)
+    prove()
 }
 
-fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> bool {
-    let prove = || -> Option<bool> {
+#[cfg(test)]
+fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
+    ordinary_multi_line_partitions(bytes, body) == Some(0)
+}
+
+fn proven_ordinary_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> Option<u8> {
+    let prove = || -> Option<u8> {
         let page = doc.objects.get(&page)?.as_dict().ok()?;
         if !blank_keys(
             page,
@@ -1121,17 +1130,21 @@ fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -
         {
             return None;
         }
-        Some(if ordinary_single_token(body) {
-            ordinary_single_operations(&stream.content, body)
+        if ordinary_single_token(body) {
+            ordinary_single_operations(&stream.content, body).then_some(0)
         } else if ordinary_canonical_phrase(body) {
-            ordinary_phrase_operations(&stream.content, body)
+            ordinary_phrase_operations(&stream.content, body).then_some(0)
         } else if ordinary_two_line_bodies(body).is_some() {
-            ordinary_two_line_operations(&stream.content, body)
+            ordinary_two_line_operations(&stream.content, body).then_some(0)
         } else {
-            ordinary_multi_line_operations(&stream.content, body)
-        })
+            ordinary_multi_line_partitions(&stream.content, body)
+        }
     };
-    prove().unwrap_or(false)
+    prove()
+}
+
+fn proven_single_line_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> bool {
+    proven_ordinary_page(doc, page, body).is_some()
 }
 
 // The proven ordinary Markdown block adds a literal space and three LF
@@ -1195,12 +1208,13 @@ fn apply_two_line_update(result: &mut Value, budget: &mut PdfResponseBudget, ind
     budget.emitted = new_raw;
 }
 
-// Replacing N−1 proven internal LFs with spaces and appending a space
-// plus three LFs costs +4 raw bytes, and exactly 8−N compact JSON bytes.
-// N≤8 ensures outer batch sizes cannot shrink. Keep old successful
-// response if either emitted raw or exact worker wire cap would fail.
-fn apply_multi_line_update(result: &mut Value, budget: &mut PdfResponseBudget, index: usize) {
-    let Some(new_raw) = budget.emitted.checked_add(4) else {
+// Each proved paragraph break replaces the internal LF (otherwise a
+// space) with a space and two LFs. For K splits and N lines, growth is
+// 4+2K raw and 8−N+4K compact JSON bytes. Both are nonshrinking.
+// Keep the old response if either existing cap would fail.
+fn apply_multi_line_update(result: &mut Value, budget: &mut PdfResponseBudget, index: usize, splits: u8) {
+    let split_count = splits.count_ones() as usize;
+    let Some(new_raw) = budget.emitted.checked_add(4 + 2 * split_count) else {
         return;
     };
     if new_raw > 700_000 {
@@ -1220,11 +1234,23 @@ fn apply_multi_line_update(result: &mut Value, budget: &mut PdfResponseBudget, i
     let Some(count) = ordinary_multi_line_count(body.as_bytes()) else {
         return;
     };
-    if !crate::pdf_worker::blank_response_has_room(result, 8 - count) {
+    if splits >> (count - 1) != 0
+        || !crate::pdf_worker::blank_response_has_room(result, 8 - count + 4 * split_count)
+    {
         return;
     }
-    // Allocation is bounded by the grammar (263 old body bytes +4).
-    let mut new_body = body.replace('\n', " ");
+    // Allocation is bounded by the grammar (263 old bytes + at most 18).
+    let mut new_body = String::with_capacity(body.len() + 4 + 2 * split_count);
+    for (i, line) in body.split('\n').enumerate() {
+        if i != 0 {
+            if splits & (1 << (i - 1)) != 0 {
+                new_body.push_str(" \n\n");
+            } else {
+                new_body.push(' ');
+            }
+        }
+        new_body.push_str(line);
+    }
     new_body.push_str(" \n\n\n");
     let Some(Value::String(text)) = result
         .get_mut("content")
@@ -1306,8 +1332,12 @@ pub(crate) fn pdf_read_local(
             && end == 1
             && images.is_empty()
             && notes.is_empty()
-            && ordinary_multi_line_count(body.as_bytes()).is_some()
-            && proven_single_line_page(&doc, page, body.as_bytes());
+            && ordinary_multi_line_count(body.as_bytes()).is_some();
+        let multi_line = if multi_line {
+            proven_ordinary_page(&doc, page, body.as_bytes())
+        } else {
+            None
+        };
         for image in images {
             let n = image["data"]
                 .as_str()
@@ -1333,8 +1363,8 @@ pub(crate) fn pdf_read_local(
         if two_line {
             two_line_update = Some(content.len());
         }
-        if multi_line {
-            multi_line_update = Some(content.len());
+        if let Some(splits) = multi_line {
+            multi_line_update = Some((content.len(), splits));
         }
         content.push(json!({"type":"text","text":text}));
     }
@@ -1346,8 +1376,8 @@ pub(crate) fn pdf_read_local(
     if let Some(index) = two_line_update {
         apply_two_line_update(&mut result, &mut budget, index);
     }
-    if let Some(index) = multi_line_update {
-        apply_multi_line_update(&mut result, &mut budget, index);
+    if let Some((index, splits)) = multi_line_update {
+        apply_multi_line_update(&mut result, &mut budget, index, splits);
     }
     Ok(result)
 }
@@ -2480,7 +2510,7 @@ mod pdf_blank_tests {
                     original: 700_000,
                     emitted: old_raw,
                 };
-                apply_multi_line_update(&mut actual, &mut budget, 0);
+                apply_multi_line_update(&mut actual, &mut budget, 0, 0);
                 let fits = old_raw + 4 <= 700_000;
                 assert_eq!(
                     actual["content"][0]["text"],
@@ -2512,7 +2542,7 @@ mod pdf_blank_tests {
                     original: pad.len() + 100,
                     emitted: pad.len() + 100,
                 };
-                apply_multi_line_update(&mut actual, &mut budget, 0);
+                apply_multi_line_update(&mut actual, &mut budget, 0, 0);
                 let fits = target + delta <= max;
                 assert_eq!(
                     actual["content"][0]["text"],
@@ -2590,8 +2620,6 @@ mod pdf_blank_tests {
         for gaps in [
             &[15, 32, 32][..],
             &[14, 32, 32],
-            &[16, 16, 18],
-            &[16, 18],
             &[13, 14],
             &[32, 33],
             &[16, -16],
@@ -2609,6 +2637,49 @@ mod pdf_blank_tests {
                 pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap(),
                 pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap()
             );
+        }
+        for (gaps, mask, expected) in [
+            (&[16, 16, 18][..], 4u8, "Alpha beta Gamma \n\ndelta \n\n\n"),
+            (&[16, 18][..], 2u8, "Alpha beta \n\nGamma \n\n\n"),
+            (&[18, 16, 18, 16][..], 5u8, "Alpha \n\nbeta Gamma \n\ndelta Epsilon \n\n\n"),
+        ] {
+            let count = gaps.len() + 1;
+            let body = lines[..count].join("\n");
+            let raw = make(gaps, 72, 680);
+            assert_eq!(ordinary_multi_line_partitions(raw.as_bytes(), body.as_bytes()), Some(mask));
+            let (doc, page, _, _) = proof_fixture(raw.as_bytes(), false);
+            let bytes = serialized_proof_page(doc, page);
+            let prior = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::EmbeddedInfo).unwrap();
+            let local = pdf_read_local(&bytes, &json!({}), PdfReadPresentation::LegacyLocal).unwrap();
+            let old_text = format!("<!-- Page: 1 -->\n{body}");
+            let new_text = format!("<!-- Page: 1 -->\n{expected}");
+            assert_eq!(prior["content"][1]["text"], old_text);
+            assert_eq!(local["content"][1]["text"], new_text);
+            let growth = 4 + 2 * mask.count_ones() as usize;
+            let wire = 8 - count + 4 * mask.count_ones() as usize;
+            assert_eq!(new_text.len(), old_text.len() + growth);
+            assert_eq!(serde_json::to_vec(&local).unwrap().len(), serde_json::to_vec(&prior).unwrap().len() + wire);
+            for old_raw in [700_000 - growth, 700_001 - growth] {
+                let mut actual = prior.clone();
+                let mut budget = PdfResponseBudget { original: 700_000, emitted: old_raw };
+                apply_multi_line_update(&mut actual, &mut budget, 1, mask);
+                assert_eq!(actual["content"][1]["text"], if old_raw + growth <= 700_000 { new_text.as_str() } else { old_text.as_str() });
+                assert_eq!(budget.original, 700_000);
+                assert_eq!(budget.emitted, if old_raw + growth <= 700_000 { old_raw + growth } else { old_raw });
+            }
+            let max = 2 * 1024 * 1024usize;
+            let make_response = |pad: &str| json!({"content":[{"type":"text","text":old_text},{"type":"text","text":pad}]});
+            let envelope = serde_json::to_vec(&json!({"status":"Ok","result":make_response("")})).unwrap().len();
+            for target in [max - wire, max - wire + 1] {
+                let n = target - envelope;
+                let pad = "x".repeat(n);
+                let old = make_response(&pad);
+                let mut actual = old.clone();
+                let mut budget = PdfResponseBudget { original: 0, emitted: 100 };
+                apply_multi_line_update(&mut actual, &mut budget, 0, mask);
+                assert_eq!(actual["content"][0]["text"], if target + wire <= max { new_text.as_str() } else { old_text.as_str() });
+                assert_eq!(actual["content"][1], old["content"][1]);
+            }
         }
     }
 }
