@@ -1,0 +1,39 @@
+name: Disposable Windows boot token diagnostic
+on:
+  push:
+    branches: [test/windows-boot-batch-right-once]
+permissions:
+  contents: read
+jobs:
+  token:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Verify detached exact53 diagnostic scope
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD^) -ne '061ec03e07197d0ab560eddc1a250900b537dcc2') { throw 'unexpected diagnostic parent' }
+          if ((git rev-parse HEAD^^) -ne '79399529064e8575bdaf319c24aac5630d6acc12') { throw 'unexpected prior CLI probe' }
+          if ((git rev-parse HEAD^^^) -ne '68895276635ba6c1df6477062ff921aa43e455c3') { throw 'unexpected original retry' }
+          if ((git rev-parse HEAD^^^^) -ne 'ffabe81b03cd76b3a2320b531184b4260a54978c') { throw 'unexpected original probe' }
+          if ((git rev-parse HEAD^^^^^) -ne 'd9287e3b5cb2070178bd807a6ca1d292de24ad5d') { throw 'unexpected exact53 baseline' }
+          if ((git rev-parse 'HEAD^^^^^^{tree}') -ne 'd220324201ce4c8878758e18c679fe2c476f2341') { throw 'unexpected baseline tree' }
+          if ((git rev-parse 'HEAD^^{tree}') -ne '33f5c45e7a8bd7087f49bae304b879ce1737b63f') { throw 'unexpected diagnostic tree' }
+          if ((git rev-parse 'HEAD^:tests/windows_boot_token_probe.cs') -ne '0089f4148711f325334cfa97aa15f896f1425d19') { throw 'unexpected probe source' }
+          if ((git rev-parse 'HEAD^:tests/windows_boot_token_probe.ps1') -ne '12c8948ef5836ff5a98c8355b0b066e5a7abb5c7') { throw 'unexpected driver source' }
+          if ((git rev-parse 'HEAD^:tests/windows_boot_logon_rights.cs') -ne 'e6745a41059ae72fc2870cd1364a9a42bf160771') { throw 'unexpected rights helper' }
+          if ((git diff --name-only HEAD^^ HEAD^ | Sort-Object) -join ',' -ne 'tests/windows_boot_logon_rights.cs,tests/windows_boot_token_probe.cs,tests/windows_boot_token_probe.ps1') { throw 'unexpected diagnostic scope' }
+          if ((git diff --name-only HEAD^ HEAD) -ne '.github/workflows/windows-boot-token-probe.yml') { throw 'unexpected overlay scope' }
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'tests/windows_boot_token_probe.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+          if($errors.Count){throw ($errors | Out-String)}
+      - name: Native registered boot task manual Session0 identity test (not reboot)
+        shell: powershell
+        run: |
+          & .\tests\windows_boot_token_probe.ps1
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { throw 'tracked fixture changed' }
