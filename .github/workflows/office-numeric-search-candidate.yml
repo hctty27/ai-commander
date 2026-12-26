@@ -1,0 +1,84 @@
+name: Office numeric search candidate (isolated)
+on:
+  push:
+    branches: [test/office-numeric-search-candidate-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact candidate and baseline ancestry
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 62fb1c20bc7a3c0900042d9691d6449223af02ed
+          test "$(git rev-parse HEAD^^)" = 3eed52fc9e439fff88a806cee50879757989adbc
+          test "$(git rev-parse HEAD^^^)" = 08f443a5861dde1862fb129a72c4f39bb3636db3
+          test "$(git rev-parse '62fb1c20bc7a3c0900042d9691d6449223af02ed^{tree}')" = 08f35beeacaceccc17f20b5cff6546685f6f6fab
+          test "$(git rev-parse '3eed52fc9e439fff88a806cee50879757989adbc^{tree}')" = ae7e4b15e04c894ab18e48c470dd654f598bba8d
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/office-numeric-search-candidate.yml
+          test "$(git diff --name-only HEAD^^ HEAD^ | wc -l)" = 2
+          test "$(git rev-parse 'HEAD:src/office_search.rs')" = fa0ee891e9e1802ce2cd13c4327c09656e7143cb
+          test "$(git rev-parse 'HEAD:tests/upstream_office_numeric_search_candidate.mjs')" = 70e5287d35269b669dc607028491c15b6530ccf6
+          test "$(git rev-parse 'HEAD^^:src/office_search.rs')" = e1adf98d01b94bfa19600c6209dc4a536802ba8c
+          test "$(git rev-parse 'HEAD:examples/search_reference.rs')" = fd25d99c5b85c6bce106499826a083025c55ee80
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          git rev-parse HEAD^{tree} > evidence/tree.txt
+          git worktree add --detach "$RUNNER_TEMP/old-office" HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+      - name: Build frozen original
+        working-directory: frozen-upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:src/search-manager.ts')" = f37df7539d4853e66b76be73a463ef33bcba1d0d
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          git rev-parse HEAD > ../evidence/upstream-commit.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Build distinct binaries and test actual three-way comparison
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          if cargo +1.91.1 fmt --check > evidence/fmt.log 2>&1; then echo PASS > evidence/fmt-verdict.txt; else echo FAIL > evidence/fmt-verdict.txt; cat evidence/fmt.log; fi
+          cargo +1.91.1 test --locked --release --lib office_search_numeric_exponents | tee evidence/unit.log
+          (cd "$RUNNER_TEMP/old-office" && CARGO_TARGET_DIR="$RUNNER_TEMP/old-office-target" cargo +1.91.1 build --locked --release --example search_reference)
+          cargo +1.91.1 build --locked --release --example search_reference
+          cp "$RUNNER_TEMP/old-office-target/release/examples/search_reference" "$RUNNER_TEMP/old-office-bin"
+          cp target/release/examples/search_reference "$RUNNER_TEMP/new-office-bin"
+          sha256sum "$RUNNER_TEMP/old-office-bin" "$RUNNER_TEMP/new-office-bin" > evidence/binary-sha256.txt
+          test "$(cut -d' ' -f1 evidence/binary-sha256.txt | sort -u | wc -l)" = 2
+          node --check tests/upstream_office_numeric_search_candidate.mjs
+          node tests/upstream_office_numeric_search_candidate.mjs "$PWD/frozen-upstream" "$RUNNER_TEMP/old-office-bin" "$RUNNER_TEMP/new-office-bin" "$PWD/evidence" | tee evidence/compare.log
+          test -s evidence/numbers.xlsx
+          test -s evidence/row-cap.xlsx
+          test -s evidence/candidate-wires.json
+          sha256sum evidence/*.json evidence/*.xlsx evidence/compare.log > evidence/wires-sha256.txt
+          git diff --exit-code
+          grep -qx PASS evidence/fmt-verdict.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: office-numeric-search-candidate
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
