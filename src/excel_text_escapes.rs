@@ -7,7 +7,9 @@ use anyhow::{Result, ensure};
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 use zip::ZipArchive;
 
+#[derive(Clone)]
 pub(crate) enum TextCorrection {
+    Paired(Arc<str>),
     Text(Arc<str>),
     Null,
 }
@@ -39,15 +41,29 @@ pub(super) fn needs_text_correction(text: &str, has_inline: bool) -> bool {
 }
 
 // Only the verified ordinary scalar subset is admitted. Do not reinterpret
-// unsupported controls or UTF-16 surrogate escapes, and never decode again
+// unsupported controls or lone UTF-16 surrogate escapes, and never decode again
 // after an escaped underscore has created a literal-looking token.
 fn decode_run(text: &str) -> Option<String> {
+    decode_run_mode(text, false)
+}
+
+fn decode_run_mode(text: &str, paired: bool) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("_x") {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
         if let Some(n) = code(rest.as_bytes()) {
+            if paired && (0xd800..=0xdbff).contains(&n) {
+                let low = code(rest.as_bytes().get(7..)?)?;
+                if !(0xdc00..=0xdfff).contains(&low) {
+                    return None;
+                }
+                let scalar = 0x10000 + ((u32::from(n) - 0xd800) << 10) + u32::from(low) - 0xdc00;
+                out.push(char::from_u32(scalar)?);
+                rest = &rest[14..];
+                continue;
+            }
             let ch = char::from_u32(u32::from(n))?;
             if !matches!(ch, '\t' | '\r' | '\n')
                 && (ch.is_control() || ch == '\u{fffe}' || ch == '\u{ffff}')
@@ -119,6 +135,10 @@ fn runs(xml: &str, allow_simple: bool) -> Result<Option<Vec<&str>>> {
 }
 
 fn decoded_runs(parts: &[&str], calamine: &str) -> Option<String> {
+    decoded_runs_mode(parts, calamine, false)
+}
+
+fn decoded_runs_mode(parts: &[&str], calamine: &str, paired: bool) -> Option<String> {
     let mut raw = String::new();
     let mut decoded = String::new();
     let mut qualified = false;
@@ -135,12 +155,28 @@ fn decoded_runs(parts: &[&str], calamine: &str) -> Option<String> {
         if part.contains('\r') {
             let normalized = part.replace("\r\n", "\n").replace('\r', "\n");
             let normalized = quick_xml::escape::unescape(&normalized).ok()?;
-            decoded.push_str(&decode_run(&normalized)?);
+            decoded.push_str(&if paired {
+                decode_run_mode(&normalized, true)?
+            } else {
+                decode_run(&normalized)?
+            });
         } else {
-            decoded.push_str(&decode_run(&plain)?);
+            decoded.push_str(&if paired {
+                decode_run_mode(&plain, true)?
+            } else {
+                decode_run(&plain)?
+            });
         }
     }
     (qualified && raw == calamine && decoded != raw).then_some(decoded)
+}
+
+fn run_correction(parts: &[&str], calamine: &str) -> Option<TextCorrection> {
+    if let Some(decoded) = decoded_runs(parts, calamine) {
+        return Some(TextCorrection::Text(Arc::from(decoded)));
+    }
+    decoded_runs_mode(parts, calamine, true)
+        .map(|decoded| TextCorrection::Paired(Arc::from(decoded)))
 }
 
 // ExcelJS reads a sole inline <t> directly, not via TextXform. Correct
@@ -178,16 +214,14 @@ fn inline_value(xml: &str, calamine: &str) -> Result<Option<TextCorrection>> {
         }
         return Ok(None);
     }
-    Ok(runs(xml, false)?
-        .and_then(|parts| decoded_runs(&parts, calamine))
-        .map(|decoded| TextCorrection::Text(Arc::from(decoded))))
+    Ok(runs(xml, false)?.and_then(|parts| run_correction(&parts, calamine)))
 }
 
 fn shared_values(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     selected: &BTreeMap<Position, &str>,
     indexes: &BTreeMap<usize, Vec<Position>>,
-) -> Result<BTreeMap<Position, Arc<str>>> {
+) -> Result<BTreeMap<Position, TextCorrection>> {
     let xml = read_xml(archive, "xl/sharedStrings.xml")?;
     ensure!(
         validate_xml(&xml)? == b"sst",
@@ -212,9 +246,8 @@ fn shared_values(
             // Shared references normally reuse the same raw string. Decode
             // just once, and verify each coordinate's raw value independently.
             if let Some(first) = positions.first().and_then(|p| selected.get(p))
-                && let Some(decoded) = decoded_runs(&parts, first)
+                && let Some(decoded) = run_correction(&parts, first)
             {
-                let decoded = Arc::<str>::from(decoded);
                 for pos in positions {
                     if selected.get(pos) == Some(first) {
                         out.insert(*pos, decoded.clone());
@@ -275,12 +308,7 @@ pub(super) fn inspect(
         // Empty shared strings are not null; do not read a shared part for
         // them. Oversized, unavailable, malformed or unsupported shared parts
         // retain prior display output; inline results remain independent.
-        out.extend(
-            shared_values(archive, selected, &indexes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(pos, value)| (pos, TextCorrection::Text(value))),
-        );
+        out.extend(shared_values(archive, selected, &indexes).unwrap_or_default());
     }
     Ok(out)
 }
@@ -306,6 +334,40 @@ mod tests {
         assert!(decode_run("_x000D__x0001_").is_none());
         assert!(decode_run("_xD800_").is_none());
         assert!(decode_run("_xFFFF_").is_none());
+    }
+
+    #[test]
+    fn valid_adjacent_surrogate_pairs_only() {
+        for (token, scalar) in [
+            ("_xD83D__xDE00_", "😀"),
+            ("_xD834__xDD1E_", "𝄞"),
+            ("_xD800__xDC00_", "𐀀"),
+        ] {
+            assert!(decode_run(token).is_none());
+            assert_eq!(decode_run_mode(token, true).as_deref(), Some(scalar));
+            assert!(
+                matches!(run_correction(&[token], token), Some(TextCorrection::Paired(v)) if v.as_ref() == scalar)
+            );
+        }
+        for token in [
+            "_xD800_",
+            "_xDC00_",
+            "_xD800__xD800_",
+            "_xD800__xdc00_",
+            "_xD800__xDC00__x0001_",
+        ] {
+            assert!(run_correction(&[token], token).is_none());
+        }
+        assert!(run_correction(&["_xD83D_", "_xDE00_"], "_xD83D__xDE00_").is_none());
+        assert!(run_correction(&["_xD83", "D__xDE", "00_"], "_xD83D__xDE00_").is_none());
+        assert!(
+            matches!(run_correction(&["_x005F_xD83D__x005F_xDE00_"], "_x005F_xD83D__x005F_xDE00_"), Some(TextCorrection::Text(v)) if v.as_ref() == "_xD83D__xDE00_")
+        );
+        assert!(
+            inline_value("<is><t>_xD83D__xDE00_</t></is>", "_xD83D__xDE00_")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

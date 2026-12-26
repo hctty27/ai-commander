@@ -1,7 +1,7 @@
 // Original DesktopCommanderMCP v0.3.9 ExcelJS read/pagination semantics.
 // XLSX/XLSM package inspection is bounded before calamine is used.
 use crate::excel_edit::{
-    Position, TextCorrection, date_iso, layout, layout_for_read, workbook_sheets,
+    Position, TextCorrection, date_iso, layout_for_read, metadata_layouts, workbook_sheets,
 };
 use anyhow::{Context, Result, bail, ensure};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
@@ -277,14 +277,10 @@ fn read_range(spec: &str) -> Result<(Position, Option<Position>)> {
     }
 }
 pub(crate) fn metadata(bytes: &[u8]) -> Result<Vec<Value>> {
-    let names = workbook_sheets(bytes)?;
-    names
-        .iter()
-        .map(|name| {
-            let e = layout(bytes, name)?.last;
-            Ok(json!({"name":name,"rowCount":e.0,"colCount":e.1}))
-        })
-        .collect()
+    Ok(metadata_layouts(bytes)?
+        .into_iter()
+        .map(|(name, e)| json!({"name":name,"rowCount":e.0,"colCount":e.1}))
+        .collect())
 }
 pub(crate) struct SheetExample {
     pub offset: usize,
@@ -339,6 +335,7 @@ pub(crate) fn read_with_prior(
     )?;
     let mut rows = vec![];
     let mut iso_places = Vec::new();
+    let mut pair_places = Vec::new();
     let mut total = 0u64;
     let mut first_row = 1u64;
     if !names.is_empty() {
@@ -441,6 +438,12 @@ pub(crate) fn read_with_prior(
                 for (r, c, pos) in escape_places {
                     if let Some(value) = replacements.get(&pos) {
                         rows[r][c] = match value {
+                            TextCorrection::Paired(value) => {
+                                if allow_shrink {
+                                    pair_places.push((r, c, value.clone()));
+                                }
+                                continue;
+                            }
                             TextCorrection::Text(value) => json!(value.as_ref()),
                             TextCorrection::Null => Value::Null,
                         };
@@ -487,6 +490,7 @@ pub(crate) fn read_with_prior(
             old: example.to_owned(),
             new: js_example.to_owned(),
         });
+    let has_iso = !iso_places.is_empty();
     // Apply the typed ISO payload only after the stage41 selection and guards.
     // Mixed numeric or sheet-name alternates retain the already proven stage41 path.
     if proof.is_none()
@@ -497,6 +501,26 @@ pub(crate) fn read_with_prior(
     {
         for (r, c, year) in iso_places {
             rows[r][c] = json!(year);
+        }
+        let next = serde_json::to_string(&rows)?;
+        if next.len() < payload.len() && next.len() <= PAYLOAD_LIMIT {
+            proof = Some(SheetExample {
+                offset: format!("[Sheet: '{sheet}' from {path}]{pagination}\n[To MODIFY cells: use edit_block with range param, e.g., edit_block(path, {{range: \"{example}!E5\", content: [[newValue]]}}). read_file accepts the same range form, or pass sheet + range separately.]\n\n").len(),
+                old: payload.clone(), new: next,
+            });
+        }
+    }
+    // Pair decoding shrinks an old successful payload. Keep the exact old
+    // payload, all existing bounds and the prior numeric/header/ISO choice.
+    if proof.is_none()
+        && example == js_example
+        && !has_iso
+        && !pair_places.is_empty()
+        && prior.is_none()
+        && !rows.iter().flatten().any(|v| numeric_lexeme(v).is_some())
+    {
+        for (r, c, decoded) in pair_places {
+            rows[r][c] = json!(decoded.as_ref());
         }
         let next = serde_json::to_string(&rows)?;
         if next.len() < payload.len() && next.len() <= PAYLOAD_LIMIT {

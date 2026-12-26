@@ -111,6 +111,7 @@ jobs:
             python3 tests/search_wildcard_directory_exclusion_native.py
             python3 tests/search_nested_git_boundary_native.py
             python3 tests/search_question_directory_exclusion_native.py
+            python3 tests/search_ignore_bom_native.py
             python3 tests/binary_write_parity.py candidate
             python3 tests/image_write_parity.py candidate
             python3 tests/apng_write_parity.py candidate
@@ -129,6 +130,8 @@ jobs:
             AIC_BIN="$PWD/target/debug" python3 tests/excel_numeric_shrink_native.py
             AIC_BIN="$PWD/target/debug" python3 tests/excel_sheet_whitespace_native.py
             AIC_BIN="$PWD/target/debug" python3 tests/excel_iso_date_cell_native.py
+            AIC_BIN="$PWD/target/debug" python3 tests/excel_surrogate_pair_escape_native.py
+            AIC_BIN="$PWD/target/debug" python3 tests/excel_metadata_reuse_native.py
           ) 2>&1 | sed -u 's/^/[integration] /' &
           integration_pid=$!
           python3 -u tests/install.py 2>&1 | sed -u 's/^/[install] /' &
