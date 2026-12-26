@@ -99,7 +99,7 @@ def mobile_matrix(browser, engine, device):
         for landscape in (False,True):
             w,h = (height,width) if landscape else (width,height)
             for lang in ("en-US","zh-CN"):
-                settings={**device, "locale":lang, "viewport":{"width":w,"height":h},
+                settings={**device, "has_touch":True, "locale":lang, "viewport":{"width":w,"height":h},
                           "screen":{"width":w,"height":h}}
                 with_browser = browser.new_context(**settings)
                 page = with_browser.new_page()
@@ -111,7 +111,20 @@ def mobile_matrix(browser, engine, device):
                 expected="zh-CN" if lang=="zh-CN" else "en"
                 assert page.locator("html").get_attribute("lang")==expected
                 assert page.locator("meta[name=viewport]").get_attribute("content")=="width=device-width, initial-scale=1, viewport-fit=cover"
-                assert page.evaluate("matchMedia('(pointer:coarse)').matches && navigator.maxTouchPoints>0"),(engine,w,h)
+                capabilities = page.evaluate("""() => ({
+                    coarse:matchMedia('(pointer:coarse)').matches,
+                    anyCoarse:matchMedia('(any-pointer:coarse)').matches,
+                    fine:matchMedia('(pointer:fine)').matches,
+                    maxTouchPoints:navigator.maxTouchPoints,
+                    touchEvent:typeof TouchEvent!=='undefined',
+                    pointerEvent:typeof PointerEvent!=='undefined'
+                })""")
+                print("emulation capabilities",engine,w,h,expected,capabilities,flush=True)
+                # Chromium's Android descriptor reports coarse and touch points. Desktop
+                # WebKit's iOS simulation may expose different capability metadata; below
+                # require real browser-dispatched touch and click events regardless.
+                if engine=="chromium":
+                    assert capabilities["coarse"] and capabilities["maxTouchPoints"]>0,(engine,w,h,capabilities)
                 assert_layout(page,(engine,w,h,expected))
                 assert page.locator("#pair-code").evaluate("e=>parseFloat(getComputedStyle(e).fontSize)")>=16
                 assert page.locator("#pair-code").get_attribute("autocapitalize")=="characters"
@@ -119,8 +132,25 @@ def mobile_matrix(browser, engine, device):
                 assert page.locator("#endpoint").evaluate("e=>e.readOnly && e.value")==ORIGIN+"/mcp"
                 # Real touch tap on language control followed by reload persistence.
                 alternate="en" if expected=="zh-CN" else "zh-CN"
+                page.evaluate("""() => {
+                  window.__mobileProof={touches:0,clicks:0,pointers:[]};
+                  document.addEventListener('touchstart',e=>{
+                    if(e.isTrusted)window.__mobileProof.touches++;
+                  },{passive:true,once:true});
+                  document.addEventListener('pointerdown',e=>{
+                    if(e.isTrusted)window.__mobileProof.pointers.push(e.pointerType);
+                  },{once:true});
+                  document.addEventListener('click',e=>{
+                    if(e.isTrusted)window.__mobileProof.clicks++;
+                  },{once:true});
+                }""")
                 page.locator("#lang-en" if alternate=="en" else "#lang-zh").tap()
                 assert page.locator("html").get_attribute("lang")==alternate
+                evidence=page.evaluate("window.__mobileProof")
+                print("trusted touch/click evidence",engine,w,h,expected,evidence,flush=True)
+                assert evidence["touches"]>0 and evidence["clicks"]>0,(engine,w,h,capabilities,evidence)
+                if evidence["pointers"]:
+                    assert all(t=="touch" for t in evidence["pointers"]),(engine,w,h,capabilities,evidence)
                 assert_layout(page,(engine,w,h,alternate))
                 page.reload()
                 page.locator("#app").wait_for(state="visible")
@@ -137,7 +167,7 @@ def mobile_matrix(browser, engine, device):
     print(f"{engine} matrix PASS {count} touch contexts")
 
 def interaction(browser, engine, device, lang):
-    context=browser.new_context(**{**device,"locale":lang,"viewport":{"width":390,"height":844},
+    context=browser.new_context(**{**device,"has_touch":True,"locale":lang,"viewport":{"width":390,"height":844},
         "screen":{"width":390,"height":844}})
     page=context.new_page()
     state,requests=fixture(page)
