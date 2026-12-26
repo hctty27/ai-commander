@@ -1,0 +1,51 @@
+name: Full Ubuntu 22.04 VM systemd boot proof
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ubuntu22-real-systemd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Identify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p boot-evidence
+          git rev-parse HEAD > boot-evidence/commit.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - name: Install disposable VM and static build prerequisites
+        run: |
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get install -y --no-install-recommends musl-tools qemu-system-x86 qemu-utils cloud-image-utils e2fsprogs ubuntu-keyring gpgv
+      - name: Build exact static pair from locked source
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+          for f in agent server; do
+            path="target/x86_64-unknown-linux-musl/release/$f"
+            file "$path"
+            readelf -l "$path" > "boot-evidence/$f-readelf.txt"
+            ! grep -q INTERP "boot-evidence/$f-readelf.txt"
+          done
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Full guest boot, two reboots, actual service and authenticated MCP
+        run: |
+          bash -n tests/systemd_boot_vm.sh
+          python3 -c 'import ast; ast.parse(open("tests/systemd_boot_guest.py").read())'
+          bash tests/systemd_boot_vm.sh target/x86_64-unknown-linux-musl/release boot-evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ubuntu22-real-systemd-boot-proof
+          path: boot-evidence/
+          if-no-files-found: error
+          retention-days: 7
