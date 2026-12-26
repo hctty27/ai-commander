@@ -1487,7 +1487,7 @@ impl Executor {
                 let path = a["path"].as_str().context("missing path")?;
                 let p = self.relative(path)?;
                 self.dir.create_dir_all(p)?;
-                Ok(format!("Successfully created directory: {path}"))
+                Ok(format!("Successfully created directory {path}"))
             }
             "move_file" => {
                 let from = a["source"].as_str().context("missing source")?;
