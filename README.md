@@ -8,6 +8,10 @@ The preview binds to loopback only and defaults to read-only. Test file writes r
 
 All 34 original remote tool names now have an executable preview implementation. This is surface coverage, **not complete feature parity**: see the exact outstanding behaviors in the parity inventory. The remote call journal retains bounded results separately from metadata-only audit; interrupted mutating calls are not automatically replayed. The device-management dashboard has no separate review panel. review_device_call reports unavailable without creating a request or executing anything. Ordinary client confirmation and device-local permissions remain separate; trusted one-time in-chat review is not yet implemented.
 
+## Windows device install (local preview)
+
+See the [Windows device installation guide](docs/windows-device-install.md) for native installation, pairing and optional explicitly registered least-privilege boot task. Foreground and scheduler demand-start operation are distinct from actual reboot verification.
+
 ## Linux device install (local preview)
 
 Private CI builds independent static Linux agent and server artifacts with SHA-256 manifests. The local Rust installer, installed foreground remote launch, optional generated systemd user unit, stop, confirmed logout, verified stopped-device upgrade and safe uninstall are documented in [the device install guide](docs/device-install.md). It does not require installing Node.js or Rust on the target and does not deploy or start a public relay.
