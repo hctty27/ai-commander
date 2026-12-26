@@ -1,0 +1,58 @@
+name: Review panel focused synthetic test
+on:
+  push:
+    branches: ['test/relay-review-panel-20261226']
+permissions:
+  contents: read
+concurrency:
+  group: review-panel-focused
+  cancel-in-progress: true
+jobs:
+  local-relay-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Verify exact detached candidate and lock
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "2212e0a8b86b42237bf5613aabb6b401e1ab1835"
+          test "$(git rev-parse HEAD:Cargo.lock)" = "feb947417af52c1bc93537b5601804174adcfcd9"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/review-panel-focused.yml"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Formatting check
+        run: cargo +1.91.1 fmt --check
+      - name: Build exact candidate
+        run: cargo +1.91.1 build --locked --bins --example legacy_smoke
+      - name: Seeded legacy route auth/expiry/generation/one-use
+        run: cargo +1.91.1 test --locked legacy_review_tests -- --nocapture
+      - name: Synthetic direct command and blocked review-only tests
+        run: |
+          set -euo pipefail
+          python3 tests/terminal_permission_parity.py
+          python3 tests/terminal_optional_timeout.py
+      - name: Dashboard and allowed file operation, no pending queue
+        run: |
+          set -euo pipefail
+          node --check web/dashboard.js
+          python3 tests/smoke.py
+      - name: Owner OIDC and help cases
+        run: |
+          set -euo pipefail
+          python3 tests/oidc_login.py
+          python3 tests/identity_help.py
