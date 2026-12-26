@@ -1,0 +1,75 @@
+name: Office numeric search baseline (isolated)
+on:
+  push:
+    branches: [test/office-numeric-search-baseline-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact test-only ancestry and source blobs
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 3eed52fc9e439fff88a806cee50879757989adbc
+          test "$(git rev-parse HEAD^^)" = 08f443a5861dde1862fb129a72c4f39bb3636db3
+          test "$(git rev-parse '3eed52fc9e439fff88a806cee50879757989adbc^{tree}')" = ae7e4b15e04c894ab18e48c470dd654f598bba8d
+          test "$(git rev-parse '08f443a5861dde1862fb129a72c4f39bb3636db3^{tree}')" = 0d8464787b7292bc0d310068f1f5c9e9075df8a0
+          test "$(git diff --name-only HEAD^^ HEAD^)" = tests/upstream_office_numeric_search_baseline.mjs
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/office-numeric-search-baseline.yml
+          test "$(git rev-parse 'HEAD:tests/upstream_office_numeric_search_baseline.mjs')" = de09ecebda9517da009252e0dbd9870576cb0d6e
+          test "$(git rev-parse 'HEAD:src/office_search.rs')" = e1adf98d01b94bfa19600c6209dc4a536802ba8c
+          test "$(git rev-parse 'HEAD:examples/search_reference.rs')" = fd25d99c5b85c6bce106499826a083025c55ee80
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          git rev-parse HEAD^{tree} > evidence/tree.txt
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+      - name: Build frozen original
+        working-directory: frozen-upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:src/search-manager.ts')" = f37df7539d4853e66b76be73a463ef33bcba1d0d
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          git rev-parse HEAD > ../evidence/upstream-commit.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build unchanged native example and capture actual original-first responses
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 build --locked --release --example search_reference
+          sha256sum target/release/examples/search_reference > evidence/binary-sha256.txt
+          node --check tests/upstream_office_numeric_search_baseline.mjs
+          node tests/upstream_office_numeric_search_baseline.mjs "$PWD/frozen-upstream" "$PWD/target/release/examples/search_reference" "$PWD/evidence" | tee evidence/baseline.log
+          test -s evidence/numbers.xlsx
+          test -s evidence/differences.json
+          test -s evidence/native-wires.json
+          test -s evidence/original-wires.json
+          sha256sum evidence/*.json evidence/numbers.xlsx evidence/baseline.log > evidence/wires-sha256.txt
+          git diff --exit-code
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: office-numeric-search-baseline
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
