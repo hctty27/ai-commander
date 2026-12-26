@@ -4,8 +4,15 @@ if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows'){throw 'Use d
 $tag=[Guid]::NewGuid().ToString('N').Substring(0,12)
 $root="C:\aic-scmprobe-$tag"; $user="aics$tag"; $name="aic-scm-$tag"
 $reports=Join-Path $root 'reports'; $exe=Join-Path $root 'probe.exe'; $report=Join-Path $reports 'service.txt'
-$account=$null; $cred=$null; $passed=$false; $plain=$null; $secure=$null
+$account=$null; $cred=$null; $passed=$false; $addedServiceRight=$false; $plain=$null; $secure=$null
 function Check($condition,[string]$label){if(!$condition){throw "FAIL: $label"}; Write-Host "PASS: $label"}
+function Show-OwnedScmEvents {
+ try {
+   $xpath="*[System[Provider[@Name='Service Control Manager'] and (EventID=7038 or EventID=7041 or EventID=7000)] and EventData[Data[@Name='param1']='$name']]"
+   $events=Get-WinEvent -LogName System -FilterXPath $xpath -MaxEvents 10 -ErrorAction Stop
+   foreach($event in $events){Write-Host "Owned SCM event id=$($event.Id)"}
+ } catch {Write-Host ('Owned SCM event unavailable: '+$_.Exception.GetType().Name)}
+}
 function Show-OwnedService {
  $svc=Get-CimInstance Win32_Service -Filter "Name='$name'"
  if($null -ne $svc){Write-Host "Owned service state=$($svc.State), ExitCode=$($svc.ExitCode), ServiceSpecificExitCode=$($svc.ServiceSpecificExitCode), start mode=$($svc.StartMode)"}
@@ -65,6 +72,25 @@ try {
    Write-Host "Owned fixture checks: CIM exact image=$cimExact; registry exact image=$registryExact; CIM same SID=$cimIdentity; registry same SID=$registryIdentity; mode=$($registered.StartMode); registry start=$($reg.Start)"
    Write-Host "Owned expected image length=$($image.Length); CIM image length=$($registered.PathName.Length); registry image length=$($reg.ImagePath.Length)"
    Check ($cimExact -and $registryExact -and $cimIdentity -and $registryIdentity -and $registered.StartMode -eq 'Manual' -and $reg.Start -eq 3) 'SCM exact synthetic SID and instance image in CIM and registry'
+   Add-Type -Path (Join-Path $PSScriptRoot 'windows_scm_logon_rights.cs') -ErrorAction Stop
+   $sid=$account.SID.Value
+   $before=@([SyntheticLogonRights]::Rights($user,$sid))
+   Write-Host "Owned direct rights: service=$($before -contains 'SeServiceLogonRight'), service deny=$($before -contains 'SeDenyServiceLogonRight'), batch=$($before -contains 'SeBatchLogonRight'), batch deny=$($before -contains 'SeDenyBatchLogonRight'), count=$($before.Count)"
+   $interactive=[SyntheticLogonRights]::Logon($user,$sid,$secure,2)
+   $batch=[SyntheticLogonRights]::Logon($user,$sid,$secure,4)
+   $serviceLogin=[SyntheticLogonRights]::Logon($user,$sid,$secure,5)
+   Write-Host "Owned native logon status: interactive=$interactive batch=$batch service=$serviceLogin"
+   Check ($interactive -eq 0) 'synthetic credential accepted for local interactive logon (token only)'
+   if($serviceLogin -eq 1385 -and $before -notcontains 'SeServiceLogonRight' -and $before -notcontains 'SeDenyServiceLogonRight'){
+      # Exact documented missing service logon type; only temporary standard service logon right, never administrator group/privilege.
+      $addedServiceRight=$true
+      [SyntheticLogonRights]::ChangeServiceRight($user,$sid,$true)
+      $after=@([SyntheticLogonRights]::Rights($user,$sid))
+      Check (($after -contains 'SeServiceLogonRight') -and (($after | Where-Object {$_ -ne 'SeServiceLogonRight'} | Sort-Object) -join ',' -ceq (($before | Sort-Object) -join ','))) 'only synthetic service logon right added'
+      $serviceLogin=[SyntheticLogonRights]::Logon($user,$sid,$secure,5)
+      Write-Host "Owned service logon after single right: $serviceLogin"
+   }
+   Check ($serviceLogin -eq 0) 'synthetic service logon permitted without changing deny policy'
    Write-Host 'Owned SCM stage: before Start-Service'
    Start-Service -Name $name -ErrorAction Stop
    Write-Host 'Owned SCM stage: Start-Service returned'
@@ -76,6 +102,7 @@ try {
      $errorNode=$errorNode.InnerException
    }
    Show-OwnedService
+   Show-OwnedScmEvents
    # Fixture-only messages distinguish check failure from API failure; credentials never supplied as script command arguments.
    Write-Host ('Owned SCM error label: '+$_.FullyQualifiedErrorId)
    throw 'Owned SCM registration or start failed; no explicit rights modified'
@@ -108,6 +135,13 @@ try {
  }
  if($null -ne $account){
    $sid=$account.SID.Value
+   if($addedServiceRight){
+      $current=@([SyntheticLogonRights]::Rights($user,$sid))
+      if($current -contains 'SeServiceLogonRight'){[SyntheticLogonRights]::ChangeServiceRight($user,$sid,$false)}
+      $remaining=@([SyntheticLogonRights]::Rights($user,$sid))
+      Check ($remaining -notcontains 'SeServiceLogonRight') 'only granted synthetic right removed'
+      $addedServiceRight=$false
+   }
    Remove-LocalUser -SID $account.SID
    Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" | Remove-CimInstance
  }
