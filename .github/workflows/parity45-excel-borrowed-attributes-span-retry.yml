@@ -1,0 +1,256 @@
+name: Focused exact45 ordinary worksheet borrowed attribute view and same-host measurement
+on:
+  push:
+    branches: ['test/parity45-excel-borrowed-attributes-span-retry-once']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Verify exact stage45 source, candidate and test-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 9ab6c4ae6caf462553b51e3826f06a9c28ead5ec
+          test "$(git rev-parse HEAD^^)" = 56f1273a7950c5753dcd406b588b3debda6ee7f0
+          test "$(git show -s --format=%T HEAD^)" = ff5b586057f1c8827ed565defd0a44de4c3d25a5
+          test "$(git show -s --format=%T HEAD^^)" = 3f50a50b8f0474994bd39b228c65cf5b3174c28f
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity45-excel-borrowed-attributes-span-retry.yml
+          diff -u <(printf '%s\n' examples/excel_profile_driver.rs src/excel_edit.rs tests/excel_direct_diagnostic.py tests/excel_mcp_performance.py tests/excel_mcp_performance_upstream.mjs tests/excel_worksheet_span_index.py) <(git diff --name-only HEAD^^ HEAD^)
+          test "$(git rev-parse 'HEAD^^:src/excel_edit.rs')" = 8c3883b570f62d1ec925171a7d6c7e5d4755cee0
+          test "$(git rev-parse 'HEAD^^:src/excel_read.rs')" = 71f93a83235ef4600ffc587f51d699f078aa9740
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 56c358f5839e26d7df55c7d8c19ed8a4855a3478
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = 71f93a83235ef4600ffc587f51d699f078aa9740
+          test "$(git rev-parse 'HEAD:src/docx_edit.rs')" = c396ba64204dbf132c92971d073ea79e2fcddd5b
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:examples/excel_profile_driver.rs')" = 2d79cd1d24eb651605ceba8aa1b64adc76f24229
+          test "$(git rev-parse 'HEAD:tests/excel_worksheet_span_index.py')" = 5b8026509945c0b558d6f561961667aa1d09aea6
+          test "$(git rev-parse 'HEAD:tests/excel_mcp_performance.py')" = ceea9272859b95e4769faf7074e6486757d30331
+          test "$(git rev-parse 'HEAD:tests/excel_mcp_performance_upstream.mjs')" = 4cf57484c2a42397ff09e3aaca0b73456f9b49fd
+          test "$(git rev-parse 'HEAD:tests/excel_direct_diagnostic.py')" = 9dcdd7ca2fff1554649cc4c78dcf744d284690ab
+          test "$(git rev-parse 'HEAD:tests/excel_inline_extent_native.py')" = eb5ffb684742cd5766aee03aa4d81263f416b23e
+          test "$(git rev-parse 'HEAD:tests/excel_numeric_native.py')" = 660e8d0757e13c13046553082d38ad4ffcf4eb8b
+          test "$(git rev-parse 'HEAD:tests/excel_numeric_shrink_native.py')" = 44326f6d3204b9d5b85215f1d09ee964375797a3
+          test "$(git rev-parse 'HEAD:tests/excel_sheet_whitespace_native.py')" = 1fada9a6e62c9546af777660d466396a4bdba582
+          test "$(git rev-parse 'HEAD:tests/excel_iso_date_cell_native.py')" = 2b533c48990e53320e723ab497f706e5db348fa9
+          test "$(git rev-parse 'HEAD:tests/excel_surrogate_pair_escape_native.py')" = 33dd8b5f9a2b2a19187c02aa469c99ce49e86848
+          test "$(git rev-parse 'HEAD:tests/excel_metadata_reuse_native.py')" = 114d2188896f120574d41190a73f8d66ef77697f
+          test "$(git rev-parse 'HEAD:tests/performance_benchmark.py')" = 5c6f2cf0238f510febf4acad23f89614024e714d
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:Cargo.toml')" = ac65da0f45b0af5f4eb2aa29f20ec740391c59c6
+          test "$(git rev-parse 'HEAD:tests/excel_worksheet_span_index_native.py')" = 807fc9477fa87ced4718a127335cecb0e48a97ce
+          python3 -m py_compile tests/excel_surrogate_pair_escape_native.py tests/excel_metadata_reuse_native.py tests/performance_benchmark.py tests/excel_worksheet_span_index.py tests/excel_direct_diagnostic.py tests/excel_mcp_performance.py
+      - name: Retrieve exact stage45 verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-borrowed-attributes"
+          mkdir -p "$work"/{old-bin,new-bin,agent,server,upstream,evidence}
+          gh api repos/hctty27/ai-commander/actions/artifacts/17885908053 | jq -e '.id == 17885908053 and .name == "agent-linux-x86_64-musl-preview" and .workflow_run.id == 51882646269 and .workflow_run.head_sha == "56f1273a7950c5753dcd406b588b3debda6ee7f0" and .expired == false and .digest == "sha256:f00432068e10001f6a8190e4c52ac68d94979c8eee53416c1a3232e544fa6bf5"'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17885963008 | jq -e '.id == 17885963008 and .name == "server-linux-x86_64-musl-preview" and .workflow_run.id == 51882646269 and .workflow_run.head_sha == "56f1273a7950c5753dcd406b588b3debda6ee7f0" and .expired == false and .digest == "sha256:b2e1618493848662b93fd5e6ccbee1d1646afa8f84aec174d2b6d4c7733b792e"'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17885908053/zip > "$work/agent.zip"
+          gh api repos/hctty27/ai-commander/actions/artifacts/17885963008/zip > "$work/server.zip"
+          echo "f00432068e10001f6a8190e4c52ac68d94979c8eee53416c1a3232e544fa6bf5  $work/agent.zip" | sha256sum -c
+          echo "b2e1618493848662b93fd5e6ccbee1d1646afa8f84aec174d2b6d4c7733b792e  $work/server.zip" | sha256sum -c
+          unzip -p "$work/agent.zip" agent > "$work/agent/agent"
+          unzip -p "$work/agent.zip" SHA256SUMS > "$work/agent/SHA256SUMS"
+          unzip -p "$work/server.zip" server > "$work/server/server"
+          unzip -p "$work/server.zip" SERVER-SHA256SUMS > "$work/server/SERVER-SHA256SUMS"
+          grep -Ex '[0-9a-f]{64}  agent' "$work/agent/SHA256SUMS"
+          grep -Ex '[0-9a-f]{64}  server' "$work/server/SERVER-SHA256SUMS"
+          (cd "$work/agent" && sha256sum -c SHA256SUMS)
+          (cd "$work/server" && sha256sum -c SERVER-SHA256SUMS)
+          install -m 0755 "$work/agent/agent" "$work/old-bin/agent"
+          install -m 0755 "$work/server/server" "$work/old-bin/server"
+          sha256sum "$work/old-bin/"*
+          git -C "$work/upstream" init
+          git -C "$work/upstream" fetch --depth=1 https://github.com/wonderwhy-er/DesktopCommanderMCP.git f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          git -C "$work/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$work/upstream" rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+      - name: Compile original frozen source with exact lock and ExcelJS
+        shell: bash
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/excel-borrowed-attributes/upstream"
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git hash-object package.json)" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git hash-object src/utils/files/excel.ts)" = ac10ecc3ca19fd6a627824e97b0486d9639b160a
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+          git diff --exit-code -- package-lock.json
+          test "$(node --version)" = v22.12.0
+          test "$(node -p 'require("./node_modules/exceljs/package.json").version')" = 4.4.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/exceljs"].integrity')" = 'sha512-XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg=='
+          sha256sum package-lock.json dist/server.js dist/utils/files/excel.js
+      - name: Format and build candidate and exact45 direct driver in identical musl release mode
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-borrowed-attributes"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools iproute2 poppler-utils fonts-noto-cjk
+          rustc +1.91.1 --version
+          cargo +1.91.1 fmt --all
+          git diff --binary | tee "$work/evidence/formatter.patch"
+          test -z "$(git diff --name-only | grep -vE '^(src/excel_edit.rs|examples/excel_profile_driver.rs)$' || true)"
+          for file in src/excel_edit.rs src/excel_read.rs examples/excel_profile_driver.rs; do
+            printf '%s %s\n' "$(git hash-object "$file")" "$file"
+          done | tee "$work/evidence/formatted-blobs.txt"
+          cargo +1.91.1 fmt --all --check
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib ordinary_worksheet_tests -- --nocapture | tee "$work/evidence/span-unit-tests.txt"
+          grep -F 'test result: ok. 2 passed' "$work/evidence/span-unit-tests.txt"
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib layout_attr_tests -- --nocapture | tee "$work/evidence/attribute-unit-tests.txt"
+          test "$(grep -c '^PASS borrowed attribute shape ' "$work/evidence/attribute-unit-tests.txt")" = 43
+          grep -F 'test result: ok. 1 passed' "$work/evidence/attribute-unit-tests.txt"
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example excel_profile_driver
+          for exe in agent server examples/excel_profile_driver; do
+            file "target/x86_64-unknown-linux-musl/release/$exe"
+            readelf -l "target/x86_64-unknown-linux-musl/release/$exe" > "$work/$(basename "$exe").readelf"
+            ! grep -q INTERP "$work/$(basename "$exe").readelf"
+          done
+          install -m 0755 target/x86_64-unknown-linux-musl/release/agent "$work/new-bin/agent"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/server "$work/new-bin/server"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/examples/excel_profile_driver "$work/new-bin/driver"
+          git worktree add --detach "$work/exact45" 56f1273a7950c5753dcd406b588b3debda6ee7f0
+          cp examples/excel_profile_driver.rs "$work/exact45/examples/excel_profile_driver.rs"
+          cmp examples/excel_profile_driver.rs "$work/exact45/examples/excel_profile_driver.rs"
+          (
+            cd "$work/exact45"
+            test "$(git rev-parse HEAD)" = 56f1273a7950c5753dcd406b588b3debda6ee7f0
+            git diff --exit-code
+            CARGO_TARGET_DIR="$work/old-target" cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example excel_profile_driver
+            git diff --exit-code
+          )
+          readelf -l "$work/old-target/x86_64-unknown-linux-musl/release/examples/excel_profile_driver" > "$work/old-driver.readelf"
+          ! grep -q INTERP "$work/old-driver.readelf"
+          install -m 0755 "$work/old-target/x86_64-unknown-linux-musl/release/examples/excel_profile_driver" "$work/old-bin/driver"
+          sha256sum "$work/old-bin/"* "$work/new-bin/"* | tee "$work/evidence/executable-sha256s.txt"
+          git diff --binary > "$work/postbuild.patch"
+          cmp "$work/evidence/formatter.patch" "$work/postbuild.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+      - name: Exact old vs candidate and eligible original same-host nonroot measurement
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          work="$RUNNER_TEMP/excel-borrowed-attributes"
+          mkdir -p "$work/profile"
+          # Check the specific actual timing fixtures before measurement. This
+          # is a static shape witness, not runtime instrumentation/timing.
+          cat > "$work/ordinary-fixture-witness.py" <<'PY'
+          import hashlib,json,pathlib,sys,zipfile
+          from xml.parsers import expat
+          sys.path.insert(0,sys.argv.pop(1))
+          import excel_worksheet_span_index as bench
+          original_fixture=bench.fixture
+          def witness(raw):
+              assert len(raw)<=1024*1024 and not raw.startswith(b"\xef\xbb\xbf")
+              stack=[]
+              in_data=False
+              data_seen=0
+              counts={"row":0,"c":0,"v":0,"f":0}
+              attr_witness={"row_eligible":0,"c_eligible":0,"row_fallback":0,"c_fallback":0}
+              def begin(name,attrs):
+                  nonlocal in_data,data_seen
+                  depth=len(stack)
+                  if name=="sheetData":
+                      assert depth==1 and not in_data and not data_seen
+                      in_data=True
+                      data_seen+=1
+                  elif in_data:
+                      assert (depth,name) in ((2,"row"),(3,"c"),(4,"v"),(4,"f"))
+                      counts[name]+=1
+                      if name in ("row","c"):
+                          allowed={"r","spans","x14ac:dyDescent"} if name=="row" else {"r","t","s"}
+                          eligible=set(attrs)<=allowed and all(k.isascii() and v.isascii() and "&" not in v for k,v in attrs.items())
+                          if name=="c" and "t" in attrs:
+                              eligible=eligible and attrs["t"] in ("n","s","b","e","str","d","inlineStr")
+                          attr_witness[name+("_eligible" if eligible else "_fallback")]+=1
+                  stack.append(name)
+              def end(name):
+                  nonlocal in_data
+                  assert stack.pop()==name
+                  if name=="sheetData":
+                      in_data=False
+              def characters(text):
+                  if in_data and len(stack)<5:
+                      assert not text.strip()
+              def unusual(*args):
+                  assert not in_data,"complex sheetData content"
+              parser=expat.ParserCreate()
+              parser.StartElementHandler=begin
+              parser.EndElementHandler=end
+              parser.CharacterDataHandler=characters
+              parser.CommentHandler=unusual
+              parser.StartCdataSectionHandler=unusual
+              parser.ProcessingInstructionHandler=unusual
+              parser.Parse(raw,True)
+              assert data_seen==1 and not in_data and not stack
+              assert 0<sum(counts.values())<=20000
+              at=raw.index(b"<sheetData")
+              close=raw.index(b"</sheetData>",at)
+              assert b"&" not in raw[at:close], "fallback entity content"
+              return {"counts":counts,"attribute_shape_counts":attr_witness,"total_elements":sum(counts.values()),"xml_sha256":hashlib.sha256(raw).hexdigest(),"xml_bytes":len(raw)}
+          def audited_fixture(root,upstream,lab):
+              original_fixture(root,upstream,lab)
+              result={}
+              for file in sorted(root.iterdir()):
+                  with zipfile.ZipFile(file) as z:
+                      result[file.name]={n:witness(z.read(n)) for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")}
+                  assert result[file.name]
+              assert len(result)==10 and sum(len(v) for v in result.values())==40
+              print("ORDINARY_FIXTURE_SHAPE_WITNESS",json.dumps(result,sort_keys=True),flush=True)
+              out=pathlib.Path(sys.argv[sys.argv.index("--out")+1]).parent/"ordinary-fixture-shapes.json"
+              out.write_text(json.dumps({"scope":"static witness of exact measured fixture XML; not runtime probe; exclusions/complex fallbacks untimed","fixtures":result},indent=2))
+          bench.fixture=audited_fixture
+          bench.main()
+          PY
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3/profile" python3 "$3/ordinary-fixture-witness.py" "$4/tests" --old-bin "$3/old-bin" --new-bin "$3/new-bin" --old-driver "$3/old-bin/driver" --new-driver "$3/new-bin/driver" --upstream "$3/upstream" --out "$3/evidence/results.json"
+          ' _ "$(id -un)" "$PATH" "$work" "$PWD"
+      - name: All eight prior native Excel regressions and exact source recheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-borrowed-attributes"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            for suite in excel_inline_extent_native excel_numeric_native excel_numeric_shrink_native excel_sheet_whitespace_native excel_iso_date_cell_native excel_surrogate_pair_escape_native excel_metadata_reuse_native excel_worksheet_span_index_native; do
+              runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3/profile" AIC_BIN="$3/new-bin" python3 "$4/tests/$suite.py"
+            done
+          ' _ "$(id -un)" "$PATH" "$work" "$PWD"
+          git diff --binary > "$work/posttest.patch"
+          cmp "$work/evidence/formatter.patch" "$work/posttest.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parity45-excel-borrowed-attributes-evidence
+          path: ${{ runner.temp }}/excel-borrowed-attributes/evidence/
+          if-no-files-found: warn
+          retention-days: 1
