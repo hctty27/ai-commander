@@ -1,11 +1,79 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AI Commander</title><link rel="stylesheet" href="/assets/dashboard.css"><script defer src="/assets/dashboard.js"></script></head>
-<body><header class="header"><div class="brand"><div class="logo" aria-hidden="true">&gt;_</div><span>AI Commander</span><small>beta</small></div><div class="actions"><button id="signout" class="ghost" hidden>Sign out</button></div></header>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Commander</title>
+  <link rel="stylesheet" href="/assets/dashboard.css">
+  <script defer src="/assets/dashboard.js"></script>
+</head>
+<body>
+<header class="header">
+  <div class="header-inner">
+    <div class="brand"><div class="logo" aria-hidden="true">&gt;_</div><span>AI Commander</span><small data-i18n="Beta">Beta</small></div>
+    <div class="actions">
+      <div class="language" role="group" data-aria="Language" aria-label="Language">
+        <button type="button" id="lang-en" aria-pressed="true" lang="en">EN</button>
+        <button type="button" id="lang-zh" aria-pressed="false" lang="zh-CN">中文</button>
+      </div>
+      <button id="signout" class="ghost" hidden data-i18n="Sign out">Sign out</button>
+    </div>
+  </div>
+</header>
 <main>
-<section id="signin" class="signin card"><div class="logo large" aria-hidden="true">&gt;_</div><h1>AI Commander</h1><p>Connect to use AI Commander Remote MCP</p><div id="local-auth" hidden><div class="notice">Local development preview. Google and email OAuth are not enabled.</div><form id="signin-form"><label for="credential">Local test owner credential</label><input id="credential" type="password" autocomplete="off" required><button type="submit" class="primary">Continue</button></form><p class="subtle">The credential remains in this page’s memory and is not saved in the browser.</p></div><div id="oidc-auth" hidden><div class="notice">Sign in with the verified owner account. This is a local development preview.</div><a class="primary login-link" id="oidc-link" href="/signin/dashboard">Sign in</a></div></section>
-<section id="app" hidden><div class="intro"><div><h1>Your devices</h1><p>Connect your computers and use them with AI assistants.</p></div><button id="reload" class="ghost">Refresh</button></div>
-<div class="grid"><article class="card"><h2>Pair a device</h2><p>Start the device agent. Enter the code displayed on your computer.</p><code>agent &lt;relay-url&gt; &lt;test-directory&gt; &lt;device-name&gt; --state-dir &lt;private-dir&gt;</code><form id="pair-form"><label for="pair-code">Verification code</label><div class="inline"><input id="pair-code" autocomplete="off" required placeholder="Device code"><button class="primary" type="submit">Verify</button></div></form><div id="pair-confirm" class="confirm" hidden><strong>Check this device</strong><p id="pair-name"></p><div class="inline"><button id="pair-approve" class="primary">Authorize device</button><button id="pair-cancel" class="ghost">Cancel</button></div></div></article>
-<article class="card"><h2>Connect an AI assistant</h2><p>Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.</p><label for="endpoint">MCP server URL</label><div class="inline"><input id="endpoint" readonly><button id="copy-endpoint" class="ghost">Copy</button></div><p class="notice" id="endpoint-notice">This preview uses a loopback address. Public deployment is not enabled.</p></article></div>
-<article class="card devices"><div class="section-head"><h2>Registered devices</h2><span id="device-count" class="subtle"></span></div><div id="device-rows" class="rows"></div></article>
-<footer><a href="https://github.com/hctty27/ai-commander/blob/main/docs/help/pair-device.md">Help</a><span>·</span><a href="https://github.com/hctty27/ai-commander/blob/main/docs/upstream-parity.md">Compatibility status</a></footer></section>
-<div id="message" role="status" aria-live="polite" class="message"></div></main></body></html>
+  <section id="signin" class="signin card">
+    <div class="logo large" aria-hidden="true">&gt;_</div>
+    <div class="eyebrow">REMOTE MCP</div>
+    <h1>AI Commander</h1>
+    <p data-i18n="Connect to use AI Commander Remote MCP">Connect to use AI Commander Remote MCP</p>
+    <div id="local-auth" hidden>
+      <div class="notice" data-i18n="Local development preview. Google and email OAuth are not enabled.">Local development preview. Google and email OAuth are not enabled.</div>
+      <form id="signin-form">
+        <label for="credential" data-i18n="Local test owner credential">Local test owner credential</label>
+        <input id="credential" type="password" autocomplete="off" required>
+        <button type="submit" class="primary" data-i18n="Continue">Continue</button>
+      </form>
+      <p class="subtle" data-i18n="The credential remains in this page’s memory and is not saved in the browser.">The credential remains in this page’s memory and is not saved in the browser.</p>
+    </div>
+    <div id="oidc-auth" hidden>
+      <div class="notice" data-i18n="Sign in with the verified owner account. This is a local development preview.">Sign in with the verified owner account. This is a local development preview.</div>
+      <a class="primary login-link" id="oidc-link" href="/signin/dashboard" data-i18n="Sign in">Sign in</a>
+    </div>
+  </section>
+  <section id="app" hidden>
+    <div class="intro">
+      <div><div class="eyebrow" data-i18n="Workspace">Workspace</div><h1 data-i18n="Your devices">Your devices</h1><p data-i18n="Connect your computers and use them with AI assistants.">Connect your computers and use them with AI assistants.</p></div>
+      <button id="reload" class="ghost" type="button"><span aria-hidden="true">↻</span> <span data-i18n="Refresh">Refresh</span></button>
+    </div>
+    <article class="card devices">
+      <div class="section-head"><div><h2 data-i18n="Registered devices">Registered devices</h2><p class="section-caption" data-i18n="Manage the computers linked to your account.">Manage the computers linked to your account.</p></div><span id="device-count" class="count"></span></div>
+      <div id="device-rows" class="rows"></div>
+    </article>
+    <div class="grid">
+      <article class="card">
+        <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4m-3-13 3 3-3 3m4 0h3"/></svg></div>
+        <h2 data-i18n="Pair a device">Pair a device</h2><p data-i18n="Start the device agent. Enter the code displayed on your computer.">Start the device agent. Enter the code displayed on your computer.</p>
+        <code>agent &lt;relay-url&gt; &lt;test-directory&gt; &lt;device-name&gt; --state-dir &lt;private-dir&gt;</code>
+        <form id="pair-form">
+          <label for="pair-code" data-i18n="Verification code">Verification code</label>
+          <div class="inline"><input id="pair-code" autocomplete="off" required placeholder="Device code" data-placeholder="Device code"><button class="primary" type="submit" data-i18n="Verify">Verify</button></div>
+        </form>
+        <div id="pair-confirm" class="confirm" hidden>
+          <strong data-i18n="Check this device">Check this device</strong><p id="pair-name"></p>
+          <div class="inline"><button id="pair-approve" class="primary" data-i18n="Authorize device">Authorize device</button><button id="pair-cancel" class="ghost" data-i18n="Cancel">Cancel</button></div>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8H7a5 5 0 0 0 0 10h3m4-12h3a5 5 0 1 1 0 10h-3M8 12h8"/></svg></div>
+        <h2 data-i18n="Connect an AI assistant">Connect an AI assistant</h2><p data-i18n="Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.">Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.</p>
+        <label for="endpoint" data-i18n="MCP server URL">MCP server URL</label>
+        <div class="inline"><input id="endpoint" readonly><button id="copy-endpoint" class="ghost" data-i18n="Copy">Copy</button></div>
+        <p class="notice" id="endpoint-notice" data-i18n="This preview uses a loopback address. Public deployment is not enabled.">This preview uses a loopback address. Public deployment is not enabled.</p>
+      </article>
+    </div>
+    <footer><a href="https://github.com/hctty27/ai-commander/blob/main/docs/help/pair-device.md" data-i18n="Help">Help</a><span aria-hidden="true">·</span><a href="https://github.com/hctty27/ai-commander/blob/main/docs/upstream-parity.md" data-i18n="Compatibility status">Compatibility status</a></footer>
+  </section>
+  <div id="message" role="status" aria-live="polite" class="message"></div>
+</main>
+</body>
+</html>
