@@ -1,0 +1,54 @@
+name: Windows actual paired boot task lifecycle (isolated)
+on:
+  push:
+    branches: [test/windows-boot-agent-lifecycle-once]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact detached scope
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD^) -ne '8b31ff680703d79105123cb4eecacd98511564a1') { throw 'bad test parent' }
+          if ((git rev-parse HEAD^^) -ne 'ca461fe88199309d1d715dd395ec192aa2b403ee') { throw 'bad product parent' }
+          if ((git rev-parse HEAD^^^) -ne '566a48711ba1dafaf96f8519cde57acaa663d079') { throw 'bad integrated base' }
+          if ((git rev-parse 'HEAD^^^^{tree}') -ne '2f440a30c5e00d57b46b6156daf2fe0b84ff38be') { throw 'bad base tree' }
+          if ((git rev-parse 'HEAD^^^{tree}') -ne 'ec7116030ba12917171b50e321f1edb8e495f2af') { throw 'bad product tree' }
+          if ((git rev-parse 'HEAD^^{tree}') -ne 'e08d068fff2d9502ba4135131a68121dc558099d') { throw 'bad test tree' }
+          if ((git diff --name-only HEAD^^^ HEAD^^ | Sort-Object) -join ',' -ne 'scripts/windows-boot-task.ps1,src/bin/agent/install_windows.rs') { throw 'bad product scope' }
+          if ((git diff --name-only HEAD^^ HEAD^ | Sort-Object) -join ',' -ne 'tests/windows_boot_installed_remote.ps1,tests/windows_boot_mock_wire.py,tests/windows_boot_task_test_rights.cs') { throw 'bad test scope' }
+          if ((git diff --name-only HEAD^ HEAD) -ne '.github/workflows/windows-boot-agent-lifecycle.yml') { throw 'bad overlay scope' }
+          foreach($path in @('scripts/windows-boot-task.ps1','tests/windows_boot_installed_remote.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $path),[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --bin agent
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Actual paired agent in native registered task; no reboot
+        shell: powershell
+        run: |
+          & .\tests\windows_boot_installed_remote.ps1 -Agent .\target\debug\agent.exe
+          git diff --exit-code
+          if($LASTEXITCODE -ne 0){throw 'tracked file changed'}
