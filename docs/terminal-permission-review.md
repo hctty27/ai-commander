@@ -1,15 +1,15 @@
 # One-time remote terminal review
 
-AI Commander uses the original **remote** owner-review workflow: show the
-exact device and command, wait for the owner's decision in the dashboard,
-and execute the approved call once rather than rerunning it from a chat.
+**Current relay behavior:** the duplicate dashboard Pending reviews panel is removed. Ordinary ChatGPT confirmation remains the client's own mechanism, but is not a trusted device-local authorization signal. The compatibility tool review_device_call validates the original request, returns an explicit review_unavailable error, and does not create a pending review, return a review_id, or execute the call. The old protected review endpoints retain their existing owner authentication, expiry, one-use and generation rules for legacy in-memory reviews; requests are not persisted across restart. Existing review-only terminal entries stay denied until an actual trusted one-time review mechanism is available. No local permission is changed, and the ordinary direct preauthorized process and file call paths are unchanged.
+
+The previous development relay had an authenticated dashboard review workflow. Its historical proof below describes that prior implementation, not the current relay or a claim of parity with the closed-source hosted service. A future in-chat review integration needs a trusted owner authorization channel tied to the exact immutable call and must recheck local device policy.
 
 The frozen original implementation distinguishes ordinary process execution
 from `startRemoteReviewedProcess`: the remote service marks a call
 `review_once` only after the user presses Run once, and the device then
 rechecks its command policy. See
 [DesktopCommanderMCP v0.3.9 improved-process-tools.ts, lines 160–209](https://github.com/wonderwhy-er/DesktopCommanderMCP/blob/f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4/src/tools/improved-process-tools.ts#L160-L209).
-The original's hosted relay is not open source; this is the equivalent
+The original's hosted relay is not open source; the previous dashboard was a substitute
 workflow on our independent relay, not a claim of identical hosted policy
 or access to arbitrary commands.
 
@@ -31,6 +31,8 @@ allowed commands are unchanged. The two lists are disjoint. The new option
 is absent by default; installed version-1 configurations without
 `review_commands` retain their original behavior, and verified upgrade
 preserves the exact stored local policy.
+
+Previously (before dashboard review removal):
 
 1. Invoke the exact review-only `start_process` command. It returns an approval
    requirement and has no side effect.
@@ -59,7 +61,7 @@ sandbox for shell commands. Select commands and the operating-system account
 accordingly; do not authorize broader command text merely to recover a
 blocked workflow.
 
-Integration fixture: `python3 tests/terminal_permission_parity.py` against
+Historical integration fixture (before dashboard review removal): `python3 tests/terminal_permission_parity.py` against
 local debug binaries. It exercises the real MCP requests, dashboard review
 endpoint, installed device execution, one-time result journal, cancellation,
 existing command gates, credential separation, reconnect and verified upgrade,

@@ -1,5 +1,6 @@
 """Synthetic OIDC provider with real RSA signatures; Rust RP + issuer + relay."""
 from mcp_result import completed
+import uuid
 import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from tls_fixture import ca,leaf
 
@@ -229,10 +230,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         st,b,h=completed((st,b,h),lambda cid:call('get_tool_result',{'call_id':cid},id=4))
         check('single-origin OAuth token reads actual paired device file',st==200 and b['result']['content'][0]['text']=='[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\nsingle origin fixture')
         st,b,h=call('review_device_call',{'tool_name':'write_file','arguments':{'deviceId':d['id'],'path':'reviewed.txt','content':'approved once'},'client_error':'blocked in fixture','summary':'write test fixture'})
-        review=b['result']['structuredContent']['review_id']
-        check('dashboard sees pending review from authenticated MCP call',any(x['review_id']==review for x in req(issuer+'/review/pending',headers=cookie_headers)[1]))
-        check('MCP token cannot approve its own review',req(issuer+'/review/decision',obj={'review_id':review,'run':True},headers={'Authorization':'Bearer '+access})[0]==401 and not (root/'reviewed.txt').exists())
-        check('verified dashboard approves exact review via CSRF',req(issuer+'/review/decision',obj={'review_id':review,'run':True},headers=admin_headers)[0]==200 and (root/'reviewed.txt').read_text()=='approved once')
+        review=b['result']
+        check('authenticated MCP review cannot create pending request or execute',review.get('isError') is True and review['structuredContent']['status']=='review_unavailable' and 'review_id' not in review['structuredContent'] and req(issuer+'/review/pending',headers=cookie_headers)[1]==[] and not (root/'reviewed.txt').exists())
+        missing=str(uuid.uuid4())
+        check('MCP token still cannot approve legacy review',req(issuer+'/review/decision',obj={'review_id':missing,'run':True},headers={'Authorization':'Bearer '+access})[0]==401)
+        check('legacy owner decision still requires CSRF',req(issuer+'/review/decision',obj={'review_id':missing,'run':True},headers=cookie_headers)[0]==401)
+        check('verified owner cannot approve nonexistent review',req(issuer+'/review/decision',obj={'review_id':missing,'run':True},headers=admin_headers)[0]==404 and not (root/'reviewed.txt').exists())
         check('dashboard revoke requires CSRF',req(issuer+'/device/revoke',obj={'device_id':d['id']},headers=cookie_headers)[0]==401)
         check('verified dashboard can revoke paired device',req(issuer+'/device/revoke',obj={'device_id':d['id']},headers=admin_headers)[0]==200)
         st,b,h=req(issuer+'/signin/logout',form={'csrf':csrf,'consent_id':''},headers={**cookie_headers,'Origin':issuer})

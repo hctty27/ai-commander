@@ -37,3 +37,5 @@ waits, unapproved and review-only rejection, missing client_error rejection,
 exact review arguments with timeout omitted, approved call once, and
 ordinary repeat refusal. The pinned original local handler can separately
 be checked with `node tests/upstream_terminal_optional_timeout.mjs /path/to/compiled/upstream`.
+
+The statements above describe the historical timeout compatibility milestone. The current relay removes dashboard review creation; review-only commands remain denied, and the updated fixture checks explicit review_unavailable rather than dashboard approval. Timeout defaults, ordinary command behavior and local authorization remain unchanged.

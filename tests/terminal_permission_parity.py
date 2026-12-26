@@ -12,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 BIN = pathlib.Path(__file__).resolve().parents[1] / "target/debug"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -131,8 +132,7 @@ def prepare(args, error):
         "tool_name": "start_process", "arguments": args,
         "client_error": error, "summary": "Run exact synthetic approved command",
     })
-    assert not r.get("isError") and r["structuredContent"]["status"] == "awaiting_user", r
-    return r["structuredContent"]["review_id"]
+    return r
 
 
 with tempfile.TemporaryDirectory(prefix="aic-terminal-review-") as td:
@@ -200,43 +200,24 @@ with tempfile.TemporaryDirectory(prefix="aic-terminal-review-") as td:
         })
         check("MCP config cannot alter terminal review policy", denied_setting.get("isError"))
 
-        rid = prepare(args, denied["content"][0]["text"])
-        pending = next(r for r in req("/review/pending")[1] if r["review_id"] == rid)
-        expected_args = {k: v for k, v in args.items() if k != "deviceId"}
-        check("review displays exact terminal args and device without execution",
-              pending["arguments"] == expected_args and pending["device_id"] == device
-              and not counter.exists()
-              and call("get_tool_result", {"call_id":rid}).get("isError"))
-        decision = {"review_id": rid, "run": True}
+        review = prepare(args, denied["content"][0]["text"])
+        check("review-only call unavailable without pending request or execution",
+              review.get("isError") is True and review["structuredContent"]["status"]=="review_unavailable"
+              and "review_id" not in review["structuredContent"] and req("/review/pending")[1]==[]
+              and not counter.exists())
+        decision = {"review_id": str(uuid.uuid4()), "run": True}
         device_token = json.loads((prefix / "state/credential.json").read_text())["device_token"]
-        check("unauthenticated and device credentials cannot approve owner review",
+        check("unauthenticated and device credentials cannot approve legacy review",
               req("/review/decision", decision, auth=None)[0] == 401
               and req("/review/decision", decision, auth=device_token)[0] == 401
               and not counter.exists())
-        st, _, _ = req("/review/decision", {
-            **decision, "arguments": {**args, "command": outside_policy}
-        })
-        check("owner decision dispatches stored exact arguments", st == 200)
-        completed = poll(lambda: result_for(rid))
-        check("approved review executes once and reports outcome via exact review call ID",
-              not completed.get("isError") and "review proof" in completed["content"][0]["text"]
-              and counter.read_text() == "one\n" and not not_allowed.exists())
-        check("replay rejected; no lasting command approval",
-              req("/review/decision", decision)[0] == 404
-              and call("start_process", args).get("isError")
-              and counter.read_text() == "one\n")
-
-        cancel_id = prepare(args, "Command requires approval")
-        check("cancel consumes review without dispatching",
-              req("/review/decision", {"review_id": cancel_id, "run": False})[0] == 200
-              and req("/review/decision", {"review_id": cancel_id, "run": True})[0] == 404
-              and counter.read_text() == "one\n")
-        bad_id = prepare({**args, "command": outside_policy}, "Command blocked")
-        assert req("/review/decision", {"review_id":bad_id,"run":True})[0] == 200
-        check("approval does not bypass absent device-local authorization",
-              poll(lambda: result_for(bad_id)).get("isError") and not not_allowed.exists())
-
-        stale_id = prepare(args, "Command requires approval")
+        check("owner cannot approve nonexistent review or inject different arguments",
+              req("/review/decision", {**decision, "arguments": {**args, "command": outside_policy}})[0] == 404
+              and not counter.exists() and not not_allowed.exists())
+        bad=prepare({**args,"command":outside_policy}, "Command blocked")
+        check("unavailable review does not bypass absent device-local authorization",
+              bad.get("isError") is True and bad["structuredContent"]["status"]=="review_unavailable"
+              and req("/review/pending")[1]==[] and not not_allowed.exists())
         agent.terminate()
         agent.wait(timeout=15)
         poll(lambda: not target_online(device))
@@ -253,17 +234,12 @@ with tempfile.TemporaryDirectory(prefix="aic-terminal-review-") as td:
               r.returncode == 0 and json.loads(launch.read_text()) == {**cfg, "sha256": new_digest})
         agent, out = start(installed, ["remote"], "Device ready")
         poll(lambda: target_online(device))
-        check("reconnect cannot approve stale terminal review",
-              all(r["review_id"] != stale_id for r in req("/review/pending")[1])
-              and req("/review/decision", {"review_id": stale_id, "run": True})[0] == 409
-              and counter.read_text() == "one\n")
         check("upgraded device still requires review for each launch",
               "Pairing code:" not in out and call("start_process", args)["structuredContent"]["review_required"])
-        new_id = prepare(args, "Command requires approval")
-        assert req("/review/decision", {"review_id":new_id,"run":True})[0] == 200
-        check("fresh separate approval works after reconnect and upgrade",
-              "review proof" in poll(lambda: result_for(new_id))["content"][0]["text"]
-              and counter.read_text() == "one\none\n")
+        review=prepare(args, "Command requires approval")
+        check("reconnected and upgraded device cannot create a stranded request",
+              review.get("isError") is True and review["structuredContent"]["status"]=="review_unavailable"
+              and req("/review/pending")[1]==[] and not counter.exists() and not not_allowed.exists())
     finally:
         for proc in reversed(procs):
             if proc.poll() is None:

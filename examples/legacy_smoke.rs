@@ -704,34 +704,26 @@ async fn main() -> Result<()> {
             }),
         )
         .await?;
-    let review_id = review["structuredContent"]["review_id"]
-        .as_str()
-        .context("legacy review ID")?;
-    let decision = json!({"review_id":review_id,"run":true});
+    // The duplicate dashboard workflow is unavailable; native direct
+    // commands and review-only policy checks are still exercised on Linux 3.10.
     check(
-        "legacy owner decision accepted",
-        h.request("/review/decision", Some(decision.clone()), true, false)
-            .await?
-            .0
-            == 200,
+        "legacy review unavailable without pending ID",
+        review["isError"] == true
+            && review["structuredContent"]["status"] == "review_unavailable"
+            && review["structuredContent"].get("review_id").is_none(),
     )?;
-    let approved = h
-        .call("get_tool_result", json!({"call_id":review_id}))
-        .await?;
+    let decision = json!({"review_id":"00000000-0000-0000-0000-000000000000","run":true});
     check(
-        "legacy reviewed command runs once and exact output is retrievable",
-        approved["content"][0]["text"]
-            .as_str()
-            .is_some_and(|s| s.contains("Initial output:\nlegacy reviewed command")),
-    )?;
-    check(
-        "legacy review replay rejected and command remains review-only",
+        "legacy owner cannot approve nonexistent review",
         h.request("/review/decision", Some(decision), true, false)
             .await?
             .0
-            == 404
-            && h.call("start_process", reviewed_args).await?["structuredContent"]["review_required"]
-                == true,
+            == 404,
+    )?;
+    check(
+        "legacy review-only command remains denied",
+        h.call("start_process", reviewed_args).await?["structuredContent"]["review_required"]
+            == true,
     )?;
     let r = h
         .call(
