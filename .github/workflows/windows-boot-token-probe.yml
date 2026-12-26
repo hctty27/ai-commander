@@ -1,0 +1,35 @@
+name: Disposable Windows boot token diagnostic
+on:
+  push:
+    branches: [test/windows-boot-token-probe-once]
+permissions:
+  contents: read
+jobs:
+  token:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify detached exact53 diagnostic scope
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD^) -ne 'ffabe81b03cd76b3a2320b531184b4260a54978c') { throw 'unexpected diagnostic parent' }
+          if ((git rev-parse HEAD^^) -ne 'd9287e3b5cb2070178bd807a6ca1d292de24ad5d') { throw 'unexpected exact53 baseline' }
+          if ((git rev-parse 'HEAD^^^{tree}') -ne 'd220324201ce4c8878758e18c679fe2c476f2341') { throw 'unexpected baseline tree' }
+          if ((git rev-parse 'HEAD^^{tree}') -ne 'a6dbc3e5eacfb1499539941607eca67b47e2544c') { throw 'unexpected diagnostic tree' }
+          if ((git rev-parse 'HEAD^:tests/windows_boot_token_probe.cs') -ne 'f0b7144e90829b12fb76f651dd8d6a1a00c88e0a') { throw 'unexpected probe source' }
+          if ((git rev-parse 'HEAD^:tests/windows_boot_token_probe.ps1') -ne '7fb80e31b6eb7905e354136cc7a3b03c1bda4980') { throw 'unexpected driver source' }
+          if ((git diff --name-only HEAD^^ HEAD^ | Sort-Object) -join ',' -ne 'tests/windows_boot_token_probe.cs,tests/windows_boot_token_probe.ps1') { throw 'unexpected diagnostic scope' }
+          if ((git diff --name-only HEAD^ HEAD) -ne '.github/workflows/windows-boot-token-probe.yml') { throw 'unexpected overlay scope' }
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'tests/windows_boot_token_probe.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+          if($errors.Count){throw ($errors | Out-String)}
+      - name: Native registered boot task manual Session0 identity test (not reboot)
+        shell: powershell
+        run: |
+          & .\tests\windows_boot_token_probe.ps1
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { throw 'tracked fixture changed' }
