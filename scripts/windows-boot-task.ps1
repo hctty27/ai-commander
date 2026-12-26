@@ -21,15 +21,35 @@ $account=Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid))
 if(!$account.Enabled -or $sid -in @('S-1-5-18','S-1-5-19','S-1-5-20')){throw 'Dedicated enabled local standard account required'}
 if(Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object {$_.SID.Value -eq $sid}){throw 'Administrator account prohibited'}
 $prefix=Node '/t:Task/t:Actions/t:Exec/t:WorkingDirectory'
-if(![IO.Path]::IsPathRooted($prefix) -or $prefix -notmatch '^[A-Za-z]:\\' -or $prefix -match '[%"\x00-\x1f]' -or $prefix.EndsWith('\')){throw 'Fixed local absolute prefix required'}
-$resolved=(Resolve-Path -LiteralPath $prefix).Path
-if($resolved -cne $prefix){throw 'Use exact canonical paired prefix'}
-$exe=Join-Path $prefix 'agent.exe'
-if((Get-Item -LiteralPath $prefix).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse prefix prohibited'}
-if((Get-Item -LiteralPath $exe).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse executable prohibited'}
+# WindowsInstallPrefix emits canonical extended-length DOS paths; the native
+# task retains that exact action. Only project a strict \\?\X:\ form to DOS
+# for PowerShell's local filesystem inspection. Never permit UNC/device paths.
+$extended=$prefix.StartsWith('\\?\',[StringComparison]::Ordinal)
+$localPrefix=if($extended){$prefix.Substring(4)}else{$prefix}
+$driveShape=$localPrefix -match '^[A-Za-z]:\\[^\\]'
+$unsafeChars=$localPrefix -match '[%"\x00-\x1f]'
+$trailingSlash=$localPrefix.EndsWith('\')
+if(!$driveShape -or $unsafeChars -or $trailingSlash){throw "Fixed local absolute prefix required (extended=$extended driveShape=$driveShape unsafeChars=$unsafeChars trailingSlash=$trailingSlash)"}
+$parts=$localPrefix.Substring(3).Split('\')
+foreach($part in $parts){
+ if([string]::IsNullOrEmpty($part) -or $part -in @('.','..') -or $part -match '[:*?<>|/]' -or $part.EndsWith('.') -or $part.EndsWith(' ')){throw 'Unsafe local prefix component'}
+}
+$drive=[IO.DriveInfo]::new($localPrefix.Substring(0,3))
+if($drive.DriveType -ne [IO.DriveType]::Fixed -or $drive.DriveFormat -ne 'NTFS'){throw 'Fixed local NTFS prefix required'}
+$resolved=(Resolve-Path -LiteralPath $localPrefix).Path
+if($resolved -cne $localPrefix){throw 'Use exact canonical paired prefix'}
+$exe=$prefix+'\agent.exe'
+$localExe=Join-Path $localPrefix 'agent.exe'
+# No path component may be a junction, symlink or other reparse point.
+$current=$localPrefix.Substring(0,3)
+foreach($part in $parts){
+ $current=Join-Path $current $part
+ if((Get-Item -LiteralPath $current).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse prefix component prohibited'}
+}
+if((Get-Item -LiteralPath $localExe).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse executable prohibited'}
 $expectedArgs='remote --resume-only --prefix "'+$prefix+'"'
 if((Node '/t:Task/t:Actions/t:Exec/t:Command') -cne $exe -or (Node '/t:Task/t:Actions/t:Exec/t:Arguments') -cne $expectedArgs -or (Node '/t:Task/t:Principals/t:Principal/t:LogonType') -cne 'Password' -or (Node '/t:Task/t:Principals/t:Principal/t:RunLevel') -cne 'LeastPrivilege' -or (Node '/t:Task/t:Triggers/t:BootTrigger/t:Enabled') -cne 'true'){throw 'Not an exact paired boot definition'}
-if((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $Sha256){throw 'Installed executable checksum mismatch'}
+if((Get-FileHash -LiteralPath $localExe -Algorithm SHA256).Hash -ine $Sha256){throw 'Installed executable checksum mismatch'}
 # Never execute supplied XML or the supplied binary as administrator.
 $principal="$env:COMPUTERNAME\$($account.Name)"
 $sha=[Security.Cryptography.SHA256]::Create();try{$id=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid+'|'+$prefix))).Replace('-','').Substring(0,24)}finally{$sha.Dispose()}

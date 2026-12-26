@@ -280,10 +280,16 @@ try {
     Require-Private $history 0x13019f
     $r=Invoke-Agent $binary @('service','--boot','--prefix',$prefix)
     Check ($r.Code -eq 0) 'paired stopped owner emits boot definition'
+    [xml]$bootXml=$r.Text
+    $bootNs=[Xml.XmlNamespaceManager]::new($bootXml.NameTable);$bootNs.AddNamespace('t','http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $bootWorking=$bootXml.SelectSingleNode('//t:WorkingDirectory',$bootNs).InnerText
+    $bootCommand=$bootXml.SelectSingleNode('//t:Command',$bootNs).InnerText
+    $bootArgs=$bootXml.SelectSingleNode('//t:Arguments',$bootNs).InnerText
+    Check ($bootWorking -ceq ('\\?\'+$prefix) -and $bootCommand -ceq ('\\?\'+$binary) -and $bootArgs -ceq ('remote --resume-only --prefix "'+$bootWorking+'"')) 'exact extended DOS boot action from product'
     [IO.File]::WriteAllText((Join-Path $base 'boot.xml'),$r.Text,[Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText((Join-Path $base 'boot.ready'),'ready')
     $bootDeadline=[DateTime]::UtcNow.AddSeconds(65)
-    while(!(Test-Path -LiteralPath (Join-Path $base 'boot.done')) -and [DateTime]::UtcNow -lt $bootDeadline){Start-Sleep -Milliseconds 200}
+    while(!(Test-Path -LiteralPath (Join-Path $base 'boot.done')) -and !(Test-Path -LiteralPath (Join-Path $base 'boot.failed')) -and [DateTime]::UtcNow -lt $bootDeadline){Start-Sleep -Milliseconds 200}
     Check (Test-Path -LiteralPath (Join-Path $base 'boot.done')) 'parent verified actual boot task demand-start and removal'
     Check (Test-Path -LiteralPath $credential) 'resume-only task retained pairing credential'
     $r = Invoke-Agent $binary @('remote','--logout','--prefix',$prefix)
@@ -338,7 +344,7 @@ exit 0
            Assert ($batch -eq 0) 'native batch logon permitted for synthetic account'
            $def=Join-Path $fixture 'boot.xml'
            $prefix=Join-Path $fixture 'Installed & space'
-           $sha=[Security.Cryptography.SHA256]::Create();try{$id=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid+'|'+$prefix))).Replace('-','').Substring(0,24)}finally{$sha.Dispose()}
+           $sha=[Security.Cryptography.SHA256]::Create();try{$id=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid+'|'+'\\?\'+$prefix))).Replace('-','').Substring(0,24)}finally{$sha.Dispose()}
            $taskName="AI-Commander-Boot-$id"
            $bootSvc=New-Object -ComObject Schedule.Service;$bootSvc.Connect();$bootFolder=$bootSvc.GetFolder('\')
            $registration=(Resolve-Path 'scripts/windows-boot-task.ps1').Path
@@ -377,6 +383,7 @@ exit 0
     if (Test-Path -LiteralPath $outPath) { Get-Content -LiteralPath $outPath | Select-Object -Last 20 }
 } finally {
     if($bootTask){try{$bootTask.Stop(0);$bootFolder.DeleteTask($taskName,0)}catch{$cleanupFailures.Add('owned boot task cleanup failed')}}
+    if(!$bootDone -and (Test-Path -LiteralPath $fixture)){[IO.File]::WriteAllText((Join-Path $fixture 'boot.failed'),'failed')}
     if ($mock -and -not $mock.HasExited) {
         Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
         if (-not $mock.WaitForExit(10000)) { $cleanupFailures.Add('mock process did not exit') }
