@@ -348,8 +348,31 @@ exit 0
            $taskName="AI-Commander-Boot-$id"
            $bootSvc=New-Object -ComObject Schedule.Service;$bootSvc.Connect();$bootFolder=$bootSvc.GetFolder('\')
            $registration=(Resolve-Path 'scripts/windows-boot-task.ps1').Path
+           # Read-only exact synthetic-path probes; do not open private state or change ACL.
+           foreach($probe in @('definition','prefix','image','image-hash','scheduler-open')){
+              try {
+                  switch($probe){
+                    'definition' { $null=Get-Item -LiteralPath $def; $null=Get-Content -LiteralPath $def -Raw }
+                    'prefix' { $null=Resolve-Path -LiteralPath $prefix; $null=Get-Item -LiteralPath $prefix }
+                    'image' { $null=Get-Item -LiteralPath (Join-Path $prefix 'agent.exe') }
+                    'image-hash' { $nativeHash=Get-FileHash -LiteralPath (Join-Path $prefix 'agent.exe') -Algorithm SHA256; Write-Host ('Owned hash matches pinned fixture='+($nativeHash.Hash -ieq $expected)) }
+                    'scheduler-open' { $readOnlyScheduler=New-Object -ComObject Schedule.Service; $readOnlyScheduler.Connect(); $null=$readOnlyScheduler.GetFolder('\') }
+                  }
+                  Write-Host "Owned diagnostic $probe succeeded"
+              } catch {
+                  $ex=$_.Exception; while($ex){Write-Host ('Owned diagnostic '+$probe+' type='+$ex.GetType().FullName+' HRESULT=0x'+$ex.HResult.ToString('X8'));$ex=$ex.InnerException}
+              }
+           }
            # Mock only interactive prompts, using this disposable account secure password in memory.
-           & { function Read-Host { param([string]$Prompt,[switch]$AsSecureString) if($AsSecureString){return $cred.Password.Copy()};return 'YES' }; & $registration -Definition $def -Sha256 $expected }
+           try {
+               & { function Read-Host { param([string]$Prompt,[switch]$AsSecureString) if($AsSecureString){return $cred.Password.Copy()};return 'YES' }; & $registration -Definition $def -Sha256 $expected }
+           } catch {
+               $sourceName=[IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
+               Write-Host "Owned registration failure source=$sourceName line=$($_.InvocationInfo.ScriptLineNumber) errorId=$($_.FullyQualifiedErrorId)"
+               # No PositionMessage, bound parameters, exception details or credentials printed.
+               $ex=$_.Exception; while($ex){Write-Host ('Owned registration exception='+$ex.GetType().FullName+' HRESULT=0x'+$ex.HResult.ToString('X8'));$ex=$ex.InnerException}
+               throw
+           }
            $bootTask=$bootFolder.GetTask($taskName)
            Assert ($bootTask.Definition.Triggers.Item(1).Type -eq 8 -and $bootTask.Definition.Principal.RunLevel -eq 0) 'product registered BootTrigger LeastPrivilege'
            $run=Native "$env:SystemRoot\System32\schtasks.exe" @('/Run','/TN',"\$taskName")
