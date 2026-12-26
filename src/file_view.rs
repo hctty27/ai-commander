@@ -319,6 +319,35 @@ fn tail_window(scan: &str, requested: usize) -> (&str, usize) {
     (scan, count)
 }
 
+// Only ASCII CR/LF determine line boundaries. Lossy decoding cannot introduce
+// either character, and UTF-16LE discards the same initial BOM and odd tail.
+// The last unit never starts another line: a terminal break ends the last line.
+fn raw_line_count(bytes: &[u8], enc: Encoding) -> usize {
+    match enc {
+        Encoding::Utf8 => {
+            if bytes.is_empty() {
+                return 0;
+            }
+            1 + bytes
+                .windows(2)
+                .filter(|w| w[0] == b'\n' || (w[0] == b'\r' && w[1] != b'\n'))
+                .count()
+        }
+        Encoding::Utf16Le => {
+            let b = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+            let mut it = b.chunks_exact(2).map(|w| u16::from_le_bytes([w[0], w[1]]));
+            let Some(mut prev) = it.next() else {
+                return 0;
+            };
+            let mut n = 1;
+            for unit in it {
+                n += usize::from(prev == 10 || (prev == 13 && unit != 10));
+                prev = unit;
+            }
+            n
+        }
+    }
+}
 fn total_lines(f: &mut File, size: u64, enc: Encoding) -> Result<Option<usize>> {
     if size >= META_SCAN {
         return Ok(None);
@@ -330,7 +359,7 @@ fn total_lines(f: &mut File, size: u64, enc: Encoding) -> Result<Option<usize>> 
         b.len() as u64 <= META_SCAN,
         "file grew past line-count bound"
     );
-    Ok(Some(Lines::new(&decode(&b, enc, true)).count()))
+    Ok(Some(raw_line_count(&b, enc)))
 }
 pub(crate) fn text_read(dir: &Dir, p: &Path, offset: i64, length: u64) -> Result<String> {
     text_read_held(dir, p, None, offset, length)
@@ -459,14 +488,33 @@ pub(crate) fn text_read_held(
     };
     Ok(format!("{status}\n\n{text}"))
 }
+// Match Node 22.12 fs.Stats: conversion of the two timespec fields to
+// f64 milliseconds, then Math.round (half toward positive infinity).
+#[cfg(target_os = "linux")]
+fn node_date_stamp(t: chrono::DateTime<chrono::Utc>) -> String {
+    let ms = t.timestamp() as f64 * 1000.0 + t.timestamp_subsec_nanos() as f64 / 1_000_000.0;
+    let floor = ms.floor();
+    let rounded = if ms - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    };
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(rounded as i64)
+        .map(|date| json!(date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).to_string())
+        .unwrap_or("null".into())
+}
 fn stamp(t: std::io::Result<cap_std::time::SystemTime>) -> String {
     t.ok()
         .map(|x| {
-            json!(
-                chrono::DateTime::<chrono::Utc>::from(x.into_std())
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            )
-            .to_string()
+            let date = chrono::DateTime::<chrono::Utc>::from(x.into_std());
+            #[cfg(target_os = "linux")]
+            {
+                node_date_stamp(date)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                json!(date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).to_string()
+            }
         })
         .unwrap_or("null".into())
 }

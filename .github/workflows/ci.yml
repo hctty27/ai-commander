@@ -41,6 +41,7 @@ jobs:
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 fmt --check
       - run: cargo +1.91.1 build --locked
+      - run: cargo +1.91.1 build --locked --example file_view_reference
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -76,7 +77,9 @@ jobs:
             python3 tests/read_argument_parity.py candidate
             python3 tests/read_advisory_parity.py candidate
             python3 tests/internal_symlink_type_native.py
+            python3 tests/file_info_timestamp_native.py
             python3 tests/direct_list_alias_native.py
+            python3 tests/text_metadata_count_native.py --reference "$PWD/target/debug/examples/file_view_reference" --rounded-timestamps
             python3 tests/same_path_move_native.py
             python3 tests/hidden_image_type_native.py
             python3 tests/hidden_document_type_native.py
