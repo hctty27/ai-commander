@@ -1,0 +1,110 @@
+name: Structured PDF report comparison (isolated)
+on:
+  push:
+    branches: [test/pdf-heading-list-spacing-retry-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-pdf-structure
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact candidate source and test overlay
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 8097079d063d87c6b0365dd07c79ecbd55d5d8c1
+          test "$(git rev-parse HEAD^^)" = d11a5fd9478b9940b69a0ff14eb943f24273fb49
+          test "$(git rev-parse '8097079d063d87c6b0365dd07c79ecbd55d5d8c1^{tree}')" = f7dd55ddc678269bcee6a831f6f58882a46f70cc
+          test "$(git rev-parse HEAD^^^)" = 7c155a297586467a11c42b7401d3481e4d19af9f
+          test "$(git rev-parse 'd11a5fd9478b9940b69a0ff14eb943f24273fb49^{tree}')" = efc4cde5a9b43d5ca0e41424d13186e2e0b4dfac
+          test "$(git rev-parse '7c155a297586467a11c42b7401d3481e4d19af9f^{tree}')" = 5e356d12283efbed4e022ffd608dfff7d2aa7440
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/pdf-heading-list-candidate.yml
+          test "$(git diff --name-only HEAD^^ HEAD^)" = src/documents.rs
+          test "$(git diff --name-only HEAD^^^ HEAD^^)" = "$(printf '%s\n' src/documents.rs tests/upstream_pdf_heading_list_compare.mjs)"
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = aa10606bcaa617843abb3e6c38e3ee217ba54046
+          test "$(git rev-parse 'HEAD:tests/upstream_pdf_heading_list_compare.mjs')" = 4680ca8bc1c5935398d74377aabedbe6e7844cea
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          git diff --exit-code
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          git rev-parse HEAD^{tree} > evidence/tree.txt
+      - uses: actions/checkout@v4
+        with:
+          repository: hctty27/ai-commander
+          ref: 7c155a297586467a11c42b7401d3481e4d19af9f
+          path: old-native
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+      - name: Build frozen original
+        working-directory: frozen-upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          git rev-parse HEAD > ../evidence/upstream-commit.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Record formatting verdict without skipping independent evidence
+        run: |
+          set -euo pipefail
+          if cargo +1.91.1 fmt --all -- --check > evidence/format.log 2>&1; then
+            echo PASS > evidence/format-verdict.txt
+          else
+            cat evidence/format.log
+            echo FAIL > evidence/format-verdict.txt
+          fi
+      - name: Actual candidate Rust report-structure tests
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --release --lib documents::report_structure_tests | tee evidence/native-unit.log
+          grep -q 'report_heading_and_numbered_list_proof ... ok' evidence/native-unit.log
+      - name: Build isolated old and candidate examples
+        run: |
+          set -euo pipefail
+          test "$(git -C old-native rev-parse HEAD)" = 7c155a297586467a11c42b7401d3481e4d19af9f
+          test "$(git -C old-native rev-parse 'HEAD:src/documents.rs')" = cd624e8a1ddabbb0ddcb1bafd654ac5555cbfc9c
+          (cd old-native && CARGO_TARGET_DIR="$RUNNER_TEMP/old-aic-pdf-target" cargo +1.91.1 build --locked --release --example file_view_reference)
+          cp "$RUNNER_TEMP/old-aic-pdf-target/release/examples/file_view_reference" "$RUNNER_TEMP/old-pdf-file-view-reference"
+          cargo +1.91.1 build --locked --release --example file_view_reference
+          cp "$CARGO_TARGET_DIR/release/examples/file_view_reference" "$RUNNER_TEMP/candidate-pdf-file-view-reference"
+          sha256sum "$RUNNER_TEMP/old-pdf-file-view-reference" "$RUNNER_TEMP/candidate-pdf-file-view-reference" > evidence/binaries-sha256.txt
+          test "$(awk '{print $1}' evidence/binaries-sha256.txt | sort -u | wc -l)" -eq 2
+      - name: Real original-first exact output and old-native fallback controls
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          node --check tests/upstream_pdf_heading_list_compare.mjs
+          node tests/upstream_pdf_heading_list_compare.mjs "$PWD/frozen-upstream" "$RUNNER_TEMP/old-pdf-file-view-reference" "$RUNNER_TEMP/candidate-pdf-file-view-reference" "$PWD/evidence" | tee evidence/compare.log
+          for f in original-wires native-wires controls-old controls-new fixtures-sha256; do test -s "evidence/$f.json"; done
+          sha256sum evidence/*.json evidence/compare.log > evidence/wires-sha256.txt
+          git diff --exit-code
+      - name: Enforce formatting verdict
+        if: always()
+        run: grep -qx PASS evidence/format-verdict.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pdf-heading-list-candidate
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
