@@ -1,0 +1,168 @@
+name: Focused exact43 test-only Excel read phase diagnostic
+on:
+  push:
+    branches: ['test/parity43-excel-read-phase-diagnostic-once']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Verify exact stage43 source, diagnostic and workflow-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = e7909e7bfc305e1e488623c06b358019ccdfe421
+          test "$(git rev-parse HEAD^^)" = 0e0932398e7d33cec462d63102970c78e451371c
+          test "$(git show -s --format=%T HEAD^)" = 8b774e221abcd440f1c52781629f3849d0a4e881
+          test "$(git show -s --format=%T HEAD^^)" = 00498006e058bef6a2998e3f0a4285f2c0e03cb6
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity43-excel-read-phase-diagnostic.yml
+          diff -u <(printf '%s\n' src/excel_read.rs tests/excel_direct_diagnostic.py tests/excel_mcp_performance.py tests/excel_mcp_performance_upstream.mjs tests/excel_phase_diagnostic.py tests/excel_read_archive_reuse.py) <(git diff --name-only HEAD^^ HEAD^)
+          test "$(git rev-parse 'HEAD^^:src/excel_edit.rs')" = 9d18127e78693cedab74f9791fcf3cedba073b7a
+          test "$(git rev-parse 'HEAD^^:src/excel_read.rs')" = 71f93a83235ef4600ffc587f51d699f078aa9740
+          test "$(git rev-parse 'HEAD:src/excel_edit.rs')" = 9d18127e78693cedab74f9791fcf3cedba073b7a
+          test "$(git rev-parse 'HEAD:src/excel_read.rs')" = 7c08dfee8a922b83ec2594825cc8f0afdc112585
+          test "$(git rev-parse 'HEAD:src/docx_edit.rs')" = c396ba64204dbf132c92971d073ea79e2fcddd5b
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:tests/excel_phase_diagnostic.py')" = 5045d115b50f7e279f4e528268a835c794043717
+          test "$(git rev-parse 'HEAD:tests/excel_read_archive_reuse.py')" = 272a7abc6d8fb880295a7233e8e5082f91dc5976
+          test "$(git rev-parse 'HEAD:tests/excel_mcp_performance.py')" = ceea9272859b95e4769faf7074e6486757d30331
+          test "$(git rev-parse 'HEAD:tests/excel_mcp_performance_upstream.mjs')" = 4cf57484c2a42397ff09e3aaca0b73456f9b49fd
+          test "$(git rev-parse 'HEAD:tests/excel_direct_diagnostic.py')" = 9dcdd7ca2fff1554649cc4c78dcf744d284690ab
+          test "$(git rev-parse 'HEAD:tests/excel_inline_extent_native.py')" = eb5ffb684742cd5766aee03aa4d81263f416b23e
+          test "$(git rev-parse 'HEAD:tests/excel_numeric_native.py')" = 660e8d0757e13c13046553082d38ad4ffcf4eb8b
+          test "$(git rev-parse 'HEAD:tests/excel_numeric_shrink_native.py')" = 44326f6d3204b9d5b85215f1d09ee964375797a3
+          test "$(git rev-parse 'HEAD:tests/excel_sheet_whitespace_native.py')" = 1fada9a6e62c9546af777660d466396a4bdba582
+          test "$(git rev-parse 'HEAD:tests/excel_iso_date_cell_native.py')" = 2b533c48990e53320e723ab497f706e5db348fa9
+          test "$(git rev-parse 'HEAD:tests/excel_surrogate_pair_escape_native.py')" = 33dd8b5f9a2b2a19187c02aa469c99ce49e86848
+          test "$(git rev-parse 'HEAD:tests/excel_metadata_reuse_native.py')" = 114d2188896f120574d41190a73f8d66ef77697f
+          test "$(git rev-parse 'HEAD:tests/performance_benchmark.py')" = 5c6f2cf0238f510febf4acad23f89614024e714d
+          python3 -m py_compile tests/excel_surrogate_pair_escape_native.py tests/excel_metadata_reuse_native.py tests/performance_benchmark.py tests/excel_phase_diagnostic.py tests/excel_read_archive_reuse.py tests/excel_direct_diagnostic.py tests/excel_mcp_performance.py
+      - name: Retrieve exact stage43 verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-read-phase-diagnostic"
+          mkdir -p "$work"/{old-bin,agent,server,upstream,evidence}
+          gh api repos/hctty27/ai-commander/actions/artifacts/17883199997 | jq -e '.id == 17883199997 and .name == "agent-linux-x86_64-musl-preview" and .workflow_run.id == 51875649756 and .workflow_run.head_sha == "0e0932398e7d33cec462d63102970c78e451371c" and .expired == false and .digest == "sha256:981fef79d77049bd82be7f6af5dc70e8df7e2be8cafe06a83fbb3b71b00a8572"'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17884250186 | jq -e '.id == 17884250186 and .name == "server-linux-x86_64-musl-preview" and .workflow_run.id == 51875649756 and .workflow_run.head_sha == "0e0932398e7d33cec462d63102970c78e451371c" and .expired == false and .digest == "sha256:00b5bb018a1f859d04d85fb25572ade68dd1aa49e561b6da47a708e7e6ac7ae2"'
+          gh api repos/hctty27/ai-commander/actions/artifacts/17883199997/zip > "$work/agent.zip"
+          gh api repos/hctty27/ai-commander/actions/artifacts/17884250186/zip > "$work/server.zip"
+          echo "981fef79d77049bd82be7f6af5dc70e8df7e2be8cafe06a83fbb3b71b00a8572  $work/agent.zip" | sha256sum -c
+          echo "00b5bb018a1f859d04d85fb25572ade68dd1aa49e561b6da47a708e7e6ac7ae2  $work/server.zip" | sha256sum -c
+          unzip -p "$work/agent.zip" agent > "$work/agent/agent"
+          unzip -p "$work/agent.zip" SHA256SUMS > "$work/agent/SHA256SUMS"
+          unzip -p "$work/server.zip" server > "$work/server/server"
+          unzip -p "$work/server.zip" SERVER-SHA256SUMS > "$work/server/SERVER-SHA256SUMS"
+          grep -Ex '[0-9a-f]{64}  agent' "$work/agent/SHA256SUMS"
+          grep -Ex '[0-9a-f]{64}  server' "$work/server/SERVER-SHA256SUMS"
+          (cd "$work/agent" && sha256sum -c SHA256SUMS)
+          (cd "$work/server" && sha256sum -c SERVER-SHA256SUMS)
+          install -m 0755 "$work/agent/agent" "$work/old-bin/agent"
+          install -m 0755 "$work/server/server" "$work/old-bin/server"
+          sha256sum "$work/old-bin/"*
+          git -C "$work/upstream" init
+          git -C "$work/upstream" fetch --depth=1 https://github.com/wonderwhy-er/DesktopCommanderMCP.git f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          git -C "$work/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$work/upstream" rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+      - name: Compile original frozen source with exact lock and ExcelJS
+        shell: bash
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/excel-read-phase-diagnostic/upstream"
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git hash-object package.json)" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git hash-object src/utils/files/excel.ts)" = ac10ecc3ca19fd6a627824e97b0486d9639b160a
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+          git diff --exit-code -- package-lock.json
+          test "$(node --version)" = v22.12.0
+          test "$(node -p 'require("./node_modules/exceljs/package.json").version')" = 4.4.0
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/exceljs"].integrity')" = 'sha512-XctvKaEMaj1Ii9oDOqbW/6e1gXknSY4g/aLCDicOXqBE4M0nRWkUu0PTp++UPNzoFY12BNHMfs/VadKIS6llvg=='
+          sha256sum package-lock.json dist/server.js dist/utils/files/excel.js
+      - name: Format and compile only optimized cfg(test) library executable
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/excel-read-phase-diagnostic"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools iproute2 poppler-utils fonts-noto-cjk
+          rustc +1.91.1 --version
+          git show HEAD^^:src/excel_read.rs > "$work/original-excel-read.rs"
+          cat > "$work/check-source.py" <<'PY'
+          import pathlib,re,sys
+          original=pathlib.Path(sys.argv[1]).read_text()
+          source=pathlib.Path("src/excel_read.rs").read_text()
+          sep="\n#[cfg(test)]\nmod phase_diagnostic {"
+          assert source.count(sep)==1
+          untouched, diagnostic=source.split(sep)
+          assert diagnostic.rstrip().endswith("}")
+          probes=r'^([ ]+)#\[cfg\(test\)\]\n\1(?:let mut phase_clock = phase_diagnostic::Clock::start\(\);|phase_clock\.mark\("(?:workbook_names|sheet_selection|layout|range_checks|date_formula_values|calamine_open|calamine_sheet|row_render)"\);)\n'
+          without,n=re.subn(probes,"",untouched,flags=re.M)
+          assert n==9 and without==original,("changed non-test source",n)
+          print("PASS exact old production source after removing only nine cfg(test) probes and appended cfg(test) module")
+          PY
+          python3 "$work/check-source.py" "$work/original-excel-read.rs"
+          cargo +1.91.1 fmt --all
+          git diff --binary | tee "$work/evidence/formatter.patch"
+          test -z "$(git diff --name-only | grep -vE '^src/excel_read.rs$' || true)"
+          python3 "$work/check-source.py" "$work/original-excel-read.rs"
+          printf '%s %s\n' "$(git hash-object src/excel_read.rs)" src/excel_read.rs | tee "$work/evidence/formatted-blobs.txt"
+          cargo +1.91.1 fmt --all --check
+          cargo +1.91.1 test --locked --release --target x86_64-unknown-linux-musl --lib --no-run --message-format=json | tee "$work/compiler-messages.jsonl"
+          exe="$(jq -ser '[.[] | select(.reason=="compiler-artifact" and .target.kind==["lib"] and .target.name=="ai_commander" and .profile.test==true and (.executable|type=="string")) | .executable] | if length==1 then .[0] else error("expected exactly one optimized library test executable") end' "$work/compiler-messages.jsonl")"
+          test -x "$exe"
+          test "$(realpath "$exe")" = "$exe"
+          file "$exe"
+          readelf -l "$exe" > "$work/test-executable.readelf"
+          ! grep -q INTERP "$work/test-executable.readelf"
+          install -m 0755 "$exe" "$work/phase-test"
+          sha256sum "$work/old-bin/"* "$work/phase-test" | tee "$work/evidence/executable-sha256s.txt"
+          git diff --binary > "$work/postbuild.patch"
+          cmp "$work/evidence/formatter.patch" "$work/postbuild.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+      - name: Actual stable worker/frozen controls and internal phase timing (not production timing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          work="$RUNNER_TEMP/excel-read-phase-diagnostic"
+          mkdir -p "$work/profile"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3/profile" python3 "$4/tests/excel_phase_diagnostic.py" --bin "$3/old-bin" --upstream "$3/upstream" --test-bin "$3/phase-test" --out "$3/evidence/results.json"
+          ' _ "$(id -un)" "$PATH" "$work" "$PWD"
+          test -s "$work/evidence/results.json"
+          git diff --binary > "$work/posttest.patch"
+          cmp "$work/evidence/formatter.patch" "$work/posttest.patch"
+          while read -r sha file; do test "$(git hash-object "$file")" = "$sha"; done < "$work/evidence/formatted-blobs.txt"
+          python3 "$work/check-source.py" "$work/original-excel-read.rs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parity43-excel-read-phase-diagnostic-evidence
+          path: ${{ runner.temp }}/excel-read-phase-diagnostic/evidence/
+          if-no-files-found: warn
+          retention-days: 1
