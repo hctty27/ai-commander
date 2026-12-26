@@ -58,6 +58,7 @@ struct Rule {
     by_path: bool,
     exclude: bool,
     directory_exclusion: Option<(GlobMatcher, bool)>,
+    positive_file_question: Option<(String, bool)>,
 }
 impl Rule {
     fn new(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
@@ -72,6 +73,7 @@ impl Rule {
             by_path: p.contains('/'),
             exclude,
             directory_exclusion: None,
+            positive_file_question: None,
         })
     }
     fn ordinary_filter(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
@@ -128,6 +130,91 @@ impl Rule {
             }
         }
         Ok(rule)
+    }
+    // Frozen file-mode positive filePattern is a postfilter using a JS
+    // regexp without the Unicode flag. Its '?' counts UTF-16 code units,
+    // unlike the byte-oriented ripgrep/globset glob used everywhere else.
+    // Retain original glob validation, and restrict adaptation to an ordinary
+    // ASCII final basename containing '?' with an optional literal prefix.
+    fn configure_positive_file_question(&mut self, pattern: &str, insensitive: bool) {
+        let ordinary_name = |name: &str| {
+            !name.is_empty()
+                && !matches!(name, "." | "..")
+                && name
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
+        };
+        let (prefix, name) = pattern
+            .rsplit_once('/')
+            .map_or((None, pattern), |(prefix, name)| (Some(prefix), name));
+        if !self.exclude
+            && name.contains('?')
+            && name
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b"_.-?".contains(&ch))
+            && prefix.is_none_or(|prefix| prefix.split('/').all(ordinary_name))
+        {
+            self.positive_file_question = Some((pattern.to_owned(), insensitive));
+        }
+    }
+    fn matches_positive_file(&self, path: &Path) -> bool {
+        let Some((pattern, insensitive)) = &self.positive_file_question else {
+            return self.matches(path);
+        };
+        // ASCII, invalid UTF-8, and JS line terminators keep the prior path.
+        // No directory traversal matcher, actual file read, or guard changes.
+        let Some(text) = path.to_str() else {
+            return self.matches(path);
+        };
+        if text.is_ascii() || text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            return self.matches(path);
+        }
+        let name_pattern = if let Some((prefix, name)) = pattern.rsplit_once('/') {
+            let mut parts = path.parent().unwrap_or(Path::new("")).iter();
+            if !prefix.split('/').all(|expected| {
+                parts
+                    .next()
+                    .and_then(|part| part.to_str())
+                    .is_some_and(|part| {
+                        if *insensitive {
+                            part.eq_ignore_ascii_case(expected)
+                        } else {
+                            part == expected
+                        }
+                    })
+            }) || parts.next().is_some()
+            {
+                return false;
+            }
+            name
+        } else {
+            pattern.as_str()
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return self.matches(path);
+        };
+        let mut units = name.encode_utf16();
+        for byte in name_pattern.bytes() {
+            let Some(unit) = units.next() else {
+                return false;
+            };
+            let matched = if byte == b'?' {
+                unit != u16::from(b'/')
+            } else if let Ok(unit) = u8::try_from(unit) {
+                unit.is_ascii()
+                    && if *insensitive {
+                        unit.eq_ignore_ascii_case(&byte)
+                    } else {
+                        unit == byte
+                    }
+            } else {
+                false
+            };
+            if !matched {
+                return false;
+            }
+        }
+        units.next().is_none()
     }
     fn matches_directory(&self, path: &Path) -> bool {
         match &self.directory_exclusion {
@@ -261,11 +348,12 @@ impl Query {
             for g in f.split('|').map(str::trim).filter(|s| !s.is_empty()) {
                 ensure!(filters.len() < 64, "too many file globs");
                 let (exclude, glob) = g.strip_prefix('!').map_or((false, g), |g| (true, g));
-                filters.push(Rule::ordinary_filter(
-                    glob,
-                    kind == "files" && insensitive,
-                    exclude,
-                )?);
+                let mut filter =
+                    Rule::ordinary_filter(glob, kind == "files" && insensitive, exclude)?;
+                if kind == "files" && !exclude {
+                    filter.configure_positive_file_question(glob, insensitive);
+                }
+                filters.push(filter);
                 if kind == "content" {
                     let dir_only = glob.ends_with('/');
                     let office_glob = glob.trim_end_matches('/');
@@ -376,7 +464,7 @@ impl Query {
                 .iter()
                 .filter(|r| !r.exclude)
                 .collect::<Vec<_>>();
-            return includes.is_empty() || includes.iter().any(|r| r.matches(path));
+            return includes.is_empty() || includes.iter().any(|r| r.matches_positive_file(path));
         }
         let mut decision = None;
         let mut positive = false;
@@ -416,7 +504,10 @@ impl Query {
         // filename handler still applies its post-filter positive alternatives.
         self.filename.is_none()
             || !self.filters.iter().any(|r| !r.exclude)
-            || self.filters.iter().any(|r| !r.exclude && r.matches(path))
+            || self
+                .filters
+                .iter()
+                .any(|r| !r.exclude && r.matches_positive_file(path))
     }
 }
 impl Searches {
@@ -2629,6 +2720,138 @@ mod tests {
             )
             .unwrap();
             assert_eq!(q.prune_dir(Path::new("build")), expected);
+        }
+    }
+
+    #[test]
+    fn ordinary_positive_file_question_matches_utf16_only_in_file_postfilter() {
+        let names = [
+            "a.txt",
+            "é.txt",
+            "中.txt",
+            "😀.txt",
+            "e\u{301}.txt",
+            "中文.txt",
+            "ab.txt",
+            "abc.txt",
+            "abcd.txt",
+            "nested/中.txt",
+            "nested/ab.txt",
+        ];
+        for (pattern, expected) in [
+            (
+                "?.txt",
+                [
+                    true, true, true, false, false, false, false, false, false, true, false,
+                ],
+            ),
+            (
+                "??.txt",
+                [
+                    false, false, false, true, true, true, true, false, false, false, true,
+                ],
+            ),
+            (
+                "???.txt",
+                [
+                    false, false, false, false, false, false, false, true, false, false, false,
+                ],
+            ),
+            (
+                "????.txt",
+                [
+                    false, false, false, false, false, false, false, false, true, false, false,
+                ],
+            ),
+            (
+                "nested/?.txt",
+                [
+                    false, false, false, false, false, false, false, false, false, true, false,
+                ],
+            ),
+        ] {
+            let q = Query::parse(
+                &json!({"filePattern":pattern,"ignoreCase":false}),
+                "*",
+                "files",
+            )
+            .unwrap();
+            for (name, expected) in names.iter().zip(expected) {
+                assert_eq!(
+                    q.select(Path::new(name), false, false),
+                    expected,
+                    "{pattern} {name}"
+                );
+                assert_eq!(
+                    q.explicit_file(Path::new(name)),
+                    expected,
+                    "{pattern} {name}"
+                );
+            }
+        }
+        let q = Query::parse(
+            &json!({"filePattern":"NESTED/?.TXT","ignoreCase":true}),
+            "*",
+            "files",
+        )
+        .unwrap();
+        assert!(q.select(Path::new("nested/中.txt"), false, false));
+        assert!(!q.select(Path::new("nested/中文.txt"), false, false));
+        assert!(!q.select(Path::new("nested/sub/中.txt"), false, false));
+        assert!(!q.select(Path::new("other/中.txt"), false, false));
+        for (kind, pattern) in [
+            ("files", "!?.txt"),
+            ("content", "?.txt"),
+            ("content", "!?.txt"),
+            ("files", "*.txt"),
+            ("files", "中.txt"),
+            ("files", "*?.txt"),
+            ("files", "[ab]?.txt"),
+            ("files", "{a,b}?.txt"),
+            ("files", "/?.txt"),
+            ("files", "nested?/?.txt"),
+            ("files", "nested//?.txt"),
+            ("files", "../?.txt"),
+            ("files", "?.txt/"),
+            ("files", "nested/中?.txt"),
+        ] {
+            if let Ok(q) = Query::parse(
+                &json!({"filePattern":pattern,"ignoreCase":false}),
+                if kind == "files" { "*" } else { "needle" },
+                kind,
+            ) {
+                assert!(
+                    q.filters
+                        .iter()
+                        .all(|rule| rule.positive_file_question.is_none()),
+                    "{kind} {pattern}"
+                );
+            }
+        }
+        let q = Query::parse(
+            &json!({"filePattern":"??.txt","ignoreCase":false}),
+            "*",
+            "files",
+        )
+        .unwrap();
+        let r = &q.filters[0];
+        for name in [
+            "ascii.txt",
+            "a\né.txt",
+            "a\ré.txt",
+            "a\u{2028}é.txt",
+            "a\u{2029}é.txt",
+        ] {
+            assert_eq!(
+                r.matches_positive_file(Path::new(name)),
+                r.matches(Path::new(name))
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"\xffa.txt"));
+            assert_eq!(r.matches_positive_file(path), r.matches(path));
         }
     }
 
