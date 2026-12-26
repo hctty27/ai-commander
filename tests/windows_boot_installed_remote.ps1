@@ -367,6 +367,25 @@ exit 0
            }
            Assert $adminHashDenied 'administrator cannot read privately owned installed image directly'
            # Mock only interactive prompts, using this disposable account secure password in memory.
+           # Probe the actual native task DACL in Confirm-Exact before its fail-closed rollback.
+           # Breakpoint only on the trusted exact source, never on a user-writable copy.
+           $sourceLines=Get-Content -LiteralPath $registration
+           $aceLine=0
+           for($lineIndex=0;$lineIndex -lt $sourceLines.Count;$lineIndex++){
+               if($sourceLines[$lineIndex] -match '^\s*\$expectedMasks=@\{'){ $aceLine=$lineIndex+1; break }
+           }
+           Assert ($aceLine -gt 0) 'located exact task ACL validator'
+           $aclBreakpoint=Set-PSBreakpoint -Script $registration -Line $aceLine -Action {
+               try {
+                   $observedAcl=$acl
+                   $observedOwner='<unavailable>'
+                   try { $fullAcl=[Security.AccessControl.RawSecurityDescriptor]::new($task.GetSecurityDescriptor(5)); $observedOwner=$fullAcl.Owner.Value; $observedAcl=$fullAcl } catch {Write-Host ('Owned task owner query unavailable HRESULT=0x'+$_.Exception.HResult.ToString('X8'))}
+                   Write-Host ('Owned task ACL owner='+$observedOwner+' flags='+$observedAcl.ControlFlags+' count='+$observedAcl.DiscretionaryAcl.Count)
+                   foreach($observedAce in $observedAcl.DiscretionaryAcl){
+                       Write-Host ('Owned task ACE SID='+$observedAce.SecurityIdentifier.Value+' type='+$observedAce.AceType+' flags='+$observedAce.AceFlags+' mask=0x'+('{0:X8}' -f ([int64]$observedAce.AccessMask -band 0xffffffffL)))
+                   }
+               } catch {Write-Host ('Owned ACL diagnostic failed type='+$_.Exception.GetType().FullName+' HRESULT=0x'+$_.Exception.HResult.ToString('X8'))}
+           }
            try {
                & { function Read-Host { param([string]$Prompt,[switch]$AsSecureString) if($AsSecureString){return $cred.Password.Copy()};return 'YES' }; & $registration -Definition $def -Sha256 $expected }
            } catch {
@@ -375,6 +394,8 @@ exit 0
                # No PositionMessage, bound parameters, exception details or credentials printed.
                $ex=$_.Exception; while($ex){Write-Host ('Owned registration exception='+$ex.GetType().FullName+' HRESULT=0x'+$ex.HResult.ToString('X8'));$ex=$ex.InnerException}
                throw
+           } finally {
+               if($aclBreakpoint){Remove-PSBreakpoint -Breakpoint $aclBreakpoint}
            }
            $bootTask=$bootFolder.GetTask($taskName)
            Assert ($bootTask.Definition.Triggers.Item(1).Type -eq 8 -and $bootTask.Definition.Principal.RunLevel -eq 0) 'product registered BootTrigger LeastPrivilege'
