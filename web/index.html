@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>AI Commander</title>
   <link rel="stylesheet" href="/assets/dashboard.css">
   <script defer src="/assets/dashboard.js"></script>
@@ -56,7 +56,7 @@
         <code>agent &lt;relay-url&gt; &lt;test-directory&gt; &lt;device-name&gt; --state-dir &lt;private-dir&gt;</code>
         <form id="pair-form">
           <label for="pair-code" data-i18n="Verification code">Verification code</label>
-          <div class="inline"><input id="pair-code" autocomplete="off" required placeholder="Device code" data-placeholder="Device code"><button class="primary" type="submit" data-i18n="Verify">Verify</button></div>
+          <div class="inline"><input id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="Device code" data-placeholder="Device code"><button class="primary" type="submit" data-i18n="Verify">Verify</button></div>
         </form>
         <div id="pair-confirm" class="confirm" hidden>
           <strong data-i18n="Check this device">Check this device</strong><p id="pair-name"></p>
