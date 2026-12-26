@@ -202,7 +202,7 @@ try {
     $r = Invoke-Agent $source @('remote','--prefix',$prefix)
     Verify-Result $r $false 'actual installed executable' 'external same-byte executable cannot run installed remote'
     $r = Invoke-Agent $binary @('remote','--allow-write')
-    Verify-Result $r $false 'expected only optional --prefix ABS' 'remote cannot override installed permissions'
+    Verify-Result $r $false 'expected remote [--resume-only | --logout] [--prefix ABS]' 'remote cannot override installed permissions'
     $journal = Join-Path $prefix '.upgrade.json'
     [IO.File]::WriteAllText($journal,'synthetic pending')
     $bad = Invoke-Agent $binary @('service')
