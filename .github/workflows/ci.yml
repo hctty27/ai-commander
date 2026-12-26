@@ -258,7 +258,7 @@ jobs:
   native-windows-foreground:
     # Integration preview only: real foreground and stopped local lifecycle,
     # print-only service XML. No background task launch or native document worker.
-    if: github.ref == 'refs/heads/integration/parity-20261224' || github.ref == 'refs/heads/integration/release-stage54' || github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/integration/parity-20261224' || github.ref == 'refs/heads/integration/release-stage54' || github.ref == 'refs/heads/integration/next-oss-stage56' || github.ref == 'refs/heads/main'
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
