@@ -13,6 +13,13 @@ function Show-OwnedService {
    $p=$report+$suffix; if(Test-Path -LiteralPath $p){Write-Host "Owned report $suffix present"; if($suffix -eq '.error'){Write-Host (Get-Content -LiteralPath $p -Raw)}}
  }
 }
+function Resolve-SyntheticSid([string]$startName) {
+ if([string]::IsNullOrWhiteSpace($startName)){return $null}
+ # SCM can render a local account as .\name or COMPUTER\name.
+ if($startName.StartsWith('.\')){$startName=$env:COMPUTERNAME+$startName.Substring(1)}
+ try { return ([System.Security.Principal.NTAccount]::new($startName)).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+ catch { Write-Host ('Owned account resolution failed type='+$_.Exception.GetType().FullName); return $null }
+}
 function Set-ExactAcl([string]$path,[bool]$writable){
  $acl=New-Object System.Security.AccessControl.DirectorySecurity
  $acl.SetAccessRuleProtection($true,$false)
@@ -40,11 +47,27 @@ try {
  $image='"'+$exe+'" service '+$name+' '+$account.SID.Value+' '+$report
  try {
    # Standard SCM registration only. No manually granting SeServiceLogonRight or modifying LSA policy.
-   $controller=New-Service -Name $name -BinaryPathName $image -Credential $cred -StartupType Manual
-   $controller.Dispose()
-   $registered=Get-CimInstance Win32_Service -Filter "Name='$name'"
-   Check ($registered.PathName -eq $image -and $registered.StartName -eq $principal -and $registered.StartMode -eq 'Manual') 'SCM exact synthetic account and instance image'
+   Write-Host 'Owned SCM stage: before New-Service'
+   $controller=New-Service -Name $name -BinaryPathName $image -Credential $cred -StartupType Manual -ErrorAction Stop
+   $controllerType=if($null -eq $controller){'<null>'}else{$controller.GetType().FullName}
+   Write-Host "Owned SCM stage: New-Service returned type=$controllerType"
+   if($controller -is [System.ServiceProcess.ServiceController]){$controller.Dispose()}
+   $registered=Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+   Check ($null -ne $registered -and $registered.Name -eq $name) 'SCM exact owned registered object'
+   $key="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+   $reg=Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+   $cimSid=Resolve-SyntheticSid $registered.StartName
+   $registrySid=Resolve-SyntheticSid $reg.ObjectName
+   $cimExact=$registered.PathName -ceq $image
+   $registryExact=$reg.ImagePath -ceq $image
+   $cimIdentity=$cimSid -eq $account.SID.Value
+   $registryIdentity=$registrySid -eq $account.SID.Value
+   Write-Host "Owned fixture checks: CIM exact image=$cimExact; registry exact image=$registryExact; CIM same SID=$cimIdentity; registry same SID=$registryIdentity; mode=$($registered.StartMode); registry start=$($reg.Start)"
+   Write-Host "Owned expected image length=$($image.Length); CIM image length=$($registered.PathName.Length); registry image length=$($reg.ImagePath.Length)"
+   Check ($cimExact -and $registryExact -and $cimIdentity -and $registryIdentity -and $registered.StartMode -eq 'Manual' -and $reg.Start -eq 3) 'SCM exact synthetic SID and instance image in CIM and registry'
+   Write-Host 'Owned SCM stage: before Start-Service'
    Start-Service -Name $name -ErrorAction Stop
+   Write-Host 'Owned SCM stage: Start-Service returned'
  } catch {
    $errorNode=$_.Exception
    while($null -ne $errorNode) {
@@ -53,6 +76,8 @@ try {
      $errorNode=$errorNode.InnerException
    }
    Show-OwnedService
+   # Fixture-only messages distinguish check failure from API failure; credentials never supplied as script command arguments.
+   Write-Host ('Owned SCM error label: '+$_.FullyQualifiedErrorId)
    throw 'Owned SCM registration or start failed; no explicit rights modified'
  }
  $deadline=(Get-Date).AddSeconds(30)
