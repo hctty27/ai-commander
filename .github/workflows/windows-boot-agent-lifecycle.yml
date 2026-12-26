@@ -1,0 +1,64 @@
+name: Windows actual paired boot task lifecycle (isolated)
+on:
+  push:
+    branches: [test/windows-boot-agent-extended-path-once]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 7
+          persist-credentials: false
+      - name: Verify exact detached scope
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD^) -ne 'e23e38728bad5d0fba6527b23cc8fd1196bcf714') { throw 'bad extended path correction' }
+          if ((git rev-parse HEAD^^) -ne '97ba92783a329763f432d6bf44783f65a37b7b02') { throw 'bad refusal fixture correction' }
+          if ((git rev-parse HEAD^^^) -ne '665529155b84ad1392613f9850229e1966a8717e') { throw 'bad fixture correction' }
+          if ((git rev-parse HEAD^^^^) -ne '9138f71c7b4b0ce624b08aede565596b94121162') { throw 'bad test parent' }
+          if ((git rev-parse HEAD^^^^^) -ne 'd04b0a22c2c9ff1f205d1f76c564efc583f86e0d') { throw 'bad product parent' }
+          if ((git rev-parse HEAD^^^^^^) -ne '566a48711ba1dafaf96f8519cde57acaa663d079') { throw 'bad integrated base' }
+          if ((git rev-parse 'HEAD^^^^^^^{tree}') -ne '2f440a30c5e00d57b46b6156daf2fe0b84ff38be') { throw 'bad base tree' }
+          if ((git rev-parse 'HEAD^^^^^^{tree}') -ne 'b1e83020436dc4104f4d48307e0ba745adb78c96') { throw 'bad product tree' }
+          if ((git rev-parse 'HEAD^^^^^{tree}') -ne '0c8759ca16d31e00d4327bd79244363c7b6fdf29') { throw 'bad test tree' }
+          if ((git diff --name-only HEAD^^^^^^ HEAD^^^^^ | Sort-Object) -join ',' -ne 'scripts/windows-boot-task.ps1,src/bin/agent/install_windows.rs') { throw 'bad product scope' }
+          if ((git diff --name-only HEAD^^^^^ HEAD^^^^ | Sort-Object) -join ',' -ne 'tests/windows_boot_installed_remote.ps1,tests/windows_boot_mock_wire.py,tests/windows_boot_task_test_rights.cs') { throw 'bad test scope' }
+          if ((git rev-parse 'HEAD^^^^{tree}') -ne 'a1e51d61cb39417faee612394cc708acb923cf12') { throw 'bad fixture correction tree' }
+          if ((git diff --name-only HEAD^^^^ HEAD^^^ | Sort-Object) -join ',' -ne 'tests/windows_boot_installed_remote.ps1,tests/windows_boot_mock_wire.py') { throw 'bad fixture correction scope' }
+          if ((git rev-parse 'HEAD^^^{tree}') -ne '545e32b88deaf728afa1fa081269ca3c1341c2b5') { throw 'bad refusal correction tree' }
+          if ((git diff --name-only HEAD^^^ HEAD^^) -ne 'tests/windows_boot_installed_remote.ps1') { throw 'bad refusal correction scope' }
+          if ((git rev-parse 'HEAD^^{tree}') -ne 'd74f86d7abe109253a286f57e08a188dfae3b1a3') { throw 'bad extended path correction tree' }
+          if ((git diff --name-only HEAD^^ HEAD^ | Sort-Object) -join ',' -ne 'scripts/windows-boot-task.ps1,tests/windows_boot_installed_remote.ps1') { throw 'bad extended path scope' }
+          if ((git diff --name-only HEAD^ HEAD) -ne '.github/workflows/windows-boot-agent-lifecycle.yml') { throw 'bad overlay scope' }
+          foreach($path in @('scripts/windows-boot-task.ps1','tests/windows_boot_installed_remote.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $path),[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Actual paired agent in native registered task; no reboot
+        shell: powershell
+        run: |
+          & .\tests\windows_boot_installed_remote.ps1 -Agent .\target\debug\agent.exe
+          git diff --exit-code
+          if($LASTEXITCODE -ne 0){throw 'tracked file changed'}
