@@ -1,0 +1,181 @@
+name: Focused exact48 PDF selected-range candidate
+on:
+  push:
+    branches:
+      - 'test/parity49-pdf-short-selected-range-candidate-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pdf-short-selected-range-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage48 and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = ea018528823f2c849508487bff826f41604e6227
+          test "$(git rev-parse HEAD^^)" = 67d468657a4878dc9ed90d28c6fe1609cc84f553
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = 9e691d1720f3ea7b0891f50c9079564c26fa576e
+          test "$(git show -s --format=%T HEAD^^)" = 5e8ab53b52b45d648c858fa03160012d36721380
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/documents.rs tests/pdf_short_selected_range_baseline.py tests/pdf_short_selected_range_candidate.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity49-pdf-short-selected-range-candidate.yml
+          test "$(git rev-parse 'HEAD:tests/pdf_short_selected_range_baseline.py')" = 19fa8e6441e1192e38b3a16b8318fe8c0699787c
+          test "$(git rev-parse 'HEAD:tests/pdf_variable_leading_probe.mjs')" = 7f233c058b7584ac5dcdee4f35bb63db26f6c7e4
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = f4ad9fb49513950f1047c96e3ff8f6e5f2ac43fb
+          test "$(git rev-parse 'HEAD:src/url_read.rs')" = 931a583d07589b104be4660ed28ac426bf3b2ffb
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = e1053de12d9e279707e88be041905a99c1f7cb16
+          test "$(git rev-parse 'HEAD:src/pdf_images.rs')" = 9a60dc14e521127f8bb626eda090da4a18e10ba9
+          test "$(git rev-parse 'HEAD:tests/pdf_selected_range_probe.mjs')" = 2e5b5c6c9696051465f7a89958ad21bc56f80d01
+          test "$(git rev-parse 'HEAD:tests/pdf_short_selected_range_candidate.py')" = 6a40e6e090416f0f0b5adf74065a06dc74db9f98
+          python3 -m py_compile tests/pdf_short_selected_range_baseline.py tests/pdf_short_selected_range_candidate.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - run: node --check tests/pdf_variable_leading_probe.mjs && node --check tests/pdf_selected_range_probe.mjs
+      - name: Build actual frozen upstream with exact lock and PDF parser
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/@opendocsg/pdf2md/package.json").version')" = 0.3.6
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@opendocsg/pdf2md"].integrity')" = 'sha512-bq6iZenVAcxZgVnQ/EJsQtBfgj9C+J9qYjvGwFyRTasbkCsN0ehzjhDQPmOmcHL4dN0l3yrrWRtENTp2/CMeDA=='
+          test "$(node -p 'require("./node_modules/unpdf/package.json").version')" = 1.9.1
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/unpdf"].integrity')" = 'sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/tools/pdf/lib/pdf2md.js
+      - name: Retrieve only exact stage48 verified artifacts from run 51907469899
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage48-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51907469899/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17896442096: ("agent-linux-x86_64-musl-preview", "sha256:da960345abbb76f0a8fce18d8f8161a79af7223e059db66b3d7036f022ae062b"),
+              17896148311: ("server-linux-x86_64-musl-preview", "sha256:d563ea2ae036405af29652814f692b8baa2335c6b958be9ba90085bce0e2bebb"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51907469899
+              assert entry["workflow_run"]["head_sha"] == "67d468657a4878dc9ed90d28c6fe1609cc84f553"
+          print("PASS exact48 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17896442096 17896148311; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' da960345abbb76f0a8fce18d8f8161a79af7223e059db66b3d7036f022ae062b 17896442096.zip d563ea2ae036405af29652814f692b8baa2335c6b958be9ba90085bce0e2bebb 17896148311.zip | sha256sum -c -
+          unzip -p 17896442096.zip agent > agent
+          unzip -p 17896442096.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17896148311.zip server > server
+          unzip -p 17896148311.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Original-first actual MCP and exact48 native synthetic PDF selected-range comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/pdf-short-selected-range-profile" "$RUNNER_TEMP/pdf-short-selected-range-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" AIC_REFERENCE_SHA="$8" \
+              "$5" "$6/tests/pdf_short_selected_range_baseline.py" baseline "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-short-selected-range-profile" "$RUNNER_TEMP/aic-stage48-mcp" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-short-selected-range-evidence" "67d468657a4878dc9ed90d28c6fe1609cc84f553"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - name: Build exact candidate and test ordinary PDF caps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends musl-tools
+          cargo +1.91.1 fmt
+          git diff --exit-code -- . ':!src/documents.rs'
+          git diff -- src/documents.rs
+          git hash-object src/documents.rs
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked ordinary_ -- --nocapture
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server
+          sha256sum target/x86_64-unknown-linux-musl/release/{agent,server}
+      - name: Actual candidate comparison with independently rerun old baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" AIC_REFERENCE_SHA="$8" \
+              "$5" "$6/tests/pdf_short_selected_range_candidate.py" candidate "$6/frozen-upstream" "$7/candidate-report.json" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-short-selected-range-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-short-selected-range-evidence" "$GITHUB_SHA"
+      - name: Prior native PDF text regressions under isolated nonroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            for suite in pdf_public_metadata_native pdf_blank_native pdf_single_line_native pdf_canonical_phrase_native pdf_two_line_native pdf_multi_line_native pdf_variable_leading_native pdf_split_paragraph_native pdf_selected_range_native; do
+              runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" "$5" "$6/tests/$suite.py"
+            done
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-short-selected-range-profile" "$PWD/target/x86_64-unknown-linux-musl/release" "$(command -v python3)" "$PWD"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-short-selected-range-candidate-evidence
+          path: ${{ runner.temp }}/pdf-short-selected-range-evidence/
+          if-no-files-found: warn
+          retention-days: 1
