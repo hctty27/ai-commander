@@ -478,6 +478,7 @@ exit 0
                     $cleanupFailures.Add('standard-owner cleanup timed out')
                 } elseif ($null -eq $ownerCleanup.ExitCode -or $ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed, exit code: ' + $ownerCleanup.ExitCode) }
                 else { Write-Output 'PASS actual standard owner verified all protected synthetic state removed' }
+                if($ownerCleanup.HasExited){$ownerCleanup.Dispose()}
             } catch { $cleanupFailures.Add('standard-owner cleanup logon failed') }
         }
         # Normal owner cleanup precedes removing the exact synthetic directory.
@@ -496,10 +497,28 @@ exit 0
             [SyntheticLogonRights]::ChangeBatchRight($userName,$sid,$false)
             Assert (@([SyntheticLogonRights]::Rights($userName,$sid)) -notcontains 'SeBatchLogonRight') 'only synthetic batch right removed'
         }
-        for($attempt=0;$attempt -lt 12;$attempt++){
+        # Release only our completed standard process handle and wait for
+        # Windows Profile Service to unload this exact synthetic SID normally.
+        if($standard -and $standard.HasExited){$standard.Dispose();$standard=$null}
+        $actualAccount=Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid))
+        Assert ($actualAccount.Name -eq $userName -and $actualAccount.SID.Value -eq $sid) 'profile cleanup bound to original synthetic account'
+        $deadline=[DateTime]::UtcNow.AddSeconds(90)
+        $previousStatus=''
+        while([DateTime]::UtcNow -lt $deadline){
             $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
             if(!$profile){break}
-            try{$profile|Remove-CimInstance -ErrorAction Stop}catch{if(($_.Exception.HResult -band 0xffffffffL) -ne 0x80070020L -and $_.Exception.Message -notmatch '0x80070020|being used by another process'){throw};Start-Sleep -Milliseconds 500}
+            if($profile.SID -ne $sid -or $profile.Special){throw 'Refusing nonfixture or special profile'}
+            $hivePresent=Test-Path -LiteralPath ("Registry::HKEY_USERS\"+$sid)
+            $status="loaded=$($profile.Loaded) refCount=$($profile.RefCount) hivePresent=$hivePresent"
+            if($status -ne $previousStatus){Write-Output "Owned profile cleanup: $status";$previousStatus=$status}
+            if($profile.Loaded -or $hivePresent){Start-Sleep -Seconds 1;continue}
+            try{$profile|Remove-CimInstance -ErrorAction Stop}
+            catch{
+                $sharing=(($_.Exception.HResult -band 0xffffffffL) -eq 0x80070020L -or $_.Exception.Message -match '0x80070020|being used by another process')
+                if(!$sharing){throw}
+                Write-Output 'Owned profile still sharing-locked; waiting for normal unload'
+            }
+            Start-Sleep -Seconds 1
         }
         Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue
         if (Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue) {
