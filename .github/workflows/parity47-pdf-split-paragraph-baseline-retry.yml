@@ -1,0 +1,143 @@
+name: Focused exact46 PDF split-paragraph baseline
+on:
+  push:
+    branches:
+      - 'test/parity47-pdf-split-paragraph-baseline-retry-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pdf-split-paragraph-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage46 and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 66be2c2a4a4aa42b0e78f014d51424d96323d97c
+          test "$(git rev-parse HEAD^^)" = d619561ba88d4545225a319a6c8796a76a7a9519
+          test "$(git rev-parse 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test "$(git show -s --format=%T HEAD^)" = 8e5ba330e6f459b15ebac78d0c068230c8cea04a
+          test "$(git show -s --format=%T HEAD^^)" = a39ffd2a5dbcd456913b840e527e90d34cb7fe7c
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' tests/pdf_split_paragraph_baseline.py tests/pdf_split_paragraph_probe.mjs)"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity47-pdf-split-paragraph-baseline-retry.yml
+          test "$(git rev-parse 'HEAD:tests/pdf_split_paragraph_baseline.py')" = f7abd42f0a4ca4e9f6cb7f6e11efd744ab3021ab
+          test "$(git rev-parse 'HEAD:tests/pdf_variable_leading_probe.mjs')" = 7f233c058b7584ac5dcdee4f35bb63db26f6c7e4
+          test "$(git rev-parse 'HEAD:src/pdf_worker.rs')" = 119b3ef0373728fe0899d84413d564bdef92f0da
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = f4ad9fb49513950f1047c96e3ff8f6e5f2ac43fb
+          test "$(git rev-parse 'HEAD:src/url_read.rs')" = 931a583d07589b104be4660ed28ac426bf3b2ffb
+          test "$(git rev-parse 'HEAD:tests/upstream_read_argument_parity.mjs')" = 722bd9d4ce601eedf99eec1adeabc2bfc84e9043
+          test "$(git rev-parse 'HEAD:src/documents.rs')" = 5c61a5a2fa83065815bb16867016b7b6041e06c0
+          test "$(git rev-parse 'HEAD:src/pdf_images.rs')" = 9a60dc14e521127f8bb626eda090da4a18e10ba9
+          test "$(git rev-parse 'HEAD:tests/pdf_split_paragraph_probe.mjs')" = 0925553fe55ad9c4e41ae0f7731f646586cd4e44
+          python3 -m py_compile tests/pdf_split_paragraph_baseline.py
+          git rev-parse HEAD HEAD^ HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - run: node --check tests/pdf_variable_leading_probe.mjs && node --check tests/pdf_split_paragraph_probe.mjs
+      - name: Build actual frozen upstream with exact lock and PDF parser
+        shell: bash
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/tools/pdf/lib/pdf2md.ts')" = 72d1cb154131a1513be4a719f72aa5f40211adb3
+          test "$(git rev-parse 'HEAD:src/utils/files/pdf.ts')" = a38edbe4aab2a0af8417071cfc7bbd722b62a57e
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./node_modules/@opendocsg/pdf2md/package.json").version')" = 0.3.6
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/@opendocsg/pdf2md"].integrity')" = 'sha512-bq6iZenVAcxZgVnQ/EJsQtBfgj9C+J9qYjvGwFyRTasbkCsN0ehzjhDQPmOmcHL4dN0l3yrrWRtENTp2/CMeDA=='
+          test "$(node -p 'require("./node_modules/unpdf/package.json").version')" = 1.9.1
+          test "$(node -p 'require("./package-lock.json").packages["node_modules/unpdf"].integrity')" = 'sha512-nO1npM2kNyd4hj1fKzUVU6bvnWjDSxI97eycM/DgzI83dYyW+pNRI9NeMQVEfef8fI3Q06i9lkMeE1HxrQqKoA=='
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+          test -f dist/handlers/filesystem-handlers.js
+          sha256sum package-lock.json dist/server.js dist/handlers/filesystem-handlers.js dist/tools/pdf/lib/pdf2md.js
+      - name: Retrieve only exact stage46 verified artifacts from run 51888651310
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-stage46-mcp"
+          mkdir -p "$d"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/hctty27/ai-commander/actions/runs/51888651310/artifacts?per_page=100' -o "$d/run-artifacts.json"
+          python3 - "$d/run-artifacts.json" <<'PY'
+          import json, sys
+          entries={x["id"]: x for x in json.load(open(sys.argv[1]))["artifacts"]}
+          expected={
+              17888908137: ("agent-linux-x86_64-musl-preview", "sha256:82f5390a0ffdc880d39d87b41ac95ae3c88da4981e35ecd82c3ac68813eb0ef8"),
+              17888534503: ("server-linux-x86_64-musl-preview", "sha256:fa1675845f872b000a2e2e87bdf79f8d4854d315676caca9ac838cb30b10ec7e"),
+          }
+          for artifact_id, (name, digest) in expected.items():
+              entry = entries[artifact_id]
+              assert entry["name"] == name and entry["digest"] == digest and not entry["expired"]
+              assert entry["workflow_run"]["id"] == 51888651310
+              assert entry["workflow_run"]["head_sha"] == "d619561ba88d4545225a319a6c8796a76a7a9519"
+          print("PASS exact46 verified artifact IDs, run head and outer digests")
+          PY
+          for id in 17888908137 17888534503; do
+            curl -fsSL --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/hctty27/ai-commander/actions/artifacts/$id/zip" -o "$d/$id.zip"
+          done
+          cd "$d"
+          printf '%s  %s\n' 82f5390a0ffdc880d39d87b41ac95ae3c88da4981e35ecd82c3ac68813eb0ef8 17888908137.zip fa1675845f872b000a2e2e87bdf79f8d4854d315676caca9ac838cb30b10ec7e 17888534503.zip | sha256sum -c -
+          unzip -p 17888908137.zip agent > agent
+          unzip -p 17888908137.zip SHA256SUMS > SHA256SUMS
+          unzip -p 17888534503.zip server > server
+          unzip -p 17888534503.zip SERVER-SHA256SUMS > SERVER-SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 1
+          test "$(wc -l < SERVER-SHA256SUMS)" = 1
+          grep -Ex '[0-9a-f]{64}  agent' SHA256SUMS
+          grep -Ex '[0-9a-f]{64}  server' SERVER-SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum agent server
+          chmod 0755 agent server
+      - name: Original-first actual MCP and exact46 native synthetic PDF split-paragraph comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/pdf-split-paragraph-profile" "$RUNNER_TEMP/pdf-split-paragraph-evidence"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 HOME="$3" AIC_BIN="$4" \
+              "$5" "$6/tests/pdf_split_paragraph_baseline.py" baseline "$6/frozen-upstream" "$7/synthetic-report.json"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/pdf-split-paragraph-profile" "$RUNNER_TEMP/aic-stage46-mcp" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/pdf-split-paragraph-evidence"
+      - name: Preserve actual synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-split-paragraph-baseline-evidence
+          path: ${{ runner.temp }}/pdf-split-paragraph-evidence/
+          if-no-files-found: warn
+          retention-days: 1
