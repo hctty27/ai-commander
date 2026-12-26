@@ -1607,7 +1607,8 @@ fn render_report(lines: &[ReportLine]) -> Option<String> {
             list = n;
             list_x = line.x;
             out.push_str(&line.text);
-            out.push_str(" \n");
+            // Frozen Markdown transformation emits each numbered item as a separate block.
+            out.push_str(" \n\n");
             continue;
         }
         if number.is_some() {
@@ -1696,7 +1697,7 @@ mod report_structure_tests {
         assert_eq!(
             render_report(&rows).as_deref(),
             Some(
-                "# Release plan \n\n## Prepare tasks \n\nCheck the build. \n\n1. Inspect logs. \n2. Verify results. \n3. Save notes. \n## Follow up \n\nOpen the report. Share the result. \n\n\n"
+                "# Release plan \n\n## Prepare tasks \n\nCheck the build. \n\n1. Inspect logs. \n\n2. Verify results. \n\n3. Save notes. \n\n## Follow up \n\nOpen the report. Share the result. \n\n\n"
             )
         );
         let mut bad = rows.clone();
