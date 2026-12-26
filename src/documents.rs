@@ -1073,54 +1073,111 @@ fn ordinary_multi_line_operations(bytes: &[u8], body: &[u8]) -> bool {
     ordinary_multi_line_partitions(bytes, body) == Some(0)
 }
 
+fn ordinary_page_font(doc: &Document, page: lopdf::ObjectId) -> Option<lopdf::ObjectId> {
+    let page = doc.objects.get(&page)?.as_dict().ok()?;
+    if !blank_keys(
+        page,
+        &[
+            b"Type",
+            b"Parent",
+            b"MediaBox",
+            b"CropBox",
+            b"Rotate",
+            b"Resources",
+            b"Contents",
+        ],
+    ) || page.get(b"Type").ok()?.as_name().ok()? != b"Page"
+        || page.get(b"Rotate").ok()?.as_i64().ok()? != 0
+    {
+        return None;
+    }
+    for key in [b"MediaBox".as_slice(), b"CropBox"] {
+        let box_values = page.get(key).ok()?.as_array().ok()?;
+        if box_values.len() != 4
+            || !box_values
+                .iter()
+                .zip([0, 0, 612, 792])
+                .all(|(v, n)| v.as_i64().ok() == Some(n))
+        {
+            return None;
+        }
+    }
+    let resources = page.get(b"Resources").ok()?.as_dict().ok()?;
+    if !blank_keys(resources, &[b"Font"]) {
+        return None;
+    }
+    let fonts = resources.get(b"Font").ok()?.as_dict().ok()?;
+    if !blank_keys(fonts, &[b"F1"]) {
+        return None;
+    }
+    let font_id = fonts.get(b"F1").ok()?.as_reference().ok()?;
+    let font = doc.objects.get(&font_id)?.as_dict().ok()?;
+    if !blank_keys(font, &[b"Type", b"Subtype", b"BaseFont", b"Encoding"])
+        || font.get(b"Type").ok()?.as_name().ok()? != b"Font"
+        || font.get(b"Subtype").ok()?.as_name().ok()? != b"Type1"
+        || font.get(b"BaseFont").ok()?.as_name().ok()? != b"Helvetica"
+        || font.get(b"Encoding").ok()?.as_name().ok()? != b"WinAnsiEncoding"
+    {
+        return None;
+    }
+    Some(font_id)
+}
+
+// Only a flat 2–3-page document with explicit identical geometry and
+// shared canonical F1 resource is in the selected-page tranche. Check
+// before flatten_pages materializes inherited/default attributes. The
+// unselected streams are never decoded by this proof.
+fn ordinary_selected_range(doc: &Document, offset: i64, length: u64) -> Option<()> {
+    let catalog = doc.catalog().ok()?;
+    if !blank_keys(catalog, &[b"Type", b"Pages"]) {
+        return None;
+    }
+    let root_id = catalog.get(b"Pages").ok()?.as_reference().ok()?;
+    let root = doc.objects.get(&root_id)?.as_dict().ok()?;
+    if !blank_keys(root, &[b"Type", b"Kids", b"Count"])
+        || root.get(b"Type").ok()?.as_name().ok()? != b"Pages"
+    {
+        return None;
+    }
+    let kids = root.get(b"Kids").ok()?.as_array().ok()?;
+    if !(2..=3).contains(&kids.len())
+        || root.get(b"Count").ok()?.as_i64().ok()? != kids.len() as i64
+    {
+        return None;
+    }
+    let (start, end) = bounds(kids.len(), offset, length);
+    if end.checked_sub(start)? != 1 {
+        return None;
+    }
+    let mut shared = None;
+    for kid in kids {
+        let id = kid.as_reference().ok()?;
+        let font = ordinary_page_font(doc, id)?;
+        if shared.is_some_and(|prior| prior != font) {
+            return None;
+        }
+        shared = Some(font);
+        let page = doc.objects.get(&id)?.as_dict().ok()?;
+        if page.get(b"Parent").ok()?.as_reference().ok()? != root_id {
+            return None;
+        }
+        let contents = page.get(b"Contents").ok()?.as_reference().ok()?;
+        let stream = doc.objects.get(&contents)?.as_stream().ok()?;
+        if !blank_keys(&stream.dict, &[b"Length"])
+            || usize::try_from(stream.dict.get(b"Length").ok()?.as_i64().ok()?).ok()?
+                != stream.content.len()
+            || stream.content.len() > 1024
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 fn proven_ordinary_page(doc: &Document, page: lopdf::ObjectId, body: &[u8]) -> Option<u8> {
     let prove = || -> Option<u8> {
+        ordinary_page_font(doc, page)?;
         let page = doc.objects.get(&page)?.as_dict().ok()?;
-        if !blank_keys(
-            page,
-            &[
-                b"Type",
-                b"Parent",
-                b"MediaBox",
-                b"CropBox",
-                b"Rotate",
-                b"Resources",
-                b"Contents",
-            ],
-        ) || page.get(b"Type").ok()?.as_name().ok()? != b"Page"
-            || page.get(b"Rotate").ok()?.as_i64().ok()? != 0
-        {
-            return None;
-        }
-        for key in [b"MediaBox".as_slice(), b"CropBox"] {
-            let box_values = page.get(key).ok()?.as_array().ok()?;
-            if box_values.len() != 4
-                || !box_values
-                    .iter()
-                    .zip([0, 0, 612, 792])
-                    .all(|(v, n)| v.as_i64().ok() == Some(n))
-            {
-                return None;
-            }
-        }
-        let resources = page.get(b"Resources").ok()?.as_dict().ok()?;
-        if !blank_keys(resources, &[b"Font"]) {
-            return None;
-        }
-        let fonts = resources.get(b"Font").ok()?.as_dict().ok()?;
-        if !blank_keys(fonts, &[b"F1"]) {
-            return None;
-        }
-        let font_id = fonts.get(b"F1").ok()?.as_reference().ok()?;
-        let font = doc.objects.get(&font_id)?.as_dict().ok()?;
-        if !blank_keys(font, &[b"Type", b"Subtype", b"BaseFont", b"Encoding"])
-            || font.get(b"Type").ok()?.as_name().ok()? != b"Font"
-            || font.get(b"Subtype").ok()?.as_name().ok()? != b"Type1"
-            || font.get(b"BaseFont").ok()?.as_name().ok()? != b"Helvetica"
-            || font.get(b"Encoding").ok()?.as_name().ok()? != b"WinAnsiEncoding"
-        {
-            return None;
-        }
         let id = page.get(b"Contents").ok()?.as_reference().ok()?;
         let stream = doc.objects.get(&id)?.as_stream().ok()?;
         if !blank_keys(&stream.dict, &[b"Length"])
@@ -1217,6 +1274,7 @@ fn apply_multi_line_update(
     budget: &mut PdfResponseBudget,
     index: usize,
     splits: u8,
+    page_number: u32,
 ) {
     let split_count = splits.count_ones() as usize;
     let Some(new_raw) = budget.emitted.checked_add(4 + 2 * split_count) else {
@@ -1225,14 +1283,15 @@ fn apply_multi_line_update(
     if new_raw > 700_000 {
         return;
     }
-    const PREFIX: &str = "<!-- Page: 1 -->\n";
+    // The page number comes only from the existing bounded page loop.
+    let prefix = format!("<!-- Page: {page_number} -->\n");
     let Some(body) = result
         .get("content")
         .and_then(Value::as_array)
         .and_then(|items| items.get(index))
         .and_then(|item| item.get("text"))
         .and_then(Value::as_str)
-        .and_then(|text| text.strip_prefix(PREFIX))
+        .and_then(|text| text.strip_prefix(prefix.as_str()))
     else {
         return;
     };
@@ -1265,7 +1324,7 @@ fn apply_multi_line_update(
     else {
         return;
     };
-    text.replace_range(PREFIX.len().., &new_body);
+    text.replace_range(prefix.len().., &new_body);
     budget.emitted = new_raw;
 }
 
@@ -1275,6 +1334,13 @@ pub(crate) fn pdf_read_local(
     presentation: PdfReadPresentation,
 ) -> Result<Value> {
     let mut doc = checked_pdf(bytes)?;
+    let selected_range = matches!(presentation, PdfReadPresentation::LegacyLocal)
+        && ordinary_selected_range(
+            &doc,
+            a["offset"].as_i64().unwrap_or(0),
+            a["length"].as_u64().unwrap_or(1000),
+        )
+        .is_some();
     let (_, pages) = flatten_pages(&mut doc)?;
     let (start, end) = bounds(
         pages.len(),
@@ -1332,9 +1398,8 @@ pub(crate) fn pdf_read_local(
             && ordinary_two_line_bodies(body.as_bytes()).is_some()
             && proven_single_line_page(&doc, page, body.as_bytes());
         let multi_line = matches!(presentation, PdfReadPresentation::LegacyLocal)
-            && pages.len() == 1
-            && start == 0
-            && end == 1
+            && ((pages.len() == 1 && start == 0 && end == 1)
+                || (selected_range && end.checked_sub(start) == Some(1)))
             && images.is_empty()
             && notes.is_empty()
             && ordinary_multi_line_count(body.as_bytes()).is_some();
@@ -1369,7 +1434,7 @@ pub(crate) fn pdf_read_local(
             two_line_update = Some(content.len());
         }
         if let Some(splits) = multi_line {
-            multi_line_update = Some((content.len(), splits));
+            multi_line_update = Some((content.len(), splits, p));
         }
         content.push(json!({"type":"text","text":text}));
     }
@@ -1381,8 +1446,8 @@ pub(crate) fn pdf_read_local(
     if let Some(index) = two_line_update {
         apply_two_line_update(&mut result, &mut budget, index);
     }
-    if let Some((index, splits)) = multi_line_update {
-        apply_multi_line_update(&mut result, &mut budget, index, splits);
+    if let Some((index, splits, p)) = multi_line_update {
+        apply_multi_line_update(&mut result, &mut budget, index, splits, p);
     }
     Ok(result)
 }
@@ -2515,7 +2580,7 @@ mod pdf_blank_tests {
                     original: 700_000,
                     emitted: old_raw,
                 };
-                apply_multi_line_update(&mut actual, &mut budget, 0, 0);
+                apply_multi_line_update(&mut actual, &mut budget, 0, 0, 1);
                 let fits = old_raw + 4 <= 700_000;
                 assert_eq!(
                     actual["content"][0]["text"],
@@ -2547,7 +2612,7 @@ mod pdf_blank_tests {
                     original: pad.len() + 100,
                     emitted: pad.len() + 100,
                 };
-                apply_multi_line_update(&mut actual, &mut budget, 0, 0);
+                apply_multi_line_update(&mut actual, &mut budget, 0, 0, 1);
                 let fits = target + delta <= max;
                 assert_eq!(
                     actual["content"][0]["text"],
@@ -2682,7 +2747,7 @@ mod pdf_blank_tests {
                     original: 700_000,
                     emitted: old_raw,
                 };
-                apply_multi_line_update(&mut actual, &mut budget, 1, mask);
+                apply_multi_line_update(&mut actual, &mut budget, 1, mask, 1);
                 assert_eq!(
                     actual["content"][1]["text"],
                     if old_raw + growth <= 700_000 {
@@ -2715,7 +2780,7 @@ mod pdf_blank_tests {
                     original: 0,
                     emitted: 100,
                 };
-                apply_multi_line_update(&mut actual, &mut budget, 0, mask);
+                apply_multi_line_update(&mut actual, &mut budget, 0, mask, 1);
                 assert_eq!(
                     actual["content"][0]["text"],
                     if target + wire <= max {
