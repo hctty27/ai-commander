@@ -18,7 +18,7 @@ const STATE: &str = "state";
 const UPGRADE: &str = ".upgrade.json";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -665,11 +665,48 @@ fn unit_arg(raw: &str) -> Result<String> {
         "systemd service paths must use ASCII letters, digits, slash, dot, underscore, hyphen or space; choose a service-safe prefix or run remote in the foreground");
     Ok(format!(r#""{raw}""#))
 }
+fn system_unit(prefix: &Path, uid: u32, gid: u32) -> Result<String> {
+    ensure!(
+        uid != 0 && gid != 0,
+        "system service account must have nonzero uid and gid"
+    );
+    let binary = unit_arg(text_path(&prefix.join(BINARY))?)?;
+    let dir = unit_arg(text_path(prefix)?)?;
+    Ok(format!(
+        "[Unit]\nDescription=AI Commander independent device agent\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nUser={uid}\nGroup={gid}\nExecStart={binary} remote --resume-only --prefix {dir}\nRestart=no\nUMask=0077\nNoNewPrivileges=true\nKillMode=control-group\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target"
+    ))
+}
 pub fn service(args: &[String]) -> Result<()> {
     nonroot()?;
-    let prefix = selected_prefix(args)?;
+    let (system, local) = match args {
+        [flag, rest @ ..] if flag == "--system" => (true, rest),
+        _ => (false, args),
+    };
+    let prefix = selected_prefix(local)?;
     let cfg = get_config(&prefix)?;
     ensure_idle_upgrade(&prefix)?;
+    if system {
+        // Print only after foreground pairing and shutdown. The same state is
+        // revalidated by resume-only on every boot. Never emit credentials.
+        let store = lock_state(&prefix, &cfg, false)?;
+        ensure_idle_upgrade(&prefix)?;
+        ensure!(
+            get_config(&prefix)? == cfg,
+            "launch configuration changed before lock"
+        );
+        verify_binary(&prefix, &cfg)?;
+        ensure!(
+            store.load(&cfg.relay)?.is_some(),
+            "pair in the foreground and stop the agent before preparing its system service"
+        );
+        println!(
+            "{}",
+            system_unit(&prefix, unsafe { libc::geteuid() }, unsafe {
+                libc::getegid()
+            },)?
+        );
+        return Ok(());
+    }
     let binary = unit_arg(text_path(&prefix.join(BINARY))?)?;
     let dir = unit_arg(text_path(&prefix)?)?;
     verify_binary(&prefix, &cfg)?;
@@ -696,6 +733,17 @@ mod tests {
         ] {
             assert!(unit_arg(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn system_unit_uses_fixed_nonroot_identity_and_reconnect_only() {
+        let unit = system_unit(Path::new("/a path"), 1001, 1002).unwrap();
+        assert_eq!(
+            unit,
+            "[Unit]\nDescription=AI Commander independent device agent\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nUser=1001\nGroup=1002\nExecStart=\"/a path/agent\" remote --resume-only --prefix \"/a path\"\nRestart=no\nUMask=0077\nNoNewPrivileges=true\nKillMode=control-group\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target"
+        );
+        assert!(system_unit(Path::new("/valid"), 0, 1001).is_err());
+        assert!(system_unit(Path::new("/valid"), 1001, 0).is_err());
+        assert!(system_unit(Path::new("/bad%path"), 1001, 1001).is_err());
     }
     #[test]
     fn rejects_overlapping_prefix_and_root() {
