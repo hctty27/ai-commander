@@ -991,7 +991,11 @@ impl<'de> serde::Deserialize<'de> for WorkbookInput {
 pub(crate) fn workbook_sheets(bytes: &[u8]) -> Result<Vec<String>> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     archive_parts(&mut archive)?;
-    let xml = read_xml(&mut archive, "xl/workbook.xml")?;
+    workbook_sheet_names(&mut archive)
+}
+
+fn workbook_sheet_names(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>> {
+    let xml = read_xml(archive, "xl/workbook.xml")?;
     ensure!(validate_xml(&xml)? == b"workbook", "invalid workbook root");
     let mut names = Vec::new();
     let mut folded = HashSet::new();
@@ -1268,6 +1272,30 @@ fn ordinary_iso_year(raw: &str) -> Option<u32> {
     Some(year)
 }
 
+// The same immutable package has already passed archive_parts. Metadata
+// reuses this open archive for each sheet, rather than rechecking identical
+// entry headers; all worksheet and relationship checks still run in order.
+pub(crate) fn metadata_layouts(bytes: &[u8]) -> Result<Vec<(String, Position)>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    archive_parts(&mut archive)?;
+    let names = workbook_sheet_names(&mut archive)?;
+    names
+        .into_iter()
+        .map(|name| {
+            let (layout, _) = scan_layout(&mut archive, &name, false)?;
+            Ok((name, layout.last))
+        })
+        .collect()
+}
+
+struct WorksheetIndex {
+    xml: String,
+    numeric: Vec<NumericCell>,
+    formulas: Vec<FormulaHint>,
+    has_inline: bool,
+    iso: BTreeMap<Position, (String, u32)>,
+}
+
 fn layout_inner<'a>(
     bytes: &'a [u8],
     name: &str,
@@ -1275,16 +1303,34 @@ fn layout_inner<'a>(
 ) -> Result<(SheetLayout, Option<DateSource<'a>>)> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let names = archive_parts(&mut archive)?;
-    let path = worksheet_path(&mut archive, name)?;
+    let (layout, index) = scan_layout(&mut archive, name, index_for_read)?;
+    Ok((
+        layout,
+        index.map(|index| DateSource {
+            archive,
+            names,
+            xml: index.xml,
+            numeric: index.numeric,
+            formulas: index.formulas,
+            has_inline: index.has_inline,
+            iso: index.iso,
+        }),
+    ))
+}
+
+fn scan_layout(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    index_for_read: bool,
+) -> Result<(SheetLayout, Option<WorksheetIndex>)> {
+    let path = worksheet_path(archive, name)?;
     let Some(path) = path else {
         return Ok((
             SheetLayout {
                 last: (0, 0),
                 merges: vec![],
             },
-            index_for_read.then(|| DateSource {
-                archive,
-                names,
+            index_for_read.then(|| WorksheetIndex {
                 xml: String::new(),
                 numeric: Vec::new(),
                 formulas: Vec::new(),
@@ -1293,7 +1339,7 @@ fn layout_inner<'a>(
             }),
         ));
     };
-    let xml = read_xml(&mut archive, &path)?;
+    let xml = read_xml(archive, &path)?;
     ensure!(
         validate_xml(&xml)? == b"worksheet",
         "invalid worksheet root"
@@ -1403,9 +1449,7 @@ fn layout_inner<'a>(
     );
     Ok((
         SheetLayout { last, merges },
-        index_for_read.then(|| DateSource {
-            archive,
-            names,
+        index_for_read.then(|| WorksheetIndex {
             xml,
             numeric,
             formulas,
