@@ -1,4 +1,4 @@
-"""STRICTLY TEST MOCK of device wire protocol over loopback TLS.
+"""STRICTLY TEST MOCK of device wire protocol over isolated loopback HTTP.
 Does not import or implement the real relay. Never use outside synthetic CI.
 """
 import argparse
@@ -9,14 +9,12 @@ import json
 import pathlib
 import ntpath
 import secrets
-import ssl
 import struct
 import sys
 import threading
 import time
 import uuid
 
-from tls_fixture import ca, leaf
 
 parser = argparse.ArgumentParser()
 parser.add_argument("root", type=pathlib.Path)
@@ -30,8 +28,6 @@ shared_fixture = (
     if arguments.shared_formula_fixture else None
 )
 root.mkdir(parents=True, exist_ok=True)
-trusted, ca_key = ca(root, "foreground-synthetic-ca")
-cert, key = leaf(root, trusted, ca_key, "foreground-synthetic-leaf")
 token = secrets.token_urlsafe(32)
 device_id = str(uuid.uuid4())
 device_code = secrets.token_urlsafe(32)
@@ -209,9 +205,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain(cert, key)
 # Test-only cleartext loopback avoids changing machine certificate trust.
-(root / "ready.json").write_text(json.dumps({"origin": f"http://127.0.0.1:{server.server_address[1]}/", "ca": str(trusted)}), encoding="utf-8")
+(root / "ready.json").write_text(json.dumps({"origin": f"http://127.0.0.1:{server.server_address[1]}/"}), encoding="utf-8")
 print("MOCK Ready: loopback HTTP only (not real relay)", flush=True)
 server.serve_forever()

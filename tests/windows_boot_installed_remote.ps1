@@ -83,7 +83,6 @@ try {
         Start-Sleep -Milliseconds 200
     }
     $ready = Get-Content -LiteralPath $readyPath -Raw | ConvertFrom-Json
-    Copy-Item -LiteralPath $ready.ca -Destination (Join-Path $fixture 'synthetic-ca.pem')
     # Local synthetic script with no secret; use normal local-script policy.
     # Password never appears in commands, environment, logs, or on disk.
     $body = @'
@@ -100,7 +99,7 @@ $config = Join-Path $prefix 'launch.json'
 $state = Join-Path $prefix 'state'
 $release = Join-Path $base 'release'
 $ready = Join-Path $base 'release.ready'
-$env:AIC_TLS_CA = Join-Path $base 'synthetic-ca.pem'
+Remove-Item Env:AIC_TLS_CA -ErrorAction SilentlyContinue # this dedicated loopback HTTP fixture only
 $report = Join-Path $base 'standard-report.txt'
 $credential = Join-Path $state 'credential.json'
 $history = Join-Path $state 'tool-history.jsonl'
@@ -243,7 +242,7 @@ try {
             if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | ForEach-Object { Add-Content -LiteralPath $report -Value ("AGENT " + ($_ -replace '[A-Za-z0-9_-]{40,}','[redacted]')) } }
         }
     }
-    Check ((Test-Path -LiteralPath $ready) -and -not $child.HasExited) 'actual installed default remote WSS ready with barrier held'
+    Check ((Test-Path -LiteralPath $ready) -and -not $child.HasExited) 'actual installed default remote WS ready with barrier held'
     $moved = Join-Path $prefix 'moved.exe'
     $renamed = $false
     try { [IO.File]::Move($binary,$moved); $renamed=$true }
@@ -367,7 +366,7 @@ exit 0
     Show-Evidence
     if ($standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
     $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
-    Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.read -eq 2 -and $counts.escape -eq 2 -and $counts.usage -eq 2 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0) 'loopback MOCK TLS wire counts: one pair, two ready/read/escape/history/shutdown, two revoke receipts, no errors'
+    Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.read -eq 2 -and $counts.escape -eq 2 -and $counts.usage -eq 2 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0) 'loopback MOCK HTTP wire counts: one pair, two ready/read/escape/history/shutdown, two revoke receipts, no errors'
     Assert $bootDone 'native registered task actual agent lifecycle completed; no reboot proof'
     Write-Output 'Synthetic loopback HTTP wire; pre-login boot not yet tested.'
 } catch {
