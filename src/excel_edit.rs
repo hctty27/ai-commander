@@ -1318,6 +1318,130 @@ fn layout_inner<'a>(
     ))
 }
 
+// The complete original XML validation has already succeeded. This optional
+// index accelerates only ordinary sheetData/row/c/(v|f) shapes. Its capacity
+// bound selects the original slow path, never raises or changes a refusal.
+// Every slice below refers to the same immutable validated XML.
+#[derive(Default)]
+struct OrdinaryWorksheet<'a> {
+    rows: Vec<&'a str>,
+    row_cells: Vec<std::ops::Range<usize>>,
+    cells: Vec<&'a str>,
+    cell_bodies: Vec<&'a str>,
+    cell_children: Vec<std::ops::Range<usize>>,
+    children: Vec<&'a str>,
+}
+
+impl<'a> OrdinaryWorksheet<'a> {
+    fn inspect(xml: &'a str) -> Option<Self> {
+        // Quick-XML positions for a BOM-prefixed source are not interchangeable
+        // with the original byte view. Keep that and unusual shapes on old path.
+        if xml.starts_with('\u{feff}') {
+            return None;
+        }
+        const MAX_INDEX_ELEMENTS: usize = 20_000;
+        let mut reader = Reader::from_str(xml);
+        let mut out = Self::default();
+        let mut depth = 0usize;
+        let mut in_data = false;
+        let mut data_seen = false;
+        let mut row: Option<(usize, usize)> = None;
+        let mut cell: Option<(usize, usize, usize)> = None;
+        let mut leaf: Option<usize> = None;
+        let mut elements = 0usize;
+        loop {
+            let start = usize::try_from(reader.buffer_position()).ok()?;
+            let event = reader.read_event().ok()?;
+            let end = usize::try_from(reader.buffer_position()).ok()?;
+            match event {
+                Event::Start(e) => {
+                    if e.name().as_ref() == b"sheetData" {
+                        if depth != 1 || data_seen {
+                            return None;
+                        }
+                        data_seen = true;
+                        in_data = true;
+                    } else if in_data {
+                        elements += 1;
+                        if elements > MAX_INDEX_ELEMENTS {
+                            return None;
+                        }
+                        match (depth, e.name().as_ref()) {
+                            (2, b"row") => row = Some((start, out.cells.len())),
+                            (3, b"c") => cell = Some((start, end, out.children.len())),
+                            (4, b"v" | b"f") => leaf = Some(start),
+                            _ => return None,
+                        }
+                    }
+                    depth = depth.checked_add(1)?;
+                }
+                Event::Empty(e) => {
+                    if e.name().as_ref() == b"sheetData" {
+                        if depth != 1 || data_seen {
+                            return None;
+                        }
+                        data_seen = true;
+                    } else if in_data {
+                        elements += 1;
+                        if elements > MAX_INDEX_ELEMENTS {
+                            return None;
+                        }
+                        let fragment = xml.get(start..end)?;
+                        match (depth, e.name().as_ref()) {
+                            (2, b"row") => {
+                                out.rows.push(fragment);
+                                out.row_cells.push(out.cells.len()..out.cells.len());
+                            }
+                            (3, b"c") => {
+                                out.cells.push(fragment);
+                                out.cell_bodies.push("");
+                                out.cell_children.push(out.children.len()..out.children.len());
+                            }
+                            (4, b"v" | b"f") => out.children.push(fragment),
+                            _ => return None,
+                        }
+                    }
+                }
+                Event::End(_) => {
+                    depth = depth.checked_sub(1)?;
+                    if in_data {
+                        match depth {
+                            1 => in_data = false,
+                            2 => {
+                                let (at, first) = row.take()?;
+                                out.rows.push(xml.get(at..end)?);
+                                out.row_cells.push(first..out.cells.len());
+                            }
+                            3 => {
+                                let (at, body, first) = cell.take()?;
+                                out.cells.push(xml.get(at..end)?);
+                                out.cell_bodies.push(xml.get(body..start)?);
+                                out.cell_children.push(first..out.children.len());
+                            }
+                            4 => out.children.push(xml.get(leaf.take()?..end)?),
+                            _ => return None,
+                        }
+                    }
+                }
+                Event::Text(t) if in_data && depth < 5 => {
+                    if !t.decode().ok()?.trim().is_empty() {
+                        return None;
+                    }
+                }
+                Event::Text(_) => {}
+                Event::Eof => break,
+                // Complex content inside a sheetData (including inline/rich
+                // strings, entity references, comments or nested values)
+                // retains the exact existing traversal and error ordering.
+                _ if in_data => return None,
+                _ => {}
+            }
+        }
+        (depth == 0 && data_seen && !in_data && row.is_none() && cell.is_none()
+            && leaf.is_none()).then_some(out)
+    }
+}
+
 fn scan_layout(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     name: &str,
@@ -1344,8 +1468,18 @@ fn scan_layout(
         validate_xml(&xml)? == b"worksheet",
         "invalid worksheet root"
     );
-    let data = slices(&xml, Some(b"sheetData"))?;
-    ensure!(data.len() == 1, "worksheet sheetData missing or ambiguous");
+    // Metadata and edit paths remain exactly as before. For ordinary
+    // reads, share bounded spans instead of reparsing every nested fragment.
+    let ordinary = index_for_read.then(|| OrdinaryWorksheet::inspect(&xml)).flatten();
+    let old_rows;
+    let rows = if let Some(index) = &ordinary {
+        index.rows.as_slice()
+    } else {
+        let data = slices(&xml, Some(b"sheetData"))?;
+        ensure!(data.len() == 1, "worksheet sheetData missing or ambiguous");
+        old_rows = slices(body_inner(data[0])?, None)?;
+        old_rows.as_slice()
+    };
     let mut last = (0, 0);
     let mut max = (0, 0);
     let mut populated = HashSet::new();
@@ -1354,11 +1488,19 @@ fn scan_layout(
     let mut formulas = Vec::new();
     let mut has_inline = false;
     let mut iso = BTreeMap::new();
-    for row in slices(body_inner(data[0])?, None)? {
+    for (row_no, &row) in rows.iter().enumerate() {
         let a = attributes(row, "row")?;
         let r: u32 = attr(&a, "r").context("row reference required")?.parse()?;
         ensure!((1..=1048576).contains(&r), "invalid worksheet row");
-        for c in slices(body_inner(row)?, None)? {
+        let old_cells;
+        let (cells, first_cell) = if let Some(index) = &ordinary {
+            let range = &index.row_cells[row_no];
+            (&index.cells[range.clone()], range.start)
+        } else {
+            old_cells = slices(body_inner(row)?, None)?;
+            (old_cells.as_slice(), 0)
+        };
+        for (cell_no, &c) in cells.iter().enumerate() {
             let attrs = attributes(c, "c")?;
             let p = cell(attr(&attrs, "r").context("cell reference required")?)?;
             ensure!(
@@ -1369,8 +1511,15 @@ fn scan_layout(
             let mut has_value = false;
             let kind = attr(&attrs, "t");
             has_inline |= index_for_read && kind == Some("inlineStr");
-            let cell_body = body_inner(c)?;
-            let children = slices(cell_body, None)?;
+            let old_children;
+            let (cell_body, children) = if let Some(index) = &ordinary {
+                let n = first_cell + cell_no;
+                (index.cell_bodies[n], &index.children[index.cell_children[n].clone()])
+            } else {
+                let body = body_inner(c)?;
+                old_children = slices(body, None)?;
+                (body, old_children.as_slice())
+            };
             let sole_inline = kind == Some("inlineStr") && children.len() == 1;
             if index_for_read && kind == Some("d") && attrs.len() == 2 && children.len() == 1 {
                 if let Some(v) = children[0]
@@ -1384,7 +1533,7 @@ fn scan_layout(
                     }
                 }
             }
-            for child in children {
+            for &child in children {
                 let tag = child
                     .trim_start_matches('<')
                     .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
@@ -1632,5 +1781,65 @@ mod inline_extent_tests {
         assert!(layout(&excessive, "Sheet1").is_err());
         assert!(layout_for_read(&excessive, "Sheet1").is_err());
         assert!(write(Some(&excessive), r#"[["next"]]"#, 1024 * 1024).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ordinary_worksheet_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_worksheet_index_matches_old_fragment_views() {
+        for xml in [
+            "<worksheet><dimension ref=\"A1:C2\"/><sheetData>\n<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"/><c r=\"C1\"><f>1+2</f><v>3</v></c></row>\n<row r=\"2\"/></sheetData><mergeCells><mergeCell ref=\"A1:A2\"/></mergeCells></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"> <v/> </c><c r=\"B1\"></c></row></sheetData></worksheet>",
+            "<worksheet><sheetData/></worksheet>",
+            "<worksheet><sheetData>\n</sheetData></worksheet>",
+        ] {
+            assert_eq!(validate_xml(xml).unwrap(), b"worksheet");
+            let index = OrdinaryWorksheet::inspect(xml).unwrap();
+            let data = slices(xml, Some(b"sheetData")).unwrap();
+            let rows = slices(body_inner(data[0]).unwrap(), None).unwrap();
+            assert_eq!(rows, index.rows);
+            for (i, row) in rows.iter().enumerate() {
+                let cells = slices(body_inner(row).unwrap(), None).unwrap();
+                let range = index.row_cells[i].clone();
+                assert_eq!(cells, index.cells[range.clone()]);
+                for (j, cell) in cells.iter().enumerate() {
+                    let n = range.start + j;
+                    let body = body_inner(cell).unwrap();
+                    assert_eq!(body, index.cell_bodies[n]);
+                    assert_eq!(
+                        slices(body, None).unwrap(),
+                        index.children[index.cell_children[n].clone()]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_worksheet_index_falls_back_without_new_refusals() {
+        for xml in [
+            "\u{feff}<worksheet><sheetData/></worksheet>",
+            "<worksheet><sheetData/><sheetData/></worksheet>",
+            "<worksheet><other><sheetData/></other></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>x</t></is></c></row></sheetData></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v><v>1</v></v></c></row></sheetData></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1&amp;2</v></c></row></sheetData></worksheet>",
+            "<worksheet><sheetData><!--comment--><row r=\"1\"/></sheetData></worksheet>",
+            "<worksheet><sheetData><![CDATA[text]]></sheetData></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><other/></c></row></sheetData></worksheet>",
+            "<worksheet><sheetData><other/></sheetData></worksheet>",
+        ] {
+            assert_eq!(validate_xml(xml).unwrap(), b"worksheet");
+            assert!(OrdinaryWorksheet::inspect(xml).is_none(), "{xml}");
+        }
+        // Eligibility cap, not document refusal: a structurally validated
+        // XML with many cells falls through to the exact old coordinate guard.
+        let xml = format!("<worksheet><sheetData><row r=\"1\">{}</row></sheetData></worksheet>",
+            "<c r=\"A1\"><v>1</v></c>".repeat(10_001));
+        assert_eq!(validate_xml(&xml).unwrap(), b"worksheet");
+        assert!(OrdinaryWorksheet::inspect(&xml).is_none());
     }
 }
