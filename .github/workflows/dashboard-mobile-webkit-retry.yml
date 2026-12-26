@@ -1,0 +1,35 @@
+name: Dashboard mobile WebKit retry
+on:
+  push:
+    paths:
+      - '.github/workflows/dashboard-mobile-webkit-retry.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mobile:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install isolated browser test dependencies
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Test only synthetic mobile dashboard flows
+        run: python tests/dashboard_mobile.py ${{ matrix.engine }}
+      - name: Upload synthetic mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-mobile-${{ matrix.engine }}
+          path: dashboard-mobile-screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 3
