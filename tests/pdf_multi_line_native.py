@@ -413,6 +413,8 @@ def expected_bodies(name,numbers,local):
         return ["Alpha beta Gamma delta \n\n\n"] if numbers==[1] else []
     if local and name=="irregular-tie.pdf":
         return ["Alpha beta Gamma \n\n\n"] if numbers==[1] else []
+    if local and name=="irregular-split.pdf":
+        return ["Alpha beta Gamma \n\ndelta \n\n\n"] if numbers==[1] else []
     bodies=QUALIFIER_FULL.get(name,BASELINE_FULL[name]) if local else default_bodies(name)
     return [bodies[p-1] for p in numbers]
 

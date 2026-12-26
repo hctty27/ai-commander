@@ -414,7 +414,8 @@ def default_bodies(name):
     return BASELINE_FULL[name]
 
 def expected_bodies(name,numbers,local):
-    bodies=QUALIFIER_FULL.get(name,BASELINE_FULL[name]) if local else default_bodies(name)
+    split = {"modal-plus-two.pdf":["Alpha beta Gamma \n\ndelta \n\n\n"], "tie-split.pdf":["Alpha beta \n\nGamma \n\n\n"]}
+    bodies=split.get(name,QUALIFIER_FULL.get(name,BASELINE_FULL[name])) if local else default_bodies(name)
     return [bodies[p-1] for p in numbers]
 
 def selections(n):
