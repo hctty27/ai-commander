@@ -1,0 +1,38 @@
+name: Disposable native Windows SCM token diagnostic
+on:
+  push:
+    branches: [test/windows-scm-service-right-once]
+permissions:
+  contents: read
+jobs:
+  token:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Verify exact detached stage53 diagnostic scope
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD^) -ne 'ac6008a28e7b280e3833451d21167e75b542dfdd') { throw 'unexpected child' }
+          if ((git rev-parse HEAD^^) -ne '7db09bce338fa07141cd463bcff334eab20ef201') { throw 'unexpected retry baseline' }
+          if ((git rev-parse HEAD^^^) -ne '029da8db172e6c1a8a4a8bdb1b99672edbcb21de') { throw 'unexpected initial diagnostic' }
+          if ((git rev-parse HEAD^^^^) -ne 'd9287e3b5cb2070178bd807a6ca1d292de24ad5d') { throw 'unexpected stable53' }
+          if ((git rev-parse 'HEAD^^^^^{tree}') -ne 'd220324201ce4c8878758e18c679fe2c476f2341') { throw 'unexpected baseline tree' }
+          if ((git rev-parse 'HEAD^^{tree}') -ne '121839f21719f006187dc5c593d5c0684cb0f85b') { throw 'unexpected diagnostic tree' }
+          if ((git rev-parse 'HEAD^:tests/windows_scm_token_probe.cs') -ne '12e11dc3c6ea37896d14a0f76d9c28910ba75db4') { throw 'unexpected fixture C#' }
+          if ((git rev-parse 'HEAD^:tests/windows_scm_token_probe.ps1') -ne '31215f05891d2ab7bcbb5fc0e248157d13c86fb5') { throw 'unexpected fixture driver' }
+          if ((git rev-parse 'HEAD^:tests/windows_scm_logon_rights.cs') -ne '4aeb4ed150014e017c3ecaacb31b263210bf9e6e') { throw 'unexpected rights helper' }
+          if ((git diff --name-only HEAD^^ HEAD^ | Sort-Object) -join ',' -ne 'tests/windows_scm_logon_rights.cs,tests/windows_scm_token_probe.ps1') { throw 'unexpected diagnostic scope' }
+          if ((git diff --name-only HEAD^ HEAD) -ne '.github/workflows/windows-scm-token-probe.yml') { throw 'unexpected overlay scope' }
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'tests/windows_scm_token_probe.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+          if($errors.Count){throw ($errors | Out-String)}
+      - name: Native SCM start stop token (not boot)
+        shell: powershell
+        run: |
+          & .\tests\windows_scm_token_probe.ps1
+          git diff --exit-code
+          if($LASTEXITCODE -ne 0){throw 'tracked fixture changed'}
