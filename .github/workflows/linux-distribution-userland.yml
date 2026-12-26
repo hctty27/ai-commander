@@ -1,0 +1,113 @@
+name: Focused Linux distribution userland compatibility
+on:
+  push:
+    branches:
+      - 'test/linux-rocky9-ubuntu22-userland-once'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: linux-distribution-userland-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  userland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Rocky Linux 9.9
+            image: docker.io/library/rockylinux@sha256:99ce36ba9fd0abe9237a7afe2f7f5f2d9dc2ec400197f568b2848bf183ba616f
+            os_id: rocky
+            version: '9.9'
+          - name: Ubuntu 22.04
+            image: docker.io/library/ubuntu@sha256:281c5745f657873d78e5531fc5ba8575f46ab7769b94550ac99543f122679986
+            os_id: ubuntu
+            version: '22.04'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact stable source and sole test overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 695ec4eece2240ef480a44afabdefedfbd0eeaa5
+          test "$(git show -s --format=%T HEAD^)" = 4e8c00790ac9d1eb42acac79d8e5268f470710cf
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/linux-distribution-userland.yml
+      - name: Download exact previously verified stable52 static artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export RUNNER_TEMP
+          test "$(gh api repos/hctty27/ai-commander/actions/runs/51939387025 --jq .head_sha)" = 695ec4eece2240ef480a44afabdefedfbd0eeaa5
+          test "$(gh api repos/hctty27/ai-commander/actions/runs/51939387025 --jq .conclusion)" = success
+          mkdir -p "$RUNNER_TEMP/aic-distro-artifacts" "$RUNNER_TEMP/aic-distro-bin"
+          cd "$RUNNER_TEMP/aic-distro-artifacts"
+          gh api repos/hctty27/ai-commander/actions/artifacts/17908339976/zip > agent.zip
+          gh api repos/hctty27/ai-commander/actions/artifacts/17908318793/zip > server.zip
+          gh api repos/hctty27/ai-commander/actions/artifacts/17908174628/zip > harness.zip
+          sha256sum -c <<'SUMS'
+          8d1ed72356e1756a83d8f789694a73ae1f0c3fbfce6d436e7fa8e566c7786b52  agent.zip
+          6c091b138328b146104790811d3d312d7590267d01f5ff91fbf14c382419376e  server.zip
+          34f3ecf7d32bf04e439836d5f9d050d270d81eff7044b10249570aff5e669c2d  harness.zip
+          SUMS
+          python3 - <<'PY'
+          import os, pathlib, zipfile
+          out=pathlib.Path(os.environ["RUNNER_TEMP"])/"aic-distro-bin"
+          for archive, names in (("agent.zip", {"agent","SHA256SUMS"}), ("server.zip", {"server","SERVER-SHA256SUMS"}), ("harness.zip", {"legacy_smoke","LEGACY-SMOKE-SHA256SUMS"})):
+              with zipfile.ZipFile(archive) as z:
+                  assert len(z.namelist()) == len(names) and set(z.namelist()) == names, z.namelist()
+                  for name in names:
+                      (out/name).write_bytes(z.read(name))
+          PY
+          cd "$RUNNER_TEMP/aic-distro-bin"
+          sha256sum -c SHA256SUMS
+          sha256sum -c SERVER-SHA256SUMS
+          sha256sum -c LEGACY-SMOKE-SHA256SUMS
+          sha256sum agent | cut -d' ' -f1 > agent.sha256
+          chmod 0755 agent server legacy_smoke
+          for binary in agent server legacy_smoke; do
+            file "$binary"
+            readelf -l "$binary" > "$RUNNER_TEMP/$binary-readelf.txt"
+            ! grep -q INTERP "$RUNNER_TEMP/$binary-readelf.txt"
+          done
+      - name: Run exact integration harness in pinned distribution userland
+        env:
+          IMAGE: ${{ matrix.image }}
+          EXPECTED_OS: ${{ matrix.os_id }}
+          EXPECTED_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{.Architecture}} {{json .RepoDigests}}'
+          test "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = amd64
+          # No host network, host sockets, credentials, real data, or writes to
+          # mounted artifacts. Ordinary numeric uid/gid, private tmpfs only.
+          timeout 300 docker run --rm --platform linux/amd64 --network none --read-only \
+            --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 256 --memory 1g --cpus 2 --init \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m,mode=1777 \
+            --mount "type=bind,src=$RUNNER_TEMP/aic-distro-bin,dst=/aic,readonly" \
+            -e EXPECTED_OS -e EXPECTED_VERSION -e HOME=/tmp -e TZ=UTC \
+            "$IMAGE" /bin/sh -ec '
+              . /etc/os-release
+              test "$ID" = "$EXPECTED_OS"
+              test "$VERSION_ID" = "$EXPECTED_VERSION"
+              test "$(uname -m)" = x86_64
+              test "$(id -u)" = 65534
+              test "$(id -g)" = 65534
+              test "$(id -un)" = nobody
+              echo "Distribution userland: $PRETTY_NAME; shared host kernel: $(uname -r)"
+              ! command -v node
+              ! command -v rustc
+              mkdir -m 700 /tmp/fixture
+              /aic/legacy_smoke /aic/server /aic/agent /tmp/fixture
+            ' | tee "$RUNNER_TEMP/distro-transcript.txt"
+          grep -Fq 'PASS isolated legacy integration completed' "$RUNNER_TEMP/distro-transcript.txt"
+          grep -Fq 'PASS actual agent paired' "$RUNNER_TEMP/distro-transcript.txt"
+          grep -Fq 'PASS legacy automatic reconnect same device and same process' "$RUNNER_TEMP/distro-transcript.txt"
+          grep -Fq 'PASS legacy confirmed self-logout after uninstall clears only the device credential' "$RUNNER_TEMP/distro-transcript.txt"
+          echo "Userland compatibility verified only, not guest kernel, SELinux or systemd service activation."
