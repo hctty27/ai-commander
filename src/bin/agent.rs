@@ -103,6 +103,35 @@ mod install;
 #[path = "agent/install_windows.rs"]
 mod install_windows;
 use agent_platform::{LocalStop, require_unprivileged};
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemoteMode {
+    Foreground,
+    ResumeOnly,
+    Logout,
+}
+fn remote_mode(flag: &str) -> Result<RemoteMode> {
+    match flag {
+        "--resume-only" => Ok(RemoteMode::ResumeOnly),
+        "--logout" => Ok(RemoteMode::Logout),
+        _ => anyhow::bail!("expected remote [--resume-only | --logout] [--prefix ABS]"),
+    }
+}
+fn installed_remote_args(args: &[String]) -> Result<(Vec<String>, RemoteMode)> {
+    match args {
+        [] => Ok((vec![], RemoteMode::Foreground)),
+        [flag] => Ok((vec![], remote_mode(flag)?)),
+        [pflag, prefix] if pflag == "--prefix" => {
+            Ok((vec![pflag.clone(), prefix.clone()], RemoteMode::Foreground))
+        }
+        [flag, pflag, prefix] if pflag == "--prefix" => {
+            Ok((vec![pflag.clone(), prefix.clone()], remote_mode(flag)?))
+        }
+        [pflag, prefix, flag] if pflag == "--prefix" => {
+            Ok((vec![pflag.clone(), prefix.clone()], remote_mode(flag)?))
+        }
+        _ => anyhow::bail!("expected remote [--resume-only | --logout] [--prefix ABS]"),
+    }
+}
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -129,19 +158,8 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
         Some("remote") => {
-            if args.get(2).is_some_and(|a| a == "--logout")
-                || args.get(4).is_some_and(|a| a == "--logout")
-            {
-                let local = match &args[2..] {
-                    [flag] if flag == "--logout" => vec![],
-                    [flag, pflag, prefix] if flag == "--logout" && pflag == "--prefix" => {
-                        vec![pflag.clone(), prefix.clone()]
-                    }
-                    [pflag, prefix, flag] if pflag == "--prefix" && flag == "--logout" => {
-                        vec![pflag.clone(), prefix.clone()]
-                    }
-                    _ => anyhow::bail!("expected remote --logout [--prefix ABS]"),
-                };
+            let (local, mode) = installed_remote_args(&args[2..])?;
+            if mode == RemoteMode::Logout {
                 #[cfg(unix)]
                 let r = install::remote(&local)?;
                 #[cfg(windows)]
@@ -161,13 +179,17 @@ fn main() -> Result<()> {
             } else {
                 #[cfg(unix)]
                 {
-                    let r = install::remote(&args[2..])?;
-                    run(r.args, Some(r.store))
+                    let r = install::remote(&local)?;
+                    run(r.args, Some(r.store), mode == RemoteMode::ResumeOnly)
                 }
                 #[cfg(windows)]
                 {
-                    let r = install_windows::remote(&args[2..])?;
-                    let result = run(r.args.clone(), Some(r.store.clone()));
+                    let r = install_windows::remote(&local)?;
+                    let result = run(
+                        r.args.clone(),
+                        Some(r.store.clone()),
+                        mode == RemoteMode::ResumeOnly,
+                    );
                     drop(r);
                     result
                 }
@@ -205,7 +227,7 @@ fn main() -> Result<()> {
         Some("uninstall") => install_windows::uninstall(&args[2..]),
         #[cfg(windows)]
         Some("service") => install_windows::service(&args[2..]),
-        _ => run(args, None),
+        _ => run(args, None, false),
     }
 }
 fn validate_relay(raw: &str, allow_remote_https: bool) -> Result<Url> {
@@ -313,7 +335,7 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 #[tokio::main]
-async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
+async fn run(args: Vec<String>, preopened: Option<Arc<Store>>, resume_only: bool) -> Result<()> {
     let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
     let base = validate_relay(
         args.get(1)
@@ -351,6 +373,22 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
     } else {
         root
     };
+    // An explicitly enabled boot service may reconnect with existing local
+    // authorization only. Missing, malformed, or wrong-origin state must fail
+    // before even preparing the networking client; never emit a pairing code.
+    let resumed = if resume_only {
+        Some(
+            store
+                .as_ref()
+                .context("resume-only requires installed private device state")?
+                .load(base.as_str())?
+                .context(
+                    "resume-only requires an existing valid device credential; pair in the foreground first",
+                )?,
+        )
+    } else {
+        None
+    };
     let http = ai_commander::tls_client::http_builder(
         reqwest::Client::builder()
             .no_proxy()
@@ -359,11 +397,15 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>) -> Result<()> {
     )?
     .build()?;
     let mut history = History::open_for_store(store.clone())?;
-    let previous = store
-        .as_ref()
-        .map(|s| s.load(base.as_str()))
-        .transpose()?
-        .flatten();
+    let previous = if resume_only {
+        resumed
+    } else {
+        store
+            .as_ref()
+            .map(|s| s.load(base.as_str()))
+            .transpose()?
+            .flatten()
+    };
     let credential = if let Some(c) = previous {
         c
     } else {
@@ -763,6 +805,49 @@ mod local_options_tests {
             }))
             .is_err()
         );
+    }
+    #[test]
+    fn installed_remote_modes_are_explicit_and_disjoint() {
+        use RemoteMode::*;
+        for (args, mode, expected) in [
+            (vec![], Foreground, vec![]),
+            (vec!["--prefix", "/p"], Foreground, vec!["--prefix", "/p"]),
+            (vec!["--resume-only"], ResumeOnly, vec![]),
+            (
+                vec!["--resume-only", "--prefix", "/p"],
+                ResumeOnly,
+                vec!["--prefix", "/p"],
+            ),
+            (
+                vec!["--prefix", "/p", "--resume-only"],
+                ResumeOnly,
+                vec!["--prefix", "/p"],
+            ),
+            (vec!["--logout"], Logout, vec![]),
+            (
+                vec!["--prefix", "/p", "--logout"],
+                Logout,
+                vec!["--prefix", "/p"],
+            ),
+        ] {
+            let (local, parsed) =
+                installed_remote_args(&args.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+                    .unwrap();
+            assert_eq!(parsed, mode);
+            assert_eq!(local, expected);
+        }
+        for args in [
+            vec!["--prefix"],
+            vec!["--bogus"],
+            vec!["--resume-only", "--logout"],
+            vec!["--resume-only", "--resume-only"],
+            vec!["--logout", "--prefix", "/p", "--resume-only"],
+        ] {
+            assert!(
+                installed_remote_args(&args.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
     }
     #[test]
     fn consumes_command_as_value_and_does_not_reinterpret_flag() {
