@@ -100,6 +100,38 @@ impl Collector {
         false
     }
 }
+// Match the original's JavaScript Number string exponent threshold only.
+// Ordinary numbers and all nonnumeric cell representations remain unchanged.
+// Keep the old decimal length for the existing per-row safety check.
+fn search_number(n: f64, decimal: String) -> String {
+    let magnitude = n.abs();
+    if !n.is_finite() || magnitude == 0.0 || (1e-6..1e21).contains(&magnitude) {
+        return decimal;
+    }
+    let (sign, unsigned) = match decimal.strip_prefix('-') {
+        Some(value) => ("-", value),
+        None => ("", decimal.as_str()),
+    };
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{whole}{fraction}");
+    let Some(first) = digits.bytes().position(|byte| byte != b'0') else {
+        return decimal;
+    };
+    let exponent = whole.len() as i32 - first as i32 - 1;
+    let significant = digits[first..].trim_end_matches('0');
+    let mut result = format!("{sign}{}", &significant[..1]);
+    if significant.len() > 1 {
+        result.push('.');
+        result.push_str(&significant[1..]);
+    }
+    result.push('e');
+    result.push_str(&format!("{exponent:+}"));
+    if result.parse::<f64>().ok().map(f64::to_bits) == Some(n.to_bits()) {
+        result
+    } else {
+        decimal
+    }
+}
 fn cell(data: &Data, formula: bool) -> String {
     match data {
         Data::Empty if formula => "[object Object]".into(),
@@ -150,6 +182,7 @@ fn excel(bytes: &[u8], sink: &mut Collector) -> Result<()> {
         );
         for r in 1..=layout.last.0 {
             let mut row = String::new();
+            let mut legacy_len = 0usize;
             for c in 1..=layout.last.1 {
                 let mut pos = (r, c);
                 for &(lo, hi) in &layout.merges {
@@ -160,17 +193,26 @@ fn excel(bytes: &[u8], sink: &mut Collector) -> Result<()> {
                 }
                 let pos = (pos.0 - 1, pos.1 - 1);
                 let has_formula = formulas.get_value(pos).is_some_and(|f| !f.is_empty());
-                let value = cell(data.get_value(pos).unwrap_or(&Data::Empty), has_formula);
+                let datum = data.get_value(pos).unwrap_or(&Data::Empty);
+                let value = cell(datum, has_formula);
                 if value.trim().is_empty() {
                     continue;
                 }
+                let old_len = value.len();
+                let value = match datum {
+                    Data::Float(n) => search_number(*n, value),
+                    _ => value,
+                };
                 ensure!(
-                    row.len() + value.len() + 1 <= 128 * 1024,
+                    row.len() + value.len() + 1 <= 128 * 1024
+                        && legacy_len + old_len + 1 <= 128 * 1024,
                     "Office search row text limit"
                 );
                 if !row.is_empty() {
-                    row.push(' ')
+                    row.push(' ');
+                    legacy_len += 1;
                 }
+                legacy_len += old_len;
                 row.push_str(&value);
             }
             if !row.is_empty() && sink.add(format!(":{name}!Row{r}"), r as usize, &row) {
@@ -234,4 +276,26 @@ pub(crate) fn extract(
         _ => bail!("unsupported Office format"),
     }
     Ok(sink.hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_number;
+
+    #[test]
+    fn office_search_numeric_exponents() {
+        for (value, expected) in [
+            (1e-7_f64, "1e-7"),
+            (-1e-8, "-1e-8"),
+            (2.5e-9, "2.5e-9"),
+            (1e21, "1e+21"),
+            (-1e22, "-1e+22"),
+            (1e-6, "0.000001"),
+            (1e20, "100000000000000000000"),
+            (1234.56789, "1234.56789"),
+            (0.0, "0"),
+        ] {
+            assert_eq!(search_number(value, value.to_string()), expected);
+        }
+    }
 }
