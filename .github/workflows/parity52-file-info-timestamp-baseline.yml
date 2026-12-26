@@ -1,0 +1,81 @@
+name: Focused exact49 file-info timestamp attribution
+on:
+  push:
+    branches:
+      - 'test/parity52-file-info-timestamp-baseline-once'
+permissions:
+  contents: read
+concurrency:
+  group: file-info-timestamp-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact stage49 source and test-only overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 5d50a7799b18191f215cf0a52c778a5c136112a1
+          test "$(git rev-parse HEAD^^)" = 7de547376aa18505c8ac93269f63087f561a8395
+          test "$(git show -s --format=%T HEAD^)" = 345295be9addf44a5c26a8220c4ac5d8ec353e24
+          test "$(git show -s --format=%T HEAD^^)" = 816d3755dbc41ee9e2fb98afd4e73c548193b882
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git diff --name-only HEAD^^ HEAD^)" = tests/file_info_timestamp_parity_baseline.py
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/parity52-file-info-timestamp-baseline.yml
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = feb947417af52c1bc93537b5601804174adcfcd9
+          test "$(git rev-parse 'HEAD:src/file_view.rs')" = c8ee2e6e24d60f5ef433c911e10d9de674bb0a83
+          test "$(git rev-parse 'HEAD:examples/file_view_reference.rs')" = 2b185bbad34122eb7b3adb87e7e252632daa2ea6
+          test "$(git rev-parse 'HEAD:tests/file_info_timestamp_parity_baseline.py')" = 4e353c7bead687526f5bd5aab06244b3703796b6
+          python3 -m py_compile tests/file_info_timestamp_parity_baseline.py
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Exact old source reference build
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 build --locked --release --example file_view_reference
+          git diff --exit-code
+          sha256sum target/release/examples/file_view_reference
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build exact frozen original
+        working-directory: frozen-upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package.json')" = 27aa393f57ceee096872a4d0569fd196597104d0
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/handlers/filesystem-handlers.ts')" = e79ddaa72b62316d4d8a204ff1292685f1a234a5
+          test "$(git rev-parse 'HEAD:src/tools/filesystem.ts')" = ac9f516d77e2e066f9e5362b63a55c3d31b5d8d0
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          npx --no-install tsc
+          sha256sum package-lock.json dist/handlers/filesystem-handlers.js
+      - name: Actual frozen original and exact49 native timestamp provenance and full wire
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/timestamp-profile"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            test "$(id -u "$1")" -ne 0
+            exec runuser -u "$1" -- env -i PATH="$2" HOME="$3" LANG=C.UTF-8 TZ=UTC "$4" "$5/tests/file_info_timestamp_parity_baseline.py" --upstream "$5/frozen-upstream" --old "$5/target/release/examples/file_view_reference"
+          ' _ "$(id -un)" "$PATH" "$RUNNER_TEMP/timestamp-profile" "$(command -v python3)" "$PWD"
