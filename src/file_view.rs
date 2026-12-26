@@ -459,14 +459,33 @@ pub(crate) fn text_read_held(
     };
     Ok(format!("{status}\n\n{text}"))
 }
+// Match Node 22.12 fs.Stats: conversion of the two timespec fields to
+// f64 milliseconds, then Math.round (half toward positive infinity).
+#[cfg(target_os = "linux")]
+fn node_date_stamp(t: chrono::DateTime<chrono::Utc>) -> String {
+    let ms = t.timestamp() as f64 * 1000.0 + t.timestamp_subsec_nanos() as f64 / 1_000_000.0;
+    let floor = ms.floor();
+    let rounded = if ms - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    };
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(rounded as i64)
+        .map(|date| json!(date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).to_string())
+        .unwrap_or("null".into())
+}
 fn stamp(t: std::io::Result<cap_std::time::SystemTime>) -> String {
     t.ok()
         .map(|x| {
-            json!(
-                chrono::DateTime::<chrono::Utc>::from(x.into_std())
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            )
-            .to_string()
+            let date = chrono::DateTime::<chrono::Utc>::from(x.into_std());
+            #[cfg(target_os = "linux")]
+            {
+                node_date_stamp(date)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                json!(date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).to_string()
+            }
         })
         .unwrap_or("null".into())
 }
