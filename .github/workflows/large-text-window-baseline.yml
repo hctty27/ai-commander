@@ -1,0 +1,82 @@
+name: Large text bounded read differential baseline (isolated)
+on:
+  push:
+    branches: [test/large-text-window-baseline-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact staged parent and test-only overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 8514c2ccf46fce35cbbf6aa3cc52d9747b414d47
+          test "$(git rev-parse HEAD^^)" = 9433655db3cccd3a38a57b782d6d26bbbfa36c54
+          test "$(git rev-parse HEAD^^^)" = d630ca8c52491f20d81b12a48a5b746a35811245
+          test "$(git rev-parse 'HEAD^^^{tree}')" = 6fd19d521f6c9e3ef2fc4651278646a4b13ec8be
+          test "$(git rev-parse 'HEAD^^{tree}')" = dca2d4dd5b8f7a74aea264c0c9fdaf5fc4e42d89
+          test "$(git rev-parse 'HEAD^{tree}')" = 75a99da9999d4670dc02391b7f24bc4a9634b62b
+          test "$(git diff --name-only HEAD^^^ HEAD^^)" = tests/upstream_large_text_window_reference.mjs
+          test "$(git diff --name-only HEAD^^ HEAD^)" = tests/upstream_large_text_window_reference.mjs
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/large-text-window-baseline.yml
+          test "$(git rev-parse 'HEAD:tests/upstream_large_text_window_reference.mjs')" = 3d735ddf351c6af2e112bd3ee6bfcc55637f1850
+          git diff --exit-code
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          git rev-parse HEAD^{tree} > evidence/tree.txt
+          for f in src/file_view.rs src/tools.rs examples/file_view_reference.rs tests/upstream_large_text_window_reference.mjs; do
+            printf '%s %s\n' "$(git rev-parse "HEAD:$f")" "$f"
+          done > evidence/source-blobs.txt
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+      - name: Build exact frozen original using locked dependencies
+        working-directory: frozen-upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          git rev-parse HEAD > ../evidence/upstream-commit.txt
+          node --version > ../evidence/node-version.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build the exact existing native file-view example
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 build --locked --release --example file_view_reference
+          rustc +1.91.1 --version > evidence/rust-version.txt
+          sha256sum target/release/examples/file_view_reference > evidence/binary-sha256.txt
+      - name: Actual original-first snapshots, exact native bounds and scoped timings
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          node --check tests/upstream_large_text_window_reference.mjs
+          node tests/upstream_large_text_window_reference.mjs "$PWD/frozen-upstream" "$PWD/target/release/examples/file_view_reference" "$PWD/evidence" | tee evidence/baseline.log
+          test -s evidence/original-wires.json
+          test -s evidence/native-wires.json
+          sha256sum evidence/original-wires.json evidence/native-wires.json evidence/baseline.log > evidence/wires-sha256.txt
+          git diff --exit-code
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: large-text-window-baseline
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
