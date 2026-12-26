@@ -24,7 +24,8 @@ static class Probe {
  }
  static string Bit(bool b) { return b ? "true" : "false"; }
  static void Report(string sid,string dest) {
-  using(WindowsIdentity id=WindowsIdentity.GetCurrent()) {
+  File.WriteAllText(dest+".entered","entered");
+  try { using(WindowsIdentity id=WindowsIdentity.GetCurrent()) {
    bool owner=id.User.Value==sid, admin=new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
    bool builtin=id.User.Value=="S-1-5-18" || id.User.Value=="S-1-5-19" || id.User.Value=="S-1-5-20";
    bool elevated=Elevated(id.Token); int integrity=Integrity(id.Token);
@@ -32,6 +33,9 @@ static class Probe {
    try { using(FileStream f=File.Open(Process.GetCurrentProcess().MainModule.FileName,FileMode.Open,FileAccess.Write,FileShare.ReadWrite)) {imageWrite=true;} } catch(UnauthorizedAccessException) {} catch(IOException) {}
    string body=String.Join("\n",new string[]{"owner="+Bit(owner),"admin="+Bit(admin),"builtin="+Bit(builtin),"elevated="+Bit(elevated),"integrity="+integrity,"session="+Process.GetCurrentProcess().SessionId,"guard="+Bit(!admin&&!builtin&&!elevated&&integrity<0x3000),"imageWriteOpen="+Bit(imageWrite)});
    File.WriteAllText(dest+".tmp",body); File.Move(dest+".tmp",dest);
+  } } catch(Exception error) {
+   try { File.WriteAllText(dest+".error",error.GetType().FullName+" HRESULT=0x"+error.HResult.ToString("X8")); } catch { }
+   throw;
   }
  }
  sealed class ProbeService:ServiceBase {
