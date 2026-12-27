@@ -36,6 +36,15 @@ with sync_playwright() as p:
  page.locator('#oidc-auth').wait_for(state='visible')
  assert page.locator('html').get_attribute('lang')=='zh-CN'
  assert page.locator('#oidc-link').inner_text()=='使用 Google 账号登录'
+ trigger=page.locator('#language-trigger')
+ trigger.focus();trigger.press('Enter')
+ page.get_by_role('menu').wait_for(state='visible')
+ assert page.get_by_role('menuitemradio').count()==2
+ assert page.locator('#lang-zh').get_attribute('aria-checked')=='true'
+ page.keyboard.press('ArrowDown');page.keyboard.press('Escape')
+ page.get_by_role('menu').wait_for(state='hidden')
+ assert page.evaluate('document.activeElement.id')=='language-trigger'
+ page.locator('#language-trigger').click()
  page.locator('#lang-en').click();assert page.locator('#oidc-link').inner_text()=='Sign in with Google'
  page.screenshot(path='aic-dashboard-signin.png')
  state.update(authenticated=True,csrf='fixture-csrf')
@@ -43,6 +52,7 @@ with sync_playwright() as p:
  assert page.locator('html').get_attribute('lang')=='en'
  assert page.locator('#device-count').inner_text()=='2 devices'
  page.screenshot(path='aic-dashboard-en.png',full_page=True)
+ page.locator('#language-trigger').click()
  page.locator('#lang-zh').click()
  assert page.locator('#device-count').inner_text()=='2 台设备'
  assert page.get_by_text('在线',exact=True).is_visible()
@@ -50,9 +60,11 @@ with sync_playwright() as p:
  page.get_by_text('已复制',exact=True).wait_for()
  assert page.evaluate('navigator.clipboard.readText()')=='https://dashboard.test/mcp'
  # Both short versioned commands copy in full, remain localized, and do not fetch scripts.
- for locale, width in [('zh-CN',320),('en',390),('en',1280)]:
+ for locale, width in [('zh-CN',320),('en',390),('en',768),('en',1280)]:
+  page.locator('#language-trigger').click()
   page.locator('#lang-zh' if locale=='zh-CN' else '#lang-en').click()
   page.set_viewport_size({'width':width,'height':900})
+  assert page.evaluate('Math.abs(document.querySelector("#language-trigger").getBoundingClientRect().height-document.querySelector("#signout").getBoundingClientRect().height)<=1')
   assert page.locator('#copy-install').inner_text()==('复制命令' if locale=='zh-CN' else 'Copy command')
   for platform, script, endpoint in [('linux','install-remote-linux.sh','linux.sh'),('windows','install-remote-windows.ps1','windows.ps1')]:
    page.locator('#install-'+platform).click()
@@ -69,6 +81,7 @@ with sync_playwright() as p:
    assert page.evaluate('navigator.clipboard.readText()')==command
    assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
  assert not any(path.startswith('/install/') for path,*_ in calls)
+ page.locator('#language-trigger').click()
  page.locator('#lang-zh').click()
  page.locator('#pair-code').fill('bad');page.locator('#pair-form button').click()
  page.get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
@@ -76,10 +89,12 @@ with sync_playwright() as p:
  page.locator('#pair-code').fill('abc-123');page.locator('#pair-form button').click()
  page.locator('#pair-confirm').wait_for(state='visible')
  assert page.locator('#pair-name').inner_text()=='Test computer · ABC-123'
+ page.locator('#language-trigger').click()
  page.locator('#lang-en').click();assert page.locator('#pair-name').inner_text()=='Test computer · ABC-123'
  page.locator('#pair-cancel').click();assert page.locator('#pair-confirm').is_hidden()
  page.locator('#pair-form button').click();page.locator('#pair-confirm').wait_for(state='visible')
  page.locator('#pair-approve').click();page.get_by_text('Authorized. Waiting for the device to connect.',exact=True).wait_for()
+ page.locator('#language-trigger').click()
  page.locator('#lang-zh').click()
  page.set_viewport_size({'width':390,'height':844})
  assert page.evaluate('document.documentElement.scrollWidth===innerWidth')

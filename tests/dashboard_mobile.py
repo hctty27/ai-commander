@@ -168,6 +168,7 @@ def mobile_matrix(browser, engine, device):
                     if(e.isTrusted)window.__mobileProof.clicks++;
                   },{once:true});
                 }""")
+                page.locator('#language-trigger').click()
                 page.locator("#lang-en" if alternate=="en" else "#lang-zh").tap()
                 assert page.locator("html").get_attribute("lang")==alternate
                 evidence=page.evaluate("window.__mobileProof")

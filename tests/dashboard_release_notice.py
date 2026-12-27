@@ -116,6 +116,7 @@ with sync_playwright() as p:
             page.on("pageerror",lambda error:errors.append(str(error)))
             page.goto(ORIGIN+"/")
             check(page,lang,width)
+            page.locator('#language-trigger').click()
             page.locator("#lang-zh" if lang=="en" else "#lang-en").click()
             check(page,"zh-CN" if lang=="en" else "en",width)
             assert not errors,errors

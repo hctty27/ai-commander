@@ -1,0 +1,24 @@
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "./LanguageMenu.vue";
+.locale-trigger {
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  background:var(--paper);color:var(--ink);border:1px solid var(--surface-edge);
+  border-radius:12px;height:40px;min-height:40px;padding:0 12px;
+  font-size:13px;font-weight:650;white-space:nowrap;
+}
+.locale-trigger:hover,.locale-trigger[data-state=open]{background:var(--surface-hover)}
+.actions #signout{height:40px;min-height:40px;border-radius:12px;padding-block:0;white-space:nowrap}
+.locale-menu{z-index:99;min-width:156px;padding:5px;border:1px solid var(--surface-edge);border-radius:15px;background:var(--paper);box-shadow:0 12px 34px #14203628;color:var(--ink)}
+.locale-option{display:flex;align-items:center;justify-content:space-between;min-height:44px;padding:8px 12px;border-radius:10px;font-size:14px;font-weight:550;cursor:pointer;outline:none}
+.locale-option[data-highlighted]{background:var(--surface-hover)}
+.locale-check{color:var(--blue);font-weight:700;margin-inline-start:18px}
+@media(max-width:800px),(pointer:coarse){.locale-trigger,.actions #signout{min-height:44px;height:44px}}
+@media(max-width:480px){
+ .header-inner{flex-wrap:nowrap;gap:8px}
+ .brand{font-size:clamp(13px,3.5vw,16px);gap:6px;flex:1;min-width:0}
+ .brand span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .actions{flex:0 0 auto;flex-wrap:nowrap;gap:6px}
+ .locale-trigger,.actions #signout{padding-inline:9px;font-size:12px}
+ .locale-chevron{display:none}
+}
