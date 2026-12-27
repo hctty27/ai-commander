@@ -3789,7 +3789,10 @@ mod installer_routes_tests {
                 js.contains(&format!("https://ai-commander.hcsi.cc{path}")),
                 short
             );
-            if short || path.starts_with("/install/v0.1.0/") || path.starts_with("/install/v0.2.0/") {
+            if short
+                || path.starts_with("/install/v0.1.0/")
+                || path.starts_with("/install/v0.2.0/")
+            {
                 assert_eq!(
                     client.head(&url).send().await.unwrap().status(),
                     StatusCode::METHOD_NOT_ALLOWED
