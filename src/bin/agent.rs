@@ -1,7 +1,10 @@
 use ai_commander::agent_state::{Credential, Store};
 use ai_commander::history::{HISTORY_TOOLS, History};
 use ai_commander::{
-    local_policy::LocalPolicy,
+    local_policy::{
+        LocalPolicy,
+        os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject},
+    },
     tools::Executor,
     wire::{CLOSE_DUPLICATE, CLOSE_REVOKED, CLOSE_SHUTDOWN, Job, Reply, challenge, secret},
 };
@@ -46,6 +49,61 @@ fn canonical_launch_roots(roots: Vec<(PathBuf, bool)>) -> Result<Vec<LaunchRoot>
             Ok(LaunchRoot { path, writable })
         })
         .collect()
+}
+
+// A v3 receipt is a local consent record, not a runtime grant. Presence of
+// an explicit null is refused rather than silently changing legacy schemas.
+fn deserialize_os_user_receipt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<OsUserReceiptV3>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <OsUserReceiptV3 as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+fn actual_os_user_subject() -> Result<OsUserSubject> {
+    require_unprivileged("OS-user consent requires an ordinary local account")?;
+    #[cfg(unix)]
+    {
+        OsUserSubject::linux_uid(unsafe { libc::geteuid() })
+    }
+    #[cfg(windows)]
+    {
+        ai_commander::agent_state::current_os_user_subject()
+    }
+}
+
+fn create_os_user_receipt(cwd: &Path, relay: &str) -> Result<OsUserReceiptV3> {
+    OsUserReceiptV3::from_confirmed_local_install(
+        &actual_os_user_subject()?,
+        cwd,
+        &Url::parse(relay)?.origin().ascii_serialization(),
+    )
+}
+
+fn validate_dormant_os_user_receipt(
+    version: u32,
+    receipt: &OsUserReceiptV3,
+    cwd: &Path,
+    relay: &str,
+    legacy: LegacyScope,
+) -> Result<()> {
+    receipt.validate_launch(
+        version,
+        &actual_os_user_subject()?,
+        cwd,
+        &Url::parse(relay)?.origin().ascii_serialization(),
+        legacy,
+    )
+}
+
+fn require_restricted_launch(version: u32, receipt: Option<&OsUserReceiptV3>) -> Result<()> {
+    ensure!(
+        version != 3 && receipt.is_none(),
+        "OS-user launch is dormant: verified trusted relay grant is required"
+    );
+    Ok(())
 }
 
 fn launch_version(roots: &[LaunchRoot]) -> u32 {

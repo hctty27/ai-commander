@@ -280,6 +280,12 @@ fn current_user_sid() -> Result<String> {
     let sid = unsafe { *buffer.as_ptr().cast::<*const c_void>() };
     sid_string(sid)
 }
+/// Read the actual current process token subject, not a supplied SID.
+/// The binary independently enforces its non-elevated token policy.
+pub fn current_os_user_subject() -> anyhow::Result<crate::local_policy::os_user::OsUserSubject> {
+    crate::local_policy::os_user::OsUserSubject::windows_sid(&current_user_sid()?)
+}
+
 fn descriptor(sid: &str, directory: bool, protected: bool) -> Result<LocalAllocation> {
     // Only the calling token's user. No SYSTEM/Administrators/Everyone grants.
     // In the negative test, omit P (protected), not add a grant.

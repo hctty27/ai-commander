@@ -20,6 +20,87 @@ pub fn digest(s: &str) -> [u8; 32] {
 pub fn challenge(s: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest(s))
 }
+// Dormant versioned pairing vocabulary. No endpoint, credential, handshake,
+// Job or tool currently consumes these types; legacy wire remains unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AccessMode {
+    #[serde(rename = "full_current_account_v1")]
+    FullCurrentAccountV1,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AccessGrantFields")]
+pub struct AccessGrant {
+    mode: AccessMode,
+    grant_id: Uuid,
+    epoch: u64,
+    client_id_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessGrantFields {
+    mode: AccessMode,
+    grant_id: Uuid,
+    epoch: u64,
+    client_id_digest: String,
+}
+
+impl TryFrom<AccessGrantFields> for AccessGrant {
+    type Error = &'static str;
+
+    fn try_from(fields: AccessGrantFields) -> Result<Self, Self::Error> {
+        Self::new(
+            fields.mode,
+            fields.grant_id,
+            fields.epoch,
+            fields.client_id_digest,
+        )
+    }
+}
+
+impl AccessGrant {
+    pub fn new(
+        mode: AccessMode,
+        grant_id: Uuid,
+        epoch: u64,
+        client_id_digest: String,
+    ) -> Result<Self, &'static str> {
+        if grant_id.is_nil() || epoch == 0 {
+            return Err("full-account grant requires a non-nil ID and positive epoch");
+        }
+        if client_id_digest.len() != 64
+            || !client_id_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("full-account grant requires a lowercase SHA-256 client digest");
+        }
+        Ok(Self {
+            mode,
+            grant_id,
+            epoch,
+            client_id_digest,
+        })
+    }
+
+    pub fn mode(&self) -> AccessMode {
+        self.mode
+    }
+
+    pub fn grant_id(&self) -> Uuid {
+        self.grant_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn client_id_digest(&self) -> &str {
+        &self.client_id_digest
+    }
+}
+
 // Device self-revocation is separate from owner administration and MCP.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +143,44 @@ pub fn fail(text: impl Into<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dormant_full_account_grant_is_strict_but_not_authority() {
+        let id = Uuid::new_v4();
+        let value = serde_json::json!({
+            "mode":"full_current_account_v1",
+            "grant_id":id,
+            "epoch":1,
+            "client_id_digest":"a".repeat(64)
+        });
+        let parsed: AccessGrant = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+        assert_eq!(parsed.mode(), AccessMode::FullCurrentAccountV1);
+        assert_eq!(parsed.grant_id(), id);
+        assert_eq!(parsed.epoch(), 1);
+        assert_eq!(parsed.client_id_digest(), "a".repeat(64));
+        for (key, invalid) in [
+            ("mode", serde_json::json!("restricted")),
+            ("grant_id", serde_json::json!(Uuid::nil())),
+            ("epoch", serde_json::json!(0)),
+            ("client_id_digest", serde_json::json!("A".repeat(64))),
+            ("client_id_digest", serde_json::json!("a".repeat(63))),
+            ("client_id_digest", serde_json::json!("g".repeat(64))),
+            ("client_id_digest", Value::Null),
+        ] {
+            let mut bad = value.clone();
+            bad[key] = invalid;
+            assert!(serde_json::from_value::<AccessGrant>(bad).is_err());
+        }
+        let mut extra = value.clone();
+        extra["owner"] = serde_json::json!("forged");
+        assert!(serde_json::from_value::<AccessGrant>(extra).is_err());
+        for key in ["mode", "grant_id", "epoch", "client_id_digest"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<AccessGrant>(missing).is_err());
+        }
+    }
 
     #[test]
     fn legacy_job_without_review_marker_is_not_reviewed() {
