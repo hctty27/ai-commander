@@ -408,7 +408,7 @@ impl Relay {
             )
             .route(
                 "/install/windows.ps1",
-                get(install_windows_v021_pipe).head(reject_install_head),
+                get(install_windows_v022_pipe).head(reject_install_head),
             )
             .route("/install/v0.1.0-preview.1/linux.sh", get(install_linux))
             .route(
@@ -444,8 +444,16 @@ impl Relay {
                 get(install_windows_v021_repair).head(reject_install_head),
             )
             .route(
+                "/install/v0.2.2/windows.ps1",
+                get(install_windows_v022_pipe).head(reject_install_head),
+            )
+            .route(
+                "/install/v0.2.2/windows-repair.ps1",
+                get(install_windows_v022_repair).head(reject_install_head),
+            )
+            .route(
                 "/install/windows-repair.ps1",
-                get(install_windows_v021_repair).head(reject_install_head),
+                get(install_windows_v022_repair).head(reject_install_head),
             )
             .route("/admin/session", get(admin_session_status))
             .route(
@@ -1310,6 +1318,22 @@ async fn install_windows_v021_pipe() -> Response {
 }
 async fn install_windows_v021_repair() -> Response {
     web_asset("text/plain; charset=utf-8", WINDOWS_V021_REPAIR_SCRIPT)
+}
+const WINDOWS_V022_PIPE_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows-v0.2.2.ps1"),
+    "\n}\n"
+);
+const WINDOWS_V022_REPAIR_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows-v0.2.2.ps1"),
+    "\n} -RepairStartup\n"
+);
+async fn install_windows_v022_pipe() -> Response {
+    web_asset("text/plain; charset=utf-8", WINDOWS_V022_PIPE_SCRIPT)
+}
+async fn install_windows_v022_repair() -> Response {
+    web_asset("text/plain; charset=utf-8", WINDOWS_V022_REPAIR_SCRIPT)
 }
 async fn install_linux_v010() -> Response {
     web_asset(
@@ -3942,9 +3966,16 @@ mod installer_routes_tests {
                 true,
             ),
             (
+                "/install/v0.2.2/windows.ps1",
+                WINDOWS_V022_PIPE_SCRIPT.as_bytes(),
+                "34cb377bb6b9f6e3198dfafaebf64be0e83d2bcd9a9d53df3b6f27585c0c244d",
+                false,
+                true,
+            ),
+            (
                 "/install/windows.ps1",
-                WINDOWS_V021_PIPE_SCRIPT.as_bytes(),
-                "5ae5fb7cfdf22170c320ecfa5b4e3eb97613b0e89ee846e69d30020dec4922ea",
+                WINDOWS_V022_PIPE_SCRIPT.as_bytes(),
+                "34cb377bb6b9f6e3198dfafaebf64be0e83d2bcd9a9d53df3b6f27585c0c244d",
                 true,
                 true,
             ),
@@ -3990,10 +4021,15 @@ mod installer_routes_tests {
                         include_bytes!("../scripts/install-remote-windows-v0.2.0.ps1").as_slice(),
                         "078f7494e312848b2463423e85f8416fb52cc48e45efc2e1fa0f140de1512151",
                     )
-                } else {
+                } else if path.starts_with("/install/v0.2.1/") {
                     (
                         include_bytes!("../scripts/install-remote-windows-v0.2.1.ps1").as_slice(),
                         "2de176c56905834d8359f5ad1a0673dcab88f9c1a85ad0468efa60b89223eeb5",
+                    )
+                } else {
+                    (
+                        include_bytes!("../scripts/install-remote-windows-v0.2.2.ps1").as_slice(),
+                        "55a54e5988fbef00b5aaec57dcee7854c8df60ad5f353f933b9cb2b7dd68dcf3",
                     )
                 };
                 assert_eq!(script, raw);
@@ -4008,6 +4044,7 @@ mod installer_routes_tests {
                 || path.starts_with("/install/v0.1.0/")
                 || path.starts_with("/install/v0.2.0/")
                 || path.starts_with("/install/v0.2.1/")
+                || path.starts_with("/install/v0.2.2/")
             {
                 assert_eq!(
                     client.head(&url).send().await.unwrap().status(),
@@ -4022,9 +4059,25 @@ mod installer_routes_tests {
 
         // Explicit repair invokes the same pinned raw installer with only
         // its locally confirmed repair flag. Normal default remains no-op.
-        for repair_path in [
-            "/install/v0.2.1/windows-repair.ps1",
-            "/install/windows-repair.ps1",
+        for (repair_path, expected, raw, hash) in [
+            (
+                "/install/v0.2.1/windows-repair.ps1",
+                WINDOWS_V021_REPAIR_SCRIPT.as_bytes(),
+                include_bytes!("../scripts/install-remote-windows-v0.2.1.ps1").as_slice(),
+                "b3c9d4f1ded0fe52ee77b1fabe221b85eb766f90aaf88522b254fa9d3d1b8670",
+            ),
+            (
+                "/install/v0.2.2/windows-repair.ps1",
+                WINDOWS_V022_REPAIR_SCRIPT.as_bytes(),
+                include_bytes!("../scripts/install-remote-windows-v0.2.2.ps1").as_slice(),
+                "47f144f8daba4bb0a8500778541b724d6c68810b6cc26a5127a8a7e97210a1a1",
+            ),
+            (
+                "/install/windows-repair.ps1",
+                WINDOWS_V022_REPAIR_SCRIPT.as_bytes(),
+                include_bytes!("../scripts/install-remote-windows-v0.2.2.ps1").as_slice(),
+                "47f144f8daba4bb0a8500778541b724d6c68810b6cc26a5127a8a7e97210a1a1",
+            ),
         ] {
             let repair_url = format!("{origin}{repair_path}");
             let response = client.get(&repair_url).send().await.unwrap();
@@ -4043,18 +4096,15 @@ mod installer_routes_tests {
                     .contains_key("access-control-allow-origin")
             );
             let repair = response.bytes().await.unwrap();
-            assert_eq!(repair.as_ref(), WINDOWS_V021_REPAIR_SCRIPT.as_bytes());
+            assert_eq!(repair.as_ref(), expected);
             assert_eq!(
                 repair
                     .strip_prefix(b"& {\n")
                     .and_then(|body| body.strip_suffix(b"\n} -RepairStartup\n"))
                     .unwrap(),
-                include_bytes!("../scripts/install-remote-windows-v0.2.1.ps1").as_slice()
+                raw
             );
-            assert_eq!(
-                format!("{:x}", Sha256::digest(&repair)),
-                "b3c9d4f1ded0fe52ee77b1fabe221b85eb766f90aaf88522b254fa9d3d1b8670"
-            );
+            assert_eq!(format!("{:x}", Sha256::digest(&repair)), hash);
             assert_eq!(
                 client.head(&repair_url).send().await.unwrap().status(),
                 StatusCode::METHOD_NOT_ALLOWED
@@ -4065,6 +4115,7 @@ mod installer_routes_tests {
             );
         }
         assert!(!WINDOWS_V021_PIPE_SCRIPT.ends_with("} -RepairStartup\n"));
+        assert!(!WINDOWS_V022_PIPE_SCRIPT.ends_with("} -RepairStartup\n"));
         for path in ["/devices", "/audit", "/review/pending"] {
             assert_eq!(
                 client
@@ -4112,6 +4163,8 @@ mod installer_routes_tests {
             "/install/windows.ps1/extra",
             "/install/windows-repair.ps1/extra",
             "/install/v0.2.1/windows-repair.ps1/extra",
+            "/install/v0.2.2/windows.ps1/extra",
+            "/install/v0.2.2/windows-repair.ps1/extra",
             "/i/l",
             "/i/w",
         ] {
