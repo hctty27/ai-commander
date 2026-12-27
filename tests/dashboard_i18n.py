@@ -21,7 +21,7 @@ def handle(route):
  if path=='/admin/session': data=state.copy()
  elif path=='/devices': data=devices
  elif path=='/device/verify':
-  if body['user_code']=='BAD': route.fulfill(status=400,content_type='application/json',body='{"error":"SECRET NOT FOR DISPLAY"}');return
+  if body['user_code']=='BADBADBADBAD': route.fulfill(status=400,content_type='application/json',body='{"error":"SECRET NOT FOR DISPLAY"}');return
   data={'device_name':'Test computer','user_code':body['user_code']}
  elif path=='/device/approve': data={'ok':True}
  elif path=='/device/disconnect': devices[0]['status']='offline';data={'isError':False}
@@ -67,7 +67,8 @@ with sync_playwright() as p:
  assert page.locator('#device-count').inner_text()=='2 台设备'
  assert page.get_by_text('在线',exact=True).is_visible()
  page.locator('#copy-endpoint').click()
- page.get_by_text('已复制',exact=True).wait_for()
+ expect(page.locator('#copy-endpoint')).to_have_text('已复制')
+ assert page.locator('#message').text_content()==''
  assert page.evaluate('navigator.clipboard.readText()')=='https://dashboard.test/mcp'
  # Both short versioned commands copy in full, remain localized, and do not fetch scripts.
  for locale, width in [('zh-CN',320),('en',390),('en',768),('en',1280)]:
@@ -75,7 +76,7 @@ with sync_playwright() as p:
   page.locator('#lang-zh' if locale=='zh-CN' else '#lang-en').click()
   page.set_viewport_size({'width':width,'height':900})
   assert page.evaluate('Math.abs(document.querySelector("#language-trigger").getBoundingClientRect().height-document.querySelector("#signout").getBoundingClientRect().height)<=1')
-  assert page.locator('#copy-install').inner_text()==('复制命令' if locale=='zh-CN' else 'Copy command')
+  expect(page.locator('#copy-install')).to_have_text('复制命令' if locale=='zh-CN' else 'Copy command',timeout=3000)
   for platform, script, endpoint in [('linux','install-remote-linux.sh','linux.sh'),('windows','install-remote-windows.ps1','windows.ps1')]:
    page.locator('#install-'+platform).click()
    assert page.locator('#install-'+platform).get_attribute('aria-pressed')=='true'
@@ -88,20 +89,22 @@ with sync_playwright() as p:
    assert ('HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。' if locale=='zh-CN' else 'HTTPS runs the installer directly; the package checksum is verified, not the script.') in page.locator('#app').inner_text()
    assert '<test-directory>' not in command
    page.locator('#copy-install').click()
+   expect(page.locator('#copy-install')).to_have_text('已复制' if locale=='zh-CN' else 'Copied')
+   assert page.locator('#message').text_content()==''
    assert page.evaluate('navigator.clipboard.readText()')==command
    assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
  assert not any(path.startswith('/install/') for path,*_ in calls)
  page.locator('#language-trigger').click()
  page.locator('#lang-zh').click()
- page.locator('#pair-code').fill('bad');page.locator('#pair-form button').click()
+ page.locator('#pair-code').fill('badbadbadbad');page.locator('#pair-form button').click()
  page.get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
  assert not page.get_by_text('SECRET NOT FOR DISPLAY',exact=True).count()
- page.locator('#pair-code').fill('abc-123');page.locator('#pair-form button').click()
+ page.locator('#pair-code').fill('abcdef123456');page.locator('#pair-form button').click()
  page.locator('#pair-confirm').wait_for(state='visible')
- assert page.locator('#pair-name').inner_text()=='Test computer · ABC-123'
+ assert page.locator('#pair-name').inner_text()=='Test computer · ABCDEF123456'
  expect(page.locator('#pair-confirm')).to_be_focused()
  page.locator('#language-trigger').click()
- page.locator('#lang-en').click();assert page.locator('#pair-name').inner_text()=='Test computer · ABC-123'
+ page.locator('#lang-en').click();assert page.locator('#pair-name').inner_text()=='Test computer · ABCDEF123456'
  page.locator('#pair-cancel').click();assert page.locator('#pair-confirm').is_hidden()
  page.locator('#pair-form button').click();page.locator('#pair-confirm').wait_for(state='visible')
  page.locator('#pair-approve').click();page.get_by_text('Authorized. Waiting for the device to connect.',exact=True).wait_for()
@@ -135,8 +138,8 @@ with sync_playwright() as p:
  for path,method,body,headers,post in calls:
   if path in ['/device/verify','/device/approve','/device/disconnect','/device/revoke']:
    assert method=='POST' and headers.get('x-aic-csrf')=='fixture-csrf' and 'authorization' not in headers,(path,headers)
- assert [x[2] for x in calls if x[0]=='/device/verify']==[{'user_code':'BAD'},{'user_code':'ABC-123'},{'user_code':'ABC-123'}]
- assert [x[2] for x in calls if x[0]=='/device/approve']==[{'user_code':'ABC-123'}]
+ assert [x[2] for x in calls if x[0]=='/device/verify']==[{'user_code':'BADBADBADBAD'},{'user_code':'ABCDEF123456'},{'user_code':'ABCDEF123456'}]
+ assert [x[2] for x in calls if x[0]=='/device/approve']==[{'user_code':'ABCDEF123456'}]
  assert [x[2] for x in calls if x[0]=='/device/disconnect']==[{'device_id':'fixture-1'}]
  assert [x[2] for x in calls if x[0]=='/device/revoke']==[{'device_id':'fixture-2'}]
  assert [x[4] for x in calls if x[0]=='/signin/logout']==['csrf=fixture-csrf&consent_id=']*2

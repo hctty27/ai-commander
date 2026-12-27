@@ -11,8 +11,8 @@ A={'client_id':'client-A-'+'a'*80,'client_name_unverified':'Synthetic MCP client
 B={'client_id':'client-B-'+'b'*80,'client_name_unverified':'Synthetic MCP client B','active_redirect_uris':['https://example.invalid/callback/beta','https://example.invalid/callback/second']}
 HOSTILE={'client_id':'client-hostile','client_name_unverified':'<img src=x onerror=alert(1)>','active_redirect_uris':['https://example.invalid/<script>alert(1)</script>']}
 CASES={
- 'ZERO':([],None),'ONE':([A],None),'MANY':([A,B],None),'LOCKED':([A,B],A['client_id']),
- 'STALE':([B],A['client_id']),'HOSTILE':([HOSTILE],None),'FORBID':([A],None),'CONFLICT':([A],None),
+ '000000000002':([],None),'000000000003':([A],None),'000000000004':([A,B],None),'000000000005':([A,B],A['client_id']),
+ '000000000006':([B],A['client_id']),'000000000007':([HOSTILE],None),'000000000008':([A],None),'000000000009':([A],None),
 }
 def fixture(page):
     calls=[];errors=[]
@@ -34,10 +34,10 @@ def fixture(page):
                 if code in CASES:
                     clients,selected=CASES[code]
                     data.update(requested_access=FULL,eligible_clients=clients,selected_client_id=selected)
-                elif code=='INVALID':
+                elif code=='00000000000A':
                     data.update(requested_access='unknown_access')
-            elif code in ('FORBID','CONFLICT'):
-                return r.fulfill(status=403 if code=='FORBID' else 409,content_type='application/json',body='{"error":"UNTRUSTED SERVER DETAIL MUST NOT DISPLAY"}')
+            elif code in ('000000000008','000000000009'):
+                return r.fulfill(status=403 if code=='000000000008' else 409,content_type='application/json',body='{"error":"UNTRUSTED SERVER DETAIL MUST NOT DISPLAY"}')
             else:
                 data={'approved':True}
                 if code in CASES:data['requested_access']=FULL
@@ -77,16 +77,16 @@ def check(page,locale,w,engine):
         }"""),(engine,locale,w)
     def last_approve(expected):
         assert [entry[2] for entry in calls if entry[0]=='/device/approve'][-1]==expected
-    verify('LEGACY')
+    verify('000000000001')
     assert full.count()==0
-    accept();last_approve({'user_code':'LEGACY'})
-    verify('ZERO')
+    accept();last_approve({'user_code':'000000000001'})
+    verify('000000000002')
     expect(full).to_be_visible()
     expect(approve).to_be_disabled()
     assert ('请先连接并授权 MCP 客户端' if zh else 'Connect and authorize an MCP client first') in full.inner_text()
     assert full.locator('input[type=radio]').count()==0
     cancel()
-    verify('ONE')
+    verify('000000000003')
     expect(approve).to_be_enabled()
     expect(full.locator('.client-choice')).to_have_count(1)
     assert ('当前操作系统账户访问范围' if zh else 'Current OS account access') in full.inner_text()
@@ -99,8 +99,8 @@ def check(page,locale,w,engine):
     layout()
     if locale=='zh-CN' and w==390:
         page.screenshot(path=f'pair-scope-{engine}-390-zh-one.png',full_page=True)
-    accept();last_approve({'user_code':'ONE','selected_client_id':A['client_id']})
-    verify('MANY')
+    accept();last_approve({'user_code':'000000000003','selected_client_id':A['client_id']})
+    verify('000000000004')
     expect(approve).to_be_disabled()
     radios=full.get_by_role('radio')
     expect(radios).to_have_count(2)
@@ -119,40 +119,40 @@ def check(page,locale,w,engine):
     layout()
     if locale=='zh-CN' and w in (390,1440):
         page.screenshot(path=f'pair-scope-{engine}-{w}-zh-many.png',full_page=True)
-    accept();last_approve({'user_code':'MANY','selected_client_id':B['client_id']})
-    verify('LOCKED')
+    accept();last_approve({'user_code':'000000000004','selected_client_id':B['client_id']})
+    verify('000000000005')
     expect(approve).to_be_enabled()
     expect(full.locator('.client-choice')).to_have_count(1)
     assert full.get_by_role('radio').count()==0
     assert ('此前选定的客户端（不可更改）' if zh else 'Previously selected client (locked)') in full.inner_text()
-    accept();last_approve({'user_code':'LOCKED','selected_client_id':A['client_id']})
-    verify('STALE')
+    accept();last_approve({'user_code':'000000000005','selected_client_id':A['client_id']})
+    verify('000000000006')
     expect(approve).to_be_disabled()
     assert A['client_id'] in full.inner_text()
     assert full.get_by_role('radio').count()==0
     cancel()
-    verify('HOSTILE')
+    verify('000000000007')
     assert HOSTILE['client_name_unverified'] in full.inner_text()
     assert full.locator('img').count()==0 and full.locator('script').count()==0
     activate(full.locator('summary'))
     assert HOSTILE['active_redirect_uris'][0] in full.inner_text()
     assert full.locator('a').count()==0
     layout();cancel()
-    for value,status in [('FORBID',403),('CONFLICT',409)]:
+    for value,status in [('000000000008',403),('000000000009',409)]:
         verify(value)
         activate(approve)
         expect(panel).to_be_hidden()
         expect(page.locator('#message')).to_have_text(f'请求失败（HTTP {status}）' if zh else f'Request failed: {status}')
         assert 'UNTRUSTED SERVER DETAIL' not in page.locator('body').inner_text()
         last_approve({'user_code':value,'selected_client_id':A['client_id']})
-    code.fill('invalid');activate(page.locator('#pair-form button'))
+    code.fill('00000000000a');activate(page.locator('#pair-form button'))
     expect(page.locator('#message')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
     expect(panel).to_be_hidden()
-    assert [x[2] for x in calls if x[0]=='/device/verify']==[{'user_code':x} for x in ['LEGACY','ZERO','ONE','MANY','LOCKED','STALE','HOSTILE','FORBID','CONFLICT','INVALID']]
+    assert [x[2] for x in calls if x[0]=='/device/verify']==[{'user_code':x} for x in ['000000000001','000000000002','000000000003','000000000004','000000000005','000000000006','000000000007','000000000008','000000000009','00000000000A']]
     assert [x[2] for x in calls if x[0]=='/device/approve']==[
-      {'user_code':'LEGACY'},{'user_code':'ONE','selected_client_id':A['client_id']},
-      {'user_code':'MANY','selected_client_id':B['client_id']},{'user_code':'LOCKED','selected_client_id':A['client_id']},
-      {'user_code':'FORBID','selected_client_id':A['client_id']},{'user_code':'CONFLICT','selected_client_id':A['client_id']}]
+      {'user_code':'000000000001'},{'user_code':'000000000003','selected_client_id':A['client_id']},
+      {'user_code':'000000000004','selected_client_id':B['client_id']},{'user_code':'000000000005','selected_client_id':A['client_id']},
+      {'user_code':'000000000008','selected_client_id':A['client_id']},{'user_code':'000000000009','selected_client_id':A['client_id']}]
     assert all(m=='POST' and csrf=='synthetic-csrf' and not auth for _,m,_,csrf,auth in calls)
     assert not errors,errors
     print('PASS exact synthetic full and legacy pairing owner flow',engine,locale,w,flush=True)

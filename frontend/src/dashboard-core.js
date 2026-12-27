@@ -25,7 +25,6 @@ const zh={
   "Your devices": "我的设备",
   "Connect your computers and use them with AI assistants.": "连接电脑，让 AI 助手直接协助你工作。",
   "Refresh": "刷新",
-  "Refreshed": "已刷新",
   "Registered devices": "已注册设备",
   "Pair a device": "配对设备",
   "Install the client": "安装客户端",
@@ -40,6 +39,8 @@ const zh={
   "Verify the device": "验证设备",
   "Enter the code shown on your device.": "输入设备显示的验证码。",
   "Verification code": "验证码",
+  "Enter the verification code.": "请输入验证码。",
+  "Use the 12-character code (0–9, A–F).": "请输入 12 位验证码（0–9、A–F）。",
   "Device code": "设备验证码",
   "Verify": "验证",
   "Check this device": "确认此设备",
@@ -123,7 +124,16 @@ class UiError extends Error{constructor(key,values={}){super(key);this.key=key;t
 function showError(error){message(error instanceof UiError?error.key:'Request failed. Please try again.',true,error instanceof UiError?error.values:{})}
 
 const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noticeTimer=null,refreshTimer=null;
-function message(key,error=false,values={}){const n=$('message');lastMessage={key,values};n.textContent=t(key,values);n.classList.toggle('error',error);clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{n.textContent='';lastMessage=null},3500)}
+function positionMessage(){
+ if(!lastMessage)return;
+ const header=document.querySelector('.header');
+ if(header)$('message').style.setProperty('--message-top',Math.max(12,Math.ceil(header.getBoundingClientRect().bottom+8))+'px');
+}
+function message(key,error=false,values={}){const n=$('message');lastMessage={key,values};positionMessage();n.textContent=t(key,values);n.classList.toggle('error',error);clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{n.textContent='';lastMessage=null},3500)}
+if(typeof ResizeObserver==='function')new ResizeObserver(positionMessage).observe(document.querySelector('.header'));
+window.addEventListener('scroll',positionMessage,{passive:true});
+window.addEventListener('resize',positionMessage,{passive:true});
+function clearMatchingMessage(key){if(lastMessage?.key===key){clearTimeout(noticeTimer);$('message').textContent='';$('message').classList.remove('error');lastMessage=null}}
 function loggedIn(){return mode==='oidc'?Boolean(csrf):mode==='local'&&Boolean(owner)}
 async function request(path,method='GET',body,signal){
  if(!loggedIn())throw new UiError('Sign in first');
@@ -205,9 +215,21 @@ function revealCredential(visible){
  $('reveal').setAttribute('aria-pressed',String(visible));
 }
 $('reveal').onclick=()=>revealCredential($('credential').type==='password');
+function credentialError(invalid){
+ const field=$('credential'),error=$('credential-error');
+ field.setAttribute('aria-invalid',String(invalid));
+ if(invalid)field.setAttribute('aria-describedby','credential-error');
+ else field.removeAttribute('aria-describedby');
+ error.hidden=!invalid;
+ if(invalid)message('Enter your credential',true);
+ else clearMatchingMessage('Enter your credential');
+}
+$('credential').oninput=()=>credentialError(false);
 $('signin-form').onsubmit=async e=>{
  e.preventDefault();
  if(mode!=='local')return;
+ if(!$('credential').value.trim()){credentialError(true);$('credential').focus();return}
+ credentialError(false);
  const submit=e.currentTarget.querySelector('[type="submit"]');
  submit.disabled=true;
  owner=$('credential').value;
@@ -259,17 +281,20 @@ $('retry').onclick=initAuth;
 const pairView=mountPairPanel(locale,t,installCommands,
  code=>request('/device/verify','POST',{user_code:code}),
  async (code,selectedClientId)=>{const full=selectedClientId!==undefined;const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};const result=await request('/device/approve','POST',body);if(full&&(result.approved!==true||result.requested_access!=='full_current_account_v1'))throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh()},
- async command=>{try{await navigator.clipboard.writeText(command);message('Copied')}catch{message('Copy the command from the field',true)}},
- showError);
-const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);message('Copied')}catch{message('Copy the URL from the field',true)}});
+ async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
+ showError,
+ key=>{if(key)message(key,true);else {clearMatchingMessage('Enter the verification code.');clearMatchingMessage('Use the 12-character code (0–9, A–F).')}});
+const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
 const initialTheme=readTheme();
 applyTheme(initialTheme,false);
 const themeControl=mountTheme(locale,initialTheme,(value)=>{applyTheme(value,true);themeControl.setMode(value)});
 const languageControl=mountLanguage(locale,setLocale);applyLocale();initAuth();
 $('reload').onclick=async()=>{
  const button=$('reload');
+ if(button.disabled)return;
  button.disabled=true;
- try{await refresh();message('Refreshed')}
+ button.setAttribute('aria-busy','true');
+ try{await refresh()}
  catch(e){showError(e)}
- finally{button.disabled=false}
+ finally{button.disabled=false;button.setAttribute('aria-busy','false')}
 };

@@ -2,9 +2,9 @@ name: Dashboard visual and interaction regression
 on:
   push:
     branches: [main]
-    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_device_dialog.py', 'tests/dashboard_connector_copy.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_device_dialog.py', 'tests/dashboard_connector_copy.py', 'tests/dashboard_form_validation.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
   pull_request:
-    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_device_dialog.py', 'tests/dashboard_connector_copy.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_device_dialog.py', 'tests/dashboard_connector_copy.py', 'tests/dashboard_form_validation.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +30,9 @@ jobs:
       - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
       - name: Slow session, early theme and accessible theme controls
         run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
-      - name: Connector copy and public/loopback notice
+      - name: App-owned field validation and actual pairing code format
+        run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
+      - name: Connector, inline copy/refresh feedback, top errors and platform icons
         run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
       - name: Actual device confirmation dialogs
         run: python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}

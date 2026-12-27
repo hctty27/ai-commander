@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
-type Device = { id: string; device_name: string; status: string; release_version?: string }
+import PlatformIcon from './PlatformIcon.vue'
+type Device = { id: string; device_name: string; status: string; release_version?: string; platform?: string }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 type Translate = (key: string, values?: Record<string, unknown>) => string
 const props = defineProps<{
@@ -91,7 +92,7 @@ watch(()=>props.devices,devices=>{
     </div>
     <div v-for="device in devices" :key="device.id" class="row columns">
       <div class="row-info">
-        <svg class="icon computer" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="14" rx="2.5"/><path d="M8 21h8m-4-3v3"/></svg>
+        <PlatformIcon :platform="device.platform" class="computer"/>
         <div>
           <div class="row-name">{{ device.device_name }}</div>
           <div class="row-id">{{ device.id }}</div>
