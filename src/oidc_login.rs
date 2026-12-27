@@ -600,7 +600,13 @@ impl OidcLogin {
                 .session_result(
                     db.lock()
                         .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
-                        .and_then(|db| db.has_browser_session(&digest(token))),
+                        .and_then(|db| {
+                            if db.tenant_ready().is_some() {
+                                db.tenant_has_browser_session(&digest(token))
+                            } else {
+                                db.has_browser_session(&digest(token))
+                            }
+                        }),
                 )
                 .unwrap_or(true);
         }

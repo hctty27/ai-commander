@@ -2027,16 +2027,20 @@ struct AuthenticatedClient(Access);
 
 async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Response {
     if let Some(oauth) = &s.oauth {
-        if s.owner(req.headers())
-            || s.known_device_token(req.headers())
-            || (s.tenant
-                && s.pairing_issuer.as_ref().is_some_and(|issuer| {
-                    bearer(req.headers()).is_some_and(|token| issuer.browser_token_known(token))
-                }))
-            || s.admin_session.as_ref().is_some_and(|(_, login)| {
-                bearer(req.headers()).is_some_and(|token| login.is_browser_token(token))
-            })
-        {
+        let browser_token = bearer(req.headers()).is_some_and(|token| {
+            if s.tenant {
+                // The old OIDC browser lookup is legacy-schema-only. Tenant
+                // mode must use its own exact, fail-closed browser principal.
+                s.pairing_issuer
+                    .as_ref()
+                    .is_none_or(|issuer| issuer.browser_token_known(token))
+            } else {
+                s.admin_session
+                    .as_ref()
+                    .is_some_and(|(_, login)| login.is_browser_token(token))
+            }
+        });
+        if s.owner(req.headers()) || s.known_device_token(req.headers()) || browser_token {
             return oauth.invalid();
         }
         let access = if s.tenant {
