@@ -1,0 +1,76 @@
+# Actual isolated source proof: https://github.com/hctty27/ai-commander/actions/runs/52064531321/job/160984993122
+# Synthetic static package and loopback TLS/WSS only; not a published future
+# package, route activation, actual systemd registration or OS reboot proof.
+name: Linux future installer v2 compatibility
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/install-remote-linux-current-v2.candidate.sh'
+      - 'docs/online-install-linux-v2-candidate.md'
+      - 'tests/online_install_linux_v2.py'
+      - 'tests/tls_fixture.py'
+      - 'src/bin/agent.rs'
+      - 'src/bin/agent/**'
+      - 'src/tools.rs'
+      - 'src/tools/**'
+      - 'src/protocol.rs'
+      - 'src/transport.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/linux-online-install-v2.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/install-remote-linux-current-v2.candidate.sh'
+      - 'docs/online-install-linux-v2-candidate.md'
+      - 'tests/online_install_linux_v2.py'
+      - 'tests/tls_fixture.py'
+      - 'src/bin/agent.rs'
+      - 'src/bin/agent/**'
+      - 'src/tools.rs'
+      - 'src/tools/**'
+      - 'src/protocol.rs'
+      - 'src/transport.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/linux-online-install-v2.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-online-install-v2-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  synthetic-v2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unapproved candidate and fixture syntax
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sh -n scripts/install-remote-linux-current-v2.candidate.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_v2.py").read_text())'
+          sha256sum scripts/install-remote-linux-current-v2.candidate.sh
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Compile actual native v2 artifact
+        run: cargo +1.91.1 build --locked --bin agent --color never
+      - name: Synthetic static package pins and actual nonroot TLS/WSS installer behavior
+        run: sudo python3 -u tests/online_install_linux_v2.py target/debug/agent
