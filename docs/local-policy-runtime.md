@@ -17,7 +17,12 @@ not isolate it from the OS account's filesystem.
 
 This candidate requires owner-controlled private state, rejects overlap with
 state and the executable parent, and uses separate held directory capabilities
-for the selected roots. It does not migrate or persist a new scope; restarting
+for the selected roots. Startup compares every held capability's native
+identity against a no-reparse/no-follow directory chain, including prior
+roots and the protected state/executable chains. On Unix, the opened state
+directory is also checked against the actual held state lock. These are
+startup identity checks, not protection against arbitrary same-account OS
+changes or a terminal sandbox. It does not migrate or persist a new scope; restarting
 without the explicit flags restores the old single-root authority and keeps
 the same existing device credential. Installed launch/service configuration
 does not accept these new flags yet. No remote configuration tool can change

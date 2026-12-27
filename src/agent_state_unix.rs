@@ -59,6 +59,81 @@ impl Store {
         );
         Ok(())
     }
+    /// Multi-root startup only. Compare actual capability identities with
+    /// no-follow directory walks, and the protected state lock with its
+    /// still-open native file. The ordinary legacy path remains unchanged.
+    pub(crate) fn validate_policy_caps(
+        &self,
+        roots: &[(&Path, &cap_std::fs::Dir)],
+        executable_parent: &Path,
+    ) -> Result<()> {
+        use std::{ffi::CString, os::{fd::FromRawFd, unix::ffi::OsStrExt}, path::Component};
+        type Identity = (u64, u64);
+        fn id(file: &File) -> Result<Identity> {
+            let m = file.metadata()?;
+            Ok((m.dev(), m.ino()))
+        }
+        fn open_at(parent: &File, name: &std::ffi::OsStr, directory: bool) -> Result<File> {
+            let name = CString::new(name.as_bytes())?;
+            let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+                | if directory { libc::O_DIRECTORY } else { libc::O_NONBLOCK };
+            let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+        struct Chain {
+            handles: Vec<File>,
+            ids: Vec<Identity>,
+        }
+        fn walk(path: &Path) -> Result<Chain> {
+            ensure!(path.is_absolute() && path.canonicalize()? == path, "policy directory changed");
+            let root = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open("/")?;
+            let mut chain = Chain { ids: vec![id(&root)?], handles: vec![root] };
+            for part in path.components() {
+                match part {
+                    Component::RootDir => {}
+                    Component::Normal(name) => {
+                        let child = open_at(chain.handles.last().unwrap(), name, true)?;
+                        chain.ids.push(id(&child)?);
+                        chain.handles.push(child);
+                    }
+                    _ => anyhow::bail!("invalid policy directory component"),
+                }
+            }
+            Ok(chain)
+        }
+        fn cap_id(cap: &cap_std::fs::Dir) -> Result<Identity> {
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe { libc::fstat(cap.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let stat = unsafe { stat.assume_init() };
+            ensure!(stat.st_mode & libc::S_IFMT == libc::S_IFDIR, "capability is not a directory");
+            Ok((stat.st_dev as u64, stat.st_ino as u64))
+        }
+        fn overlaps(a: &Chain, b: &Chain) -> bool {
+            a.ids.contains(b.ids.last().unwrap()) || b.ids.contains(a.ids.last().unwrap())
+        }
+        let state = walk(&self.dir)?;
+        let state_dir = state.handles.last().unwrap();
+        private(&state_dir.metadata()?, true)?;
+        let lock = open_at(state_dir, std::ffi::OsStr::new("lock"), false)?;
+        private(&lock.metadata()?, false)?;
+        ensure!(lock.metadata()?.nlink() == 1 && id(&lock)? == id(&self._lock)?, "device state directory identity changed");
+        let executable = walk(&executable_parent.canonicalize()?)?;
+        let mut authorized = Vec::new();
+        for (root, cap) in roots {
+            self.validate_root(root)?;
+            let chain = walk(root)?;
+            ensure!(Some(&cap_id(cap)?) == chain.ids.last(), "authorized root capability identity changed");
+            ensure!(!overlaps(&chain, &state) && !overlaps(&chain, &executable), "policy root overlaps protected directory identity");
+            ensure!(!authorized.iter().any(|other| overlaps(&chain, other)), "policy root identities overlap");
+            authorized.push(chain);
+        }
+        Ok(())
+    }
     pub(crate) fn load_preferences(&self) -> Result<Option<Preferences>> {
         let path = self.dir.join("preferences.json");
         let file = match OpenOptions::new()

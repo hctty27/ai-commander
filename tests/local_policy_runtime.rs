@@ -97,11 +97,11 @@ fn local_policy_runtime_file_scope_and_shared_config() -> Result<()> {
     assert_ok(call("write_file", json!({"path":second.join("fresh.txt"),"content":" plus","mode":"append"})));
     assert_eq!(fs::read(second.join("fresh.txt"))?, b"new plus");
     for path in [first.join("denied.txt"), third.join("denied.txt"), outside.join("denied.txt"),
-        state.join("credential.json"), second.join("document.pdf")] {
+        state.join("credential.json"), second.join("document.pdf"), second.join("IMAGE.PNG"), second.join("BOOK.XLSX"), second.join("DOC.DOCX")] {
         assert_error(call("write_file", json!({"path":path,"content":"bad","mode":"rewrite"})));
     }
     for root in [&first, &third, &outside] { assert!(!root.join("denied.txt").exists()); }
-    assert!(!second.join("document.pdf").exists());
+    for name in ["document.pdf", "IMAGE.PNG", "BOOK.XLSX", "DOC.DOCX"] { assert!(!second.join(name).exists()); }
     assert!(store.load(&credential.relay)?.unwrap() == credential);
     assert_error(call("read_file", json!({"path":state.join("credential.json")})));
     assert_error(call("read_file", json!({"path":outside.join("hello.txt")})));

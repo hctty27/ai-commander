@@ -497,6 +497,7 @@ pub struct Executor {
     searches: Arc<Searches>,
     policy: Option<LocalPolicy>,
     additional_roots: Vec<RootCapability>,
+    secondary_scope: bool,
 }
 impl Executor {
     pub fn new(root: &Path) -> Result<Self> {
@@ -515,6 +516,7 @@ impl Executor {
             config: Arc::new(DeviceConfig::default()),
             policy: None,
             additional_roots: Vec::new(),
+            secondary_scope: false,
         })
     }
     pub fn disconnect(&self) -> Result<()> {
@@ -575,6 +577,9 @@ impl Executor {
                 writable: grant.writable(),
             });
         }
+        let mut caps = vec![(self.root.as_path(), &self.dir)];
+        caps.extend(additional.iter().map(|entry| (entry.root.as_path(), &entry.dir)));
+        store.validate_policy_caps(&caps, &protected[1])?;
         self.allow_write = policy.roots()[0].writable();
         self = self.with_commands(policy.allowed_commands().to_vec())
             .with_review_commands(policy.review_commands().to_vec());
@@ -602,6 +607,7 @@ impl Executor {
             searches: Arc::clone(&self.searches),
             policy: None,
             additional_roots: Vec::new(),
+            secondary_scope: true,
         }))
     }
     fn add_policy_config(&self, config: &mut Value) {
@@ -1357,6 +1363,10 @@ impl Executor {
             self.allow_write,
             "file modification not enabled on this device"
         );
+        ensure!(
+            !self.secondary_scope || name == "write_file",
+            "secondary root unsupported for this operation"
+        );
         if matches!(name, "write_file" | "edit_block") {
             read_origin(a)?;
         }
@@ -1432,6 +1442,13 @@ impl Executor {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                ensure!(
+                    !self.secondary_scope
+                        || (!documents::is_special(&ext)
+                            && file_view::image_mime(&ext, false).is_none()
+                            && !matches!(ext.as_str(), "pdf" | "xlsx" | "docx" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif")),
+                    "secondary root supports only ordinary text writes"
+                );
                 if matches!(
                     ext.as_str(),
                     "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
@@ -2219,16 +2236,7 @@ impl Executor {
             if let Some(access) = access {
                 if let Some(path) = a["path"].as_str() {
                     match self.scope_for(Path::new(path), access) {
-                        Ok(Some(scope)) => {
-                            if name == "write_file" {
-                                let ext = file_view::extension(Path::new(path));
-                                if documents::is_special(&ext) || file_view::image_mime(&ext, false).is_some()
-                                    || matches!(ext.as_str(), "pdf" | "xlsx" | "docx" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
-                                    return fail("secondary root supports only ordinary text writes");
-                                }
-                            }
-                            return scope.invoke(name, a);
-                        }
+                        Ok(Some(scope)) => return scope.invoke(name, a),
                         Ok(None) => {}
                         Err(e) => return fail(format!("{e:#}")),
                     }
@@ -2365,6 +2373,43 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_policy_runtime_held_capability_identity_refuses_alias() -> Result<()> {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("aic-cap-identity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&base)?;
+        let base = Cleanup(base.canonicalize()?);
+        let first = base.0.join("first");
+        let second = base.0.join("second");
+        let state = base.0.join("state");
+        let executable = base.0.join("executable");
+        for path in [&first, &second, &executable] {
+            std::fs::create_dir(path)?;
+        }
+        let store = Store::open_for_root(&state, &first)?;
+        let first_cap = Dir::open_ambient_dir(&first, ambient_authority())?;
+        let second_cap = Dir::open_ambient_dir(&second, ambient_authority())?;
+        let state_cap = Dir::open_ambient_dir(&state, ambient_authority())?;
+        let executable_cap = Dir::open_ambient_dir(&executable, ambient_authority())?;
+        store.validate_policy_caps(&[(&first, &first_cap), (&second, &second_cap)], &executable)?;
+        assert!(store.validate_policy_caps(&[(&first, &second_cap)], &executable).is_err());
+        assert!(store.validate_policy_caps(&[(&first, &state_cap)], &executable).is_err());
+        assert!(store.validate_policy_caps(&[(&state, &state_cap)], &executable).is_err());
+        assert!(store.validate_policy_caps(&[(&executable, &executable_cap)], &executable).is_err());
+        assert!(store.validate_policy_caps(&[(&first, &first_cap), (&first, &first_cap)], &executable).is_err());
+        #[cfg(unix)]
+        {
+            let alias = base.0.join("alias");
+            std::os::unix::fs::symlink(&first, &alias)?;
+            assert!(store.validate_policy_caps(&[(&alias, &first_cap)], &executable).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn plain_edit_intent_rejects_conflicting_and_malformed_fields() {
         for args in [
