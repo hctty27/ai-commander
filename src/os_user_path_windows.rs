@@ -588,6 +588,8 @@ impl OsUserPathContext {
         ensure!(file_id(pin.file.as_raw_handle())?==expected,"held move source identity changed");
         rename_no_replace(&pin,&target.parent,&target.relative)?;
         ensure!(file_id(pin.file.as_raw_handle())?==expected,"held moved identity changed");
+        self.revalidate_parent(source)?;
+        self.revalidate_parent(target)?;
         let post=self.resolve(&target.requested,OsUserPathIntent::Entry)?;
         ensure!(self.same_existing_entry(source,&post)?,"moved target identity differs");
         ensure!(existing_id(&source.effective)?.is_none(),"move source name unexpectedly retained");
@@ -606,14 +608,26 @@ impl OsUserPathContext {
             && before.guard.expected_leaf == after.guard.expected_leaf)
     }
 
+    /// Recheck the held parent identity after an intentional atomic
+    /// mutation. The expected old leaf ID does not survive replacement.
+    pub(crate) fn revalidate_parent(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
+        for pin in self.cwd_pins.iter().chain(&self.home_pins) {
+            pin.recheck()?;
+        }
+        let protected = self.protected_ids()?;
+        for pin in &resolved.guard.parent_pins {
+            pin.recheck()?;
+            ensure!(!protected.contains(&pin.id), "protected parent identity refused");
+        }
+        ensure!(file_id(resolved.parent.as_raw_handle())? == resolved.guard.parent_pins.last().context("missing held parent")?.id, "OS-user parent handle changed");
+        Ok(())
+    }
+
     /// Recheck before operation; read dispatch must discard data if after-read
     /// recheck fails. A mutation must instead bind its actual opened target
     /// and use the existing atomic kernel; path pre/post alone cannot undo I/O.
     pub(crate) fn revalidate(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
-        for pin in &resolved.guard.parent_pins {
-            pin.recheck()?;
-        }
-        ensure!(file_id(resolved.parent.as_raw_handle())? == resolved.guard.parent_pins.last().context("missing held parent")?.id, "OS-user parent handle changed");
+        self.revalidate_parent(resolved)?;
         let current = self.resolve(&resolved.requested, resolved.guard.intent)?;
         ensure!(
             current.effective == resolved.effective

@@ -107,6 +107,10 @@ fn main() -> anyhow::Result<()> {
     context.move_existing_entry(&moved_from,&moved_to)?;
     let post=context.resolve(Path::new("../secondary/moved.txt"),Entry)?;
     ensure!(context.same_existing_entry(&moved_from,&post)? && fs::read_to_string(secondary.join("moved.txt"))?=="MOVE SENTINEL" && !primary.join("move.txt").exists());
+    context.revalidate_parent(&moved_from)?;
+    context.revalidate_parent(&moved_to)?;
+    ensure!(context.revalidate(&moved_from).is_err() && context.revalidate(&moved_to).is_err(),"expired old leaf should not revalidate after move");
+    println!("PASS post-move held parent revalidation, old leaf expectations expired");
     println!("PASS held native cross-parent no-replace move, exact source identity and bytes retained");
     let occupied_source=primary.join("occupied-source.txt");
     let occupied_target=secondary.join("occupied-target.txt");
@@ -130,6 +134,8 @@ fn main() -> anyhow::Result<()> {
     fs::rename(&old,race_dir.join("old.txt"))?;
     fs::write(&old,b"REPLACEMENT")?;
     ensure!(context.revalidate(&race).is_err(),"changed leaf accepted");
+    context.revalidate_parent(&race)?;
+    println!("PASS changed leaf does not invalidate unchanged held parent");
     println!("PASS held parent rename refused and replaced leaf revalidation failed");
     drop(race);drop(moved_to);drop(moved_from);drop(nested);drop(junction);drop(out);drop(list);drop(context);
     fs::remove_file(&hardlink)?;
