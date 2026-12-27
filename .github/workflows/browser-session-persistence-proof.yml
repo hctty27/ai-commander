@@ -1,0 +1,59 @@
+name: Persistent browser session isolated proof
+on:
+  push:
+    branches: [test/browser-session-persistence-once]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin exact product candidate
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = "b109fa0438ad364dab5df390ffc5b506a07e0d4b"
+          test "$(git rev-parse HEAD^^)" = "fef275983fbffffea64afb45b3e6c45661ebbcdf"
+          test "$(git rev-parse 'b109fa0438ad364dab5df390ffc5b506a07e0d4b^{tree}')" = "3d788f1f5379799ccd328bb6a3323e6c03da88b8"
+          test "$(git rev-parse 'fef275983fbffffea64afb45b3e6c45661ebbcdf^{tree}')" = 7317c7658f32fc8c98813cd4b05d84a54f5794cd
+          test "$(git diff --name-only HEAD^^ HEAD^ | sort | paste -sd ' ')" = "src/oauth_db.rs src/oauth_issuer.rs src/oidc_login.rs tests/oidc_login.py"
+          test "$(git rev-parse HEAD:src/oauth_db.rs)" = 72dc4fa32f1ec0305249d3c40676c8f7ce07db43
+          test "$(git rev-parse HEAD:src/oauth_issuer.rs)" = 8682aefa1d518155cc4258bbc75976af3b8d4330
+          test "$(git rev-parse HEAD:src/oidc_login.rs)" = 3c27bdd4fa5049277abaf7fb542ae1e9da5d49a4
+          test "$(git rev-parse HEAD:tests/oidc_login.py)" = a5b9a3797e893c1eeb4d361c19b10aeecfa87849
+          mkdir evidence
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Actual locked Rust build and browser session DB tests
+        run: |
+          set -euxo pipefail
+          if cargo +1.91.1 fmt --check >evidence/fmt.log 2>&1; then echo PASS >evidence/fmt-verdict.txt; else echo FAIL >evidence/fmt-verdict.txt; cat evidence/fmt.log; fi
+          cargo +1.91.1 test --locked --lib browser_sessions_legacy_schema_expiry_rotation_and_fail_closed -- --nocapture | tee evidence/unit.log
+          grep -q '1 passed' evidence/unit.log
+          cargo +1.91.1 build --locked
+          sha256sum target/debug/{server,auth_server,agent} > evidence/binary-sha256.txt
+      - name: Actual isolated signed browser session, restart, logout, failure
+        run: |
+          set -euxo pipefail
+          python3 -m py_compile tests/oidc_login.py
+          python3 tests/oidc_login.py | tee evidence/oidc.log
+          grep -F 'PASS persistent browser cookie fixed seven-day lifetime and security flags' evidence/oidc.log
+          grep -F 'PASS named browser session and csrf persist across actual authority restart' evidence/oidc.log
+          grep -F 'PASS expired browser session rejected across restart' evidence/oidc.log
+          grep -F 'PASS logout remains invalid across a second actual restart' evidence/oidc.log
+          grep -F 'PASS storage failure denies signed login without issuing session cookie' evidence/oidc.log
+          git diff --exit-code
+          grep -qx PASS evidence/fmt-verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-session-persistence-proof
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
