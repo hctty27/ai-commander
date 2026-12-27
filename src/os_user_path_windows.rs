@@ -595,7 +595,7 @@ impl OsUserPathContext {
         let requested = requested(&self.cwd, &self.home, path)?;
         let effective = match intent {
             OsUserPathIntent::Target => target_path(&requested, 0, 0)?,
-            OsUserPathIntent::Entry => match (requested.parent(), requested.file_name()) {
+            OsUserPathIntent::Entry | OsUserPathIntent::TraversalEntry => match (requested.parent(), requested.file_name()) {
                 (Some(parent), Some(leaf)) => target_path(parent, 0, 0)?.join(leaf),
                 _ => bail!("OS-user entry operation cannot target a drive root"),
             },
@@ -635,13 +635,14 @@ impl OsUserPathContext {
         // For a final reparse entry the parent is canonical, but a link to a
         // protected control must still be denied even if moving the link
         // rather than its target. No reparse entry operation is activated here.
-        if matches!(intent, OsUserPathIntent::Entry) {
+        if matches!(intent, OsUserPathIntent::Entry | OsUserPathIntent::TraversalEntry) {
             if let Ok(meta) = fs::symlink_metadata(&effective) {
                 if meta.file_attributes() & REPARSE != 0 {
                     let target = target_path(&effective, 0, 0)?;
                     for control in &self.protected {
                         ensure!(
-                            !contains(&control.path, &target) && !contains(&target, &control.path),
+                            !contains(&control.path, &target)
+                                && (!matches!(intent, OsUserPathIntent::Entry) || !contains(&target, &control.path)),
                             "protected control alias refused"
                         );
                     }
@@ -714,6 +715,19 @@ impl OsUserPathContext {
                 intent,
             },
         })
+    }
+
+    /// Read-only traversal must skip every final reparse point (including
+    /// directory junctions). Inspect a native no-follow handle and compare its
+    /// FileID to the exact retained guard; no ambient path fallback.
+    pub(crate) fn is_reparse_entry(&self, resolved: &ResolvedOsUserPath) -> Result<bool> {
+        self.revalidate(resolved)?;
+        let expected = resolved.guard.expected_leaf.context("search entry missing")?;
+        let pin = Pin::open(&resolved.effective, false)?;
+        ensure!(pin.id == expected, "search entry identity changed");
+        let reparse = pin.attributes & REPARSE != 0;
+        self.revalidate(resolved)?;
+        Ok(reparse)
     }
 
     /// Narrow same-volume ordinary single-link file move to an unoccupied

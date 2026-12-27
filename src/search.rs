@@ -510,6 +510,177 @@ impl Query {
                 .any(|r| !r.exclude && r.matches_positive_file(path))
     }
 }
+// Existing bounded scan has one I/O source. OS-user workers own the
+// validated context and root guard across the asynchronous session;
+// individual operands get a separate native guard through metadata and
+// byte I/O. A legacy source preserves its exact old capability semantics.
+enum SearchStart<'a> {
+    Legacy { dir: &'a Dir, base: &'a Path, root: Option<PathBuf> },
+    #[cfg(any(target_os = "linux", windows))]
+    Held {
+        context: Arc<crate::os_user_path::OsUserPathContext>,
+        resolved: Option<crate::os_user_path::ResolvedOsUserPath>,
+    },
+}
+enum WorkerScope {
+    Legacy { dir: Dir, base: PathBuf, root: PathBuf },
+    #[cfg(any(target_os = "linux", windows))]
+    Held {
+        context: Arc<crate::os_user_path::OsUserPathContext>,
+        resolved: crate::os_user_path::ResolvedOsUserPath,
+        base: PathBuf,
+        root: PathBuf,
+    },
+}
+impl SearchStart<'_> {
+    fn ensure_root(&self) -> Result<()> {
+        match self {
+            Self::Legacy { root, .. } => ensure!(root.is_some(), "missing authorized search path"),
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Held { resolved, .. } => ensure!(resolved.is_some(), "missing held search path"),
+        }
+        Ok(())
+    }
+    fn prepare(self) -> Result<WorkerScope> {
+        match self {
+            Self::Legacy { dir, base, root } => {
+                let root = root.context("missing authorized search path")?;
+                let meta = dir.symlink_metadata(&root).context("search root missing or inaccessible")?;
+                ensure!(meta.is_dir() || meta.is_file(), "search root must be regular file or directory");
+                let canonical = dir.canonicalize(&root)?;
+                let dc = dir.try_clone()?;
+                Ok(WorkerScope::Legacy { dir: dc, base: base.to_owned(), root: canonical })
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Held { context, resolved } => {
+                let resolved = resolved.context("missing held search path")?;
+                context.revalidate(&resolved)?;
+                let meta = resolved.parent.symlink_metadata(&resolved.relative)?;
+                ensure!(meta.is_dir() || meta.is_file(), "search root must be regular file or directory");
+                let (base, root) = match (resolved.requested.parent(), resolved.requested.file_name()) {
+                    (Some(parent), Some(leaf)) => (parent.to_owned(), PathBuf::from(leaf)),
+                    _ => (resolved.requested.clone(), PathBuf::from(".")),
+                };
+                Ok(WorkerScope::Held { context, resolved, base, root })
+            }
+        }
+    }
+}
+impl WorkerScope {
+    fn scan(&self, session: &Session, query: &Query) -> Result<(&'static str, Option<String>)> {
+        match self {
+            Self::Legacy { dir, base, root } => scan(dir, base, root, session, query),
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Held { context, resolved, base, root } => {
+                let io = SearchIo {
+                    dir: &resolved.parent,
+                    base,
+                    held: Some(HeldSearchIo { context, resolved, root }),
+                };
+                scan_io(&io, root, session, query)
+            }
+        }
+    }
+}
+struct SearchIo<'a> {
+    dir: &'a Dir,
+    base: &'a Path,
+    #[cfg(any(target_os = "linux", windows))]
+    held: Option<HeldSearchIo<'a>>,
+}
+#[cfg(any(target_os = "linux", windows))]
+struct HeldSearchIo<'a> {
+    context: &'a crate::os_user_path::OsUserPathContext,
+    resolved: &'a crate::os_user_path::ResolvedOsUserPath,
+    root: &'a Path,
+}
+#[cfg(any(target_os = "linux", windows))]
+enum HeldSearchOperand<'a> {
+    Root(&'a crate::os_user_path::ResolvedOsUserPath),
+    Child(crate::os_user_path::ResolvedOsUserPath),
+}
+#[cfg(any(target_os = "linux", windows))]
+impl HeldSearchOperand<'_> {
+    fn resolved(&self) -> &crate::os_user_path::ResolvedOsUserPath {
+        match self { Self::Root(root) => root, Self::Child(child) => child }
+    }
+}
+struct SearchOperand<'a> {
+    dir: &'a Dir,
+    path: &'a Path,
+    #[cfg(any(target_os = "linux", windows))]
+    held: Option<(&'a crate::os_user_path::OsUserPathContext, HeldSearchOperand<'a>)>,
+}
+impl<'a> SearchIo<'a> {
+    fn legacy(dir: &'a Dir, base: &'a Path) -> Self {
+        Self { dir, base, #[cfg(any(target_os = "linux", windows))] held: None }
+    }
+    fn operand<'b>(&'b self, path: &'b Path) -> Result<SearchOperand<'b>> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(held) = &self.held {
+            // Do not let an asynchronous traversal continue under an
+            // exchanged root or stale identity. No ambient root authority.
+            held.context.revalidate(held.resolved).map_err(|_| anyhow::anyhow!("held search root changed or protected"))?;
+            let selected = if path == held.root {
+                HeldSearchOperand::Root(held.resolved)
+            } else {
+                let resolved = held.context.resolve(
+                    &self.base.join(path),
+                    crate::os_user_path::OsUserPathIntent::TraversalEntry,
+                ).map_err(|_| anyhow::anyhow!("search operand inaccessible or protected"))?;
+                HeldSearchOperand::Child(resolved)
+            };
+            let result = SearchOperand { dir: self.dir, path, held: Some((held.context, selected)) };
+            result.verify()?;
+            return Ok(result);
+        }
+        Ok(SearchOperand { dir: self.dir, path, #[cfg(any(target_os = "linux", windows))] held: None })
+    }
+}
+impl SearchOperand<'_> {
+    fn io(&self) -> (&Dir, &Path) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some((_, guard)) = &self.held {
+            let resolved = guard.resolved();
+            return (&resolved.parent, &resolved.relative);
+        }
+        (self.dir, self.path)
+    }
+    fn verify(&self) -> Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some((context, guard)) = &self.held {
+            context.revalidate(guard.resolved()).map_err(|_| anyhow::anyhow!("search operand identity changed or protected"))?;
+        }
+        Ok(())
+    }
+    fn metadata(&self) -> Result<cap_std::fs::Metadata> {
+        self.verify()?;
+        let (dir, path) = self.io();
+        let metadata = dir.symlink_metadata(path)?;
+        self.verify()?;
+        Ok(metadata)
+    }
+    fn is_reparse(&self, metadata: &cap_std::fs::Metadata) -> Result<bool> {
+        #[cfg(windows)]
+        if let Some((context, guard)) = &self.held {
+            return context.is_reparse_entry(guard.resolved());
+        }
+        Ok(metadata.is_symlink())
+    }
+    fn read_dir(&self) -> Result<cap_std::fs::ReadDir> {
+        self.verify()?;
+        let (dir, path) = self.io();
+        Ok(dir.read_dir(path)?)
+    }
+    fn bounded_file(&self, max: usize) -> Result<Vec<u8>> {
+        self.verify()?;
+        let (dir, path) = self.io();
+        let result = bounded_file(dir, path, max)?;
+        self.verify()?;
+        Ok(result)
+    }
+}
+
 impl Searches {
     pub fn new() -> Self {
         Self {
@@ -580,16 +751,23 @@ impl Searches {
         base: &Path,
         root: Option<PathBuf>,
     ) -> Value {
-        self.handle(name, a, dir, base, root)
+        self.handle(name, a, SearchStart::Legacy { dir, base, root })
+            .unwrap_or_else(|e| fail(format!("{e:#}")))
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn invoke_held(
+        &self, name: &str, a: &Value,
+        context: Arc<crate::os_user_path::OsUserPathContext>,
+        resolved: Option<crate::os_user_path::ResolvedOsUserPath>,
+    ) -> Value {
+        self.handle(name, a, SearchStart::Held { context, resolved })
             .unwrap_or_else(|e| fail(format!("{e:#}")))
     }
     fn handle(
         &self,
         name: &str,
         a: &Value,
-        dir: &Dir,
-        base: &Path,
-        root: Option<PathBuf>,
+        start: SearchStart<'_>,
     ) -> Result<Value> {
         self.sessions.lock().unwrap().retain(|_, s| {
             s.state.lock().unwrap().outcome.is_none()
@@ -597,7 +775,7 @@ impl Searches {
         });
         match name {
             "start_search" => {
-                let root = root.context("missing authorized search path")?;
+                start.ensure_root()?;
                 let p = a["pattern"].as_str().context("missing search pattern")?;
                 ensure!(p.len() <= 4096, "invalid pattern");
                 let kind = if a["searchType"].is_null() {
@@ -609,15 +787,7 @@ impl Searches {
                 };
                 ensure!(matches!(kind, "files" | "content"), "invalid searchType");
                 let query = Query::parse(a, p, kind)?;
-                let meta = dir
-                    .symlink_metadata(&root)
-                    .context("search root missing or inaccessible")?;
-                ensure!(
-                    meta.is_dir() || meta.is_file(),
-                    "search root must be regular file or directory"
-                );
-                let canonical = dir.canonicalize(&root)?;
-                let dc = dir.try_clone()?;
+                let scope = start.prepare()?;
                 let requested_max = integer(a, "maxResults", 0, 0)?;
                 let max = if requested_max == 0 {
                     MAX_MATCHES
@@ -648,9 +818,8 @@ impl Searches {
                 let id = format!("search_{}", uuid::Uuid::new_v4());
                 self.admit(id.clone(), s.clone())?;
                 let worker = s.clone();
-                let base = base.to_owned();
                 std::thread::spawn(move || {
-                    let result = scan(&dc, &base, &canonical, &worker, &query);
+                    let result = scope.scan(&worker, &query);
                     let mut state = worker.state.lock().unwrap();
                     let (outcome, error) = match result {
                         Ok((o, e)) => (o, e),
@@ -1026,15 +1195,20 @@ fn relative_to(root: &Path, p: &Path) -> PathBuf {
         rel.to_owned()
     }
 }
+#[cfg(test)]
 fn load_ignore(dir: &Dir, folder: &Path, filename: &str) -> Result<Option<Gitignore>> {
+    load_ignore_io(&SearchIo::legacy(dir, Path::new("")), folder, filename)
+}
+fn load_ignore_io(io: &SearchIo<'_>, folder: &Path, filename: &str) -> Result<Option<Gitignore>> {
     let p = folder.join(filename);
-    match dir.symlink_metadata(&p) {
-        Ok(m) if m.is_file() => {}
+    let operand = io.operand(&p)?;
+    match operand.metadata() {
+        Ok(m) if m.is_file() && !operand.is_reparse(&m)? => {}
         Ok(_) => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => return Ok(None),
+        Err(e) => return Err(e),
     }
-    let bytes = bounded_file(dir, &p, 64 * 1024)?;
+    let bytes = operand.bounded_file(64 * 1024)?;
     let text = std::str::from_utf8(&bytes)?;
     let mut builder = GitignoreBuilder::new(folder);
     ensure!(
@@ -1071,7 +1245,7 @@ fn ignored(rules: &IgnoreRules, p: &Path, is_dir: bool) -> bool {
     false
 }
 fn extend_rules(
-    dir: &Dir,
+    io: &SearchIo<'_>,
     p: &Path,
     repository: bool,
     rules: &mut IgnoreRules,
@@ -1086,7 +1260,7 @@ fn extend_rules(
             *partial = Some("internal ignore file limit reached".into());
             return;
         }
-        match load_ignore(dir, p, name) {
+        match load_ignore_io(io, p, name) {
             Ok(Some(r)) => {
                 rules.push((priority, Arc::new(r)));
                 *count += 1
@@ -1096,22 +1270,24 @@ fn extend_rules(
         }
     }
 }
-fn repo_marker(dir: &Dir, p: &Path, rules: &mut IgnoreRules) -> bool {
+fn repo_marker(io: &SearchIo<'_>, p: &Path, rules: &mut IgnoreRules) -> bool {
     // The same capability-relative metadata lookup as before. Ordinary
     // directory markers end inherited Git-only ignore rules. A gitdir
     // pointer file retains its previous behavior; no pointer is followed.
-    dir.symlink_metadata(p.join(".git")).is_ok_and(|m| {
-        if m.is_dir() {
+    let marker = p.join(".git");
+    io.operand(&marker).and_then(|operand| {
+        let m = operand.metadata()?;
+        if operand.is_reparse(&m)? { return Ok(false); }
+        Ok(if m.is_dir() {
             rules.retain(|(kind, _)| *kind != 0);
             true
         } else {
             m.is_file()
-        }
-    })
+        })
+    }).unwrap_or(false)
 }
 fn scan_office(
-    dir: &Dir,
-    base: &Path,
+    io: &SearchIo<'_>,
     root: &Path,
     s: &Session,
     q: &Query,
@@ -1122,7 +1298,7 @@ fn scan_office(
     if !excel && !docx {
         return Ok(("completed", None));
     }
-    let root_file = dir.symlink_metadata(root)?.is_file();
+    let root_file = io.operand(root)?.metadata()?.is_file();
     let mut todo = vec![(root.to_owned(), 0usize)];
     let mut visited = 0usize;
     let mut office_files = 0usize;
@@ -1138,14 +1314,18 @@ fn scan_office(
                 Some("Office search traversal limit reached".into()),
             ));
         }
-        let meta = match dir.symlink_metadata(&p) {
+        let operand = match io.operand(&p) {
+            Ok(value) => value,
+            Err(e) => { partial = Some(format!("Office search could not access a file: {e}")); continue; }
+        };
+        let meta = match operand.metadata() {
             Ok(m) => m,
             Err(e) => {
                 partial = Some(format!("Office search could not access a file: {e}"));
                 continue;
             }
         };
-        if meta.is_symlink() {
+        if operand.is_reparse(&meta)? {
             continue;
         }
         if meta.is_dir() {
@@ -1160,7 +1340,7 @@ fn scan_office(
                 partial = Some("Office search directory depth limit reached".into());
                 continue;
             }
-            let entries = match dir.read_dir(&p) {
+            let entries = match operand.read_dir() {
                 Ok(v) => v,
                 Err(e) => {
                     partial = Some(format!("Office search could not list a directory: {e}"));
@@ -1182,6 +1362,7 @@ fn scan_office(
                     Err(e) => partial = Some(format!("Office directory entry unavailable: {e}")),
                 }
             }
+            operand.verify()?;
             continue;
         }
         if !meta.is_file() {
@@ -1210,7 +1391,7 @@ fn scan_office(
                 Some("Office search file count limit reached".into()),
             ));
         }
-        let bytes = match bounded_file(dir, &p, MAX_FILE) {
+        let bytes = match operand.bounded_file(MAX_FILE) {
             Ok(v) => v,
             Err(e) => {
                 partial = Some(format!(
@@ -1247,11 +1428,12 @@ fn scan_office(
                 continue;
             }
         };
-        let display = base.join(
+        let display = io.base.join(
             p.components()
                 .filter(|c| !matches!(c, std::path::Component::CurDir))
                 .collect::<PathBuf>(),
         );
+        operand.verify()?;
         for hit in hits.rows {
             if let Some(o) = stop(s) {
                 return Ok((o, None));
@@ -1422,7 +1604,15 @@ fn scan(
     s: &Session,
     q: &Query,
 ) -> Result<(&'static str, Option<String>)> {
-    let meta = dir.symlink_metadata(root)?;
+    scan_io(&SearchIo::legacy(dir, base), root, s, q)
+}
+fn scan_io(
+    io: &SearchIo<'_>,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+) -> Result<(&'static str, Option<String>)> {
+    let meta = io.operand(root)?.metadata()?;
     let root_file = meta.is_file();
     let mut visited = 0;
     let mut partial = None;
@@ -1443,9 +1633,9 @@ fn scan(
     let mut parent_rules = IgnoreRules::new();
     if !root_file && root != Path::new(".") {
         for p in parents {
-            repository |= repo_marker(dir, &p, &mut parent_rules);
+            repository |= repo_marker(io, &p, &mut parent_rules);
             extend_rules(
-                dir,
+                io,
                 &p,
                 repository,
                 &mut parent_rules,
@@ -1463,14 +1653,18 @@ fn scan(
         if visited > MAX_VISITED {
             return Ok(("partial", Some("internal traversal limit reached".into())));
         }
-        let meta = match dir.symlink_metadata(&p) {
+        let operand = match io.operand(&p) {
+            Ok(value) => value,
+            Err(e) => { partial = Some(format!("inaccessible file: {e}")); continue; }
+        };
+        let meta = match operand.metadata() {
             Ok(m) => m,
             Err(e) => {
                 partial = Some(format!("inaccessible file: {e}"));
                 continue;
             }
         };
-        if meta.is_symlink() {
+        if operand.is_reparse(&meta)? {
             continue;
         }
         let rel = relative_to(root, &p);
@@ -1491,16 +1685,16 @@ fn scan(
                 partial = Some("internal directory depth limit reached".into());
                 continue;
             }
-            repository |= repo_marker(dir, &p, &mut rules);
+            repository |= repo_marker(io, &p, &mut rules);
             extend_rules(
-                dir,
+                io,
                 &p,
                 repository,
                 &mut rules,
                 &mut partial,
                 &mut ignore_count,
             );
-            let entries = match dir.read_dir(&p) {
+            let entries = match operand.read_dir() {
                 Ok(v) => v,
                 Err(e) => {
                     partial = Some(format!("inaccessible directory: {e}"));
@@ -1525,6 +1719,7 @@ fn scan(
                     Err(e) => partial = Some(format!("inaccessible entry: {e}")),
                 }
             }
+            operand.verify()?;
             continue;
         }
         if !meta.is_file() {
@@ -1536,13 +1731,14 @@ fn scan(
         if root_file && !q.explicit_file(&rel) {
             continue;
         }
-        let display = base.join(
+        let display = io.base.join(
             p.components()
                 .filter(|c| !matches!(c, std::path::Component::CurDir))
                 .collect::<PathBuf>(),
         );
         let file = display.to_string_lossy();
         if q.filename.is_some() {
+            operand.verify()?;
             if !push(s, format!("📁 {file}"), true) {
                 return Ok(("partial", Some("internal result size limit reached".into())));
             }
@@ -1554,7 +1750,7 @@ fn scan(
             }
             continue;
         }
-        let bytes = match bounded_file(dir, &p, MAX_FILE) {
+        let bytes = match operand.bounded_file(MAX_FILE) {
             Ok(b) => b,
             Err(e) => {
                 partial = Some(format!("file could not be searched: {e}"));
@@ -1591,6 +1787,7 @@ fn scan(
                 Ok(matches) => matches,
                 Err(o) => return Ok((o, None)),
             };
+            operand.verify()?;
             for (n, found) in matches {
                 if let Some(o) = stop(s) {
                     return Ok((o, None));
@@ -1614,6 +1811,7 @@ fn scan(
                 Ok(matches) => matches,
                 Err(o) => return Ok((o, None)),
             };
+        operand.verify()?;
         let mut last = None;
         for (i, (n, _)) in matches.iter().enumerate() {
             let start = n
@@ -1665,7 +1863,7 @@ fn scan(
             return Ok(max_outcome(s));
         }
     }
-    let (office_outcome, office_error) = scan_office(dir, base, root, s, q)?;
+    let (office_outcome, office_error) = scan_office(io, root, s, q)?;
     if !matches!(office_outcome, "completed" | "partial") {
         return Ok((office_outcome, office_error));
     }

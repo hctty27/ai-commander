@@ -20,6 +20,9 @@ pub(crate) enum OsUserPathIntent {
     Target,
     /// Resolve its parent, preserve final directory entry (e.g. native move).
     Entry,
+    /// Read-only traversal: do not follow the final reparse/link entry,
+    /// but an ordinary ancestor of protected state may still be searched.
+    TraversalEntry,
 }
 
 pub(crate) struct ResolvedOsUserPath {
