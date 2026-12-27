@@ -1,0 +1,156 @@
+name: Agent v0.3.0 immutable Linux package proof
+on:
+  push:
+    branches: [test/v030-agent-linux-package-once]
+permissions:
+  contents: read
+env:
+  SOURCE: a98ebf165cee7fc1112c791b7f5c1ce61ec7b17f
+  SOURCE_TREE: b0fdf3bc8e3cb5bdefac503af44fd43fd5a46e84
+  AIC_RELEASE_VERSION: v0.3.0
+jobs:
+  linux-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Independent exact Agent-only export and static release build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$SOURCE_TREE"
+          test "$(git hash-object agent/Cargo.lock)" = aed95bb21b61195958a11b1a94104168b343c47c
+          export_dir="$RUNNER_TEMP/aic-agent-export"
+          mkdir -m 0755 "$export_dir"
+          git archive --format=tar "$SOURCE:agent" | tar -xf - -C "$export_dir"
+          test ! -e "$export_dir/src/relay.rs" && test ! -e "$export_dir/src/db.rs" && test ! -e "$export_dir/src/bin/server.rs"
+          cmp -s agent/Cargo.lock "$export_dir/Cargo.lock"
+          cd "$export_dir"
+          cargo +1.91.1 metadata --locked --format-version 1 > "$RUNNER_TEMP/aic-agent-metadata.json"
+          python3 - "$RUNNER_TEMP/aic-agent-metadata.json" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1]))["packages"]
+          assert {(x["name"],x["version"]) for x in p if x["source"] is None}=={("ai-commander","0.3.0"),("ai-commander-protocol","0.3.0")}
+          assert not {"rusqlite","libsqlite3-sys","axum","axum-server","rmcp","oxide-auth","oxide-auth-axum","openidconnect"} & {x["name"] for x in p}
+          PY
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent
+          d=target/x86_64-unknown-linux-musl/release
+          readelf -h "$d/agent"
+          readelf -l "$d/agent" > "$RUNNER_TEMP/agent-program-headers.txt"
+          ! grep -q INTERP "$RUNNER_TEMP/agent-program-headers.txt"
+          readelf -d "$d/agent" > "$RUNNER_TEMP/agent-dynamic.txt"
+          ! grep -q NEEDED "$RUNNER_TEMP/agent-dynamic.txt"
+          python3 scripts/package_agent.py pack --platform linux --root "$export_dir" --bin-dir "$d" --out "$GITHUB_WORKSPACE/deliver"
+          python3 scripts/package_agent.py verify --platform linux --root "$export_dir" --out "$GITHUB_WORKSPACE/deliver" --record "$GITHUB_WORKSPACE/deliver/agent-package-linux.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v030-agent-linux-package-proof
+          path: deliver/
+          if-no-files-found: error
+          retention-days: 7
+  linux-native:
+    needs: linux-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v030-agent-linux-package-proof
+          path: deliver
+      - name: Independent verification and actual packaged local stdio
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$SOURCE_TREE"
+          export_dir="$RUNNER_TEMP/aic-native-package"
+          mkdir -m 0755 "$export_dir"
+          git archive --format=tar "$SOURCE:agent" | tar -xf - -C "$export_dir"
+          python3 "$export_dir/scripts/package_agent.py" verify --platform linux --root "$export_dir" --out deliver --extract "$export_dir/target/debug" --record "$RUNNER_TEMP/native-record.json"
+          cmp deliver/agent-package-linux.json "$RUNNER_TEMP/native-record.json"
+          sha256sum "$export_dir/target/debug/agent" > "$RUNNER_TEMP/native-image.sha"
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof
+          DOCKER
+          docker build -t aic-v030-agent-native-package "$d"
+          docker run --rm --network none --mount "type=bind,source=$export_dir,target=/proof,readonly" aic-v030-agent-native-package bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            rm /run/aic-disposable-root-proof
+          '
+          sha256sum -c "$RUNNER_TEMP/native-image.sha"
+  legacy-centos7:
+    needs: linux-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v030-agent-linux-package-proof
+          path: deliver
+      - name: Verify exact same static archive independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$SOURCE_TREE"
+          mkdir -m 0755 exact-agent
+          git archive --format=tar "$SOURCE:agent" | tar -xf - -C exact-agent
+          python3 exact-agent/scripts/package_agent.py verify --platform linux --root exact-agent --out deliver --extract exact-bin --record "$RUNNER_TEMP/legacy-record.json"
+          cmp deliver/agent-package-linux.json "$RUNNER_TEMP/legacy-record.json"
+      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static rpm rpm2cpio cpio gnupg
+        timeout-minutes: 25
+      - run: bash exact-agent/tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
+      - run: bash exact-agent/tests/legacy_agent_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" exact-bin
+  verified-record:
+    needs: [linux-native, legacy-centos7]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: v030-agent-linux-package-proof
+          path: deliver
+      - name: Record actual verified Linux package only (no publication)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,json,pathlib,os
+          root=pathlib.Path("deliver");p=json.loads((root/"agent-package-linux.json").read_text())
+          a=root/p["name"]
+          assert p["source_commit"]==os.environ["SOURCE"] and p["source_tree"]==os.environ["SOURCE_TREE"] and p["validated_ci_run"]==int(os.environ["GITHUB_RUN_ID"])
+          assert a.stat().st_size==p["size"] and hashlib.sha256(a.read_bytes()).hexdigest()==p["sha256"]
+          p["actual_packaged_local_linux"]=True
+          p["actual_centos7_kernel_agent_stdio"]=True
+          p["actual_full_system_reboot_verified"]=False
+          pathlib.Path("agent-linux-verified-record.json").write_text(json.dumps(p,sort_keys=True)+"\n")
+          print(json.dumps(p,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v030-agent-linux-verified-record
+          path: agent-linux-verified-record.json
+          if-no-files-found: error
+          retention-days: 7
