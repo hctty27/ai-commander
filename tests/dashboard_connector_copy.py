@@ -130,13 +130,15 @@ def check(browser,engine,origin,local,width,locale):
               const sizes=nodes.map(n=>parseFloat(getComputedStyle(n).fontSize))
               nodes.forEach((n,i)=>{if(Number.isFinite(sizes[i]))n.style.fontSize=sizes[i]*2+'px'})
             }""")
-            page.wait_for_timeout(100)
-        toast=page.evaluate("""() => {
+        for measure in range(30):
+            toast=page.evaluate("""() => {
           const m=document.getElementById('message'),b=m.getBoundingClientRect()
           const header=document.querySelector('.header').getBoundingClientRect()
           return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,header:header.bottom,v:document.documentElement.clientWidth,
             pointer:getComputedStyle(m).pointerEvents}
         }""")
+            if abs(toast["top"]-min(144,max(12,toast["header"]+8)))<2:break
+            page.wait_for_timeout(50)
         assert abs(toast["top"]-min(144,max(12,toast["header"]+8)))<2 and toast["top"]<=144 and toast["bottom"]<300,toast
         assert toast["left"]>=-1 and toast["right"]<=toast["v"]+1 and toast["pointer"]=="none",toast
         if width>700:assert toast["v"]-toast["right"]<=20,toast
