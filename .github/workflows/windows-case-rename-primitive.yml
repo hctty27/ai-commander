@@ -18,20 +18,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact test-only candidate and unchanged runtime
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "f00ac1c0da28e9a144909b1afcc2c450346a1503"
-          test "$(git rev-parse HEAD^^)" = "64a573e63136b03747790ab09696d31aa86e0016"
+          test "$(git rev-parse HEAD^)" = "5b7f640f21b02862f66072651d6863ef2afd087e"
+          test "$(git rev-parse HEAD^^)" = "f00ac1c0da28e9a144909b1afcc2c450346a1503"
+          test "$(git rev-parse HEAD^^^)" = "64a573e63136b03747790ab09696d31aa86e0016"
           test "$(git rev-parse 'HEAD:src/agent_state_windows.rs')" = "7e9ed1d48f6881eee4b76b7cc620a14967069081"
+          test "$(git rev-parse 'HEAD^^^:src/agent_state_windows.rs')" = "3f6af9208955948312fefe0745b040ac234158fe"
           test "$(git rev-parse 'HEAD:tests/windows_case_rename_primitive.ps1')" = "97b07475f608fd633ca650e7bfb5d2771585df31"
           test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/windows-case-rename-primitive.yml"
-          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ | tr '\n' ' ')" = "src/agent_state_windows.rs tests/windows_case_rename_primitive.ps1 "
-          git show HEAD^^:src/agent_state_windows.rs > "$RUNNER_TEMP/original-state.rs"
-          python -c "import pathlib,os; old=pathlib.Path(os.environ['RUNNER_TEMP'],'original-state.rs').read_bytes(); new=pathlib.Path('src/agent_state_windows.rs').read_bytes(); assert new.startswith(old+b'\\n#[cfg(test)]\\nmod case_rename_primitive_proof {')"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^)" = ".github/workflows/windows-case-rename-primitive.yml"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^^ | tr '\n' ' ')" = "src/agent_state_windows.rs tests/windows_case_rename_primitive.ps1 "
+          # Read both immutable Git blobs as binary, not a CRLF-transformed
+          # Windows checkout. Print only bounded provenance diagnostics.
+          python - <<'PY'
+          import subprocess
+          old = subprocess.check_output(["git", "cat-file", "blob", "3f6af9208955948312fefe0745b040ac234158fe"])
+          new = subprocess.check_output(["git", "cat-file", "blob", "7e9ed1d48f6881eee4b76b7cc620a14967069081"])
+          marker = b"\n#[cfg(test)]\nmod case_rename_primitive_proof {"
+          first = next((i for i, (x, y) in enumerate(zip(old, new)) if x != y), None)
+          marker_ok = new[len(old):len(old) + len(marker)] == marker
+          print(f"old bytes={len(old)} new bytes={len(new)} first prefix mismatch={first} exact test marker={marker_ok}")
+          assert len(old) == 38204 and len(new) == 46431
+          assert first is None and len(new) > len(old) and new.startswith(old + marker)
+          PY
       - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
       - uses: actions/cache@v4
         with:
