@@ -200,6 +200,21 @@ fn environment(root: &Path, win: &Path, sys: &Path, exe: &Path) -> Result<Vec<u1
         .context("shell parent directory missing")?
         .to_str()
         .context("non-Unicode shell directory")?;
+    // The same trusted System32 interpreter must load its built-in
+    // Cmdlets without inheriting user/profile module paths. A standard
+    // account with a cleared environment otherwise stalls during module
+    // discovery (Console-only commands can still appear healthy).
+    let modules = exe
+        .parent()
+        .context("shell parent directory missing")?
+        .join("Modules");
+    ensure!(
+        modules.is_dir(),
+        "trusted system PowerShell module directory is unavailable"
+    );
+    let module_path = modules
+        .to_str()
+        .context("non-Unicode trusted shell module path")?;
     let drive = Path::new(win)
         .components()
         .next()
@@ -222,6 +237,7 @@ fn environment(root: &Path, win: &Path, sys: &Path, exe: &Path) -> Result<Vec<u1
         ("LOCALAPPDATA", home.to_owned()),
         ("PATH", format!("{sys_s};{shell_dir}")),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+        ("PSModulePath", module_path.to_owned()),
         ("PROGRAMDATA", home.to_owned()),
         ("SYSTEMDRIVE", drive.to_owned()),
         ("SYSTEMROOT", win.to_owned()),
@@ -253,7 +269,45 @@ pub(super) struct Spawned {
     pub(super) stdout: Arc<OwnedHandle>,
     pub(super) stderr: Arc<OwnedHandle>,
 }
+// Rust canonicalizes ordinary Windows paths to a verbatim DOS spelling.
+// Windows PowerShell 5.1's FileSystem provider cannot reliably read relative
+// names from that spelling, even though writing succeeds. Convert only a
+// short local DOS path that resolves back to the exact same canonical cwd.
+// Long, UNC, volume and other spellings retain the existing behavior.
+fn powershell_cwd(root: &Path) -> Result<PathBuf> {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = root.components().next() else {
+        return Ok(root.to_owned());
+    };
+    if !matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+        return Ok(root.to_owned());
+    }
+    let text = root.to_str().context("non-Unicode canonical shell cwd")?;
+    let dos = PathBuf::from(
+        text.strip_prefix(r"\\?\")
+            .context("invalid verbatim DOS cwd")?,
+    );
+    if dos.as_os_str().encode_wide().count() >= 260 {
+        return Ok(root.to_owned());
+    }
+    ensure!(
+        matches!(dos.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+            && dos.is_absolute(),
+        "ordinary DOS shell cwd is invalid"
+    );
+    ensure!(
+        std::fs::canonicalize(&dos)? == std::fs::canonicalize(root)?,
+        "ordinary DOS shell cwd canonical identity differs"
+    );
+    Ok(dos)
+}
+
 pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
+    spawn_fixed_mode(root, cmd, "-Command")
+}
+
+fn spawn_fixed_mode(root: &Path, arg: &str, mode: &'static str) -> Result<Spawned> {
+    ensure!(matches!(mode, "-Command" | "-EncodedCommand"), "invalid fixed PowerShell mode");
     let (win, sys) = security::trusted_system()?;
     let exe = sys.join("WindowsPowerShell/v1.0/powershell.exe");
     ensure!(
@@ -261,15 +315,17 @@ pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
         "trusted system Windows PowerShell is unavailable"
     );
     let exe_s = exe.to_str().context("non-Unicode trusted shell path")?;
-    let line = format!("{} -NoProfile -Command {}", quote(exe_s), quote(cmd));
+    let options = if mode == "-EncodedCommand" { "-NoLogo -NoProfile -NonInteractive" } else { "-NoProfile" };
+    let line = format!("{} {} {} {}", quote(exe_s), options, mode, quote(arg));
     let executable = wide(&exe)?;
     let mut line = wide(&line)?;
     ensure!(
         line.len() <= 32767,
         "Windows PowerShell command exceeds native command-line limit"
     );
-    let cwd = wide(root)?;
-    let env = environment(root, &win, &sys, &exe)?;
+    let shell_root = powershell_cwd(root)?;
+    let cwd = wide(&shell_root)?;
+    let env = environment(&shell_root, &win, &sys, &exe)?;
     let job = new_job()?;
     let acl = security::PipeAcl::new()?;
     let (child_in, stdin) = pipe::pair(&acl, true)?;
@@ -343,6 +399,55 @@ pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
         stderr,
     })
 }
+// Parse command text in a fixed trusted System32 PowerShell process.
+// The embedded script is the exact proven parser worker and never evaluates
+// input; the request crosses stdin only as bounded JSON, never as code or a
+// selected executable. Use the same owned Job and exact pipe handles.
+pub(super) fn parse_os_user_command(root: &Path, source: &str) -> Result<serde_json::Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    ensure!(!source.trim().is_empty() && source.len() <= 512 && source.is_ascii()
+        && !source.as_bytes().contains(&0), "command outside verified Windows parser bounds");
+    let script = include_str!("../command_policy/windows_ast_worker.ps1");
+    let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    let Spawned { mut child, stdout, stderr, .. } = spawn_fixed_mode(root, &encoded, "-EncodedCommand")?;
+    let output = Arc::new(Output::new());
+    spawn_reader(stdout, output.clone(), 0);
+    spawn_reader(stderr, output.clone(), 1);
+    let payload = format!("{}\n", json!({"inputs":[source]}));
+    let result = (|| -> Result<serde_json::Value> {
+        child.send(payload.as_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let ended = child.poll_end()?;
+            let buffer = output.buffer.lock().unwrap();
+            ensure!(buffer.streams[0].bytes <= 262144 && buffer.streams[1].bytes <= 262144,
+                "Windows command parser output exceeded bound");
+            if let Some(status) = ended {
+                if buffer.readers == 0 {
+                    ensure!(status.success() && buffer.streams[1].bytes == 0 && !buffer.read_error
+                        && buffer.split_lines == 0 && buffer.evicted_lines == 0,
+                        "fixed Windows command parser failed or output was incomplete");
+                    let text = buffer.since(super::Snapshot { bytes:0, streams:[0,0] }).0;
+                    let value: serde_json::Value = serde_json::from_str(text.trim())?;
+                    ensure!(value.is_object(), "fixed Windows command parser returned invalid data");
+                    return Ok(value);
+                }
+            }
+            drop(buffer);
+            ensure!(Instant::now() < deadline, "fixed Windows command parser timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    if result.is_err() {
+        output.closing.store(true, Ordering::Release);
+        let _ = child.request_stop(false);
+    }
+    // The owned Job is kill-on-close; no parser child is a public session.
+    drop(child);
+    result
+}
+
 impl OwnedChild {
     pub(super) fn poll_end(&mut self) -> Result<Option<ExitStatus>> {
         // Never use a caller-supplied PID for liveness or termination.

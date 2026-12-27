@@ -23,6 +23,13 @@ use windows as platform;
 #[cfg(target_os = "linux")]
 #[path = "command_policy/posix.rs"]
 mod os_user_posix;
+#[cfg(windows)]
+#[path = "command_policy/windows.rs"]
+mod os_user_windows;
+#[cfg(target_os = "linux")]
+type OsUserUnseen = os_user_posix::UnseenProgram;
+#[cfg(windows)]
+type OsUserUnseen = os_user_windows::UnseenProgram;
 
 // Configuration advertises the canonical shell selected by the existing start path.
 pub const DEFAULT_SHELL: &str = platform::SHELL;
@@ -907,7 +914,7 @@ impl Processes {
     // Only the authenticated native runtime can construct this job type.
     // The checked kernel has already matched its exact grant/generation
     // against the local receipt. Legacy exact-command policy stays separate.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn invoke_os_user_verified(
         &self,
         job: &crate::full_runtime_client::VerifiedFullJob,
@@ -916,7 +923,7 @@ impl Processes {
         self.invoke_os_user_checked(job.tool(), job.arguments(), default_limit)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn invoke_os_user_checked(&self, name: &str, a: &Value, limit: u64) -> Value {
         (|| -> Result<Value> {
             ensure!(
@@ -974,11 +981,21 @@ impl Processes {
         .unwrap_or_else(|e| fail(format!("{e:#}")))
     }
 
-    #[cfg(target_os = "linux")]
-    fn os_user_command_check(&self, command: &str) -> Result<Vec<os_user_posix::UnseenProgram>> {
+    #[cfg(any(target_os = "linux", windows))]
+    fn os_user_command_check(&self, command: &str) -> Result<Vec<OsUserUnseen>> {
         use crate::local_policy::os_user::FROZEN_DEFAULT_BLOCKED_COMMANDS;
+        #[cfg(target_os = "linux")]
         use os_user_posix::Verdict;
-        match os_user_posix::inspect_posix(command, FROZEN_DEFAULT_BLOCKED_COMMANDS) {
+        #[cfg(windows)]
+        use os_user_windows::Verdict;
+        #[cfg(target_os = "linux")]
+        let verdict = os_user_posix::inspect_posix(command, FROZEN_DEFAULT_BLOCKED_COMMANDS);
+        #[cfg(windows)]
+        let verdict = {
+            let ast = platform::parse_os_user_command(&self.root, command)?;
+            os_user_windows::inspect_powershell(command, &ast, FROZEN_DEFAULT_BLOCKED_COMMANDS)
+        };
+        match verdict {
             Verdict::Allowed => Ok(Vec::new()),
             Verdict::Unseen(programs) => Ok(programs),
             Verdict::Blocked(rule) => {
@@ -993,8 +1010,8 @@ impl Processes {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn append_os_user_unseen(mut result: Value, unseen: &[os_user_posix::UnseenProgram]) -> Value {
+    #[cfg(any(target_os = "linux", windows))]
+    fn append_os_user_unseen(mut result: Value, unseen: &[OsUserUnseen]) -> Value {
         if unseen.is_empty() {
             return result;
         }
@@ -1673,3 +1690,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "process/os_user_terminal_tests.rs"]
 mod os_user_terminal_tests;
+
+#[cfg(all(test, windows))]
+#[path = "process/os_user_terminal_windows_tests.rs"]
+mod os_user_terminal_windows_tests;

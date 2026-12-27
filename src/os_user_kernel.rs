@@ -67,14 +67,7 @@ impl OsUserKernel {
     }
 
     pub(crate) fn capabilities(&self) -> &'static [&'static str] {
-        #[cfg(target_os = "linux")]
-        {
-            &crate::wire::FULL_RUNTIME_CAPABILITIES_V1
-        }
-        #[cfg(windows)]
-        {
-            FILE_CAPABILITIES
-        }
+        &crate::wire::FULL_RUNTIME_CAPABILITIES_V1
     }
 
     pub(crate) fn invoke(&self, job: &VerifiedFullJob) -> Value {
@@ -105,16 +98,9 @@ impl OsUserKernel {
                         job.arguments(),
                     );
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    self.executor
-                        .processes
-                        .invoke_os_user_verified(job, self.executor.config.read_limit())
-                }
-                #[cfg(windows)]
-                {
-                    fail("OS-account terminal runtime is not yet verified on Windows")
-                }
+                self.executor
+                    .processes
+                    .invoke_os_user_verified(job, self.executor.config.read_limit())
             }
             Err(error) => fail(format!("{error:#}")),
         }
