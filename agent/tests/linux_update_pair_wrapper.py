@@ -290,7 +290,7 @@ esac
             # uses actual account, creates the launcher only after signed ready.
             fresh_fix=fixture("fresh-approved")
             home,work,manager,prefix,env=fresh_fix
-            marker=work/"fresh-proof.txt";marker.write_text("ACTUAL FRESH NATIVE WRAPPER")
+            marker=work/"fresh-proof.txt";marker.write_text("ACTUAL NATIVE WRAPPER SENTINEL")
             rc,out=invoke(fresh_fix,"y")
             if rc!=0:print("FRESH WRAPPER FAILURE",rc,re.sub(r"[A-Za-z0-9_-]{12,}","[redacted]",out)[-2500:],flush=True)
             local=json.loads((prefix/"launch.json").read_text())
