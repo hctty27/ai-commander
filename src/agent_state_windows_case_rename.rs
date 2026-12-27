@@ -233,3 +233,174 @@ impl WindowsCaseRename {
         )
     }
 }
+
+#[cfg(test)]
+mod diagnostic {
+    use super::*;
+    use cap_std::ambient_authority;
+
+    fn observed<T>(phase: &str, result: Result<T>) -> Result<T> {
+        match &result {
+            Ok(_) => println!("CASE PREPARE {phase}: OK"),
+            Err(err) => println!(
+                "CASE PREPARE {phase}: ERR kind={:?} os={:?} detail={err}",
+                err.kind(),
+                err.raw_os_error()
+            ),
+        }
+        result
+    }
+
+    #[test]
+    #[ignore = "requires disposable standard-user Windows case fixture"]
+    fn native_case_rename_prepare_diagnostic() {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_some());
+        let root = PathBuf::from(
+            std::env::var_os("AIC_CASE_RENAME_PROOF_ROOT").expect("synthetic CI root"),
+        )
+        .canonicalize()
+        .unwrap();
+        assert_eq!(
+            current_user_sid().unwrap(),
+            std::env::var("AIC_CASE_RENAME_PROOF_SID").unwrap()
+        );
+        let cap = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+        let from = Path::new("case/Readme.txt");
+        let to = Path::new("case/README.txt");
+        let destination = cap.symlink_metadata(to).unwrap();
+        println!(
+            "CASE CALLER destination metadata is_file={} is_symlink={}",
+            destination.is_file(),
+            destination.file_type().is_symlink()
+        );
+        // The product preparation method is called with the same arguments
+        // and canonical root as Executor. Neither diagnostic ever commits.
+        let prepared = observed(
+            "actual product prepare",
+            WindowsCaseRename::prepare(
+                &root,
+                &cap,
+                from.to_str().unwrap(),
+                to.to_str().unwrap(),
+                from,
+                to,
+            ),
+        );
+        // Drop any success guard before the independent phase trace.
+        let expected_error = prepared
+            .as_ref()
+            .err()
+            .map(|err| (err.kind(), err.raw_os_error(), err.to_string()));
+        drop(prepared);
+
+        let traced = (|| -> Result<()> {
+            let mut from_names = observed(
+                "source checked names",
+                checked_names(&root, from.to_str().unwrap(), from),
+            )?;
+            let mut to_names = observed(
+                "destination checked names",
+                checked_names(&root, to.to_str().unwrap(), to),
+            )?;
+            let from_leaf = from_names.pop().unwrap().to_str().unwrap();
+            let to_leaf = to_names.pop().unwrap().to_str().unwrap();
+            observed(
+                "same parent/ASCII case-only selection",
+                check(
+                    from_names == to_names
+                        && from_leaf.is_ascii()
+                        && to_leaf.is_ascii()
+                        && from_leaf != to_leaf
+                        && from_leaf.eq_ignore_ascii_case(to_leaf),
+                    "case rename requires same parent and distinct ASCII case-only leaf",
+                ),
+            )?;
+            let (drive, root_names) = observed("local path", local_path(&root))?;
+            let mut chain = observed("native root walk", walk(drive, &root_names))?;
+            let id = observed("native held root identity", identity(chain.last()))?;
+            let cap_id = observed("authorized capability identity", root_identity(&cap))?;
+            observed(
+                "root identity equality",
+                check(id == cap_id, "case rename authorized root identity changed"),
+            )?;
+            for name in from_names {
+                let h = observed(
+                    "native parent directory open",
+                    relative_raw(
+                        chain.last(),
+                        name,
+                        GENERIC_READ | FILE_TRAVERSE,
+                        SHARE_READ | SHARE_WRITE,
+                        true,
+                        None,
+                    ),
+                )?;
+                observed("parent plain-directory check", plain_directory(&h))?;
+                observed("parent volume/hold", chain.push(h))?;
+            }
+            let parent = chain.last();
+            observed("directory case sensitivity", insensitive(parent))?;
+            let source = observed(
+                "source native DELETE/share pin",
+                relative_raw(
+                    parent,
+                    OsStr::new(from_leaf),
+                    GENERIC_READ | DELETE_ACCESS,
+                    SHARE_READ,
+                    false,
+                    None,
+                ),
+            )?;
+            let meta = observed("source metadata", info(&source))?;
+            println!(
+                "CASE SOURCE attributes=0x{:08x} links={}",
+                meta.attributes, meta.links
+            );
+            observed("source ordinary/single-link check", ordinary(&source))?;
+            let source_id = observed("source handle identity", identity(&source))?;
+            let parent_id = observed("parent handle identity", identity(parent))?;
+            observed(
+                "source volume equality",
+                check(
+                    source_id.volume == parent_id.volume,
+                    "case rename source volume mismatch",
+                ),
+            )?;
+            observed(
+                "held directory exact leaf enumeration",
+                exact_leaf(parent, from_leaf, to_leaf),
+            )?;
+            let alias = observed(
+                "destination alternative spelling native open",
+                relative_raw(
+                    parent,
+                    OsStr::new(to_leaf),
+                    READ_CONTROL,
+                    SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+                    false,
+                    None,
+                ),
+            )?;
+            observed("destination ordinary/single-link check", ordinary(&alias))?;
+            observed(
+                "destination/source identity equality",
+                check(
+                    identity(&alias)? == source_id,
+                    "case rename target identity differs",
+                ),
+            )?;
+            Ok(())
+        })();
+        let traced_error = traced
+            .as_ref()
+            .err()
+            .map(|err| (err.kind(), err.raw_os_error(), err.to_string()));
+        assert_eq!(
+            traced_error, expected_error,
+            "independent phase trace must reproduce actual preparation"
+        );
+        println!(
+            "PASS actual product preparation and independent phase trace agree; no rename invoked"
+        );
+    }
+}
