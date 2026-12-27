@@ -1,13 +1,15 @@
 //! Windows stopped-artifact local installation. No downloads, privilege
 //! elevation, background service, or remote relay mutation.
 use super::{
-    LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
-    require_unprivileged, validate_installed_scope, validate_intended_launch_scope,
-    validate_launch_version, validate_name, validate_relay,
+    LaunchRoot, LocalOptions, canonical_launch_roots, create_os_user_receipt,
+    deserialize_os_user_receipt, launch_root_flags, launch_version, require_restricted_launch,
+    require_unprivileged, validate_dormant_os_user_receipt, validate_installed_scope,
+    validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay,
 };
 use ai_commander::agent_state::{
     BoundInstalledExecutable, MappedArtifact, Store, WindowsInstallPrefix,
 };
+use ai_commander::local_policy::os_user::{LegacyScope, OsUserReceiptV3};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +38,12 @@ struct Launch {
     review_commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_roots: Vec<LaunchRoot>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_os_user_receipt"
+    )]
+    os_user_grant: Option<OsUserReceiptV3>,
 }
 
 fn text_path(path: &Path) -> Result<&str> {
@@ -57,6 +65,7 @@ fn validate_digest(value: &str) -> Result<String> {
 
 impl Launch {
     fn local_flags(&self, prefix: &Path) -> Result<Vec<String>> {
+        require_restricted_launch(self.version, self.os_user_grant.as_ref())?;
         let mut flags = vec![
             "--state-dir".into(),
             text_path(&prefix.join(STATE))?.to_owned(),
@@ -94,6 +103,7 @@ impl Launch {
 }
 
 fn validate_config(config: &Launch, prefix: &WindowsInstallPrefix) -> Result<()> {
+    require_restricted_launch(config.version, config.os_user_grant.as_ref())?;
     validate_launch_version(config.version, &config.additional_roots)?;
     ensure!(
         validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
@@ -190,18 +200,35 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     text_path(&prefix)?;
     text_path(&root)?;
     let options = LocalOptions::parse(&flags)?;
-    options.require_restricted()?;
+    ensure!(
+        !options.os_user_access || !reinstall,
+        "OS-user consent requires a fresh installation; no reinstall or migration"
+    );
     let additional_roots = canonical_launch_roots(options.additional_roots)?;
-    validate_intended_launch_scope(&prefix, &root, &additional_roots)?;
+    if !options.os_user_access {
+        validate_intended_launch_scope(&prefix, &root, &additional_roots)?;
+    }
     let name = name.context("missing --name")?;
     validate_name(&name)?;
+    let relay = validate_relay(
+        &relay.context("missing --relay")?,
+        options.allow_remote_https,
+    )?
+    .to_string();
+    let (root, os_user_grant) = if options.os_user_access {
+        let root = WindowsInstallPrefix::dormant_anchor_path(&root)?;
+        let receipt = create_os_user_receipt(&root, &relay)?;
+        (root, Some(receipt))
+    } else {
+        (root, None)
+    };
     let config = Launch {
-        version: launch_version(&additional_roots),
-        relay: validate_relay(
-            &relay.context("missing --relay")?,
-            options.allow_remote_https,
-        )?
-        .to_string(),
+        version: if os_user_grant.is_some() {
+            3
+        } else {
+            launch_version(&additional_roots)
+        },
+        relay,
         root,
         name,
         sha256: validate_digest(&sha.context("missing --sha256")?)?,
@@ -210,8 +237,62 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
         commands: options.commands,
         review_commands: options.review_commands,
         additional_roots,
+        os_user_grant,
     };
+    if config.os_user_grant.is_some() {
+        validate_dormant_config(&config)?;
+    }
     Ok((prefix, config, reinstall))
+}
+
+fn validate_dormant_config(config: &Launch) -> Result<()> {
+    let receipt = config
+        .os_user_grant
+        .as_ref()
+        .context("missing local OS-user receipt")?;
+    ensure!(
+        validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
+        "relay must use canonical URL"
+    );
+    validate_name(&config.name)?;
+    ensure!(
+        validate_digest(&config.sha256)? == config.sha256,
+        "invalid stored checksum"
+    );
+    validate_dormant_os_user_receipt(
+        config.version,
+        receipt,
+        &config.root,
+        &config.relay,
+        LegacyScope {
+            allow_write: config.allow_write,
+            commands: config.commands.len(),
+            review_commands: config.review_commands.len(),
+            additional_roots: config.additional_roots.len(),
+        },
+    )
+}
+
+fn install_dormant(path: &Path, config: &Launch, source: &MappedArtifact) -> Result<()> {
+    validate_dormant_config(config)?;
+    let receipt = config
+        .os_user_grant
+        .as_ref()
+        .context("missing local OS-user receipt")?;
+    let serialized = serde_json::to_vec_pretty(config)?;
+    ensure!(
+        serialized.len() <= MAX_CONFIG,
+        "launch configuration too large"
+    );
+    let prefix =
+        WindowsInstallPrefix::create_dormant(path, &config.root, receipt.relay_origin(), receipt)?;
+    // No Store/state directory or credentials are created.
+    prefix.publish_launch(&serialized)?;
+    prefix.publish_binary(source, &config.sha256)?;
+    println!(
+        "Verified dormant OS-user installation. No state, credential or device was started; trusted relay grant required."
+    );
+    Ok(())
 }
 
 pub fn install(args: &[String]) -> Result<()> {
@@ -224,6 +305,9 @@ pub fn install(args: &[String]) -> Result<()> {
         source.digest()? == config.sha256,
         "artifact checksum mismatch; nothing installed"
     );
+    if config.os_user_grant.is_some() {
+        return install_dormant(&path, &config, &source);
+    }
     let prefix = if reinstall {
         let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
         prefix.bind_root(&config.root)?;
@@ -280,6 +364,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     let mut prefix = WindowsInstallPrefix::open_existing(path)?;
     let bytes = prefix.read_launch()?;
     let config: Launch = serde_json::from_slice(&bytes).context("invalid launch configuration")?;
+    require_restricted_launch(config.version, config.os_user_grant.as_ref())?;
     prefix.bind_root(&config.root)?;
     validate_config(&config, &prefix)?;
     let _lock = prefix.lock_state(false)?;
@@ -350,6 +435,7 @@ pub fn upgrade(args: &[String]) -> Result<()> {
     let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
     let initial: Launch =
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    require_restricted_launch(initial.version, initial.os_user_grant.as_ref())?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
     let _lock = lock_scope(&prefix, &initial, false)?;
@@ -483,6 +569,7 @@ pub fn remote(args: &[String], logout: bool) -> Result<Remote> {
     let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
     let initial: Launch =
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    require_restricted_launch(initial.version, initial.os_user_grant.as_ref())?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
     let store = if logout {
@@ -623,6 +710,7 @@ pub fn service(args: &[String]) -> Result<()> {
     let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
     let initial: Launch =
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    require_restricted_launch(initial.version, initial.os_user_grant.as_ref())?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
     let _lock = lock_scope(&prefix, &initial, false)?;
@@ -658,6 +746,21 @@ mod tests {
         });
         let legacy: Launch = serde_json::from_value(original.clone())?;
         assert_eq!(serde_json::to_value(&legacy)?, original);
+        let mut null_receipt = original.clone();
+        null_receipt["os_user_grant"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Launch>(null_receipt).is_err());
+        // Deserialization of a local v3-shaped receipt is not authority.
+        let mut record = original.clone();
+        record["os_user_grant"] = serde_json::json!({
+            "access_mode":"os-user", "consent_version":1,
+            "consent_subject":"uid:123", "cwd":"primary",
+            "relay_origin":"http://127.0.0.1:9"
+        });
+        let injected: Launch = serde_json::from_value(record.clone())?;
+        assert!(injected.local_flags(Path::new("prefix")).is_err());
+        record["version"] = 3.into();
+        let dormant: Launch = serde_json::from_value(record)?;
+        assert!(dormant.local_flags(Path::new("prefix")).is_err());
         // Exact historic v1 struct field order and pretty JSON bytes; the
         // omitted empty optional root field must not change the old format.
         let v1_bytes = format!(

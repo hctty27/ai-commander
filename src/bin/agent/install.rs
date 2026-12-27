@@ -1,18 +1,29 @@
 // User-local installer for an already-obtained, independently verified static
 // agent artifact. No downloads, sudo, daemon spawning, or server mutations.
 use super::{
-    LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
-    validate_installed_scope, validate_intended_launch_scope, validate_launch_version,
-    validate_name, validate_relay,
+    LaunchRoot, LocalOptions, canonical_launch_roots, create_os_user_receipt,
+    deserialize_os_user_receipt, launch_root_flags, launch_version, require_restricted_launch,
+    validate_dormant_os_user_receipt, validate_installed_scope, validate_intended_launch_scope,
+    validate_launch_version, validate_name, validate_relay,
 };
-use ai_commander::agent_state::Store;
+use ai_commander::{
+    agent_state::Store,
+    local_policy::os_user::{LegacyScope, OsUserReceiptV3},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        },
+    },
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -40,6 +51,12 @@ struct Launch {
     review_commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_roots: Vec<LaunchRoot>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_os_user_receipt"
+    )]
+    os_user_grant: Option<OsUserReceiptV3>,
 }
 pub struct Remote {
     pub args: Vec<String>,
@@ -156,6 +173,7 @@ fn copy_hash(src: &mut File, mut out: Option<&mut File>) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 fn validate_config(config: &Launch, prefix: &Path) -> Result<()> {
+    require_restricted_launch(config.version, config.os_user_grant.as_ref())?;
     validate_launch_version(config.version, &config.additional_roots)?;
     ensure!(
         validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
@@ -177,6 +195,7 @@ fn validate_config(config: &Launch, prefix: &Path) -> Result<()> {
 }
 impl Launch {
     fn local_flags(&self, prefix: &Path) -> Result<Vec<String>> {
+        require_restricted_launch(self.version, self.os_user_grant.as_ref())?;
         let mut flags = vec![
             "--state-dir".to_owned(),
             text_path(&prefix.join(STATE))?.to_owned(),
@@ -338,13 +357,27 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     }
     let prefix = prefix_path(Path::new(&prefix.context("missing --prefix")?))?;
     let opts = LocalOptions::parse(&local)?;
-    opts.require_restricted()?;
+    ensure!(
+        !opts.os_user_access || !reinstall,
+        "OS-user consent requires a fresh installation; no reinstall or migration"
+    );
     let additional_roots = canonical_launch_roots(opts.additional_roots)?;
+    let relay =
+        validate_relay(&relay.context("missing --relay")?, opts.allow_remote_https)?.to_string();
+    let root = canonical_root(Path::new(&root.context("missing --root")?))?;
+    let os_user_grant = if opts.os_user_access {
+        Some(create_os_user_receipt(&root, &relay)?)
+    } else {
+        None
+    };
     let cfg = Launch {
-        version: launch_version(&additional_roots),
-        relay: validate_relay(&relay.context("missing --relay")?, opts.allow_remote_https)?
-            .to_string(),
-        root: canonical_root(Path::new(&root.context("missing --root")?))?,
+        version: if os_user_grant.is_some() {
+            3
+        } else {
+            launch_version(&additional_roots)
+        },
+        relay,
+        root,
         name: name.context("missing --name")?,
         sha256: validate_digest(&sha.context("missing --sha256")?)?,
         allow_write: opts.allow_write,
@@ -352,11 +385,201 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
         commands: opts.commands,
         review_commands: opts.review_commands,
         additional_roots,
+        os_user_grant,
     };
-    validate_intended_launch_scope(&prefix, &cfg.root, &cfg.additional_roots)?;
-    validate_config(&cfg, &prefix)?;
+    if cfg.os_user_grant.is_some() {
+        validate_dormant_config(&cfg)?;
+    } else {
+        validate_intended_launch_scope(&prefix, &cfg.root, &cfg.additional_roots)?;
+        validate_config(&cfg, &prefix)?;
+    }
     Ok((prefix, cfg, reinstall))
 }
+fn validate_dormant_config(config: &Launch) -> Result<()> {
+    let receipt = config
+        .os_user_grant
+        .as_ref()
+        .context("missing local OS-user receipt")?;
+    ensure!(
+        validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
+        "relay must use canonical URL"
+    );
+    validate_name(&config.name)?;
+    ensure!(
+        validate_digest(&config.sha256)? == config.sha256,
+        "invalid stored checksum"
+    );
+    validate_dormant_os_user_receipt(
+        config.version,
+        receipt,
+        &config.root,
+        &config.relay,
+        LegacyScope {
+            allow_write: config.allow_write,
+            commands: config.commands.len(),
+            review_commands: config.review_commands.len(),
+            additional_roots: config.additional_roots.len(),
+        },
+    )
+}
+
+fn dormant_open_at(
+    parent: &File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> Result<File> {
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn dormant_publish_at(
+    prefix: &File,
+    filename: &str,
+    mode: libc::mode_t,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let temp = CString::new(format!(".install-{}.tmp", uuid::Uuid::new_v4()))?;
+    let destination = CString::new(filename)?;
+    let mut file = dormant_open_at(
+        prefix,
+        &temp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        mode,
+    )?;
+    let same_named = |name: &std::ffi::CStr, expected: &fs::Metadata| -> Result<()> {
+        let named = dormant_open_at(
+            prefix,
+            name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0,
+        )?;
+        let metadata = named.metadata()?;
+        private(&metadata, false)?;
+        ensure!(
+            metadata.dev() == expected.dev() && metadata.ino() == expected.ino(),
+            "dormant installation file identity changed"
+        );
+        Ok(())
+    };
+    let result = (|| {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        write(&mut file)?;
+        file.sync_all()?;
+        let expected = file.metadata()?;
+        ensure!(
+            expected.nlink() == 1,
+            "dormant temporary file acquired extra link"
+        );
+        private(&expected, false)?;
+        same_named(&temp, &expected)?;
+        let fd = prefix.as_raw_fd();
+        if unsafe { libc::linkat(fd, temp.as_ptr(), fd, destination.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        same_named(&destination, &expected)?;
+        same_named(&temp, &expected)?;
+        if unsafe { libc::unlinkat(fd, temp.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        ensure!(
+            file.metadata()?.nlink() == 1,
+            "dormant published file acquired extra link"
+        );
+        same_named(&destination, &expected)?;
+        prefix.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Ok(expected) = file.metadata() {
+            if same_named(&temp, &expected).is_ok() {
+                let _ = unsafe { libc::unlinkat(prefix.as_raw_fd(), temp.as_ptr(), 0) };
+            }
+        }
+    }
+    result
+}
+
+// This fresh install creates no state, credentials, capabilities, or
+// network connection. Hold the actual ordinary cwd identity while publishing
+// the private receipt/executable; cwd is not an authorization root.
+fn install_dormant(prefix: &Path, config: &Launch, source: &mut File) -> Result<()> {
+    validate_dormant_config(config)?;
+    let anchor = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&config.root)?;
+    let check_anchor = || -> Result<()> {
+        let held = anchor.metadata()?;
+        let named = fs::symlink_metadata(&config.root)?;
+        ensure!(
+            named.is_dir() && held.dev() == named.dev() && held.ino() == named.ino(),
+            "OS-user working directory changed"
+        );
+        Ok(())
+    };
+    check_anchor()?;
+    let bytes = serde_json::to_vec_pretty(config)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_CONFIG,
+        "launch configuration too large"
+    );
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(prefix.parent().context("prefix parent")?)?;
+    let name = CString::new(prefix.file_name().context("prefix name")?.as_bytes())?;
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("installation prefix must not already exist");
+    }
+    let prefix_dir = dormant_open_at(
+        &parent,
+        &name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )?;
+    let check_prefix = || -> Result<()> {
+        let held = prefix_dir.metadata()?;
+        let named = fs::symlink_metadata(prefix)?;
+        private(&held, true)?;
+        private(&named, true)?;
+        ensure!(
+            held.permissions().mode() & 0o777 == 0o700,
+            "dormant installation prefix must be owner-only mode 0700"
+        );
+        ensure!(
+            held.dev() == named.dev() && held.ino() == named.ino(),
+            "dormant installation prefix identity changed"
+        );
+        Ok(())
+    };
+    check_anchor()?;
+    check_prefix()?;
+    dormant_publish_at(&prefix_dir, CONFIG, 0o600, |f| {
+        f.write_all(&bytes)?;
+        Ok(())
+    })?;
+    check_prefix()?;
+    dormant_publish_at(&prefix_dir, BINARY, 0o700, |out| {
+        ensure!(
+            copy_hash(source, Some(out))? == config.sha256,
+            "artifact changed before copy"
+        );
+        Ok(())
+    })?;
+    check_anchor()?;
+    check_prefix()?;
+    parent.sync_all()?;
+    println!(
+        "Verified dormant OS-user installation. No state, credential or device was started; trusted relay grant required."
+    );
+    Ok(())
+}
+
 pub fn install(args: &[String]) -> Result<()> {
     nonroot()?;
     let (prefix, cfg, reinstall) = installation_args(args)?;
@@ -367,6 +590,9 @@ pub fn install(args: &[String]) -> Result<()> {
         copy_hash(&mut source, None)? == cfg.sha256,
         "artifact checksum mismatch; nothing installed"
     );
+    if cfg.os_user_grant.is_some() {
+        return install_dormant(&prefix, &cfg, &mut source);
+    }
     if reinstall {
         let old = get_config(&prefix)?;
         ensure!(
@@ -790,6 +1016,21 @@ mod tests {
         });
         let legacy: Launch = serde_json::from_value(original.clone())?;
         assert_eq!(serde_json::to_value(&legacy)?, original);
+        let mut null_receipt = original.clone();
+        null_receipt["os_user_grant"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Launch>(null_receipt).is_err());
+        // Deserialization of a local v3-shaped receipt is not authority.
+        let mut record = original.clone();
+        record["os_user_grant"] = serde_json::json!({
+            "access_mode":"os-user", "consent_version":1,
+            "consent_subject":"uid:123", "cwd":"primary",
+            "relay_origin":"http://127.0.0.1:9"
+        });
+        let injected: Launch = serde_json::from_value(record.clone())?;
+        assert!(injected.local_flags(Path::new("prefix")).is_err());
+        record["version"] = 3.into();
+        let dormant: Launch = serde_json::from_value(record)?;
+        assert!(dormant.local_flags(Path::new("prefix")).is_err());
         // Exact historic v1 struct field order and pretty JSON bytes; the
         // omitted empty optional root field must not change the old format.
         let v1_bytes = format!(

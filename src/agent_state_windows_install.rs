@@ -257,6 +257,8 @@ pub struct BoundInstalledExecutable {
 pub struct WindowsInstallPrefix {
     chain: DirectoryChain,
     authorized: Option<DirectoryChain>,
+    // A dormant receipt holds cwd identity, never an authorized root.
+    _working_anchor: Option<DirectoryChain>,
     root: Option<PathBuf>,
     prefix: PathBuf,
     sid: String,
@@ -325,7 +327,50 @@ impl WindowsInstallPrefix {
         Ok(Self {
             chain,
             authorized: Some(authorized),
+            _working_anchor: None,
             root: Some(root),
+            prefix,
+            sid,
+        })
+    }
+
+    /// Resolve a local non-reparse working anchor using the same native
+    /// directory-chain walk as the restricted installer.
+    pub fn dormant_anchor_path(cwd: &Path) -> anyhow::Result<PathBuf> {
+        let anchor = authorized_chain(cwd)?;
+        Ok(PathBuf::from(final_path(anchor.last(), 0)?))
+    }
+
+    /// Fresh dormant installation only. Confirm the actual SID and native
+    /// no-reparse working-directory identity before creating a private
+    /// prefix. The anchor may contain the prefix; it is not a capability
+    /// root, and this object cannot open a Store via lock_state.
+    pub fn create_dormant(
+        prefix: &Path,
+        cwd: &Path,
+        relay_origin: &str,
+        receipt: &crate::local_policy::os_user::OsUserReceiptV3,
+    ) -> anyhow::Result<Self> {
+        use crate::local_policy::os_user::{LegacyScope, OsUserSubject};
+        let sid = current_user_sid()?;
+        let working_anchor = authorized_chain(cwd)?;
+        let canonical = PathBuf::from(final_path(working_anchor.last(), 0)?);
+        ensure!(canonical == cwd, "OS-user working directory changed");
+        receipt.validate_launch(
+            3,
+            &OsUserSubject::windows_sid(&sid)?,
+            &canonical,
+            relay_origin,
+            LegacyScope::default(),
+        )?;
+        let chain = prefix_chain(prefix, &sid, None, true)
+            .context("installation prefix must not already exist")?;
+        let prefix = PathBuf::from(final_path(chain.last(), 0)?);
+        Ok(Self {
+            chain,
+            authorized: None,
+            _working_anchor: Some(working_anchor),
+            root: None,
             prefix,
             sid,
         })
@@ -338,6 +383,7 @@ impl WindowsInstallPrefix {
         Ok(Self {
             chain,
             authorized: None,
+            _working_anchor: None,
             root: None,
             prefix,
             sid,
@@ -347,6 +393,10 @@ impl WindowsInstallPrefix {
     /// Bind the stored or explicitly supplied authorized root, before state
     /// lock, executable publication or deletion.
     pub fn bind_root(&mut self, root: &Path) -> anyhow::Result<()> {
+        ensure!(
+            self._working_anchor.is_none(),
+            "dormant installation has no authorized root"
+        );
         let authorized = authorized_chain(root)?;
         ensure!(
             !overlap(&self.chain.ids, &authorized.ids),
