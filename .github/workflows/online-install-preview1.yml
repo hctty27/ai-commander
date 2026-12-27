@@ -1,0 +1,62 @@
+name: One-click preview.1 install actual release proof
+on:
+  push:
+    branches: [test/online-install-preview1-retry-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact script blobs and syntax
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = 1bab8a03f1bb975d17e3acb672b42c7b141633bc
+          test "$(git rev-parse 'HEAD:scripts/install-remote-linux.sh')" = 45c44af3972d5c0aa3af9e2aa1a97a5142131b07
+          test "$(git rev-parse 'HEAD:tests/online_install_linux.py')" = 300bafd6f3b83232cfa7b7d61d5cacd108702c31
+          sh -n scripts/install-remote-linux.sh
+          python3 -m py_compile tests/online_install_linux.py
+          sha256sum scripts/install-remote-linux.sh
+          curl -fLSs --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/installer.sh" "https://raw.githubusercontent.com/hctty27/ai-commander/$GITHUB_SHA/scripts/install-remote-linux.sh"
+          printf '%s  %s\n' cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360 "$RUNNER_TEMP/installer.sh" | sha256sum -c -
+          cmp scripts/install-remote-linux.sh "$RUNNER_TEMP/installer.sh"
+      - name: Real nonroot download, native install and synthetic foreground pairing
+        run: sudo python3 tests/online_install_linux.py
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact script blobs and syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse 'HEAD^') -ne '1bab8a03f1bb975d17e3acb672b42c7b141633bc') { throw 'wrong parent' }
+          if ((git rev-parse 'HEAD:scripts/install-remote-windows.ps1') -ne '3374d99a1c183de1600c344a3294f204e0a564db') { throw 'wrong script blob' }
+          if ((git rev-parse 'HEAD:tests/windows_online_install.ps1') -ne '7c91d0dfaba74459648d5f9bd3a3561f33438eb3') { throw 'wrong test blob' }
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install-remote-windows.ps1).Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'installer syntax error' }
+          (Get-FileHash -Algorithm SHA256 scripts/install-remote-windows.ps1).Hash
+      - name: Actual native standard-account download and verified install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $raw = Join-Path $env:RUNNER_TEMP 'installer-raw.ps1'
+          Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/hctty27/ai-commander/$env:GITHUB_SHA/scripts/install-remote-windows.ps1" -OutFile $raw
+          $hash=(Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash
+          Write-Host "RAW_BOOTSTRAP_SHA256=$hash"
+          if ($hash -ine 'da37b337ccdd002a4113decc26bd11d322e1fa0918acf2c45c2782b4debcb') { throw 'raw bootstrap checksum mismatch' }
+          & tests/windows_online_install.ps1 -Installer $raw
+          if (-not $?) { exit 1 }
