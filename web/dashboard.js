@@ -27,6 +27,7 @@ const zh={
   "Paste into ordinary 64-bit Windows PowerShell.": "复制到普通权限的 64 位 Windows PowerShell 运行。",
   "Installation command": "安装命令",
   "Copy command": "复制命令",
+  "The command downloads the installer over HTTPS. The installer verifies the released package checksum before installation.": "命令通过 HTTPS 下载安装脚本，脚本会在安装前验证发布包的校验值。",
   "Copy the command from the field": "复制失败，请手动复制命令",
   "Preview: read-only access to the dedicated aic-allowed directory. Keep the terminal running to stay connected. Closing it takes the device offline. Automatic startup is separate.": "预览版：仅可读取专用 aic-allowed 目录。保持终端运行才能在线，关闭终端即离线。开机自启需另外设置。",
   "2. Verify the device": "2. 验证设备",
@@ -69,7 +70,7 @@ const zh={
   "Sign in with the verified owner account.": "请使用已验证的所有者账号登录。",
   "Copy this URL when adding a remote MCP connector.": "添加远程 MCP 连接器时，复制此地址。"
 };
-const installCommands=Object.freeze({linux:"(set -eu; umask 077; f=$(mktemp); trap 'rm -f -- \"$f\"' EXIT; curl -fLSs --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o \"$f\" https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh; printf '%s  %s\\n' 'cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360' \"$f\" | sha256sum -c; sh \"$f\")",windows:"& { $ErrorActionPreference = 'Stop'; $d = Join-Path $env:TEMP ('aic-' + [guid]::NewGuid()); New-Item -ItemType Directory -Path $d | Out-Null; $f = Join-Path $d 'install.ps1'; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/windows.ps1' -OutFile $f -TimeoutSec 60; $sha=[Security.Cryptography.SHA256]::Create(); try { $s=[IO.File]::OpenRead($f); try { $h=[BitConverter]::ToString($sha.ComputeHash($s)).Replace('-','') } finally { $s.Dispose() } } finally { $sha.Dispose() }; if ($h -ine 'dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367') { throw 'Installer hash mismatch' }; & $f } finally { Remove-Item -LiteralPath $d -Recurse -Force } }"});
+const installCommands=Object.freeze({linux:"(s=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh) && sh -c \"$s\")",windows:"& { $ErrorActionPreference='Stop'; $d=Join-Path $env:TEMP ('aic-'+[guid]::NewGuid()); mkdir $d | Out-Null; $f=Join-Path $d 'i.ps1'; try { iwr 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/windows.ps1' -UseBasicParsing -OutFile $f -TimeoutSec 60; & $f } finally { Remove-Item -LiteralPath $d -Recurse -Force } }"});
 let installOS='linux';
 function selectInstallOS(os){
  installOS=os;

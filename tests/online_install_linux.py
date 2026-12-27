@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run as root on a disposable Linux CI runner; tests use real release archives."""
 import hashlib
+import json
 import os
 import pathlib
 import pty
@@ -16,7 +17,10 @@ import termios
 import fcntl
 import time
 
-SOURCE = pathlib.Path(__file__).resolve().parents[1] / "scripts/install-remote-linux.sh"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "scripts/install-remote-linux.sh"
+JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
+SHORT_COMMAND = json.loads(re.search(r'const installCommands=Object\.freeze\(\{linux:("(?:\\.|[^"\\])*"),windows:', JS).group(1))
 SERVER_URL = "https://github.com/hctty27/ai-commander/releases/download/v0.1.0-preview.1/ai-commander-v0.1.0-preview.1-linux-x86_64-server.tar.gz"
 SERVER_SHA = "6ae2a92b977a74100d2360b1ca0a64c02b49ae8e1d485f761f7c3fbf1bfde114"
 account = pwd.getpwnam("nobody")
@@ -39,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
         os.chown(p, account.pw_uid, account.pw_gid)
         return p
 
-    def invoke(h, args=(), answer=None, want=None, extra=None):
+    def invoke(h, args=(), answer=None, want=None, extra=None, command=None):
         master, slave = pty.openpty()
         def preexec():
             os.setsid()
@@ -49,7 +53,7 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
             os.setuid(account.pw_uid)
         env = {"HOME": str(h), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
         env.update(extra or {})
-        proc = subprocess.Popen(["sh", str(script), *args], env=env, stdin=slave,
+        proc = subprocess.Popen(["sh", "-c", command] if command is not None else ["sh", str(script), *args], env=env, stdin=slave,
                                 stdout=slave, stderr=slave, preexec_fn=preexec)
         os.close(slave)
         out = bytearray()
@@ -123,6 +127,34 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
     rc, out = invoke(h, ["--install-only"], answer="install")
     assert rc and "Installation exists" in out and marker.read_text() == "do not alter", out
 
+    # Execute the exact copied command with a synthetic outer transport only.
+    # The actual versioned HTTP endpoint's unmodified bytes are independently
+    # checked by the relay test. Package fetches still use system curl.
+    short_bin = base / "short-bin"
+    short_bin.mkdir()
+    short_curl = short_bin / "curl"
+    short_curl.write_text("""#!/bin/sh
+case "$*" in
+  *https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh*)
+    case "$AIC_SHORT_MODE" in
+      failure) printf '%s\\n' 'touch "$HOME/download-failure-executed"'; exit 22;;
+      exact) cat "$AIC_BOOTSTRAP_SOURCE";;
+      isolated) printf '%s\\n' 'exec sh "$AIC_BOOTSTRAP_SOURCE" --relay "$AIC_BOOTSTRAP_RELAY" --name synthetic-short-wrapper';;
+      *) exit 1;;
+    esac;;
+  *) exec /usr/bin/curl "$@";;
+esac
+""")
+    short_curl.chmod(0o755)
+    short_env={"PATH":str(short_bin)+":/usr/bin:/bin","AIC_BOOTSTRAP_SOURCE":str(script)}
+    h=home("short-failed-download")
+    rc,out=invoke(h,command=SHORT_COMMAND,extra={**short_env,"AIC_SHORT_MODE":"failure"})
+    assert rc and not (h/"download-failure-executed").exists() and not (h/".local").exists(),out
+    h=home("short-cancel")
+    rc,out=invoke(h,command=SHORT_COMMAND,answer="cancel",extra={**short_env,"AIC_SHORT_MODE":"exact"})
+    assert rc and "Cancelled" in out and not (h/".local").exists() and not (h/"aic-allowed").exists(),out
+    print("PASS exact short command rejects partial failed response and preserves ordinary-user TTY cancellation")
+
     server_archive = base / "server.tar.gz"
     subprocess.run(["curl", "-fLSs", "--proto", "=https", "--proto-redir", "=https",
                     "--max-time", "180", "-o", str(server_archive), SERVER_URL], check=True)
@@ -159,6 +191,15 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
         assert (prefix / "agent").is_file() and (h / "aic-allowed").is_dir()
         assert (prefix / "agent").stat().st_uid == account.pw_uid
         assert (prefix / "agent").stat().st_mode & 0o111
+        h=home("short-pair")
+        rc,out=invoke(h,command=SHORT_COMMAND,answer="install",want="Pairing code:",
+                      extra={**short_env,"AIC_SHORT_MODE":"isolated","AIC_BOOTSTRAP_RELAY":f"http://127.0.0.1:{port}"})
+        assert "Installed verified agent" in out,out
+        short_prefix=h/".local/share/ai-commander"
+        assert (short_prefix/"agent").is_file() and (h/"aic-allowed").is_dir()
+        assert digest(short_prefix/"agent")==digest(prefix/"agent")
+        assert (short_prefix/"agent").stat().st_uid==account.pw_uid
+        print("PASS exact short command wrapper, actual published package install, isolated foreground pairing")
         print("PASS actual public release download, nonroot install and isolated foreground pairing; checksum/root/existing/cancel failures")
     finally:
         relay.terminate()

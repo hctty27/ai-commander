@@ -3,6 +3,11 @@ param([string]$Installer = 'scripts/install-remote-windows.ps1')
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'Disposable CI runner required.' }
 $installerPath=(Resolve-Path -LiteralPath $Installer).Path
+$dashboardPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'web\dashboard.js'
+$dashboard=[IO.File]::ReadAllText($dashboardPath)
+$commandMatch=[regex]::Match($dashboard,'const installCommands=Object\.freeze\(\{linux:"(?:\\.|[^"\\])*",windows:("(?:\\.|[^"\\])*")\}\);')
+if(-not $commandMatch.Success){throw 'Could not extract exact dashboard copy command'}
+$shortCommand=(('{'+'"command":'+$commandMatch.Groups[1].Value+'}') | ConvertFrom-Json).command
 $nonce=[Guid]::NewGuid().ToString('N')
 $base=Join-Path "$env:SystemDrive\" ("aic-online-$nonce")
 $userName="aic"+$nonce.Substring(0,12)
@@ -12,6 +17,7 @@ try {
     New-Item -ItemType Directory -Path $base | Out-Null
     $copy=Join-Path $base 'installer.ps1'
     Copy-Item -LiteralPath $installerPath -Destination $copy
+    [IO.File]::WriteAllText((Join-Path $base 'short-command.txt'),$shortCommand,[Text.UTF8Encoding]::new($false))
     $elevated=$false
     try { & $copy -InstallOnly -Root (Join-Path $base 'ElevatedRoot') -Prefix (Join-Path $base 'Elevated') }
     catch { $elevated=$_.Exception.Message.Contains('non-administrator') }
@@ -100,9 +106,44 @@ try {
     Check (-not(Test-Path $root) -and -not(Test-Path $prefix)) 'bad package no state changes'
     ExpectFailure {& $installer -Root $root -Prefix (Join-Path $root 'Overlap') -Name 'synthetic' -InstallOnly} 'must not overlap' 'overlap refused'
     Check (-not(Test-Path $root)) 'overlap no state changes'
+    # Execute the exact copied PowerShell command. The outer transport is
+    # isolated, so CI never pairs with the public relay. The actual route bytes
+    # are independently checked by the real relay HTTP test.
+    $short=[scriptblock]::Create([IO.File]::ReadAllText((Join-Path $base 'short-command.txt')))
+    function FixtureInvokeWebRequest {
+        param([string]$Uri,[switch]$UseBasicParsing,[string]$OutFile,[int]$TimeoutSec)
+        if($Uri -cne 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/windows.ps1'){
+            throw 'Unexpected outer bootstrap URL'
+        }
+        switch($env:AIC_SHORT_MODE){
+            'failure' {
+                [IO.File]::WriteAllText($OutFile,'New-Item -ItemType File -Path (Join-Path $env:LOCALAPPDATA "download-failure-executed") | Out-Null')
+                throw 'synthetic download failure'
+            }
+            'exact' { Copy-Item -LiteralPath $installer -Destination $OutFile }
+            'isolated' {
+                [IO.File]::WriteAllText($OutFile,'& $installer -Root $root -Prefix $prefix -Name "synthetic-online-ci" -InstallOnly')
+            }
+            default {throw 'Unexpected synthetic outer transport mode'}
+        }
+    }
+    Set-Alias -Name iwr -Value FixtureInvokeWebRequest -Scope Script -Force
+    $env:AIC_SHORT_MODE='failure'
+    ExpectFailure {& $short} 'synthetic download failure' 'short command fails closed even if partial script was written'
+    Check (-not(Test-Path (Join-Path $env:LOCALAPPDATA 'download-failure-executed'))) 'failed outer download never executed'
+    Check (@(Get-ChildItem -LiteralPath $env:TEMP -Filter 'aic-*').Count -eq 0) 'failed outer download directory cleaned'
+    $env:AIC_SHORT_MODE='exact'
+    $env:AIC_ONLINE_INSTALL_TEST_ANSWER='CANCEL'
+    ExpectFailure {& $short} 'Cancelled' 'actual downloaded script invokes and cancels under ordinary PowerShell account'
+    Check (-not(Test-Path (Join-Path $env:USERPROFILE 'aic-allowed')) -and -not(Test-Path (Join-Path $env:LOCALAPPDATA 'ai-commander'))) 'short cancellation leaves default state untouched'
+    Check (@(Get-ChildItem -LiteralPath $env:TEMP -Filter 'aic-*').Count -eq 0) 'cancelled outer download directory cleaned'
+    $env:AIC_SHORT_MODE='isolated'
+    $env:AIC_ONLINE_INSTALL_TEST_ANSWER='INSTALL'
     # Actual HTTPS download uses the installed wrapper's fixed published package URL and digest.
     # InstallOnly deliberately performs no connection or pairing with the production relay.
-    & $installer -Root $root -Prefix $prefix -Name 'synthetic-online-ci' -InstallOnly
+    & $short
+    Set-Alias -Name iwr -Value Invoke-WebRequest -Scope Script -Force
+    Check (@(Get-ChildItem -LiteralPath $env:TEMP -Filter 'aic-*').Count -eq 0) 'successful outer download directory cleaned'
     $agent=Join-Path $prefix 'agent.exe'
     $launch=Join-Path $prefix 'launch.json'
     Check ((Test-Path $agent -PathType Leaf) -and (Test-Path $launch -PathType Leaf)) 'actual published artifact installed'
@@ -116,6 +157,7 @@ try {
     Add-Content -LiteralPath $report -Value ('FAIL '+$_.Exception.Message);$exit=1
 } finally {
     Remove-Item Env:AIC_ONLINE_INSTALL_TEST_ANSWER -ErrorAction SilentlyContinue
+    Remove-Item Env:AIC_SHORT_MODE -ErrorAction SilentlyContinue
     foreach($p in @($prefix,$root)){
         if($p -and (Test-Path -LiteralPath $p)){Remove-Item -LiteralPath $p -Recurse -Force}
     }

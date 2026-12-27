@@ -144,6 +144,8 @@ def mobile_matrix(browser, engine, device):
                     page.locator("#install-"+platform).tap()
                     assert page.locator("#install-"+platform).get_attribute("aria-pressed")=="true"
                     command=page.locator("#install-command").inner_text()
+                    expected_command="(s=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh) && sh -c \"$s\")" if platform=="linux" else "& { $ErrorActionPreference='Stop'; $d=Join-Path $env:TEMP ('aic-'+[guid]::NewGuid()); mkdir $d | Out-Null; $f=Join-Path $d 'i.ps1'; try { iwr 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/windows.ps1' -UseBasicParsing -OutFile $f -TimeoutSec 60; & $f } finally { Remove-Item -LiteralPath $d -Recurse -Force } }"
+                    assert command==expected_command,(platform,command)
                     assert "https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/" in command
                     page.locator("#copy-install").tap()
                     assert page.evaluate("window.__installerCopied")==command

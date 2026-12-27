@@ -2212,14 +2212,16 @@ mod installer_routes_tests {
         let origin = format!("http://{addr}");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let js = include_str!("../web/dashboard.js");
-        for (path, expected) in [
+        for (path, expected, published_hash) in [
             (
                 "/install/v0.1.0-preview.1/linux.sh",
                 include_bytes!("../scripts/install-remote-linux.sh").as_slice(),
+                "cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360",
             ),
             (
                 "/install/v0.1.0-preview.1/windows.ps1",
                 include_bytes!("../scripts/install-remote-windows.ps1").as_slice(),
+                "dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367",
             ),
         ] {
             let url = format!("{origin}{path}");
@@ -2240,7 +2242,10 @@ mod installer_routes_tests {
             let bytes = response.bytes().await.unwrap();
             assert_eq!(bytes.as_ref(), expected);
             let hash = format!("{:x}", Sha256::digest(expected));
-            assert!(js.contains(&hash));
+            // Exact static bytes remain independently checked, while the
+            // approved shortened browser command no longer includes this hash.
+            assert_eq!(hash, published_hash);
+            assert!(!js.contains(&hash));
             assert!(js.contains(&format!("https://ai-commander.hcsi.cc{path}")));
             assert_eq!(
                 client.post(&url).send().await.unwrap().status(),
