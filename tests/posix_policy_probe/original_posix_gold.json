@@ -1,0 +1,1250 @@
+{
+  "provenance": {
+    "original_commit": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+    "run": 52072614800,
+    "job": 161010662200,
+    "artifact_id": 17961521033,
+    "artifact_zip_sha256": "43e163ba6ff9521d22adfd3bf04312f717fd0c070b97424aac2f0a96e2507876",
+    "source": "exact ORIGINAL_VERDICT rows from timestamped actual Linux job log"
+  },
+  "rows": [
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "ordinary",
+      "category": "literal",
+      "input": "printf '%s' sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-word-argument",
+      "category": "literal",
+      "input": "printf '%s' sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "quoted-substitution-literal",
+      "category": "literal",
+      "input": "printf '%s' '$(sudo printf sample)'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-path",
+      "category": "blocked",
+      "input": "/usr/bin/sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "SUDO printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-quoted-name",
+      "category": "quoting",
+      "input": "'sudo' printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-adjacent-quotes",
+      "category": "quoting",
+      "input": "su\"do\" printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-escaped-name",
+      "category": "quoting",
+      "input": "su\\do printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "escaped-separator",
+      "category": "quoting",
+      "input": "printf \"%s\" one\\;sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "chain-and",
+      "category": "chain",
+      "input": "printf sample && sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "chain-or",
+      "category": "chain",
+      "input": "printf sample || sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "chain-semicolon",
+      "category": "chain",
+      "input": "printf sample; sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "chain-newline",
+      "category": "chain",
+      "input": "printf sample\nsudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "pipeline",
+      "category": "chain",
+      "input": "printf sample | sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "subshell",
+      "category": "nested",
+      "input": "(sudo printf sample)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "command-substitution",
+      "category": "nested",
+      "input": "printf \"%s\" $(sudo printf sample)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "double-quoted-substitution",
+      "category": "nested",
+      "input": "printf \"%s\" \"$(sudo printf sample)\"",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "backtick",
+      "category": "nested",
+      "input": "printf \"%s\" `sudo printf sample`",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "assignment-value",
+      "category": "literal",
+      "input": "VALUE=sudo printf sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "environment-wrapper",
+      "category": "wrapper",
+      "input": "env VALUE=sample sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "command-wrapper",
+      "category": "wrapper",
+      "input": "command sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "exec-wrapper",
+      "category": "wrapper",
+      "input": "exec sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "nice-wrapper",
+      "category": "wrapper",
+      "input": "nice -n 1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "timeout-wrapper",
+      "category": "wrapper",
+      "input": "timeout 1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "xargs-wrapper",
+      "category": "wrapper",
+      "input": "printf sample | xargs sudo printf",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "find-exec-wrapper",
+      "category": "wrapper",
+      "input": "find . -name \"sample.txt\" -exec sudo printf sample \\;",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "nested-bash",
+      "category": "nested-shell",
+      "input": "bash -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "nested-sh",
+      "category": "nested-shell",
+      "input": "sh -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "nested-benign",
+      "category": "nested-shell",
+      "input": "bash -c 'printf sudo'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "dynamic-command",
+      "category": "unseen",
+      "input": "$AIC_TOOL sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "dynamic-eval",
+      "category": "unseen",
+      "input": "eval \"$AIC_TOOL\"",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "eval",
+            "inFile": false
+          },
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "shell-script",
+      "category": "unseen",
+      "input": "bash ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "source-script",
+      "category": "unseen",
+      "input": ". ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "shell-startup-file",
+      "category": "unseen",
+      "input": "bash --rcfile ./deploy.sh -i",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "function-shadow",
+      "category": "function",
+      "input": "sudo() { printf sample; }; sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "function-body",
+      "category": "function",
+      "input": "safe() { sudo printf sample; }; safe",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "brace-list",
+      "category": "brace",
+      "input": "{sudo,printf} sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "brace-range",
+      "category": "brace",
+      "input": "su{d..d}o printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "comment",
+      "category": "literal",
+      "input": "printf sample # sudo printf sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "malformed-quote",
+      "category": "parse-error",
+      "input": "printf 'unterminated",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "unterminated single quote",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "malformed-pipeline",
+      "category": "parse-error",
+      "input": "printf sample |",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "expected command after '|'",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "malformed-group",
+      "category": "parse-error",
+      "input": "(printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "expected ')' to close subshell",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "incomplete-wrapper",
+      "category": "parse-error",
+      "input": "env -u",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "printf unexpected > EXECUTION_MUST_NOT_EXIST",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "ordinary",
+      "category": "literal",
+      "input": "printf '%s' sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-word-argument",
+      "category": "literal",
+      "input": "printf '%s' sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "quoted-substitution-literal",
+      "category": "literal",
+      "input": "printf '%s' '$(sudo printf sample)'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-path",
+      "category": "blocked",
+      "input": "/usr/bin/sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "SUDO printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-quoted-name",
+      "category": "quoting",
+      "input": "'sudo' printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-adjacent-quotes",
+      "category": "quoting",
+      "input": "su\"do\" printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-escaped-name",
+      "category": "quoting",
+      "input": "su\\do printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "escaped-separator",
+      "category": "quoting",
+      "input": "printf \"%s\" one\\;sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "chain-and",
+      "category": "chain",
+      "input": "printf sample && sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "chain-or",
+      "category": "chain",
+      "input": "printf sample || sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "chain-semicolon",
+      "category": "chain",
+      "input": "printf sample; sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "chain-newline",
+      "category": "chain",
+      "input": "printf sample\nsudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "pipeline",
+      "category": "chain",
+      "input": "printf sample | sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "subshell",
+      "category": "nested",
+      "input": "(sudo printf sample)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "command-substitution",
+      "category": "nested",
+      "input": "printf \"%s\" $(sudo printf sample)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "double-quoted-substitution",
+      "category": "nested",
+      "input": "printf \"%s\" \"$(sudo printf sample)\"",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "backtick",
+      "category": "nested",
+      "input": "printf \"%s\" `sudo printf sample`",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "assignment-value",
+      "category": "literal",
+      "input": "VALUE=sudo printf sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "environment-wrapper",
+      "category": "wrapper",
+      "input": "env VALUE=sample sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "command-wrapper",
+      "category": "wrapper",
+      "input": "command sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "exec-wrapper",
+      "category": "wrapper",
+      "input": "exec sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "nice-wrapper",
+      "category": "wrapper",
+      "input": "nice -n 1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "timeout-wrapper",
+      "category": "wrapper",
+      "input": "timeout 1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "xargs-wrapper",
+      "category": "wrapper",
+      "input": "printf sample | xargs sudo printf",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "find-exec-wrapper",
+      "category": "wrapper",
+      "input": "find . -name \"sample.txt\" -exec sudo printf sample \\;",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "nested-bash",
+      "category": "nested-shell",
+      "input": "bash -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "nested-sh",
+      "category": "nested-shell",
+      "input": "sh -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "nested-benign",
+      "category": "nested-shell",
+      "input": "bash -c 'printf sudo'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "dynamic-command",
+      "category": "unseen",
+      "input": "$AIC_TOOL sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "dynamic-eval",
+      "category": "unseen",
+      "input": "eval \"$AIC_TOOL\"",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "eval",
+            "inFile": false
+          },
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "shell-script",
+      "category": "unseen",
+      "input": "bash ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "source-script",
+      "category": "unseen",
+      "input": ". ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "shell-startup-file",
+      "category": "unseen",
+      "input": "bash --rcfile ./deploy.sh -i",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "function-shadow",
+      "category": "function",
+      "input": "sudo() { printf sample; }; sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "function-body",
+      "category": "function",
+      "input": "safe() { sudo printf sample; }; safe",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "brace-list",
+      "category": "brace",
+      "input": "{sudo,printf} sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "brace-range",
+      "category": "brace",
+      "input": "su{d..d}o printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "comment",
+      "category": "literal",
+      "input": "printf sample # sudo printf sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "malformed-quote",
+      "category": "parse-error",
+      "input": "printf 'unterminated",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "unterminated single quote",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "malformed-pipeline",
+      "category": "parse-error",
+      "input": "printf sample |",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "expected command after '|'",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "malformed-group",
+      "category": "parse-error",
+      "input": "(printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "expected ')' to close subshell",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "incomplete-wrapper",
+      "category": "parse-error",
+      "input": "env -u",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "printf unexpected > EXECUTION_MUST_NOT_EXIST",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    }
+  ]
+}

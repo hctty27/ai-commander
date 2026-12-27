@@ -1,0 +1,173 @@
+// Isolated actual AST proof. No code is linked to the product agent.
+#[path = "../../../src/command_policy/posix.rs"]
+pub mod posix;
+
+#[cfg(test)]
+mod tests {
+    use super::posix::{Verdict, inspect_posix};
+    use serde_json::{Value, json};
+
+    const GOLD: &str = include_str!("../original_posix_gold.json");
+
+    // Explicit coverage gate from actual original Linux oracle. "Unsupported"
+    // is distinct from original unseen/failed/allowed; it never counts as parity.
+    const REQUIRED_SUPPORTED: &[&str] = &[
+        "ordinary",
+        "blocked-word-argument",
+        "quoted-substitution-literal",
+        "blocked-direct",
+        "blocked-path",
+        "blocked-case",
+        "blocked-quoted-name",
+        "blocked-adjacent-quotes",
+        "blocked-escaped-name",
+        "escaped-separator",
+        "chain-and",
+        "chain-or",
+        "chain-semicolon",
+        "chain-newline",
+        "pipeline",
+        "subshell",
+        "command-substitution",
+        "double-quoted-substitution",
+        "backtick",
+        "assignment-value",
+        "comment",
+        "malformed-quote",
+        "malformed-pipeline",
+        "malformed-group",
+        "no-execution-canary",
+    ];
+    const BLOCKS: &[&str] = &[
+        "mkfs", "format", "mount", "umount", "fdisk", "dd", "parted", "diskpart", "sudo", "su",
+        "passwd", "adduser", "useradd", "usermod", "groupadd", "chsh", "visudo", "shutdown",
+        "reboot", "halt", "poweroff", "init", "iptables", "firewall", "netsh", "sfc", "bcdedit",
+        "reg", "net", "sc", "runas", "cipher", "takeown",
+    ];
+
+    #[test]
+    fn original_posix_oracle_actual_supported_subset() {
+        let gold: Value = serde_json::from_str(GOLD).unwrap();
+        assert_eq!(
+            gold["provenance"]["original_commit"],
+            "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4"
+        );
+        assert_eq!(gold["provenance"]["run"], 52072614800_u64);
+        assert_eq!(gold["provenance"]["job"], 161010662200_u64);
+        assert_eq!(
+            gold["provenance"]["artifact_zip_sha256"],
+            "43e163ba6ff9521d22adfd3bf04312f717fd0c070b97424aac2f0a96e2507876"
+        );
+        let rows = gold["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 90);
+        let mut supported = 0;
+        let mut unsupported = 0;
+        let mut mismatches = 0;
+        let mut required = 0;
+        let mut records = Vec::new();
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            let input = row["input"].as_str().unwrap();
+            let verdict = inspect_posix(input, BLOCKS);
+            let original = row["result"]["verdict"].as_str().unwrap();
+            let compare = match &verdict {
+                Verdict::Allowed => original == "allowed",
+                Verdict::Blocked(name) => {
+                    original == "blocked" && row["result"]["name"].as_str() == Some(name.as_str())
+                }
+                Verdict::Failed => {
+                    original == "failed" && row["result"]["failureCategory"] == "parse_error"
+                }
+                Verdict::Unsupported => false,
+            };
+            let mandatory = REQUIRED_SUPPORTED.contains(&id);
+            if mandatory {
+                required += 1;
+            }
+            let outcome = if verdict == Verdict::Unsupported {
+                unsupported += 1;
+                if mandatory {
+                    mismatches += 1;
+                    "required_unsupported"
+                } else {
+                    "unsupported"
+                }
+            } else if compare {
+                supported += 1;
+                "matched"
+            } else {
+                mismatches += 1;
+                "mismatch"
+            };
+            let record = json!({"grammar":row["grammar"],"id":id,"input":input,"original":row["result"],"native":format!("{verdict:?}"),"result":outcome});
+            println!("NATIVE_POSIX_VERDICT {record}");
+            records.push(record);
+        }
+        assert_eq!(required, REQUIRED_SUPPORTED.len() * 2);
+        println!(
+            "NATIVE_POSIX_SUMMARY {}",
+            json!({"total":rows.len(),"required":required,"supported_matched":supported,"unsupported":unsupported,"mismatches":mismatches})
+        );
+        if let Ok(path) = std::env::var("AIC_POSIX_PROBE_REPORT") {
+            std::fs::write(path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
+        }
+        assert_eq!(mismatches, 0);
+        assert!(supported >= required);
+    }
+
+    #[test]
+    fn native_posix_probe_does_not_activate_unsupported_or_unbounded_syntax() {
+        for input in [
+            "",
+            "env -u",
+            "bash -c 'printf sample'",
+            "$TOOL",
+            "eval \"$TOOL\"",
+            "{sudo,printf} sample",
+            "echo $VAR",
+            "sudo() { printf sample; }; sudo",
+        ] {
+            assert_eq!(
+                inspect_posix(input, BLOCKS),
+                Verdict::Unsupported,
+                "{input}"
+            );
+        }
+        assert_eq!(
+            inspect_posix(&"x".repeat(513), BLOCKS),
+            Verdict::Unsupported
+        );
+        assert_eq!(
+            inspect_posix(&format!("printf {}", "(".repeat(65)), BLOCKS),
+            Verdict::Unsupported
+        );
+        assert_eq!(inspect_posix("printf \0", BLOCKS), Verdict::Unsupported);
+        assert_eq!(
+            inspect_posix("printf ok; /usr/bin/sudo printf ok", BLOCKS),
+            Verdict::Blocked("sudo".to_owned())
+        );
+        assert_eq!(inspect_posix("printf '%s' sudo", BLOCKS), Verdict::Allowed);
+        // Never classify an unrelated, qualified, earlier, or differently
+        // scoped known blocked executable as a shadowed function call.
+        for input in [
+            "safe() { printf sample; }; sudo",
+            "sudo() { printf sample; }; /usr/bin/sudo",
+            "sudo() { printf sample; }; SUDO",
+            "sudo; sudo() { printf sample; }",
+            "(sudo() { printf sample; }); sudo",
+            "printf '%s' $(sudo() { printf sample; }); sudo",
+            "sudo() { printf sample; }; sudo; passwd",
+        ] {
+            let blocked = if input.ends_with("passwd") {
+                "passwd"
+            } else {
+                "sudo"
+            };
+            assert_eq!(
+                inspect_posix(input, BLOCKS),
+                Verdict::Blocked(blocked.to_owned()),
+                "{input}"
+            );
+        }
+    }
+}
