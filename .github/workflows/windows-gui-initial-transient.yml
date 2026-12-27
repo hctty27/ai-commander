@@ -1,0 +1,34 @@
+name: Windows native initial transient and GUI-owned stop
+on:
+  push:
+    branches: [test/windows-gui-initial-transient-once]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD^) -cne '672bae84633e7ecd35ffe08886c7b680211ec5fd'){throw 'wrong native source'}
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          if($LASTEXITCODE){throw 'pinned toolchain unavailable'}
+          cargo +1.91.1 fmt --all
+          git diff
+          foreach($p in @('src/bin/agent.rs','src/bin/agent/platform.rs','src/full_runtime_client.rs')){Write-Host "TESTED BLOB $p $(git hash-object $p)"}
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib full_runtime_client::lifecycle_tests -- --nocapture
+          if($LASTEXITCODE){throw 'typed transient classification failed'}
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+          if($LASTEXITCODE){throw 'native compile failed'}
+          $agent=(Resolve-Path -LiteralPath target/debug/agent.exe).Path
+          Get-FileHash -LiteralPath $agent -Algorithm SHA256
+          & tests/windows_gui_stop_standard_account.ps1 -Agent $agent
