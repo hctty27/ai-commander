@@ -31,8 +31,11 @@ with sync_playwright() as p:
  page=context.new_page()
  state={'mode':'oidc','authenticated':False,'mock':False}
  page.route('https://dashboard.test/**',handle)
- errors=[];page.on("pageerror",lambda e:errors.append(str(e)))
+ errors=[];page.on("pageerror",lambda e:(errors.append(str(e)), print("PAGE ERROR",str(e),flush=True)))
+ page.on("console",lambda m: print("CONSOLE",m.type,m.text,flush=True) if m.type in ("error","warning") else None)
+ page.on("response",lambda r: print("ASSET",r.status,r.url,flush=True) if "/assets/" in r.url else None)
  page.goto('https://dashboard.test/')
+ print('BOOT ROOT',page.locator('#language-root').count(), 'trigger',page.locator('#language-trigger').count(), 'ready',page.evaluate('document.readyState'),flush=True)
  page.locator('#oidc-auth').wait_for(state='visible')
  assert page.locator('html').get_attribute('lang')=='zh-CN'
  assert page.locator('#oidc-link').inner_text()=='使用 Google 账号登录'
