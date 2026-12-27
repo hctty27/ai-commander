@@ -1,0 +1,26 @@
+name: Windows authenticated native pair repair proof
+on:
+  push:
+    branches: ['experiment/windows-os-user-repair-*']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build exact Windows agent
+        run: cargo build --locked --no-default-features --features device-runtime --bin agent
+      - name: Actual standard-account status logout and repair
+        shell: powershell
+        run: .\tests\windows_os_user_repair_standard_account.ps1 -Agent .\target\debug\agent.exe
+      - name: Verify formatting
+        if: always()
+        run: cargo fmt --all -- --check
