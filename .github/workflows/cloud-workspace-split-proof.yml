@@ -1,0 +1,72 @@
+name: Exact Cloud-only workspace proof
+on:
+  push:
+    branches: ["test/cloud-workspace-split-once"]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source and independent workspaces
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = "ac19cbb94e89b7625365df70e188b137e623cf1e"
+          test "$(git rev-parse HEAD^^{tree})" = "d90caa4c644545f5f9e80f5a3ff4e16061d9ae7b"
+          test "$(git rev-parse HEAD:agent)" = "0b55986a0c95845381c5f36d22da4441cbed7a43"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustc +1.91.1 --version
+      - name: Resolve seeded Cloud lock without any third-party version or checksum drift
+        run: |
+          set -euxo pipefail
+          cargo +1.91.1 metadata --manifest-path cloud/Cargo.toml --format-version 1 >/tmp/aic-cloud-meta.json
+          python3 - <<'PY'
+          import json,pathlib,tomllib
+          old=tomllib.loads(pathlib.Path('Cargo.lock').read_text())
+          new=tomllib.loads(pathlib.Path('cloud/Cargo.lock').read_text())
+          def external(lock):
+              return {(p['name'],p['version'],p['source'],p.get('checksum')) for p in lock['package'] if 'source' in p}
+          assert external(new)<=external(old),'third-party package version/checksum drift'
+          local={(p['name'],p['version']) for p in new['package'] if 'source' not in p}
+          assert local=={('ai-commander-cloud','0.3.0'),('ai-commander-protocol','0.2.3')},local
+          meta=json.loads(pathlib.Path('/tmp/aic-cloud-meta.json').read_text())
+          assert pathlib.Path(meta['workspace_root']).resolve()==pathlib.Path('cloud').resolve()
+          print('Cloud exact locked registry package count',len(external(new)))
+          PY
+          git diff -- cloud/Cargo.lock
+          git hash-object cloud/Cargo.lock
+          cargo +1.91.1 metadata --locked --manifest-path cloud/Cargo.toml --format-version 1 >/dev/null
+      - name: Exact isolated formatter
+        run: |
+          set -euxo pipefail
+          rustfmt +1.91.1 --edition 2024 cloud/src/relay.rs
+          git diff -- cloud/src
+          git hash-object cloud/src/relay.rs
+          cargo +1.91.1 fmt --manifest-path cloud/Cargo.toml --all -- --check
+      - name: Cloud normal dependency graph excludes Device Runtime
+        run: |
+          set -euxo pipefail
+          cargo +1.91.1 tree --manifest-path cloud/Cargo.toml --locked --edges normal --prefix none > /tmp/aic-cloud-tree.txt
+          cat /tmp/aic-cloud-tree.txt
+          ! grep -E '^(ai-commander|cap-std|brush-parser|calamine|lopdf|image|image-webp|ttf-parser|subsetter|pulldown-cmark|yaml-rust2) v' /tmp/aic-cloud-tree.txt
+          grep -q '^ai-commander-protocol v' /tmp/aic-cloud-tree.txt
+      - name: Build actual Cloud binaries and full Cloud Rust tests
+        run: |
+          set -euxo pipefail
+          cargo +1.91.1 build --manifest-path cloud/Cargo.toml --locked --bins
+          cargo +1.91.1 test --manifest-path cloud/Cargo.toml --locked --lib -- --nocapture
+          test -x cloud/target/debug/server
+          test -x cloud/target/debug/auth_server
+          test ! -e cloud/target/debug/agent
+      - name: Actual isolated signed tenant account HTTP without native Agent dependency
+        run: |
+          set -euxo pipefail
+          env -u AIC_TENANT_RELAY_MATRIX python3 cloud/tests/tenant_account_http.py
