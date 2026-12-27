@@ -101,6 +101,12 @@ case "$1" in
     [ "$2" = -c ]; code=$3; shift 3
     # Execute the wrapper's exact fixed helper unprivileged, with only the
     # test-local target path and ownership adapted; never invoke real sudo.
+    # This is the same isolated ordinary-user administrative broker as the
+    # prior fixture. Match the new real-root EUID assertion exactly; simulate
+    # only that administrative identity using this ordinary fixture UID.
+    [ "$(printf '%s\n' "$code" | grep -Fc '[ "$(id -u)" = 0 ]')" = 1 ]
+    code=$(printf '%s' "$code" | sed 's@\[ "$(id -u)" = 0 \]@[ "$(id -u)" = "$u" ]@')
+    [ "$(printf '%s\n' "$code" | grep -Fc '[ "$(id -u)" = "$u" ]')" = 1 ]
     code=$(printf '%s' "$code" | sed 's@d=/etc/systemd/system@d=$AIC_SYSTEMD@;s@chown root:root "$temp"@:@' | sed "s@= 0:0:644@= $(id -u):$(id -g):644@")
     SUDO_UID=$(id -u) SUDO_GID=$(id -g) sh -c "$code" "$@";;
  cmp) cmp -s "$3" "$d/ai-commander.service";;

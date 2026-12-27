@@ -107,12 +107,12 @@ with sync_playwright() as p:
                 assert not page.locator('a[href*="upstream-parity.md"]').count()
                 assert ("HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。" if lang=="zh-CN" else "HTTPS runs the installer directly; the package checksum is verified, not the script.") in visible
                 assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
-                assert page.locator("#install-hint").inner_text()==("v0.2.0 · 在非 root 的 Linux 终端运行。" if lang=="zh-CN" else "v0.2.0 · Run in a non-root Linux terminal.")
+                assert page.locator("#install-hint").inner_text()==("v0.2.2 · 在 Linux 终端以当前系统账户运行。" if lang=="zh-CN" else "v0.2.2 · Run in a Linux terminal as the current OS user.")
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
                 page.locator("#install-windows").click()
                 assert page.locator("#install-command").text_content()=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
-                assert page.locator("#install-hint").inner_text()==("v0.2.1 · 普通权限的 64 位 PowerShell。管理员组登录后启动；标准本地账号使用开机任务。" if lang=="zh-CN" else "v0.2.1 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.")
+                assert page.locator("#install-hint").inner_text()==("v0.2.2 · 普通权限的 64 位 PowerShell。管理员组登录后启动；标准本地账号使用开机任务。" if lang=="zh-CN" else "v0.2.2 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.")
                 check_layout(page,label+"-windows")
                 if w==390 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-windows.png",animations="disabled",full_page=True)
                 page.locator("#copy-install").focus()
