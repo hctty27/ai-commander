@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -54,6 +55,7 @@ def check(label, condition):
     print("PASS",label,flush=True)
 
 expected="v0.1.0-preview.0"
+actual_platform={"linux":"linux","win32":"windows"}[sys.platform]
 procs=[]
 with tempfile.TemporaryDirectory(prefix="aic-release-notice-") as td:
     lab=Path(td)
@@ -70,15 +72,17 @@ with tempfile.TemporaryDirectory(prefix="aic-release-notice-") as td:
         def online():
             return next((d for d in request("/devices")[1] if d["status"]=="online"),None)
         row=poll(online)
-        check("actual compiled build tag reaches owner REST",row["release_version"]==expected)
+        expected_online={"id":row["id"],"device_name":"version-fixture","status":"online","platform":actual_platform,"release_version":expected}
+        check("actual compiled build tag and platform reach owner REST, no fabricated metadata",row==expected_online)
         check("anonymous REST blocked",request("/devices",token=None)[0]==401)
         check("wrong token REST blocked",request("/devices",token=secrets.token_urlsafe(32))[0]==401)
         p.terminate();p.wait(timeout=10)
         offline=poll(lambda:next((d for d in request("/devices")[1] if d["status"]=="offline"),None))
-        check("offline legacy shape, no fabricated version",set(offline)=={"id","device_name","status"})
+        expected_offline={"id":row["id"],"device_name":"version-fixture","status":"offline","platform":actual_platform}
+        check("offline retains actual authenticated platform, no fabricated version or private metadata",offline==expected_offline)
         p,out=launch(BIN/"agent",args,"ready")
         resumed=poll(online)
-        check("version and identity survive legitimate resume, no new pairing",resumed["id"]==row["id"] and resumed["release_version"]==expected and "Pairing code:" not in out)
+        check("version and identity survive legitimate resume, no new pairing",resumed==expected_online and "Pairing code:" not in out)
         check("revocation still works",request("/device/revoke",{"device_id":row["id"]})[0]==200)
         check("revoked device excluded",request("/devices")[1]==[])
     finally:
