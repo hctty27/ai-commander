@@ -284,7 +284,9 @@ pub(crate) struct LoginProof {
     version: i64,
 }
 impl LoginProof {
-    pub(crate) fn account(&self) -> AccountId { self.account }
+    pub(crate) fn account(&self) -> AccountId {
+        self.account
+    }
 }
 pub(crate) struct PendingMail {
     id: Uuid,
@@ -579,13 +581,25 @@ impl<'a> AccountStore<'a> {
         tx.commit()?;
         Ok(Some(id))
     }
-    pub(crate) fn finish_reset(&mut self, proof: ChallengeProof, password: PasswordDigest, now: i64) -> Result<bool> {
-        Ok(self.finish_reset_inner(proof,password,now,false)?.is_some())
+    pub(crate) fn finish_reset(
+        &mut self,
+        proof: ChallengeProof,
+        password: PasswordDigest,
+        now: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .finish_reset_inner(proof, password, now, false)?
+            .is_some())
     }
-    pub(crate) fn finish_reset_tenant(&mut self, proof: ChallengeProof, password: PasswordDigest, now: i64) -> Result<Option<AccountId>> {
-        self.finish_reset_inner(proof,password,now,true)
+    pub(crate) fn finish_reset_tenant(
+        &mut self,
+        proof: ChallengeProof,
+        password: PasswordDigest,
+        now: i64,
+    ) -> Result<Option<AccountId>> {
+        self.finish_reset_inner(proof, password, now, true)
     }
-    pub(crate) fn verify_login_proof(&self, proof:&LoginProof)->Result<bool> {
+    pub(crate) fn verify_login_proof(&self, proof: &LoginProof) -> Result<bool> {
         Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM local_accounts a JOIN local_account_mail m ON m.account_id=a.id WHERE a.id=?1 AND a.auth_version=?2)",params![proof.account.db(),proof.version],|r|r.get(0))?)
     }
     fn finish_reset_inner(
@@ -630,8 +644,14 @@ impl<'a> AccountStore<'a> {
             params![account.db(), proof.email.as_str()],
         )?;
         if tenant {
-            tx.execute("DELETE FROM browser_sessions WHERE account_id=?1", [account.db()])?;
-            tx.execute("DELETE FROM auth_tokens WHERE account_id=?1", [account.db()])?;
+            tx.execute(
+                "DELETE FROM browser_sessions WHERE account_id=?1",
+                [account.db()],
+            )?;
+            tx.execute(
+                "DELETE FROM auth_tokens WHERE account_id=?1",
+                [account.db()],
+            )?;
         }
         tx.commit()?;
         Ok(Some(account))

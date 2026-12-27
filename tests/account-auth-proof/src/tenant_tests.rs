@@ -530,145 +530,446 @@ async fn actual_legacy_db_migration_crash_resume_and_two_tenant_scope() {
 
 #[tokio::test]
 async fn actual_locked_tenant_stores_scope_every_mutation_and_reset() {
-    let td=std::env::temp_dir().join(format!("aic-locked-tenant-{}",Uuid::new_v4()));
+    let td = std::env::temp_dir().join(format!("aic-locked-tenant-{}", Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&td).unwrap();
-    let td=Temp(td);
-    let ap=td.0.join("auth.sqlite"); let rp=td.0.join("relay.sqlite");
-    let ai=[44u8;32]; let ri=[55u8;32]; let sb=[66u8;32];
-    let cfg=LegacyConfig{auth_identity:&ai,relay_identity:&ri,session_binding:&sb,
-        oidc_issuer:"https://fixture.invalid",oidc_subject:"old-sub",oauth_subject:"old-sub",
-        static_client:"shared-client",static_redirect:"http://127.0.0.1:9998/cb"};
-    let now=2_000_000_000i64; let a_token=secret(); let a_cookie=secret(); let a_csrf=secret();
-    let a_device=Uuid::new_v4(); let a_device_token=digest(&secret());
-    let a_call=RecordedCall::new(Uuid::new_v4(),a_device,"read_file".into());
-    let a_case=Case{id:Uuid::new_v4(),kind:"question".into(),query:"private A".into(),viewed:vec![],outcome:None};
+    let td = Temp(td);
+    let ap = td.0.join("auth.sqlite");
+    let rp = td.0.join("relay.sqlite");
+    let ai = [44u8; 32];
+    let ri = [55u8; 32];
+    let sb = [66u8; 32];
+    let cfg = LegacyConfig {
+        auth_identity: &ai,
+        relay_identity: &ri,
+        session_binding: &sb,
+        oidc_issuer: "https://fixture.invalid",
+        oidc_subject: "old-sub",
+        oauth_subject: "old-sub",
+        static_client: "shared-client",
+        static_redirect: "http://127.0.0.1:9998/cb",
+    };
+    let now = 2_000_000_000i64;
+    let a_token = secret();
+    let a_cookie = secret();
+    let a_csrf = secret();
+    let a_device = Uuid::new_v4();
+    let a_device_token = digest(&secret());
+    let a_call = RecordedCall::new(Uuid::new_v4(), a_device, "read_file".into());
+    let a_case = Case {
+        id: Uuid::new_v4(),
+        kind: "question".into(),
+        query: "private A".into(),
+        viewed: vec![],
+        outcome: None,
+    };
     {
-        let mut db=AuthDb::open(&ap,&ai).unwrap();
-        db.save(&[SavedToken{kind:0,hash:digest(&a_token),family:Uuid::new_v4(),expires:now+600,client_id:None,redirect:None}]).unwrap();
-        assert!(db.insert_browser_session(&digest(&a_cookie),&sb,&a_csrf,None,now,now+604800,64).unwrap());
-        let db=Db::open_bound(&rp,&ri).unwrap();
-        db.upsert(a_device,"legacy A",&a_device_token,false).unwrap();
-        db.save_device_platform(a_device,&a_device_token,DevicePlatform::Windows).unwrap();
-        db.save_call(&a_call).unwrap(); db.save_support_case(&a_case).unwrap(); db.append_audit(&event(a_device,"A")).unwrap();
+        let mut db = AuthDb::open(&ap, &ai).unwrap();
+        db.save(&[SavedToken {
+            kind: 0,
+            hash: digest(&a_token),
+            family: Uuid::new_v4(),
+            expires: now + 600,
+            client_id: None,
+            redirect: None,
+        }])
+        .unwrap();
+        assert!(
+            db.insert_browser_session(
+                &digest(&a_cookie),
+                &sb,
+                &a_csrf,
+                None,
+                now,
+                now + 604800,
+                64
+            )
+            .unwrap()
+        );
+        let db = Db::open_bound(&rp, &ri).unwrap();
+        db.upsert(a_device, "legacy A", &a_device_token, false)
+            .unwrap();
+        db.save_device_platform(a_device, &a_device_token, DevicePlatform::Windows)
+            .unwrap();
+        db.save_call(&a_call).unwrap();
+        db.save_support_case(&a_case).unwrap();
+        db.append_audit(&event(a_device, "A")).unwrap();
     }
     // Actual private locks held; crash/resume after each partial marker.
     {
-        let (auth,_)=AuthDb::open_tenant_prepare(&ap,&cfg,now).unwrap();
-        assert!(auth.tenant_ready().is_none()&&auth.load(64).is_err()&&auth.load_tenant(64).is_err());
-        assert!(AuthDb::open(&ap,&ai).is_err());
+        let (auth, _) = AuthDb::open_tenant_prepare(&ap, &cfg, now).unwrap();
+        assert!(
+            auth.tenant_ready().is_none()
+                && auth.load(64).is_err()
+                && auth.load_tenant(64).is_err()
+        );
+        assert!(AuthDb::open(&ap, &ai).is_err());
     }
     {
-        let (auth,prepared)=AuthDb::open_tenant_prepare(&ap,&cfg,now).unwrap();
-        let (relay,_)=Db::open_tenant_prepare(&rp,&prepared,&cfg).unwrap();
-        assert!(relay.tenant_ready().is_none()&&relay.tenant_devices().is_err()&&relay.devices().is_err());
-        assert!(Db::open_bound(&rp,&ri).is_err());
-        drop(auth);drop(relay);
+        let (auth, prepared) = AuthDb::open_tenant_prepare(&ap, &cfg, now).unwrap();
+        let (relay, _) = Db::open_tenant_prepare(&rp, &prepared, &cfg).unwrap();
+        assert!(
+            relay.tenant_ready().is_none()
+                && relay.tenant_devices().is_err()
+                && relay.devices().is_err()
+        );
+        assert!(Db::open_bound(&rp, &ri).is_err());
+        drop(auth);
+        drop(relay);
     }
-    let (mut auth,prepared)=AuthDb::open_tenant_prepare(&ap,&cfg,now).unwrap();
-    let (mut relay,marker)=Db::open_tenant_prepare(&rp,&prepared,&cfg).unwrap();
-    let ready=auth.finish_tenant(&relay,&prepared,&marker,&cfg).unwrap();
+    let (mut auth, prepared) = AuthDb::open_tenant_prepare(&ap, &cfg, now).unwrap();
+    let (mut relay, marker) = Db::open_tenant_prepare(&rp, &prepared, &cfg).unwrap();
+    let ready = auth
+        .finish_tenant(&relay, &prepared, &marker, &cfg)
+        .unwrap();
     relay.set_tenant_ready(&ready).unwrap();
-    let aid=ready.legacy_account();
-    assert_eq!(auth.resolve_oidc_account(cfg.oidc_issuer,cfg.oidc_subject).unwrap(),Some(aid));
-    assert_eq!(auth.resolve_oauth_subject(cfg.oauth_subject).unwrap(),Some(aid));
-    assert_eq!(auth.browser_principal(&a_cookie,now+1).unwrap().unwrap().csrf(),a_csrf);
-    let mut rows=auth.load_tenant(64).unwrap();
-    assert_eq!(rows.len(),1);assert_eq!(rows[0].account_id,aid);
-    assert_eq!(rows[0].oauth_subject,cfg.oauth_subject);
-    assert_eq!(rows[0].token.client_id.as_deref(),Some(cfg.static_client));
-    assert_eq!(rows[0].token.redirect.as_deref(),Some(cfg.static_redirect));
-    assert!(auth.load(64).is_err()&&relay.calls().is_err()&&relay.upsert(a_device,"no",&a_device_token,false).is_err());
-    println!("PASS locked marker crash recovery and exact old subject/token/cookie; legacy APIs deny");
+    let aid = ready.legacy_account();
+    assert_eq!(
+        auth.resolve_oidc_account(cfg.oidc_issuer, cfg.oidc_subject)
+            .unwrap(),
+        Some(aid)
+    );
+    assert_eq!(
+        auth.resolve_oauth_subject(cfg.oauth_subject).unwrap(),
+        Some(aid)
+    );
+    assert_eq!(
+        auth.browser_principal(&a_cookie, now + 1)
+            .unwrap()
+            .unwrap()
+            .csrf(),
+        a_csrf
+    );
+    let mut rows = auth.load_tenant(64).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].account_id, aid);
+    assert_eq!(rows[0].oauth_subject, cfg.oauth_subject);
+    assert_eq!(rows[0].token.client_id.as_deref(), Some(cfg.static_client));
+    assert_eq!(rows[0].token.redirect.as_deref(), Some(cfg.static_redirect));
+    assert!(
+        auth.load(64).is_err()
+            && relay.calls().is_err()
+            && relay
+                .upsert(a_device, "no", &a_device_token, false)
+                .is_err()
+    );
+    println!(
+        "PASS locked marker crash recovery and exact old subject/token/cookie; legacy APIs deny"
+    );
     // Actual email account proof; network never called.
-    let email=EmailAddress::parse("second-tenant@example.test").unwrap();
-    let passphrase="test account B strong local passphrase";
-    let kdf=PasswordEngine::new().unwrap();
-    let mail=auth.with_accounts(|store|store.begin_mail(&email,Purpose::Signup,now+1)).unwrap().unwrap();
-    let proof=auth.with_accounts(|store|store.challenge(Purpose::Signup,mail.token(),now+2)).unwrap().unwrap();
-    let phc=kdf.hash_new(passphrase.into()).await.unwrap();
-    let bid=auth.with_accounts(|store|store.finish_signup(proof,phc,now+2)).unwrap().unwrap();
-    let attempt=auth.with_accounts(|store|store.login_attempt(&email,now+2)).unwrap().unwrap();
-    let login=kdf.authenticate(attempt,passphrase.into()).await.unwrap().unwrap();
-    assert_eq!(login.account(),bid);assert!(auth.with_accounts(|store|store.verify_login_proof(&login)).unwrap());
-    let session=auth.with_accounts(|store|store.create_session(login,None,now+2)).unwrap().unwrap();
-    let b_principal=auth.browser_principal(session.token(),now+3).unwrap().unwrap();
-    assert!(b_principal.is_local()&&b_principal.account_id()==bid);
-    assert_ne!(aid,bid);
-    assert!(!auth.link_oidc_account(&b_principal,cfg.oidc_issuer,cfg.oidc_subject).unwrap());
-    assert!(auth.resolve_oidc_account(cfg.oidc_issuer,"new-signed-sub").unwrap().is_none());
-    assert!(auth.link_oidc_account(&b_principal,cfg.oidc_issuer,"new-signed-sub").unwrap());
-    assert!(!auth.link_oidc_account(&b_principal,cfg.oidc_issuer,"another-sub").unwrap());
-    assert!(auth.link_oidc_account(&b_principal,"https://wrong.invalid","new-sub").is_err());
-    assert_eq!(auth.resolve_oidc_account(cfg.oidc_issuer,"new-signed-sub").unwrap(),Some(bid));
-    let b_cookie=secret();let b_csrf=secret();
-    assert!(auth.insert_tenant_browser_session(bid,&digest(&b_cookie),&sb,&b_csrf,Some(digest(&a_cookie)),now+3,now+3+604800,64).unwrap());
-    assert_eq!(auth.browser_principal(&a_cookie,now+4).unwrap().unwrap().account_id(),aid);
-    assert_eq!(auth.browser_principal(&b_cookie,now+4).unwrap().unwrap().account_id(),bid);
-    assert!(!auth.revoke_tenant_browser_session(bid,&digest(&a_cookie),&sb,&a_csrf,now+4).unwrap());
-    assert!(auth.prune_tenant_browser_sessions(&[99u8;32],now+4,64).is_err());
-    assert!(auth.prune_tenant_browser_sessions(&sb,now+4,64).is_ok());
-    println!("PASS local sessions, explicit nonmerging identity link, Google cookie scope+rotation");
-    let bsubject=auth.ensure_oauth_subject(bid).unwrap();
-    let bfamily=Uuid::new_v4(); let b_access=secret();
-    rows.push(TenantSavedToken{token:SavedToken{kind:0,hash:digest(&b_access),family:bfamily,expires:now+600,client_id:Some(cfg.static_client.into()),redirect:Some(cfg.static_redirect.into())},account_id:bid,oauth_subject:bsubject.clone()});
+    let email = EmailAddress::parse("second-tenant@example.test").unwrap();
+    let passphrase = "test account B strong local passphrase";
+    let kdf = PasswordEngine::new().unwrap();
+    let mail = auth
+        .with_accounts(|store| store.begin_mail(&email, Purpose::Signup, now + 1))
+        .unwrap()
+        .unwrap();
+    let proof = auth
+        .with_accounts(|store| store.challenge(Purpose::Signup, mail.token(), now + 2))
+        .unwrap()
+        .unwrap();
+    let phc = kdf.hash_new(passphrase.into()).await.unwrap();
+    let bid = auth
+        .with_accounts(|store| store.finish_signup(proof, phc, now + 2))
+        .unwrap()
+        .unwrap();
+    let attempt = auth
+        .with_accounts(|store| store.login_attempt(&email, now + 2))
+        .unwrap()
+        .unwrap();
+    let login = kdf
+        .authenticate(attempt, passphrase.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(login.account(), bid);
+    assert!(
+        auth.with_accounts(|store| store.verify_login_proof(&login))
+            .unwrap()
+    );
+    let session = auth
+        .with_accounts(|store| store.create_session(login, None, now + 2))
+        .unwrap()
+        .unwrap();
+    let b_principal = auth
+        .browser_principal(session.token(), now + 3)
+        .unwrap()
+        .unwrap();
+    assert!(b_principal.is_local() && b_principal.account_id() == bid);
+    assert_ne!(aid, bid);
+    assert!(
+        !auth
+            .link_oidc_account(&b_principal, cfg.oidc_issuer, cfg.oidc_subject)
+            .unwrap()
+    );
+    assert!(
+        auth.resolve_oidc_account(cfg.oidc_issuer, "new-signed-sub")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.link_oidc_account(&b_principal, cfg.oidc_issuer, "new-signed-sub")
+            .unwrap()
+    );
+    assert!(
+        !auth
+            .link_oidc_account(&b_principal, cfg.oidc_issuer, "another-sub")
+            .unwrap()
+    );
+    assert!(
+        auth.link_oidc_account(&b_principal, "https://wrong.invalid", "new-sub")
+            .is_err()
+    );
+    assert_eq!(
+        auth.resolve_oidc_account(cfg.oidc_issuer, "new-signed-sub")
+            .unwrap(),
+        Some(bid)
+    );
+    let b_cookie = secret();
+    let b_csrf = secret();
+    assert!(
+        auth.insert_tenant_browser_session(
+            bid,
+            &digest(&b_cookie),
+            &sb,
+            &b_csrf,
+            Some(digest(&a_cookie)),
+            now + 3,
+            now + 3 + 604800,
+            64
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        auth.browser_principal(&a_cookie, now + 4)
+            .unwrap()
+            .unwrap()
+            .account_id(),
+        aid
+    );
+    assert_eq!(
+        auth.browser_principal(&b_cookie, now + 4)
+            .unwrap()
+            .unwrap()
+            .account_id(),
+        bid
+    );
+    assert!(
+        !auth
+            .revoke_tenant_browser_session(bid, &digest(&a_cookie), &sb, &a_csrf, now + 4)
+            .unwrap()
+    );
+    assert!(
+        auth.prune_tenant_browser_sessions(&[99u8; 32], now + 4, 64)
+            .is_err()
+    );
+    assert!(auth.prune_tenant_browser_sessions(&sb, now + 4, 64).is_ok());
+    println!(
+        "PASS local sessions, explicit nonmerging identity link, Google cookie scope+rotation"
+    );
+    let bsubject = auth.ensure_oauth_subject(bid).unwrap();
+    let bfamily = Uuid::new_v4();
+    let b_access = secret();
+    rows.push(TenantSavedToken {
+        token: SavedToken {
+            kind: 0,
+            hash: digest(&b_access),
+            family: bfamily,
+            expires: now + 600,
+            client_id: Some(cfg.static_client.into()),
+            redirect: Some(cfg.static_redirect.into()),
+        },
+        account_id: bid,
+        oauth_subject: bsubject.clone(),
+    });
     auth.save_tenant(&rows).unwrap();
-    let apx=auth.verified_mcp_principal(cfg.oauth_subject,cfg.static_client).unwrap().unwrap();
-    let bpx=auth.verified_mcp_principal(&bsubject,cfg.static_client).unwrap().unwrap();
-    assert_eq!(apx.client_id(),bpx.client_id());assert_ne!(apx.account_id(),bpx.account_id());
+    let apx = auth
+        .verified_mcp_principal(cfg.oauth_subject, cfg.static_client)
+        .unwrap()
+        .unwrap();
+    let bpx = auth
+        .verified_mcp_principal(&bsubject, cfg.static_client)
+        .unwrap()
+        .unwrap();
+    assert_eq!(apx.client_id(), bpx.client_id());
+    assert_ne!(apx.account_id(), bpx.account_id());
     // Adversarial family mismatch must roll back full snapshot unchanged.
-    rows[1].token.family=rows[0].token.family;
-    assert!(auth.save_tenant(&rows).is_err());assert_eq!(auth.load_tenant(64).unwrap().len(),2);
-    rows[1].token.family=bfamily;rows[1].oauth_subject=cfg.oauth_subject.into();
-    assert!(auth.save_tenant(&rows).is_err());assert_eq!(auth.load_tenant(64).unwrap().len(),2);
-    rows[1].oauth_subject=bsubject.clone();
-    println!("PASS same-client independent OAuth family/store isolation and alias mismatch rollback");
+    rows[1].token.family = rows[0].token.family;
+    assert!(auth.save_tenant(&rows).is_err());
+    assert_eq!(auth.load_tenant(64).unwrap().len(), 2);
+    rows[1].token.family = bfamily;
+    rows[1].oauth_subject = cfg.oauth_subject.into();
+    assert!(auth.save_tenant(&rows).is_err());
+    assert_eq!(auth.load_tenant(64).unwrap().len(), 2);
+    rows[1].oauth_subject = bsubject.clone();
+    println!(
+        "PASS same-client independent OAuth family/store isolation and alias mismatch rollback"
+    );
     relay.ensure_tenant_account(bid).unwrap();
-    let bd=Uuid::new_v4();let bhash=digest(&secret());
-    let bind=DeviceBinding::new_mode(cfg.static_client.into(),Uuid::new_v4(),1,AccessMode::FullLinuxRootV1).unwrap();
-    relay.tenant_insert_full_pending(bid,bd,"B root",&bhash,&bind,&event(bd,"B")).unwrap();
-    assert!(relay.tenant_insert_device(aid,bd,"wrong owner",&digest(&secret()),"{}").is_err());
-    assert!(!relay.tenant_save_device_platform(aid,bd,&bhash,DevicePlatform::Linux).unwrap());
-    assert!(relay.tenant_save_device_platform(bid,bd,&bhash,DevicePlatform::Linux).unwrap());
-    assert!(relay.tenant_activate_full_runtime(aid,bd,&bhash,&bind,"{}").is_err());
-    relay.tenant_activate_full_runtime(bid,bd,&bhash,&bind,&event(bd,"B active")).unwrap();
-    assert_eq!(relay.tenant_device_revoked(aid,bd,&bhash).unwrap(),None);
-    assert_eq!(relay.tenant_device_revoked(bid,bd,&bhash).unwrap(),Some(false));
-    let b_call=RecordedCall::new(Uuid::new_v4(),bd,"read_file".into());
-    relay.tenant_save_call(bid,&b_call).unwrap();
-    assert!(relay.tenant_save_call(aid,&b_call).is_err());
-    relay.tenant_delete_call(aid,b_call.id).unwrap();
-    assert!(relay.tenant_calls().unwrap().iter().any(|(owner,c)|*owner==bid&&c.id==b_call.id));
-    let b_case=Case{id:Uuid::new_v4(),kind:"question".into(),query:"private B".into(),viewed:vec![],outcome:None};
-    relay.tenant_save_support_case(bid,&b_case).unwrap();
-    assert!(relay.tenant_save_support_case(aid,&b_case).is_err());
-    assert!(!relay.tenant_recent_audit(aid).unwrap().iter().any(|v|v.contains(&bd.to_string())));
-    assert!(!relay.tenant_revoke_owner(aid,bd,"{}").unwrap());
-    assert!(relay.tenant_revoke_self(aid,bd,&bhash,"{}").is_err());
-    assert!(relay.tenant_revoke_self(bid,bd,&bhash,&event(bd,"B self revoked")).unwrap());
-    assert!(!relay.tenant_revoke_self(bid,bd,&bhash,"{}").unwrap());
-    assert_eq!(relay.tenant_device_revoked(aid,a_device,&a_device_token).unwrap(),Some(false));
-    assert!(relay.tenant_devices().unwrap().iter().any(|(owner,d)|*owner==aid&&d.id==a_device&&d.platform==Some(DevicePlatform::Windows)));
-    assert!(relay.tenant_devices().unwrap().iter().any(|(owner,d)|*owner==bid&&d.id==bd&&d.revoked&&d.binding.as_ref().unwrap().access_mode()==AccessMode::FullLinuxRootV1));
-    assert_eq!(relay.tenant_accounts().unwrap().len(),2);
-    println!("PASS actual device root/platform/activation/status/revoke, calls/audit/support all owner-scoped");
+    let bd = Uuid::new_v4();
+    let bhash = digest(&secret());
+    let bind = DeviceBinding::new_mode(
+        cfg.static_client.into(),
+        Uuid::new_v4(),
+        1,
+        AccessMode::FullLinuxRootV1,
+    )
+    .unwrap();
+    relay
+        .tenant_insert_full_pending(bid, bd, "B root", &bhash, &bind, &event(bd, "B"))
+        .unwrap();
+    assert!(
+        relay
+            .tenant_insert_device(aid, bd, "wrong owner", &digest(&secret()), "{}")
+            .is_err()
+    );
+    assert!(
+        !relay
+            .tenant_save_device_platform(aid, bd, &bhash, DevicePlatform::Linux)
+            .unwrap()
+    );
+    assert!(
+        relay
+            .tenant_save_device_platform(bid, bd, &bhash, DevicePlatform::Linux)
+            .unwrap()
+    );
+    assert!(
+        relay
+            .tenant_activate_full_runtime(aid, bd, &bhash, &bind, "{}")
+            .is_err()
+    );
+    relay
+        .tenant_activate_full_runtime(bid, bd, &bhash, &bind, &event(bd, "B active"))
+        .unwrap();
+    assert_eq!(relay.tenant_device_revoked(aid, bd, &bhash).unwrap(), None);
+    assert_eq!(
+        relay.tenant_device_revoked(bid, bd, &bhash).unwrap(),
+        Some(false)
+    );
+    let b_call = RecordedCall::new(Uuid::new_v4(), bd, "read_file".into());
+    relay.tenant_save_call(bid, &b_call).unwrap();
+    assert!(relay.tenant_save_call(aid, &b_call).is_err());
+    relay.tenant_delete_call(aid, b_call.id).unwrap();
+    assert!(
+        relay
+            .tenant_calls()
+            .unwrap()
+            .iter()
+            .any(|(owner, c)| *owner == bid && c.id == b_call.id)
+    );
+    let b_case = Case {
+        id: Uuid::new_v4(),
+        kind: "question".into(),
+        query: "private B".into(),
+        viewed: vec![],
+        outcome: None,
+    };
+    relay.tenant_save_support_case(bid, &b_case).unwrap();
+    assert!(relay.tenant_save_support_case(aid, &b_case).is_err());
+    assert!(
+        !relay
+            .tenant_recent_audit(aid)
+            .unwrap()
+            .iter()
+            .any(|v| v.contains(&bd.to_string()))
+    );
+    assert!(!relay.tenant_revoke_owner(aid, bd, "{}").unwrap());
+    assert!(relay.tenant_revoke_self(aid, bd, &bhash, "{}").is_err());
+    assert!(
+        relay
+            .tenant_revoke_self(bid, bd, &bhash, &event(bd, "B self revoked"))
+            .unwrap()
+    );
+    assert!(!relay.tenant_revoke_self(bid, bd, &bhash, "{}").unwrap());
+    assert_eq!(
+        relay
+            .tenant_device_revoked(aid, a_device, &a_device_token)
+            .unwrap(),
+        Some(false)
+    );
+    assert!(
+        relay
+            .tenant_devices()
+            .unwrap()
+            .iter()
+            .any(|(owner, d)| *owner == aid
+                && d.id == a_device
+                && d.platform == Some(DevicePlatform::Windows))
+    );
+    assert!(
+        relay
+            .tenant_devices()
+            .unwrap()
+            .iter()
+            .any(|(owner, d)| *owner == bid
+                && d.id == bd
+                && d.revoked
+                && d.binding.as_ref().unwrap().access_mode() == AccessMode::FullLinuxRootV1)
+    );
+    assert_eq!(relay.tenant_accounts().unwrap().len(), 2);
+    println!(
+        "PASS actual device root/platform/activation/status/revoke, calls/audit/support all owner-scoped"
+    );
     // Actual B password reset removes only B cookie and OAuth authorization
     // rows in the same SQLite transaction; issuer live memory purge separate.
-    let reset=auth.with_accounts(|store|store.begin_mail(&email,Purpose::Reset,now+10)).unwrap().unwrap();
-    let proof=auth.with_accounts(|store|store.challenge(Purpose::Reset,reset.token(),now+11)).unwrap().unwrap();
-    let phc=kdf.hash_new("fixture account B changed strong passphrase".into()).await.unwrap();
-    assert_eq!(auth.finish_account_reset(proof,phc,now+11).unwrap(),Some(bid));
-    assert!(auth.browser_principal(session.token(),now+12).unwrap().is_none());
-    assert!(auth.browser_principal(&b_cookie,now+12).unwrap().is_none());
-    assert!(auth.browser_principal(&a_cookie,now+12).unwrap().is_some());
-    let rows=auth.load_tenant(64).unwrap();assert_eq!(rows.len(),1);assert_eq!(rows[0].account_id,aid);
-    drop(auth);drop(relay);
-    assert!(AuthDb::open(&ap,&ai).is_err()&&Db::open_bound(&rp,&ri).is_err());
-    let (mut auth,prepared)=AuthDb::open_tenant_prepare(&ap,&cfg,now+13).unwrap();
-    let (mut relay,marker)=Db::open_tenant_prepare(&rp,&prepared,&cfg).unwrap();
-    let ready=auth.finish_tenant(&relay,&prepared,&marker,&cfg).unwrap();relay.set_tenant_ready(&ready).unwrap();
-    assert_eq!(ready.legacy_account(),aid);
-    assert_eq!(auth.resolve_oidc_account(cfg.oidc_issuer,"new-signed-sub").unwrap(),Some(bid));
-    assert!(auth.browser_principal(&a_cookie,now+13).unwrap().is_some());
-    assert_eq!(relay.tenant_device_revoked(bid,bd,&bhash).unwrap(),Some(true));
-    println!("PASS transactional account-local reset and exact restart preservation; old binary downgrade refused");
+    let reset = auth
+        .with_accounts(|store| store.begin_mail(&email, Purpose::Reset, now + 10))
+        .unwrap()
+        .unwrap();
+    let proof = auth
+        .with_accounts(|store| store.challenge(Purpose::Reset, reset.token(), now + 11))
+        .unwrap()
+        .unwrap();
+    let phc = kdf
+        .hash_new("fixture account B changed strong passphrase".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.finish_account_reset(proof, phc, now + 11).unwrap(),
+        Some(bid)
+    );
+    assert!(
+        auth.browser_principal(session.token(), now + 12)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.browser_principal(&b_cookie, now + 12)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.browser_principal(&a_cookie, now + 12)
+            .unwrap()
+            .is_some()
+    );
+    let rows = auth.load_tenant(64).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].account_id, aid);
+    drop(auth);
+    drop(relay);
+    assert!(AuthDb::open(&ap, &ai).is_err() && Db::open_bound(&rp, &ri).is_err());
+    let (mut auth, prepared) = AuthDb::open_tenant_prepare(&ap, &cfg, now + 13).unwrap();
+    let (mut relay, marker) = Db::open_tenant_prepare(&rp, &prepared, &cfg).unwrap();
+    let ready = auth
+        .finish_tenant(&relay, &prepared, &marker, &cfg)
+        .unwrap();
+    relay.set_tenant_ready(&ready).unwrap();
+    assert_eq!(ready.legacy_account(), aid);
+    assert_eq!(
+        auth.resolve_oidc_account(cfg.oidc_issuer, "new-signed-sub")
+            .unwrap(),
+        Some(bid)
+    );
+    assert!(
+        auth.browser_principal(&a_cookie, now + 13)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        relay.tenant_device_revoked(bid, bd, &bhash).unwrap(),
+        Some(true)
+    );
+    println!(
+        "PASS transactional account-local reset and exact restart preservation; old binary downgrade refused"
+    );
 }

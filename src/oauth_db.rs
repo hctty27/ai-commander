@@ -3,8 +3,10 @@
 use crate::{
     account_auth::{AccountId, AccountStore, ChallengeProof, PasswordDigest},
     db::Db,
-    tenant_migration::{LegacyConfig, PreparedTenant, RelayMarker, TenantReady, canonical_subject, prepare_auth},
-    tenant_scope::{BrowserPrincipal,McpPrincipal,local_browser,google_browser,verified_mcp},
+    tenant_migration::{
+        LegacyConfig, PreparedTenant, RelayMarker, TenantReady, canonical_subject, prepare_auth,
+    },
+    tenant_scope::{BrowserPrincipal, McpPrincipal, google_browser, local_browser, verified_mcp},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -47,9 +49,9 @@ pub(crate) struct AuthDb {
 }
 impl AuthDb {
     pub fn open(path: &Path, identity: &[u8; 32]) -> Result<Self> {
-        Self::open_inner(path,identity,false)
+        Self::open_inner(path, identity, false)
     }
-    fn open_inner(path:&Path,identity:&[u8;32],tenant_prepared:bool)->Result<Self> {
+    fn open_inner(path: &Path, identity: &[u8; 32], tenant_prepared: bool) -> Result<Self> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -122,159 +124,356 @@ impl AuthDb {
             conn.execute_batch("ALTER TABLE auth_tokens ADD COLUMN redirect_uri TEXT;")?;
         }
         conn.execute_batch("CREATE TABLE IF NOT EXISTS auth_clients(id TEXT PRIMARY KEY, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS browser_sessions(hash BLOB PRIMARY KEY CHECK(length(hash)=32), binding BLOB NOT NULL CHECK(length(binding)=32), csrf TEXT NOT NULL CHECK(length(csrf)=43), expires INTEGER NOT NULL); COMMIT;")?;
-        Ok(Self { conn, _lock: file, tenant_prepared, tenant:None })
+        Ok(Self {
+            conn,
+            _lock: file,
+            tenant_prepared,
+            tenant: None,
+        })
     }
 
     // Exact existing private file/lock remains held throughout both-marker
     // startup. A prepared handle cannot serve legacy access or tenant routes.
-    pub(crate) fn open_tenant_prepare(path:&Path,cfg:&LegacyConfig<'_>,now:i64)->Result<(Self,PreparedTenant)> {
-        let mut db=Self::open_inner(path,cfg.auth_identity,true)?;
-        let prepared=prepare_auth(&mut db.conn,cfg,now)?;
-        Ok((db,prepared))
+    pub(crate) fn open_tenant_prepare(
+        path: &Path,
+        cfg: &LegacyConfig<'_>,
+        now: i64,
+    ) -> Result<(Self, PreparedTenant)> {
+        let mut db = Self::open_inner(path, cfg.auth_identity, true)?;
+        let prepared = prepare_auth(&mut db.conn, cfg, now)?;
+        Ok((db, prepared))
     }
-    pub(crate) fn finish_tenant(&mut self,relay:&Db,prepared:&PreparedTenant,marker:&RelayMarker,cfg:&LegacyConfig<'_>)->Result<TenantReady> {
-        ensure!(self.tenant_prepared,"missing prepared auth authority");
-        let ready=relay.finish_tenant_auth(&mut self.conn,prepared,marker,cfg)?;
+    pub(crate) fn finish_tenant(
+        &mut self,
+        relay: &Db,
+        prepared: &PreparedTenant,
+        marker: &RelayMarker,
+        cfg: &LegacyConfig<'_>,
+    ) -> Result<TenantReady> {
+        ensure!(self.tenant_prepared, "missing prepared auth authority");
+        let ready = relay.finish_tenant_auth(&mut self.conn, prepared, marker, cfg)?;
         ready.verify_auth(&self.conn)?;
         // Establish full credential schema before accepting listener.
         AccountStore::open(&mut self.conn)?;
-        self.tenant=Some(ready.clone());
+        self.tenant = Some(ready.clone());
         Ok(ready)
     }
-    pub(crate) fn tenant_ready(&self)->Option<&TenantReady>{self.tenant.as_ref()}
-    fn checked_tenant(&self)->Result<&TenantReady> {
-        let ready=self.tenant.as_ref().context("tenant authentication not ready")?;
+    pub(crate) fn tenant_ready(&self) -> Option<&TenantReady> {
+        self.tenant.as_ref()
+    }
+    fn checked_tenant(&self) -> Result<&TenantReady> {
+        let ready = self
+            .tenant
+            .as_ref()
+            .context("tenant authentication not ready")?;
         ready.verify_auth(&self.conn)?;
         Ok(ready)
     }
-    fn legacy_only(&self)->Result<()>{
-        ensure!(!self.tenant_prepared,"legacy token/session API denied after tenant preparation");
+    fn legacy_only(&self) -> Result<()> {
+        ensure!(
+            !self.tenant_prepared,
+            "legacy token/session API denied after tenant preparation"
+        );
         Ok(())
     }
-    pub(crate) fn with_accounts<R>(&mut self,f:impl FnOnce(&mut AccountStore<'_>)->Result<R>)->Result<R> {
+    pub(crate) fn with_accounts<R>(
+        &mut self,
+        f: impl FnOnce(&mut AccountStore<'_>) -> Result<R>,
+    ) -> Result<R> {
         self.checked_tenant()?;
-        let mut store=AccountStore::open(&mut self.conn)?;
+        let mut store = AccountStore::open(&mut self.conn)?;
         f(&mut store)
     }
-    pub(crate) fn finish_account_reset(&mut self,proof:ChallengeProof,password:PasswordDigest,now:i64)->Result<Option<AccountId>>{
-        self.with_accounts(|store|store.finish_reset_tenant(proof,password,now))
+    pub(crate) fn finish_account_reset(
+        &mut self,
+        proof: ChallengeProof,
+        password: PasswordDigest,
+        now: i64,
+    ) -> Result<Option<AccountId>> {
+        self.with_accounts(|store| store.finish_reset_tenant(proof, password, now))
     }
-    pub(crate) fn resolve_oidc_account(&self,issuer:&str,subject:&str)->Result<Option<AccountId>>{
+    pub(crate) fn resolve_oidc_account(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<AccountId>> {
         self.checked_tenant()?;
         self.conn.query_row("SELECT i.account_id FROM tenant_oidc_identities i JOIN local_accounts a ON a.id=i.account_id WHERE i.issuer=?1 AND i.subject=?2",params![issuer,subject],|r|r.get::<_,String>(0)).optional()?.map(|id|AccountId::from_db(&id)).transpose()
     }
     // Verified OIDC callback + fresh current local password reauth and CSRF
     // are required at the caller. Existing issuer/subject cannot be reassigned.
-    pub(crate) fn link_oidc_account(&mut self,principal:&BrowserPrincipal,issuer:&str,subject:&str)->Result<bool>{
-        let legacy=self.checked_tenant()?.legacy_account();
-        ensure!(principal.is_local(),"local password reauthentication required");
-        if issuer.is_empty()||subject.is_empty()||issuer.len()>4096||subject.len()>4096||issuer.chars().any(char::is_control)||subject.chars().any(char::is_control){return Ok(false)}
-        let account=principal.account_id();
-        let tx=self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let configured:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tenant_oidc_identities WHERE account_id=?1 AND issuer=?2)",params![legacy.db(),issuer],|r|r.get(0))?;
-        ensure!(configured,"different configured OIDC issuer");
-        let existing:Option<String>=tx.query_row("SELECT account_id FROM tenant_oidc_identities WHERE issuer=?1 AND subject=?2",params![issuer,subject],|r|r.get(0)).optional()?;
-        if let Some(existing)=existing{return Ok(AccountId::from_db(&existing)?==account)}
-        let other:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tenant_oidc_identities WHERE account_id=?1 AND issuer=?2)",params![account.db(),issuer],|r|r.get(0))?;
-        if other{return Ok(false)}
+    pub(crate) fn link_oidc_account(
+        &mut self,
+        principal: &BrowserPrincipal,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool> {
+        let legacy = self.checked_tenant()?.legacy_account();
+        ensure!(
+            principal.is_local(),
+            "local password reauthentication required"
+        );
+        if issuer.is_empty()
+            || subject.is_empty()
+            || issuer.len() > 4096
+            || subject.len() > 4096
+            || issuer.chars().any(char::is_control)
+            || subject.chars().any(char::is_control)
+        {
+            return Ok(false);
+        }
+        let account = principal.account_id();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let configured: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tenant_oidc_identities WHERE account_id=?1 AND issuer=?2)",
+            params![legacy.db(), issuer],
+            |r| r.get(0),
+        )?;
+        ensure!(configured, "different configured OIDC issuer");
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT account_id FROM tenant_oidc_identities WHERE issuer=?1 AND subject=?2",
+                params![issuer, subject],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            return Ok(AccountId::from_db(&existing)? == account);
+        }
+        let other: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tenant_oidc_identities WHERE account_id=?1 AND issuer=?2)",
+            params![account.db(), issuer],
+            |r| r.get(0),
+        )?;
+        if other {
+            return Ok(false);
+        }
         ensure!(tx.execute("INSERT INTO tenant_oidc_identities(issuer,subject,account_id) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM local_account_mail WHERE account_id=?3)",params![issuer,subject,account.db()])?==1,"unknown local account");
-        tx.commit()?;Ok(true)
+        tx.commit()?;
+        Ok(true)
     }
-    pub(crate) fn resolve_oauth_subject(&self,subject:&str)->Result<Option<AccountId>>{
+    pub(crate) fn resolve_oauth_subject(&self, subject: &str) -> Result<Option<AccountId>> {
         self.checked_tenant()?;
         self.conn.query_row("SELECT s.account_id FROM tenant_oauth_subjects s JOIN local_accounts a ON a.id=s.account_id WHERE s.subject=?1",[subject],|r|r.get::<_,String>(0)).optional()?.map(|id|AccountId::from_db(&id)).transpose()
     }
-    pub(crate) fn ensure_oauth_subject(&self,account:AccountId)->Result<String>{
+    pub(crate) fn ensure_oauth_subject(&self, account: AccountId) -> Result<String> {
         self.checked_tenant()?;
-        let subject=canonical_subject(account);
+        let subject = canonical_subject(account);
         self.conn.execute("INSERT INTO tenant_oauth_subjects(subject,account_id) SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM local_accounts WHERE id=?2) ON CONFLICT(subject) DO NOTHING",params![subject,account.db()])?;
-        ensure!(self.resolve_oauth_subject(&subject)?==Some(account),"unknown or mismatched OAuth subject");
+        ensure!(
+            self.resolve_oauth_subject(&subject)? == Some(account),
+            "unknown or mismatched OAuth subject"
+        );
         Ok(subject)
     }
-    pub(crate) fn browser_principal(&mut self,raw:&str,now:i64)->Result<Option<BrowserPrincipal>>{
-        let ready=self.checked_tenant()?.clone();
-        let local=local_browser(&mut self.conn,&ready,raw,now)?;
-        let google=google_browser(&self.conn,&ready,raw,now)?;
-        ensure!(local.is_none()||google.is_none(),"ambiguous browser credential");
+    pub(crate) fn browser_principal(
+        &mut self,
+        raw: &str,
+        now: i64,
+    ) -> Result<Option<BrowserPrincipal>> {
+        let ready = self.checked_tenant()?.clone();
+        let local = local_browser(&mut self.conn, &ready, raw, now)?;
+        let google = google_browser(&self.conn, &ready, raw, now)?;
+        ensure!(
+            local.is_none() || google.is_none(),
+            "ambiguous browser credential"
+        );
         Ok(local.or(google))
     }
-    pub(crate) fn account_browser_principal(&mut self,raw:&str,now:i64)->Result<Option<BrowserPrincipal>>{
-        Ok(self.browser_principal(raw,now)?.filter(BrowserPrincipal::is_local))
+    pub(crate) fn account_browser_principal(
+        &mut self,
+        raw: &str,
+        now: i64,
+    ) -> Result<Option<BrowserPrincipal>> {
+        Ok(self
+            .browser_principal(raw, now)?
+            .filter(BrowserPrincipal::is_local))
     }
-    pub(crate) fn verified_mcp_principal(&self,subject:&str,client:&str)->Result<Option<McpPrincipal>>{
-        verified_mcp(&self.conn,self.checked_tenant()?,subject,client)
+    pub(crate) fn verified_mcp_principal(
+        &self,
+        subject: &str,
+        client: &str,
+    ) -> Result<Option<McpPrincipal>> {
+        verified_mcp(&self.conn, self.checked_tenant()?, subject, client)
     }
-    pub(crate) fn load_tenant(&self,max:usize)->Result<Vec<TenantSavedToken>>{
+    pub(crate) fn load_tenant(&self, max: usize) -> Result<Vec<TenantSavedToken>> {
         self.checked_tenant()?;
-        let count:usize=self.conn.query_row("SELECT count(*) FROM auth_tokens",[],|r|r.get(0))?;
-        ensure!(count<=max,"OAuth database exceeds grant capacity");
+        let count: usize = self
+            .conn
+            .query_row("SELECT count(*) FROM auth_tokens", [], |r| r.get(0))?;
+        ensure!(count <= max, "OAuth database exceeds grant capacity");
         let mut stmt=self.conn.prepare("SELECT t.kind,t.hash,t.family,t.expires,CASE WHEN t.client_id IS NULL AND t.redirect_uri IS NULL AND t.account_id=m.legacy_account AND t.oauth_subject=m.legacy_oauth_subject THEN m.static_client ELSE t.client_id END,CASE WHEN t.client_id IS NULL AND t.redirect_uri IS NULL AND t.account_id=m.legacy_account AND t.oauth_subject=m.legacy_oauth_subject THEN m.static_redirect ELSE t.redirect_uri END,t.account_id,t.oauth_subject FROM auth_tokens t JOIN tenant_oauth_subjects s ON s.subject=t.oauth_subject AND s.account_id=t.account_id JOIN tenant_auth_migration m ON m.id=1")?;
-        let rows=stmt.query_map([],|r|Ok((r.get::<_,u8>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?)))?;
-        let mut out=Vec::with_capacity(count);
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, u8>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::with_capacity(count);
         for row in rows {
-            let(kind,hash,family,expires,client_id,redirect,account,subject)=row?;
-            ensure!(client_id.as_deref().is_some_and(crate::device_binding::valid_client_id)&&redirect.is_some(),"missing token client/redirect");
-            out.push(TenantSavedToken{token:SavedToken{kind,hash:hash.try_into().map_err(|_|anyhow::anyhow!("invalid OAuth digest"))?,family:family.parse().context("invalid OAuth family ID")?,expires,client_id,redirect},account_id:AccountId::from_db(&account)?,oauth_subject:subject});
+            let (kind, hash, family, expires, client_id, redirect, account, subject) = row?;
+            ensure!(
+                client_id
+                    .as_deref()
+                    .is_some_and(crate::device_binding::valid_client_id)
+                    && redirect.is_some(),
+                "missing token client/redirect"
+            );
+            out.push(TenantSavedToken {
+                token: SavedToken {
+                    kind,
+                    hash: hash
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid OAuth digest"))?,
+                    family: family.parse().context("invalid OAuth family ID")?,
+                    expires,
+                    client_id,
+                    redirect,
+                },
+                account_id: AccountId::from_db(&account)?,
+                oauth_subject: subject,
+            });
         }
-        ensure!(out.len()==count,"unmapped persisted OAuth grant");
+        ensure!(out.len() == count, "unmapped persisted OAuth grant");
         validate_families(&out)?;
         Ok(out)
     }
-    pub(crate) fn save_tenant(&mut self,rows:&[TenantSavedToken])->Result<()>{
+    pub(crate) fn save_tenant(&mut self, rows: &[TenantSavedToken]) -> Result<()> {
         self.checked_tenant()?;
         validate_families(rows)?;
-        let tx=self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM auth_tokens",[])?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM auth_tokens", [])?;
         {
             let mut stmt=tx.prepare("INSERT INTO auth_tokens(kind,hash,family,expires,client_id,redirect_uri,account_id,oauth_subject) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
             for row in rows {
-                let token=&row.token;
-                stmt.execute(params![token.kind,token.hash.as_slice(),token.family.to_string(),token.expires,token.client_id,token.redirect,row.account_id.db(),row.oauth_subject])?;
+                let token = &row.token;
+                stmt.execute(params![
+                    token.kind,
+                    token.hash.as_slice(),
+                    token.family.to_string(),
+                    token.expires,
+                    token.client_id,
+                    token.redirect,
+                    row.account_id.db(),
+                    row.oauth_subject
+                ])?;
             }
         }
-        tx.commit()?;Ok(())
+        tx.commit()?;
+        Ok(())
     }
-    pub(crate) fn prune_tenant_browser_sessions(&mut self,binding:&[u8;32],now:i64,max:usize)->Result<()>{
+    pub(crate) fn prune_tenant_browser_sessions(
+        &mut self,
+        binding: &[u8; 32],
+        now: i64,
+        max: usize,
+    ) -> Result<()> {
         self.checked_tenant()?;
-        let tx=self.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tenant_auth_migration WHERE id=1 AND legacy_session_binding=?1)",[binding.as_slice()],|r|r.get(0))?;
-        ensure!(matches,"different provider session binding");
-        tx.execute("DELETE FROM browser_sessions WHERE expires<=?1",[now])?;
-        let count:usize=tx.query_row("SELECT count(*) FROM browser_sessions",[],|r|r.get(0))?;
-        ensure!(count<=max,"browser session capacity exceeded");
-        tx.commit()?;Ok(())
+        ensure!(matches, "different provider session binding");
+        tx.execute("DELETE FROM browser_sessions WHERE expires<=?1", [now])?;
+        let count: usize =
+            tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
+        ensure!(count <= max, "browser session capacity exceeded");
+        tx.commit()?;
+        Ok(())
     }
-    pub(crate) fn tenant_has_browser_session(&self,hash:&[u8;32])->Result<bool>{
+    pub(crate) fn tenant_has_browser_session(&self, hash: &[u8; 32]) -> Result<bool> {
         self.checked_tenant()?;
-        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM browser_sessions WHERE hash=?1)",[hash.as_slice()],|r|r.get(0))?)
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM browser_sessions WHERE hash=?1)",
+            [hash.as_slice()],
+            |r| r.get(0),
+        )?)
     }
-    pub(crate) fn tenant_browser_session(&self,hash:&[u8;32],binding:&[u8;32],now:i64)->Result<Option<(AccountId,String)>>{
+    pub(crate) fn tenant_browser_session(
+        &self,
+        hash: &[u8; 32],
+        binding: &[u8; 32],
+        now: i64,
+    ) -> Result<Option<(AccountId, String)>> {
         self.checked_tenant()?;
         let row:Option<(String,String)>=self.conn.query_row("SELECT s.account_id,s.csrf FROM browser_sessions s JOIN tenant_auth_migration m ON m.id=1 JOIN local_accounts a ON a.id=s.account_id WHERE s.hash=?1 AND s.binding=?2 AND s.binding=m.legacy_session_binding AND s.expires>?3",params![hash.as_slice(),binding.as_slice(),now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        row.map(|(id,csrf)|->Result<_>{Ok((AccountId::from_db(&id)?,csrf))}).transpose()
+        row.map(|(id, csrf)| -> Result<_> { Ok((AccountId::from_db(&id)?, csrf)) })
+            .transpose()
     }
-    pub(crate) fn insert_tenant_browser_session(&mut self,account:AccountId,hash:&[u8;32],binding:&[u8;32],csrf:&str,old:Option<[u8;32]>,now:i64,expires:i64,max:usize)->Result<bool>{
+    pub(crate) fn insert_tenant_browser_session(
+        &mut self,
+        account: AccountId,
+        hash: &[u8; 32],
+        binding: &[u8; 32],
+        csrf: &str,
+        old: Option<[u8; 32]>,
+        now: i64,
+        expires: i64,
+        max: usize,
+    ) -> Result<bool> {
         self.checked_tenant()?;
-        let tx=self.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tenant_auth_migration m JOIN local_accounts a ON a.id=?1 JOIN tenant_oidc_identities i ON i.account_id=a.id WHERE m.id=1 AND m.legacy_session_binding=?2)",params![account.db(),binding.as_slice()],|r|r.get(0))?;
-        ensure!(allowed,"invalid configured Google session account/binding");
-        tx.execute("DELETE FROM browser_sessions WHERE expires<=?1",[now])?;
-        if let Some(old)=old {tx.execute("DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2 AND account_id=?3",params![old.as_slice(),binding.as_slice(),account.db()])?;}
-        let total:usize=tx.query_row("SELECT count(*) FROM browser_sessions",[],|r|r.get(0))?;
-        let own:usize=tx.query_row("SELECT count(*) FROM browser_sessions WHERE account_id=?1",[account.db()],|r|r.get(0))?;
-        if total>=max||own>=16{return Ok(false)}
-        ensure!(crate::wire::canonical_device_secret(csrf)&&expires>now&&expires-now<=604800,"invalid session bounds");
+        ensure!(allowed, "invalid configured Google session account/binding");
+        tx.execute("DELETE FROM browser_sessions WHERE expires<=?1", [now])?;
+        if let Some(old) = old {
+            tx.execute(
+                "DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2 AND account_id=?3",
+                params![old.as_slice(), binding.as_slice(), account.db()],
+            )?;
+        }
+        let total: usize =
+            tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
+        let own: usize = tx.query_row(
+            "SELECT count(*) FROM browser_sessions WHERE account_id=?1",
+            [account.db()],
+            |r| r.get(0),
+        )?;
+        if total >= max || own >= 16 {
+            return Ok(false);
+        }
+        ensure!(
+            crate::wire::canonical_device_secret(csrf) && expires > now && expires - now <= 604800,
+            "invalid session bounds"
+        );
         tx.execute("INSERT INTO browser_sessions(hash,binding,csrf,expires,account_id) VALUES(?1,?2,?3,?4,?5)",params![hash.as_slice(),binding.as_slice(),csrf,expires,account.db()])?;
-        tx.commit()?;Ok(true)
+        tx.commit()?;
+        Ok(true)
     }
-    pub(crate) fn revoke_tenant_browser_session(&mut self,account:AccountId,hash:&[u8;32],binding:&[u8;32],csrf:&str,now:i64)->Result<bool>{
+    pub(crate) fn revoke_tenant_browser_session(
+        &mut self,
+        account: AccountId,
+        hash: &[u8; 32],
+        binding: &[u8; 32],
+        csrf: &str,
+        now: i64,
+    ) -> Result<bool> {
         use subtle::ConstantTimeEq;
         self.checked_tenant()?;
-        let tx=self.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         let stored:Option<String>=tx.query_row("SELECT s.csrf FROM browser_sessions s JOIN tenant_auth_migration m ON m.id=1 WHERE s.hash=?1 AND s.binding=?2 AND s.binding=m.legacy_session_binding AND s.account_id=?3 AND s.expires>?4",params![hash.as_slice(),binding.as_slice(),account.db(),now],|r|r.get(0)).optional()?;
-        if !stored.is_some_and(|v|bool::from(crate::wire::digest(&v).ct_eq(&crate::wire::digest(csrf)))) {return Ok(false)}
-        ensure!(tx.execute("DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2 AND account_id=?3",params![hash.as_slice(),binding.as_slice(),account.db()])?==1,"browser session delete mismatch");
-        tx.commit()?;Ok(true)
+        if !stored
+            .is_some_and(|v| bool::from(crate::wire::digest(&v).ct_eq(&crate::wire::digest(csrf))))
+        {
+            return Ok(false);
+        }
+        ensure!(
+            tx.execute(
+                "DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2 AND account_id=?3",
+                params![hash.as_slice(), binding.as_slice(), account.db()]
+            )? == 1,
+            "browser session delete mismatch"
+        );
+        tx.commit()?;
+        Ok(true)
     }
     pub fn load(&self, max: usize) -> Result<Vec<SavedToken>> {
         self.legacy_only()?;
@@ -335,7 +534,9 @@ impl AuthDb {
         Ok(())
     }
     pub fn load_clients(&self, max: usize) -> Result<Vec<RegisteredClient>> {
-        if self.tenant_prepared { self.checked_tenant()?; }
+        if self.tenant_prepared {
+            self.checked_tenant()?;
+        }
         let count = self
             .conn
             .query_row("SELECT count(*) FROM auth_clients", [], |r| {
@@ -355,7 +556,9 @@ impl AuthDb {
         Ok(out)
     }
     pub fn save_client(&self, client: &RegisteredClient) -> Result<()> {
-        if self.tenant_prepared { self.checked_tenant()?; }
+        if self.tenant_prepared {
+            self.checked_tenant()?;
+        }
         let json = serde_json::to_string(client)?;
         ensure!(json.len() <= 16384, "OAuth client metadata too large");
         self.conn.execute(
@@ -480,15 +683,30 @@ impl AuthDb {
     }
 }
 
-
-fn validate_families(rows:&[TenantSavedToken])->Result<()> {
-    let mut families=std::collections::HashMap::new();
+fn validate_families(rows: &[TenantSavedToken]) -> Result<()> {
+    let mut families = std::collections::HashMap::new();
     for row in rows {
-        let token=&row.token;
-        ensure!(token.kind<=2 && token.client_id.as_deref().is_some_and(crate::device_binding::valid_client_id) && token.redirect.is_some(),"invalid persisted tenant token");
-        let immutable=(row.account_id,row.oauth_subject.as_str(),token.client_id.as_deref(),token.redirect.as_deref());
-        if let Some(previous)=families.insert(token.family,immutable) {
-            ensure!(previous==immutable,"OAuth family owner/client/subject changed");
+        let token = &row.token;
+        ensure!(
+            token.kind <= 2
+                && token
+                    .client_id
+                    .as_deref()
+                    .is_some_and(crate::device_binding::valid_client_id)
+                && token.redirect.is_some(),
+            "invalid persisted tenant token"
+        );
+        let immutable = (
+            row.account_id,
+            row.oauth_subject.as_str(),
+            token.client_id.as_deref(),
+            token.redirect.as_deref(),
+        );
+        if let Some(previous) = families.insert(token.family, immutable) {
+            ensure!(
+                previous == immutable,
+                "OAuth family owner/client/subject changed"
+            );
         }
     }
     Ok(())

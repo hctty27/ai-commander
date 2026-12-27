@@ -1,8 +1,10 @@
-use crate::calls::RecordedCall;
 use crate::account_auth::AccountId;
-use crate::tenant_migration::{LegacyConfig,PreparedTenant,RelayMarker,TenantReady,migrate_relay,finish_auth};
+use crate::calls::RecordedCall;
 use crate::device_binding::DeviceBinding;
 use crate::support::Case;
+use crate::tenant_migration::{
+    LegacyConfig, PreparedTenant, RelayMarker, TenantReady, finish_auth, migrate_relay,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -45,17 +47,17 @@ pub struct SavedDevice {
 pub struct Db {
     conn: Connection,
     _lock: File,
-    tenant_prepared:bool,
-    tenant:Option<TenantReady>,
+    tenant_prepared: bool,
+    tenant: Option<TenantReady>,
 }
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_inner(path, None,false)
+        Self::open_inner(path, None, false)
     }
     pub(crate) fn open_bound(path: &Path, binding: &[u8; 32]) -> Result<Self> {
-        Self::open_inner(path, Some(binding),false)
+        Self::open_inner(path, Some(binding), false)
     }
-    fn open_inner(path: &Path, binding: Option<&[u8; 32]>, tenant_prepared:bool) -> Result<Self> {
+    fn open_inner(path: &Path, binding: Option<&[u8; 32]>, tenant_prepared: bool) -> Result<Self> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -139,168 +141,341 @@ impl Db {
                 anyhow::bail!("named relay database cannot be opened in test-owner mode")
             }
         }
-        Ok(Self { conn, _lock: file,tenant_prepared,tenant:None })
+        Ok(Self {
+            conn,
+            _lock: file,
+            tenant_prepared,
+            tenant: None,
+        })
     }
 
-    pub(crate) fn open_tenant_prepare(path:&Path,prepared:&PreparedTenant,cfg:&LegacyConfig<'_>)->Result<(Self,RelayMarker)> {
-        let mut db=Self::open_inner(path,Some(cfg.relay_identity),true)?;
-        let marker=migrate_relay(&mut db.conn,prepared,cfg)?;
-        Ok((db,marker))
+    pub(crate) fn open_tenant_prepare(
+        path: &Path,
+        prepared: &PreparedTenant,
+        cfg: &LegacyConfig<'_>,
+    ) -> Result<(Self, RelayMarker)> {
+        let mut db = Self::open_inner(path, Some(cfg.relay_identity), true)?;
+        let marker = migrate_relay(&mut db.conn, prepared, cfg)?;
+        Ok((db, marker))
     }
-    pub(crate) fn finish_tenant_auth(&self,auth:&mut Connection,prepared:&PreparedTenant,marker:&RelayMarker,cfg:&LegacyConfig<'_>)->Result<TenantReady>{
-        ensure!(self.tenant_prepared,"missing prepared relay authority");
-        finish_auth(auth,&self.conn,prepared,marker,cfg)
+    pub(crate) fn finish_tenant_auth(
+        &self,
+        auth: &mut Connection,
+        prepared: &PreparedTenant,
+        marker: &RelayMarker,
+        cfg: &LegacyConfig<'_>,
+    ) -> Result<TenantReady> {
+        ensure!(self.tenant_prepared, "missing prepared relay authority");
+        finish_auth(auth, &self.conn, prepared, marker, cfg)
     }
-    pub(crate) fn set_tenant_ready(&mut self,ready:&TenantReady)->Result<()> {
-        ensure!(self.tenant_prepared,"missing prepared relay authority");
-        ready.verify_relay(&self.conn)?; self.tenant=Some(ready.clone()); Ok(())
+    pub(crate) fn set_tenant_ready(&mut self, ready: &TenantReady) -> Result<()> {
+        ensure!(self.tenant_prepared, "missing prepared relay authority");
+        ready.verify_relay(&self.conn)?;
+        self.tenant = Some(ready.clone());
+        Ok(())
     }
-    pub(crate) fn tenant_ready(&self)->Option<&TenantReady>{self.tenant.as_ref()}
-    fn checked_tenant(&self)->Result<&TenantReady>{
-        let ready=self.tenant.as_ref().context("tenant relay not ready")?;
-        ready.verify_relay(&self.conn)?;Ok(ready)
+    pub(crate) fn tenant_ready(&self) -> Option<&TenantReady> {
+        self.tenant.as_ref()
     }
-    fn legacy_only(&self)->Result<()> {
-        ensure!(!self.tenant_prepared,"legacy relay database API denied after tenant preparation"); Ok(())
+    fn checked_tenant(&self) -> Result<&TenantReady> {
+        let ready = self.tenant.as_ref().context("tenant relay not ready")?;
+        ready.verify_relay(&self.conn)?;
+        Ok(ready)
+    }
+    fn legacy_only(&self) -> Result<()> {
+        ensure!(
+            !self.tenant_prepared,
+            "legacy relay database API denied after tenant preparation"
+        );
+        Ok(())
     }
     // Only verified current browser/MCP principals may supply account IDs to
     // registry and request paths; restoration uses immutable persisted IDs.
-    pub(crate) fn ensure_tenant_account(&self,account:AccountId)->Result<()>{
+    pub(crate) fn ensure_tenant_account(&self, account: AccountId) -> Result<()> {
         self.checked_tenant()?;
-        self.conn.execute("INSERT INTO tenant_owners(account_id) VALUES(?1) ON CONFLICT(account_id) DO NOTHING",[account.db()])?;Ok(())
+        self.conn.execute(
+            "INSERT INTO tenant_owners(account_id) VALUES(?1) ON CONFLICT(account_id) DO NOTHING",
+            [account.db()],
+        )?;
+        Ok(())
     }
-    pub(crate) fn tenant_accounts(&self)->Result<Vec<AccountId>>{
+    pub(crate) fn tenant_accounts(&self) -> Result<Vec<AccountId>> {
         self.checked_tenant()?;
-        let mut stmt=self.conn.prepare("SELECT account_id FROM tenant_owners ORDER BY account_id")?;
-        let mut out=Vec::new();for row in stmt.query_map([],|r|r.get::<_,String>(0))?{out.push(AccountId::from_db(&row?)?);}
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id FROM tenant_owners ORDER BY account_id")?;
+        let mut out = Vec::new();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            out.push(AccountId::from_db(&row?)?);
+        }
         Ok(out)
     }
     // All-owner restore only, never returned directly to HTTP/MCP callers.
-    pub(crate) fn tenant_devices(&self)->Result<Vec<(AccountId,SavedDevice)>>{
+    pub(crate) fn tenant_devices(&self) -> Result<Vec<(AccountId, SavedDevice)>> {
         self.checked_tenant()?;
-        let devices=self.load_devices()?;
-        let mut out=Vec::with_capacity(devices.len());
+        let devices = self.load_devices()?;
+        let mut out = Vec::with_capacity(devices.len());
         for device in devices {
             let raw:String=self.conn.query_row("SELECT d.account_id FROM devices d JOIN tenant_owners a ON a.account_id=d.account_id WHERE d.id=?1",[device.id.to_string()],|r|r.get(0))?;
-            out.push((AccountId::from_db(&raw)?,device));
-        }Ok(out)
+            out.push((AccountId::from_db(&raw)?, device));
+        }
+        Ok(out)
     }
-    pub(crate) fn tenant_insert_device(&self,account:AccountId,id:Uuid,name:&str,hash:&[u8;32],audit:&str)->Result<()>{
+    pub(crate) fn tenant_insert_device(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        name: &str,
+        hash: &[u8; 32],
+        audit: &str,
+    ) -> Result<()> {
         self.checked_tenant()?;
-        let tx=self.conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO devices(id,name,token_hash,revoked,account_id) VALUES(?1,?2,?3,0,?4)",params![id.to_string(),name,hash.as_slice(),account.db()])?;
-        tx.execute("INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",params![audit,account.db()])?;
-        tx.commit()?;Ok(())
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO devices(id,name,token_hash,revoked,account_id) VALUES(?1,?2,?3,0,?4)",
+            params![id.to_string(), name, hash.as_slice(), account.db()],
+        )?;
+        tx.execute(
+            "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
+            params![audit, account.db()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
-    pub(crate) fn tenant_insert_full_pending(&self,account:AccountId,id:Uuid,name:&str,hash:&[u8;32],binding:&DeviceBinding,audit:&str)->Result<()>{
+    pub(crate) fn tenant_insert_full_pending(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        name: &str,
+        hash: &[u8; 32],
+        binding: &DeviceBinding,
+        audit: &str,
+    ) -> Result<()> {
         self.checked_tenant()?;
-        ensure!(binding.wire_pending(),"full pairing must remain wire pending");
-        let tx=self.conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO devices(id,name,token_hash,revoked,account_id) VALUES(?1,?2,?3,0,?4)",params![id.to_string(),name,hash.as_slice(),account.db()])?;
+        ensure!(
+            binding.wire_pending(),
+            "full pairing must remain wire pending"
+        );
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO devices(id,name,token_hash,revoked,account_id) VALUES(?1,?2,?3,0,?4)",
+            params![id.to_string(), name, hash.as_slice(), account.db()],
+        )?;
         tx.execute("INSERT INTO device_bindings(device_id,client_id,grant_id,epoch,wire_pending,runtime_contract,access_mode) VALUES(?1,?2,?3,?4,1,?5,?6)",params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?,binding.pending_contract(),binding.access_mode().as_str()])?;
-        tx.execute("INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",params![audit,account.db()])?;
-        tx.commit()?;Ok(())
+        tx.execute(
+            "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
+            params![audit, account.db()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
-    pub(crate) fn tenant_save_device_platform(&self,account:AccountId,id:Uuid,token_hash:&[u8;32],platform:DevicePlatform)->Result<bool>{
+    pub(crate) fn tenant_save_device_platform(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        token_hash: &[u8; 32],
+        platform: DevicePlatform,
+    ) -> Result<bool> {
         self.checked_tenant()?;
         let changed=self.conn.execute("INSERT INTO device_platforms(device_id,platform) SELECT ?1,?2 FROM devices WHERE id=?1 AND token_hash=?3 AND revoked=0 AND account_id=?4 ON CONFLICT(device_id) DO UPDATE SET platform=excluded.platform",params![id.to_string(),platform.as_str(),token_hash.as_slice(),account.db()])?;
-        Ok(changed==1)
+        Ok(changed == 1)
     }
-    pub(crate) fn tenant_activate_full_runtime(&self,account:AccountId,id:Uuid,token_hash:&[u8;32],binding:&DeviceBinding,event:&str)->Result<()>{
+    pub(crate) fn tenant_activate_full_runtime(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        token_hash: &[u8; 32],
+        binding: &DeviceBinding,
+        event: &str,
+    ) -> Result<()> {
         self.checked_tenant()?;
-        ensure!(binding.wire_pending()||binding.runtime_activated(),"stale full runtime marker");
-        let tx=self.conn.unchecked_transaction()?;
+        ensure!(
+            binding.wire_pending() || binding.runtime_activated(),
+            "stale full runtime marker"
+        );
+        let tx = self.conn.unchecked_transaction()?;
         let changed=tx.execute("UPDATE device_bindings SET wire_pending=0, runtime_contract=?6 WHERE device_id=?1 AND client_id=?2 AND grant_id=?3 AND epoch=?4 AND access_mode=?7 AND ((wire_pending=1 AND runtime_contract IS ?8) OR (wire_pending=0 AND runtime_contract=?6)) AND EXISTS(SELECT 1 FROM devices d WHERE d.id=?1 AND d.token_hash=?5 AND d.revoked=0 AND d.account_id=?9)",
             params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?,token_hash.as_slice(),binding.runtime_contract(),binding.access_mode().as_str(),binding.pending_contract(),account.db()])?;
-        ensure!(changed==1,"durable full runtime authorization changed");
-        tx.execute("INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",params![event,account.db()])?;
-        tx.commit()?;Ok(())
+        ensure!(changed == 1, "durable full runtime authorization changed");
+        tx.execute(
+            "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
+            params![event, account.db()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
-    pub(crate) fn tenant_device_revoked(&self,account:AccountId,id:Uuid,hash:&[u8;32])->Result<Option<bool>>{
+    pub(crate) fn tenant_device_revoked(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        hash: &[u8; 32],
+    ) -> Result<Option<bool>> {
         self.checked_tenant()?;
-        let revoked:Option<i64>=self.conn.query_row("SELECT revoked FROM devices WHERE id=?1 AND token_hash=?2 AND account_id=?3",params![id.to_string(),hash.as_slice(),account.db()],|r|r.get(0)).optional()?;
-        match revoked{Some(0)=>Ok(Some(false)),Some(1)=>Ok(Some(true)),None=>Ok(None),Some(_)=>anyhow::bail!("invalid durable revocation marker")}
-    }
-    pub(crate) fn tenant_revoke_self(&self,account:AccountId,id:Uuid,hash:&[u8;32],event:&str)->Result<bool>{
-        self.checked_tenant()?;
-        let tx=self.conn.unchecked_transaction()?;
-        let changed=tx.execute("UPDATE devices SET revoked=1 WHERE id=?1 AND token_hash=?2 AND account_id=?3 AND revoked=0",params![id.to_string(),hash.as_slice(),account.db()])?;
-        ensure!(changed<=1,"unexpected self-revocation count");
-        if changed==1 {tx.execute("INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",params![event,account.db()])?;}
-        else {
-            let revoked:bool=tx.query_row("SELECT revoked FROM devices WHERE id=?1 AND token_hash=?2 AND account_id=?3",params![id.to_string(),hash.as_slice(),account.db()],|r|r.get(0))?;
-            ensure!(revoked,"self-revocation identity not confirmed");
+        let revoked: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT revoked FROM devices WHERE id=?1 AND token_hash=?2 AND account_id=?3",
+                params![id.to_string(), hash.as_slice(), account.db()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match revoked {
+            Some(0) => Ok(Some(false)),
+            Some(1) => Ok(Some(true)),
+            None => Ok(None),
+            Some(_) => anyhow::bail!("invalid durable revocation marker"),
         }
-        tx.commit()?;Ok(changed==1)
     }
-    pub(crate) fn tenant_revoke_owner(&self,account:AccountId,id:Uuid,event:&str)->Result<bool>{
+    pub(crate) fn tenant_revoke_self(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        hash: &[u8; 32],
+        event: &str,
+    ) -> Result<bool> {
         self.checked_tenant()?;
-        let tx=self.conn.unchecked_transaction()?;
-        let changed=tx.execute("UPDATE devices SET revoked=1 WHERE id=?1 AND account_id=?2 AND revoked=0",params![id.to_string(),account.db()])?;
-        if changed==0{return Ok(false)}
-        ensure!(changed==1,"unexpected owner revoke count");
-        tx.execute("INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",params![event,account.db()])?;
-        tx.commit()?;Ok(true)
+        let tx = self.conn.unchecked_transaction()?;
+        let changed=tx.execute("UPDATE devices SET revoked=1 WHERE id=?1 AND token_hash=?2 AND account_id=?3 AND revoked=0",params![id.to_string(),hash.as_slice(),account.db()])?;
+        ensure!(changed <= 1, "unexpected self-revocation count");
+        if changed == 1 {
+            tx.execute(
+                "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
+                params![event, account.db()],
+            )?;
+        } else {
+            let revoked: bool = tx.query_row(
+                "SELECT revoked FROM devices WHERE id=?1 AND token_hash=?2 AND account_id=?3",
+                params![id.to_string(), hash.as_slice(), account.db()],
+                |r| r.get(0),
+            )?;
+            ensure!(revoked, "self-revocation identity not confirmed");
+        }
+        tx.commit()?;
+        Ok(changed == 1)
     }
-    pub(crate) fn tenant_append_audit(&self,account:AccountId,event:&str)->Result<()>{
+    pub(crate) fn tenant_revoke_owner(
+        &self,
+        account: AccountId,
+        id: Uuid,
+        event: &str,
+    ) -> Result<bool> {
         self.checked_tenant()?;
-        self.conn.execute("INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",params![event,account.db()])?;Ok(())
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE devices SET revoked=1 WHERE id=?1 AND account_id=?2 AND revoked=0",
+            params![id.to_string(), account.db()],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        ensure!(changed == 1, "unexpected owner revoke count");
+        tx.execute(
+            "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
+            params![event, account.db()],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
-    pub(crate) fn tenant_append_system_audit(&self,event:&str)->Result<()>{
+    pub(crate) fn tenant_append_audit(&self, account: AccountId, event: &str) -> Result<()> {
         self.checked_tenant()?;
-        self.conn.execute("INSERT INTO tenant_system_audit(event_json) VALUES(?1)",[event])?;Ok(())
+        self.conn.execute(
+            "INSERT INTO audit(event_json,account_id) VALUES(?1,?2)",
+            params![event, account.db()],
+        )?;
+        Ok(())
     }
-    pub(crate) fn tenant_recent_audit(&self,account:AccountId)->Result<Vec<String>>{
+    pub(crate) fn tenant_append_system_audit(&self, event: &str) -> Result<()> {
         self.checked_tenant()?;
-        let mut stmt=self.conn.prepare("SELECT event_json FROM audit WHERE account_id=?1 ORDER BY id DESC LIMIT 2048")?;
-        let mut rows=stmt.query_map([account.db()],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.reverse();Ok(rows)
+        self.conn.execute(
+            "INSERT INTO tenant_system_audit(event_json) VALUES(?1)",
+            [event],
+        )?;
+        Ok(())
     }
-    pub(crate) fn tenant_save_call(&self,account:AccountId,c:&RecordedCall)->Result<()>{
+    pub(crate) fn tenant_recent_audit(&self, account: AccountId) -> Result<Vec<String>> {
         self.checked_tenant()?;
-        let value=serde_json::to_string(c)?;
-        ensure!(value.len()<=2*1024*1024,"call record too large");
+        let mut stmt = self.conn.prepare(
+            "SELECT event_json FROM audit WHERE account_id=?1 ORDER BY id DESC LIMIT 2048",
+        )?;
+        let mut rows = stmt
+            .query_map([account.db()], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+    pub(crate) fn tenant_save_call(&self, account: AccountId, c: &RecordedCall) -> Result<()> {
+        self.checked_tenant()?;
+        let value = serde_json::to_string(c)?;
+        ensure!(value.len() <= 2 * 1024 * 1024, "call record too large");
         let changed=self.conn.execute("INSERT INTO remote_calls(id,created,status,record_json,account_id,device_id) SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM devices WHERE id=?6 AND account_id=?5) ON CONFLICT(id) DO UPDATE SET status=excluded.status,record_json=excluded.record_json WHERE remote_calls.account_id=excluded.account_id AND remote_calls.device_id=excluded.device_id AND remote_calls.created=excluded.created",params![c.id.to_string(),c.created,c.status,value,account.db(),c.device.to_string()])?;
-        ensure!(changed==1,"call owner/device changed");Ok(())
+        ensure!(changed == 1, "call owner/device changed");
+        Ok(())
     }
-    pub(crate) fn tenant_calls(&self)->Result<Vec<(AccountId,RecordedCall)>>{
+    pub(crate) fn tenant_calls(&self) -> Result<Vec<(AccountId, RecordedCall)>> {
         self.checked_tenant()?;
-        let accounts=self.tenant_accounts()?;let mut out=Vec::new();
+        let accounts = self.tenant_accounts()?;
+        let mut out = Vec::new();
         let mut stmt=self.conn.prepare("SELECT c.id,c.device_id,c.record_json FROM remote_calls c JOIN devices d ON d.id=c.device_id AND d.account_id=c.account_id WHERE c.account_id=?1 ORDER BY c.created DESC LIMIT 512")?;
         for account in accounts {
-            for row in stmt.query_map([account.db()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?{
-                let(id,device,raw)=row?;let call:RecordedCall=serde_json::from_str(&raw)?;
-                ensure!(call.id.to_string()==id&&call.device.to_string()==device,"stored call identity mismatch");
-                out.push((account,call));
+            for row in stmt.query_map([account.db()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (id, device, raw) = row?;
+                let call: RecordedCall = serde_json::from_str(&raw)?;
+                ensure!(
+                    call.id.to_string() == id && call.device.to_string() == device,
+                    "stored call identity mismatch"
+                );
+                out.push((account, call));
             }
-        }Ok(out)
+        }
+        Ok(out)
     }
-    pub(crate) fn tenant_delete_call(&self,account:AccountId,id:Uuid)->Result<()>{
+    pub(crate) fn tenant_delete_call(&self, account: AccountId, id: Uuid) -> Result<()> {
         self.checked_tenant()?;
-        self.conn.execute("DELETE FROM remote_calls WHERE id=?1 AND account_id=?2",params![id.to_string(),account.db()])?;Ok(())
+        self.conn.execute(
+            "DELETE FROM remote_calls WHERE id=?1 AND account_id=?2",
+            params![id.to_string(), account.db()],
+        )?;
+        Ok(())
     }
-    pub(crate) fn tenant_support_cases(&self)->Result<Vec<(AccountId,Case)>>{
+    pub(crate) fn tenant_support_cases(&self) -> Result<Vec<(AccountId, Case)>> {
         self.checked_tenant()?;
-        let accounts=self.tenant_accounts()?;let mut out=Vec::new();
-        let mut stmt=self.conn.prepare("SELECT id,record_json FROM support_cases WHERE account_id=?1 LIMIT 512")?;
+        let accounts = self.tenant_accounts()?;
+        let mut out = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,record_json FROM support_cases WHERE account_id=?1 LIMIT 512")?;
         for account in accounts {
-            for row in stmt.query_map([account.db()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
-                let(id,raw)=row?;let case:Case=serde_json::from_str(&raw)?;
-                ensure!(case.id.to_string()==id,"stored support identity mismatch");
-                out.push((account,case));
+            for row in stmt.query_map([account.db()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (id, raw) = row?;
+                let case: Case = serde_json::from_str(&raw)?;
+                ensure!(
+                    case.id.to_string() == id,
+                    "stored support identity mismatch"
+                );
+                out.push((account, case));
             }
-        }Ok(out)
+        }
+        Ok(out)
     }
-    pub(crate) fn tenant_save_support_case(&self,account:AccountId,c:&Case)->Result<()>{
+    pub(crate) fn tenant_save_support_case(&self, account: AccountId, c: &Case) -> Result<()> {
         self.checked_tenant()?;
         let changed=self.conn.execute("INSERT INTO support_cases(id,record_json,account_id) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json WHERE support_cases.account_id=excluded.account_id",params![c.id.to_string(),serde_json::to_string(c)?,account.db()])?;
-        ensure!(changed==1,"support case owner changed");Ok(())
+        ensure!(changed == 1, "support case owner changed");
+        Ok(())
     }
     pub fn devices(&self) -> Result<Vec<SavedDevice>> {
         self.legacy_only()?;
         self.load_devices()
     }
-    fn load_devices(&self)->Result<Vec<SavedDevice>>{
+    fn load_devices(&self) -> Result<Vec<SavedDevice>> {
         let mut q = self
             .conn
             .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id")?;

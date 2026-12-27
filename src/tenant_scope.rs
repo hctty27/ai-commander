@@ -23,8 +23,12 @@ impl BrowserPrincipal {
     pub(crate) fn account_id(&self) -> AccountId {
         self.account
     }
-    pub(crate) fn csrf(&self)->&str { &self.csrf }
-    pub(crate) fn is_local(&self)->bool { self.local }
+    pub(crate) fn csrf(&self) -> &str {
+        &self.csrf
+    }
+    pub(crate) fn is_local(&self) -> bool {
+        self.local
+    }
 }
 pub(crate) struct McpPrincipal {
     account: AccountId,
@@ -49,36 +53,78 @@ pub(crate) fn local_browser(
     ready.verify_auth(auth)?;
     let store = AccountStore::open(auth)?;
     Ok(store.session(token, now)?.map(|s| BrowserPrincipal {
-        account: s.account(), csrf:s.csrf().to_owned(), local:true,
+        account: s.account(),
+        csrf: s.csrf().to_owned(),
+        local: true,
     }))
 }
 // The old cookie is a distinct credential format. It belongs only to the
 // migrated exact legacy identity and binding, not to any email account.
-pub(crate) fn google_browser(auth:&Connection,ready:&TenantReady,token:&str,now:i64)->Result<Option<BrowserPrincipal>> {
+pub(crate) fn google_browser(
+    auth: &Connection,
+    ready: &TenantReady,
+    token: &str,
+    now: i64,
+) -> Result<Option<BrowserPrincipal>> {
     ready.verify_auth(auth)?;
-    if !canonical_device_secret(token) { return Ok(None); }
-    let row: Option<(String,String)> = auth.query_row("
+    if !canonical_device_secret(token) {
+        return Ok(None);
+    }
+    let row: Option<(String, String)> = auth
+        .query_row(
+            "
     SELECT s.account_id,s.csrf FROM browser_sessions s
     JOIN tenant_auth_migration m ON m.id=1
     JOIN local_accounts a ON a.id=s.account_id
     WHERE s.hash=?1 AND s.binding=m.legacy_session_binding AND s.expires>?2
-    ", params![digest(token).as_slice(),now], |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    row.map(|(id,csrf)|->Result<_>{
-        ensure!(canonical_device_secret(&csrf),"invalid stored browser CSRF");
-        Ok(BrowserPrincipal{account:AccountId::from_db(&id)?,csrf,local:false})
-    }).transpose()
+    ",
+            params![digest(token).as_slice(), now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(id, csrf)| -> Result<_> {
+        ensure!(
+            canonical_device_secret(&csrf),
+            "invalid stored browser CSRF"
+        );
+        Ok(BrowserPrincipal {
+            account: AccountId::from_db(&id)?,
+            csrf,
+            local: false,
+        })
+    })
+    .transpose()
 }
-pub(crate) fn legacy_browser(auth:&Connection,ready:&TenantReady,token:&str,now:i64)->Result<Option<BrowserPrincipal>> {
-    Ok(google_browser(auth,ready,token,now)?.filter(|p|p.account==ready.legacy_account()))
+pub(crate) fn legacy_browser(
+    auth: &Connection,
+    ready: &TenantReady,
+    token: &str,
+    now: i64,
+) -> Result<Option<BrowserPrincipal>> {
+    Ok(google_browser(auth, ready, token, now)?.filter(|p| p.account == ready.legacy_account()))
 }
 // Caller must verify fresh issuer introspection against exact trusted resource,
 // scope, subject and client before invoking this. No disk bearer lookup is
 // equivalent to live issuer authority.
-pub(crate) fn verified_mcp(auth:&Connection,ready:&TenantReady,subject:&str,client:&str)->Result<Option<McpPrincipal>> {
+pub(crate) fn verified_mcp(
+    auth: &Connection,
+    ready: &TenantReady,
+    subject: &str,
+    client: &str,
+) -> Result<Option<McpPrincipal>> {
     ready.verify_auth(auth)?;
-    if !crate::device_binding::valid_client_id(client) { return Ok(None); }
+    if !crate::device_binding::valid_client_id(client) {
+        return Ok(None);
+    }
     let account:Option<String>=auth.query_row("SELECT s.account_id FROM tenant_oauth_subjects s JOIN local_accounts a ON a.id=s.account_id WHERE s.subject=?1",[subject],|r|r.get(0)).optional()?;
-    account.map(|id|->Result<_>{Ok(McpPrincipal{account:AccountId::from_db(&id)?,client:client.to_owned()})}).transpose()
+    account
+        .map(|id| -> Result<_> {
+            Ok(McpPrincipal {
+                account: AccountId::from_db(&id)?,
+                client: client.to_owned(),
+            })
+        })
+        .transpose()
 }
 // Actual persistent access-token lookup. Scope is the existing fixed
 // mcp:access grant; new issuer integration must issue that scope only after
