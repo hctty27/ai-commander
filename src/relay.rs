@@ -2339,7 +2339,7 @@ mod installer_routes_tests {
                 );
                 assert_eq!(
                     format!("{:x}", Sha256::digest(&bytes)),
-                    "8e6caf4e6791ee045df10862db9d176011adbae5f9899743609db6dfa7b1aeaa"
+                    "bffba6008a6949a7b59b24994a450a061e39ed81220829611516000ebda2b9aa"
                 );
             }
             assert!(!js.contains(&hash));
