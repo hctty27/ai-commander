@@ -1,0 +1,31 @@
+name: Isolated Linux boot installer lifecycle fixture
+on:
+  push:
+    branches: ['test/linux-boot-lifecycle-once']
+permissions:
+  contents: read
+concurrency:
+  group: linux-boot-lifecycle-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-boot-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact candidate provenance and syntax
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = 6435e26a29213c1fbc53431d201e0fba06b1cb7a
+          test "$(git rev-parse HEAD^^)" = 64a573e63136b03747790ab09696d31aa86e0016
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-current.sh)" = 0ab70004d5f0cf58770e3c79e55b8e07cc582ccf
+          test "$(git rev-parse HEAD:tests/online_install_linux_boot.py)" = 4e217838673899fa5bca0216c5f051b17f47c9c6
+          sh -n scripts/install-remote-linux-current.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_boot.py").read_text())'
+          sha256sum scripts/install-remote-linux-current.sh
+      - name: Actual published package and isolated real agent boot lifecycle fixture
+        run: sudo python3 -u tests/online_install_linux_boot.py
