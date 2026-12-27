@@ -488,6 +488,14 @@ struct RootCapability {
     dir: Dir,
     writable: bool,
 }
+// A single resolved OS-account operation view. Never a reusable directory
+// grant or a remote-configurable capability.
+#[cfg(any(target_os="linux", windows))]
+struct BoundOsUserPath {
+    input: String,
+    relative: PathBuf,
+    display: PathBuf,
+}
 pub struct Executor {
     root: PathBuf,
     dir: Dir,
@@ -499,6 +507,8 @@ pub struct Executor {
     additional_roots: Vec<RootCapability>,
     secondary_scope: bool,
     policy_persistent: bool,
+    #[cfg(any(target_os="linux", windows))]
+    bound_os_user_path: Option<BoundOsUserPath>,
 }
 impl Executor {
     pub fn new(root: &Path) -> Result<Self> {
@@ -519,6 +529,8 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: false,
             policy_persistent: false,
+            #[cfg(any(target_os="linux", windows))]
+            bound_os_user_path: None,
         })
     }
     pub fn disconnect(&self) -> Result<()> {
@@ -673,6 +685,8 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: true,
             policy_persistent: false,
+            #[cfg(any(target_os="linux", windows))]
+            bound_os_user_path: None,
         }))
     }
     fn add_policy_config(&self, config: &mut Value) {
@@ -728,6 +742,11 @@ impl Executor {
         self
     }
     fn relative(&self, p: &str) -> Result<PathBuf> {
+        #[cfg(any(target_os="linux", windows))]
+        if let Some(bound)=&self.bound_os_user_path {
+            ensure!(bound.input==p,"OS-account view permits only its exact resolved operation path");
+            return Ok(bound.relative.clone());
+        }
         let p = Path::new(p);
         if let Some(policy) = &self.policy {
             if let Ok(selected) = policy.select(p, Access::Read) {
@@ -1977,6 +1996,12 @@ impl Executor {
         }
     }
     fn ui_metadata(&self, p: &Path, directory: bool, image: bool) -> Value {
+        #[cfg(any(target_os="linux", windows))]
+        if let Some(bound)=&self.bound_os_user_path {
+            if p==bound.relative {
+                return json!({"fileName":bound.display.file_name().unwrap_or_default().to_string_lossy(),"filePath":bound.display.to_string_lossy(),"fileType":file_view::preview_type(&bound.display,directory,image)});
+            }
+        }
         let full = self.root.join(
             p.components()
                 .filter(|c| !matches!(c, Component::CurDir))
@@ -3321,3 +3346,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[path = "os_user_file_kernel.rs"]
+#[allow(dead_code)] // Dormant, no remote dispatch.
+mod os_user_file_kernel;

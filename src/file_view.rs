@@ -11,8 +11,8 @@ use std::{
 const META_SCAN: u64 = 10 * 1024 * 1024;
 const PAGE_BYTES: usize = 128 * 1024;
 pub(crate) const SAMPLE: usize = 515;
-const MAX_ENTRIES: usize = 1000;
-const MAX_COUNT: usize = 10000;
+pub(crate) const MAX_ENTRIES: usize = 1000;
+pub(crate) const MAX_COUNT: usize = 10000;
 pub(crate) fn open_regular(dir: &Dir, p: &Path) -> Result<File> {
     Ok(open_regular_target(dir, p)?.1)
 }

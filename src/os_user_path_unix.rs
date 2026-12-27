@@ -246,7 +246,7 @@ impl OsUserPathContext {
             return Ok(resolved);
         }
     }
-    pub(crate) fn revalidate(&self,resolved:&ResolvedOsUserPath)->Result<()>{
+    fn checked_parent(&self,resolved:&ResolvedOsUserPath)->Result<HashSet<Identity>>{
         self.revalidate_context()?;
         self.protect_path(&resolved.effective,resolved.guard.entry)?;
         let children=self.protected_children()?;
@@ -259,6 +259,27 @@ impl OsUserPathContext {
         let actual=unsafe{File::from_raw_fd(actual)};
         ensure!(identity(&actual)?==identity(held)?,"parent capability identity changed");
         for f in &resolved.guard.handles{self.protect_id(identity(f)?,false,&children)?;}
+        Ok(children)
+    }
+    /// Post-mutation callers cannot revalidate an intentionally moved or
+    /// replaced leaf. Keep context, ancestor and held parent identity checks.
+    pub(crate) fn revalidate_parent(&self,resolved:&ResolvedOsUserPath)->Result<()>{
+        self.checked_parent(resolved).map(|_|())
+    }
+    /// The old entry may have moved; compare the original pinned inode to
+    /// the newly resolved destination entry. This does not prove source absence
+    /// or replace the atomic mutation kernel's source/destination checks.
+    pub(crate) fn same_existing_entry(&self,old:&ResolvedOsUserPath,new:&ResolvedOsUserPath)->Result<bool>{
+        ensure!(old.guard.entry && new.guard.entry,"entry identity requires Entry intent");
+        self.revalidate_parent(old)?;
+        self.revalidate(new)?;
+        let old_leaf=old.guard.leaf.as_ref().context("old entry was not present")?;
+        let new_leaf=new.guard.leaf.as_ref().context("new entry is not present")?;
+        Ok(identity(old_leaf)?==identity(new_leaf)?)
+    }
+    pub(crate) fn revalidate(&self,resolved:&ResolvedOsUserPath)->Result<()>{
+        let children=self.checked_parent(resolved)?;
+        let held=resolved.guard.handles.last().context("missing held ancestor")?;
         if let Some(f)=resolved.guard.leaf.as_ref(){
             let name=resolved.relative.file_name().context("missing leaf")?;
             let named=open_at(held,name)?;

@@ -19,6 +19,9 @@ use std::{
 };
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const DELETE_ACCESS: u32 = 0x0001_0000;
+const READONLY: u32 = 1;
+const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
 const SHARE_READ: u32 = 1;
 const SHARE_WRITE: u32 = 2;
 const SHARE_DELETE: u32 = 4;
@@ -40,6 +43,37 @@ struct FileId {
     identifier: [u8; 16],
 }
 
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: usize,
+    information: usize,
+}
+#[repr(C)]
+struct RenameInfo {
+    replace_or_flags: u32,
+    root_directory: RawHandle,
+    file_name_length: u32,
+    file_name: [u16; 1],
+}
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleInfo {
+    attributes: u32,
+    creation: [u32; 2],
+    access: [u32; 2],
+    write: [u32; 2],
+    volume: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSetInformationFile(handle: RawHandle, status: *mut IoStatusBlock, info: *const c_void, length: u32, class: u32) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetFileInformationByHandleEx(
@@ -49,6 +83,7 @@ unsafe extern "system" {
         size: u32,
     ) -> i32;
     fn GetFileType(handle: RawHandle) -> u32;
+    fn GetFileInformationByHandle(handle: RawHandle, info: *mut ByHandleInfo) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn CompareStringOrdinal(
         a: *const u16,
@@ -89,9 +124,13 @@ struct Pin {
 
 impl Pin {
     fn open(path: &Path, no_delete: bool) -> Result<Self> {
+        Self::open_access(path, no_delete, FILE_READ_ATTRIBUTES)
+    }
+
+    fn open_access(path: &Path, no_delete: bool, access: u32) -> Result<Self> {
         let share = SHARE_READ | SHARE_WRITE | if no_delete { 0 } else { SHARE_DELETE };
         let file = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(access)
             .share_mode(share)
             .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
             .open(path)?;
@@ -303,6 +342,32 @@ fn pin_chain(directory: &Path) -> Result<Vec<Pin>> {
     Ok(pins)
 }
 
+
+// No path-based rename, no replacement/copy/POSIX/force fallback. The
+// source is the already checked held DELETE handle; the target is one
+// ordinary relative leaf under the held directory capability.
+fn rename_no_replace(source: &Pin, target_parent: &Dir, leaf: &Path) -> Result<()> {
+    let mut components=leaf.components();
+    let Some(Component::Normal(name))=components.next() else { bail!("ordinary move leaf required"); };
+    ensure!(components.next().is_none(),"ordinary move requires one leaf");
+    normal_component(name.to_str().context("move leaf UTF-8")?)?;
+    let wide: Vec<u16>=name.encode_wide().collect();
+    let offset=std::mem::offset_of!(RenameInfo,file_name);
+    let len=std::mem::size_of::<RenameInfo>()+wide.len()*2;
+    let mut buf=vec![0usize;len.div_ceil(std::mem::size_of::<usize>())];
+    let p=buf.as_mut_ptr().cast::<RenameInfo>();
+    unsafe {
+        std::ptr::addr_of_mut!((*p).replace_or_flags).write(0);
+        std::ptr::addr_of_mut!((*p).root_directory).write(target_parent.as_raw_handle());
+        std::ptr::addr_of_mut!((*p).file_name_length).write((wide.len()*2) as u32);
+        std::ptr::copy_nonoverlapping(wide.as_ptr(),buf.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),wide.len());
+    }
+    let mut status=IoStatusBlock{status_or_pointer:0,information:0};
+    let rc=unsafe{NtSetInformationFile(source.file.as_raw_handle(),&mut status,buf.as_ptr().cast(),len as u32,FILE_RENAME_INFORMATION_CLASS)};
+    if rc < 0 { return Err(io::Error::from_raw_os_error(unsafe{RtlNtStatusToDosError(rc)} as i32).into()); }
+    Ok(())
+}
+
 struct Protected {
     path: PathBuf,
     pins: Vec<Pin>,
@@ -493,14 +558,76 @@ impl OsUserPathContext {
         })
     }
 
+    /// Narrow same-volume ordinary single-link file move to an unoccupied
+    /// destination. Source DELETE handle pins the exact entry; target parent
+    /// handle provides the relative destination. Existing directory/link,
+    /// case-only, cross-volume, occupied or uncertain operations refuse.
+    pub(crate) fn move_existing_entry(
+        &self,
+        source: &ResolvedOsUserPath,
+        target: &ResolvedOsUserPath,
+    ) -> Result<()> {
+        ensure!(matches!(source.guard.intent,OsUserPathIntent::Entry) && matches!(target.guard.intent,OsUserPathIntent::Entry),"move requires entry-mode paths");
+        self.revalidate(source)?;
+        self.revalidate(target)?;
+        let expected=source.guard.expected_leaf.context("move source missing")?;
+        ensure!(target.guard.expected_leaf.is_none(),"move destination exists; no overwrite");
+        ensure!(source.relative.components().count()==1 && target.relative.components().count()==1,"move requires existing ordinary parent and a single leaf");
+        let source_parent=file_id(source.parent.as_raw_handle())?;
+        let target_parent=file_id(target.parent.as_raw_handle())?;
+        ensure!(source_parent.volume==target_parent.volume && expected.volume==target_parent.volume,"cross-volume move not verified");
+        let pin=Pin::open_access(&source.effective,true,DELETE_ACCESS|FILE_READ_ATTRIBUTES)?;
+        ensure!(pin.id==expected && pin.attributes&(DIRECTORY|REPARSE|READONLY)==0,"move requires exact ordinary writable file");
+        let mut info=ByHandleInfo::default();
+        if unsafe { GetFileInformationByHandle(pin.file.as_raw_handle(), &mut info) }==0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        ensure!(info.links==1,"move source hardlink identity ambiguous");
+        self.revalidate(source)?;
+        self.revalidate(target)?;
+        ensure!(file_id(pin.file.as_raw_handle())?==expected,"held move source identity changed");
+        rename_no_replace(&pin,&target.parent,&target.relative)?;
+        ensure!(file_id(pin.file.as_raw_handle())?==expected,"held moved identity changed");
+        self.revalidate_parent(source)?;
+        self.revalidate_parent(target)?;
+        let post=self.resolve(&target.requested,OsUserPathIntent::Entry)?;
+        ensure!(self.same_existing_entry(source,&post)?,"moved target identity differs");
+        ensure!(existing_id(&source.effective)?.is_none(),"move source name unexpectedly retained");
+        Ok(())
+    }
+
+    /// Compare cached identities of two successfully resolved existing entries.
+    /// The caller must independently retain/revalidate both guards and resolve
+    /// the post-operation entry; equality is not an atomic mutation guarantee.
+    pub(crate) fn same_existing_entry(
+        &self,
+        before: &ResolvedOsUserPath,
+        after: &ResolvedOsUserPath,
+    ) -> Result<bool> {
+        Ok(before.guard.expected_leaf.is_some()
+            && before.guard.expected_leaf == after.guard.expected_leaf)
+    }
+
+    /// Recheck the held parent identity after an intentional atomic
+    /// mutation. The expected old leaf ID does not survive replacement.
+    pub(crate) fn revalidate_parent(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
+        for pin in self.cwd_pins.iter().chain(&self.home_pins) {
+            pin.recheck()?;
+        }
+        let protected = self.protected_ids()?;
+        for pin in &resolved.guard.parent_pins {
+            pin.recheck()?;
+            ensure!(!protected.contains(&pin.id), "protected parent identity refused");
+        }
+        ensure!(file_id(resolved.parent.as_raw_handle())? == resolved.guard.parent_pins.last().context("missing held parent")?.id, "OS-user parent handle changed");
+        Ok(())
+    }
+
     /// Recheck before operation; read dispatch must discard data if after-read
     /// recheck fails. A mutation must instead bind its actual opened target
     /// and use the existing atomic kernel; path pre/post alone cannot undo I/O.
     pub(crate) fn revalidate(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
-        for pin in &resolved.guard.parent_pins {
-            pin.recheck()?;
-        }
-        ensure!(file_id(resolved.parent.as_raw_handle())? == resolved.guard.parent_pins.last().context("missing held parent")?.id, "OS-user parent handle changed");
+        self.revalidate_parent(resolved)?;
         let current = self.resolve(&resolved.requested, resolved.guard.intent)?;
         ensure!(
             current.effective == resolved.effective
