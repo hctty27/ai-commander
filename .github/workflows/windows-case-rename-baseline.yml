@@ -1,0 +1,73 @@
+name: Windows case-only rename baseline
+on:
+  push:
+    branches:
+      - 'experiment/windows-case-rename-*'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  original-first:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact detached candidate and fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "cbda6fbe2db58239800dda98aabcf671764b34e0"
+          test "$(git rev-parse HEAD^^)" = "64a573e63136b03747790ab09696d31aa86e0016"
+          test "$(git rev-parse 'HEAD:tests/windows_case_rename_reference.mjs')" = "4012a09779eeabc398f974738fde001463024fb8"
+          test "$(git rev-parse 'HEAD:tests/windows_case_rename_baseline.ps1')" = "019d121cb5c060d2560960d05fd818dfee7ad9a2"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/windows-case-rename-baseline.yml"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ | tr '\n' ' ')" = "tests/windows_case_rename_baseline.ps1 tests/windows_case_rename_reference.mjs "
+          git diff --exit-code HEAD^^ HEAD -- src examples Cargo.toml Cargo.lock scripts
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build exact frozen original handlers
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          node --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-win-case-rename-proof-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-win-case-rename-proof-${{ runner.arch }}-rust1.91.1-
+      - run: cargo +1.91.1 fmt --check
+      - name: Build actual native Executor reference from unchanged source
+        run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --example file_view_reference
+      - name: Actual disposable ordinary Windows account original-first wire and NTFS differential
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_case_rename_baseline.ps1 -Candidate target/debug/examples/file_view_reference.exe
+          if (-not $?) { exit 1 }
