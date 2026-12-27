@@ -31,10 +31,10 @@ const MAX_ACCOUNT_SESSIONS: i64 = 16;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AccountId(Uuid);
 impl AccountId {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Uuid::new_v4())
     }
-    fn from_db(raw: &str) -> Result<Self> {
+    pub(crate) fn from_db(raw: &str) -> Result<Self> {
         let value = Uuid::parse_str(raw)?;
         ensure!(
             !value.is_nil() && raw == value.to_string(),
@@ -45,7 +45,7 @@ impl AccountId {
     pub(crate) fn as_uuid(self) -> Uuid {
         self.0
     }
-    fn db(self) -> String {
+    pub(crate) fn db(self) -> String {
         self.0.to_string()
     }
 }
