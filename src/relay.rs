@@ -4006,9 +4006,44 @@ mod dormant_client_binding_tests {
     use super::*;
     use crate::device_binding::DeviceBinding;
 
+    fn runtime_stamp(device: Uuid, binding: &DeviceBinding, generation: Uuid) -> FullRuntimeStamp {
+        let client_nonce = secret();
+        let server_nonce = secret();
+        let access_grant = binding.access_grant().unwrap();
+        let hello = FullRuntimeFrame::Hello {
+            device_id: device,
+            access_grant: access_grant.clone(),
+            client_nonce: client_nonce.clone(),
+            execution_contract: FullRuntimeContract::OsUserNativeV1,
+        };
+        let mut transcript = FullRuntimeTranscript::begin(&hello).unwrap();
+        // Use the actual ordered structural protocol, not a hand-built stamp.
+        for phase in [
+            "challenge",
+            "ready",
+            "activated",
+            "confirm_active",
+            "ready_ack",
+        ] {
+            let frame: FullRuntimeFrame = serde_json::from_value(json!({
+                "type": format!("full_runtime_{phase}_v1"),
+                "device_id": device,
+                "access_grant": access_grant,
+                "client_nonce": client_nonce,
+                "server_nonce": server_nonce,
+                "session_generation": generation,
+                "execution_contract": "os_user_native_v1"
+            }))
+            .unwrap();
+            transcript.observe(&frame).unwrap();
+        }
+        transcript.completed_stamp().unwrap()
+    }
+
     #[test]
     fn queue_and_retained_results_are_epoch_and_client_bound() {
-        let relay = Relay::new(&secret()).unwrap();
+        let issuer = crate::oauth_issuer::test_pairing_issuer(&["client-A", "client-B"]);
+        let relay = Relay::new(&secret()).unwrap().with_pairing_issuer(issuer);
         let device = Uuid::new_v4();
         let grant = Uuid::new_v4();
         let generation = Uuid::new_v4();
@@ -4017,7 +4052,17 @@ mod dormant_client_binding_tests {
         let (tx, _rx) = mpsc::channel(1);
         let (stop, _stopped) = watch::channel(ConnectionStop::Running);
         let a = DeviceBinding::new("client-A".into(), grant, 1).unwrap();
-        let b = DeviceBinding::restored("client-A".into(), grant, 2, false).unwrap();
+        let b = DeviceBinding::restored_runtime(
+            "client-A".into(),
+            grant,
+            2,
+            false,
+            Some("os_user_native_v1"),
+        )
+        .unwrap();
+        let runtime = runtime_stamp(device, &b, generation);
+        let wrong_generation = runtime_stamp(device, &b, Uuid::new_v4());
+        let old_runtime = runtime_stamp(device, &a, generation);
         let mut stale = RecordedCall::new(old, device, "read_file".into());
         stale.binding_stamp = Some(a.stamp());
         stale.deferred = true;
@@ -4034,7 +4079,7 @@ mod dormant_client_binding_tests {
                     revoked: false,
                     conn: Some(Connection {
                         generation,
-                        runtime: None,
+                        runtime: Some(runtime.clone()),
                         release_version: None,
                         queue: tx,
                         stop,
@@ -4045,9 +4090,49 @@ mod dormant_client_binding_tests {
             i.calls.insert(old, stale);
             i.calls.insert(current, fresh);
         }
-        assert!(!relay.mark_executing(device, generation, old));
-        assert!(!relay.mark_executing(device, Uuid::new_v4(), current));
-        assert!(relay.mark_executing(device, generation, current));
+        let mut no_issuer = relay.clone();
+        no_issuer.pairing_issuer = None;
+        assert!(!no_issuer.mark_runtime_executing(&runtime, current));
+        assert_eq!(
+            no_issuer.call_result(current, Some("client-A"))["isError"],
+            true
+        );
+        assert_eq!(
+            no_issuer.recent_deferred(20, Some("client-A"))["content"][0]["text"],
+            "[]"
+        );
+        // A bound device on legacy wire remains unusable, even with the
+        // correct issuer and retained grant. Restore the verified fixture only.
+        {
+            let mut i = relay.inner.lock().unwrap();
+            i.devices
+                .get_mut(&device)
+                .unwrap()
+                .conn
+                .as_mut()
+                .unwrap()
+                .runtime = None;
+        }
+        assert!(!relay.mark_executing(device, generation, current));
+        assert!(!relay.mark_runtime_executing(&runtime, current));
+        assert_eq!(
+            relay.call_result(current, Some("client-A"))["isError"],
+            true
+        );
+        {
+            let mut i = relay.inner.lock().unwrap();
+            i.devices
+                .get_mut(&device)
+                .unwrap()
+                .conn
+                .as_mut()
+                .unwrap()
+                .runtime = Some(runtime.clone());
+        }
+        assert!(!relay.mark_runtime_executing(&old_runtime, current));
+        assert!(!relay.mark_runtime_executing(&runtime, old));
+        assert!(!relay.mark_runtime_executing(&wrong_generation, current));
+        assert!(relay.mark_runtime_executing(&runtime, current));
         assert_eq!(relay.call_result(old, Some("client-A"))["isError"], true);
         assert_eq!(
             relay.call_result(current, Some("client-B"))["isError"],

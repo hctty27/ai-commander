@@ -1736,6 +1736,64 @@ async fn revoke(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes)
     secure(StatusCode::OK.into_response())
 }
 
+// Test-only real in-memory issuer state for relay authorization regression
+// fixtures. Mint through the actual token store; no environment mutation,
+// grant bypass, HTTP listener, or production constructor is exposed.
+#[cfg(test)]
+pub(crate) fn test_pairing_issuer(client_ids: &[&str]) -> AuthorizationServer {
+    let owner_subject = "fixture-owner".to_owned();
+    let redirect = "http://127.0.0.1:9999/cb";
+    let mut registrar = ClientMap::new();
+    let mut clients = HashMap::new();
+    let mut tokens = TokenStore::default();
+    for &id in client_ids {
+        let record = RegisteredClient {
+            id: id.into(),
+            name: id.into(),
+            redirects: vec![redirect.into()],
+            application_type: "native".into(),
+            issued: Utc::now().timestamp(),
+        };
+        registrar.register_client(registered(&record, &[], None).unwrap());
+        assert!(clients.insert(record.id.clone(), record).is_none());
+        tokens
+            .issue(Grant {
+                owner_id: owner_subject.clone(),
+                client_id: id.into(),
+                scope: SCOPE.parse().unwrap(),
+                redirect_uri: redirect.parse().unwrap(),
+                until: Utc::now() + Duration::minutes(5),
+                extensions: Default::default(),
+            })
+            .unwrap();
+    }
+    let issuer = AuthorizationServer {
+        inner: Arc::new(Mutex::new(Inner {
+            codes: Default::default(),
+            tokens,
+            pending: Default::default(),
+            registrar,
+            clients,
+        })),
+        issuer: "http://127.0.0.1:9999".into(),
+        resource: "http://127.0.0.1:9999/mcp".into(),
+        dcr: false,
+        https_redirects: vec![],
+        cimd: None,
+        owner_subject,
+        owner_hash: None,
+        introspection_auth_hash: digest(&secret()),
+        oidc: None,
+        shared_dashboard: false,
+    };
+    let eligible = issuer.pairing_clients().unwrap();
+    assert_eq!(eligible.len(), client_ids.len());
+    for id in client_ids {
+        assert!(eligible.iter().any(|c| c.client_id == *id));
+    }
+    issuer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
