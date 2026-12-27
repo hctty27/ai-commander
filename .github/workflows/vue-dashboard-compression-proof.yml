@@ -1,0 +1,77 @@
+name: Dashboard static compression and actual transfer proof
+on:
+  push:
+    branches: ['experiment/dashboard-compression*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dashboard-compression-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+      - run: git diff --exit-code -- web
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Record formatter result without mutating exact source
+        id: fmt
+        shell: bash
+        run: |
+          if cargo +1.91.1 fmt --check; then echo 'passed=true' >> "$GITHUB_OUTPUT"; else echo 'passed=false' >> "$GITHUB_OUTPUT"; fi
+      - name: Compile exact baseline and candidate actual Rust server binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/aic-baseline" bd7cbaa12fc15f66cfd8369debf0e39e2b36c81a
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          cargo +1.91.1 build --locked --manifest-path "$RUNNER_TEMP/aic-baseline/Cargo.toml" --bin server
+          cp target/debug/server "$RUNNER_TEMP/baseline-server"
+          cargo +1.91.1 clean -p ai-commander
+          test ! -e target/debug/server
+          cargo +1.91.1 build --locked --bin server
+          ! cmp -s "$RUNNER_TEMP/baseline-server" target/debug/server
+          sha256sum "$RUNNER_TEMP/baseline-server" target/debug/server
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m playwright install --with-deps chromium
+      - name: Actual HTTP-compressed browser cold transfer and readiness
+        shell: bash
+        run: python3 -u tests/dashboard_compressed_transfer.py "$RUNNER_TEMP/baseline-server" target/debug/server | tee dashboard-compressed-transfer.json
+      - name: Enforce recorded formatting
+        if: always()
+        run: test "${{ steps.fmt.outputs.passed }}" = true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dashboard-compressed-transfer-evidence
+          path: |
+            dashboard-compressed-transfer.json
+          if-no-files-found: warn
