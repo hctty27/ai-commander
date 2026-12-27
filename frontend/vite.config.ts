@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 
 export default defineConfig({
   plugins: [vue(), tailwind()],
+  define: { 'process.env.NODE_ENV': JSON.stringify('production') },
   build: {
     outDir: resolve(import.meta.dirname, '../web'),
     emptyOutDir: false,
