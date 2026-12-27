@@ -1292,6 +1292,12 @@ async fn once(
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", credential.device_token))?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
+    if matches!(std::env::consts::OS, "linux" | "windows") {
+        request.headers_mut().insert(
+            "x-aic-platform",
+            HeaderValue::from_static(std::env::consts::OS),
+        );
+    }
     // A release build may opt in to a self-reported, read-only dashboard label.
     // Never infer a published tag from Cargo metadata or local configuration.
     if let Some(version) = option_env!("AIC_RELEASE_VERSION")

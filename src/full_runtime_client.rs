@@ -587,6 +587,12 @@ async fn run_session(
         FULL_GRANT_HANDSHAKE_HEADER,
         HeaderValue::from_static(FULL_RUNTIME_HANDSHAKE_VERSION),
     );
+    if matches!(std::env::consts::OS, "linux" | "windows") {
+        request.headers_mut().insert(
+            "x-aic-platform",
+            HeaderValue::from_static(std::env::consts::OS),
+        );
+    }
     // Same read-only release dashboard label as the legacy agent.
     // Never infer a published tag from Cargo metadata or local configuration.
     if let Some(version) = option_env!("AIC_RELEASE_VERSION")

@@ -1,7 +1,7 @@
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
 use crate::calls::RecordedCall;
-use crate::db::Db;
+use crate::db::{Db, DevicePlatform};
 use crate::history::HISTORY_TOOLS;
 use crate::search::SEARCH_TOOLS;
 use crate::support::Support;
@@ -107,6 +107,8 @@ struct Device {
     revoked: bool,
     conn: Option<Connection>,
     binding: Option<crate::device_binding::DeviceBinding>,
+    // Last valid authenticated ready connection claim, advisory only.
+    platform: Option<DevicePlatform>,
 }
 impl Device {
     fn allows(&self, client_id: Option<&str>) -> bool {
@@ -295,6 +297,7 @@ impl Relay {
                         revoked: d.revoked,
                         conn: None,
                         binding: d.binding,
+                        platform: d.platform,
                     },
                 );
             }
@@ -499,6 +502,9 @@ impl Relay {
                     {
                         row["release_version"] = json!(version);
                     }
+                    if let Some(platform) = d.platform {
+                        row["platform"] = json!(platform.as_str());
+                    }
                     row
                 })
                 .collect::<Vec<_>>()
@@ -524,14 +530,18 @@ impl Relay {
                 .filter(|(_, d)| !d.revoked && d.allows(client_id))
                 .map(|(id, d)| {
                     let event = latest.get(id);
-                    json!({
+                    let mut row = json!({
                         "id": id,
                         "device_name": d.name,
                         "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"},
                         "last_connection_event_at_unix_seconds": event.map(|e| e.time),
                         "last_connection_event": event.map(|e| e.outcome.as_str()),
                         "app_version": Value::Null,
-                    })
+                    });
+                    if let Some(platform) = d.platform {
+                        row["platform"] = json!(platform.as_str());
+                    }
+                    row
                 })
                 .collect::<Vec<_>>()
         )
@@ -1739,6 +1749,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
                     revoked: false,
                     conn: None,
                     binding: Some(binding),
+                    platform: None,
                 },
             );
             i.audit.push_back(event);
@@ -1798,6 +1809,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
             revoked: false,
             conn: None,
             binding: None,
+            platform: None,
         },
     );
     audit(&mut i, Some(id), "pairing", None, "completed");
@@ -2274,6 +2286,7 @@ async fn full_runtime_handshake(
     id: Uuid,
     token_hash: [u8; 32],
     release_version: Option<String>,
+    platform: Option<DevicePlatform>,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -2485,6 +2498,7 @@ async fn full_runtime_handshake(
             queue: tx,
             stop: stop_tx,
         });
+        remember_device_platform(i, id, generation, platform);
         Some(())
     })
     .is_none()
@@ -2566,6 +2580,7 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         .and_then(|value| value.to_str().ok())
         .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
         .map(str::to_owned);
+    let platform = authenticated_platform_claim(&h);
     if wire == AgentWire::Runtime {
         if s.with_current_bound_full(id, &sha, false, |i, _| {
             (!i.full_handshake_slots.contains_key(&id)).then_some(())
@@ -2582,7 +2597,7 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             // cap. The negotiated runtime result transport is bounded at 2MiB.
             .max_message_size(FULL_RUNTIME_MAX_FRAME)
             .max_frame_size(FULL_RUNTIME_MAX_FRAME)
-            .on_upgrade(move |socket| full_runtime_handshake(s, id, sha, release_version, socket));
+            .on_upgrade(move |socket| full_runtime_handshake(s, id, sha, release_version, platform, socket));
     }
     if wire == AgentWire::Verify {
         if s.with_current_pending_full(id, &sha, |i, _| {
@@ -2601,8 +2616,43 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             .on_upgrade(move |socket| full_grant_handshake(s, id, sha, socket));
     }
     ws.max_message_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| agent_conn(s, id, socket, release_version))
+        .on_upgrade(move |socket| agent_conn(s, id, socket, release_version, platform))
 }
+fn authenticated_platform_claim(h: &HeaderMap) -> Option<DevicePlatform> {
+    let mut values = h.get_all("x-aic-platform").iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    DevicePlatform::parse(value)
+}
+
+// Only called after Ready/ReadyAck was sent on the current authenticated
+// connection. Keep the prior valid claim when an old client omits metadata,
+// and don't change session health if optional display persistence fails.
+fn remember_device_platform(
+    i: &mut Inner,
+    id: Uuid,
+    generation: Uuid,
+    platform: Option<DevicePlatform>,
+) {
+    let Some(platform) = platform else { return };
+    let Some(device) = i.devices.get_mut(&id).filter(|d| {
+        !d.revoked && d.conn.as_ref().is_some_and(|c| c.generation == generation)
+    }) else {
+        return;
+    };
+    if device.platform == Some(platform) {
+        return;
+    }
+    if let Some(db) = &i.db {
+        if !db.save_device_platform(id, &device.token_hash, platform).unwrap_or(false) {
+            return;
+        }
+    }
+    device.platform = Some(platform);
+}
+
 async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = tokio::time::timeout(
         Duration::from_secs(1),
@@ -2613,7 +2663,10 @@ async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static st
     )
     .await;
 }
-async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: Option<String>) {
+async fn agent_conn(
+    s: Relay, id: Uuid, mut socket: WebSocket,
+    release_version: Option<String>, platform: Option<DevicePlatform>,
+) {
     let generation = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, mut stop_rx) = watch::channel(ConnectionStop::Running);
@@ -2656,6 +2709,7 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: 
         disconnect(&s, id, generation);
         return;
     }
+    remember_device_platform(&mut s.inner.lock().unwrap(), id, generation, platform);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     let mut last_heard = Instant::now();
     loop {
@@ -4056,6 +4110,108 @@ mod device_release_notice_tests {
     };
 
     #[tokio::test]
+    async fn authenticated_device_platform_retains_only_valid_ready_claims() {
+        use std::os::unix::fs::DirBuilderExt;
+        let owner = secret();
+        let token = secret();
+        let other_token = secret();
+        let bound_token = secret();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let bound = Uuid::new_v4();
+        let temp = std::env::temp_dir().join(format!("aic-platform-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
+        let path = temp.join("relay.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            db.upsert(id, "fixture-a", &digest(&token), false).unwrap();
+            db.upsert(other, "fixture-b", &digest(&other_token), false).unwrap();
+            let binding = crate::device_binding::DeviceBinding::new(
+                "fixture-client".into(), Uuid::new_v4(), 1
+            ).unwrap();
+            db.insert_full_pending(bound, "fixture-bound", &digest(&bound_token), &binding, "{}").unwrap();
+        }
+        let relay = Relay::persistent(&owner, &path).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = relay.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, serving.router()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/devices");
+        let read = || async {
+            client.get(&url).header("connection", "close").bearer_auth(&owner).send().await.unwrap().json::<Value>().await.unwrap()
+        };
+        let row = |rows: &Value, id: Uuid| {
+            rows.as_array().unwrap().iter().find(|row| row["id"] == json!(id)).unwrap().clone()
+        };
+        let request = |credential: &str, platforms: &[&str]| {
+            let mut request = format!("ws://{addr}/agent").into_client_request().unwrap();
+            request.headers_mut().insert("authorization",format!("Bearer {credential}").parse().unwrap());
+            for platform in platforms {
+                request.headers_mut().append("x-aic-platform",platform.parse().unwrap());
+            }
+            request
+        };
+        assert_eq!(client.get(&url).header("connection", "close").send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+        assert!(matches!(connect_async(request(&secret(), &["linux"])).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::UNAUTHORIZED));
+        assert!(matches!(connect_async(request(&bound_token, &["linux"])).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::FORBIDDEN));
+        assert!(read().await.as_array().unwrap().iter().all(|r|r.get("platform").is_none()));
+        for (claim, expected) in [
+            (vec![], None),
+            (vec!["Windows"], None),
+            (vec!["linux","windows"], None),
+            (vec!["linux"], Some("linux")),
+            (vec![], Some("linux")),
+            (vec!["linux","linux"], Some("linux")),
+            (vec!["windows"], Some("windows")),
+            (vec!["unknown"], Some("windows")),
+        ] {
+            let (mut socket, _) = connect_async(request(&token, &claim)).await.unwrap();
+            assert!(matches!(socket.next().await.unwrap().unwrap(),ClientMessage::Text(text)
+                if serde_json::from_str::<Value>(&text).unwrap()["device_id"] == json!(id)));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let rows = read().await;
+                let current = row(&rows,id);
+                assert!(row(&rows,other).get("platform").is_none());
+                assert!(row(&rows,bound).get("platform").is_none());
+                if current["status"]=="online" && current.get("platform").and_then(Value::as_str)==expected {
+                    assert_eq!(row(&relay.list_mcp(),id).get("platform").and_then(Value::as_str),expected);
+                    break;
+                }
+                assert!(Instant::now()<deadline, "platform claim did not appear");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            socket.close(None).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let current = row(&read().await,id);
+                if current["status"]=="offline" {
+                    assert_eq!(current.get("platform").and_then(Value::as_str),expected);
+                    break;
+                }
+                assert!(Instant::now()<deadline,"connection not cleaned up");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        task.abort();
+        let _ = task.await;
+        drop(relay);
+        let restored = Relay::persistent(&owner,&path).unwrap();
+        assert_eq!(row(&restored.list(),id)["platform"],"windows");
+        assert_eq!(row(&restored.list(),id)["status"],"offline");
+        assert!(row(&restored.list(),other).get("platform").is_none());
+        assert!(row(&restored.list(),bound).get("platform").is_none());
+        assert!(!restored.list_mcp().as_array().unwrap().iter().any(|r|r["id"]==json!(bound)));
+        drop(restored);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
     async fn authenticated_release_claim_is_connection_local_and_advisory() {
         let owner = secret();
         let relay = Relay::new(&owner).unwrap();
@@ -4074,6 +4230,7 @@ mod device_release_notice_tests {
                         revoked: false,
                         conn: None,
                         binding: None,
+                        platform: None,
                     },
                 );
             }
@@ -4270,6 +4427,7 @@ mod dormant_client_binding_tests {
                         stop,
                     }),
                     binding: Some(b),
+                    platform: None,
                 },
             );
             i.calls.insert(old, stale);
@@ -4454,6 +4612,7 @@ mod stale_wire_pending_tests {
                             stop,
                         }),
                         binding: Some(grant),
+                        platform: None,
                     },
                 );
                 i.calls.insert(call_id, record);
