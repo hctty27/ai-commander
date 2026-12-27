@@ -131,7 +131,14 @@ try {
             default {throw 'Unexpected synthetic outer transport mode'}
         }
     }
-    Set-Alias -Name iwr -Value FixtureInvokeWebRequest -Scope Script -Force
+    # Windows PowerShell 5 defines iwr with AllScope. Preserve every original
+    # alias option and its target when substituting only the test transport.
+    $originalIwr=Get-Alias -Name iwr
+    $originalIwrTarget=$originalIwr.Definition
+    $originalIwrOptions=$originalIwr.Options
+    Set-Alias -Name iwr -Value FixtureInvokeWebRequest -Scope Script -Option $originalIwrOptions -Force
+    Check ((Get-Alias -Name iwr).Definition -ceq 'FixtureInvokeWebRequest' -and
+        (Get-Alias -Name iwr).Options -eq $originalIwrOptions) 'ordinary PowerShell alias options preserved'
     $env:AIC_SHORT_MODE='failure'
     ExpectFailure {& $short} 'synthetic download failure' 'short command fails closed even if partial script was written'
     Check (-not(Test-Path (Join-Path $env:LOCALAPPDATA 'download-failure-executed'))) 'failed outer download never executed'
@@ -146,7 +153,9 @@ try {
     # Actual HTTPS download uses the installed wrapper's fixed published package URL and digest.
     # InstallOnly deliberately performs no connection or pairing with the production relay.
     & $short
-    Set-Alias -Name iwr -Value Invoke-WebRequest -Scope Script -Force
+    Set-Alias -Name iwr -Value $originalIwrTarget -Scope Script -Option $originalIwrOptions -Force
+    Check ((Get-Alias -Name iwr).Definition -ceq $originalIwrTarget -and
+        (Get-Alias -Name iwr).Options -eq $originalIwrOptions) 'ordinary PowerShell alias restored'
     Check (@(Get-ChildItem -LiteralPath $env:TEMP -Filter 'aic-*').Count -eq 0) 'successful outer download directory cleaned'
     $agent=Join-Path $prefix 'agent.exe'
     $launch=Join-Path $prefix 'launch.json'
