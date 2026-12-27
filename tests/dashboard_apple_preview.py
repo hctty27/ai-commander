@@ -91,10 +91,12 @@ with sync_playwright() as p:
                 assert ("在设备上确认当前系统账号的访问权限" if lang=="zh-CN" else "Confirm access for your current OS account on the device") in visible
                 assert ("后台运行需在本机授权" if lang=="zh-CN" else "Background startup requires local system authorization.") in visible
                 assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
+                assert page.locator("#install-hint").inner_text()==("v0.2.0 · 复制到 Linux 终端运行。" if lang=="zh-CN" else "v0.2.0 · Paste into a Linux terminal.")
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
                 page.locator("#install-windows").click()
                 assert page.locator("#install-command").text_content()=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
+                assert page.locator("#install-hint").inner_text()==("v0.2.1 · 在普通权限的 64 位 PowerShell 中运行。管理员组账号登录后启动；标准本地账号使用开机任务。" if lang=="zh-CN" else "v0.2.1 · Run in non-elevated x64 PowerShell. Admin-group accounts start at sign-in; standard local accounts use a boot task.")
                 check_layout(page,label+"-windows")
                 if w==390 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-windows.png",animations="disabled",full_page=True)
                 page.locator("#copy-install").focus()
