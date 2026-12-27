@@ -6,11 +6,9 @@ mod agent_state;
 mod device_config;
 #[path = "../src/history.rs"]
 mod history;
-#[path = "../src/wire.rs"]
-mod wire;
 
 use agent_state::{Credential, Store};
-use ai_commander::{local_policy, process};
+use ai_commander::{local_policy, process, wire};
 use history::History;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};

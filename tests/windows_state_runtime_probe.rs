@@ -3,11 +3,9 @@
 mod agent_state;
 #[path = "../src/device_config.rs"]
 mod device_config;
-#[path = "../src/wire.rs"]
-mod wire;
 
 use agent_state::{Credential, Store};
-use ai_commander::{local_policy, process};
+use ai_commander::{local_policy, process, wire};
 use device_config::Preferences;
 use std::{
     fs,

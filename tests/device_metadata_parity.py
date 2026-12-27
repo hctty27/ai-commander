@@ -6,6 +6,7 @@ import pathlib
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -132,10 +133,16 @@ with tempfile.TemporaryDirectory(prefix="aic-device-metadata-") as td:
         code=re.search(r"Pairing code: ([A-Z0-9]+)",out).group(1)
         assert req("/device/approve",{"user_code":code})[0]==200
         device=poll(lambda:next((d["id"] for d in req("/devices")[1] if d["status"]=="online"),None))
+        # The current agent actually reports its compiled OS platform in an
+        # authenticated ready connection, even in an unstamped debug build.
+        # Old clients without the header are covered by the raw WS regression
+        # authenticated_device_platform_retains_only_valid_ready_claims.
+        actual_platform={"linux":"linux","win32":"windows"}[sys.platform]
+        expected_online={"id":device,"device_name":"metadata-fixture","status":"online","platform":actual_platform}
         dashboard=req("/devices")[1][0]
-        check("REST dashboard legacy shape unchanged",set(dashboard)=={"id","device_name","status"})
+        check("REST legacy fields and actual reported platform only",dashboard==expected_online)
         row=listed()[0]
-        check("MCP legacy device identity status unchanged",all(row[k]==v for k,v in dashboard.items()))
+        check("MCP legacy identity/status and actual platform unchanged",all(row[k]==v for k,v in expected_online.items()))
         audit=req("/audit")[1]
         event=next(e for e in reversed(audit) if e["device"]==device and e["event"]=="agent_connection")
         check("actual retained online connection observation",row["last_connection_event"]=="online" and row["last_connection_event_at_unix_seconds"]==event["time"])
@@ -158,11 +165,14 @@ with tempfile.TemporaryDirectory(prefix="aic-device-metadata-") as td:
         audit=req("/audit")[1]
         last=next(e for e in reversed(audit) if e["device"]==device and e["event"]=="agent_connection")
         check("offline observation is exact actual audit timestamp",offline["last_connection_event_at_unix_seconds"]==last["time"] and last["outcome"]=="offline")
-        check("old direct REST fields remain unchanged after offline",req("/devices")[1]==[{"id":device,"device_name":"metadata-fixture","status":"offline"}])
+        expected_offline={**expected_online,"status":"offline"}
+        check("REST legacy fields and actual reported platform survive offline",req("/devices")[1]==[expected_offline])
+        check("MCP retains platform from authenticated agent after offline",offline["platform"]==actual_platform)
         server.terminate()
         server.wait(timeout=5)
         server=launch_server()
         check("retained offline connection observation restored from durable audit",listed()==[offline])
+        check("REST retained platform restored from durable metadata",req("/devices")[1]==[expected_offline])
         assert req("/device/revoke",{"device_id":device})[0]==200
         check("revoked device metadata excluded from both surfaces",listed()==[] and req("/devices")[1]==[])
     finally:
