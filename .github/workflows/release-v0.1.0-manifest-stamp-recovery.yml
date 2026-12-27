@@ -1,0 +1,86 @@
+name: Exact tested v0.1.0 packages independent manifest and wire stamp (no publication)
+on:
+  push:
+    branches: [test/release-v0.1.0-manifest-stamp-recovery-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: release-v0.1.0-manifest-stamp-recovery
+  cancel-in-progress: false
+jobs:
+  manifest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source and tested precursor provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/release-v0.1.0-manifest-stamp-recovery-once
+          test "$(git rev-parse HEAD^)" = f7c87d15f7a38c9751c14072fff0db469e11962e
+          test "$(git rev-parse HEAD~1^{tree})" = c0e5e65bdd24efb2b30a018d57da90788713b531
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/release-v0.1.0-manifest-stamp-recovery.yml tests/release_v010_recover_precursors.sh tests/release_v010_stamp_acceptance.py"
+          bash tests/release_v010_recover_precursors.sh
+      - run: python3 -u tests/release_v010_stamp_acceptance.py assemble
+      - run: python3 -u tests/release_v010_stamp_acceptance.py verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v010-verified-release-package-proof
+          path: |
+            deliver/ai-commander-v0.1.0-linux-x86_64-agent.tar.gz
+            deliver/ai-commander-v0.1.0-linux-x86_64-server.tar.gz
+            deliver/ai-commander-v0.1.0-windows-x64-agent.zip
+            deliver/release-manifest.json
+            deliver/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+  linux:
+    needs: manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: v010-verified-release-package-proof
+          path: deliver
+      - run: python -u tests/release_v010_stamp_acceptance.py verify
+      - run: python -u tests/release_v010_stamp_acceptance.py linux
+  windows:
+    needs: manifest
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: v010-verified-release-package-proof
+          path: deliver
+      - run: python -u tests/release_v010_stamp_acceptance.py verify
+      - run: python -u tests/release_v010_stamp_acceptance.py windows-prepare
+      - name: Exact tested native Windows agent authenticated v0.1.0 header, initial and resume
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_foreground_standard_account.ps1 -Agent exact-bin/agent.exe -SharedFormulaFixture tests/excel_shared_formula_fixture.json
+          if (-not $?) { exit 1 }
+      - if: always()
+        run: python -u tests/release_v010_stamp_acceptance.py recheck
