@@ -1,0 +1,65 @@
+name: Actual signed Linux native eighteen-tool lifecycle with verified probe close fix
+on:
+  push:
+    branches: ['test/os-user-windows-full-runtime-ca3be69']
+permissions:
+  contents: read
+concurrency:
+  group: native-search18-close-fix-linux
+  cancel-in-progress: true
+jobs:
+  actual-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact actual eighteen-tool source plus only wrapper-tested close fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = eeea9b2ff4a6eb35b506a82a5d001a951d1a82e8
+          test "$(git rev-parse HEAD^^)" = c1acee96bc95ebd3d7b7db0e4bea1a7f68f72f14
+          test "$(git rev-parse 'HEAD~2^{tree}')" = 4df657e4b069c79d0acc236a1502220bd7b2ba72
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/os-user-native-search18-close-proof.yml
+          test "$(git diff --name-only HEAD^^ HEAD^)" = src/full_runtime_client.rs
+          test "$(git rev-parse HEAD:src/full_runtime_client.rs)" = e68c2bd2dee1d0c3853a78d6e4506822ec4f73c0
+          test "$(git rev-parse HEAD:tests/oidc_login.py)" = 40da2339fffc941439e4e8bc36675ed70f79ca9c
+          test "$(git rev-parse HEAD:src/search.rs)" = 2d8c101140397a121fe7114008a9498bbdcf08ea
+          test "$(git rev-parse HEAD:src/wire_full_runtime.rs)" = efd30b7331aa8f088598af8a385933f7025c68d4
+          test "$(git rev-parse HEAD:Cargo.lock)" = 860af2ba7479c299ef0864d15fe235dc2c87d2ea
+          test "$(id -u)" != 0
+          python3 -m py_compile tests/oidc_login.py
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: os-user-actual-windows-native-runtime
+      - name: Verify actual formatted close source and build locked native plus real relay
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/search18-close"
+          cargo +1.91.1 fmt --all --check
+          git diff --exit-code
+          cargo +1.91.1 fetch --locked
+          cargo +1.91.1 build --locked --offline --bin server --bin auth_server --bin agent
+          git diff --exit-code -- Cargo.lock
+      - name: Exact close lifecycle regression including raw reset and unexpected frame refusal
+        run: cargo +1.91.1 test --locked --offline --lib full_runtime_client::lifecycle_tests
+      - name: Real signed owner and selected client, actual eighteen tools, probe and persistent lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum target/debug/agent target/debug/server target/debug/auth_server
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- python3 -u "$2"' bash "$(id -un)" "$PWD/tests/oidc_login.py" | tee "$RUNNER_TEMP/search18-close/native-linux.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: actual-native-search18-close
+          path: ${{ runner.temp }}/search18-close
