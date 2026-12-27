@@ -1,0 +1,27 @@
+name: Windows native tray panel and menu proof
+on:
+  push:
+    branches: ['experiment/windows-tray-panel-*']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Build exact Windows tray unit harness
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $records=@(cargo test --locked --no-default-features --features device-runtime --bin agent-tray --no-run --message-format=json)
+          if($LASTEXITCODE -ne 0){$records | ForEach-Object {try{$r=$_|ConvertFrom-Json;if($r.message.rendered){Write-Output $r.message.rendered}}catch{}};throw 'Native tray test harness build failed'}
+          $exes=@($records|ForEach-Object {try{$r=$_|ConvertFrom-Json;if($r.reason -ceq 'compiler-artifact' -and $r.target.name -ceq 'agent-tray' -and $r.executable){$r.executable}}catch{}})
+          if($exes.Count -ne 1){throw 'Exact tray test harness executable missing'}
+          .\tests\windows_tray_panel_standard_account.ps1 -Harness $exes[0]
+      - name: Verify formatting
+        if: always()
+        run: cargo fmt --all -- --check

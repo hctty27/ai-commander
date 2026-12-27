@@ -767,6 +767,7 @@ mod gui {
         Ok(child)
     }
     fn create_panel(owner: HWND, status: u8, zh: bool) -> Result<HWND> {
+        #[cfg(test)] eprintln!("PANEL_PROBE begin");
         let instance = unsafe { GetModuleHandleW(null()) };
         ensure!(!instance.is_null(), "Could not initialize status panel.");
         let class = wide("AICommanderStatusPanelV1");
@@ -779,11 +780,14 @@ mod gui {
         wc.lpszClassName = class.as_ptr();
         // Registration remains valid when the panel is dismissed/reopened.
         let registered = unsafe { RegisterClassW(&wc) };
+        #[cfg(test)] eprintln!("PANEL_PROBE class registered");
         ensure!(
             registered != 0 || unsafe { GetLastError() } == 1410,
             "Could not register status panel."
         );
+        #[cfg(test)] eprintln!("PANEL_PROBE dpi before");
         let dpi = owner_dpi(owner);
+        #[cfg(test)] eprintln!("PANEL_PROBE dpi after {dpi}");
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut bounds = RECT {
             left: 0,
@@ -825,6 +829,7 @@ mod gui {
             )
         };
         ensure!(!hwnd.is_null(), "Could not create status panel.");
+        #[cfg(test)] eprintln!("PANEL_PROBE hwnd created");
         let mut panel = StatusPanel {
             hwnd,
             state: null_mut(),
@@ -839,6 +844,7 @@ mod gui {
                 null_mut()
             },
         };
+        #[cfg(test)] eprintln!("PANEL_PROBE fonts and theme created");
         let result = (|| -> Result<()> {
             let icon = child_control(
                 hwnd,
@@ -920,6 +926,7 @@ mod gui {
             )?;
             Ok(())
         })();
+        #[cfg(test)] eprintln!("PANEL_PROBE children done");
         if let Err(error) = result {
             unsafe {
                 DestroyWindow(hwnd);
@@ -936,6 +943,7 @@ mod gui {
             }
         }
         PANEL.with(|slot| *slot.borrow_mut() = Some(panel));
+        #[cfg(test)] eprintln!("PANEL_PROBE published");
         Ok(hwnd)
     }
     fn show_panel(owner: HWND, status: u8) -> Result<HWND> {
@@ -1453,8 +1461,11 @@ mod gui {
                     null(),
                 );
                 assert!(!owner.is_null());
+                eprintln!("PANEL_PROBE owner created");
                 for zh in [false, true] {
+                    eprintln!("PANEL_PROBE initial locale {zh}");
                     let first = create_panel(owner, CONNECTING, zh).unwrap();
+                    eprintln!("PANEL_PROBE initial returned");
                     assert!(!first.is_null());
                     assert_eq!(IsWindow(first), 1);
                     for state in [READY, RECONNECTING, STOPPING, STOPPED, FAILED, READY] {
@@ -1476,6 +1487,7 @@ mod gui {
                         assert_eq!(actual.1, detail);
                         assert_eq!(actual.2, choose(zh, "Close", "关闭"));
                     }
+                    eprintln!("PANEL_PROBE state cycles done");
                     SendMessageW(first, WM_CLOSE, 0, 0);
                     assert_eq!(IsWindow(first), 0);
                     assert!(panel_hwnd().is_none());
@@ -1486,6 +1498,7 @@ mod gui {
                     assert_eq!(IsWindow(reopened), 0);
                     assert!(panel_hwnd().is_none());
                     assert_eq!(IsWindow(owner), 1);
+                    eprintln!("PANEL_PROBE close/reopen done");
                     let (menu, bitmap) = create_tray_menu(zh).unwrap();
                     assert_eq!(GetMenuItemCount(menu), 3);
                     for (position, expected) in [
@@ -1511,6 +1524,7 @@ mod gui {
                         DeleteObject(bitmap as _);
                     }
                 }
+                eprintln!("PANEL_PROBE resource measurement before");
                 let idle = resources();
                 assert!(idle.1 > 0, "actual Win32 owner USER resource expected");
                 let open = create_panel(owner, READY, false).unwrap();
