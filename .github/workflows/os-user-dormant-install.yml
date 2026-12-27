@@ -1,0 +1,67 @@
+name: Dormant OS-user local receipt proof
+on:
+  push:
+    branches: [test/os-user-dormant-install-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 22
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = d39df73ba11dd5715baba69c39741ad04055488a
+          test "$(git rev-parse HEAD~1^{tree})" = 24ca1ad61129c897adcc3cb3dab0b6699054018c
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Format isolated checkout and record exact tested hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt
+          cargo +1.91.1 fmt --check
+          git diff --check
+          while IFS= read -r path; do
+            case "$path" in
+              src/bin/agent.rs|src/bin/agent/install.rs|src/bin/agent/install_windows.rs|src/agent_state.rs|src/agent_state_windows.rs|src/agent_state_windows_install.rs|src/wire.rs) ;;
+              *) echo "Unexpected formatting change: $path"; exit 1 ;;
+            esac
+          done < <(git diff --name-only)
+          git diff --
+          for path in src/bin/agent.rs src/bin/agent/install.rs src/bin/agent/install_windows.rs src/agent_state.rs src/agent_state_windows.rs src/agent_state_windows_install.rs src/wire.rs; do
+            printf 'TESTED BLOB %s %s\n' "$(git hash-object --path="$path" "$path")" "$path"
+          done
+      - run: cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib dormant_full_account_grant_is_strict_but_not_authority
+      - run: cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib os_user_receipt
+      - run: cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent local_options_tests
+      - run: cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent local_policy_launch_v1_serialization_and_v2_consistency
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - name: Actual nonroot Linux dormant receipt, isolated loopback
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- python3 "$2" "$3"' bash "$(id -un)" "$PWD/tests/os_user_dormant_install.py" "$PWD/target/debug/agent"
+      - name: Actual disposable standard-account Windows dormant receipt
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & tests/os_user_dormant_install_standard_account.ps1 -Agent target/debug/agent.exe
+          if (-not $?) { exit 1 }
