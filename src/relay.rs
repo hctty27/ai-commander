@@ -410,6 +410,14 @@ impl Relay {
                 "/install/v0.1.0-preview.1/windows.ps1",
                 get(install_windows),
             )
+            .route(
+                "/install/v0.1.0/linux.sh",
+                get(install_linux_v010).head(reject_install_head),
+            )
+            .route(
+                "/install/v0.1.0/windows.ps1",
+                get(install_windows_v010).head(reject_install_head),
+            )
             .route("/admin/session", get(admin_session_status))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
@@ -1235,6 +1243,20 @@ const WINDOWS_PIPE_SCRIPT: &str = concat!(
 );
 async fn install_windows_pipe() -> Response {
     web_asset("text/plain; charset=utf-8", WINDOWS_PIPE_SCRIPT)
+}
+async fn install_linux_v010() -> Response {
+    web_asset(
+        "text/plain; charset=utf-8",
+        include_str!("../scripts/install-remote-linux-v0.1.0.sh"),
+    )
+}
+const WINDOWS_V010_PIPE_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows-v0.1.0.ps1"),
+    "\n}\n"
+);
+async fn install_windows_v010() -> Response {
+    web_asset("text/plain; charset=utf-8", WINDOWS_V010_PIPE_SCRIPT)
 }
 async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response {
     let value = if let Some((_, login)) = &s.admin_session {
@@ -3667,6 +3689,20 @@ mod installer_routes_tests {
                 false,
             ),
             (
+                "/install/v0.1.0/linux.sh",
+                include_bytes!("../scripts/install-remote-linux-v0.1.0.sh").as_slice(),
+                "d549f467e80b5adc271e751f22e70da3e48a93aea352e06460e624ead8d7f4c8",
+                false,
+                false,
+            ),
+            (
+                "/install/v0.1.0/windows.ps1",
+                WINDOWS_V010_PIPE_SCRIPT.as_bytes(),
+                "b98d9d5d4f6756d36ee38d1041c9b791b79a8ea304a5b1d82256237e644c18cd",
+                false,
+                true,
+            ),
+            (
                 "/install/linux.sh",
                 include_bytes!("../scripts/install-remote-linux-current.sh").as_slice(),
                 "d549f467e80b5adc271e751f22e70da3e48a93aea352e06460e624ead8d7f4c8",
@@ -3712,10 +3748,12 @@ mod installer_routes_tests {
             // approved shortened browser command no longer includes this hash.
             assert_eq!(hash, published_hash);
             if wrapped {
-                assert_eq!(
-                    script,
+                let raw = if short {
                     include_bytes!("../scripts/install-remote-windows-current.ps1").as_slice()
-                );
+                } else {
+                    include_bytes!("../scripts/install-remote-windows-v0.1.0.ps1").as_slice()
+                };
+                assert_eq!(script, raw);
                 assert_eq!(
                     format!("{:x}", Sha256::digest(&bytes)),
                     "bffba6008a6949a7b59b24994a450a061e39ed81220829611516000ebda2b9aa"
@@ -3726,7 +3764,7 @@ mod installer_routes_tests {
                 js.contains(&format!("https://ai-commander.hcsi.cc{path}")),
                 short
             );
-            if short {
+            if short || path.starts_with("/install/v0.1.0/") {
                 assert_eq!(
                     client.head(&url).send().await.unwrap().status(),
                     StatusCode::METHOD_NOT_ALLOWED
