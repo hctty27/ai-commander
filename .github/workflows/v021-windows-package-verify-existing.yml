@@ -1,0 +1,110 @@
+name: Reverify exact existing Windows v0.2.1 package (no rebuild)
+on:
+  push:
+    branches: [test/v021-windows-package-verify-existing-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v021-windows-package
+  cancel-in-progress: false
+env:
+  SOURCE: e80b8d880de9a531598e7e0272b1f40383990464
+  SOURCE_TREE: c0c9890d797488c5043c2bfb3a8537b5fe2309d3
+  TAG: v0.2.1
+  AIC_PACKAGE_BUILD_RUN: '52105954215'
+  OLD_PROOF: b59de68cdf54bbd2c5e2fe330c942f009b23fb86
+  OLD_PACKAGE_ARTIFACT: '17974752281'
+  OLD_ARTIFACT_SHA: ddcff6db20b168577d775591aaa81d554d598fc5461ec58a9b02863caa76d816
+  PACKAGE_SHA: d1a93c3591087f236c30d1daca42eb980d48389714db3225005f2e84ec75edf3
+jobs:
+  actual-native:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact existing artifact and successful build identity
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_REPOSITORY -cne 'hctty27/ai-commander' -or $env:GITHUB_REF -cne 'refs/heads/test/v021-windows-package-verify-existing-once'){throw 'wrong repo/ref'}
+          if((git rev-parse HEAD^) -cne $env:OLD_PROOF -or (git rev-parse HEAD^^) -cne $env:SOURCE -or (git rev-parse 'HEAD~2^{tree}') -cne $env:SOURCE_TREE){throw 'wrong source'}
+          if(((git diff --name-only HEAD^ HEAD | Sort-Object) -join ' ') -cne '.github/workflows/v021-windows-package-verify-existing.yml tests/package_v021_windows.py tests/windows_gui_stop_standard_account.ps1'){throw 'unexpected change'}
+          if((git rev-parse 'HEAD:tests/windows_gui_stop_standard_account.ps1') -cne 'a22845cb4a3c1ad6b8bb41c59d6b7c2975a3c179'){throw 'wrong previously proven GUI/503 fixture'}
+          $run=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:AIC_PACKAGE_BUILD_RUN"|ConvertFrom-Json
+          if($LASTEXITCODE -or $run.head_sha -cne $env:OLD_PROOF -or $run.status -cne 'completed'){throw 'wrong original run'}
+          $jobs=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:AIC_PACKAGE_BUILD_RUN/jobs"|ConvertFrom-Json
+          if($LASTEXITCODE -or @($jobs.jobs|Where-Object {$_.name -ceq 'build-windows' -and $_.conclusion -ceq 'success' -and $_.id -eq 161117627974}).Count -ne 1){throw 'original build not independently successful'}
+          $artifact=gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:OLD_PACKAGE_ARTIFACT"|ConvertFrom-Json
+          if($LASTEXITCODE -or $artifact.expired -ne $false -or $artifact.digest -cne ('sha256:'+$env:OLD_ARTIFACT_SHA) -or $artifact.workflow_run.id -ne [long]$env:AIC_PACKAGE_BUILD_RUN -or $artifact.workflow_run.head_sha -cne $env:OLD_PROOF -or $artifact.name -cne 'v021-windows-package'){throw 'wrong original build artifact'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: v021-windows-package
+          path: deliver
+          run-id: 52105954215
+          github-token: ${{ github.token }}
+      - name: Exact originally built package and real ordinary-account native proof
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $newZip=(Resolve-Path -LiteralPath deliver/ai-commander-v0.2.1-windows-x64-agent.zip).Path
+          if((Get-FileHash -LiteralPath $newZip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:PACKAGE_SHA -or (Get-Item -LiteralPath $newZip).Length -ne 4833928){throw 'original package mismatch'}
+          python tests/package_v021_windows.py verify --out deliver --extract exact-new
+          if($LASTEXITCODE){throw 'packaged candidate verification failed'}
+          New-Item -ItemType Directory old-public|Out-Null
+          curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --max-time 120 https://github.com/hctty27/ai-commander/releases/download/v0.2.0/ai-commander-v0.2.0-windows-x64-agent.zip -o old-public/ai-commander-v0.2.0-windows-x64-agent.zip
+          if($LASTEXITCODE){throw 'public old package download failed'}
+          python tests/package_v021_windows.py verify-old --out old-public --extract exact-old
+          if($LASTEXITCODE){throw 'old package verification failed'}
+          $newAgent=(Resolve-Path -LiteralPath exact-new/agent.exe).Path
+          $newTray=(Resolve-Path -LiteralPath exact-new/agent-tray.exe).Path
+          $oldAgent=(Resolve-Path -LiteralPath exact-old/agent.exe).Path
+          $oldZip=(Resolve-Path -LiteralPath old-public/ai-commander-v0.2.0-windows-x64-agent.zip).Path
+          $before=@(Get-FileHash -LiteralPath $newAgent,$newTray,$oldAgent,$newZip,$oldZip -Algorithm SHA256|ForEach-Object {$_.Hash})
+          & tests/windows_v3_upgrade_standard_account.ps1 -Agent $newAgent -OldAgent $oldAgent
+          & tests/windows_gui_stop_standard_account.ps1 -Agent $newAgent
+          & tests/windows_v021_upgrade_installer.ps1 -Agent $newAgent -Tray $newTray -Package $newZip
+          $after=@(Get-FileHash -LiteralPath $newAgent,$newTray,$oldAgent,$newZip,$oldZip -Algorithm SHA256|ForEach-Object {$_.Hash})
+          if(($before -join ',') -cne ($after -join ',')){throw 'packaged proof bytes changed'}
+  independent-manifest:
+    needs: actual-native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Independently verify exact raw original build artifact, no rebuild
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$OLD_PACKAGE_ARTIFACT/zip" > original-artifact.zip
+          echo "$OLD_ARTIFACT_SHA  original-artifact.zip" | sha256sum -c -
+          python3 - <<'PY'
+          import hashlib,os,pathlib,zipfile
+          name="ai-commander-v0.2.1-windows-x64-agent.zip"
+          with zipfile.ZipFile("original-artifact.zip") as z:
+              assert z.namelist()==[name]
+              raw=z.read(name)
+          assert len(raw)==4833928 and hashlib.sha256(raw).hexdigest()==os.environ["PACKAGE_SHA"]
+          out=pathlib.Path("deliver");out.mkdir();(out/name).write_bytes(raw)
+          PY
+          python3 tests/package_v021_windows.py manifest --out deliver
+          (cd deliver && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v021-verified-windows-artifact-candidate
+          path: deliver/*
+          if-no-files-found: error
+          retention-days: 7

@@ -30,7 +30,8 @@ NOTES = (
 def sha(raw): return hashlib.sha256(raw).hexdigest()
 def git(*args): return subprocess.check_output(["git", *args])
 def source_gate():
-    source, tree, run = [os.environ[k] for k in ("SOURCE","SOURCE_TREE","GITHUB_RUN_ID")]
+    source, tree = [os.environ[k] for k in ("SOURCE","SOURCE_TREE")]
+    run=os.environ.get("AIC_PACKAGE_BUILD_RUN",os.environ["GITHUB_RUN_ID"])
     assert re.fullmatch("[0-9a-f]{40}",source) and re.fullmatch("[0-9a-f]{40}",tree) and run.isdecimal()
     assert git("rev-parse",source+"^{tree}").decode().strip()==tree
     cargo=tomllib.loads(git("show",source+":Cargo.toml").decode())
@@ -121,6 +122,8 @@ def manifest(out):
           "artifact_only":True,"published":False,"windows_unattended_reboot_verified":False,
           "windows_actual_explorer_signin_verified":False,"build_platforms":["windows-x64"],
           "packages":[verify(out/NAME)],"linux_release_unchanged":"v0.2.0"}
+    if os.environ["GITHUB_RUN_ID"]!=run:
+        data["additional_validation_ci_run"]=int(os.environ["GITHUB_RUN_ID"])
     (out/"release-manifest.json").write_bytes((json.dumps(data,indent=2,sort_keys=True)+"\n").encode())
     (out/"SHA256SUMS").write_bytes("".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(out.iterdir()) if p.is_file()).encode("ascii"))
     print(json.dumps(data,indent=2,sort_keys=True),flush=True)
