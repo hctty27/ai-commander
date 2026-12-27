@@ -1,0 +1,87 @@
+name: Actual local native stdio proof (once)
+on:
+  push:
+    branches: [test/local-stdio-native-once]
+permissions:
+  contents: read
+jobs:
+  linux-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Verify exact candidate ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD~1^{tree}')" = 0222dc73a9363c6a01220709e3912ade3b571ed8
+          test "$(git hash-object src/bin/agent.rs)" = 576fe9683326412d3c9be3a632865f5c9bea0ce0
+          test "$(git hash-object src/os_user_kernel.rs)" = 124f01d175803a5b9729c10db5376b9359c8afb7
+          test "$(git hash-object tests/local_stdio_native_linux.py)" = 156cc932d92064a40ee392f0efa117e4a4ffc317
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-local-device-runtime
+      - name: Build actual device-only production executable
+        run: |
+          cargo build --locked --no-default-features --features device-runtime --bin agent
+          cargo test --locked --no-default-features --features device-runtime local_mcp_stdio --lib -- --nocapture
+          cargo test --locked --no-default-features --features device-runtime local_tool_catalog --lib -- --nocapture
+          sha256sum target/debug/agent
+      - name: Actual isolated ordinary and root Account stdio
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof
+          DOCKER
+          docker build -t aic-local-native-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$PWD,target=/proof,readonly" aic-local-native-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            rm /run/aic-disposable-root-proof
+          '
+      - name: Format check (do not obscure substantive proof)
+        run: cargo fmt --all -- --check
+  linux-signed-remote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-local-signed-regression
+      - name: Build actual legacy cloud and device binaries
+        run: cargo build --locked --bin agent --bin server --bin auth_server
+      - name: Actual isolated signed normal and root remote regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates curl && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof && printf '%s\n' 'aic-proof ALL=(root) NOPASSWD: /usr/bin/python3 /proof/tests/linux_root_native_runtime.py *' > /etc/sudoers.d/aic-proof && chmod 0440 /etc/sudoers.d/aic-proof && visudo -cf /etc/sudoers.d/aic-proof
+          DOCKER
+          docker build -t aic-local-remote-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$PWD,target=/proof,readonly" aic-local-remote-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            mkdir -m 0700 "/run/aic-root-proof-$nonce"
+            runuser -u aic-proof -- env HOME=/home/aic-proof AIC_TEST_LINUX_ROOT_RUNTIME=1 PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/oidc_login.py
+            test -z "$(ls -A "/run/aic-root-proof-$nonce")"
+            rmdir "/run/aic-root-proof-$nonce"
+            rm /run/aic-disposable-root-proof
+          '
