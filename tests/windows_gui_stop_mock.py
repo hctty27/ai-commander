@@ -69,6 +69,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert self.path=="/agent"
             assert self.headers.get_all("Authorization")==["Bearer "+TOKEN]
             assert self.headers.get_all("x-aic-handshake")==["full_grant_runtime_v1"]
+            assert self.headers.get_all("x-aic-platform")==["windows"]
             assert self.headers["Upgrade"].lower()=="websocket" and self.headers["Sec-WebSocket-Version"]=="13"
             self.protocol_version="HTTP/1.1"
             # First authenticated connection receives a real HTTP 503

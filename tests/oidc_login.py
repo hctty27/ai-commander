@@ -935,7 +935,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             def root_native_online(device):
                 st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
                 assert st==200
-                return any(row['id']==device and row['status']=='online' for row in rows)
+                live=[row for row in rows if row['id']==device and row['status']=='online']
+                assert all(row.get('platform')=='linux' for row in live),'actual Linux-root platform header not persisted'
+                return bool(live)
             def revoke_native_root(device):
                 with sqlite3.connect(named_db) as con:
                     marker=con.execute('SELECT access_mode,wire_pending,runtime_contract,client_id FROM device_bindings WHERE device_id=?',(device,)).fetchone()
@@ -944,6 +946,34 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             root_native_execute(issuer,ca_cert,BIN/'agent',approve_native_root,root_native_online,
                                 lambda tool,args:client_tool(dyn2,tool,args),
                                 lambda tool,args:client_tool(access,tool,args),revoke_native_root,check)
+        if os.environ.get('AIC_TEST_V022_PACKAGED_WRAPPER')=='1':
+            assert os.environ.get('AIC_TEST_LINUX_ROOT_RUNTIME')=='1'
+            from linux_root_profile_wrapper import execute as ordinary_wrapper,run_root as root_wrapper
+            archive=pathlib.Path(os.environ['AIC_PACKAGE_LINUX_ARCHIVE']).resolve(strict=True)
+            assert archive.is_file()
+            def approve_wrapper(code,requested_mode):
+                st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
+                check('actual packaged wrapper pairing scope and eligible clients exact',st==200 and opts['requested_access']==requested_mode and opts['selected_client_id'] is None and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
+                body={'user_code':code,'selected_client_id':dynamic}
+                if requested_mode=='full_linux_root_v1':
+                    body['requested_access']=requested_mode
+                else:
+                    assert requested_mode=='full_current_account_v1'
+                st,response,_=req(issuer+'/device/approve',obj=body,headers=full_headers)
+                check('actual signed owner approves packaged wrapper account scope',st==200 and response=={'approved':True,'requested_access':requested_mode})
+            def wrapper_disconnect(device):
+                if not root_native_online(device):return
+                st,b,_=req(issuer+'/device/disconnect',obj={'device_id':device},headers=full_headers)
+                check('actual packaged wrapper owner disconnect',st==200 and b.get('isError') is not True)
+            def wrapper_read(device,path):
+                st,b,_=completed(client_tool(dyn2,'read_file',{'deviceId':device,'path':path}),
+                                 lambda cid:client_tool(dyn2,'get_tool_result',{'call_id':cid}))
+                result=b.get('result',{})
+                return st==200 and result.get('isError') is not True and 'ACTUAL NATIVE WRAPPER SENTINEL' in '\n'.join(item.get('text','') for item in result.get('content',[]) if item.get('type')=='text') and device in ids_for(dyn2) and device not in ids_for(access)
+            for helper in (ordinary_wrapper,root_wrapper):
+                device=helper(issuer,ca_cert,BIN/'agent',approve_wrapper,root_native_online,wrapper_disconnect,wrapper_read,check,package_path=archive)
+                check('actual packaged wrapper dormant device remains bound to selected OAuth client',device in ids_for(dyn2) and device not in ids_for(access))
+                check('revoke exact packaged wrapper fixture device',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
         # Actual ordinary-account installed native agent -> signed owner pair ->
         # actual TLS WSS dormant verification. This is not a native Executor.
         import select, stat
@@ -1110,6 +1140,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('actual native account initialized kernel and received exact ReadyAck',
                   observed.count(marker)==1 and native_token.encode() not in observed)
             wait_status(native_online,'relay publishes actual native runtime online only after final handshake')
+            st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+            check('real native ordinary Linux platform metadata',st==200 and any(row['id']==native_id and row['status']=='online' and row.get('platform')=='linux' for row in rows))
             check('native runtime contract CAS binds exact existing grant, no receipt or token mutation',
                   native_marker()==(0,'os_user_native_v1') and native_binding()==(*expected_native_binding[:-1],0)
                   and native_local_unchanged() and native_id in ids_for(dyn2) and native_id not in ids_for(access))
