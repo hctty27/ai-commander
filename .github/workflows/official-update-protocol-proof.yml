@@ -1,0 +1,39 @@
+name: Exact optional official update protocol proof
+on:
+  push:
+    branches: ["test/official-update-protocol-once"]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact detached source and pinned toolchain
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = "1bf1e6c82e97c9cb8ee1974b2f175c714736d89a"
+          test "$(git rev-parse HEAD^^{tree})" = "35e1acbfd5a211eeb6f3d86e015cae03e9d8bae8"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          rustc +1.91.1 --version
+      - name: Canonical isolated source formatter
+        run: |
+          set -euxo pipefail
+          rustfmt +1.91.1 --check --edition 2024 agent/protocol/src/official_update.rs agent/protocol/src/lib.rs
+          test "$(git hash-object agent/protocol/src/official_update.rs)" = "bc739d75c89032286a2010f87bf367bec05bf605"
+          test "$(git hash-object agent/protocol/src/lib.rs)" = "dbcc08051300c2817f52bd4be23107d7e62c1bf1"
+      - name: Optional pure protocol default remains independent
+        run: |
+          set -euxo pipefail
+          cargo +1.91.1 check --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --no-default-features
+          cargo +1.91.1 tree --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --no-default-features --features official-update -e normal > /tmp/update-protocol-tree.txt
+          cat /tmp/update-protocol-tree.txt
+          ! grep -E ' (reqwest|rmcp|rusqlite|cap-std|brush-parser|image|lopdf) v' /tmp/update-protocol-tree.txt
+      - name: Actual synthetic Ed25519 and strict transcript proof
+        run: |
+          set -euxo pipefail
+          cargo +1.91.1 test --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --no-default-features --features official-update --lib -- --nocapture
