@@ -57,6 +57,26 @@ def serialize(objects):
 
 def run_text(text,x=72,y=700,size=12,font="F1"):
     return f"BT /{font} {size} Tf {x} {y} Td ".encode()+literal(text)+b" Tj ET"
+def hex_text(text,x=72,y=700,size=12,font="Body"):
+    return (f"q BT 0 0 0 rg /{font} {size} Tf 24 TL 1 0 0 1 {x} {y} Tm <".encode()
+            +text.encode("ascii").hex().upper().encode()+b"> Tj T* ET Q")
+def hex_report_payload(title="Service ticket summary", lines=None):
+    lines=lines or ["Ticket code: R-41","Owner: local support","Closed: routine check","Result: service ready"]
+    entries=[hex_text(title,y=710,size=18,font="Heading")]
+    entries.extend(hex_text(line,y=y,font=font) for line,y,font in zip(lines,[675,657,621,585],["Body","Body","Body","Heading"]))
+    return b"\n".join(entries)
+def make_report_form(p,payload=None,bbox=b"[0 0 612 792]",outer=b"q 1 0 0 1 12 14 cm 0.95 0 0 0.95 0 0 cm /Report Do Q",extra_res=b"",crop=None,annots=None):
+    body=p.font();heading=p.font(b"Helvetica-Bold")
+    resources=p.resources({"Heading":heading,"Body":body})
+    resources=resources[:-2]+b"/XObject <<>> "+(extra_res or b"/ExtGState <<>> ")+b">>"
+    fm=p.form(payload or hex_report_payload(),resources,bbox=bbox,compressed=True)
+    p.objects[fm-1]=p.objects[fm-1].replace(b"/BBox",b"/FormType 1 /Matrix [1 0 0 1 0 0] /BBox",1)
+    p.page(outer,p.resources(xobjects={"Report":fm}))
+    page=p.pages[-1];s=p.objects[page-1]
+    s=s.replace(b"/Contents ",b"/Annots [] /Contents [",1)[:-2]+b"] >>"
+    if crop is not None:s=s.replace(b"/MediaBox [0 0 612 792]",b"/MediaBox [0 0 612 792] /CropBox "+crop,1)
+    if annots is not None:s=s.replace(b"/Annots []",b"/Annots "+annots,1)
+    p.objects[page-1]=s
 def form_only(p,xobjects,ops=b"q /Fm Do Q"):
     p.page(ops,p.resources(xobjects=xobjects))
 def standard_form():
@@ -77,6 +97,7 @@ def make_cases():
     add("direct.pdf",p,marker="Direct page content")
     p=PdfFixture();f=p.font();fm=p.form(run_text("Template report header",y=700,size=18)+b"\n"+run_text("Total requests: 1234",y=665)+b"\n"+run_text("Service status: normal",y=647),p.resources({"F1":f}),compressed=True)
     form_only(p,{"Fm":fm});add("flat-report.pdf",p,group="pure-form",marker="Total requests: 1234")
+    p=PdfFixture();make_report_form(p);add("hex-report.pdf",p,group="pure-form",marker="Result: service ready")
     p=PdfFixture();f=p.font();inner=p.form(run_text("Nested service metrics",font="Body")+b"\n"+run_text("Completed jobs: 42",y=680,font="Body"),p.resources({"Body":f}),compressed=True)
     outer=p.form(b"q 1 0 0 1 20 -30 cm /Leaf Do Q",p.resources(xobjects={"Leaf":inner}))
     form_only(p,{"Fm":outer});add("nested.pdf",p,group="pure-form",marker="Completed jobs: 42")
@@ -151,3 +172,25 @@ def make_visibility_controls():
         form_only(p,{"Fm":fm},outer);controls[label+".pdf"]=p.data()
     return controls
 
+
+def make_report_visibility_controls():
+    controls={}
+    marker="Hidden form marker"
+    payload=hex_report_payload(marker,["Hidden body label","Hidden item status","Hidden entry text","Hidden final value"])
+    for label,opts in [
+        ("report-partial-parent-crop",{"crop":b"[0 0 100 100]"}),
+        ("report-partial-form-bbox",{"bbox":b"[0 0 92 792]"}),
+        ("report-negative-scale",{"outer":b"q -0.95 0 0 -0.95 600 780 cm /Report Do Q"}),
+        ("report-nonuniform",{"outer":b"q 0.95 0 0 0.8 0 0 cm /Report Do Q"}),
+        ("report-rotation",{"outer":b"q 0 1 -1 0 700 0 cm /Report Do Q"}),
+        ("report-opacity",{"extra_res":b"/ExtGState << /Transparent << /Type /ExtGState /ca 0 >> >> ","payload":payload.replace(b"BT 0 0 0 rg",b"BT /Transparent gs 0 0 0 rg")}),
+        ("report-redaction-overlay",{"outer":b"q 0.95 0 0 0.95 0 0 cm /Report Do Q 0 g 0 0 612 792 re f"}),
+        ("report-transparent-text-mode",{"payload":payload.replace(b"0 0 0 rg",b"0 0 0 rg 3 Tr",1)}),
+        ("report-unknown-suffix",{"payload":payload+b"\n/Bad"}),
+        ("report-extra-show",{"payload":payload.replace(b"Tj T* ET",b"Tj T* <48696464656E20666F726D206D61726B6572> Tj ET",1)}),
+        ("report-invalid-decimal-precision",{"outer":b"q 0.95000 0 0 0.95000 0 0 cm /Report Do Q"}),
+    ]:
+        p=PdfFixture();make_report_form(p,**({"payload":payload,**opts}));controls[label+".pdf"]=p.data()
+    p=PdfFixture();annot=p.add(b"<< /Type /Annot /Subtype /Square /Rect [0 0 612 792] /C [0 0 0] >>")
+    make_report_form(p,payload=payload,annots=f"[{annot} 0 R]".encode());controls["report-annotation.pdf"]=p.data()
+    return controls

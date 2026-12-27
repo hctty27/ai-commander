@@ -4,7 +4,7 @@ import json
 import os
 import pathlib
 import subprocess
-from pdf_form_text_fixtures import make_cases, make_native_controls, make_visibility_controls
+from pdf_form_text_fixtures import make_cases, make_native_controls, make_visibility_controls, make_report_visibility_controls
 
 BIN = pathlib.Path(os.environ.get("AIC_BIN", pathlib.Path(__file__).resolve().parents[1] / "target/debug")).resolve()
 EXE = BIN / ("agent.exe" if os.name == "nt" else "agent")
@@ -32,7 +32,8 @@ GOLD={
     "resource-scope.pdf":["Private font resource scope \n\n\n"],
     "invoked-vs-unused.pdf":["Invoked form label \n\n\n"],
     "transformed.pdf":["Service request ready \n\n\n"],
-    "flat-report.pdf":[""],
+    "flat-report.pdf":["# Template report header \n\nTotal requests: 1234 Service status: normal \n\n\n"],
+    "hex-report.pdf":["# Service ticket summary \n\nTicket code: R-41 Owner: local support \n\nClosed: routine check \n\n**Result: service ready** \n\n\n"],
     "repeated.pdf":[""],
     "clipped.pdf":[""],
     "invisible.pdf":[""],
@@ -49,7 +50,7 @@ for name, case in cases.items():
     local=call(data,"Read",offset=0,length=n,presentation="LegacyLocal")
     default=call(data,"Read",offset=0,length=n)
     check(name+" exact local body",bodies(local)==GOLD[name])
-    if name in ("form.pdf","nested.pdf","resource-scope.pdf","invoked-vs-unused.pdf","transformed.pdf","flat-report.pdf","repeated.pdf","clipped.pdf","invisible.pdf","form-image.pdf"):
+    if name in ("form.pdf","nested.pdf","resource-scope.pdf","invoked-vs-unused.pdf","transformed.pdf","flat-report.pdf","hex-report.pdf","repeated.pdf","clipped.pdf","invisible.pdf","form-image.pdf"):
         check(name+" unchanged default body",bodies(default)==[""])
     check(name+" native metadata",call(data,"Metadata")["result"]["totalPages"]==n)
     check(name+" no hidden/uninvoked resource exposure", "UNINVOKED_FORM_SENTINEL_SYNTHETIC" not in json.dumps(local))
@@ -63,7 +64,7 @@ for name,(data,_) in make_native_controls().items():
     encoded=json.dumps(result)
     check(name+" graph bounded with prior diagnostic",result["status"]=="Error" or "PDF image extraction incomplete:" in encoded)
     check(name+" graph marker excluded",all(mark not in encoded for mark in ("UNINVOKED_FORM_SENTINEL_SYNTHETIC","DEEP_FORM_SENTINEL_SYNTHETIC","EXPANDED_FORM_SENTINEL_SYNTHETIC")))
-for name,data in make_visibility_controls().items():
+for name,data in {**make_visibility_controls(),**make_report_visibility_controls()}.items():
     result=call(data,"Read",offset=0,length=1,presentation="LegacyLocal")
-    check(name+" visibility/source grammar control", "Hidden form marker" not in json.dumps(result))
+    check(name+" visibility/source grammar control",all(marker not in json.dumps(result) for marker in ("Hidden form marker","Hidden body label","Hidden item status","Hidden entry text","Hidden final value")))
 check("worker recovery after malformed and over-cap Forms",bodies(call(cases["form.pdf"]["bytes"],"Read",offset=0,length=1,presentation="LegacyLocal"))==GOLD["form.pdf"])
