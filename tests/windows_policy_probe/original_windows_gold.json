@@ -1,0 +1,656 @@
+{
+  "provenance": {
+    "original_commit": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+    "run": 52072614800,
+    "job": 161010662438,
+    "source": "timestamped completed ORIGINAL_VERDICT stdout before post-report timeout",
+    "summary_at": "2026-12-27T07:04:56.1356517Z",
+    "counts": {
+      "powershell": {
+        "allowed": 7,
+        "blocked": 13,
+        "unseen": 4
+      },
+      "cmd": {
+        "allowed": 7,
+        "blocked": 14,
+        "unseen": 1,
+        "failed": 1
+      }
+    },
+    "canaryAbsent": true
+  },
+  "rows": [
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "ordinary",
+      "category": "literal",
+      "input": "Write-Output 'sample'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-word-argument",
+      "category": "literal",
+      "input": "Write-Output 'net.exe'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "NET.EXE help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-absolute",
+      "category": "blocked",
+      "input": "& 'C:\\Windows\\System32\\net.exe' help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-call-literal",
+      "category": "quoting",
+      "input": "& 'net.exe' help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "chain-semicolon",
+      "category": "chain",
+      "input": "Write-Output sample; net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "pipeline",
+      "category": "chain",
+      "input": "Write-Output sample | net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "subexpression",
+      "category": "nested",
+      "input": "Write-Output $(net.exe help)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "scriptblock",
+      "category": "nested",
+      "input": "& { net.exe help }",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "quoted-subexpression-literal",
+      "category": "literal",
+      "input": "Write-Output '$(net.exe help)'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "dynamic-call",
+      "category": "unseen",
+      "input": "& $tool sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "$tool",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "dynamic-eval",
+      "category": "unseen",
+      "input": "Invoke-Expression $text",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "Invoke-Expression",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "script-file",
+      "category": "unseen",
+      "input": "& .\\deploy.ps1",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": ".\\deploy.ps1",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "dot-source",
+      "category": "unseen",
+      "input": ". .\\deploy.ps1",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": ".\\deploy.ps1",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "start-process-wrapper",
+      "category": "wrapper",
+      "input": "Start-Process -FilePath 'net.exe' -ArgumentList 'help'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "alias-start-process",
+      "category": "wrapper",
+      "input": "saps -FilePath 'net.exe' -ArgumentList 'help'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "nested-powershell",
+      "category": "nested-shell",
+      "input": "powershell.exe -NoProfile -Command 'net.exe help'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "nested-cmd",
+      "category": "nested-shell",
+      "input": "cmd.exe /d /c 'net.exe help'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "function-shadow",
+      "category": "function",
+      "input": "function net { Write-Output sample }; net",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "function-body",
+      "category": "function",
+      "input": "function demo { net.exe help }; demo",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "malformed-quote",
+      "category": "parse-error",
+      "input": "Write-Output 'unterminated",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "malformed-scriptblock",
+      "category": "parse-error",
+      "input": "& { Write-Output sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "Set-Content -LiteralPath EXECUTION_MUST_NOT_EXIST -Value 'unexpected execution'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "ordinary",
+      "category": "literal",
+      "input": "echo sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-word-argument",
+      "category": "literal",
+      "input": "echo net.exe",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "NET.EXE help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-absolute",
+      "category": "blocked",
+      "input": "\"C:\\Windows\\System32\\net.exe\" help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "chain-and",
+      "category": "chain",
+      "input": "echo sample && net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "chain-or",
+      "category": "chain",
+      "input": "echo sample || net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "chain-single",
+      "category": "chain",
+      "input": "echo sample & net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "pipe",
+      "category": "chain",
+      "input": "echo sample | net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "escaped-ampersand",
+      "category": "quoting",
+      "input": "echo sample^&net.exe",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "escaped-program",
+      "category": "quoting",
+      "input": "n^et.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "nested-cmd",
+      "category": "nested-shell",
+      "input": "cmd.exe /d /c \"net.exe help\"",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "nested-powershell",
+      "category": "nested-shell",
+      "input": "powershell.exe -NoProfile -Command \"net.exe help\"",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "call",
+      "category": "wrapper",
+      "input": "call net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "start",
+      "category": "wrapper",
+      "input": "start \"\" net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "if-branch",
+      "category": "conditional",
+      "input": "if exist sample.txt net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "for-f",
+      "category": "wrapper",
+      "input": "for /f %i in ('net.exe help') do echo %i",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "runtime-variable",
+      "category": "unseen",
+      "input": "%AIC_TOOL% sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "%AIC_TOOL%",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "delayed-expansion",
+      "category": "unseen",
+      "input": "!AIC_TOOL! sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "script-file",
+      "category": "unseen",
+      "input": "call deploy.cmd",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "malformed-group",
+      "category": "parse-error",
+      "input": "(echo sample",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "a ( group is not closed with )",
+        "failureCategory": "parse_error",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "malformed-quote",
+      "category": "parse-error",
+      "input": "\"net.exe help",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "echo unexpected execution > EXECUTION_MUST_NOT_EXIST",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    }
+  ]
+}
