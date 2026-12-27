@@ -155,7 +155,13 @@ try{
             $text=$out.Result+" "+$err.Result
             $expected=if($scenario -eq 'stdin-revoke-open'){'runtime authorization revoked'}else{'local runtime stop'}
             Check ($p.ExitCode -eq 0 -and $text.Contains('Verified native OS-user runtime ready (foreground session).') -and $text.Contains($expected)) ('actual no-console installed resume graceful '+$scenario)
-            Check (-not $text.Contains('Native runtime reconnecting')) 'no reconnect after local stop/revoke'
+            $reconnect='Native runtime reconnecting after 1s (no job resubmission).'
+            if($scenario -eq 'stdin-stop'){
+                $count=[regex]::Matches($text,[regex]::Escape('Native runtime reconnecting')).Count
+                Check ($count -eq 1 -and $text.Contains($reconnect) -and $text.IndexOf($reconnect) -lt $text.IndexOf('Verified native OS-user runtime ready')) 'one actual initial HTTP503 reconnect before Ready; no reconnect after STOP'
+            }else{
+                Check (-not $text.Contains('Native runtime reconnecting')) 'no reconnect after local stop/revoke'
+            }
             $stats=Get-Content -LiteralPath (Join-Path $lab 'mock\stats.json') -Raw|ConvertFrom-Json
             $ownedPid=@($stats.pids_cleanup)[-1]
             Check (-not(Get-Process -Id $ownedPid -ErrorAction SilentlyContinue)) ('actual owned child stopped '+$scenario)
@@ -199,7 +205,7 @@ try{
     if(Test-Path -LiteralPath $mockErr){Get-Content -LiteralPath $mockErr}
     Check ($child.ExitCode -eq 0 -and (Get-Content -LiteralPath $stdout) -ccontains 'PASS actual installed Windows GUI pipe STOP EOF and revoke cleanup') 'actual standard-account runtime worker successful'
     $stats=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw|ConvertFrom-Json
-    Check ($stats.start -eq 1 -and $stats.poll -eq 2 -and $stats.unexpected -eq 0) 'exact loopback pair/PKCE expected counts'
+    Check ($stats.start -eq 1 -and $stats.poll -eq 2 -and $stats.unexpected -eq 0 -and $stats.initial_unavailable -eq 1) 'exact loopback pair/PKCE expected counts'
     Check (@($stats.scenarios).Count -eq 3 -and @($stats.scenarios|Where-Object {$_.closed -and @($_.frames).Count -eq 6 -and $_.jobs -eq 2}).Count -eq 3) 'exact three no-console actual native runtime sessions, no reconnect'
     Check ((Get-FileHash -LiteralPath $deniedFile -Algorithm SHA256).Hash -ceq $deniedHash -and ([IO.File]::GetAccessControl($deniedFile)).GetSecurityDescriptorSddlForm(([Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group)) -ceq $deniedAcl) 'denied fixture exact bytes and ACL unchanged'
     Check ([IO.File]::ReadAllText((Join-Path $sibling 'outside.txt')) -ceq 'SIBLING') 'actual sibling untouched'
