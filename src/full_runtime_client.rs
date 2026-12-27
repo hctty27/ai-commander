@@ -422,6 +422,43 @@ async fn reply(
     Ok(())
 }
 
+// This is called only AFTER exact authenticated probe Pong and a successful
+// local Close send. tokio-tungstenite 0.29 Stream::poll_next fuses only
+// ConnectionClosed/AlreadyClosed into None. tungstenite 0.29 reports raw
+// EOF without a close handshake as ResetWithoutClosingHandshake, not
+// ConnectionClosed. Thus None here is completed websocket shutdown, not
+// permission to treat arbitrary socket EOF as an acknowledgement.
+fn probe_close_progress(
+    message: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> Result<bool> {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    match message {
+        Some(Ok(Message::Close(c))) => {
+            let code = c.map(|f| u16::from(f.code));
+            ensure!(
+                matches!(code, None | Some(1000 | 1001)),
+                "runtime probe close rejected (code {})",
+                code.unwrap_or_default()
+            );
+            Ok(true)
+        }
+        None | Some(Err(Error::ConnectionClosed | Error::AlreadyClosed)) => Ok(true),
+        // A heartbeat or duplicate automatic Pong may already be in flight
+        // when local Close is sent. Do not send further frames; wait within
+        // the same original bounded deadline for protocol close completion.
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(false),
+        Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {
+            anyhow::bail!("runtime probe close missing protocol acknowledgement (reset)")
+        }
+        Some(Err(Error::Io(_))) => anyhow::bail!("runtime probe close transport I/O failed"),
+        Some(Err(_)) => anyhow::bail!("runtime probe close protocol failed"),
+        Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+            anyhow::bail!("runtime probe received unexpected data after close; no tool executed")
+        }
+        Some(Ok(_)) => anyhow::bail!("runtime probe received unexpected frame after close"),
+    }
+}
+
 // Actual probe readiness: after ReadyAck, a control ping/pong traverses
 // the published runtime connection. No tool is invoked in probe mode.
 async fn probe_ready(
@@ -429,7 +466,6 @@ async fn probe_ready(
     signals: &mut LocalStop,
     stamp: &FullRuntimeStamp,
 ) -> Result<()> {
-    use tokio_tungstenite::tungstenite::Error;
     let nonce = secret().into_bytes();
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     tokio::select! {
@@ -487,18 +523,8 @@ async fn probe_ready(
             _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
             res=timeout_at(close_deadline,socket.next())=>res.map_err(|_| interrupted(RuntimeExit::Retry))?,
         };
-        match message {
-            Some(Ok(Message::Close(c))) => {
-                ensure!(
-                    matches!(c.map(|f| u16::from(f.code)), None | Some(1000 | 1001)),
-                    "runtime probe close rejected"
-                );
-                return Ok(());
-            }
-            Some(Err(Error::ConnectionClosed)) => return Ok(()),
-            // A bare socket EOF, job, or abnormal frame is not an
-            // acknowledged graceful probe stop.
-            _ => anyhow::bail!("runtime probe close was not acknowledged"),
+        if probe_close_progress(message)? {
+            return Ok(());
         }
     }
 }
@@ -834,6 +860,45 @@ mod lifecycle_tests {
             interruption(close_error(Some(1013))),
             Some(RuntimeExit::Retry)
         );
+    }
+
+    #[test]
+    fn probe_close_ignores_only_control_frames_and_rejects_raw_reset() {
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        assert!(!probe_close_progress(Some(Ok(Message::Ping(vec![1].into())))).unwrap());
+        assert!(!probe_close_progress(Some(Ok(Message::Pong(vec![1].into())))).unwrap());
+        assert!(probe_close_progress(Some(Ok(Message::Close(None)))).unwrap());
+        assert!(
+            probe_close_progress(Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            })))))
+            .unwrap()
+        );
+        assert!(probe_close_progress(None).unwrap());
+        assert!(probe_close_progress(Some(Err(Error::ConnectionClosed))).unwrap());
+        assert!(probe_close_progress(Some(Err(Error::AlreadyClosed))).unwrap());
+        assert!(
+            probe_close_progress(Some(Err(Error::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake
+            ))))
+            .is_err()
+        );
+        assert!(
+            probe_close_progress(Some(Err(Error::Io(IoError::from(
+                ErrorKind::UnexpectedEof
+            )))))
+            .is_err()
+        );
+        assert!(
+            probe_close_progress(Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "".into(),
+            })))))
+            .is_err()
+        );
+        assert!(probe_close_progress(Some(Ok(Message::Text("synthetic job".into())))).is_err());
+        assert!(probe_close_progress(Some(Ok(Message::Binary(vec![1].into())))).is_err());
     }
 
     #[test]
