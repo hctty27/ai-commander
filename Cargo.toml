@@ -12,6 +12,8 @@ default = ["runtime"]
 runtime = [
     "device-runtime",
     "dep:axum",
+    "dep:argon2",
+    "dep:zeroize",
     "dep:rusqlite",
     "dep:rmcp",
     "dep:subtle",
@@ -102,6 +104,8 @@ required-features = ["client-core-fixture"]
 
 [dependencies]
 anyhow = "1"
+argon2 = { version = "=0.5.3", optional = true }
+zeroize = { version = "=1.9.2", optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
 base64 = "0.22"
 cap-std = { version = "3.4", optional = true }
