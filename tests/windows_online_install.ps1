@@ -76,14 +76,18 @@ try {
     Add-Content -LiteralPath $report -Value ('PROFILE env='+$env:USERPROFILE+' known='+[Environment]::GetFolderPath('UserProfile'))
     Add-Content -LiteralPath $report -Value ('LOCALAPPDATA env='+$env:LOCALAPPDATA+' known='+[Environment]::GetFolderPath('LocalApplicationData'))
     Add-Content -LiteralPath $report -Value ('PLATFORM os='+$env:OS+' arch='+$env:PROCESSOR_ARCHITECTURE+' x64='+[Environment]::Is64BitProcess+' adminSID='+@($id.Groups | Where-Object {$_.Value -eq 'S-1-5-32-544'}).Count)
-    # Start-Process with alternate credentials inherits the runner environment.
-    # Bind this synthetic process to the profile belonging to its actual token;
-    # never use the parent administrator's directory as the installation target.
+    # Start-Process with alternate credentials may inherit the runner environment
+    # or correctly initialize the child profile. Validate the actual token SID
+    # against its registered profile; neither case may use the administrator path.
     $ownProfile=[Environment]::GetFolderPath('UserProfile')
     $accountName=$id.Name.Split('\')[-1]
+    $profileKey=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$expectedSid")
+    if(-not $profileKey){throw 'Actual standard-account profile registry key missing'}
+    try{$registeredProfile=[Environment]::ExpandEnvironmentVariables([string]$profileKey.GetValue('ProfileImagePath'))}
+    finally{$profileKey.Dispose()}
     Check (-not [string]::IsNullOrWhiteSpace($ownProfile) -and
         (Split-Path -Path $ownProfile -Leaf) -ieq $accountName -and
-        $ownProfile -ine $env:USERPROFILE -and
+        $registeredProfile -ieq $ownProfile -and
         (Test-Path -LiteralPath $ownProfile -PathType Container)) 'actual standard-account personal profile'
     $ownLocal=Join-Path $ownProfile 'AppData\Local'
     $knownLocal=[Environment]::GetFolderPath('LocalApplicationData')
