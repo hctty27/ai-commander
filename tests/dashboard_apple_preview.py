@@ -74,7 +74,15 @@ with sync_playwright() as p:
                 state,requests=visual_fixture(page,lang)
                 page.goto(ORIGIN+"/")
                 page.locator("#oidc-auth").wait_for(state="visible")
-                assert page.locator("#oidc-link").inner_text()==("使用 Google 账号登录" if lang=="zh-CN" else "Sign in with Google")
+                expected_login="使用 Google 账号登录" if lang=="zh-CN" else "Sign in with Google"
+                login=page.locator("#oidc-link")
+                # The redesign uses an aria-hidden SVG alongside the label span.
+                # WebKit may add layout whitespace to flex-container innerText.
+                # Require the exact DOM label AND the visible accessible link name.
+                print("login label evidence",engine,w,lang,repr(login.inner_text()),repr(login.locator("span").text_content()),flush=True)
+                assert login.locator("span").text_content()==expected_login
+                assert page.get_by_role("link",name=expected_login,exact=True).is_visible()
+                assert login.get_attribute("href")=="/signin/dashboard"
                 signin_text=page.locator("body").inner_text()
                 assert not any(word in signin_text.lower() for word in ("beta","preview","测试版","预览版")),signin_text
                 label=f"{engine}-{w}-{lang}-{scheme}"
