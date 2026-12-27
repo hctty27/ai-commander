@@ -1078,19 +1078,30 @@ impl AuthorizationServer {
         &self,
         h: &HeaderMap,
     ) -> Result<Option<Vec<serde_json::Value>>> {
-        let i = self.inner.lock().map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
-        ensure!(self.tenant_mode && i.tokens.healthy, "tenant issuer unavailable");
+        let i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(
+            self.tenant_mode && i.tokens.healthy,
+            "tenant issuer unavailable"
+        );
         let Some(auth) = self.browser_auth_locked(&i, h) else {
             return Ok(None);
         };
         let clients = self.pairing_clients_locked(&i, Some(auth.principal.account_id()))?;
         Ok(Some(
-            clients.into_iter().map(|c| json!({
-                "client_id": c.client_id,
-                "client_name_unverified": c.client_name_unverified,
-                "active_redirect_uris": c.active_redirect_uris,
-                "authorized_at": null
-            })).collect(),
+            clients
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "client_id": c.client_id,
+                        "client_name_unverified": c.client_name_unverified,
+                        "active_redirect_uris": c.active_redirect_uris,
+                        "authorized_at": null
+                    })
+                })
+                .collect(),
         ))
     }
 
@@ -1102,31 +1113,53 @@ impl AuthorizationServer {
         h: &HeaderMap,
         client: &str,
     ) -> Result<Option<bool>> {
-        let mut i = self.inner.lock().map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
-        ensure!(self.tenant_mode && i.tokens.healthy, "tenant issuer unavailable");
+        let mut i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(
+            self.tenant_mode && i.tokens.healthy,
+            "tenant issuer unavailable"
+        );
         let Some(auth) = self.browser_auth_locked(&i, h) else {
             return Ok(None);
         };
         let mut values = h.get_all("x-aic-csrf").iter();
-        let valid_csrf = values.next().and_then(|v| v.to_str().ok()).is_some_and(|v| {
-            bool::from(digest(v).ct_eq(&digest(auth.principal.csrf())))
-        }) && values.next().is_none();
+        let valid_csrf = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| bool::from(digest(v).ct_eq(&digest(auth.principal.csrf()))))
+            && values.next().is_none();
         if !same_origin(self, h) || !valid_csrf {
             return Ok(None);
         }
         let account = auth.principal.account_id();
         if !crate::device_binding::valid_client_id(client)
-            || !self.pairing_clients_locked(&i, Some(account))?.iter().any(|c| c.client_id == client)
+            || !self
+                .pairing_clients_locked(&i, Some(account))?
+                .iter()
+                .any(|c| c.client_id == client)
         {
             return Ok(Some(false));
         }
         let db = i.tokens.db.clone().context("tenant store unavailable")?;
         let subjects = (|| -> Result<std::collections::HashSet<String>> {
-            let db = db.lock().map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+            let db = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
             let mut subjects = std::collections::HashSet::new();
-            for grant in i.tokens.access.values().chain(i.tokens.refresh.values()).map(|v| &v.grant)
-                .chain(i.codes.entries.values()).filter(|g| g.client_id == client) {
-                let owner = db.resolve_oauth_subject(&grant.owner_id)?.context("unmapped OAuth grant")?;
+            for grant in i
+                .tokens
+                .access
+                .values()
+                .chain(i.tokens.refresh.values())
+                .map(|v| &v.grant)
+                .chain(i.codes.entries.values())
+                .filter(|g| g.client_id == client)
+            {
+                let owner = db
+                    .resolve_oauth_subject(&grant.owner_id)?
+                    .context("unmapped OAuth grant")?;
                 if owner == account {
                     subjects.insert(grant.owner_id.clone());
                 }
@@ -1140,16 +1173,23 @@ impl AuthorizationServer {
                 anyhow::bail!("tenant grant authority unavailable");
             }
         };
-        let matches = |grant: &Grant| grant.client_id == client && subjects.contains(&grant.owner_id);
+        let matches =
+            |grant: &Grant| grant.client_id == client && subjects.contains(&grant.owner_id);
         i.tokens.access.retain(|_, v| !matches(&v.grant));
         i.tokens.refresh.retain(|_, v| !matches(&v.grant));
         // Keep spent hashes for replay defense, but remove any approved
         // unredeemed code and this account's outstanding consent for the client.
         i.codes.entries.retain(|_, g| !matches(g));
         i.pending.retain(|_, p| {
-            p.client_id != client || !p.tenant_consent.as_ref().is_some_and(|b| b.account == account)
+            p.client_id != client
+                || !p
+                    .tenant_consent
+                    .as_ref()
+                    .is_some_and(|b| b.account == account)
         });
-        i.tokens.persist().map_err(|_| anyhow::anyhow!("tenant grant revocation unavailable"))?;
+        i.tokens
+            .persist()
+            .map_err(|_| anyhow::anyhow!("tenant grant revocation unavailable"))?;
         Ok(Some(true))
     }
 
