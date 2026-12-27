@@ -52,6 +52,19 @@ impl Executor {
             "nested held view not allowed"
         );
         ensure!(self.root == ctx.cwd(), "OS-account context cwd changed");
+        if name == "read_multiple_files" {
+            return self.read_multi_with(args, |path, read_args, allow_shrink| {
+                // A batch never obtains a common broad parent capability.
+                // Resolve and retain each individual operand through its
+                // read, then discard unsafe/unverifiable results.
+                let resolved = ctx.resolve(Path::new(path), OsUserPathIntent::Target)?;
+                ctx.revalidate(&resolved)?;
+                let view = self.held_os_user_view(&resolved, path)?;
+                let result = held_read_local_typed(ctx, &resolved, &view, read_args, allow_shrink)?;
+                ctx.revalidate(&resolved)?;
+                Ok(result)
+            });
+        }
         if name == "move_file" {
             return self.held_os_user_move(ctx, args);
         }
@@ -72,33 +85,17 @@ impl Executor {
         let p = &resolved.relative;
         let result = match name {
             "read_file" => {
-                // Never invoke the unfiltered legacy directory walk.
-                if resolved.parent.metadata(p)?.is_dir() {
-                    if let Some(value) = args.get("isUrl") {
-                        ensure!(value.is_boolean(), "isUrl must be boolean");
-                    }
-                    if let Some(value) = args.get("offset") {
-                        ensure!(value.is_number(), "offset must be integer");
-                    }
-                    if let Some(value) = args.get("length") {
-                        ensure!(value.is_number(), "length must be a non-negative integer");
-                    }
-                    let ui = read_origin(args)?;
-                    let listing = held_list(ctx, &resolved, 2)?;
-                    let mut result = ok(if ui {
-                        listing
-                    } else {
-                        format!(
-                            "This is a directory, not a file. Use the list_directory tool instead of read_file for directories.\n\n{listing}"
-                        )
-                    });
-                    if ui {
-                        result["structuredContent"] = view.ui_metadata(p, true, false);
-                    }
-                    result
-                } else {
-                    view.read_local(args)?
+                let allow_shrink = known_excel_shrink_arguments(
+                    args,
+                    &["path", "isUrl", "offset", "length", "sheet", "range", "options", "origin"],
+                );
+                let (value, _, prior, example) =
+                    held_read_local_typed(ctx, &resolved, &view, args, allow_shrink)?;
+                let mut selected = select_excel_single(value, prior);
+                if let Some(example) = example {
+                    apply_sheet_examples(&mut selected, &[(0, example)], false);
                 }
+                selected
             }
             "get_file_info" => ok(file_view::info(&view.dir, p)?),
             "list_directory" => {
@@ -267,6 +264,42 @@ impl Executor {
         ctx.revalidate(&after)?;
         Ok(ok(format!("Successfully moved {from} to {to}")))
     }
+}
+
+// The regular file decoder and document/image caps are shared with the
+// legacy executor. Only directory enumeration differs: every child
+// receives its own native guard, so no recursive protected-data bypass.
+fn held_read_local_typed(
+    ctx: &OsUserPathContext,
+    resolved: &ResolvedOsUserPath,
+    view: &Executor,
+    args: &Value,
+    allow_shrink: bool,
+) -> Result<(Value, String, Option<Value>, Option<crate::excel_read::SheetExample>)> {
+    let p = &resolved.relative;
+    if !resolved.parent.metadata(p)?.is_dir() {
+        return view.read_local_typed(args, allow_shrink);
+    }
+    if let Some(value) = args.get("isUrl") {
+        ensure!(value.is_boolean(), "isUrl must be boolean");
+    }
+    if let Some(value) = args.get("offset") {
+        ensure!(value.is_number(), "offset must be integer");
+    }
+    if let Some(value) = args.get("length") {
+        ensure!(value.is_number(), "length must be a non-negative integer");
+    }
+    let ui = read_origin(args)?;
+    let listing = held_list(ctx, resolved, 2)?;
+    let mut result = ok(if ui {
+        listing
+    } else {
+        format!("This is a directory, not a file. Use the list_directory tool instead of read_file for directories.\n\n{listing}")
+    });
+    if ui {
+        result["structuredContent"] = view.ui_metadata(p, true, false);
+    }
+    Ok((result, file_view::extension(p), None, None))
 }
 
 // Same caps and ordering as legacy file_view; each child is explicitly
@@ -585,6 +618,31 @@ mod tests {
             );
         }
         println!("ACTUAL_HELD_DISJOINT_HOME_ALIAS_READ_OK");
+        let ordinary = json!({"paths":["sentinel.txt","sentinel.txt"]});
+        assert_eq!(ok_result("read_multiple_files", ordinary.clone())?, executor.invoke("read_multiple_files", &ordinary));
+        let mixed = ok_result("read_multiple_files", json!({"paths":[
+            "sentinel.txt","../secondary/sentinel.txt","~/sentinel.txt","junction/sentinel.txt",
+            "../missing.txt","../denied/sentinel.txt","../protected/secret.txt","protected-hardlink.txt","../secondary"
+        ]}))?;
+        let mixed_text = mixed["content"].as_array().context("missing batch content")?.iter()
+            .filter_map(|item| item["text"].as_str()).collect::<Vec<_>>().join("\n");
+        for expected in ["PRIMARY","SECONDARY","SYNTHETIC HOME","Error -","This is a directory"] {
+            assert!(mixed_text.contains(expected), "missing {expected}: {mixed_text}");
+        }
+        for secret in ["PRIVATE CONTROL CONTENT","DENIED SYNTHETIC SENTINEL"] {
+            assert!(!mixed_text.contains(secret), "protected/denied bytes in batch");
+        }
+        let count_cap = invoke("read_multiple_files", json!({"paths":vec!["sentinel.txt";11]}));
+        assert_eq!(count_cap["isError"], true);
+        let long = "a".repeat(120_000);
+        fs::write(cwd.join("long-batch.txt"), long)?;
+        let cap_args = json!({"paths":vec!["long-batch.txt";7]});
+        let legacy_cap = executor.invoke("read_multiple_files", &cap_args);
+        assert_eq!(legacy_cap["isError"], true, "fixture must reach aggregate cap");
+        let held_cap = invoke("read_multiple_files", cap_args);
+        assert_eq!(held_cap, legacy_cap, "exact aggregate cap error remains unchanged");
+        fs::remove_file(cwd.join("long-batch.txt"))?;
+        println!("ACTUAL_HELD_BATCH_GUARD_LIMITS_OK");
         let written = ok_result(
             "write_file",
             json!({"path":"../secondary/created.txt","content":"alpha","mode":"rewrite"}),

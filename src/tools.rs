@@ -2172,6 +2172,27 @@ impl Executor {
         Ok((result, ext, prior, example))
     }
     fn read_multi(&self, a: &Value) -> Result<Value> {
+        self.read_multi_with(a, |path, args, allow_shrink| {
+            self.scope_for(Path::new(path), Access::Read)
+                .and_then(|scope| match scope {
+                    Some(scope) => scope.read_local_typed(args, allow_shrink),
+                    None => self.read_local_typed(args, allow_shrink),
+                })
+        })
+    }
+
+    // Same batch accounting, retention/history semantics and exact prefix
+    // ordering for legacy or individually resolved OS-user operands.
+    fn read_multi_with(
+        &self,
+        a: &Value,
+        mut read_one: impl FnMut(&str, &Value, bool) -> Result<(
+            Value,
+            String,
+            Option<Value>,
+            Option<crate::excel_read::SheetExample>,
+        )>,
+    ) -> Result<Value> {
         let paths = a["paths"].as_array().context("paths must be an array")?;
         ensure!(paths.len() <= 10, "preview limit 10 files");
         let mut summary = vec![];
@@ -2187,12 +2208,7 @@ impl Executor {
         for path in paths {
             let path = path.as_str().context("path must be string")?;
             let args = json!({"path":path,"length":read_limit});
-            let result =
-                self.scope_for(Path::new(path), Access::Read)
-                    .and_then(|scope| match scope {
-                        Some(scope) => scope.read_local_typed(&args, allow_shrink),
-                        None => self.read_local_typed(&args, allow_shrink),
-                    });
+            let result = read_one(path, &args, allow_shrink);
             let (result, ext, prior, example) = match result {
                 Ok(v) => v,
                 Err(e) => {
