@@ -2,6 +2,9 @@
 //! not change the live single-root executor or expose policy editing over MCP.
 //! Protected Store persistence and per-operation capability dispatch are later
 //! integration gates; a selected path is not itself a filesystem capability.
+#[path = "local_policy_os_user.rs"]
+pub mod os_user;
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
