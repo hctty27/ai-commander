@@ -1,0 +1,80 @@
+name: Actual published v0.2.0 paired Windows native stopped upgrade
+on:
+  push:
+    branches: [test/windows-v3-upgrade-native-diag-once]
+permissions:
+  contents: read
+concurrency:
+  group: windows-v3-upgrade-native-proof
+  cancel-in-progress: true
+jobs:
+  native-windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Exact source and test-only overlay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:GITHUB_REF -cne 'refs/heads/test/windows-v3-upgrade-native-diag-once') { throw 'wrong branch' }
+          if ((git rev-parse 'HEAD^').Trim() -cne '1abf006873b7ceefd5f935f61ffc6ef21fe98b45') { throw 'wrong parent' }
+          if ((git rev-parse 'HEAD~1^{tree}').Trim() -cne '669aeb3d8f8479bac5afdd75a64e3080d7bc3092') { throw 'wrong parent tree' }
+          if ((git diff --name-only 'HEAD^' HEAD).Trim() -cne '.github/workflows/windows-v3-upgrade-native-proof.yml') { throw 'wrong overlay' }
+          if ((git rev-parse 'HEAD:src/bin/agent/install_windows.rs').Trim() -cne '5d1db5aa17f1b4551ae7546f610a559ee4c802ca') { throw 'wrong src/bin/agent/install_windows.rs' }
+          if ((git rev-parse 'HEAD:src/agent_state_windows_install.rs').Trim() -cne 'fd73609aab76e890deabc6c31230867ddec13a0e') { throw 'wrong src/agent_state_windows_install.rs' }
+          if ((git rev-parse 'HEAD:tests/windows_v3_upgrade_mock.py').Trim() -cne '3d3f59af2fe71ec8e46413f00c395c32b07d44a1') { throw 'wrong tests/windows_v3_upgrade_mock.py' }
+          if ((git rev-parse 'HEAD:tests/windows_v3_upgrade_standard_account.ps1').Trim() -cne '2ae1db23a75baf97590032529f4710b4b41dfec6') { throw 'wrong tests/windows_v3_upgrade_standard_account.ps1' }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Download and verify actual immutable published v0.2.0 old Windows artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $archive=Join-Path $env:RUNNER_TEMP 'v020-public.zip'
+          $old=Join-Path $env:RUNNER_TEMP 'v020-public-agent.exe'
+          curl.exe --fail --location --proto '=https' --proto-redir '=https' --silent --show-error --output $archive 'https://github.com/hctty27/ai-commander/releases/download/v0.2.0/ai-commander-v0.2.0-windows-x64-agent.zip'
+          if ($LASTEXITCODE -ne 0) {throw 'published zip download failed'}
+          $env:AIC_OLD_ZIP=$archive
+          $env:AIC_OLD_EXE=$old
+          @'
+          import os,hashlib,pathlib,zipfile,stat
+          p=pathlib.Path(os.environ['AIC_OLD_ZIP']); dst=pathlib.Path(os.environ['AIC_OLD_EXE'])
+          assert p.stat().st_size==4432722 and hashlib.sha256(p.read_bytes()).hexdigest()=='0e5696950d63a7b61e87ff33d0fadd7ca5353c2f93231dde89dd8f240aa84842'
+          with zipfile.ZipFile(p) as z:
+              hits=[i for i in z.infolist() if i.filename=='agent.exe']
+              assert len(hits)==1 and not hits[0].is_dir() and not stat.S_ISLNK(hits[0].external_attr>>16)
+              b=z.read(hits[0]);assert len(b)==10805760 and hashlib.sha256(b).hexdigest()=='0660218a32f72a7db08bac8310797d0cf19bb41c3b734fa6ee3d993c6389d01d'
+              with dst.open('xb') as f:f.write(b)
+          print('PASS exact actual released v0.2.0 Windows archive and agent executable')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'published archive validation failed' }
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - name: Actual standard account old published runtime and native v3 upgrade recovery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_v3_upgrade_standard_account.ps1 -Agent target/debug/agent.exe -OldAgent (Join-Path $env:RUNNER_TEMP 'v020-public-agent.exe')
+      - name: Actual existing legacy stopped upgrade regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_stopped_upgrade.ps1 -Agent target/debug/agent.exe
+      - name: Rust formatting independent
+        if: always()
+        run: cargo +1.91.1 fmt --check
