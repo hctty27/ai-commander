@@ -27,7 +27,7 @@ const zh={
   "Paste into ordinary 64-bit Windows PowerShell.": "复制到普通权限的 64 位 Windows PowerShell 运行。",
   "Installation command": "安装命令",
   "Copy command": "复制命令",
-  "The command downloads the installer over HTTPS. The installer verifies the released package checksum before installation.": "命令通过 HTTPS 下载安装脚本，脚本会在安装前验证发布包的校验值。",
+  "The command downloads and directly executes the preview installer over HTTPS. The installer verifies the package checksum before installation; the command does not independently verify the downloaded script.": "命令通过 HTTPS 下载并直接执行预览版安装脚本。脚本会在安装前验证发布包的校验值；命令本身不独立验证下载的脚本。",
   "Copy the command from the field": "复制失败，请手动复制命令",
   "Preview: read-only access to the dedicated aic-allowed directory. Keep the terminal running to stay connected. Closing it takes the device offline. Automatic startup is separate.": "预览版：仅可读取专用 aic-allowed 目录。保持终端运行才能在线，关闭终端即离线。开机自启需另外设置。",
   "2. Verify the device": "2. 验证设备",
@@ -70,7 +70,7 @@ const zh={
   "Sign in with the verified owner account.": "请使用已验证的所有者账号登录。",
   "Copy this URL when adding a remote MCP connector.": "添加远程 MCP 连接器时，复制此地址。"
 };
-const installCommands=Object.freeze({linux:"(s=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh) && sh -c \"$s\")",windows:"& { $ErrorActionPreference='Stop'; $d=Join-Path $env:TEMP ('aic-'+[guid]::NewGuid()); mkdir $d | Out-Null; $f=Join-Path $d 'i.ps1'; try { iwr 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/windows.ps1' -UseBasicParsing -OutFile $f -TimeoutSec 60; & $f } finally { Remove-Item -LiteralPath $d -Recurse -Force } }"});
+const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
 let installOS='linux';
 function selectInstallOS(os){
  installOS=os;

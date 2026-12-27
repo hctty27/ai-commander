@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run as root on a disposable Linux CI runner; tests use real release archives."""
 import hashlib
+import http.server
+import ssl
+import threading
 import json
 import os
 import pathlib
@@ -133,27 +136,69 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
     short_bin = base / "short-bin"
     short_bin.mkdir()
     short_curl = short_bin / "curl"
-    short_curl.write_text("""#!/bin/sh
-case "$*" in
-  *https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh*)
-    case "$AIC_SHORT_MODE" in
-      failure) printf '%s\\n' 'touch "$HOME/download-failure-executed"'; exit 22;;
-      exact) cat "$AIC_BOOTSTRAP_SOURCE";;
-      isolated) printf '%s\\n' 'exec sh "$AIC_BOOTSTRAP_SOURCE" --relay "$AIC_BOOTSTRAP_RELAY" --name synthetic-short-wrapper';;
-      *) exit 1;;
-    esac;;
-  *) exec /usr/bin/curl "$@";;
-esac
+    cert=base/"fixture-cert.pem"
+    key=base/"fixture-key.pem"
+    subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                    "-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1",
+                    "-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
+    cert.chmod(0o644)
+    seen=[]
+    class OuterFixture(http.server.BaseHTTPRequestHandler):
+        protocol_version="HTTP/1.1"
+        def log_message(self,*_): pass
+        def do_GET(self):
+            seen.append(self.path)
+            status=200
+            if self.path=="/exact":
+                body=script.read_bytes()
+            elif self.path=="/isolated":
+                # Supply fixture-only local relay options before the unchanged
+                # real installer body, still executed directly from pipe stdin.
+                body=b'set -- --relay "$AIC_BOOTSTRAP_RELAY" --name synthetic-short-wrapper\n'+script.read_bytes()
+            elif self.path=="/bad-inner":
+                body=b'set -- --install-only\n'+script.read_bytes()
+            else:
+                status=404
+                body=b""
+            self.send_response(status)
+            self.send_header("Content-Type","text/plain")
+            self.send_header("Content-Length",str(len(body)))
+            self.send_header("Connection","close")
+            self.end_headers()
+            if body:self.wfile.write(body)
+            self.close_connection=True
+    outer=http.server.ThreadingHTTPServer(("127.0.0.1",0),OuterFixture)
+    tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert,key)
+    outer.socket=tls.wrap_socket(outer.socket,server_side=True)
+    threading.Thread(target=outer.serve_forever,daemon=True).start()
+    fixture_origin=f"https://127.0.0.1:{outer.server_port}"
+    # Rewrite only the fixed outer URL on this disposable runner, retaining
+    # actual copied curl/pipe syntax and fixture certificate validation.
+    # Package requests are real system curl except the deliberate bad-package
+    # fixture, which writes a corrupt archive to exercise the actual inner gate.
+    short_curl.write_text("""#!/usr/bin/python3
+import os,sys
+args=sys.argv[1:]
+if args and args[-1]=='https://ai-commander.hcsi.cc/install/linux.sh':
+    args[-1]=os.environ['AIC_OUTER_FIXTURE']+'/'+os.environ['AIC_SHORT_MODE']
+    args.extend(['--cacert',os.environ['AIC_OUTER_CA']])
+elif os.environ.get('AIC_SHORT_MODE')=='bad-inner' and args and 'releases/download/' in args[-1]:
+    with open(args[args.index('-o')+1],'wb') as output: output.write(b'corrupt')
+    sys.exit(0)
+os.execv('/usr/bin/curl',['curl',*args])
 """)
     short_curl.chmod(0o755)
-    short_env={"PATH":str(short_bin)+":/usr/bin:/bin","AIC_BOOTSTRAP_SOURCE":str(script)}
-    h=home("short-failed-download")
-    rc,out=invoke(h,command=SHORT_COMMAND,extra={**short_env,"AIC_SHORT_MODE":"failure"})
-    assert rc and not (h/"download-failure-executed").exists() and not (h/".local").exists(),out
+    short_env={"PATH":str(short_bin)+":/usr/bin:/bin","AIC_BOOTSTRAP_SOURCE":str(script),
+               "AIC_OUTER_FIXTURE":fixture_origin,"AIC_OUTER_CA":str(cert)}
+    h=home("short-bad-inner")
+    rc,out=invoke(h,command=SHORT_COMMAND,answer="install",extra={**short_env,"AIC_SHORT_MODE":"bad-inner"})
+    assert rc and "checksum mismatch" in out and not (h/".local").exists() and not (h/"aic-allowed").exists(),out
+    print("PASS exact direct pipe refuses corrupt released package before installation")
     h=home("short-cancel")
     rc,out=invoke(h,command=SHORT_COMMAND,answer="cancel",extra={**short_env,"AIC_SHORT_MODE":"exact"})
     assert rc and "Cancelled" in out and not (h/".local").exists() and not (h/"aic-allowed").exists(),out
-    print("PASS exact short command rejects partial failed response and preserves ordinary-user TTY cancellation")
+    print("PASS exact direct curl pipe retains ordinary-user TTY cancellation")
 
     server_archive = base / "server.tar.gz"
     subprocess.run(["curl", "-fLSs", "--proto", "=https", "--proto-redir", "=https",
@@ -208,3 +253,5 @@ esac
         except subprocess.TimeoutExpired:
             relay.kill()
             relay.wait()
+        outer.shutdown()
+        outer.server_close()

@@ -58,12 +58,12 @@ with sync_playwright() as p:
    page.locator('#install-'+platform).click()
    assert page.locator('#install-'+platform).get_attribute('aria-pressed')=='true'
    command=page.locator('#install-command').inner_text()
-   assert 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/'+endpoint in command
+   assert 'https://ai-commander.hcsi.cc/install/'+endpoint in command
    expected_hash={'linux':'cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360','windows':'dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367'}[platform]
    assert hashlib.sha256((root/'scripts'/script).read_bytes()).hexdigest()==expected_hash
    assert expected_hash not in command
-   assert command=="(s=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh) && sh -c \"$s\")" if platform=='linux' else command=="& { $ErrorActionPreference='Stop'; $d=Join-Path $env:TEMP ('aic-'+[guid]::NewGuid()); mkdir $d | Out-Null; $f=Join-Path $d 'i.ps1'; try { iwr 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/windows.ps1' -UseBasicParsing -OutFile $f -TimeoutSec 60; & $f } finally { Remove-Item -LiteralPath $d -Recurse -Force } }"
-   assert ('通过 HTTPS 下载安装脚本' if locale=='zh-CN' else 'downloads the installer over HTTPS') in page.locator('#app').inner_text()
+   assert command=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh" if platform=='linux' else command=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
+   assert ('命令通过 HTTPS 下载并直接执行预览版安装脚本' if locale=='zh-CN' else 'downloads and directly executes the preview installer over HTTPS') in page.locator('#app').inner_text()
    assert '<test-directory>' not in command
    page.locator('#copy-install').click()
    assert page.evaluate('navigator.clipboard.readText()')==command

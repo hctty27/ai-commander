@@ -328,6 +328,11 @@ impl Relay {
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
+            .route("/install/linux.sh", get(install_linux).head(reject_install_head))
+            .route(
+                "/install/windows.ps1",
+                get(install_windows_pipe).head(reject_install_head),
+            )
             .route("/install/v0.1.0-preview.1/linux.sh", get(install_linux))
             .route(
                 "/install/v0.1.0-preview.1/windows.ps1",
@@ -837,6 +842,9 @@ async fn dashboard_js() -> Response {
         include_str!("../web/dashboard.js"),
     )
 }
+async fn reject_install_head() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
 async fn install_linux() -> Response {
     web_asset(
         "text/plain; charset=utf-8",
@@ -848,6 +856,17 @@ async fn install_windows() -> Response {
         "text/plain; charset=utf-8",
         include_str!("../scripts/install-remote-windows.ps1"),
     )
+}
+// A script block invocation preserves the installer's existing parameter
+// binding and local scope when the readable route is pasted as irm | iex.
+// The versioned raw script remains byte-for-byte unchanged.
+const WINDOWS_PIPE_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows.ps1"),
+    "\n}\n"
+);
+async fn install_windows_pipe() -> Response {
+    web_asset("text/plain; charset=utf-8", WINDOWS_PIPE_SCRIPT)
 }
 async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response {
     let value = if let Some((_, login)) = &s.admin_session {
@@ -2210,18 +2229,40 @@ mod installer_routes_tests {
             axum::serve(listener, relay.router()).await.unwrap();
         });
         let origin = format!("http://{addr}");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         let js = include_str!("../web/dashboard.js");
-        for (path, expected, published_hash) in [
+        for (path, expected, published_hash, short, wrapped) in [
             (
                 "/install/v0.1.0-preview.1/linux.sh",
                 include_bytes!("../scripts/install-remote-linux.sh").as_slice(),
                 "cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360",
+                false,
+                false,
             ),
             (
                 "/install/v0.1.0-preview.1/windows.ps1",
                 include_bytes!("../scripts/install-remote-windows.ps1").as_slice(),
                 "dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367",
+                false,
+                false,
+            ),
+            (
+                "/install/linux.sh",
+                include_bytes!("../scripts/install-remote-linux.sh").as_slice(),
+                "cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360",
+                true,
+                false,
+            ),
+            (
+                "/install/windows.ps1",
+                WINDOWS_PIPE_SCRIPT.as_bytes(),
+                "dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367",
+                true,
+                true,
             ),
         ] {
             let url = format!("{origin}{path}");
@@ -2239,14 +2280,38 @@ mod installer_routes_tests {
                     .contains_key("access-control-allow-origin")
             );
             assert!(!response.headers().contains_key("set-cookie"));
+            assert!(!response.headers().contains_key("location"));
             let bytes = response.bytes().await.unwrap();
             assert_eq!(bytes.as_ref(), expected);
-            let hash = format!("{:x}", Sha256::digest(expected));
+            let script = if wrapped {
+                bytes
+                    .strip_prefix(b"& {\n")
+                    .and_then(|body| body.strip_suffix(b"\n}\n"))
+                    .unwrap()
+            } else {
+                bytes.as_ref()
+            };
+            let hash = format!("{:x}", Sha256::digest(script));
             // Exact static bytes remain independently checked, while the
             // approved shortened browser command no longer includes this hash.
             assert_eq!(hash, published_hash);
+            if wrapped {
+                assert_eq!(
+                    script,
+                    include_bytes!("../scripts/install-remote-windows.ps1").as_slice()
+                );
+            }
             assert!(!js.contains(&hash));
-            assert!(js.contains(&format!("https://ai-commander.hcsi.cc{path}")));
+            assert_eq!(
+                js.contains(&format!("https://ai-commander.hcsi.cc{path}")),
+                short
+            );
+            if short {
+                assert_eq!(
+                    client.head(&url).send().await.unwrap().status(),
+                    StatusCode::METHOD_NOT_ALLOWED
+                );
+            }
             assert_eq!(
                 client.post(&url).send().await.unwrap().status(),
                 StatusCode::METHOD_NOT_ALLOWED
@@ -2292,6 +2357,23 @@ mod installer_routes_tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+        for path in [
+            "/install/unknown",
+            "/install/linux.sh/extra",
+            "/install/windows.ps1/extra",
+            "/i/l",
+            "/i/w",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{origin}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
         task.abort();
     }
 }
