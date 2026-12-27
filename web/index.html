@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>AI Commander</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/commander-icon.svg">
+  <script src="/assets/theme-init.js"></script>
   <link rel="stylesheet" href="/assets/dashboard.css">
   <script defer src="/assets/dashboard.js"></script>
 </head>
@@ -19,6 +21,7 @@
         <span>AI Commander</span>
       </div>
       <div class="actions">
+        <div id="theme-root"></div>
         <div id="language-root"></div>
         <button id="signout" class="quiet" hidden>
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m-1-8h12m-5-5 5 5-5 5"/></svg>
@@ -28,14 +31,17 @@
     </div>
   </header>
   <main>
-    <section id="signin" class="signin">
+    <section id="session-loading" class="session-loader" role="status" aria-live="polite">
+      <span class="loading-ring" aria-hidden="true"></span>
+      <span data-i18n="Checking sign-in status…">Checking sign-in status…</span>
+    </section>
+    <section id="signin" class="signin" hidden>
       <div class="sky" aria-hidden="true">
         <svg viewBox="0 0 800 960" preserveAspectRatio="xMidYMid slice"><use href="#observatory"/></svg>
       </div>
       <div class="auth-body">
         <h1 data-i18n="Sign in">Sign in</h1>
         <p class="lead" data-i18n="Connect your computers and use them with AI assistants.">Connect your computers and use them with AI assistants.</p>
-        <div id="session-loading" role="status" data-i18n="Checking sign-in status…">Checking sign-in status…</div>
         <div id="local-auth" hidden>
           <form id="signin-form">
             <label for="credential" data-i18n="Local test owner credential">Local test owner credential</label>
@@ -116,10 +122,6 @@
     <a href="https://github.com/hctty27/ai-commander/blob/main/docs/help/pair-device.md" target="_blank" rel="noreferrer">
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4.5 2.6Q12 12.4 12 14m0 3h.01"/></svg>
       <span data-i18n="Help">Help</span>
-    </a>
-    <a href="https://github.com/hctty27/ai-commander/blob/main/docs/upstream-parity.md" target="_blank" rel="noreferrer">
-      <span data-i18n="Compatibility status">Compatibility status</span>
-      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
     </a>
   </footer>
   <div id="scene" aria-hidden="true"></div>

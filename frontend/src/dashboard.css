@@ -21,8 +21,29 @@
   --pad: clamp(20px, 2.3vw, 30px);
   font: 15px/1.55 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #11141d;
+  --paper: #1b1e2c;
+  --soft: #222637;
+  --rule: #313547;
+  --line: #44495e;
+  --ink: #f1f1fd;
+  --muted: #b1b6cd;
+  --accent: #b6aaff;
+  --tint: #322e56;
+  --primary: #644ce0;
+  --hover: #7058ec;
+  --mark: #20194a;
+  --green: #7be5b7;
+  --green-bg: #143c34;
+  --danger: #ff9ba9;
+  --danger-bg: #482838;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme]) {
+    color-scheme: dark;
     --bg: #11141d;
     --paper: #1b1e2c;
     --soft: #222637;
@@ -43,6 +64,10 @@
 }
 * { box-sizing: border-box; min-width: 0; }
 #scene { position: absolute; width: 0; height: 0; }
+.session-loader { min-height: 52vh; display: grid; justify-items: center; align-content: center; gap: 14px; color: var(--muted); font-size: 14px; }
+.loading-ring { width: 28px; height: 28px; border: 3px solid var(--rule); border-top-color: var(--accent); border-radius: 50%; animation: .8s linear infinite spin; }
+#theme-root, #language-root { flex: none; }
+.theme-trigger { width: 40px; padding-inline: 8px; }
 [hidden] { display: none !important; }
 html { scroll-padding-block: 20px max(72px, env(safe-area-inset-bottom)); }
 body {
@@ -190,8 +215,13 @@ footer .icon { width: 15px; height: 15px; }
   .brand { font-size: 17px; gap: 7px; }
   .brand svg { width: 31px; height: 31px; }
   .brand span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .header-inner { flex-wrap: wrap; }
+  .brand { flex: 1 1 108px; }
+  .actions { gap: 4px; flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; max-width: 100%; }
   .actions button { padding-inline: 6px; }
-  #signout { margin-right: -5px; }
+  .theme-trigger { width: 44px; }
+  #signout::before { display: none; }
+  #signout { margin-right: 0; }
   #signout span { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
   #app { padding-top: 24px; }
   .setup { margin-top: 16px; gap: 16px; }

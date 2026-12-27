@@ -5,6 +5,8 @@ root=Path(__file__).resolve().parent.parent
 html=(root/'web/index.html').read_text(encoding='utf-8')
 css=(root/'web/dashboard.css').read_text(encoding='utf-8')
 js=(root/'web/dashboard.js').read_text(encoding='utf-8')
+theme_init=(root/'web/theme-init.js').read_text(encoding='utf-8')
+icon=(root/'assets/ai-commander.svg').read_text(encoding='utf-8')
 calls=[]
 devices=[{"device_name":"Studio laptop","id":"fixture-1","status":"online"},{"device_name":"Development server","id":"fixture-2","status":"offline"}]
 def handle(route):
@@ -13,6 +15,8 @@ def handle(route):
  calls.append((path, req.method, body, req.headers, req.post_data))
  if path=='/': route.fulfill(content_type='text/html',body=html,headers={'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'"});return
  if path=='/assets/dashboard.js': route.fulfill(content_type='text/javascript',body=js);return
+ if path=='/assets/theme-init.js': route.fulfill(content_type='text/javascript',body=theme_init);return
+ if path=='/assets/commander-icon.svg': route.fulfill(content_type='image/svg+xml',body=icon);return
  if path=='/assets/dashboard.css': route.fulfill(content_type='text/css',body=css);return
  if path=='/admin/session': data=state.copy()
  elif path=='/devices': data=devices
@@ -22,7 +26,9 @@ def handle(route):
  elif path=='/device/approve': data={'ok':True}
  elif path=='/device/disconnect': devices[0]['status']='offline';data={'isError':False}
  elif path=='/device/revoke': devices.pop(1);data={'ok':True}
- elif path=='/signin/logout': state['authenticated']=False;data={'ok':True}
+ elif path=='/signin/logout':
+  if state.get('logout_fail'):route.fulfill(status=503,content_type='application/json',body='{"error":"fixture"}');return
+  state['authenticated']=False;data={'ok':True}
  else: route.fulfill(status=404,body='');return
  route.fulfill(content_type='application/json',body=json.dumps(data))
 with sync_playwright() as p:
@@ -79,7 +85,7 @@ with sync_playwright() as p:
    assert hashlib.sha256((root/'scripts'/script).read_bytes()).hexdigest()==expected_hash
    assert expected_hash not in command
    assert command=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh" if platform=='linux' else command=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
-   assert ('命令通过 HTTPS 下载并直接执行安装脚本' if locale=='zh-CN' else 'downloads and directly executes the installer over HTTPS') in page.locator('#app').inner_text()
+   assert ('HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。' if locale=='zh-CN' else 'HTTPS runs the installer directly; the package checksum is verified, not the script.') in page.locator('#app').inner_text()
    assert '<test-directory>' not in command
    page.locator('#copy-install').click()
    assert page.evaluate('navigator.clipboard.readText()')==command
@@ -106,11 +112,26 @@ with sync_playwright() as p:
  page.screenshot(path='aic-dashboard-zh-mobile.png',full_page=True)
  page.set_viewport_size({'width':320,'height':700})
  assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
- page.on('dialog', lambda dialog: dialog.accept())
- page.get_by_role('button',name='断开连接').click();page.get_by_text('已请求断开连接',exact=True).wait_for()
- page.get_by_role('button',name='撤销授权').nth(1).click();page.get_by_text('已撤销设备授权',exact=True).wait_for()
+ native_dialogs=[]
+ page.on('dialog', lambda dialog:(native_dialogs.append(dialog.message),dialog.dismiss()))
+ page.get_by_role('button',name='断开连接').click()
+ expect(page.get_by_role('alertdialog',name='断开设备连接')).to_be_visible()
+ page.locator('#device-action-confirm').click();page.get_by_text('已请求断开连接',exact=True).wait_for()
+ expect(page.get_by_role('alertdialog')).to_be_hidden()
+ page.get_by_role('button',name='撤销授权').nth(1).click()
+ expect(page.get_by_role('alertdialog',name='撤销设备授权')).to_be_visible()
+ page.locator('#device-action-confirm').click();page.get_by_text('已撤销设备授权',exact=True).wait_for()
+ expect(page.get_by_role('alertdialog')).to_be_hidden()
+ assert not native_dialogs,native_dialogs
  page.locator('#reload').click()
- page.locator('#signout').click();page.locator('#signin').wait_for(state='visible');assert page.get_by_text('已退出登录',exact=True).is_visible()
+ state['logout_fail']=True
+ page.locator('#signout').click()
+ expect(page.locator('#message')).to_have_text('退出登录失败')
+ expect(page.locator('#app')).to_be_visible()
+ assert state['authenticated']
+ state.pop('logout_fail')
+ page.locator('#signout').click();page.locator('#signin').wait_for(state='visible')
+ assert page.locator('#app').is_hidden() and page.locator('#message').text_content()==''
  for path,method,body,headers,post in calls:
   if path in ['/device/verify','/device/approve','/device/disconnect','/device/revoke']:
    assert method=='POST' and headers.get('x-aic-csrf')=='fixture-csrf' and 'authorization' not in headers,(path,headers)
@@ -118,7 +139,7 @@ with sync_playwright() as p:
  assert [x[2] for x in calls if x[0]=='/device/approve']==[{'user_code':'ABC-123'}]
  assert [x[2] for x in calls if x[0]=='/device/disconnect']==[{'device_id':'fixture-1'}]
  assert [x[2] for x in calls if x[0]=='/device/revoke']==[{'device_id':'fixture-2'}]
- assert [x[4] for x in calls if x[0]=='/signin/logout']==['csrf=fixture-csrf&consent_id=']
+ assert [x[4] for x in calls if x[0]=='/signin/logout']==['csrf=fixture-csrf&consent_id=']*2
  # Same route fixture exercises the local credential flow separately.
  state.clear();state['mode']='local'
  page.set_viewport_size({'width':1280,'height':900})

@@ -82,6 +82,14 @@ fn create_os_user_receipt(cwd: &Path, relay: &str) -> Result<OsUserReceiptV3> {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn create_linux_root_receipt(cwd: &Path, relay: &str) -> Result<OsUserReceiptV3> {
+    OsUserReceiptV3::from_confirmed_linux_root_install(
+        cwd,
+        &Url::parse(relay)?.origin().ascii_serialization(),
+    )
+}
+
 fn validate_dormant_os_user_receipt(
     version: u32,
     receipt: &OsUserReceiptV3,
@@ -89,9 +97,17 @@ fn validate_dormant_os_user_receipt(
     relay: &str,
     legacy: LegacyScope,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let subject = if receipt.is_linux_root() {
+        OsUserSubject::linux_root_current()?
+    } else {
+        actual_os_user_subject()?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let subject = actual_os_user_subject()?;
     receipt.validate_launch(
         version,
-        &actual_os_user_subject()?,
+        &subject,
         cwd,
         &Url::parse(relay)?.origin().ascii_serialization(),
         legacy,
@@ -100,7 +116,7 @@ fn validate_dormant_os_user_receipt(
 
 fn require_restricted_launch(version: u32, receipt: Option<&OsUserReceiptV3>) -> Result<()> {
     ensure!(
-        version != 3 && receipt.is_none(),
+        !matches!(version, 3 | 4) && receipt.is_none(),
         "OS-user launch is dormant: verified trusted relay grant is required"
     );
     Ok(())
@@ -257,6 +273,8 @@ struct LocalOptions {
     additional_roots: Vec<(PathBuf, bool)>,
     os_user_access: bool,
     confirm_os_user_access: bool,
+    linux_root_access: bool,
+    confirm_linux_root_access: bool,
 }
 impl LocalOptions {
     fn parse(args: &[String]) -> Result<Self> {
@@ -265,12 +283,16 @@ impl LocalOptions {
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "--access-mode" => {
-                    ensure!(!options.os_user_access, "duplicate --access-mode");
                     ensure!(
-                        args.next().map(String::as_str) == Some("os-user"),
-                        "--access-mode requires exactly os-user"
+                        !options.os_user_access && !options.linux_root_access,
+                        "duplicate --access-mode"
                     );
-                    options.os_user_access = true;
+                    match args.next().map(String::as_str) {
+                        Some("os-user") => options.os_user_access = true,
+                        #[cfg(target_os = "linux")]
+                        Some("linux-root") => options.linux_root_access = true,
+                        _ => anyhow::bail!("unsupported exact --access-mode"),
+                    }
                 }
                 "--confirm-os-user-access" => {
                     ensure!(
@@ -278,6 +300,14 @@ impl LocalOptions {
                         "duplicate --confirm-os-user-access"
                     );
                     options.confirm_os_user_access = true;
+                }
+                #[cfg(target_os = "linux")]
+                "--confirm-linux-root-access" => {
+                    ensure!(
+                        !options.confirm_linux_root_access,
+                        "duplicate --confirm-linux-root-access"
+                    );
+                    options.confirm_linux_root_access = true;
                 }
                 "--allow-write" => {
                     ensure!(!options.allow_write, "duplicate --allow-write");
@@ -348,7 +378,11 @@ impl LocalOptions {
             options.os_user_access == options.confirm_os_user_access,
             "--access-mode os-user and --confirm-os-user-access must be supplied together"
         );
-        if options.os_user_access {
+        ensure!(
+            options.linux_root_access == options.confirm_linux_root_access,
+            "--access-mode linux-root and --confirm-linux-root-access must be supplied together"
+        );
+        if options.os_user_access || options.linux_root_access {
             ensure!(
                 !options.allow_write
                     && options.commands.is_empty()
@@ -365,7 +399,7 @@ impl LocalOptions {
     // are independently integrated. All existing launches remain restricted.
     fn require_restricted(&self) -> Result<()> {
         ensure!(
-            !self.os_user_access,
+            !self.os_user_access && !self.linux_root_access,
             "OS-user access is not enabled: verified local receipt and trusted relay grant are required"
         );
         Ok(())
@@ -458,6 +492,8 @@ fn main() -> Result<()> {
         Some("upgrade") => install::upgrade(&args[2..]),
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
+        #[cfg(windows)]
+        Some("upgrade-tray") => install_windows::upgrade_tray(&args[2..]),
         Some("remote") => {
             if let Some(operation) = match args.get(2).map(String::as_str) {
                 Some("--pair-os-user") => Some(OsUserOperation::Pair),
@@ -626,8 +662,8 @@ async fn perform_os_user_pair(
     receipt: &OsUserReceiptV3,
 ) -> Result<OsUserPairRecord> {
     use ai_commander::wire::{
-        AccessMode, FullPairPollRequest, FullPairPollResponse, FullPairStartRequest,
-        FullPairStartResponse, PairPendingError,
+        FullPairPollRequest, FullPairPollResponse, FullPairStartRequest, FullPairStartResponse,
+        PairPendingError,
     };
     use reqwest::StatusCode;
     use tokio::time::{Instant, timeout_at};
@@ -662,7 +698,7 @@ async fn perform_os_user_pair(
     .build()?;
     let verifier = secret();
     let code_challenge = challenge(&verifier);
-    let mode = AccessMode::FullCurrentAccountV1;
+    let mode = receipt.wire_access_mode();
     let response = http
         .post(base.join("/device/start")?)
         .json(&FullPairStartRequest {
@@ -681,7 +717,10 @@ async fn perform_os_user_pair(
         .map_err(|_| {
         anyhow::anyhow!("relay did not return the exact full-account start response")
     })?;
-    ensure!(start.valid(), "invalid full-account pairing start response");
+    ensure!(
+        start.valid_for(mode),
+        "invalid full-account pairing start response"
+    );
     println!("Pairing code: {}", start.user_code);
     println!(
         "Approve the requested full-account mode and trusted client in the relay owner session. This device remains inactive."
@@ -1617,6 +1656,45 @@ mod local_options_tests {
         assert_eq!(launch_version(&[]), 1);
         assert!(validate_launch_version(3, &[]).is_err());
     }
+    #[test]
+    fn linux_root_consent_is_distinct_and_install_only() {
+        let args = ["--access-mode", "linux-root", "--confirm-linux-root-access"].map(String::from);
+        #[cfg(target_os = "linux")]
+        {
+            let options = LocalOptions::parse(&args).unwrap();
+            assert!(options.linux_root_access && !options.os_user_access);
+            assert!(options.require_restricted().is_err());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(LocalOptions::parse(&args).is_err());
+        for values in [
+            vec!["--access-mode", "linux-root"],
+            vec!["--confirm-linux-root-access"],
+            vec!["--access-mode", "linux-root", "--confirm-os-user-access"],
+            vec!["--access-mode", "os-user", "--confirm-linux-root-access"],
+            vec![
+                "--access-mode",
+                "linux-root",
+                "--confirm-linux-root-access",
+                "--allow-write",
+            ],
+            vec![
+                "--access-mode",
+                "linux-root",
+                "--confirm-linux-root-access",
+                "--access-mode",
+                "os-user",
+            ],
+        ] {
+            assert!(
+                LocalOptions::parse(&values.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+        assert!(require_restricted_launch(4, None).is_err());
+        assert!(require_restricted_launch(3, None).is_err());
+    }
+
     #[test]
     fn rejects_duplicate_and_missing_or_unknown_options() {
         for args in [

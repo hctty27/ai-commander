@@ -397,6 +397,8 @@ impl Relay {
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
+            .route("/assets/commander-icon.svg", get(dashboard_icon))
+            .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route(
                 "/install/linux.sh",
                 get(install_linux_current).head(reject_install_head),
@@ -1232,6 +1234,15 @@ async fn dashboard_css(headers: HeaderMap) -> Response {
 async fn dashboard_js(headers: HeaderMap) -> Response {
     dashboard_assets::JS.respond(&headers)
 }
+async fn dashboard_icon() -> Response {
+    web_asset("image/svg+xml", include_str!("../assets/ai-commander.svg"))
+}
+async fn dashboard_theme_init() -> Response {
+    web_asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../web/theme-init.js"),
+    )
+}
 async fn reject_install_head() -> StatusCode {
     StatusCode::METHOD_NOT_ALLOWED
 }
@@ -1503,10 +1514,18 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
         else {
             return status(StatusCode::BAD_REQUEST, "select an authorized OAuth client");
         };
-        if !p.extra.is_empty() {
+        let scope_confirmed = match mode {
+            crate::wire::AccessMode::FullCurrentAccountV1 => p.extra.is_empty(),
+            crate::wire::AccessMode::FullLinuxRootV1 => {
+                p.extra.len() == 1
+                    && p.extra.get("requested_access").and_then(Value::as_str)
+                        == Some(mode.as_str())
+            }
+        };
+        if !scope_confirmed {
             return status(
                 StatusCode::BAD_REQUEST,
-                "invalid full pairing approval fields",
+                "invalid or unconfirmed full pairing approval scope",
             );
         }
         let Some(issuer) = &s.pairing_issuer else {
@@ -1648,10 +1667,11 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
                     "persistent authorization storage unavailable",
                 );
             }
-            let binding = match crate::device_binding::DeviceBinding::new(
+            let binding = match crate::device_binding::DeviceBinding::new_mode(
                 client.client_id.clone(),
                 Uuid::new_v4(),
                 1,
+                mode,
             ) {
                 Ok(binding) => binding,
                 Err(_) => {
@@ -2291,7 +2311,7 @@ async fn full_runtime_handshake(
     };
     if *device_id != id
         || access_grant != &grant
-        || *execution_contract != FullRuntimeContract::OsUserNativeV1
+        || *execution_contract != FullRuntimeContract::for_access_mode(grant.mode())
     {
         send_agent_close(&mut socket, 1008, "full runtime grant mismatch").await;
         return;
@@ -3693,6 +3713,80 @@ mod read_advisory_tests {
 mod installer_routes_tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn dashboard_brand_and_early_theme_are_exact_public_assets() {
+        let relay = Relay::new(&secret()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, relay.router()).await.unwrap();
+        });
+        let origin = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let html = client
+            .get(&origin)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("href=\"/assets/commander-icon.svg\""));
+        assert!(
+            html.find("src=\"/assets/theme-init.js\"").unwrap()
+                < html.find("href=\"/assets/dashboard.css\"").unwrap()
+        );
+        assert!(html.contains("id=\"signin\" class=\"signin\" hidden"));
+        for (path, mime, expected) in [
+            (
+                "/assets/commander-icon.svg",
+                "image/svg+xml",
+                include_bytes!("../assets/ai-commander.svg").as_slice(),
+            ),
+            (
+                "/assets/theme-init.js",
+                "text/javascript; charset=utf-8",
+                include_bytes!("../web/theme-init.js").as_slice(),
+            ),
+        ] {
+            let url = format!("{origin}{path}");
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], mime);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(response.headers()["content-security-policy"], CSP);
+            assert!(!response.headers().contains_key("set-cookie"));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
+            assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+            assert_eq!(
+                client.post(&url).send().await.unwrap().status(),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+        }
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(include_bytes!("../assets/ai-commander.svg"))
+            ),
+            "c89325bfa28d6c0883e28db19893e59fcfc0d28180cc9523946d5f70abe80371"
+        );
+        assert_eq!(
+            client
+                .get(format!("{origin}/devices"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        task.abort();
+    }
 
     #[tokio::test]
     async fn versioned_bootstraps_are_exact_public_bytes_without_opening_owner_routes() {

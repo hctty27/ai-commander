@@ -21,7 +21,7 @@ const visibleClients=computed(()=>full.value?(locked.value?full.value.eligible_c
 const canApprove=computed(()=>Boolean(verified.value&&!pending.value&&(!full.value||(selectedClientId.value!==null&&visibleClients.value.some(c=>c.client_id===selectedClientId.value)))))
 watch(()=>props.resetNonce,()=>{generation++;code.value='';verified.value=null;selectedClientId.value=null;pending.value=false})
 const text=(key:string)=>{void props.locale;return props.translate(key)}
-const hint=computed(()=>text(os.value==='linux'?'v0.2.0 · Paste into a Linux terminal.':'v0.2.1 · Run in non-elevated x64 PowerShell. Admin-group accounts start at sign-in; standard local accounts use a boot task.'))
+const hint=computed(()=>text(os.value==='linux'?'v0.2.0 · Run in a non-root Linux terminal.':'v0.2.1 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.'))
 async function verify() {
   const revision=++generation
   pending.value=true
@@ -55,7 +55,6 @@ async function approve(){
 <template>
   <div class="step-block">
     <h3 class="pair-step"><span>1</span>{{ text('Install the client') }}</h3>
-    <p>{{ text('Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.') }}</p>
     <div class="terminal">
       <div class="terminal-bar">
         <div class="install-tabs" role="group" :aria-label="text('Operating system')">
@@ -79,12 +78,12 @@ async function approve(){
       </div>
     </div>
     <p id="install-hint">{{ hint }}</p>
-    <p class="subtle">{{ text('The command downloads and directly executes the installer over HTTPS. The installer verifies the package checksum before installation; the command does not separately verify the downloaded script.') }}</p>
-    <p class="notice">{{ text('Confirm access for your current OS account on the device, then select the MCP client during pairing. Action approvals remain separate. Background startup requires local system authorization.') }}</p>
+    <p class="subtle">{{ text('HTTPS runs the installer directly; the package checksum is verified, not the script.') }}</p>
+    <p class="notice">{{ text('Confirm OS account access locally, then select the MCP client. Action approvals stay separate; background startup needs local authorization.') }}</p>
   </div>
   <div class="step-block verify-block">
     <h3 class="pair-step"><span>2</span>{{ text('Verify the device') }}</h3>
-    <p>{{ text('Enter the code displayed on your computer and confirm the device.') }}</p>
+    <p>{{ text('Enter the code shown on your device.') }}</p>
     <form id="pair-form" @submit.prevent="verify">
       <div class="inline">
         <input id="pair-code" ref="codeInput" v-model="code" @input="verified && cancel()" :disabled="pending" :aria-label="text('Verification code')" autocomplete="off" autocapitalize="characters" spellcheck="false" required :placeholder="text('Device code')">
