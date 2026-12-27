@@ -1,0 +1,55 @@
+name: Integrated actual native signed-owner pairing and dormant TLS WSS proof
+on:
+  push:
+    branches: [test/full-grant-integrated-native-proof-once]
+permissions:
+  contents: read
+concurrency:
+  group: full-grant-integrated-native-proof
+  cancel-in-progress: true
+jobs:
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact integrated source + test-only prerequisite
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/full-grant-integrated-native-proof-once
+          test "$(git rev-parse HEAD^)" = be344c44df020c58a7c332e4168e393860fd42df
+          test "$(git rev-parse HEAD~1^{tree})" = 9170b07bfbac3cbe38180202bddcc3e8a41648f7
+          test "$(git rev-parse HEAD:src/wire.rs)" = 0cc27dd7489ac3f08cc65f7a6a073c426f38cf18
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/full-grant-integrated-native-proof.yml"
+          test "$(git rev-parse HEAD~2)" = d2d802a90fabb0756a7694db7e0ea831495216c6
+          test "$(git diff --name-only HEAD~2 HEAD^)" = tests/oidc_login.py
+          test "$(git rev-parse HEAD:tests/oidc_login.py)" = f3e7a06bb67897c4df41c830bfc6e45fad035f0f
+          test "$(git rev-parse HEAD:src/bin/agent.rs)" = d99ff2be08c0596788c018c382b31ac3a14d892c
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-
+      - run: cargo +1.91.1 build --locked --bin server --bin auth_server --bin agent
+      - name: Actual nonroot signed-owner native pair and dormant TLS WSS integrated proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          sha256sum target/debug/agent target/debug/server target/debug/auth_server
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- python3 -u "$2"' bash "$(id -un)" "$PWD/tests/oidc_login.py"
+      - name: Check Rust formatting independently
+        if: always()
+        run: cargo +1.91.1 fmt --check
