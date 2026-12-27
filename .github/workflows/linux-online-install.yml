@@ -11,6 +11,7 @@ on:
       - 'tests/online_install_linux_systemd.py'
       - 'src/relay.rs'
       - 'web/dashboard.js'
+      - 'frontend/src/dashboard-core.js'
       - '.github/workflows/linux-online-install.yml'
   pull_request:
     branches: [main]
@@ -23,6 +24,7 @@ on:
       - 'tests/online_install_linux_systemd.py'
       - 'src/relay.rs'
       - 'web/dashboard.js'
+      - 'frontend/src/dashboard-core.js'
       - '.github/workflows/linux-online-install.yml'
   workflow_dispatch:
     inputs:
@@ -34,8 +36,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: linux-online-install-${{ github.ref }}
-  cancel-in-progress: true
+  group: linux-online-install-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'branch' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 jobs:
   synthetic-installer:
     if: github.event_name != 'workflow_dispatch' || !inputs.real_systemd

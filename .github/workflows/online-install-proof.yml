@@ -2,15 +2,15 @@ name: Windows one-click online installer regression
 on:
   push:
     branches: [main]
-    paths: ['web/dashboard.js', 'scripts/install-remote-windows.ps1', 'scripts/install-remote-windows-current.ps1', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
+    paths: ['web/dashboard.js', 'frontend/src/dashboard-core.js', 'scripts/install-remote-windows.ps1', 'scripts/install-remote-windows-current.ps1', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
   pull_request:
-    paths: ['web/dashboard.js', 'scripts/install-remote-windows.ps1', 'scripts/install-remote-windows-current.ps1', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
+    paths: ['web/dashboard.js', 'frontend/src/dashboard-core.js', 'scripts/install-remote-windows.ps1', 'scripts/install-remote-windows-current.ps1', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'branch' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 jobs:
   windows:
     runs-on: windows-2022
