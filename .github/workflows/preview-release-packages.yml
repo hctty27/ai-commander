@@ -1,0 +1,274 @@
+name: AI Commander preview.1 packaging (draft only)
+on:
+  push:
+    branches: [test/preview-release-v0.1.0-preview.1-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: preview-release-v0.1.0-preview.1
+  cancel-in-progress: false
+env:
+  SOURCE: 8cb9acc6be7aabbec2d2e071ab0af112ac02741c
+  RUN_ID: "52029701320"
+  TAG: v0.1.0-preview.1
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source, four successful jobs and same-run artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/preview-release-v0.1.0-preview.1-once
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = fea4fe46c5cb968af1b967ef9758820775874587
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/preview-release-packages.yml docs/preview-release-notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > run.json
+          jq -e --arg sha "$SOURCE" '.head_sha==$sha and .status=="completed" and .conclusion=="success" and .name=="AI Commander preview CI" and .head_branch=="integration/next-oss-stage56"' run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" > jobs.json
+          jq -e '[.jobs[] | select(.name=="isolated-smoke" or .name=="static-linux" or .name=="legacy-centos7" or .name=="native-windows-foreground")] | length==4 and all(.[]; .status=="completed" and .conclusion=="success") and ([.[].name]|unique|length)==4' jobs.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" > artifacts.json
+          jq -e --arg sha "$SOURCE" --argjson run "$RUN_ID" '[.artifacts[]|select(.id==17944166008 or .id==17944136289)] | length==2 and all(.[]; .expired==false and .workflow_run.head_sha==$sha and .workflow_run.id==$run) and any(.[]; .id==17944166008 and .name=="agent-linux-x86_64-musl-preview" and .digest=="sha256:d29c8c13de82333a83801c99390f4eb6295bbcfcc8db817ce9cf098b243922a7") and any(.[]; .id==17944136289 and .name=="server-linux-x86_64-musl-preview" and .digest=="sha256:b3c7181ddb69de1c98882f38d94da0836d03d22e2af7fccbfa5bf157de7f885c")' artifacts.json
+  linux:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Package exact validated agent and server
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp docs/preview-release-notes.md "$RUNNER_TEMP/notes.md"
+          git checkout --detach "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          grep -Fx 'version = "0.1.0"' Cargo.toml
+          bash -n scripts/install-linux.sh
+          mkdir -p agent-pkg server-pkg deliver
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17944166008/zip" > "$RUNNER_TEMP/agent.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17944136289/zip" > "$RUNNER_TEMP/server.zip"
+          echo "d29c8c13de82333a83801c99390f4eb6295bbcfcc8db817ce9cf098b243922a7  $RUNNER_TEMP/agent.zip" | sha256sum -c -
+          echo "b3c7181ddb69de1c98882f38d94da0836d03d22e2af7fccbfa5bf157de7f885c  $RUNNER_TEMP/server.zip" | sha256sum -c -
+          python3 - <<'PY'
+          import os, pathlib, zipfile
+          for name, manifest in (("agent","SHA256SUMS"),("server","SERVER-SHA256SUMS")):
+              with zipfile.ZipFile(pathlib.Path(os.environ["RUNNER_TEMP"])/(name+".zip")) as z:
+                  assert len(z.namelist())==2 and set(z.namelist())=={name,manifest}
+                  for member in (name,manifest):
+                      pathlib.Path(name+"-pkg",member).write_bytes(z.read(member))
+          PY
+          for bin in agent server; do
+            cd "$bin-pkg"
+            manifest=SHA256SUMS
+            if test "$bin" = server; then manifest=SERVER-SHA256SUMS; fi
+            test "$(wc -l < "$manifest")" = 1
+            grep -Eq "^[0-9a-f]{64}  $bin$" "$manifest"
+            sha256sum -c "$manifest"
+            readelf -h "$bin" | grep 'Advanced Micro Devices X86-64'
+            readelf -l "$bin" > "$RUNNER_TEMP/$bin-readelf.txt"
+            ! grep -q INTERP "$RUNNER_TEMP/$bin-readelf.txt"
+            rm "$manifest"
+            cp ../LICENSE LICENSE
+            cp "$RUNNER_TEMP/notes.md" PREVIEW-NOTES.md
+            printf 'version=%s\nsource_commit=%s\nvalidated_ci_run=%s\nplatform=linux-x86_64-musl\ncomponent=%s\nwindows_unattended_reboot_verified=false\n' "$TAG" "$SOURCE" "$RUN_ID" "$bin" > BUILD-INFO.txt
+            chmod 0755 "$bin"
+            if test "$bin" = agent; then
+              cp ../scripts/install-linux.sh install-linux.sh
+              cp ../docs/device-install.md device-install.md
+              chmod 0755 install-linux.sh
+              sha256sum agent install-linux.sh device-install.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt > SHA256SUMS
+              tar -czf "../deliver/ai-commander-$TAG-linux-x86_64-agent.tar.gz" agent install-linux.sh device-install.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt SHA256SUMS
+            else
+              cp ../README.md README.md
+              cp ../docs/oauth-design.md oauth-design.md
+              sha256sum server README.md oauth-design.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt > SHA256SUMS
+              tar -czf "../deliver/ai-commander-$TAG-linux-x86_64-server.tar.gz" server README.md oauth-design.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt SHA256SUMS
+            fi
+            sha256sum -c SHA256SUMS
+            cd ..
+          done
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-linux-packages
+          path: deliver/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+  windows:
+    needs: gate
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build exact Windows x64 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp docs/preview-release-notes.md "$RUNNER_TEMP/notes.md"
+          git checkout --detach "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          grep -Fx 'version = "0.1.0"' Cargo.toml
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent
+          git diff --exit-code
+          file target/release/agent.exe | grep -E 'PE32\+.*(x86-64|x86_64)'
+          sha256sum target/release/agent.exe > "$RUNNER_TEMP/agent-release.sha256"
+      - name: Actual release executable ordinary account, stopped installer and installed lifecycle
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_foreground_standard_account.ps1 -Agent target/release/agent.exe -SharedFormulaFixture tests/excel_shared_formula_fixture.json
+          if (-not $?) { throw 'foreground proof failed' }
+          & tests/windows_stopped_installer.ps1 -Agent target/release/agent.exe
+          if (-not $?) { throw 'installer proof failed' }
+          & tests/windows_installed_remote.ps1 -Agent target/release/agent.exe
+          if (-not $?) { throw 'installed lifecycle proof failed' }
+          Write-Output 'Preview exception: real unattended reboot has not been validated.'
+      - name: Package exactly tested Windows agent and reviewed optional task helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c "$RUNNER_TEMP/agent-release.sha256"
+          mkdir -p package deliver
+          cp target/release/agent.exe package/agent.exe
+          cp scripts/windows-boot-task.ps1 package/windows-boot-task.ps1
+          cp docs/windows-device-install.md package/windows-device-install.md
+          cp LICENSE package/LICENSE
+          cp "$RUNNER_TEMP/notes.md" package/PREVIEW-NOTES.md
+          cmp scripts/windows-boot-task.ps1 package/windows-boot-task.ps1
+          cd package
+          printf 'version=%s\nsource_commit=%s\nvalidated_ci_run=%s\nplatform=windows-x64\ncomponent=agent\nwindows_unattended_reboot_verified=false\n' "$TAG" "$SOURCE" "$RUN_ID" > BUILD-INFO.txt
+          sha256sum agent.exe windows-boot-task.ps1 windows-device-install.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          python - <<'PY'
+          import os, pathlib, zipfile
+          file=pathlib.Path("../deliver/ai-commander-"+os.environ["TAG"]+"-windows-x64-agent.zip")
+          with zipfile.ZipFile(file,"x",compression=zipfile.ZIP_DEFLATED) as z:
+              for name in ("agent.exe","windows-boot-task.ps1","windows-device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"):
+                  z.write(name,arcname=name)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-windows-package
+          path: deliver/*.zip
+          if-no-files-found: error
+          retention-days: 7
+  draft:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-linux-packages
+          path: deliver
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-windows-package
+          path: deliver
+      - name: Validate all final package members and checksums before drafting
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, tarfile, zipfile
+          p=pathlib.Path("deliver")
+          source=os.environ["SOURCE"]; ci=os.environ["RUN_ID"]; tag=os.environ["TAG"]
+          specs={
+              f"ai-commander-{tag}-linux-x86_64-agent.tar.gz": {"agent","install-linux.sh","device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+              f"ai-commander-{tag}-linux-x86_64-server.tar.gz": {"server","README.md","oauth-design.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+              f"ai-commander-{tag}-windows-x64-agent.zip": {"agent.exe","windows-boot-task.ps1","windows-device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+          }
+          assert {x.name for x in p.iterdir()}==set(specs)
+          sha=lambda b: hashlib.sha256(b).hexdigest()
+          manifest={"version":tag,"source_commit":source,"validated_ci_run":int(ci),"windows_unattended_reboot_verified":False,"packages":[]}
+          for name, expected in sorted(specs.items()):
+              path=p/name
+              if name.endswith(".zip"):
+                  with zipfile.ZipFile(path) as z:
+                      assert len(z.namelist())==len(expected) and set(z.namelist())==expected
+                      data={n:z.read(n) for n in expected}
+              else:
+                  with tarfile.open(path,"r:gz") as t:
+                      members=t.getmembers()
+                      assert len(members)==len(expected) and {m.name for m in members}==expected and all(m.isfile() for m in members)
+                      data={m.name:t.extractfile(m).read() for m in members}
+              lines=data["SHA256SUMS"].decode().splitlines()
+              hashes={}
+              for line in lines:
+                  m=re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)",line)
+                  assert m and m[2] not in hashes
+                  hashes[m[2]]=m[1]
+              assert set(hashes)==expected-{"SHA256SUMS"}
+              assert all(sha(data[n])==h for n,h in hashes.items())
+              info=data["BUILD-INFO.txt"].decode().splitlines()
+              assert f"source_commit={source}" in info and f"validated_ci_run={ci}" in info and "windows_unattended_reboot_verified=false" in info
+              assert b"unattended Windows reboot has NOT been verified" in data["PREVIEW-NOTES.md"]
+              manifest["packages"].append({"name":name,"size":path.stat().st_size,"sha256":sha(path.read_bytes()),"members":hashes})
+          (p/"release-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          (p/"SHA256SUMS").write_text("".join(f"{sha(x.read_bytes())}  {x.name}\n" for x in sorted(p.iterdir()) if x.is_file()))
+          PY
+          (cd deliver && sha256sum -c SHA256SUMS)
+      - name: Create only a draft prerelease after integrity checks, no overwrite
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" > refs.json
+          jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)' refs.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > releases.json
+          jq -e --arg tag "$TAG" 'all(.[]; .tag_name!=$tag)' releases.json
+          cp docs/preview-release-notes.md notes.md
+          printf '\n## SHA-256 checksums\n\n' >> notes.md
+          sed 's/^/    /' deliver/SHA256SUMS >> notes.md
+          gh release create "$TAG" deliver/* --target "$SOURCE" --draft --prerelease --title "AI Commander $TAG (Windows reboot unverified)" --notes-file notes.md
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > releases-after.json
+          jq -e --arg tag "$TAG" --arg sha "$SOURCE" '[.[]|select(.tag_name==$tag)] | length==1 and .[0].draft==true and .[0].prerelease==true and .[0].target_commitish==$sha' releases-after.json
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          release=next(x for x in json.loads(pathlib.Path("releases-after.json").read_text()) if x["tag_name"]==os.environ["TAG"])
+          local={x.name:x for x in pathlib.Path("deliver").iterdir() if x.is_file()}
+          assets=release["assets"]
+          assert len(assets)==len(local) and {a["name"] for a in assets}==set(local)
+          for a in assets:
+              f=local[a["name"]]
+              assert a["state"]=="uploaded" and a["size"]==f.stat().st_size
+              assert a["digest"]=="sha256:"+hashlib.sha256(f.read_bytes()).hexdigest()
+          print("PASS draft release verified; still private draft, no publication:",release["id"],release["html_url"])
+          pathlib.Path("draft-evidence.json").write_text(json.dumps({"release_id":release["id"],"tag":release["tag_name"],"source":release["target_commitish"],"draft":release["draft"],"prerelease":release["prerelease"],"assets":[{k:a[k] for k in ("id","name","size","digest")} for a in assets]},indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-draft-evidence
+          path: |
+            draft-evidence.json
+            deliver/SHA256SUMS
+            deliver/release-manifest.json
+          if-no-files-found: error
+          retention-days: 7
