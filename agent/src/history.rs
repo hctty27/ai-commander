@@ -1,8 +1,8 @@
-pub use ai_commander_protocol::inventory::HISTORY_TOOLS;
 use crate::{
     agent_state::Store,
     wire::{fail, ok},
 };
+pub use ai_commander_protocol::inventory::HISTORY_TOOLS;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

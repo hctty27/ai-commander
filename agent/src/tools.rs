@@ -1,4 +1,3 @@
-pub use ai_commander_protocol::inventory::{ALL_LOCAL, READ_ONLY, WRITE_TOOLS};
 use crate::agent_state::Store;
 use crate::local_policy::{Access, LocalPolicy};
 use crate::process::{PROCESS_TOOLS, Processes};
@@ -8,6 +7,7 @@ use crate::{
     device_config::{DeviceConfig, write_response},
     documents, file_view,
 };
+pub use ai_commander_protocol::inventory::{ALL_LOCAL, READ_ONLY, WRITE_TOOLS};
 use anyhow::{Context, Result, bail, ensure};
 use cap_std::{
     ambient_authority,

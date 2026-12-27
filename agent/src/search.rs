@@ -1,5 +1,5 @@
-pub use ai_commander_protocol::inventory::SEARCH_TOOLS;
 use crate::wire::{fail, ok};
+pub use ai_commander_protocol::inventory::SEARCH_TOOLS;
 use anyhow::{Context, Result, bail, ensure};
 use cap_std::fs::{Dir, OpenOptions};
 use globset::{GlobBuilder, GlobMatcher};

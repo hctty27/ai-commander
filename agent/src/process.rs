@@ -1,5 +1,5 @@
-pub use ai_commander_protocol::inventory::PROCESS_TOOLS;
 use crate::wire::{fail, ok};
+pub use ai_commander_protocol::inventory::PROCESS_TOOLS;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{

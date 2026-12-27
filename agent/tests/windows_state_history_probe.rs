@@ -9,7 +9,7 @@ mod history;
 
 use agent_state::{Credential, Store};
 // Compile the exact production private helper, not a second wire type universe.
-#[path = "../src/wire_secret.rs"]
+#[path = "../protocol/src/wire_secret.rs"]
 mod wire_secret;
 mod wire {
     pub(crate) use super::wire_secret::canonical_device_secret;
