@@ -1,6 +1,8 @@
 import { mountLanguage } from './language.ts';
+import { mountTheme, readTheme, applyTheme } from './theme.ts';
 import { mountDevices } from './devices.ts';
 import { mountPairPanel } from './pairing.ts';
+import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
 const zh={
   "Language": "语言",
@@ -24,27 +26,28 @@ const zh={
   "Your devices": "我的设备",
   "Connect your computers and use them with AI assistants.": "连接电脑，让 AI 助手直接协助你工作。",
   "Refresh": "刷新",
-  "Refreshed": "已刷新",
   "Registered devices": "已注册设备",
   "Pair a device": "配对设备",
   "Install the client": "安装客户端",
-  "Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.": "在需要连接的电脑上，用普通账号运行命令，无需管理员或 root 权限。",
   "Operating system": "操作系统",
-  "v0.2.0 · Paste into a Linux terminal.": "v0.2.0 · 复制到 Linux 终端运行。",
-  "v0.2.1 · Run in non-elevated x64 PowerShell. Admin-group accounts start at sign-in; standard local accounts use a boot task.": "v0.2.1 · 在普通权限的 64 位 PowerShell 中运行。管理员组账号登录后启动；标准本地账号使用开机任务。",
-  "Platform not reported · check the installer version": "系统未上报 · 请查看对应安装版本",
+  "v0.2.0 · Run in a non-root Linux terminal.": "v0.2.0 · 在非 root 的 Linux 终端运行。",
+  "v0.2.1 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.": "v0.2.1 · 普通权限的 64 位 PowerShell。管理员组登录后启动；标准本地账号使用开机任务。",
   "Installation command": "安装命令",
   "Copy command": "复制命令",
-  "The command downloads and directly executes the installer over HTTPS. The installer verifies the package checksum before installation; the command does not separately verify the downloaded script.": "命令通过 HTTPS 下载并直接执行安装脚本。脚本会在安装前验证发布包的校验值；命令本身不独立验证下载的脚本。",
+  "HTTPS runs the installer directly; the package checksum is verified, not the script.": "HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。",
   "Copy the command from the field": "复制失败，请手动复制命令",
-  "Confirm access for your current OS account on the device, then select the MCP client during pairing. Action approvals remain separate. Background startup requires local system authorization.": "在设备上确认当前系统账号的访问权限，配对时选择 MCP 客户端。操作审批仍独立进行。后台运行需在本机授权。",
+  "Confirm OS account access locally, then select the MCP client. Action approvals stay separate; background startup needs local authorization.": "本机确认系统账号权限，配对时选择 MCP 客户端。操作审批独立；后台运行需本机授权。",
   "Verify the device": "验证设备",
-  "Enter the code displayed on your computer and confirm the device.": "输入电脑上显示的验证码并确认设备。",
+  "Enter the code shown on your device.": "输入设备显示的验证码。",
   "Verification code": "验证码",
+  "Enter the verification code.": "请输入验证码。",
+  "Use the 12-character code (0–9, A–F).": "请输入 12 位验证码（0–9、A–F）。",
   "Device code": "设备验证码",
   "Verify": "验证",
   "Check this device": "确认此设备",
   "Authorize device": "授权设备",
+  "Machine-wide Linux root access": "Linux 整机 root 权限",
+  "This device has locally authorized machine-wide root access. Choose which authorized MCP client may use it.": "设备已在本机授权整机 root 权限。请选择可使用该设备的已授权 MCP 客户端。",
   "Current OS account access": "当前操作系统账户访问范围",
   "The device has authorized access within its current operating-system account. Choose which authorized MCP client may use this device.": "设备已在本机确认当前操作系统账户的访问范围。请选择可使用该设备的已授权 MCP 客户端。",
   "Authorized MCP client": "已授权的 MCP 客户端",
@@ -64,7 +67,6 @@ const zh={
   "Copy": "复制",
   "This preview uses a loopback address. Public deployment is not enabled.": "当前预览使用本地回环地址，未启用公网部署。",
   "Help": "帮助",
-  "Compatibility status": "兼容性进度",
   "Online": "在线",
   "Offline": "离线",
   "Version not reported": "版本未上报",
@@ -82,6 +84,8 @@ const zh={
   "Manual upgrade only": "仅支持手动升级",
   "Disconnect": "断开连接",
   "Revoke": "撤销授权",
+  "Disconnect device": "断开设备连接",
+  "Revoke device access": "撤销设备授权",
   "Stop remote access to {name}?": "确定停止对 {name} 的远程访问？",
   "Revoke access for {name}? A new pairing will be required.": "确定撤销 {name} 的访问权限？此设备需要重新配对。",
   "Device rejected disconnect": "设备拒绝断开连接",
@@ -91,7 +95,6 @@ const zh={
   "{count} devices": "{count} 台设备",
   "No devices yet. Pair a device to get started.": "暂无设备，配对一台设备即可开始使用。",
   "Sign-out failed": "退出登录失败",
-  "Signed out": "已退出登录",
   "Could not check sign-in status": "无法检查登录状态",
   "Copied": "已复制",
   "Copy the URL from the field": "复制失败，请手动复制地址",
@@ -101,7 +104,6 @@ const zh={
   "Request failed: {status}": "请求失败（HTTP {status}）",
   "Request failed. Please try again.": "操作失败，请重试。",
   "Sign in with the verified owner account.": "请使用已验证的所有者账号登录。",
-  "Copy this URL when adding a remote MCP connector.": "添加远程 MCP 连接器时，复制此地址。"
 };
 const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
 const LOCALE_KEY='ai-commander.dashboard.locale';
@@ -116,7 +118,7 @@ function applyLocale(){
  for(const n of document.querySelectorAll('[data-i18n]'))n.textContent=t(n.dataset.i18n);
  for(const n of document.querySelectorAll('[data-placeholder]'))n.placeholder=t(n.dataset.placeholder);
  for(const n of document.querySelectorAll('[data-aria]'))n.setAttribute('aria-label',t(n.dataset.aria));
- languageControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);
+ languageControl.setLocale(locale);themeControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);
  if(loggedIn())renderDevices();
  if(lastMessage)$('message').textContent=t(lastMessage.key,lastMessage.values);
 }
@@ -125,12 +127,22 @@ class UiError extends Error{constructor(key,values={}){super(key);this.key=key;t
 function showError(error){message(error instanceof UiError?error.key:'Request failed. Please try again.',true,error instanceof UiError?error.values:{})}
 
 const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noticeTimer=null,refreshTimer=null;
-function message(key,error=false,values={}){const n=$('message');lastMessage={key,values};n.textContent=t(key,values);n.classList.toggle('error',error);clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{n.textContent='';lastMessage=null},3500)}
+function positionMessage(){
+ if(!lastMessage)return;
+ const header=document.querySelector('.header');
+ if(header)$('message').style.setProperty('--message-top',Math.min(144, Math.max(12,Math.ceil(header.getBoundingClientRect().bottom+8)))+'px');
+}
+function message(key,error=false,values={}){const n=$('message');lastMessage={key,values};positionMessage();n.textContent=t(key,values);n.classList.toggle('error',error);clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{n.textContent='';lastMessage=null},3500)}
+if(typeof ResizeObserver==='function')new ResizeObserver(positionMessage).observe(document.querySelector('.header'));
+window.addEventListener('scroll',positionMessage,{passive:true});
+window.addEventListener('resize',positionMessage,{passive:true});
+function clearMatchingMessage(key){if(lastMessage?.key===key){clearTimeout(noticeTimer);$('message').textContent='';$('message').classList.remove('error');lastMessage=null}}
 function loggedIn(){return mode==='oidc'?Boolean(csrf):mode==='local'&&Boolean(owner)}
-async function request(path,method='GET',body){
+async function request(path,method='GET',body,signal){
  if(!loggedIn())throw new UiError('Sign in first');
  const headers=mode==='oidc'?(method==='GET'?{}:{'X-AIC-CSRF':csrf}):{Authorization:`Bearer ${owner}`};
  const opts={method,headers,cache:'no-store',credentials:mode==='oidc'?'same-origin':'omit'};
+ if(signal)opts.signal=signal;
  if(body!==undefined){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}
  const res=await fetch(path,opts);let data;try{data=await res.json()}catch{throw new UiError('Unexpected response')}
  if(!res.ok){if(res.status===401&&mode==='oidc')resetSession();throw new UiError('Request failed: {status}',{status:res.status})}
@@ -168,8 +180,7 @@ function deviceRelease(d){
  // Stable releases differ by platform; the device wire reports only a version.
  // Never infer OS from a name, a version, or a browser/device request.
  if(tag.channel==='Stable'){
-  info.status=t('Platform not reported · check the installer version');
-  return info;
+  return {label:t('{version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
  }
  // Preview notices remain advisory and compare only that same channel.
  const publishedRelease=publishedReleases[tag.channel];
@@ -189,29 +200,39 @@ function deviceRelease(d){
 async function deviceAction(kind,d){
  try{
   if(kind==='disconnect'){
-   if(!confirm(t('Stop remote access to {name}?',{name:d.device_name})))return;
    const result=await request('/device/disconnect','POST',{device_id:d.id});
    if(result.isError)throw new UiError('Device rejected disconnect');
    message('Disconnect requested');await refresh();
   }else if(kind==='revoke'){
-   if(!confirm(t('Revoke access for {name}? A new pairing will be required.',{name:d.device_name})))return;
    await request('/device/revoke','POST',{device_id:d.id});message('Device revoked');await refresh();
   }
  }catch(e){showError(e)}
 }
 const deviceView=mountDevices(t,deviceRelease,deviceAction);
 function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale)}
-async function refresh(){if(!loggedIn())return;const d=await request('/devices');if(!loggedIn())return;devices=d;renderDevices()}
+async function refresh(signal){if(!loggedIn())return;const d=await request('/devices','GET',undefined,signal);if(!loggedIn())return;devices=d;renderDevices()}
 function resetSession(){owner='';csrf='';devices=[];clearInterval(refreshTimer);$('app').hidden=true;$('signin').hidden=false;$('signout').hidden=true;deviceView.update([],locale);pairView.reset();}
-async function enterDashboard(){await refresh();$('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden)refresh().catch(e=>showError(e))},5000)}
+async function enterDashboard(signal){await refresh(signal);$('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden)refresh().catch(e=>showError(e))},5000)}
 function revealCredential(visible){
  $('credential').type=visible?'text':'password';
  $('reveal').setAttribute('aria-pressed',String(visible));
 }
 $('reveal').onclick=()=>revealCredential($('credential').type==='password');
+function credentialError(invalid){
+ const field=$('credential'),error=$('credential-error');
+ field.setAttribute('aria-invalid',String(invalid));
+ if(invalid)field.setAttribute('aria-describedby','credential-error');
+ else field.removeAttribute('aria-describedby');
+ error.hidden=!invalid;
+ if(invalid)message('Enter your credential',true);
+ else clearMatchingMessage('Enter your credential');
+}
+$('credential').oninput=()=>credentialError(false);
 $('signin-form').onsubmit=async e=>{
  e.preventDefault();
  if(mode!=='local')return;
+ if(!$('credential').value.trim()){credentialError(true);$('credential').focus();return}
+ credentialError(false);
  const submit=e.currentTarget.querySelector('[type="submit"]');
  submit.disabled=true;
  owner=$('credential').value;
@@ -221,12 +242,18 @@ $('signin-form').onsubmit=async e=>{
  catch(err){resetSession();showError(err)}
  finally{submit.disabled=false}
 };
-$('signout').onclick=async()=>{try{if(mode==='oidc'){const response=await fetch('/signin/logout',{method:'POST',credentials:'same-origin',cache:'no-store',body:new URLSearchParams({csrf,consent_id:''})});if(!response.ok)throw new UiError('Sign-out failed')}resetSession();message('Signed out')}catch(e){showError(e)}};
+$('signout').onclick=async()=>{try{if(mode==='oidc'){const response=await fetch('/signin/logout',{method:'POST',credentials:'same-origin',cache:'no-store',body:new URLSearchParams({csrf,consent_id:''})});if(!response.ok)throw new UiError('Sign-out failed')}resetSession();clearTimeout(noticeTimer);$('message').textContent='';$('message').classList.remove('error');lastMessage=null}catch(e){showError(e)}};
 async function initAuth(){
+ $('signin').hidden=true;
+ $('app').hidden=true;
+ $('local-auth').hidden=true;
+ $('oidc-auth').hidden=true;
  $('session-loading').hidden=false;
  $('retry').hidden=true;
+ const controller=new AbortController();
+ const deadline=setTimeout(()=>controller.abort(),12000);
  try{
-   const response=await fetch('/admin/session',{cache:'no-store',credentials:'same-origin'});
+   const response=await fetch('/admin/session',{cache:'no-store',credentials:'same-origin',signal:controller.signal});
    if(!response.ok)throw new UiError('Could not check sign-in status');
    const session=await response.json();
    mode=session.mode;
@@ -239,25 +266,38 @@ async function initAuth(){
      const label=link.querySelector('span');
      label.dataset.i18n=session.mock?'Sign in with test identity provider':'Sign in with Google';
      label.textContent=t(label.dataset.i18n);
-     if(session.authenticated){csrf=session.csrf;await enterDashboard()}
-   }else if(mode!=='local')throw new UiError('Unexpected response');
-   $('local-auth').hidden=mode!=='local';
-   $('oidc-auth').hidden=mode!=='oidc';
- }catch(e){resetSession();showError(e);$('retry').hidden=false}
- finally{$('session-loading').hidden=true}
+     $('oidc-auth').hidden=false;
+     if(session.authenticated){
+       if(typeof session.csrf!=='string'||!session.csrf)throw new UiError('Unexpected response');
+       csrf=session.csrf;await enterDashboard(controller.signal);
+     }else $('signin').hidden=false;
+   }else if(mode==='local'){
+     $('local-auth').hidden=false;$('signin').hidden=false;
+   }else throw new UiError('Unexpected response');
+ }catch(e){
+   resetSession();
+   showError(controller.signal.aborted?new UiError('Could not check sign-in status'):e);
+   $('retry').hidden=false;
+ }finally{clearTimeout(deadline);$('session-loading').hidden=true}
 }
 $('retry').onclick=initAuth;
 const pairView=mountPairPanel(locale,t,installCommands,
  code=>request('/device/verify','POST',{user_code:code}),
- async (code,selectedClientId)=>{const full=selectedClientId!==undefined;const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};const result=await request('/device/approve','POST',body);if(full&&(result.approved!==true||result.requested_access!=='full_current_account_v1'))throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh()},
- async command=>{try{await navigator.clipboard.writeText(command);message('Copied')}catch{message('Copy the command from the field',true)}},
- showError);
-const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);message('Copied')}catch{message('Copy the URL from the field',true)}});
+ async (code,selectedClientId,access)=>{const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(full!==Boolean(selectedClientId)||(!full&&access!==undefined))throw new UiError('Unexpected response');const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh()},
+ async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
+ showError,
+ key=>{if(key)message(key,true);else {clearMatchingMessage('Enter the verification code.');clearMatchingMessage('Use the 12-character code (0–9, A–F).')}});
+const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
+const initialTheme=readTheme();
+applyTheme(initialTheme,false);
+const themeControl=mountTheme(locale,initialTheme,(value)=>{applyTheme(value,true);themeControl.setMode(value)});
 const languageControl=mountLanguage(locale,setLocale);applyLocale();initAuth();
 $('reload').onclick=async()=>{
  const button=$('reload');
+ if(button.disabled)return;
  button.disabled=true;
- try{await refresh();message('Refreshed')}
+ button.setAttribute('aria-busy','true');
+ try{await refresh()}
  catch(e){showError(e)}
- finally{button.disabled=false}
+ finally{button.disabled=false;button.setAttribute('aria-busy','false')}
 };

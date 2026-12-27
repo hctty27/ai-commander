@@ -25,7 +25,10 @@ impl OsUserPairRecord {
         local_receipt: &crate::local_policy::os_user::OsUserReceiptV3,
         response: crate::wire::FullPairPollResponse,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(response.valid(), "invalid full-account pairing response");
+        anyhow::ensure!(
+            response.valid_for(local_receipt.wire_access_mode()),
+            "invalid full-account pairing response"
+        );
         Ok(Self {
             version: 1,
             local_receipt: local_receipt.clone(),
@@ -44,7 +47,7 @@ impl OsUserPairRecord {
                 && self.local_receipt == *receipt
                 && !self.device_id.is_nil()
                 && crate::wire::canonical_device_secret(&self.device_token)
-                && self.access_grant.mode() == crate::wire::AccessMode::FullCurrentAccountV1,
+                && self.access_grant.mode() == receipt.wire_access_mode(),
             "invalid dormant OS-user pairing receipt"
         );
         Ok(())

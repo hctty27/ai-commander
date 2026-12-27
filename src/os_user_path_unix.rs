@@ -124,12 +124,33 @@ pub(crate) struct OsUserPathContext {
     protected: Vec<Protected>,
     uid: libc::uid_t,
     gid: libc::gid_t,
+    root_profile: bool,
 }
 impl OsUserPathContext {
     pub(crate) fn new(cwd: &Path, home: &Path, protected: &[PathBuf]) -> Result<Self> {
+        Self::new_profile(cwd, home, protected, false)
+    }
+
+    // Called only by the typed verified native kernel after validating its
+    // local v4 consent and exact root grant. Never route ordinary v3 here.
+    pub(crate) fn new_linux_root(cwd: &Path, home: &Path, protected: &[PathBuf]) -> Result<Self> {
+        crate::local_policy::os_user::OsUserSubject::linux_root_current()?;
+        Self::new_profile(cwd, home, protected, true)
+    }
+
+    fn new_profile(
+        cwd: &Path,
+        home: &Path,
+        protected: &[PathBuf],
+        root_profile: bool,
+    ) -> Result<Self> {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
-        ensure!(uid != 0 && gid != 0, "ordinary OS account required");
+        if root_profile {
+            crate::local_policy::os_user::OsUserSubject::linux_root_current()?;
+        } else {
+            ensure!(uid != 0 && gid != 0, "ordinary OS account required");
+        }
         ensure!(
             cwd.is_absolute() && home.is_absolute(),
             "absolute cwd/home required"
@@ -185,6 +206,7 @@ impl OsUserPathContext {
             protected: held,
             uid,
             gid,
+            root_profile,
         };
         ctx.revalidate_context()?;
         ctx.protect_path(&ctx.cwd, false)?;
@@ -198,6 +220,9 @@ impl OsUserPathContext {
         &self.home
     }
     fn revalidate_context(&self) -> Result<()> {
+        if self.root_profile {
+            crate::local_policy::os_user::OsUserSubject::linux_root_current()?;
+        }
         ensure!(
             unsafe { libc::geteuid() } == self.uid && unsafe { libc::getegid() } == self.gid,
             "OS-user identity changed"
@@ -522,6 +547,57 @@ impl OsUserPathContext {
                 Err(e) => return Err(e.into()),
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod root_profile_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    #[ignore = "disposable root fixture only; never run on a real user host"]
+    fn actual_linux_root_held_path_profile() -> Result<()> {
+        ensure!(
+            std::env::var_os("AIC_TEST_DISPOSABLE_ROOT").is_some(),
+            "disposable root fixture required"
+        );
+        crate::local_policy::os_user::OsUserSubject::linux_root_current()?;
+        let dir = std::env::temp_dir().join(format!("aic-root-profile-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let dir = dir.canonicalize()?;
+        let cwd = dir.join("cwd");
+        let home = dir.join("home");
+        let private = dir.join("private");
+        let sibling = dir.join("sibling");
+        for p in [&cwd, &home, &private, &sibling] {
+            fs::create_dir(p)?;
+        }
+        let file = sibling.join("root-only.txt");
+        fs::write(&file, b"synthetic root-only")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+        let control = private.join("synthetic-control");
+        fs::write(&control, b"control fixture")?;
+        let alias = sibling.join("control-alias");
+        fs::hard_link(&control, &alias)?;
+        assert!(OsUserPathContext::new(&cwd, &home, &[private.clone()]).is_err());
+        let ctx = OsUserPathContext::new_linux_root(&cwd, &home, &[private.clone()])?;
+        let resolved = ctx.resolve(&file, OsUserPathIntent::Target)?;
+        ctx.revalidate(&resolved)?;
+        assert_eq!(
+            resolved.parent.read(&resolved.relative)?,
+            b"synthetic root-only"
+        );
+        assert!(ctx.resolve(&control, OsUserPathIntent::Target).is_err());
+        assert!(ctx.resolve(&alias, OsUserPathIntent::Target).is_err());
         Ok(())
     }
 }

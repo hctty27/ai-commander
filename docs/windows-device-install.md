@@ -12,7 +12,7 @@ Run the following command in ordinary Windows PowerShell under the intended non-
 irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex
 ```
 
-### Windows v0.2.1
+### Windows v0.2.2
 
 The installer verifies the exact Windows package, native agent, tray
 executable and boot helper before use. Fresh installations request one
@@ -20,21 +20,31 @@ explicit local OS-user consent; the owner selects the authorized client in the
 dashboard. The device runs with the ordinary current Windows account's
 permissions, without elevation or a default dedicated file folder.
 
-An existing compatible v0.2.0 OS-user installation is upgraded only after
-explicit approval and when its native runtime is stopped. Its local consent,
-device name and pairing are retained. Repeating v0.2.1 reports that it is
-already current without downloading, changing startup or re-pairing.
+An existing compatible v0.2.1 OS-user installation upgrades only after
+explicit approval and when its native runtime and tray are stopped. Its local
+consent, device name, pairing and exact compatible startup registration are
+retained. Installations still on v0.2.0 should use the separately verified
+immutable v0.2.1 installer first, not skip the supported upgrade path.
+Repeating v0.2.2 reports that it is already current without downloading,
+changing startup or re-pairing.
 
 For eligible ordinary local accounts the installer can configure boot startup
 with a separate explicit local administrator confirmation and password prompt.
 For non-elevated filtered administrator-member or other accounts not eligible
 for that boot path, it uses the current user's sign-in startup task. The
 agent runs without a console; the native tray provides local status and Exit
-in an interactive session. Tray Exit stops the current local session; it does\nnot uninstall the device or revoke its pairing. Full v3 uninstall is not\nincluded in this startup update. A failed startup-task transition is reported and
+in an interactive session, with the same AI Commander icon as the executables
+and website. The current user's AI Commander Start menu entry can reopen the
+tray after Exit; it is not an additional auto-start task. Tray Exit stops the
+current local session; it does not uninstall the device, revoke its pairing,
+or remove the authorized sign-in startup. Full v3 uninstall is not included
+in this startup update. A failed startup-task transition is reported and
 the existing startup entry is retained rather than falsely reporting online.
-Actual unattended Windows reboot and real Explorer sign-in startup on a user
-device have not been verified; hosted demand-start and native no-console
-lifecycle tests are not equivalent to either.
+Real Windows 11 sign-in after reboot was verified for the prior v0.2.1
+installation. This v0.2.2 update and Windows 10 have not been separately
+verified on a real rebooted user device; actual unattended boot without login
+is not certified. Hosted native no-console, resource and task demand-start
+tests do not establish those claims.
 
 If the same version is installed but startup needs repair, use the explicit
 repair option after stopping the current agent:
@@ -43,13 +53,14 @@ repair option after stopping the current agent:
 irm https://ai-commander.hcsi.cc/install/windows-repair.ps1 | iex
 ```
 
-The versioned v0.2.1 repair route is also available at\n\`https://ai-commander.hcsi.cc/install/v0.2.1/windows-repair.ps1\`. The repair operation asks for local approval and does not silently change an
+The versioned v0.2.2 repair route is also available at
+`https://ai-commander.hcsi.cc/install/v0.2.2/windows-repair.ps1`. The repair operation asks for local approval and does not silently change an
 existing boot task into a sign-in task or widen a device grant.
 
 ## Legacy restricted installations (v1/v2 local receipts)
 
 The following manual directory and command policy instructions describe
-legacy restricted installations, not the default v0.2.1 OS-user installer.
+legacy restricted installations, not the default v0.2.2 OS-user installer.
 Existing restricted grants are not automatically migrated.
 
 ### Install as the dedicated ordinary account

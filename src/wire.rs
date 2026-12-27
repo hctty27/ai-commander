@@ -26,6 +26,16 @@ pub fn challenge(s: &str) -> String {
 pub enum AccessMode {
     #[serde(rename = "full_current_account_v1")]
     FullCurrentAccountV1,
+    #[serde(rename = "full_linux_root_v1")]
+    FullLinuxRootV1,
+}
+impl AccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullCurrentAccountV1 => "full_current_account_v1",
+            Self::FullLinuxRootV1 => "full_linux_root_v1",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -129,7 +139,11 @@ pub(crate) fn canonical_device_secret(value: &str) -> bool {
 
 impl FullPairStartResponse {
     pub fn valid(&self) -> bool {
-        self.requested_access == AccessMode::FullCurrentAccountV1
+        self.valid_for(AccessMode::FullCurrentAccountV1)
+    }
+
+    pub fn valid_for(&self, expected: AccessMode) -> bool {
+        self.requested_access == expected
             && self.expires_in == 300
             && self.interval == 2
             && canonical_device_secret(&self.device_code)
@@ -158,9 +172,13 @@ pub struct FullPairPollResponse {
 
 impl FullPairPollResponse {
     pub fn valid(&self) -> bool {
+        self.valid_for(AccessMode::FullCurrentAccountV1)
+    }
+
+    pub fn valid_for(&self, expected: AccessMode) -> bool {
         !self.device_id.is_nil()
             && canonical_device_secret(&self.device_token)
-            && self.access_grant.mode() == AccessMode::FullCurrentAccountV1
+            && self.access_grant.mode() == expected
     }
 }
 
@@ -429,6 +447,25 @@ mod tests {
                 .unwrap()
                 .valid()
         );
+    }
+
+    #[test]
+    fn linux_root_pair_replies_require_explicit_expected_mode() {
+        let start: FullPairStartResponse = serde_json::from_value(serde_json::json!({
+            "device_code":secret(), "user_code":"012345ABCDEF", "expires_in":300,
+            "interval":2, "requested_access":"full_linux_root_v1"
+        }))
+        .unwrap();
+        assert!(start.valid_for(AccessMode::FullLinuxRootV1));
+        assert!(!start.valid());
+        let poll: FullPairPollResponse = serde_json::from_value(serde_json::json!({
+            "device_id":Uuid::new_v4(), "device_token":secret(),
+            "access_grant":{"mode":"full_linux_root_v1","grant_id":Uuid::new_v4(),
+            "epoch":1,"client_id_digest":"a".repeat(64)}
+        }))
+        .unwrap();
+        assert!(poll.valid_for(AccessMode::FullLinuxRootV1));
+        assert!(!poll.valid());
     }
 
     #[test]

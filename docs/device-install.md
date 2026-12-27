@@ -2,67 +2,53 @@
 
 The independent Rust agent requires no Node.js, npm, Python, or Rust toolchain on the target. Static musl compatibility is tested separately with a real signed CentOS 7 3.10 kernel. AI Commander supports independently hosted named HTTPS relays with Google OIDC owner login and scoped OAuth; literal loopback with a test owner token remains a separate fixture mode. The agent accepts a canonical named HTTPS relay only when the installer explicitly elects it locally. This does not imply compatibility with the official Desktop Commander hosted service or certify every target host.
 
-## Hosted one-command installation and boot service
+## Hosted one-command installation and boot service (v0.2.2)
 
-From the authenticated owner dashboard, copy the Linux setup command and run it as the intended ordinary, non-root account:
+From the authenticated owner dashboard, copy the Linux setup command and run it
+under the current account you intend the device to use:
 
 ```sh
 curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh
 ```
 
-The current-route bootstrap uses explicit fixed release package and inner executable
-checksums. The entire script is enclosed in a subshell so an incomplete piped
-script is not executed before parsing succeeds. The short command itself does not
-independently authenticate the bootstrap bytes beyond the HTTPS service. Review
-the installer from the trusted operator before running it. The immutable original
-versioned preview installer is separate and retains its original behavior.
+The installer verifies the exact published Linux package and native executable
+checksums. On a normal non-root account, it requests explicit ordinary OS-account
+consent. A root installation is a distinct, explicitly disclosed Linux-root
+profile: the installer does not elevate an ordinary account, and root setup
+requires the current real and effective UID/GID to be 0. The owner must
+explicitly approve that root scope and select the authenticated client.
 
-For a new normal installation, choose an existing absolute directory, then
-read-only or read-write access, and optionally enter individually reviewed exact
-shell commands. Additional directories can be explicitly selected with separate
-read-only or writable file grants; additional directories have the supported
-secondary file-tool scope, and other path-bearing operations remain limited to
-the primary directory. The roots must be disjoint and cannot overlap private
-installation/credential state or the filesystem root. Shell
-commands execute as the ordinary OS account and are not a filesystem sandbox,
-so authorize only exact commands you understand. No implicit wildcard or
-administrator command permission is granted by this installer. The advanced
-`--install-only` staging mode remains read-only and does not pair or create a
-service.
+A root-authorized device can access files and execute supported operations as
+root, including machine-wide data that root can access. This is **actual OS
+authority, not a sandbox**. The application's existing protected control paths
+and command-policy checks remain, but they do not contain a root shell. Install
+only if you intend to trust the selected client with this authority.
+The existing isolated PDF worker that refuses root is not enabled by this
+update.
 
-The installer shows the selected permissions and waits for local confirmation.
-After the new device's real pairing code is approved in the authenticated
-dashboard and its connection becomes ready, the installer stops only its own
-initial pairing process and shows the exact native-generated systemd unit.
-A separate local confirmation (and administrator authorization if required)
-registers the visible unit, enables boot startup, and starts the paired device.
-It runs with the ordinary account's nonzero UID/GID using `remote --resume-only`;
-the service does not retry pairing or replace credentials. `Restart=no` is
-intentional: this is boot startup, not automatic restart after a crash, manual
-stop or revocation. The installer verifies the installed unit, absence of
-unexpected overrides, active process identity, enablement and ready journal
-message. Failure is reported explicitly; registration rollback removes only
-the verified exact new unit when identity and effective-service checks still
-hold. It never adopts or overwrites another service.
+After local installation and the owner's pairing approval, the setup verifies
+the actual native connection then starts the configured same-account systemd
+service. Ordinary-account services stay non-root. Root-profile services use
+the explicitly consented root identity; they never elevate an existing ordinary
+grant or fall back to another grant. Setup reports failure instead of claiming
+the device is online.
 
-Repeat execution for an unchanged verified release does not change permissions,
-credentials, or service registration. A future guarded upgrade requires a
-separately approved exact release, explicit local consent and a stopped device;
-see the stopped-device upgrade section. Existing installs do not silently gain
-boot registration or wider permissions.
+Fresh ordinary and root setups are distinct from migration. Existing compatible
+v0.2.0 ordinary OS-user installations are retained; an in-place Linux v3 upgrade
+to v0.2.2 has not been verified and is not performed silently. Repeat execution
+for the same verified version does not recreate pairing or change permissions.
 
-Verified scope: earlier isolated lifecycle tests exercised the prior hosted pipeline
-with real preview.1 package bytes and a local synthetic relay. A separate disposable
-Ubuntu 24.04 VM with real systemd PID 1 verified root-owned unit registration,
-enable, start, the ordinary UID/GID and exact executable, same paired identity,
-ready journal without another pairing, stop/disable, and exact fixture
-unit/account cleanup. Its controlled root test broker independently reconstructed
-the fixed unit and invoked only the authorized fixture service operations; it did
-not execute incoming shell text as root. The synthetic lifecycle fixture separately
-exercised the registration/rollback helper logic and failure paths. This is
-actual service startup and boot enablement proof, **not an actual machine reboot
-or no-login boot test**. The existing CentOS 7 kernel compatibility proof is
-separate; actual CentOS 7 systemd boot activation and reboot remain unverified.
+The Linux root native proof uses an actual isolated root UID/GID 0 and signed
+owner/selected client, actual synthetic file and terminal operations, and owner
+revocation. Static CentOS 7 kernel compatibility is separately tested; actual
+CentOS 7 systemd boot and this version's full machine reboot remain unverified.
+A container fixture that simulates a service manager is not an actual boot test.
+
+## Legacy restricted installation documentation
+
+The following sections retain previous-version provenance and manual
+restricted-directory/command instructions (v1/v2 receipts). They do not
+describe the default v0.2.2 ordinary/root fresh setup.
 
 ## Release provenance
 

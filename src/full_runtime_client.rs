@@ -38,7 +38,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-fn actual_subject() -> Result<OsUserSubject> {
+fn actual_subject(receipt: &OsUserReceiptV3) -> Result<OsUserSubject> {
+    #[cfg(target_os = "linux")]
+    if receipt.is_linux_root() {
+        return OsUserSubject::linux_root_current();
+    }
+    #[cfg(not(target_os = "linux"))]
+    ensure!(
+        !receipt.is_linux_root(),
+        "Linux-root receipt unsupported on this platform"
+    );
     require_unprivileged("full runtime requires an ordinary local account")?;
     #[cfg(target_os = "linux")]
     {
@@ -51,17 +60,21 @@ fn actual_subject() -> Result<OsUserSubject> {
 }
 
 #[cfg(target_os = "linux")]
-fn actual_home() -> Result<PathBuf> {
+fn actual_home(receipt: &OsUserReceiptV3) -> Result<PathBuf> {
     use std::{
         ffi::{CStr, OsString},
         os::unix::ffi::OsStringExt,
         ptr,
     };
     let uid = unsafe { libc::geteuid() };
-    ensure!(
-        uid != 0 && unsafe { libc::getegid() } != 0,
-        "ordinary OS account required"
-    );
+    if receipt.is_linux_root() {
+        OsUserSubject::linux_root_current()?;
+    } else {
+        ensure!(
+            uid != 0 && unsafe { libc::getegid() } != 0,
+            "ordinary OS account required"
+        );
+    }
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut found = ptr::null_mut();
     let mut bytes = vec![0u8; 65536];
@@ -85,7 +98,7 @@ fn actual_home() -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn actual_home() -> Result<PathBuf> {
+fn actual_home(_receipt: &OsUserReceiptV3) -> Result<PathBuf> {
     use std::{
         ffi::OsString,
         os::windows::{
@@ -164,7 +177,7 @@ impl ValidatedOsUserLaunch {
         legacy: LegacyScope,
         private_prefix: &Path,
     ) -> Result<Self> {
-        let subject = actual_subject()?;
+        let subject = actual_subject(receipt)?;
         receipt.validate_launch(version, &subject, cwd, relay_origin, legacy)?;
         ensure!(
             private_prefix.is_absolute(),
@@ -175,7 +188,7 @@ impl ValidatedOsUserLaunch {
             protected.is_dir() && protected.parent().is_some(),
             "invalid private installation prefix"
         );
-        let home = actual_home()?;
+        let home = actual_home(receipt)?;
         let value = Self {
             subject,
             cwd: cwd.canonicalize()?,
@@ -188,13 +201,13 @@ impl ValidatedOsUserLaunch {
     }
 
     pub(crate) fn validate_current(&self) -> Result<()> {
-        let subject = actual_subject()?;
+        let subject = actual_subject(&self.receipt)?;
         ensure!(
-            subject == self.subject && actual_home()? == self.home,
+            subject == self.subject && actual_home(&self.receipt)? == self.home,
             "current local account or home changed"
         );
         self.receipt.validate_launch(
-            3,
+            self.receipt.launch_version(),
             &subject,
             &self.cwd,
             self.receipt.relay_origin(),
@@ -574,6 +587,12 @@ async fn run_session(
         FULL_GRANT_HANDSHAKE_HEADER,
         HeaderValue::from_static(FULL_RUNTIME_HANDSHAKE_VERSION),
     );
+    if matches!(std::env::consts::OS, "linux" | "windows") {
+        request.headers_mut().insert(
+            "x-aic-platform",
+            HeaderValue::from_static(std::env::consts::OS),
+        );
+    }
     // Same read-only release dashboard label as the legacy agent.
     // Never infer a published tag from Cargo metadata or local configuration.
     if let Some(version) = option_env!("AIC_RELEASE_VERSION")
@@ -601,7 +620,8 @@ async fn run_session(
     let device_id = paired.device_id();
     let access_grant = paired.access_grant().clone();
     let client_nonce = secret();
-    let execution_contract = FullRuntimeContract::OsUserNativeV1;
+    let execution_contract =
+        FullRuntimeContract::for_access_mode(local.receipt().wire_access_mode());
     let hello = FullRuntimeFrame::Hello {
         device_id,
         access_grant: access_grant.clone(),

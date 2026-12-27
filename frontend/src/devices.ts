@@ -1,6 +1,6 @@
 import { createApp, h, shallowRef } from 'vue'
 import DeviceList from './DeviceList.vue'
-type Device = { id: string; device_name: string; status: string; release_version?: string }
+type Device = { id: string; device_name: string; status: string; release_version?: string; platform?: string }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 export function mountDevices(translate: (key:string, values?:Record<string,unknown>)=>string, version:(device:Device)=>VersionInfo, perform:(kind:'disconnect'|'revoke', device:Device)=>Promise<void>) {
   const state = shallowRef({ devices: [] as Device[], locale: 'en' })

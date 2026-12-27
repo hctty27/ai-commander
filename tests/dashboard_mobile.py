@@ -3,12 +3,14 @@ from pathlib import Path
 import json
 import os
 import sys
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
 HTML = (ROOT / "web/index.html").read_text(encoding="utf-8")
 CSS = (ROOT / "web/dashboard.css").read_text(encoding="utf-8")
 JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
+THEME = (ROOT / "web/theme-init.js").read_text(encoding="utf-8")
+ICON = (ROOT / "assets/ai-commander.svg").read_text(encoding="utf-8")
 ORIGIN = "https://dashboard.test"
 WIDTHS = [(320,568),(375,667),(390,844),(430,932),(768,1024)]
 OUT = Path("dashboard-mobile-screenshots")
@@ -29,6 +31,12 @@ def fixture(page):
             r.fulfill(content_type="text/html",body=HTML,headers={
                 "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'"})
             return
+        if path == "/assets/theme-init.js":
+            r.fulfill(content_type="text/javascript",body=THEME)
+            return
+        if path == "/assets/commander-icon.svg":
+            r.fulfill(content_type="image/svg+xml",body=ICON)
+            return
         if path == "/assets/dashboard.js":
             r.fulfill(content_type="text/javascript",body=JS)
             return
@@ -42,12 +50,12 @@ def fixture(page):
         elif path == "/devices":
             data = devices
         elif path == "/device/verify":
-            if body["user_code"] == "BAD":
+            if body["user_code"] == "BADBADBADBAD":
                 r.fulfill(status=400, content_type="application/json", body='{"error":"fixture-private"}')
                 return
             data = {"device_name":"Fixture paired computer","user_code":body["user_code"]}
         elif path == "/device/approve":
-            data = {"ok":True}
+            data = {"approved":True}
         elif path == "/device/disconnect":
             devices[0]["status"] = "offline"
             data = {"isError":False}
@@ -81,7 +89,7 @@ def assert_layout(page, label, touch=True):
           bodyWidth:document.body.scrollWidth, bad, small};
     }""")
     assert metrics["documentWidth"] <= metrics["viewport"]+1 and metrics["bodyWidth"] <= metrics["viewport"]+1, (label,metrics)
-    assert not metrics["bad"], (label,metrics)
+    assert not metrics["badbadbadbad"], (label,metrics)
     if touch:
         assert not metrics["small"], (label,metrics)
     if page.locator("#app").is_visible():
@@ -149,6 +157,8 @@ def mobile_matrix(browser, engine, device):
                     assert command==expected_command,(platform,command)
                     assert "https://ai-commander.hcsi.cc/install/" in command
                     page.locator("#copy-install").tap()
+                    expect(page.locator("#copy-install")).to_have_text("已复制" if expected=="zh-CN" else "Copied")
+                    assert page.locator("#message").text_content()==""
                     assert page.evaluate("window.__installerCopied")==command
                     assert_layout(page,(engine,w,h,expected,platform))
                 assert page.locator("#pair-code").evaluate("e=>parseFloat(getComputedStyle(e).fontSize)")>=16
@@ -221,14 +231,14 @@ def interaction(browser, engine, device, lang):
     page.set_viewport_size({"width":390,"height":500})
     pair.scroll_into_view_if_needed()
     assert_layout(page,(engine,lang,"reduced-height"))
-    pair.fill("bad")
+    pair.fill("badbadbadbad")
     page.locator("#pair-form button").tap()
     page.locator("#message").filter(has_text="400").wait_for()
     assert "fixture-private" not in page.locator("#message").inner_text()
-    pair.fill(" abc-123 ")
+    pair.fill(" abcdef123456 ")
     page.locator("#pair-form button").tap()
     page.locator("#pair-confirm").wait_for(state="visible")
-    assert page.locator("#pair-name").inner_text()=="Fixture paired computer · ABC-123"
+    assert page.locator("#pair-name").inner_text()=="Fixture paired computer · ABCDEF123456"
     assert_layout(page,(engine,lang,"confirm"))
     page.locator("#pair-cancel").tap()
     assert page.locator("#pair-confirm").is_hidden()
@@ -240,34 +250,40 @@ def interaction(browser, engine, device, lang):
     assert page.locator("#pair-code").input_value()==""
     page.set_viewport_size({"width":844,"height":390})
     assert_layout(page,(engine,lang,"orientation changed"))
-    # Native browser confirmation dialog, reject then accept.
-    dialogs=[]
-    def on_dialog(d):
-        dialogs.append(d.message)
-        if len(dialogs)==1:
-            d.dismiss()
-        else:
-            d.accept()
-    page.on("dialog",on_dialog)
+    # The app's accessible confirmation is not a browser-native dialog.
+    native_dialogs=[]
+    page.on("dialog",lambda d:(native_dialogs.append(d.message),d.dismiss()))
     disconnect=page.get_by_role("button",name="断开连接" if lang=="zh-CN" else "Disconnect",exact=True)
     disconnect.tap()
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    expect(page.locator("#device-action-cancel")).to_be_focused()
+    page.locator("#device-action-cancel").tap()
+    expect(page.get_by_role("alertdialog")).to_be_hidden()
+    expect(disconnect).to_be_focused()
     assert not [q for q in requests if q[0]=="/device/disconnect"]
     disconnect.tap()
-    page.get_by_role("button",name="断开连接" if lang=="zh-CN" else "Disconnect",exact=True).wait_for(state="hidden")
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    page.locator("#device-action-confirm").tap()
+    expect(page.get_by_role("alertdialog")).to_be_hidden()
+    disconnect.wait_for(state="hidden")
     revoke=page.get_by_role("button",name="撤销授权" if lang=="zh-CN" else "Revoke",exact=True)
     revoke.nth(1).tap()
-    assert len(dialogs)==3
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    page.locator("#device-action-confirm").tap()
+    expect(page.get_by_role("alertdialog")).to_be_hidden()
+    assert not native_dialogs,native_dialogs
     page.locator("#device-count").filter(has_text="1").wait_for()
     page.locator("#reload").tap()
     page.locator("#signout").tap()
     page.locator("#signin").wait_for(state="visible")
+    assert page.locator("#app").is_hidden() and page.locator("#message").text_content()==""
     assert_layout(page,(engine,lang,"signin landscape"))
     page.set_viewport_size({"width":320,"height":568})
     assert_layout(page,(engine,lang,"signin portrait"))
     page.screenshot(path=OUT/f"{engine}-signin-{lang}.png",full_page=True)
     assert not errors,errors
-    assert [q[2] for q in requests if q[0]=="/device/verify"]==[{"user_code":"BAD"},{"user_code":"ABC-123"},{"user_code":"ABC-123"}]
-    assert [q[2] for q in requests if q[0]=="/device/approve"]==[{"user_code":"ABC-123"}]
+    assert [q[2] for q in requests if q[0]=="/device/verify"]==[{"user_code":"BADBADBADBAD"},{"user_code":"ABCDEF123456"},{"user_code":"ABCDEF123456"}]
+    assert [q[2] for q in requests if q[0]=="/device/approve"]==[{"user_code":"ABCDEF123456"}]
     assert [q[2] for q in requests if q[0]=="/device/disconnect"]==[{"device_id":"fixture-1"}]
     assert [q[2] for q in requests if q[0]=="/device/revoke"]==[{"device_id":"fixture-2"}]
     assert [q[4] for q in requests if q[0]=="/signin/logout"]==["csrf=fixture-csrf&consent_id="]

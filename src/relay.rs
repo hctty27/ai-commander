@@ -1,7 +1,7 @@
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
 use crate::calls::RecordedCall;
-use crate::db::Db;
+use crate::db::{Db, DevicePlatform};
 use crate::history::HISTORY_TOOLS;
 use crate::search::SEARCH_TOOLS;
 use crate::support::Support;
@@ -107,6 +107,8 @@ struct Device {
     revoked: bool,
     conn: Option<Connection>,
     binding: Option<crate::device_binding::DeviceBinding>,
+    // Last valid authenticated ready connection claim, advisory only.
+    platform: Option<DevicePlatform>,
 }
 impl Device {
     fn allows(&self, client_id: Option<&str>) -> bool {
@@ -295,6 +297,7 @@ impl Relay {
                         revoked: d.revoked,
                         conn: None,
                         binding: d.binding,
+                        platform: d.platform,
                     },
                 );
             }
@@ -397,6 +400,8 @@ impl Relay {
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
+            .route("/assets/commander-icon.svg", get(dashboard_icon))
+            .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route(
                 "/install/linux.sh",
                 get(install_linux_current).head(reject_install_head),
@@ -497,6 +502,9 @@ impl Relay {
                     {
                         row["release_version"] = json!(version);
                     }
+                    if let Some(platform) = d.platform {
+                        row["platform"] = json!(platform.as_str());
+                    }
                     row
                 })
                 .collect::<Vec<_>>()
@@ -522,14 +530,18 @@ impl Relay {
                 .filter(|(_, d)| !d.revoked && d.allows(client_id))
                 .map(|(id, d)| {
                     let event = latest.get(id);
-                    json!({
+                    let mut row = json!({
                         "id": id,
                         "device_name": d.name,
                         "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"},
                         "last_connection_event_at_unix_seconds": event.map(|e| e.time),
                         "last_connection_event": event.map(|e| e.outcome.as_str()),
                         "app_version": Value::Null,
-                    })
+                    });
+                    if let Some(platform) = d.platform {
+                        row["platform"] = json!(platform.as_str());
+                    }
+                    row
                 })
                 .collect::<Vec<_>>()
         )
@@ -1232,6 +1244,15 @@ async fn dashboard_css(headers: HeaderMap) -> Response {
 async fn dashboard_js(headers: HeaderMap) -> Response {
     dashboard_assets::JS.respond(&headers)
 }
+async fn dashboard_icon() -> Response {
+    web_asset("image/svg+xml", include_str!("../assets/ai-commander.svg"))
+}
+async fn dashboard_theme_init() -> Response {
+    web_asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../web/theme-init.js"),
+    )
+}
 async fn reject_install_head() -> StatusCode {
     StatusCode::METHOD_NOT_ALLOWED
 }
@@ -1503,10 +1524,18 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
         else {
             return status(StatusCode::BAD_REQUEST, "select an authorized OAuth client");
         };
-        if !p.extra.is_empty() {
+        let scope_confirmed = match mode {
+            crate::wire::AccessMode::FullCurrentAccountV1 => p.extra.is_empty(),
+            crate::wire::AccessMode::FullLinuxRootV1 => {
+                p.extra.len() == 1
+                    && p.extra.get("requested_access").and_then(Value::as_str)
+                        == Some(mode.as_str())
+            }
+        };
+        if !scope_confirmed {
             return status(
                 StatusCode::BAD_REQUEST,
-                "invalid full pairing approval fields",
+                "invalid or unconfirmed full pairing approval scope",
             );
         }
         let Some(issuer) = &s.pairing_issuer else {
@@ -1648,10 +1677,11 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
                     "persistent authorization storage unavailable",
                 );
             }
-            let binding = match crate::device_binding::DeviceBinding::new(
+            let binding = match crate::device_binding::DeviceBinding::new_mode(
                 client.client_id.clone(),
                 Uuid::new_v4(),
                 1,
+                mode,
             ) {
                 Ok(binding) => binding,
                 Err(_) => {
@@ -1719,6 +1749,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
                     revoked: false,
                     conn: None,
                     binding: Some(binding),
+                    platform: None,
                 },
             );
             i.audit.push_back(event);
@@ -1778,6 +1809,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
             revoked: false,
             conn: None,
             binding: None,
+            platform: None,
         },
     );
     audit(&mut i, Some(id), "pairing", None, "completed");
@@ -2254,6 +2286,7 @@ async fn full_runtime_handshake(
     id: Uuid,
     token_hash: [u8; 32],
     release_version: Option<String>,
+    platform: Option<DevicePlatform>,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -2291,7 +2324,7 @@ async fn full_runtime_handshake(
     };
     if *device_id != id
         || access_grant != &grant
-        || *execution_contract != FullRuntimeContract::OsUserNativeV1
+        || *execution_contract != FullRuntimeContract::for_access_mode(grant.mode())
     {
         send_agent_close(&mut socket, 1008, "full runtime grant mismatch").await;
         return;
@@ -2465,6 +2498,7 @@ async fn full_runtime_handshake(
             queue: tx,
             stop: stop_tx,
         });
+        remember_device_platform(i, id, generation, platform);
         Some(())
     })
     .is_none()
@@ -2546,6 +2580,7 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         .and_then(|value| value.to_str().ok())
         .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
         .map(str::to_owned);
+    let platform = authenticated_platform_claim(&h);
     if wire == AgentWire::Runtime {
         if s.with_current_bound_full(id, &sha, false, |i, _| {
             (!i.full_handshake_slots.contains_key(&id)).then_some(())
@@ -2562,7 +2597,9 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             // cap. The negotiated runtime result transport is bounded at 2MiB.
             .max_message_size(FULL_RUNTIME_MAX_FRAME)
             .max_frame_size(FULL_RUNTIME_MAX_FRAME)
-            .on_upgrade(move |socket| full_runtime_handshake(s, id, sha, release_version, socket));
+            .on_upgrade(move |socket| {
+                full_runtime_handshake(s, id, sha, release_version, platform, socket)
+            });
     }
     if wire == AgentWire::Verify {
         if s.with_current_pending_full(id, &sha, |i, _| {
@@ -2581,8 +2618,48 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             .on_upgrade(move |socket| full_grant_handshake(s, id, sha, socket));
     }
     ws.max_message_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| agent_conn(s, id, socket, release_version))
+        .on_upgrade(move |socket| agent_conn(s, id, socket, release_version, platform))
 }
+fn authenticated_platform_claim(h: &HeaderMap) -> Option<DevicePlatform> {
+    let mut values = h.get_all("x-aic-platform").iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    DevicePlatform::parse(value)
+}
+
+// Only called after Ready/ReadyAck was sent on the current authenticated
+// connection. Keep the prior valid claim when an old client omits metadata,
+// and don't change session health if optional display persistence fails.
+fn remember_device_platform(
+    i: &mut Inner,
+    id: Uuid,
+    generation: Uuid,
+    platform: Option<DevicePlatform>,
+) {
+    let Some(platform) = platform else { return };
+    let Some(device) = i
+        .devices
+        .get_mut(&id)
+        .filter(|d| !d.revoked && d.conn.as_ref().is_some_and(|c| c.generation == generation))
+    else {
+        return;
+    };
+    if device.platform == Some(platform) {
+        return;
+    }
+    if let Some(db) = &i.db {
+        if !db
+            .save_device_platform(id, &device.token_hash, platform)
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    device.platform = Some(platform);
+}
+
 async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = tokio::time::timeout(
         Duration::from_secs(1),
@@ -2593,7 +2670,13 @@ async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static st
     )
     .await;
 }
-async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: Option<String>) {
+async fn agent_conn(
+    s: Relay,
+    id: Uuid,
+    mut socket: WebSocket,
+    release_version: Option<String>,
+    platform: Option<DevicePlatform>,
+) {
     let generation = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, mut stop_rx) = watch::channel(ConnectionStop::Running);
@@ -2636,6 +2719,7 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: 
         disconnect(&s, id, generation);
         return;
     }
+    remember_device_platform(&mut s.inner.lock().unwrap(), id, generation, platform);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     let mut last_heard = Instant::now();
     loop {
@@ -3695,6 +3779,80 @@ mod installer_routes_tests {
     use sha2::{Digest, Sha256};
 
     #[tokio::test]
+    async fn dashboard_brand_and_early_theme_are_exact_public_assets() {
+        let relay = Relay::new(&secret()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, relay.router()).await.unwrap();
+        });
+        let origin = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let html = client
+            .get(&origin)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("href=\"/assets/commander-icon.svg\""));
+        assert!(
+            html.find("src=\"/assets/theme-init.js\"").unwrap()
+                < html.find("href=\"/assets/dashboard.css\"").unwrap()
+        );
+        assert!(html.contains("id=\"signin\" class=\"signin\" hidden"));
+        for (path, mime, expected) in [
+            (
+                "/assets/commander-icon.svg",
+                "image/svg+xml",
+                include_bytes!("../assets/ai-commander.svg").as_slice(),
+            ),
+            (
+                "/assets/theme-init.js",
+                "text/javascript; charset=utf-8",
+                include_bytes!("../web/theme-init.js").as_slice(),
+            ),
+        ] {
+            let url = format!("{origin}{path}");
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], mime);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(response.headers()["content-security-policy"], CSP);
+            assert!(!response.headers().contains_key("set-cookie"));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
+            assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+            assert_eq!(
+                client.post(&url).send().await.unwrap().status(),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+        }
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(include_bytes!("../assets/ai-commander.svg"))
+            ),
+            "c89325bfa28d6c0883e28db19893e59fcfc0d28180cc9523946d5f70abe80371"
+        );
+        assert_eq!(
+            client
+                .get(format!("{origin}/devices"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn versioned_bootstraps_are_exact_public_bytes_without_opening_owner_routes() {
         let relay = Relay::new(&secret()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3962,6 +4120,184 @@ mod device_release_notice_tests {
     };
 
     #[tokio::test]
+    async fn authenticated_device_platform_retains_only_valid_ready_claims() {
+        use std::os::unix::fs::DirBuilderExt;
+        let owner = secret();
+        let token = secret();
+        let other_token = secret();
+        let bound_token = secret();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let bound = Uuid::new_v4();
+        let temp = std::env::temp_dir().join(format!("aic-platform-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temp)
+            .unwrap();
+        let path = temp.join("relay.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            db.upsert(id, "fixture-a", &digest(&token), false).unwrap();
+            db.upsert(other, "fixture-b", &digest(&other_token), false)
+                .unwrap();
+            let binding = crate::device_binding::DeviceBinding::new(
+                "fixture-client".into(),
+                Uuid::new_v4(),
+                1,
+            )
+            .unwrap();
+            let event = Audit {
+                time: 1,
+                device: Some(bound),
+                event: "pairing".into(),
+                tool: None,
+                outcome: "completed_full_wire_pending".into(),
+            };
+            db.insert_full_pending(
+                bound,
+                "fixture-bound",
+                &digest(&bound_token),
+                &binding,
+                &serde_json::to_string(&event).unwrap(),
+            )
+            .unwrap();
+        }
+        let relay = Relay::persistent(&owner, &path).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = relay.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, serving.router()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/devices");
+        let read = || async {
+            client
+                .get(&url)
+                .header("connection", "close")
+                .bearer_auth(&owner)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let row = |rows: &Value, id: Uuid| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(id))
+                .unwrap()
+                .clone()
+        };
+        let request = |credential: &str, platforms: &[&str]| {
+            let mut request = format!("ws://{addr}/agent").into_client_request().unwrap();
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {credential}").parse().unwrap(),
+            );
+            for platform in platforms {
+                request
+                    .headers_mut()
+                    .append("x-aic-platform", platform.parse().unwrap());
+            }
+            request
+        };
+        assert_eq!(
+            client
+                .get(&url)
+                .header("connection", "close")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            matches!(connect_async(request(&secret(), &["linux"])).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::UNAUTHORIZED)
+        );
+        assert!(
+            matches!(connect_async(request(&bound_token, &["linux"])).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::FORBIDDEN)
+        );
+        assert!(
+            read()
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("platform").is_none())
+        );
+        for (claim, expected) in [
+            (vec![], None),
+            (vec!["Windows"], None),
+            (vec!["linux", "windows"], None),
+            (vec!["linux"], Some("linux")),
+            (vec![], Some("linux")),
+            (vec!["linux", "linux"], Some("linux")),
+            (vec!["windows"], Some("windows")),
+            (vec!["unknown"], Some("windows")),
+        ] {
+            let (mut socket, _) = connect_async(request(&token, &claim)).await.unwrap();
+            assert!(
+                matches!(socket.next().await.unwrap().unwrap(),ClientMessage::Text(text)
+                if serde_json::from_str::<Value>(&text).unwrap()["device_id"] == json!(id))
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let rows = read().await;
+                let current = row(&rows, id);
+                assert!(row(&rows, other).get("platform").is_none());
+                assert!(row(&rows, bound).get("platform").is_none());
+                if current["status"] == "online"
+                    && current.get("platform").and_then(Value::as_str) == expected
+                {
+                    assert_eq!(
+                        row(&relay.list_mcp(), id)
+                            .get("platform")
+                            .and_then(Value::as_str),
+                        expected
+                    );
+                    break;
+                }
+                assert!(Instant::now() < deadline, "platform claim did not appear");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            socket.close(None).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let current = row(&read().await, id);
+                if current["status"] == "offline" {
+                    assert_eq!(current.get("platform").and_then(Value::as_str), expected);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "connection not cleaned up");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        task.abort();
+        let _ = task.await;
+        drop(relay);
+        let restored = Relay::persistent(&owner, &path).unwrap();
+        assert_eq!(row(&restored.list(), id)["platform"], "windows");
+        assert_eq!(row(&restored.list(), id)["status"], "offline");
+        assert!(row(&restored.list(), other).get("platform").is_none());
+        assert!(row(&restored.list(), bound).get("platform").is_none());
+        assert!(
+            !restored
+                .list_mcp()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == json!(bound))
+        );
+        drop(restored);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
     async fn authenticated_release_claim_is_connection_local_and_advisory() {
         let owner = secret();
         let relay = Relay::new(&owner).unwrap();
@@ -3980,6 +4316,7 @@ mod device_release_notice_tests {
                         revoked: false,
                         conn: None,
                         binding: None,
+                        platform: None,
                     },
                 );
             }
@@ -4176,6 +4513,7 @@ mod dormant_client_binding_tests {
                         stop,
                     }),
                     binding: Some(b),
+                    platform: None,
                 },
             );
             i.calls.insert(old, stale);
@@ -4360,6 +4698,7 @@ mod stale_wire_pending_tests {
                             stop,
                         }),
                         binding: Some(grant),
+                        platform: None,
                     },
                 );
                 i.calls.insert(call_id, record);

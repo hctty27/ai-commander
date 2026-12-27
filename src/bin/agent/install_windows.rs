@@ -672,6 +672,80 @@ fn upgrade_os_user(
     Ok(())
 }
 
+pub fn upgrade_tray(args: &[String]) -> Result<()> {
+    require_unprivileged("upgrade the tray as the current ordinary device user")?;
+    let (mut path, mut tray_source, mut digest, mut from_digest) = (None, None, None, None);
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let slot = match flag.as_str() {
+            "--prefix" => &mut path,
+            "--tray-source" => &mut tray_source,
+            "--sha256" => &mut digest,
+            "--from-sha256" => &mut from_digest,
+            _ => anyhow::bail!("unknown tray upgrade option {flag}"),
+        };
+        ensure!(slot.is_none(), "duplicate {flag}");
+        *slot = Some(
+            iter.next()
+                .context("missing tray upgrade option value")?
+                .clone(),
+        );
+    }
+    let path = PathBuf::from(path.context("missing --prefix")?);
+    let source_path = PathBuf::from(tray_source.context("missing --tray-source")?);
+    ensure!(
+        path.is_absolute() && source_path.is_absolute(),
+        "tray upgrade requires absolute paths"
+    );
+    text_path(&path)?;
+    text_path(&source_path)?;
+    let digest = validate_digest(&digest.context("missing --sha256")?)?;
+    let from = from_digest.context("missing --from-sha256 (or absent)")?;
+    let expected = if from == "absent" {
+        None
+    } else {
+        Some(validate_digest(&from)?)
+    };
+    let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let initial: Launch = serde_json::from_slice(&prefix.read_launch()?)?;
+    validate_dormant_config(&initial)?;
+    let receipt = initial
+        .os_user_grant
+        .as_ref()
+        .context("missing OS-user receipt")?;
+    prefix.bind_dormant_anchor(&initial.root, receipt.relay_origin(), receipt)?;
+    let launch = prefix.launch_record()?;
+    let current: Launch = serde_json::from_slice(launch.bytes())?;
+    ensure!(
+        current == initial && serde_json::to_vec_pretty(&current)? == launch.bytes(),
+        "tray upgrade requires exact canonical stored launch"
+    );
+    let lock = prefix.lock_dormant_pair(true, &launch)?;
+    let source = MappedArtifact::open()?;
+    ensure!(
+        source.digest()? == current.sha256,
+        "tray upgrade requires exact current verified agent artifact"
+    );
+    let _image = prefix.verify_service_executable(&current.sha256)?;
+    let pair = prefix.dormant_pair_record()?;
+    let paired: OsUserPairRecord = serde_json::from_slice(pair.bytes())
+        .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+    paired.validate_local_binding(receipt)?;
+    prefix.upgrade_tray(
+        &source_path,
+        expected.as_deref(),
+        &digest,
+        &lock,
+        &launch,
+        &pair,
+    )?;
+    prefix.recheck_dormant_pair(&pair)?;
+    println!(
+        "Verified Windows tray artifact; existing local consent and paired credential retained; no device was started."
+    );
+    Ok(())
+}
+
 pub fn upgrade(args: &[String]) -> Result<()> {
     require_unprivileged("upgrade as a dedicated non-admin device user")?;
     let (mut path, mut digest, mut from_digest) = (None, None, None);
