@@ -1,0 +1,45 @@
+name: Current independent Agent and Cloud mixed fixture proof
+on:
+  push:
+    branches: ["test/current-mixed-workspace-once"]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact detached source and fixture syntax
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = "e89fb699d937f81e01e475dccde7eb4f8317d723"
+          test "$(git rev-parse HEAD^^{tree})" = "c521c03a269092606c495619a445661aa80365e6"
+          python3 -m py_compile agent/tests/stage_mixed_workspace.py
+          rustup toolchain install 1.91.1 --profile minimal
+      - name: Independently build actual Agent and Cloud binaries exactly once
+        run: |
+          set -euxo pipefail
+          env -u AIC_RELEASE_VERSION cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
+          cargo +1.91.1 build --manifest-path cloud/Cargo.toml --locked --bin server --bin auth_server
+          test ! -e cloud/target/debug/agent
+          test ! -e agent/target/debug/server
+          sha256sum agent/target/debug/agent cloud/target/debug/server cloud/target/debug/auth_server
+      - name: Stage current mixed test-only layout with source and artifact hashes
+        run: |
+          set -euxo pipefail
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-proof" --bin agent --bin server --bin auth_server
+          cat "$RUNNER_TEMP/aic-mixed-proof/mixed-fixture-evidence.json"
+          test "$(sha256sum < agent/target/debug/agent)" = "$(sha256sum < "$RUNNER_TEMP/aic-mixed-proof/target/debug/agent")"
+          test "$(sha256sum < cloud/target/debug/server)" = "$(sha256sum < "$RUNNER_TEMP/aic-mixed-proof/target/debug/server")"
+      - name: Actual current legacy metadata and authenticated two-account native matrix
+        run: |
+          set -euxo pipefail
+          python3 "$RUNNER_TEMP/aic-mixed-proof/tests/device_metadata_parity.py"
+          AIC_TENANT_RELAY_MATRIX=1 python3 "$RUNNER_TEMP/aic-mixed-proof/tests/tenant_account_http.py"
