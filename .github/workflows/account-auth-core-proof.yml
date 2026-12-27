@@ -1,0 +1,72 @@
+name: Dormant local credential and transactional mail proof
+on:
+  push:
+    branches: ['experiment/account-auth-core-proof']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-account-credential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact nonactivating candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "c35d82228a1379d1084931872189c7c07058f25a"
+          git checkout --detach "c35d82228a1379d1084931872189c7c07058f25a"
+          test "$(git rev-parse 'HEAD^{tree}')" = "a0397838773c0f0207ca48a503680bdf228dfba3"
+          git diff HEAD^ HEAD --name-only
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: aic-account-proof-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/account-auth-proof/Cargo.toml') }}
+      - name: Resolve exact independent proof lock and record formatting
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 generate-lockfile --manifest-path tests/account-auth-proof/Cargo.toml
+          echo ACCOUNT_LOCK_BEGIN
+          cat tests/account-auth-proof/Cargo.lock
+          echo ACCOUNT_LOCK_END
+          cargo +1.91.1 fmt --manifest-path tests/account-auth-proof/Cargo.toml --all
+          echo ACCOUNT_FMT_BEGIN
+          git diff -- src/account_auth.rs src/account_mail.rs tests/account-auth-proof/src/lib.rs
+          echo ACCOUNT_FMT_END
+          git hash-object src/account_auth.rs src/account_mail.rs tests/account-auth-proof/src/lib.rs tests/account-auth-proof/Cargo.lock
+          cargo +1.91.1 fmt --manifest-path tests/account-auth-proof/Cargo.toml --check
+          cargo +1.91.1 tree --locked --manifest-path tests/account-auth-proof/Cargo.toml > "$RUNNER_TEMP/account-tree.txt"
+          head -100 "$RUNNER_TEMP/account-tree.txt"
+      - name: Compile locked credential module and mock transport
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --manifest-path tests/account-auth-proof/Cargo.toml --locked --no-run --message-format=json > "$RUNNER_TEMP/account-test-build.jsonl"
+          python3 - "$RUNNER_TEMP/account-test-build.jsonl" "$RUNNER_TEMP/account-test-exe" <<'PY'
+          import json, pathlib, sys
+          records=[json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+          executables=[x['executable'] for x in records if x.get('reason')=='compiler-artifact' and x.get('profile',{}).get('test') and x.get('executable')]
+          assert len(executables)==1,executables
+          pathlib.Path(sys.argv[2]).write_text(executables[0])
+          PY
+      - name: Actual ordinary-user isolated SQLite and Argon2/mailer unit proof, network disabled
+        run: |
+          set -euo pipefail
+          bin="$(cat "$RUNNER_TEMP/account-test-exe")"
+          sudo unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$bin" --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: account-auth-proof-source-lock
+          path: |
+            src/account_auth.rs
+            src/account_mail.rs
+            tests/account-auth-proof/Cargo.lock
+            tests/account-auth-proof/src/lib.rs
+          if-no-files-found: error
