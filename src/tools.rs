@@ -1,4 +1,5 @@
 use crate::agent_state::Store;
+use crate::local_policy::{Access, LocalPolicy};
 use crate::process::{PROCESS_TOOLS, Processes};
 use crate::search::{SEARCH_TOOLS, Searches};
 use crate::wire::{fail, ok};
@@ -482,13 +483,20 @@ mod sheet_example_tests {
     }
 }
 
+struct RootCapability {
+    root: PathBuf,
+    dir: Dir,
+    writable: bool,
+}
 pub struct Executor {
     root: PathBuf,
     dir: Dir,
     allow_write: bool,
-    config: DeviceConfig,
-    processes: Processes,
-    searches: Searches,
+    config: Arc<DeviceConfig>,
+    processes: Arc<Processes>,
+    searches: Arc<Searches>,
+    policy: Option<LocalPolicy>,
+    additional_roots: Vec<RootCapability>,
 }
 impl Executor {
     pub fn new(root: &Path) -> Result<Self> {
@@ -499,12 +507,14 @@ impl Executor {
         );
         let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
         Ok(Self {
-            processes: Processes::new(root.clone()),
-            searches: Searches::new(),
+            processes: Arc::new(Processes::new(root.clone())),
+            searches: Arc::new(Searches::new()),
             root,
             dir,
             allow_write: false,
-            config: DeviceConfig::default(),
+            config: Arc::new(DeviceConfig::default()),
+            policy: None,
+            additional_roots: Vec::new(),
         })
     }
     pub fn disconnect(&self) -> Result<()> {
@@ -519,16 +529,111 @@ impl Executor {
     }
     pub fn with_store(mut self, store: Arc<Store>) -> Result<Self> {
         store.validate_root(&self.root)?;
-        self.config = DeviceConfig::with_store(store)?;
+        for grant in &self.additional_roots {
+            store.validate_root(&grant.root)?;
+        }
+        self.config = Arc::new(DeviceConfig::with_store(store)?);
         Ok(self)
     }
+    // Scoped views are internal and live only for a single file operation.
+    // The consuming builder runs before any such view exists.
     pub fn with_commands(mut self, commands: Vec<String>) -> Self {
-        self.processes.set_allowed(commands);
+        Arc::get_mut(&mut self.processes)
+            .expect("unique startup process state")
+            .set_allowed(commands);
         self
     }
     pub fn with_review_commands(mut self, commands: Vec<String>) -> Self {
-        self.processes.set_review_commands(commands);
+        Arc::get_mut(&mut self.processes)
+            .expect("unique startup process state")
+            .set_review_commands(commands);
         self
+    }
+    /// Explicit process-lifetime local opt-in. No remote tool can call this,
+    /// and no persisted policy is implied by this constructor.
+    pub fn with_local_policy(mut self, policy: LocalPolicy, store: Arc<Store>) -> Result<Self> {
+        let actual_state = store.history_file();
+        let exe = std::env::current_exe()?;
+        let protected = [
+            actual_state.parent().context("missing protected state")?.to_owned(),
+            exe.parent().context("missing executable parent")?.to_owned(),
+        ];
+        policy.encode(&protected)?;
+        ensure!(
+            policy.roots().first().is_some_and(|grant| grant.path() == self.root),
+            "local policy primary root must match startup root"
+        );
+        store.validate_root(&self.root)?;
+        let mut additional = Vec::new();
+        for grant in &policy.roots()[1..] {
+            store.validate_root(grant.path())?;
+            let dir = Dir::open_ambient_dir(grant.path(), ambient_authority())?;
+            store.validate_root(grant.path())?;
+            additional.push(RootCapability {
+                root: grant.path().to_owned(),
+                dir,
+                writable: grant.writable(),
+            });
+        }
+        self.allow_write = policy.roots()[0].writable();
+        self = self.with_commands(policy.allowed_commands().to_vec())
+            .with_review_commands(policy.review_commands().to_vec());
+        self.additional_roots = additional;
+        self.policy = Some(policy);
+        self.with_store(store)
+    }
+    // The selected secondary scope borrows the SAME configuration, terminal
+    // and search state via Arc, not a newly constructed agent.
+    fn scope_for(&self, path: &Path, access: Access) -> Result<Option<Self>> {
+        let Some(policy) = &self.policy else {
+            return Ok(None);
+        };
+        let selected = policy.select(path, access)?;
+        if selected.root_index() == 0 {
+            return Ok(None);
+        }
+        let grant = &self.additional_roots[selected.root_index() - 1];
+        Ok(Some(Self {
+            root: grant.root.clone(),
+            dir: grant.dir.try_clone()?,
+            allow_write: grant.writable,
+            config: Arc::clone(&self.config),
+            processes: Arc::clone(&self.processes),
+            searches: Arc::clone(&self.searches),
+            policy: None,
+            additional_roots: Vec::new(),
+        }))
+    }
+    fn add_policy_config(&self, config: &mut Value) {
+        if let Some(policy) = &self.policy {
+            let roots = policy.roots().iter().map(|r| r.path()).collect::<Vec<_>>();
+            config["allowedDirectories"] = json!(roots);
+            config["fileWriteEnabled"] = json!(policy.roots().iter().any(|r| r.writable()));
+            config["fileRootPermissions"] = json!(policy.roots().iter().map(|r| {
+                json!({"path":r.path(),"writable":r.writable()})
+            }).collect::<Vec<_>>());
+            config["localPolicyPersistence"] = json!("explicit startup only");
+            if config.get("systemInfo").is_some() {
+                config["systemInfo"]["examplePaths"]["accessible"] = json!(roots);
+            }
+        }
+    }
+    fn render_config(&self) -> Result<Value> {
+        let mut result = self.config.render(&self.root, self.allow_write, self.processes.is_allowed())?;
+        if self.policy.is_some() {
+            let config = &mut result["structuredContent"]["config"];
+            self.add_policy_config(config);
+            let config = config.clone();
+            if let Some(entries) = result["structuredContent"]["entries"].as_array_mut() {
+                for entry in entries {
+                    if entry["key"] == "allowedDirectories" {
+                        entry["value"] = config["allowedDirectories"].clone();
+                    }
+                }
+            }
+            result["content"][0]["text"] = json!(format!("Current configuration:\n{}", serde_json::to_string_pretty(&config)?));
+        }
+        Ok(result)
     }
     pub fn invoke_reviewed_start(&self, a: &Value) -> Value {
         self.processes
@@ -540,6 +645,11 @@ impl Executor {
     }
     fn relative(&self, p: &str) -> Result<PathBuf> {
         let p = Path::new(p);
+        if let Some(policy) = &self.policy {
+            if let Ok(selected) = policy.select(p, Access::Read) {
+                ensure!(selected.root_index() == 0, "secondary root unsupported for this operation");
+            }
+        }
         let rel = if p.is_absolute() {
             let relative = p.strip_prefix(&self.root);
             #[cfg(windows)]
@@ -1929,8 +2039,12 @@ impl Executor {
         let read_limit = self.config.read_limit();
         for path in paths {
             let path = path.as_str().context("path must be string")?;
-            let result =
-                self.read_local_typed(&json!({"path":path,"length":read_limit}), allow_shrink);
+            let args = json!({"path":path,"length":read_limit});
+            let result = self.scope_for(Path::new(path), Access::Read)
+                .and_then(|scope| match scope {
+                    Some(scope) => scope.read_local_typed(&args, allow_shrink),
+                    None => self.read_local_typed(&args, allow_shrink),
+                });
             let (result, ext, prior, example) = match result {
                 Ok(v) => v,
                 Err(e) => {
@@ -2069,6 +2183,58 @@ impl Executor {
         Ok(result)
     }
     pub fn invoke(&self, name: &str, a: &Value) -> Value {
+        if let Some(policy) = &self.policy {
+            // Unconverted path-bearing tools continue using only the primary
+            // capability. Reject selected secondary top-level paths up front
+            // even when a format-specific branch would ignore one argument.
+            let primary_only: &[&str] = match name {
+                "write_pdf" => &["path", "outputPath"],
+                "edit_block" => &["file_path"],
+                "move_file" => &["source", "destination"],
+                "create_directory" | "start_search" => &["path"],
+                _ => &[],
+            };
+            for field in primary_only {
+                if let Some(path) = a[*field].as_str() {
+                    if policy.select(Path::new(path), Access::Read).is_ok_and(|selected| selected.root_index() != 0) {
+                        return fail("secondary root unsupported for this operation");
+                    }
+                }
+            }
+            if matches!(name, "write_pdf" | "edit_block") {
+                for field in ["basedir", "outputPath"] {
+                    if let Some(path) = a["options"][field].as_str() {
+                        if policy.select(Path::new(path), Access::Read).is_ok_and(|selected| selected.root_index() != 0) {
+                            return fail("secondary root unsupported for this operation");
+                        }
+                    }
+                }
+            }
+            let access = match name {
+                "read_file" if !a["isUrl"].as_bool().unwrap_or(false) => Some(Access::Read),
+                "list_directory" | "get_file_info" => Some(Access::Read),
+                "write_file" => Some(Access::Write),
+                _ => None,
+            };
+            if let Some(access) = access {
+                if let Some(path) = a["path"].as_str() {
+                    match self.scope_for(Path::new(path), access) {
+                        Ok(Some(scope)) => {
+                            if name == "write_file" {
+                                let ext = file_view::extension(Path::new(path));
+                                if documents::is_special(&ext) || file_view::image_mime(&ext, false).is_some()
+                                    || matches!(ext.as_str(), "pdf" | "xlsx" | "docx" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
+                                    return fail("secondary root supports only ordinary text writes");
+                                }
+                            }
+                            return scope.invoke(name, a);
+                        }
+                        Ok(None) => {}
+                        Err(e) => return fail(format!("{e:#}")),
+                    }
+                }
+            }
+        }
         if PROCESS_TOOLS.contains(&name) {
             return self.processes.invoke(name, a, self.config.read_limit());
         }
@@ -2119,10 +2285,7 @@ impl Executor {
             return self.searches.invoke(name, a, &self.dir, &self.root, path);
         }
         if name == "get_config" {
-            return self
-                .config
-                .render(&self.root, self.allow_write, self.processes.is_allowed())
-                .unwrap_or_else(|e| fail(format!("{e:#}")));
+            return self.render_config().unwrap_or_else(|e| fail(format!("{e:#}")));
         }
         match self.execute(name, a) {
             Ok(v) => {
@@ -2174,6 +2337,14 @@ impl Executor {
         if name == "set_config_value" {
             let key = a["key"].as_str().context("missing config key")?;
             let value = a.get("value").context("missing config value")?;
+            if self.policy.is_some() {
+                let applied = self.config.update(key, value)?;
+                let mut config = self.config.base(&self.root, self.allow_write, self.processes.is_allowed());
+                self.add_policy_config(&mut config);
+                return Ok(format!("Successfully set {key} to {}\n\nUpdated configuration:\n{}",
+                    serde_json::to_string_pretty(&applied)?,
+                    serde_json::to_string_pretty(&config)?));
+            }
             return self.config.set_response(
                 key,
                 value,
