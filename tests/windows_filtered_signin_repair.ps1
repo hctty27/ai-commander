@@ -1,0 +1,170 @@
+# Actual filtered-admin current-account login-task repair proof.
+# Only on disposable hosted runner with genuine interactive user token. Never
+# create/grant an administrator account, use SYSTEM, or change UAC/rights.
+param([Parameter(Mandatory=$true)][string]$Agent)
+$ErrorActionPreference='Stop'
+if(!$env:GITHUB_ACTIONS -or !$env:RUNNER_TEMP){throw 'Disposable CI only'}
+$id=[Security.Principal.WindowsIdentity]::GetCurrent()
+$principal=[Security.Principal.WindowsPrincipal]::new($id)
+$sid=$id.User.Value
+if(!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $sid -in @('S-1-5-18','S-1-5-19','S-1-5-20')){throw 'Hosted parent must be actual disposable admin user, not a service'}
+if(-not(Get-LocalGroupMember -SID 'S-1-5-32-544'|Where-Object {$_.SID.Value -ceq $sid})){throw 'No actual local admin-member identity in disposable runner'}
+$utf8=[Text.UTF8Encoding]::new($false)
+$nonce=[Guid]::NewGuid().ToString('N')
+$base=Join-Path "$env:SystemDrive\" ('aic-filtered-repair-'+$nonce)
+$prefix=Join-Path $base 'installed'
+$canonical='\\?\'+$prefix
+$hash=[Security.Cryptography.SHA256]::Create()
+try{$taskId=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid+'|'+$canonical))).Replace('-','').Substring(0,24)}finally{$hash.Dispose()}
+$taskName='AI-Commander-Boot-'+$taskId
+$bootstrapName='AI-Commander-Test-Login-'+$nonce
+$svc=New-Object -ComObject Schedule.Service;$svc.Connect();$folder=$svc.GetFolder('\')
+function Assert([bool]$ok,[string]$label){if(!$ok){throw $label};Write-Output ('PASS '+$label)}
+function ExactTask([string]$name){try{return $folder.GetTask($name)}catch{if($_.Exception.HResult -ne -2147024894){throw};return $null}}
+function WaitPath([string]$path,[int]$seconds){
+    $end=[DateTime]::UtcNow.AddSeconds($seconds)
+    do{if(Test-Path -LiteralPath $path){return};Start-Sleep -Milliseconds 200}while([DateTime]::UtcNow -lt $end)
+    throw "Timed out waiting for $([IO.Path]::GetFileName($path))"
+}
+$mock=$null;$failure=$null;$boot=$null
+try{
+    Assert (-not(ExactTask $taskName) -and -not(ExactTask $bootstrapName)) 'exact disposable tasks absent'
+    New-Item -ItemType Directory -Path $base|Out-Null
+    & icacls.exe $base /grant "*$($sid):(OI)(CI)M"|Out-Null
+    if($LASTEXITCODE -ne 0){throw 'Disposable test working path ACL failed'}
+    [IO.File]::WriteAllText((Join-Path $base 'standard-sentinel.txt'),'SYNTHETIC BOOT READ',$utf8)
+    $mockDir=Join-Path $base 'mock';New-Item -ItemType Directory -Path $mockDir|Out-Null
+    $mockSource=(Resolve-Path 'tests/windows_os_user_scheduler_mock.py').Path
+    $python=(Get-Command python.exe).Source
+    $mock=Start-Process -FilePath $python -ArgumentList @('-u',('"{0}"' -f $mockSource),('"{0}"' -f $mockDir)) -RedirectStandardOutput (Join-Path $mockDir 'stdout') -RedirectStandardError (Join-Path $mockDir 'stderr') -PassThru
+    $null=$mock.Handle;WaitPath (Join-Path $mockDir 'ready.json') 20
+    $r=Get-Content -LiteralPath (Join-Path $mockDir 'ready.json') -Raw|ConvertFrom-Json
+    $origin=([Uri]$r.origin).GetLeftPart([UriPartial]::Authority)
+    Assert ($origin -cmatch '^http://127\.0\.0\.1:[0-9]+$') 'exact synthetic loopback relay'
+    $artifact=Join-Path $base 'agent.exe';Copy-Item -LiteralPath (Resolve-Path $Agent).Path -Destination $artifact
+    $artifactHash=(Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+    $len=(Get-Item -LiteralPath $artifact).Length
+    $raw=[IO.File]::ReadAllText((Resolve-Path 'scripts/windows-os-user-repair-signin-candidate.ps1').Path)
+    # Test-only fixture substitutes exact approved synthetic compiled image,
+    # known test relay and unique installation path; no product override.
+    $subs=@(
+        @("AgentSha='0660218a32f72a7db08bac8310797d0cf19bb41c3b734fa6ee3d993c6389d01d'","AgentSha='$artifactHash'"),
+        @("AgentLength=10805760","AgentLength=$len"),
+        @("Relay='https://ai-commander.hcsi.cc'","Relay='$origin'"),
+        @('$prefix=FixedPath (Join-Path $local ''ai-commander'')',('$prefix=FixedPath '''+$prefix+''''))
+    )
+    foreach($sub in $subs){Assert (([regex]::Matches($raw,[regex]::Escape($sub[0]))).Count -eq 1) 'exact fixture substitution boundary';$raw=$raw.Replace($sub[0],$sub[1])}
+    [IO.File]::WriteAllText((Join-Path $base 'repair.ps1'),$raw,$utf8)
+    $worker=@'
+$ErrorActionPreference='Stop'
+$base='__BASE__'
+$prefix='__PREFIX__'
+$sid='__SID__'
+$artifactHash='__HASH__'
+$origin='__ORIGIN__'
+$taskName='__TASK__'
+try{
+    $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+    $p=[Security.Principal.WindowsPrincipal]::new($id)
+    if($id.User.Value -cne $sid -or $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Bootstrap did not start as exact filtered user'}
+    # Read-only current native token info: real UAC filtered token, not just SID.
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class TestToken {
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int cls,out int value,int size,out int used);
+ public static int Int32Info(IntPtr token,int cls) { int v,n;if(!GetTokenInformation(token,cls,out v,4,out n))throw new System.ComponentModel.Win32Exception();return v; }
+}
+"@
+    if([TestToken]::Int32Info($id.Token,18) -ne 3 -or [TestToken]::Int32Info($id.Token,20) -ne 0){throw 'No genuine UAC limited token'}
+    Write-Output 'PASS exact genuine UAC-filtered administrator-member token, not elevated'
+    $cwd=[Environment]::GetFolderPath('UserProfile')
+    $artifact=Join-Path $base 'agent.exe'
+    if(Test-Path -LiteralPath $prefix){throw 'Test prefix unexpectedly exists'}
+    & $artifact install --prefix $prefix --sha256 $artifactHash --relay $origin --root $cwd --name good --access-mode os-user --confirm-os-user-access --allow-remote-https
+    if($LASTEXITCODE -ne 0){throw 'Native installation failed under actual limited token'}
+    $installed=Join-Path $prefix 'agent.exe'
+    & $installed remote --pair-os-user --prefix $prefix
+    if($LASTEXITCODE -ne 0){throw 'Native fixture pairing failed'}
+    & $installed remote --verify-os-user --prefix $prefix
+    if($LASTEXITCODE -ne 0){throw 'Native fixture dormant verify failed'}
+    $beforeLaunch=(Get-FileHash -LiteralPath (Join-Path $prefix 'launch.json') -Algorithm SHA256).Hash
+    $beforePair=(Get-FileHash -LiteralPath (Join-Path $prefix 'os-user-pair.json') -Algorithm SHA256).Hash
+    $env:AIC_REPAIR_FIXTURE_ANSWER='CANCEL'
+    $global:RepairPrompts=0
+    function Read-Host{param([string]$Prompt);if($Prompt -cne 'Type REPAIR to approve this sign-in startup task'){throw 'Unexpected prompt'};$global:RepairPrompts++;return $env:AIC_REPAIR_FIXTURE_ANSWER}
+    $cancelled=$false
+    try{& (Join-Path $base 'repair.ps1')}catch{$cancelled=$_.Exception.Message -ceq 'Cancelled; no startup task was created.'}
+    if(!$cancelled -or $global:RepairPrompts -ne 1){throw 'Cancellation boundary failed'}
+    $env:AIC_REPAIR_FIXTURE_ANSWER='REPAIR'
+    $out=@(& (Join-Path $base 'repair.ps1') 6>&1)
+    $out|Write-Output
+    if($global:RepairPrompts -ne 2 -or ($out|Out-String) -notmatch 'Exact same-account least-privilege sign-in task is running'){throw 'Actual repair did not register/start'}
+    if((Get-FileHash -LiteralPath (Join-Path $prefix 'launch.json') -Algorithm SHA256).Hash -cne $beforeLaunch -or (Get-FileHash -LiteralPath (Join-Path $prefix 'os-user-pair.json') -Algorithm SHA256).Hash -cne $beforePair){throw 'Existing authorization or pairing changed'}
+    $duplicate=$false
+    try{& (Join-Path $base 'repair.ps1')}catch{$duplicate=$_.Exception.Message -match 'exact startup task already exists'}
+    if(!$duplicate -or $global:RepairPrompts -ne 2){throw 'Same-account duplicate task was not refused without another prompt'}
+    [IO.File]::WriteAllText((Join-Path $base 'worker-ok'),'actual same-account repair succeeded and existing receipts preserved')
+    $deadline=[DateTime]::UtcNow.AddSeconds(90)
+    do{if(Test-Path -LiteralPath (Join-Path $base 'task-stopped')){break};Start-Sleep -Milliseconds 200}while([DateTime]::UtcNow -lt $deadline)
+    if(!(Test-Path -LiteralPath (Join-Path $base 'task-stopped'))){throw 'No parent exact stopped signal; refuse to remove live installation'}
+    Remove-Item -LiteralPath $prefix -Recurse -Force -ErrorAction Stop
+    if(Test-Path -LiteralPath $prefix){throw 'Exact owner installation cleanup failed'}
+    [IO.File]::WriteAllText((Join-Path $base 'worker-finished'),'exact ordinary owner cleanup succeeded')
+}catch{[IO.File]::WriteAllText((Join-Path $base 'worker-failure'),$_.Exception.Message);exit 1}
+'@
+    $worker=$worker.Replace('__BASE__',$base).Replace('__PREFIX__',$prefix).Replace('__SID__',$sid).Replace('__HASH__',$artifactHash).Replace('__ORIGIN__',$origin).Replace('__TASK__',$taskName)
+    $workerPath=Join-Path $base 'worker.ps1';[IO.File]::WriteAllText($workerPath,$worker,[Text.UTF8Encoding]::new($true))
+    $tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)|Out-Null
+    Assert ($errors.Count -eq 0) 'exact fixture worker PS5 syntax'
+    # A genuine logged-on interactive token must already exist. This creates
+    # only an ephemeral LeastPrivilege bootstrap of the hosted runner's own
+    # existing account; no new principal/group/UAC/password/logon-rights.
+    $d=$svc.NewTask(0)
+    $d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
+    $d.Settings.Enabled=$true;$d.Settings.AllowDemandStart=$true;$d.Settings.ExecutionTimeLimit='PT3M'
+    $d.Settings.MultipleInstances=2;$d.Settings.DisallowStartIfOnBatteries=$false
+    $exec=$d.Actions.Create(0);$exec.Path=[IO.Path]::Combine([Environment]::GetFolderPath('System'),'WindowsPowerShell\v1.0\powershell.exe')
+    $exec.Arguments='-NoProfile -NonInteractive -Command "& { & '''+$workerPath+''' *> '''+(Join-Path $base 'worker.log')+''' }"'
+    $exec.WorkingDirectory=$base
+    $boot=$folder.RegisterTaskDefinition($bootstrapName,$d,2,$id.Name,$null,3,$null)
+    $null=$boot.Run($null)
+    $deadline=[DateTime]::UtcNow.AddSeconds(55)
+    do{
+        if(Test-Path -LiteralPath (Join-Path $base 'worker-failure')){throw ('Actual filtered fixture failed: '+[IO.File]::ReadAllText((Join-Path $base 'worker-failure')))}
+        if(Test-Path -LiteralPath (Join-Path $base 'worker-ok')){break}
+        Start-Sleep -Milliseconds 200
+    }while([DateTime]::UtcNow -lt $deadline)
+    Assert (Test-Path -LiteralPath (Join-Path $base 'worker-ok')) 'actual genuine filtered interactive token exists and repair ran; no synthetic emulation'
+    WaitPath (Join-Path $mockDir 'resume-ready') 30
+    $task=ExactTask $taskName
+    $definition=$task.Definition
+    Assert ($task.State -eq 4 -and $definition.Principal.LogonType -eq 3 -and $definition.Principal.RunLevel -eq 0 -and $definition.Triggers.Count -eq 1 -and $definition.Triggers.Item(1).Type -eq 9 -and $definition.Actions.Count -eq 1 -and $definition.Actions.Item(1).Path -ceq ($canonical+'\agent.exe') -and $definition.Actions.Item(1).Arguments -ceq ('remote --resume-os-user --prefix "'+$canonical+'"')) 'actual same-account InteractiveToken LogonTrigger LeastPrivilege task running'
+    [IO.File]::WriteAllText((Join-Path $mockDir 'owner-revoke'),'synthetic owner revoke')
+    $deadline=[DateTime]::UtcNow.AddSeconds(30)
+    do{$task=ExactTask $taskName;$stats=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw|ConvertFrom-Json;if($task.State -eq 3 -and $task.LastTaskResult -eq 0 -and @($stats.runtime[1].frames) -contains 'resume_closed'){break};Start-Sleep -Milliseconds 200}while([DateTime]::UtcNow -lt $deadline)
+    Assert ($task.State -eq 3 -and $task.LastTaskResult -eq 0 -and $stats.start -eq 1 -and $stats.poll -eq 2 -and $stats.unexpected -eq 0 -and @($stats.runtime).Count -eq 2 -and $stats.runtime[1].jobs -eq 1 -and @($stats.runtime[1].frames) -contains 'resume_closed') 'actual active native read and owner revoke stopped without new pairing'
+    $folder.DeleteTask($taskName,0)
+    [IO.File]::WriteAllText((Join-Path $base 'task-stopped'),'exact stopped task removed')
+    WaitPath (Join-Path $base 'worker-finished') 30
+    Assert (-not(Test-Path -LiteralPath $prefix)) 'actual owner cleanup'
+}catch{$failure=$_.Exception.Message;Write-Output ('FAIL '+$failure)}
+finally{
+    if($mockDir -and (Test-Path -LiteralPath $mockDir) -and -not(Test-Path -LiteralPath (Join-Path $mockDir 'owner-revoke'))){[IO.File]::WriteAllText((Join-Path $mockDir 'owner-revoke'),'synthetic owner revoke')}
+    # No real task or user profile cleanup. Only exact test task names;
+    # never force-stop an active candidate. Report any retained task.
+    foreach($n in @($taskName,$bootstrapName)){
+        $task=ExactTask $n
+        if($task){
+            $deadline=[DateTime]::UtcNow.AddSeconds(30)
+            do{$task=ExactTask $n;if($task.State -eq 3){break};Start-Sleep -Milliseconds 200}while([DateTime]::UtcNow -lt $deadline)
+            if($task.State -eq 3){$folder.DeleteTask($n,0)}else{$failure='Exact disposable task still running; no force stop/delete';Write-Warning $failure}
+        }
+    }
+    if($mock -and -not $mock.HasExited){$mock.Kill();[void]$mock.WaitForExit(10000)}
+    if(Test-Path -LiteralPath (Join-Path $base 'worker.log')){Get-Content -LiteralPath (Join-Path $base 'worker.log')}
+    if($mockDir -and (Test-Path -LiteralPath (Join-Path $mockDir 'stats.json'))){Get-Content -LiteralPath (Join-Path $mockDir 'stats.json')}
+    if(-not(ExactTask $taskName) -and -not(ExactTask $bootstrapName) -and -not(Test-Path -LiteralPath $prefix) -and (Test-Path -LiteralPath $base)){Remove-Item -LiteralPath $base -Recurse -Force}
+    if(Test-Path -LiteralPath $base){$failure='Exact disposable fixture retained; no broad cleanup'}
+}
+if($failure){throw $failure}
