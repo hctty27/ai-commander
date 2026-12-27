@@ -130,12 +130,9 @@ pub struct FullPairStartResponse {
     pub requested_access: AccessMode,
 }
 
-pub(crate) fn canonical_device_secret(value: &str) -> bool {
-    value.len() == 43
-        && URL_SAFE_NO_PAD
-            .decode(value)
-            .is_ok_and(|bytes| bytes.len() == 32 && URL_SAFE_NO_PAD.encode(bytes) == value)
-}
+#[path = "wire_secret.rs"]
+mod device_secret;
+pub(crate) use device_secret::canonical_device_secret;
 
 impl FullPairStartResponse {
     pub fn valid(&self) -> bool {
