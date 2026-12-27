@@ -1,4 +1,4 @@
-use ai_commander::agent_state::{Credential, Store};
+use ai_commander::agent_state::{Credential, OsUserPairRecord, Store};
 use ai_commander::history::{HISTORY_TOOLS, History};
 use ai_commander::{
     local_policy::{
@@ -435,6 +435,19 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
         Some("remote") => {
+            if args.get(2).map(String::as_str) == Some("--pair-os-user") {
+                let [flag, prefix] = &args[3..] else {
+                    anyhow::bail!("expected remote --pair-os-user --prefix ABS");
+                };
+                ensure!(
+                    flag == "--prefix" && Path::new(prefix).is_absolute(),
+                    "expected remote --pair-os-user --prefix ABS"
+                );
+                #[cfg(unix)]
+                return install::pair_os_user(Path::new(prefix));
+                #[cfg(windows)]
+                return install_windows::pair_os_user(Path::new(prefix));
+            }
             let (local, mode) = installed_remote_args(&args[2..])?;
             if mode == RemoteMode::Logout {
                 #[cfg(unix)]
@@ -550,6 +563,118 @@ fn validate_relay(raw: &str, allow_remote_https: bool) -> Result<Url> {
     );
     Ok(base)
 }
+// Explicit local owner pairing only. Never construct an Executor or WSS
+// connection here; the returned record remains dormant until a separately
+// verified relay handshake and execution policy are available.
+#[tokio::main]
+async fn perform_os_user_pair(
+    base: Url,
+    name: &str,
+    receipt: &OsUserReceiptV3,
+) -> Result<OsUserPairRecord> {
+    use ai_commander::wire::{
+        AccessMode, FullPairPollRequest, FullPairPollResponse, FullPairStartRequest,
+        FullPairStartResponse, PairPendingError,
+    };
+    use reqwest::StatusCode;
+    use tokio::time::{Instant, timeout_at};
+
+    async fn bounded_response(mut response: reqwest::Response) -> Result<Vec<u8>> {
+        const LIMIT: usize = 8192;
+        ensure!(
+            response.content_length().is_none_or(|n| n <= LIMIT as u64),
+            "full-account pairing response exceeds size bound"
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                chunk.len() <= LIMIT - bytes.len(),
+                "full-account pairing response exceeds size bound"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    ensure!(
+        base.origin().ascii_serialization() == receipt.relay_origin(),
+        "local OS-user relay origin changed"
+    );
+    let http = ai_commander::tls_client::http_builder(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5)),
+    )?
+    .build()?;
+    let verifier = secret();
+    let code_challenge = challenge(&verifier);
+    let mode = AccessMode::FullCurrentAccountV1;
+    let response = http
+        .post(base.join("/device/start")?)
+        .json(&FullPairStartRequest {
+            name,
+            code_challenge: &code_challenge,
+            requested_access: mode,
+        })
+        .send()
+        .await?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "full-account pairing start refused (HTTP {})",
+        response.status()
+    );
+    let start: FullPairStartResponse = serde_json::from_slice(&bounded_response(response).await?)
+        .map_err(|_| anyhow::anyhow!("relay did not return the exact full-account start response"))?;
+    ensure!(start.valid(), "invalid full-account pairing start response");
+    println!("Pairing code: {}", start.user_code);
+    println!("Approve the requested full-account mode and trusted client in the relay owner session. This device remains inactive.");
+    let deadline = Instant::now() + Duration::from_secs(start.expires_in);
+    loop {
+        ensure!(Instant::now() < deadline, "full-account pairing expired");
+        timeout_at(deadline, tokio::time::sleep(Duration::from_secs(start.interval)))
+            .await
+            .context("full-account pairing expired")?;
+        let (status, bytes) = timeout_at(deadline, async {
+            let response = http
+                .post(base.join("/device/poll")?)
+                .json(&FullPairPollRequest {
+                    device_code: &start.device_code,
+                    code_verifier: &verifier,
+                    requested_access: mode,
+                })
+                .send()
+                .await?;
+            let status = response.status();
+            // Never print or parse arbitrary remote error bodies.
+            let bytes = if matches!(status, StatusCode::OK | StatusCode::CONFLICT) {
+                bounded_response(response).await?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, anyhow::Error>((status, bytes))
+        })
+        .await
+        .context("full-account pairing expired")??;
+        if status == StatusCode::CONFLICT {
+            let pending: PairPendingError = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("invalid full-account pairing pending response"))?;
+            ensure!(
+                pending.error == "authorization_pending",
+                "full-account pairing conflict refused"
+            );
+            continue;
+        }
+        ensure!(
+            status == StatusCode::OK,
+            "full-account pairing poll refused (HTTP {status})"
+        );
+        let approved: FullPairPollResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("relay did not return the exact full-account grant"))?;
+        return OsUserPairRecord::from_approved_poll(receipt, approved);
+    }
+}
+
 #[tokio::main]
 async fn confirmed_logout(base: Url, store: Arc<Store>) -> Result<()> {
     let Some(credential) = store.load(base.as_str())? else {

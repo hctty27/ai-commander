@@ -101,6 +101,75 @@ impl AccessGrant {
     }
 }
 
+// Exact full-mode pairing requests and replies. Legacy endpoints omit
+// requested_access and use their existing structs; never infer full mode.
+#[derive(Serialize)]
+pub struct FullPairStartRequest<'a> {
+    pub name: &'a str,
+    pub code_challenge: &'a str,
+    pub requested_access: AccessMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullPairStartResponse {
+    pub device_code: String,
+    pub user_code: String,
+    pub expires_in: u64,
+    pub interval: u64,
+    pub requested_access: AccessMode,
+}
+
+pub(crate) fn canonical_device_secret(value: &str) -> bool {
+    value.len() == 43
+        && URL_SAFE_NO_PAD
+            .decode(value)
+            .is_ok_and(|bytes| bytes.len() == 32 && URL_SAFE_NO_PAD.encode(bytes) == value)
+}
+
+impl FullPairStartResponse {
+    pub fn valid(&self) -> bool {
+        self.requested_access == AccessMode::FullCurrentAccountV1
+            && self.expires_in == 300
+            && self.interval == 2
+            && canonical_device_secret(&self.device_code)
+            && self.user_code.len() == 12
+            && self
+                .user_code
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    }
+}
+
+#[derive(Serialize)]
+pub struct FullPairPollRequest<'a> {
+    pub device_code: &'a str,
+    pub code_verifier: &'a str,
+    pub requested_access: AccessMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullPairPollResponse {
+    pub device_id: Uuid,
+    pub device_token: String,
+    pub access_grant: AccessGrant,
+}
+
+impl FullPairPollResponse {
+    pub fn valid(&self) -> bool {
+        !self.device_id.is_nil()
+            && canonical_device_secret(&self.device_token)
+            && self.access_grant.mode() == AccessMode::FullCurrentAccountV1
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairPendingError {
+    pub error: String,
+}
+
 // Device self-revocation is separate from owner administration and MCP.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +212,43 @@ pub fn fail(text: impl Into<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_pair_replies_require_explicit_mode_and_exact_shape() {
+        let start = serde_json::json!({
+            "device_code":secret(), "user_code":"012345ABCDEF", "expires_in":300,
+            "interval":2, "requested_access":"full_current_account_v1"
+        });
+        assert!(serde_json::from_value::<FullPairStartResponse>(start.clone()).unwrap().valid());
+        let mut legacy = start.clone();
+        legacy.as_object_mut().unwrap().remove("requested_access");
+        assert!(serde_json::from_value::<FullPairStartResponse>(legacy).is_err());
+        let mut extra = start.clone();
+        extra["client_id"] = serde_json::json!("untrusted");
+        assert!(serde_json::from_value::<FullPairStartResponse>(extra).is_err());
+        for (key, value) in [
+            ("expires_in", serde_json::json!(301)),
+            ("interval", serde_json::json!(0)),
+            ("user_code", serde_json::json!("012345abcdef")),
+            ("device_code", serde_json::json!("A".repeat(42))),
+        ] {
+            let mut invalid = start.clone();
+            invalid[key] = value;
+            assert!(!serde_json::from_value::<FullPairStartResponse>(invalid).unwrap().valid());
+        }
+        let poll = serde_json::json!({
+            "device_id":Uuid::new_v4(), "device_token":secret(),
+            "access_grant":{"mode":"full_current_account_v1","grant_id":Uuid::new_v4(),
+            "epoch":1,"client_id_digest":"a".repeat(64)}
+        });
+        assert!(serde_json::from_value::<FullPairPollResponse>(poll.clone()).unwrap().valid());
+        let mut no_grant = poll.clone();
+        no_grant.as_object_mut().unwrap().remove("access_grant");
+        assert!(serde_json::from_value::<FullPairPollResponse>(no_grant).is_err());
+        let mut invalid = poll;
+        invalid["device_id"] = serde_json::json!(Uuid::nil());
+        assert!(!serde_json::from_value::<FullPairPollResponse>(invalid).unwrap().valid());
+    }
 
     #[test]
     fn dormant_full_account_grant_is_strict_but_not_authority() {

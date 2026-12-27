@@ -2,7 +2,8 @@
 // agent artifact. No downloads, sudo, daemon spawning, or server mutations.
 use super::{
     LaunchRoot, LocalOptions, canonical_launch_roots, create_os_user_receipt,
-    deserialize_os_user_receipt, launch_root_flags, launch_version, require_restricted_launch,
+    deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
+    require_restricted_launch,
     validate_dormant_os_user_receipt, validate_installed_scope, validate_intended_launch_scope,
     validate_launch_version, validate_name, validate_relay,
 };
@@ -577,6 +578,158 @@ fn install_dormant(prefix: &Path, config: &Launch, source: &mut File) -> Result<
     println!(
         "Verified dormant OS-user installation. No state, credential or device was started; trusted relay grant required."
     );
+    Ok(())
+}
+
+fn dormant_absent_at(prefix: &File, name: &str) -> Result<bool> {
+    let name = CString::new(name)?;
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let status = unsafe {
+        libc::fstatat(
+            prefix.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if status == 0 {
+        return Ok(false);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Ok(true)
+    } else {
+        Err(error.into())
+    }
+}
+
+pub fn pair_os_user(raw_prefix: &Path) -> Result<()> {
+    nonroot()?;
+    let prefix = prefix_path(raw_prefix)?;
+    let prefix_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&prefix)?;
+    let check_named = || -> Result<()> {
+        let held = prefix_dir.metadata()?;
+        let named = fs::symlink_metadata(&prefix)?;
+        private(&held, true)?;
+        private(&named, true)?;
+        ensure!(
+            held.permissions().mode() & 0o777 == 0o700
+                && held.dev() == named.dev()
+                && held.ino() == named.ino(),
+            "dormant installation prefix identity changed"
+        );
+        Ok(())
+    };
+    check_named()?;
+    // Serialize local pairing attempts without creating a lock/state file.
+    ensure!(
+        unsafe { libc::flock(prefix_dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "another process is pairing this dormant installation"
+    );
+    const PAIR: &str = "os-user-pair.json";
+    let check_absent = || -> Result<()> {
+        for name in [PAIR, STATE, UPGRADE] {
+            ensure!(
+                dormant_absent_at(&prefix_dir, name)?,
+                "fresh dormant pairing requires no existing pair record, state, or upgrade"
+            );
+        }
+        Ok(())
+    };
+    check_absent()?;
+    let open_named = |name: &str| -> Result<File> {
+        dormant_open_at(
+            &prefix_dir,
+            &CString::new(name)?,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0,
+        )
+    };
+    let mut launch = open_named(CONFIG)?;
+    let launch_metadata = launch.metadata()?;
+    private(&launch_metadata, false)?;
+    ensure!(
+        launch_metadata.nlink() == 1 && launch_metadata.permissions().mode() & 0o777 == 0o600,
+        "invalid private dormant launch file"
+    );
+    let mut bytes = Vec::new();
+    (&mut launch).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_CONFIG, "launch configuration exceeds size bound");
+    let config: Launch = serde_json::from_slice(&bytes).context("invalid launch configuration")?;
+    validate_dormant_config(&config)?;
+    let receipt = config.os_user_grant.as_ref().context("missing local OS-user receipt")?;
+    let anchor = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&config.root)?;
+    let check_anchor = || -> Result<()> {
+        let held = anchor.metadata()?;
+        let named = fs::symlink_metadata(&config.root)?;
+        ensure!(
+            named.is_dir() && held.dev() == named.dev() && held.ino() == named.ino(),
+            "OS-user working directory changed"
+        );
+        Ok(())
+    };
+    let mut binary = open_named(BINARY)?;
+    let binary_metadata = binary.metadata()?;
+    let check_binary = |file: &mut File| -> Result<()> {
+        let named = open_named(BINARY)?.metadata()?;
+        let actual = File::open("/proc/self/exe")?.metadata()?;
+        let held = file.metadata()?;
+        private(&held, false)?;
+        ensure!(
+            held.nlink() == 1
+                && held.permissions().mode() & 0o777 == 0o700
+                && held.dev() == binary_metadata.dev()
+                && held.ino() == binary_metadata.ino()
+                && held.dev() == named.dev()
+                && held.ino() == named.ino()
+                && held.dev() == actual.dev()
+                && held.ino() == actual.ino(),
+            "pairing requires the actual installed executable"
+        );
+        ensure!(copy_hash(file, None)? == config.sha256, "installed executable checksum mismatch");
+        Ok(())
+    };
+    let check_launch = || -> Result<()> {
+        let mut named = open_named(CONFIG)?;
+        let metadata = named.metadata()?;
+        private(&metadata, false)?;
+        ensure!(
+            metadata.nlink() == 1
+                && metadata.permissions().mode() & 0o777 == 0o600
+                && metadata.dev() == launch_metadata.dev()
+                && metadata.ino() == launch_metadata.ino(),
+            "dormant launch identity changed"
+        );
+        let mut current = Vec::new();
+        (&mut named).take(MAX_CONFIG + 1).read_to_end(&mut current)?;
+        ensure!(current == bytes, "dormant launch changed during pairing");
+        validate_dormant_config(&config)
+    };
+    check_anchor()?;
+    check_binary(&mut binary)?;
+    check_launch()?;
+    let base = validate_relay(&config.relay, config.allow_remote_https)?;
+    let paired = perform_os_user_pair(base, &config.name, receipt)?;
+    // Revalidate local consent and actual held objects before recording the
+    // owner-approved dormant credential. Never enter the ordinary Store.
+    check_named()?;
+    check_anchor()?;
+    check_binary(&mut binary)?;
+    check_launch()?;
+    check_absent()?;
+    let pair_bytes = paired.private_bytes(receipt)?;
+    dormant_publish_at(&prefix_dir, PAIR, 0o600, |out| {
+        out.write_all(&pair_bytes)?;
+        Ok(())
+    })?;
+    check_named()?;
+    println!("Verified dormant pairing receipt saved. No device connection or tool access was enabled.");
     Ok(())
 }
 

@@ -12,6 +12,8 @@ const BINARY: &str = "agent.exe";
 const CONFIG: &str = "launch.json";
 const STATE: &str = "state";
 const JOURNAL: &str = ".upgrade.json";
+const OS_USER_PAIR: &str = "os-user-pair.json";
+const OS_USER_PAIR_LOCK: &str = ".os-user-pair.lock";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
 
@@ -254,6 +256,14 @@ pub struct BoundInstalledExecutable {
     _file: OwnedHandle,
 }
 
+/// Delete-pending, exclusively held native pairing lock. The actual NTFS
+/// object is removed when the handle closes, including orderly error paths.
+#[must_use = "keep the pairing lock through receipt publication"]
+pub struct DormantPairLock {
+    _file: OwnedHandle,
+    prefix_id: FileIdInfo,
+}
+
 pub struct WindowsInstallPrefix {
     chain: DirectoryChain,
     authorized: Option<DirectoryChain>,
@@ -405,6 +415,89 @@ impl WindowsInstallPrefix {
         self.root = Some(PathBuf::from(final_path(authorized.last(), 0)?));
         self.authorized = Some(authorized);
         Ok(())
+    }
+
+    /// Open-existing prefix receives a local-only working anchor, not a root
+    /// capability. Revalidate actual SID and held native directory identity.
+    pub fn bind_dormant_anchor(
+        &mut self,
+        cwd: &Path,
+        relay_origin: &str,
+        receipt: &crate::local_policy::os_user::OsUserReceiptV3,
+    ) -> anyhow::Result<()> {
+        use crate::local_policy::os_user::{LegacyScope, OsUserSubject};
+        ensure!(
+            self.root.is_none() && self.authorized.is_none() && self._working_anchor.is_none(),
+            "installation must not already contain a root capability"
+        );
+        ensure!(current_user_sid()? == self.sid, "local consent subject changed");
+        let anchor = authorized_chain(cwd)?;
+        let canonical = PathBuf::from(final_path(anchor.last(), 0)?);
+        ensure!(canonical == cwd, "OS-user working directory changed");
+        receipt.validate_launch(
+            3,
+            &OsUserSubject::windows_sid(&self.sid)?,
+            &canonical,
+            relay_origin,
+            LegacyScope::default(),
+        )?;
+        self._working_anchor = Some(anchor);
+        Ok(())
+    }
+
+    pub fn lock_dormant_pair(&self) -> anyhow::Result<DormantPairLock> {
+        self.ensure_fresh_dormant_pair()?;
+        let descriptor = descriptor(&self.sid, false, true)?;
+        let file = relative_raw(
+            self.parent(),
+            OsStr::new(OS_USER_PAIR_LOCK),
+            GENERIC_READ | DELETE_ACCESS | READ_CONTROL,
+            0,
+            false,
+            Some(&descriptor),
+        )
+        .context("another process is pairing this dormant installation")?;
+        // Traditional disposition makes the exact held object delete-pending
+        // until the exclusive handle closes, including process interruption.
+        if let Err(error) = private(&file, &self.sid, false, true) {
+            let _ = dispose(&file);
+            return Err(error.into());
+        }
+        dispose(&file)?;
+        self.ensure_fresh_dormant_pair()?;
+        Ok(DormantPairLock {
+            _file: file,
+            prefix_id: identity(self.parent())?,
+        })
+    }
+
+    pub fn ensure_fresh_dormant_pair(&self) -> anyhow::Result<()> {
+        ensure!(
+            self._working_anchor.is_some() && self.root.is_none() && self.authorized.is_none(),
+            "dormant pairing requires a verified local working anchor"
+        );
+        for name in [OS_USER_PAIR, STATE, JOURNAL] {
+            ensure!(
+                self.absent(name)?,
+                "fresh dormant pairing requires no existing pair record, state, or upgrade"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn publish_dormant_pair(
+        &self,
+        lock: &DormantPairLock,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        self.ensure_fresh_dormant_pair()?;
+        ensure!(identity(self.parent())? == lock.prefix_id, "dormant pairing lock mismatch");
+        ensure!(bytes.len() <= 8192, "OS-user pairing receipt exceeds size bound");
+        self.publish(OS_USER_PAIR, false, |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(read_bytes(temp, 8192)? == bytes, "pairing receipt copy changed");
+            Ok(())
+        })
     }
 
     pub fn path(&self) -> &Path {

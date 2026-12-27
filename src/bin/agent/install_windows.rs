@@ -2,7 +2,8 @@
 //! elevation, background service, or remote relay mutation.
 use super::{
     LaunchRoot, LocalOptions, canonical_launch_roots, create_os_user_receipt,
-    deserialize_os_user_receipt, launch_root_flags, launch_version, require_restricted_launch,
+    deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
+    require_restricted_launch,
     require_unprivileged, validate_dormant_os_user_receipt, validate_installed_scope,
     validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay,
 };
@@ -292,6 +293,36 @@ fn install_dormant(path: &Path, config: &Launch, source: &MappedArtifact) -> Res
     println!(
         "Verified dormant OS-user installation. No state, credential or device was started; trusted relay grant required."
     );
+    Ok(())
+}
+
+pub fn pair_os_user(raw_prefix: &Path) -> Result<()> {
+    require_unprivileged("pair as the dedicated non-admin device user")?;
+    ensure!(raw_prefix.is_absolute(), "--prefix must be absolute");
+    text_path(raw_prefix)?;
+    let mut prefix = WindowsInstallPrefix::open_existing(raw_prefix)?;
+    let launch = prefix.launch_record()?;
+    let config: Launch =
+        serde_json::from_slice(launch.bytes()).context("invalid launch configuration")?;
+    validate_dormant_config(&config)?;
+    let receipt = config.os_user_grant.as_ref().context("missing local OS-user receipt")?;
+    prefix.bind_dormant_anchor(&config.root, receipt.relay_origin(), receipt)?;
+    let _binary = prefix.bind_running_executable(&config.sha256)?;
+    let lock = prefix.lock_dormant_pair()?;
+    let base = validate_relay(&config.relay, config.allow_remote_https)?;
+    let paired = perform_os_user_pair(base, &config.name, receipt)?;
+    // The original launch and executable handles held no-write/no-delete
+    // through pairing. Revalidate actual account/consent and named identity.
+    validate_dormant_config(&config)?;
+    ensure!(
+        prefix.read_launch()?.as_slice() == launch.bytes(),
+        "dormant launch changed during pairing"
+    );
+    let _recheck = prefix.bind_running_executable(&config.sha256)?;
+    prefix.ensure_fresh_dormant_pair()?;
+    let bytes = paired.private_bytes(receipt)?;
+    prefix.publish_dormant_pair(&lock, &bytes)?;
+    println!("Verified dormant pairing receipt saved. No device connection or tool access was enabled.");
     Ok(())
 }
 
