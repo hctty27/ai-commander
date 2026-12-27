@@ -2597,7 +2597,9 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             // cap. The negotiated runtime result transport is bounded at 2MiB.
             .max_message_size(FULL_RUNTIME_MAX_FRAME)
             .max_frame_size(FULL_RUNTIME_MAX_FRAME)
-            .on_upgrade(move |socket| full_runtime_handshake(s, id, sha, release_version, platform, socket));
+            .on_upgrade(move |socket| {
+                full_runtime_handshake(s, id, sha, release_version, platform, socket)
+            });
     }
     if wire == AgentWire::Verify {
         if s.with_current_pending_full(id, &sha, |i, _| {
@@ -2637,16 +2639,21 @@ fn remember_device_platform(
     platform: Option<DevicePlatform>,
 ) {
     let Some(platform) = platform else { return };
-    let Some(device) = i.devices.get_mut(&id).filter(|d| {
-        !d.revoked && d.conn.as_ref().is_some_and(|c| c.generation == generation)
-    }) else {
+    let Some(device) = i
+        .devices
+        .get_mut(&id)
+        .filter(|d| !d.revoked && d.conn.as_ref().is_some_and(|c| c.generation == generation))
+    else {
         return;
     };
     if device.platform == Some(platform) {
         return;
     }
     if let Some(db) = &i.db {
-        if !db.save_device_platform(id, &device.token_hash, platform).unwrap_or(false) {
+        if !db
+            .save_device_platform(id, &device.token_hash, platform)
+            .unwrap_or(false)
+        {
             return;
         }
     }
@@ -2664,8 +2671,11 @@ async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static st
     .await;
 }
 async fn agent_conn(
-    s: Relay, id: Uuid, mut socket: WebSocket,
-    release_version: Option<String>, platform: Option<DevicePlatform>,
+    s: Relay,
+    id: Uuid,
+    mut socket: WebSocket,
+    release_version: Option<String>,
+    platform: Option<DevicePlatform>,
 ) {
     let generation = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<Dispatch>(16);
@@ -4120,16 +4130,37 @@ mod device_release_notice_tests {
         let other = Uuid::new_v4();
         let bound = Uuid::new_v4();
         let temp = std::env::temp_dir().join(format!("aic-platform-{}", Uuid::new_v4()));
-        std::fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temp)
+            .unwrap();
         let path = temp.join("relay.sqlite");
         {
             let db = Db::open(&path).unwrap();
             db.upsert(id, "fixture-a", &digest(&token), false).unwrap();
-            db.upsert(other, "fixture-b", &digest(&other_token), false).unwrap();
+            db.upsert(other, "fixture-b", &digest(&other_token), false)
+                .unwrap();
             let binding = crate::device_binding::DeviceBinding::new(
-                "fixture-client".into(), Uuid::new_v4(), 1
-            ).unwrap();
-            db.insert_full_pending(bound, "fixture-bound", &digest(&bound_token), &binding, "{}").unwrap();
+                "fixture-client".into(),
+                Uuid::new_v4(),
+                1,
+            )
+            .unwrap();
+            let event = Audit {
+                time: 1,
+                device: Some(bound),
+                event: "pairing".into(),
+                tool: None,
+                outcome: "completed_full_wire_pending".into(),
+            };
+            db.insert_full_pending(
+                bound,
+                "fixture-bound",
+                &digest(&bound_token),
+                &binding,
+                &serde_json::to_string(&event).unwrap(),
+            )
+            .unwrap();
         }
         let relay = Relay::persistent(&owner, &path).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4141,72 +4172,127 @@ mod device_release_notice_tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://{addr}/devices");
         let read = || async {
-            client.get(&url).header("connection", "close").bearer_auth(&owner).send().await.unwrap().json::<Value>().await.unwrap()
+            client
+                .get(&url)
+                .header("connection", "close")
+                .bearer_auth(&owner)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
         };
         let row = |rows: &Value, id: Uuid| {
-            rows.as_array().unwrap().iter().find(|row| row["id"] == json!(id)).unwrap().clone()
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(id))
+                .unwrap()
+                .clone()
         };
         let request = |credential: &str, platforms: &[&str]| {
             let mut request = format!("ws://{addr}/agent").into_client_request().unwrap();
-            request.headers_mut().insert("authorization",format!("Bearer {credential}").parse().unwrap());
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {credential}").parse().unwrap(),
+            );
             for platform in platforms {
-                request.headers_mut().append("x-aic-platform",platform.parse().unwrap());
+                request
+                    .headers_mut()
+                    .append("x-aic-platform", platform.parse().unwrap());
             }
             request
         };
-        assert_eq!(client.get(&url).header("connection", "close").send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
-        assert!(matches!(connect_async(request(&secret(), &["linux"])).await,
-            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::UNAUTHORIZED));
-        assert!(matches!(connect_async(request(&bound_token, &["linux"])).await,
-            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::FORBIDDEN));
-        assert!(read().await.as_array().unwrap().iter().all(|r|r.get("platform").is_none()));
+        assert_eq!(
+            client
+                .get(&url)
+                .header("connection", "close")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            matches!(connect_async(request(&secret(), &["linux"])).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::UNAUTHORIZED)
+        );
+        assert!(
+            matches!(connect_async(request(&bound_token, &["linux"])).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::FORBIDDEN)
+        );
+        assert!(
+            read()
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("platform").is_none())
+        );
         for (claim, expected) in [
             (vec![], None),
             (vec!["Windows"], None),
-            (vec!["linux","windows"], None),
+            (vec!["linux", "windows"], None),
             (vec!["linux"], Some("linux")),
             (vec![], Some("linux")),
-            (vec!["linux","linux"], Some("linux")),
+            (vec!["linux", "linux"], Some("linux")),
             (vec!["windows"], Some("windows")),
             (vec!["unknown"], Some("windows")),
         ] {
             let (mut socket, _) = connect_async(request(&token, &claim)).await.unwrap();
-            assert!(matches!(socket.next().await.unwrap().unwrap(),ClientMessage::Text(text)
-                if serde_json::from_str::<Value>(&text).unwrap()["device_id"] == json!(id)));
+            assert!(
+                matches!(socket.next().await.unwrap().unwrap(),ClientMessage::Text(text)
+                if serde_json::from_str::<Value>(&text).unwrap()["device_id"] == json!(id))
+            );
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 let rows = read().await;
-                let current = row(&rows,id);
-                assert!(row(&rows,other).get("platform").is_none());
-                assert!(row(&rows,bound).get("platform").is_none());
-                if current["status"]=="online" && current.get("platform").and_then(Value::as_str)==expected {
-                    assert_eq!(row(&relay.list_mcp(),id).get("platform").and_then(Value::as_str),expected);
+                let current = row(&rows, id);
+                assert!(row(&rows, other).get("platform").is_none());
+                assert!(row(&rows, bound).get("platform").is_none());
+                if current["status"] == "online"
+                    && current.get("platform").and_then(Value::as_str) == expected
+                {
+                    assert_eq!(
+                        row(&relay.list_mcp(), id)
+                            .get("platform")
+                            .and_then(Value::as_str),
+                        expected
+                    );
                     break;
                 }
-                assert!(Instant::now()<deadline, "platform claim did not appear");
+                assert!(Instant::now() < deadline, "platform claim did not appear");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             socket.close(None).await.unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                let current = row(&read().await,id);
-                if current["status"]=="offline" {
-                    assert_eq!(current.get("platform").and_then(Value::as_str),expected);
+                let current = row(&read().await, id);
+                if current["status"] == "offline" {
+                    assert_eq!(current.get("platform").and_then(Value::as_str), expected);
                     break;
                 }
-                assert!(Instant::now()<deadline,"connection not cleaned up");
+                assert!(Instant::now() < deadline, "connection not cleaned up");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
         task.abort();
         let _ = task.await;
         drop(relay);
-        let restored = Relay::persistent(&owner,&path).unwrap();
-        assert_eq!(row(&restored.list(),id)["platform"],"windows");
-        assert_eq!(row(&restored.list(),id)["status"],"offline");
-        assert!(row(&restored.list(),other).get("platform").is_none());
-        assert!(row(&restored.list(),bound).get("platform").is_none());
-        assert!(!restored.list_mcp().as_array().unwrap().iter().any(|r|r["id"]==json!(bound)));
+        let restored = Relay::persistent(&owner, &path).unwrap();
+        assert_eq!(row(&restored.list(), id)["platform"], "windows");
+        assert_eq!(row(&restored.list(), id)["status"], "offline");
+        assert!(row(&restored.list(), other).get("platform").is_none());
+        assert!(row(&restored.list(), bound).get("platform").is_none());
+        assert!(
+            !restored
+                .list_mcp()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == json!(bound))
+        );
         drop(restored);
         std::fs::remove_dir_all(temp).unwrap();
     }

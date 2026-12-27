@@ -158,7 +158,8 @@ impl Db {
         })?;
         let mut out = vec![];
         for row in rows {
-            let (id, name, h, revoked, client, grant, epoch, pending, contract, mode, platform) = row?;
+            let (id, name, h, revoked, client, grant, epoch, pending, contract, mode, platform) =
+                row?;
             let binding = match (client, grant, epoch, pending, contract, mode) {
                 (None, None, None, None, None, None) => None,
                 (Some(client), Some(grant), Some(epoch), Some(pending), contract, Some(mode)) => {
