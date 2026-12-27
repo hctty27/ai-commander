@@ -33,16 +33,16 @@ struct ReleaseTag<'a> {
     preview: Option<&'a str>,
 }
 fn number(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && (s.len() == 1 || !s.starts_with('0'))
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
 }
 fn tag(raw: &str) -> Result<ReleaseTag<'_>> {
     ensure!(
         raw.len() <= 64 && raw.is_ascii(),
         "unsupported release version"
     );
-    let core = raw.strip_prefix('v').context("unsupported release version")?;
+    let core = raw
+        .strip_prefix('v')
+        .context("unsupported release version")?;
     let (core, preview) = core
         .split_once("-preview.")
         .map_or((core, None), |(a, b)| (a, Some(b)));
@@ -53,9 +53,7 @@ fn tag(raw: &str) -> Result<ReleaseTag<'_>> {
         p.next().context("invalid release version")?,
     ];
     ensure!(
-        p.next().is_none()
-            && core.iter().all(|s| number(s))
-            && preview.is_none_or(number),
+        p.next().is_none() && core.iter().all(|s| number(s)) && preview.is_none_or(number),
         "unsupported release version"
     );
     Ok(ReleaseTag { core, preview })
@@ -83,7 +81,10 @@ fn metadata(raw: &[u8]) -> Result<ReleaseMetadata> {
     tag(&selected.version)?;
     ensure!(
         selected.installer_sha256.len() == 64
-            && selected.installer_sha256.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+            && selected
+                .installer_sha256
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
         "invalid Linux installer digest"
     );
     Ok(selected)
@@ -92,7 +93,11 @@ fn private_metadata(path: &Path, uid: u32, dir: bool, mode: u32) -> Result<()> {
     let m = fs::symlink_metadata(path).context("cannot verify installed private path")?;
     ensure!(
         !m.file_type().is_symlink()
-            && (if dir { m.is_dir() } else { m.is_file() && m.nlink() == 1 })
+            && (if dir {
+                m.is_dir()
+            } else {
+                m.is_file() && m.nlink() == 1
+            })
             && m.uid() == uid
             && m.permissions().mode() & 0o777 == mode,
         "unexpected installation path owner, type, or mode"
@@ -117,15 +122,33 @@ fn saved_locale(prefix: &Path, uid: u32) -> Result<Option<&'static str>> {
         Err(e) => return Err(e.into()),
     };
     private_metadata(&path, uid, false, 0o600)?;
-    let mut file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path)?;
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
     let held = file.metadata()?;
-    ensure!(held.dev()==named.dev() && held.ino()==named.ino() && held.is_file() && held.uid()==uid && held.nlink()==1 && held.permissions().mode() & 0o777==0o600 && held.len()==3,
-        "unsafe installed language preference");
-    let mut raw=[0u8;3];
+    ensure!(
+        held.dev() == named.dev()
+            && held.ino() == named.ino()
+            && held.is_file()
+            && held.uid() == uid
+            && held.nlink() == 1
+            && held.permissions().mode() & 0o777 == 0o600
+            && held.len() == 3,
+        "unsafe installed language preference"
+    );
+    let mut raw = [0u8; 3];
     file.read_exact(&mut raw)?;
-    let current=fs::symlink_metadata(&path)?;
-    ensure!(current.dev()==held.dev() && current.ino()==held.ino() && current.uid()==uid && current.nlink()==1 && current.permissions().mode() & 0o777==0o600 && current.len()==3,
-        "installed language preference changed");
+    let current = fs::symlink_metadata(&path)?;
+    ensure!(
+        current.dev() == held.dev()
+            && current.ino() == held.ino()
+            && current.uid() == uid
+            && current.nlink() == 1
+            && current.permissions().mode() & 0o777 == 0o600
+            && current.len() == 3,
+        "installed language preference changed"
+    );
     match &raw {
         b"zh\n" => Ok(Some("zh")),
         b"en\n" => Ok(Some("en")),
@@ -133,8 +156,15 @@ fn saved_locale(prefix: &Path, uid: u32) -> Result<Option<&'static str>> {
     }
 }
 fn os_locale() -> &'static str {
-    let selected=["LC_ALL","LC_MESSAGES","LANG"].iter().find_map(|name|std::env::var(name).ok().filter(|s|!s.is_empty())).unwrap_or_default();
-    if selected.starts_with("zh")||selected.starts_with("ZH") {"zh"} else {"en"}
+    let selected = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    if selected.starts_with("zh") || selected.starts_with("ZH") {
+        "zh"
+    } else {
+        "en"
+    }
 }
 fn installed_prefix() -> Result<(PathBuf, bool, Option<&'static str>)> {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -146,7 +176,10 @@ fn installed_prefix() -> Result<(PathBuf, bool, Option<&'static str>)> {
     let home = actual_home(uid == 0)?;
     let prefix = home.join(".local/share/ai-commander");
     ensure!(
-        prefix.canonicalize().context("AI Commander is not installed for this account")? == prefix
+        prefix
+            .canonicalize()
+            .context("AI Commander is not installed for this account")?
+            == prefix
             && std::env::current_exe()?.canonicalize()? == prefix.join("agent"),
         "update must run the actual installed AI Commander executable for this account"
     );
@@ -164,22 +197,31 @@ fn installed_prefix() -> Result<(PathBuf, bool, Option<&'static str>)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    let locale=saved_locale(&prefix,uid)?;
+    let locale = saved_locale(&prefix, uid)?;
     Ok((prefix, journal, locale))
 }
 async fn fetch(client: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>> {
-    let mut response = client.get(url).send().await.context("release download failed")?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .context("release download failed")?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
         "release endpoint did not return HTTP 200"
     );
     ensure!(
-        response.content_length().is_none_or(|size| size <= max as u64),
+        response
+            .content_length()
+            .is_none_or(|size| size <= max as u64),
         "release response exceeds bound"
     );
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        ensure!(bytes.len().saturating_add(chunk.len()) <= max, "release response exceeds bound");
+        ensure!(
+            bytes.len().saturating_add(chunk.len()) <= max,
+            "release response exceeds bound"
+        );
         bytes.extend_from_slice(&chunk);
     }
     ensure!(!bytes.is_empty(), "empty release response");
@@ -207,7 +249,7 @@ pub async fn run_installed_update(args: &[String]) -> Result<()> {
     )?;
     let current_tag = tag(current)?;
     let (prefix, journal, saved) = installed_prefix()?;
-    let locale=saved.unwrap_or_else(os_locale);
+    let locale = saved.unwrap_or_else(os_locale);
     // Require an actual controlling terminal. The verified installer uses
     // /dev/tty for the same explicit local upgrade/repair consent.
     let _terminal = File::options()
@@ -222,16 +264,50 @@ pub async fn run_installed_update(args: &[String]) -> Result<()> {
         .timeout(Duration::from_secs(45))
         .user_agent("AI-Commander-Update")
         .build()?;
-    let selected = metadata(&fetch(&client, &format!("{ORIGIN}/install/linux-release.json"), MAX_METADATA).await?)?;
+    let selected = metadata(
+        &fetch(
+            &client,
+            &format!("{ORIGIN}/install/linux-release.json"),
+            MAX_METADATA,
+        )
+        .await?,
+    )?;
     match compare(&tag(&selected.version)?, &current_tag) {
-        Ordering::Less => bail!("the selected Linux release is older than the installed release; no downgrade"),
+        Ordering::Less => {
+            bail!("the selected Linux release is older than the installed release; no downgrade")
+        }
         Ordering::Equal if !journal => {
-            if locale=="zh" {println!("AI Commander {current} 已是当前选定的 Linux 最新版，未做更改。");}
-            else {println!("AI Commander {current} is already the latest selected Linux release; no changes made.");}
+            if locale == "zh" {
+                println!("AI Commander {current} 已是当前选定的 Linux 最新版，未做更改。");
+            } else {
+                println!(
+                    "AI Commander {current} is already the latest selected Linux release; no changes made."
+                );
+            }
             return Ok(());
         }
-        Ordering::Equal => if locale=="zh" {eprintln!("有未完成的更新。同一已校验安装脚本将请求本机恢复确认。");} else {eprintln!("An interrupted upgrade exists. The same verified installer will ask for local recovery consent.");},
-        Ordering::Greater => if locale=="zh" {eprintln!("AI Commander {current} → {}，校验后的安装脚本将请求本机更新确认。",selected.version);} else {eprintln!("AI Commander {current} → {}. The verified installer will ask for local upgrade consent.", selected.version);},
+        Ordering::Equal => {
+            if locale == "zh" {
+                eprintln!("有未完成的更新。同一已校验安装脚本将请求本机恢复确认。");
+            } else {
+                eprintln!(
+                    "An interrupted upgrade exists. The same verified installer will ask for local recovery consent."
+                );
+            }
+        }
+        Ordering::Greater => {
+            if locale == "zh" {
+                eprintln!(
+                    "AI Commander {current} → {}，校验后的安装脚本将请求本机更新确认。",
+                    selected.version
+                );
+            } else {
+                eprintln!(
+                    "AI Commander {current} → {}. The verified installer will ask for local upgrade consent.",
+                    selected.version
+                );
+            }
+        }
     }
     let url = format!("{ORIGIN}/install/{}/linux.sh", selected.version);
     let script = fetch(&client, &url, MAX_INSTALLER).await?;
@@ -244,20 +320,27 @@ pub async fn run_installed_update(args: &[String]) -> Result<()> {
     );
     let mut child = Command::new("/bin/sh")
         .arg("-s")
-        .env("AIC_INSTALL_LOCALE",locale)
+        .env("AIC_INSTALL_LOCALE", locale)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
         .context("could not start the verified installer")?;
-    let written = child.stdin.take().context("installer input unavailable")?.write_all(&script);
+    let written = child
+        .stdin
+        .take()
+        .context("installer input unavailable")?
+        .write_all(&script);
     if let Err(error) = written {
         // Only this owned child; no signal to the installed service.
         let _ = child.kill();
         let _ = child.wait();
         return Err(error.into());
     }
-    ensure!(child.wait()?.success(), "verified installer did not complete; inspect its message");
+    ensure!(
+        child.wait()?.success(),
+        "verified installer did not complete; inspect its message"
+    );
     Ok(())
 }
 
@@ -269,15 +352,40 @@ mod tests {
         let good = br#"{"version":"v0.3.0","installer_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
         assert_eq!(metadata(good).unwrap().version, "v0.3.0");
         for invalid in [
-            "v0.03.0", "v0.3.0/../x", "v0.3.0+build", "v0.3.0-rc.1", "v0.3.0-preview.01", "http://other.invalid",
+            "v0.03.0",
+            "v0.3.0/../x",
+            "v0.3.0+build",
+            "v0.3.0-rc.1",
+            "v0.3.0-preview.01",
+            "http://other.invalid",
         ] {
             assert!(tag(invalid).is_err(), "{invalid}");
         }
-        assert!(metadata(br#"{"version":"v0.3.0","version":"v0.3.1","installer_sha256":"aa"}"#).is_err());
-        assert!(metadata(br#"{"version":"v0.3.0","installer_sha256":"aa","url":"https://other.invalid"}"#).is_err());
-        assert_eq!(compare(&tag("v0.3.10").unwrap(), &tag("v0.3.2").unwrap()), Ordering::Greater);
-        assert_eq!(compare(&tag("v0.3.0").unwrap(), &tag("v0.3.0-preview.99").unwrap()), Ordering::Greater);
-        assert_eq!(compare(&tag("v0.3.0-preview.2").unwrap(), &tag("v0.3.0-preview.10").unwrap()), Ordering::Less);
+        assert!(
+            metadata(br#"{"version":"v0.3.0","version":"v0.3.1","installer_sha256":"aa"}"#)
+                .is_err()
+        );
+        assert!(
+            metadata(
+                br#"{"version":"v0.3.0","installer_sha256":"aa","url":"https://other.invalid"}"#
+            )
+            .is_err()
+        );
+        assert_eq!(
+            compare(&tag("v0.3.10").unwrap(), &tag("v0.3.2").unwrap()),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare(&tag("v0.3.0").unwrap(), &tag("v0.3.0-preview.99").unwrap()),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare(
+                &tag("v0.3.0-preview.2").unwrap(),
+                &tag("v0.3.0-preview.10").unwrap()
+            ),
+            Ordering::Less
+        );
     }
     #[test]
     fn immutable_installer_requires_exact_digest_and_shape() {

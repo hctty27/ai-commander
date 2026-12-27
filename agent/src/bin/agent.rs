@@ -519,7 +519,10 @@ fn main() -> Result<()> {
         }
         Some("--help") => {
             #[cfg(unix)]
-            println!("{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}\n\nInstalled Linux update: ai-commander update", install::HELP);
+            println!(
+                "{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}\n\nInstalled Linux update: ai-commander update",
+                install::HELP
+            );
             #[cfg(windows)]
             println!(
                 "{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory.\n\n{}\n\n{LOCAL_MCP_USAGE}",
