@@ -36,6 +36,10 @@ const MAX_PATH_COMPONENTS: usize = 256;
 const MAX_LINKS: usize = 40;
 const MAX_PROTECTED_IDS: usize = 16_384;
 
+#[path = "os_user_windows_write.rs"]
+mod existing_write;
+pub(crate) use existing_write::WindowsOsUserTextOrigin;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash)]
 struct FileId {
@@ -129,6 +133,10 @@ impl Pin {
 
     fn open_access(path: &Path, no_delete: bool, access: u32) -> Result<Self> {
         let share = SHARE_READ | SHARE_WRITE | if no_delete { 0 } else { SHARE_DELETE };
+        Self::open_with_share(path, access, share)
+    }
+
+    fn open_with_share(path: &Path, access: u32, share: u32) -> Result<Self> {
         let file = OpenOptions::new()
             .access_mode(access)
             .share_mode(share)

@@ -1,0 +1,188 @@
+//! Full-current-account Windows EXISTING ordinary-file write only.
+//! Never changes security descriptors or replaces a path. The original
+//! bounded bytes are kept in memory for synchronous error rollback. This is
+//! not crash-atomic, and rollback does not restore timestamps (power loss /
+//! process death / rollback I/O failure may
+//! leave a partial file); callers must not claim the legacy staged guarantee.
+use super::{OsUserPathContext, OsUserPathIntent, Pin, ResolvedOsUserPath, DIRECTORY, READONLY, REPARSE, SHARE_READ, FileId, ByHandleInfo, GetFileInformationByHandle, file_id};
+use anyhow::{Context, Result, bail, ensure};
+use std::{ffi::c_void, fs::File, io::{self, Read, Seek, SeekFrom, Write}, os::windows::io::{AsRawHandle, RawHandle}, ptr};
+
+const FILE_READ_DATA: u32 = 1;
+const FILE_WRITE_DATA: u32 = 2;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const READ_CONTROL: u32 = 0x0002_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const SE_FILE_OBJECT: u32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 1;
+const GROUP_SECURITY_INFORMATION: u32 = 2;
+const DACL_SECURITY_INFORMATION: u32 = 4;
+const SE_DACL_PRESENT: u16 = 4;
+const SE_SELF_RELATIVE: u16 = 0x8000;
+const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+const MAX_SD_BYTES: usize = 65_535;
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const ORDINARY_ATTRIBUTES: u32 = 0x20 | 0x80; // archive or normal only
+
+#[repr(C)]
+#[derive(Default)]
+struct AclSizeInformation {
+    ace_count: u32,
+    bytes_in_use: u32,
+    bytes_free: u32,
+}
+#[link(name="advapi32")]
+unsafe extern "system" {
+    fn GetSecurityInfo(handle: RawHandle, object_type: u32, flags: u32, owner: *mut *mut c_void, group: *mut *mut c_void, dacl: *mut *mut c_void, sacl: *mut *mut c_void, descriptor: *mut *mut c_void) -> u32;
+    fn IsValidSecurityDescriptor(sd:*const c_void)->i32;
+    fn IsValidSid(sid:*const c_void)->i32;
+    fn GetLengthSid(sid:*const c_void)->u32;
+    fn IsValidAcl(acl:*const c_void)->i32;
+    fn GetAclInformation(acl:*const c_void, info:*mut c_void, len:u32, class:u32)->i32;
+    fn GetSecurityDescriptorControl(sd:*const c_void, control:*mut u16, revision:*mut u32)->i32;
+}
+#[link(name="kernel32")]
+unsafe extern "system" {
+    fn LocalFree(memory:*mut c_void)->*mut c_void;
+}
+struct LocalAllocation(*mut c_void);
+impl Drop for LocalAllocation {
+    fn drop(&mut self){ if !self.0.is_null(){unsafe{LocalFree(self.0)};}}
+}
+
+#[derive(Debug,Eq,PartialEq)]
+struct SecuritySnapshot {
+    owner:Vec<u8>,
+    group:Vec<u8>,
+    dacl:Vec<u8>,
+    control:u16,
+    revision:u32,
+}
+fn snapshot_sid(sid:*const c_void)->Result<Vec<u8>> {
+    ensure!(!sid.is_null()&&unsafe{IsValidSid(sid)}!=0,"complete valid source SID required");
+    let len=unsafe{GetLengthSid(sid)} as usize;
+    ensure!(len>0&&len<=MAX_SD_BYTES,"invalid source SID length");
+    // GetSecurityInfo owns the complete descriptor until the enclosing snapshot ends.
+    Ok(unsafe{std::slice::from_raw_parts(sid.cast::<u8>(),len)}.to_vec())
+}
+fn security_snapshot(file:&File)->Result<SecuritySnapshot>{
+    let mut owner=ptr::null_mut();let mut group=ptr::null_mut();let mut dacl=ptr::null_mut();let mut sd=ptr::null_mut();
+    let rc=unsafe{GetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&mut owner,&mut group,&mut dacl,ptr::null_mut(),&mut sd)};
+    let _allocation=LocalAllocation(sd);
+    if rc!=0{return Err(io::Error::from_raw_os_error(rc as i32).into());}
+    ensure!(!sd.is_null()&&!dacl.is_null()&&unsafe{IsValidSecurityDescriptor(sd)}!=0&&unsafe{IsValidAcl(dacl)}!=0,"complete source owner/group/DACL descriptor required");
+    let mut control=0u16;let mut revision=0u32;
+    if unsafe{GetSecurityDescriptorControl(sd,&mut control,&mut revision)}==0{return Err(io::Error::last_os_error().into());}
+    ensure!(control&SE_DACL_PRESENT!=0,"source DACL not present");
+    let mut info=AclSizeInformation::default();
+    if unsafe{GetAclInformation(dacl,(&mut info as *mut AclSizeInformation).cast(),std::mem::size_of::<AclSizeInformation>() as u32,ACL_SIZE_INFORMATION_CLASS)}==0{return Err(io::Error::last_os_error().into());}
+    let len=info.bytes_in_use as usize;
+    ensure!(len>=8&&len<=MAX_SD_BYTES,"source DACL size out of bounds");
+    Ok(SecuritySnapshot{
+        owner:snapshot_sid(owner)?,group:snapshot_sid(group)?,
+        dacl:unsafe{std::slice::from_raw_parts(dacl.cast::<u8>(),len)}.to_vec(),
+        control:control&!SE_SELF_RELATIVE,revision
+    })
+}
+fn ordinary(pin:&Pin)->Result<(u32,FileId)> {
+    let mut info=ByHandleInfo::default();
+    if unsafe{GetFileInformationByHandle(pin.file.as_raw_handle(),&mut info)}==0{return Err(io::Error::last_os_error().into());}
+    ensure!(info.attributes&(DIRECTORY|REPARSE|READONLY)==0&&info.attributes&!ORDINARY_ATTRIBUTES==0&&info.links==1,"OS-user existing text requires ordinary writable single-link file");
+    Ok((info.attributes,file_id(pin.file.as_raw_handle())?))
+}
+fn read_bounded(file:&mut File,limit:usize)->Result<Vec<u8>>{
+    let len=file.metadata()?.len();
+    ensure!(len<=limit as u64,"existing text file exceeds bound");
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes=Vec::with_capacity(len as usize);
+    file.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(bytes.len()<=limit&&bytes.len() as u64==len,"existing text changed or exceeds bound");
+    Ok(bytes)
+}
+fn write_exact(file:&mut File,bytes:&[u8],after_write:impl FnOnce()->Result<()>)->Result<()>{
+    // Never truncate before all intended replacement bytes are written.
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    after_write()?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub(crate) struct WindowsOsUserTextOrigin<'a>{
+    context:&'a OsUserPathContext,
+    target:&'a ResolvedOsUserPath,
+    pin:Pin,
+    attrs:u32,
+    id:FileId,
+    security:SecuritySnapshot,
+    original:Vec<u8>,
+}
+
+impl OsUserPathContext {
+    pub(crate) fn open_existing_text<'a>(&'a self,target:&'a ResolvedOsUserPath,limit:usize)->Result<WindowsOsUserTextOrigin<'a>>{
+        ensure!(limit<=MAX_TEXT_BYTES,"OS-user ordinary text limit exceeds bound");
+        ensure!(matches!(target.guard.intent,OsUserPathIntent::Target),"existing write requires target resolution");
+        self.revalidate(target)?;
+        let expected=target.guard.expected_leaf.context("existing text target missing")?;
+        // Existing actual ACL must grant only the rights needed. No DELETE,
+        // WRITE_OWNER, WRITE_DAC, or generic-write permission is requested.
+        // Read sharing only excludes concurrent ordinary writers/renames.
+        let mut pin=Pin::open_with_share(&target.effective,FILE_READ_DATA|FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE,SHARE_READ)?;
+        let (attrs,id)=ordinary(&pin)?;
+        ensure!(id==expected,"existing text target identity changed");
+        let security=security_snapshot(&pin.file)?;
+        let original=read_bounded(&mut pin.file,limit)?;
+        self.revalidate(target)?;
+        ensure!(ordinary(&pin)?==(attrs,id)&&security_snapshot(&pin.file)?==security,"existing text descriptor or identity changed");
+        Ok(WindowsOsUserTextOrigin{context:self,target,pin,attrs,id,security,original})
+    }
+    pub(crate) fn write_existing(&self,target:&ResolvedOsUserPath,expected:&[u8],replacement:&[u8],limit:usize)->Result<()> {
+        let origin=self.open_existing_text(target,limit)?;
+        ensure!(origin.original==expected,"existing text bytes changed before write");
+        origin.publish(replacement,limit)
+    }
+}
+impl WindowsOsUserTextOrigin<'_>{
+    pub(crate) fn sample(&self,limit:usize)->Result<Vec<u8>>{Ok(self.original[..self.original.len().min(limit)].to_vec())}
+    pub(crate) fn bytes(&self,limit:usize)->Result<Vec<u8>>{ensure!(self.original.len()<=limit,"text exceeds bound");Ok(self.original.clone())}
+    pub(crate) fn text(&self,limit:usize)->Result<String>{Ok(String::from_utf8(self.bytes(limit)?)?)}
+    pub(crate) fn len(&self)->u64{self.original.len() as u64}
+    pub(crate) fn is_empty(&self)->bool{self.original.is_empty()}
+    fn check_identity_descriptor(&self)->Result<()>{
+        self.context.revalidate(self.target)?;
+        ensure!(ordinary(&self.pin)?.1==self.id&&security_snapshot(&self.pin.file)?==self.security,"held text owner/group/DACL or identity changed");
+        Ok(())
+    }
+    fn verify_content(&mut self,bytes:&[u8],limit:usize)->Result<()>{
+        ensure!(read_bounded(&mut self.pin.file,limit)?==bytes,"held text readback mismatch");
+        self.check_identity_descriptor()
+    }
+    pub(crate) fn publish(self,bytes:&[u8],limit:usize)->Result<()>{
+        self.publish_checked(bytes,limit,||Ok(()))
+    }
+    fn publish_checked(mut self,bytes:&[u8],limit:usize,after_write:impl FnOnce()->Result<()>)->Result<()>{
+        ensure!(limit<=MAX_TEXT_BYTES&&bytes.len()<=limit&&self.original.len()<=limit,"text exceeds write bound");
+        self.check_identity_descriptor()?;
+        ensure!(ordinary(&self.pin)?.0==self.attrs,"held ordinary file attributes changed before write");
+        ensure!(read_bounded(&mut self.pin.file,limit)?==self.original,"existing text bytes changed before mutation");
+        if bytes==self.original{return Ok(());}
+        let result=write_exact(&mut self.pin.file,bytes,after_write).and_then(|_|self.verify_content(bytes,limit));
+        if let Err(primary)=result {
+            // A synchronous failure may have changed some data. Restore
+            // exact original bytes on the SAME still-held file. Never
+            // chmod/chown/replace/rename a path as a rollback.
+            let original=std::mem::take(&mut self.original);
+            let rollback=write_exact(&mut self.pin.file,&original,||Ok(())).and_then(|_|self.verify_content(&original,limit));
+            match rollback{
+                Ok(())=>bail!("existing text write failed; original bytes restored on held identity: {primary:#}"),
+                Err(rollback)=>bail!("existing text write failed and original-byte rollback could not be verified; file may be changed ({primary:#}; rollback: {rollback:#})")
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn publish_injected_for_probe(self,bytes:&[u8],limit:usize)->Result<()>{
+        self.publish_checked(bytes,limit,||bail!("synthetic failure after write before final length"))
+    }
+}
