@@ -120,6 +120,7 @@ def manifest(out):
        "windows_unattended_reboot_verified":False,"windows_actual_explorer_signin_verified":False,"linux_actual_reboot_verified":False,
        "centos7_systemd_boot_verified":False,"build_platforms":["linux-x86_64-musl","windows-x64"],"packages":packages}
  if os.environ["GITHUB_RUN_ID"]!=run:data["additional_validation_ci_run"]=int(os.environ["GITHUB_RUN_ID"])
+ if "AIC_STATUS_VALIDATION_RUN" in os.environ:data["windows_status_validation_ci_run"]=int(os.environ["AIC_STATUS_VALIDATION_RUN"])
  (out/"release-manifest.json").write_bytes((json.dumps(data,indent=2,sort_keys=True)+"\n").encode())
  (out/"SHA256SUMS").write_bytes("".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(out.iterdir()) if p.is_file()).encode("ascii"))
  print(json.dumps(data,indent=2,sort_keys=True),flush=True)
