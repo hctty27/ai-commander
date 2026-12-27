@@ -218,7 +218,10 @@ fn compare_tag(token: &str, expected: &str) -> Option<bool> {
     let token = token.trim();
     let tag = token.strip_prefix("W/").unwrap_or(token);
     let opaque = tag.strip_prefix('"')?.strip_suffix('"')?;
-    if opaque.bytes().any(|byte| byte <= 0x20 || byte == b'"' || byte == 0x7f) {
+    if opaque
+        .bytes()
+        .any(|byte| byte <= 0x20 || byte == b'"' || byte == 0x7f)
+    {
         return None;
     }
     Some(tag == expected)
@@ -276,19 +279,34 @@ mod tests {
                 let response = request.send().await.unwrap();
                 assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-                assert_eq!(response.headers()[header::CONTENT_SECURITY_POLICY], super::super::CSP);
-                assert_eq!(response.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(
+                    response.headers()[header::CONTENT_SECURITY_POLICY],
+                    super::super::CSP
+                );
+                assert_eq!(
+                    response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                    "nosniff"
+                );
                 if let Some(encoding) = expected {
                     let variant = asset.variant(encoding);
                     assert_eq!(response.status(), StatusCode::OK, "{accept:?}");
                     assert_eq!(response.headers()[header::CONTENT_TYPE], asset.mime);
                     assert_eq!(
-                        response.headers().get(header::CONTENT_ENCODING).map(|h| h.to_str().unwrap()),
+                        response
+                            .headers()
+                            .get(header::CONTENT_ENCODING)
+                            .map(|h| h.to_str().unwrap()),
                         encoding.name()
                     );
                     assert_eq!(response.headers()[header::ETAG], variant.etag);
-                    assert_eq!(variant.etag, format!("\"{:x}\"", Sha256::digest(variant.bytes)));
-                    assert_eq!(response.headers()[header::CONTENT_LENGTH], variant.bytes.len().to_string());
+                    assert_eq!(
+                        variant.etag,
+                        format!("\"{:x}\"", Sha256::digest(variant.bytes))
+                    );
+                    assert_eq!(
+                        response.headers()[header::CONTENT_LENGTH],
+                        variant.bytes.len().to_string()
+                    );
                     assert_eq!(response.bytes().await.unwrap().as_ref(), variant.bytes);
                 } else {
                     assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE, "{accept:?}");
@@ -300,37 +318,74 @@ mod tests {
             let br_tag = asset.br.etag;
             assert_ne!(identity_tag, br_tag);
             // Representation-specific conditional requests.
-            let response = client.get(&url).header(header::ACCEPT_ENCODING, "br")
-                .header(header::IF_NONE_MATCH, identity_tag).send().await.unwrap();
+            let response = client
+                .get(&url)
+                .header(header::ACCEPT_ENCODING, "br")
+                .header(header::IF_NONE_MATCH, identity_tag)
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.bytes().await.unwrap().as_ref(), asset.br.bytes);
-            for value in [br_tag.to_owned(), format!("W/{br_tag}"), format!("\"unrelated,tag\", W/{br_tag}"), "*".to_owned()] {
-                let response = client.get(&url).header(header::ACCEPT_ENCODING, "br")
-                    .header(header::IF_NONE_MATCH, value).send().await.unwrap();
+            for value in [
+                br_tag.to_owned(),
+                format!("W/{br_tag}"),
+                format!("\"unrelated,tag\", W/{br_tag}"),
+                "*".to_owned(),
+            ] {
+                let response = client
+                    .get(&url)
+                    .header(header::ACCEPT_ENCODING, "br")
+                    .header(header::IF_NONE_MATCH, value)
+                    .send()
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
                 assert_eq!(response.headers()[header::ETAG], br_tag);
                 assert_eq!(response.headers()[header::CONTENT_ENCODING], "br");
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
                 assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
-                assert_eq!(response.headers()[header::CONTENT_SECURITY_POLICY], super::super::CSP);
+                assert_eq!(
+                    response.headers()[header::CONTENT_SECURITY_POLICY],
+                    super::super::CSP
+                );
                 assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
                 assert!(response.bytes().await.unwrap().is_empty());
             }
-            let response = client.head(&url).header(header::ACCEPT_ENCODING, "gzip").send().await.unwrap();
+            let response = client
+                .head(&url)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
-            assert_eq!(response.headers()[header::CONTENT_LENGTH], asset.gzip.bytes.len().to_string());
+            assert_eq!(
+                response.headers()[header::CONTENT_LENGTH],
+                asset.gzip.bytes.len().to_string()
+            );
             assert!(response.bytes().await.unwrap().is_empty());
         }
         // Compression negotiation is never applied to installer scripts or login HTML.
-        for path in ["/", "/install/linux.sh", "/install/v0.1.0-preview.1/windows.ps1"] {
-            let response = client.get(format!("http://{addr}{path}"))
-                .header(header::ACCEPT_ENCODING, "br,gzip").send().await.unwrap();
+        for path in [
+            "/",
+            "/install/linux.sh",
+            "/install/v0.1.0-preview.1/windows.ps1",
+        ] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .header(header::ACCEPT_ENCODING, "br,gzip")
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
             assert!(!response.headers().contains_key(header::ETAG));
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-            assert_eq!(response.headers()[header::CONTENT_SECURITY_POLICY], super::super::CSP);
+            assert_eq!(
+                response.headers()[header::CONTENT_SECURITY_POLICY],
+                super::super::CSP
+            );
         }
         task.abort();
     }

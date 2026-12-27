@@ -1,11 +1,11 @@
 """Actual Rust servers, isolated test login; Chromium mobile cold transfer measurement."""
-import hashlib, json, os, re, statistics, subprocess, sys, tempfile, time
+import hashlib, json, os, re, secrets, stat, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 ROOT=Path(__file__).resolve().parents[1]
 BASE='bd7cbaa12fc15f66cfd8369debf0e39e2b36c81a'
-TOKEN='synthetic-local-dashboard-test-'+'x'*48
+TOKEN=secrets.token_urlsafe(32)
 ASSETS={'/':'web/index.html','/assets/dashboard.js':'web/dashboard.js','/assets/dashboard.css':'web/dashboard.css'}
 def launch(binary:Path,directory:Path):
     log=directory/'server.log'
@@ -20,8 +20,10 @@ def launch(binary:Path,directory:Path):
         if match:return proc,'http://127.0.0.1:'+match.group(1)
         if proc.poll() is not None:break
         time.sleep(.05)
-    proc.terminate()
-    raise RuntimeError('isolated server startup failed')
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=10)
+    raise RuntimeError('isolated server startup failed: '+log.read_text(errors='replace').replace(TOKEN,'<test-token>'))
 def expected(label,path):
     name=ASSETS[path]
     return subprocess.check_output(['git','show',BASE+':'+name],cwd=ROOT) if label=='baseline' else (ROOT/name).read_bytes()
@@ -71,7 +73,8 @@ with tempfile.TemporaryDirectory(prefix='aic-asset-bench-') as tmp:
     root=Path(tmp);servers={}
     try:
         for label,binpath in [('baseline',sys.argv[1]),('candidate',sys.argv[2])]:
-            directory=root/label;directory.mkdir()
+            directory=root/label;directory.mkdir(mode=0o700)
+            assert stat.S_IMODE(directory.stat().st_mode)==0o700
             servers[label]=launch(Path(binpath),directory)
         results={label:[] for label in servers}
         with sync_playwright() as p:
