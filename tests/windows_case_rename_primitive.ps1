@@ -1,0 +1,310 @@
+param([Parameter(Mandatory=$true)][string]$Candidate)
+$ErrorActionPreference='Stop'
+if(-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP){throw 'disposable CI runner required'}
+$candidatePath=(Resolve-Path -LiteralPath $Candidate).Path
+$nonce=[Guid]::NewGuid().ToString('N')
+$base=Join-Path "$env:SystemDrive\" ('aic-case-rename-'+$nonce)
+$user='aic'+$nonce.Substring(0,12)
+$sid=$null;$proc=$null;$failure=$null;$local=$null
+try{
+    New-Item -ItemType Directory -Path $base | Out-Null
+    $random=New-Object byte[] 32
+    $rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try{$rng.GetBytes($random)}finally{$rng.Dispose()}
+    $secure=ConvertTo-SecureString ([Convert]::ToBase64String($random)+'!aA1') -AsPlainText -Force
+    $local=New-LocalUser -Name $user -Password $secure -Description 'Disposable Windows case rename differential' -AccountNeverExpires
+    $sid=$local.SID.Value
+    $users=Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
+    if(-not(Get-LocalGroupMember -Group $users.Name|Where-Object {$_.SID.Value -eq $sid})){Add-LocalGroupMember -Group $users.Name -Member $local}
+    $admins=Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    if(Get-LocalGroupMember -Group $admins.Name|Where-Object {$_.SID.Value -eq $sid}){throw 'unexpected administrator account'}
+    $cred=[Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$user",$secure);$secure=$null
+    & icacls.exe $base /grant "*$($sid):(OI)(CI)M" | Out-Null
+    if($LASTEXITCODE -ne 0){throw 'fixture-only ACL grant failed'}
+    $exe=Join-Path $base 'native.exe'
+    Copy-Item -LiteralPath $candidatePath -Destination $exe
+    if((Get-FileHash -LiteralPath $candidatePath -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash){throw 'candidate copy checksum mismatch'}
+    $body=@'
+$ErrorActionPreference='Stop'
+$base='__BASE__'
+$expectedSid='__SID__'
+$exe=Join-Path $base 'native.exe'
+$report=Join-Path $base 'report.txt'
+$utf8=[Text.UTF8Encoding]::new($false)
+$sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access
+function Say([string]$msg){Add-Content -LiteralPath $report -Value $msg -Encoding UTF8}
+function Check([bool]$ok,[string]$label){if(-not $ok){throw $label};Say ('PASS '+$label)}
+function Json($obj){return ConvertTo-Json -InputObject $obj -Depth 12 -Compress}
+function Parse-Wires([string]$raw,[int]$expected,[string]$label){
+    # Windows PowerShell 5 can emit a top-level JSON array as one pipeline
+    # object; @($raw | ConvertFrom-Json) measured 1 although actual wire has 6.
+    # Wrap only for parsing, preserving exact original/native JSON already logged.
+    $trim=$raw.Trim()
+    if(-not $trim.StartsWith('[') -or -not $trim.EndsWith(']')){throw ($label+' wire is not a JSON array')}
+    $envelope=ConvertFrom-Json -InputObject ('{"results":'+$trim+'}') -ErrorAction Stop
+    $rows=$envelope.results
+    if($rows -isnot [Array]){throw ($label+' decoded wire is not an array')}
+    Say ($label+' decoded exact wire count='+$rows.Count+' expected='+$expected)
+    Check ($rows.Count -eq $expected) ($label+' returned exactly all tool result wires')
+    foreach($row in $rows){
+        if($null -eq $row -or $row.content -isnot [Array] -or $row.content.Count -lt 1 -or $row.content[0].type -cne 'text' -or $row.content[0].text -isnot [string]){
+            throw ($label+' unexpected tool result shape')
+        }
+        if($row.PSObject.Properties['isError'] -and $row.isError -isnot [bool]){throw ($label+' invalid isError type')}
+    }
+    return ,$rows
+}
+# Identity probe is the proven read-only Win32 handle method from
+# windows_structured_acl_candidate.ps1, including volume and link count.
+$identitySource=@"
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class CaseRenameIdentity {
+ [StructLayout(LayoutKind.Sequential)] struct Info {
+   public uint Attr; public System.Runtime.InteropServices.ComTypes.FILETIME Created, Access, Write;
+   public uint Volume, SizeHi, SizeLo, Links, IndexHi, IndexLo;
+ }
+ [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle h,out Info data);
+ public static string Id(string path) {
+   using(var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+     Info data; if(!GetFileInformationByHandle(f.SafeFileHandle,out data)) throw new Win32Exception(Marshal.GetLastWin32Error());
+     return data.Volume.ToString("X8")+":"+data.IndexHi.ToString("X8")+data.IndexLo.ToString("X8");
+   }
+ }
+ public static uint Links(string path) {
+   using(var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+     Info data; if(!GetFileInformationByHandle(f.SafeFileHandle,out data)) throw new Win32Exception(Marshal.GetLastWin32Error());
+     return data.Links;
+   }
+ }
+}
+"@
+function New-SyntheticFile([string]$p,[string]$text,[switch]$Protected) {
+    [IO.File]::WriteAllBytes($p,$utf8.GetBytes($text))
+    [IO.File]::SetLastWriteTimeUtc($p,[DateTime]::new(2025,2,3,4,5,6,[DateTimeKind]::Utc))
+    $current=[IO.File]::GetAccessControl($p,$sections)
+    Check ($current.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $expectedSid) ('native standardized fixture owner '+[IO.Path]::GetFileName($p))
+    if($Protected){
+        $acl=[IO.File]::GetAccessControl($p,[Security.AccessControl.AccessControlSections]::Access)
+        $acl.SetAccessRuleProtection($true,$false)
+        foreach($rule in @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))){$acl.RemoveAccessRuleAll($rule)}
+        $owner=[Security.Principal.SecurityIdentifier]::new($expectedSid)
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,'FullControl','Allow'))
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-18'),'FullControl','Allow'))
+        [IO.File]::SetAccessControl($p,$acl)
+        Check (([IO.File]::GetAccessControl($p,$sections)).AreAccessRulesProtected) 'case-only source has actual protected owner ACL'
+    }
+}
+function FileMeta([string]$p) {
+    return [ordered]@{
+        name=[IO.Path]::GetFileName($p)
+        id=[CaseRenameIdentity]::Id($p)
+        links=[CaseRenameIdentity]::Links($p)
+        acl=([IO.File]::GetAccessControl($p,$sections)).GetSecurityDescriptorSddlForm($sections)
+        bytes=[Convert]::ToBase64String([IO.File]::ReadAllBytes($p))
+        mtime=[IO.File]::GetLastWriteTimeUtc($p).Ticks
+        attrs=[int][IO.File]::GetAttributes($p)
+    }
+}
+function Snapshot([string]$dir){
+    $out=@()
+    foreach($entry in @([IO.Directory]::EnumerateFileSystemEntries($dir)|Sort-Object -CaseSensitive)){
+        if([IO.Directory]::Exists($entry)){throw ('unexpected directory in leaf fixture '+$entry)}
+        $out+=,(FileMeta $entry)
+    }
+    return ,$out
+}
+function Exact([object]$a,[object]$b){return (Json $a) -ceq (Json $b)}
+function PayloadSame($a,$b,[bool]$sameLinks=$true){
+    return $a.id -ceq $b.id -and $a.acl -ceq $b.acl -and $a.bytes -ceq $b.bytes -and $a.mtime -eq $b.mtime -and $a.attrs -eq $b.attrs -and (-not $sameLinks -or $a.links -eq $b.links)
+}
+function ByName($rows,[string]$name){
+    $matches=@($rows|Where-Object {$_.name -ceq $name})
+    if($matches.Count -ne 1){throw ('expected exactly one leaf '+$name)}
+    return $matches[0]
+}
+function Seed([string]$variant){
+    $parent=Join-Path $base $variant
+    $root=Join-Path $parent 'Allowed'
+    New-Item -ItemType Directory -Path $parent,$root | Out-Null
+    foreach($dir in @('case','occupied','hard','readonly','out','no-write')){
+        New-Item -ItemType Directory -Path (Join-Path $root $dir) | Out-Null
+    }
+    New-SyntheticFile (Join-Path $root 'case\Readme.txt') 'CASE SENTINEL' -Protected
+    New-SyntheticFile (Join-Path $root 'occupied\source.txt') 'OCCUPIED SOURCE'
+    New-SyntheticFile (Join-Path $root 'occupied\target.txt') 'OCCUPIED TARGET'
+    New-SyntheticFile (Join-Path $root 'hard\source.txt') 'HARD LINK SENTINEL'
+    $hardSource=Join-Path $root 'hard\source.txt'
+    $hardAlias=Join-Path $root 'hard\alias.txt'
+    & fsutil.exe hardlink create $hardAlias $hardSource | Out-Null
+    Check ($LASTEXITCODE -eq 0 -and [CaseRenameIdentity]::Id($hardSource) -ceq [CaseRenameIdentity]::Id($hardAlias) -and [CaseRenameIdentity]::Links($hardSource) -eq 2) ('distinct hard-link leaves same native identity '+$variant)
+    New-SyntheticFile (Join-Path $root 'readonly\source.txt') 'READ ONLY SOURCE'
+    $readOnly=Join-Path $root 'readonly\target.txt'
+    New-SyntheticFile $readOnly 'READ ONLY TARGET'
+    [IO.File]::SetAttributes($readOnly,([IO.File]::GetAttributes($readOnly) -bor [IO.FileAttributes]::ReadOnly))
+    New-SyntheticFile (Join-Path $root 'out\in.txt') 'INSIDE SENTINEL'
+    New-SyntheticFile (Join-Path $parent 'outside.txt') 'OUTSIDE SENTINEL'
+    New-SyntheticFile (Join-Path $root 'no-write\Readme.txt') 'NO WRITE SENTINEL'
+    $drive=[IO.DriveInfo]::new($root.Substring(0,3))
+    Check ($drive.DriveType -eq 'Fixed' -and $drive.DriveFormat -eq 'NTFS') ('actual fixed NTFS fixture '+$variant)
+    $case=Join-Path $root 'case'
+    $names=@([IO.Directory]::EnumerateFileSystemEntries($case)|ForEach-Object {[IO.Path]::GetFileName($_)})
+    Check ($names.Count -eq 1 -and $names[0] -ceq 'Readme.txt' -and [CaseRenameIdentity]::Id((Join-Path $case 'Readme.txt')) -ceq [CaseRenameIdentity]::Id((Join-Path $case 'README.txt'))) ('ordinary case-insensitive directory confirmed by actual identity '+$variant)
+    return $root
+}
+function FullSnapshot([string]$root){
+    $snap=[ordered]@{}
+    foreach($dir in @('case','occupied','hard','readonly','out','no-write')){$snap[$dir]=Snapshot (Join-Path $root $dir)}
+    $snap['outside']=FileMeta (Join-Path (Split-Path $root -Parent) 'outside.txt')
+    return $snap
+}
+function Run-Bounded([string]$Program,[string[]]$Arguments,[string]$Output,[string]$InputPath=''){
+    $quoted=@($Arguments|ForEach-Object {
+        if($_.Contains('"')){throw 'unexpected quote in fixture argument'}
+        '"'+$_+'"'
+    })
+    $err=$Output+'.stderr'
+    $params=@{FilePath=$Program;ArgumentList=$quoted;WorkingDirectory=$base;PassThru=$true;RedirectStandardOutput=$Output;RedirectStandardError=$err}
+    if($InputPath){$params['RedirectStandardInput']=$InputPath}
+    $child=Start-Process @params
+    $null=$child.Handle
+    if(-not $child.WaitForExit(60000)){ $child.Kill();[void]$child.WaitForExit(10000);throw 'bounded owned child timeout' }
+    if($child.ExitCode -ne 0){Say ('CHILD STDOUT '+[IO.File]::ReadAllText($Output));Say ('CHILD STDERR '+[IO.File]::ReadAllText($err));throw ('actual tool process exit '+$child.ExitCode)}
+}
+$exit=0
+try{
+    $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal=[Security.Principal.WindowsPrincipal]::new($id)
+    Check ($id.User.Value -eq $expectedSid -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -and @($id.Groups|Where-Object {$_.Value -eq 'S-1-5-32-544'}).Count -eq 0) 'actual ordinary standard account token'
+    # Alternate credential Start-Process can inherit runneradmin profile vars.
+    # Give each spawned process a private synthetic environment, not parent data.
+    $localHome=Join-Path $base 'ProcessHome'
+    New-Item -ItemType Directory -Path $localHome | Out-Null
+    $env:USERPROFILE=$localHome;$env:HOME=$localHome;$env:APPDATA=$localHome;$env:LOCALAPPDATA=$localHome;$env:TEMP=$localHome;$env:TMP=$localHome
+    Say 'STAGE compiling read-only native identity probe under actual standard token and fixture temp'
+    Add-Type -TypeDefinition $identitySource -ErrorAction Stop
+    Say 'STAGE native identity probe compiled'
+    $nativeRoot=Seed 'Native'
+    $beforeNative=FullSnapshot $nativeRoot
+    Say ('NATIVE BEFORE '+(Json $beforeNative))
+    $env:AIC_CASE_RENAME_PROOF_ROOT=$nativeRoot
+    $env:AIC_CASE_RENAME_PROOF_SID=$expectedSid
+    $nativeLog=Join-Path $base 'primitive.txt'
+    $listLog=Join-Path $base 'list.txt'
+    Run-Bounded $exe @('--list','native_case_rename_no_replace_primitive') $listLog
+    $listed=[IO.File]::ReadAllText($listLog)
+    Say ('EXACT NATIVE TEST LIST '+$listed)
+    Check ($listed -match '(?m)^.*::native_case_rename_no_replace_primitive: test\r?$' -and $listed -match '1 test, 0 benchmarks') 'exactly one native primitive test selected'
+    Run-Bounded $exe @('native_case_rename_no_replace_primitive','--ignored','--nocapture') $nativeLog
+    $nativeRaw=[IO.File]::ReadAllText($nativeLog)
+    Say ('ACTUAL NATIVE TEST OUTPUT '+$nativeRaw)
+    Check ($nativeRaw -match '1 passed; 0 failed' -and $nativeRaw.Contains('PASS native same-parent no-replace rename changed actual case and retained identity') -and $nativeRaw.Contains('PASS native no-replace primitive retains both distinct occupied entries') -and $nativeRaw.Contains('PASS hard-link identity alone does not prove a single case-insensitive entry') -and $nativeRaw.Contains('PASS native no-replace primitive refuses a raced distinct destination')) 'all actual native primitive checks completed'
+    $afterNative=FullSnapshot $nativeRoot
+    Say ('NATIVE AFTER '+(Json $afterNative))
+    Check ($afterNative.case.Count -eq 1 -and $afterNative.case[0].name -ceq 'README.txt' -and (PayloadSame $beforeNative.case[0] $afterNative.case[0])) 'native no-replace exact actual case, volume/file ID, owner/group/DACL, bytes, mtime, attributes, and link count retained'
+    foreach($dir in @('hard','occupied','readonly','out','no-write','outside')){
+        Check (Exact $beforeNative[$dir] $afterNative[$dir]) ('native control unchanged '+$dir)
+    }
+    $dirs=@([IO.Directory]::EnumerateFileSystemEntries($nativeRoot)|ForEach-Object {[IO.Path]::GetFileName($_)}|Sort-Object -CaseSensitive)
+    Check ((Json $dirs) -ceq (Json @('case','hard','no-write','occupied','out','readonly'))) 'no unexpected root staging entries'
+    $parent=Split-Path $nativeRoot -Parent
+    $leaves=@([IO.Directory]::EnumerateFileSystemEntries($parent)|ForEach-Object {[IO.Path]::GetFileName($_)}|Sort-Object -CaseSensitive)
+    Check ((Json $leaves) -ceq (Json @('Allowed','outside.txt'))) 'no unauthorized parent staging entries'
+    Say 'PASS native case-only rename primitive is proven for this exact ordinary single-linked NTFS fixture only'
+
+}catch{
+    Say ('FAIL '+$_.Exception.Message)
+    Say ('POSITION '+$_.InvocationInfo.PositionMessage)
+    Say ('STACK '+$_.ScriptStackTrace)
+    $exit=1
+}finally{
+    foreach($variant in @('Original','Native')){
+        $parent=Join-Path $base $variant
+        if(Test-Path -LiteralPath $parent){
+            foreach($file in Get-ChildItem -LiteralPath $parent -Recurse -File -Force){
+                if($file.Attributes -band [IO.FileAttributes]::ReadOnly){
+                    $file.Attributes=$file.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+                }
+            }
+            Remove-Item -LiteralPath $parent -Recurse -Force
+        }
+    }
+}
+if($exit -eq 0){Say 'COMPLETE differential and actual standard-account cleanup finished'}
+Say ('REQUESTED EXIT CODE '+$exit)
+exit $exit
+'@
+    $worker=Join-Path $base 'worker.ps1'
+    $body=$body.Replace('__BASE__',$base).Replace('__SID__',$sid)
+    [IO.File]::WriteAllText($worker,$body,[Text.UTF8Encoding]::new($true))
+    $ps5="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    # Exact emitted worker source must parse under Windows PowerShell 5 before
+    # we attempt the actual standard-account fixture. Do not execute the parser target.
+    $parser=Join-Path $base 'parse-worker.ps1'
+    $parserCode=@'
+param([Parameter(Mandatory=$true)][string]$Target)
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+[System.Management.Automation.Language.Parser]::ParseFile($Target,[ref]$tokens,[ref]$errors)|Out-Null
+if($errors.Count){
+    foreach($error in $errors){Write-Output ("PARSE FAILURE line={0} column={1}: {2}" -f $error.Extent.StartLineNumber,$error.Extent.StartColumnNumber,$error.Message)}
+    exit 1
+}
+Write-Output 'PASS Windows PowerShell parsed actual emitted worker'
+exit 0
+'@
+    [IO.File]::WriteAllText($parser,$parserCode,[Text.UTF8Encoding]::new($true))
+    $parseOut=Join-Path $base 'parser-stdout.txt'
+    $parseErr=Join-Path $base 'parser-stderr.txt'
+    $parse=Start-Process -FilePath $ps5 -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $parser),('"{0}"' -f $worker)) -RedirectStandardOutput $parseOut -RedirectStandardError $parseErr -PassThru
+    $null=$parse.Handle
+    if(-not $parse.WaitForExit(30000)){$parse.Kill();[void]$parse.WaitForExit(10000);throw 'worker parser timeout'}
+    foreach($log in @($parseOut,$parseErr)){if(Test-Path -LiteralPath $log){Get-Content -LiteralPath $log}}
+    if($parse.ExitCode -ne 0){throw 'actual emitted worker failed Windows PowerShell parsing'}
+    $workerOut=Join-Path $base 'worker-stdout.txt'
+    $workerErr=Join-Path $base 'worker-stderr.txt'
+    $proc=Start-Process -FilePath $ps5 -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $worker)) -RedirectStandardOutput $workerOut -RedirectStandardError $workerErr -PassThru
+    $null=$proc.Handle
+    if(-not $proc.WaitForExit(240000)){throw 'disposable standard-account differential timeout'}
+    $proc.WaitForExit()
+    Write-Output ("WORKER PID {0}; exited={1}; exit code={2}" -f $proc.Id,$proc.HasExited,$proc.ExitCode)
+    if($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0){throw 'actual standard-account differential failed'}
+    $reportPath=Join-Path $base 'report.txt'
+    if(-not(Test-Path -LiteralPath $reportPath)){throw 'actual standard-account report missing'}
+    $lines=@(Get-Content -LiteralPath $reportPath -Encoding UTF8)
+    if($lines -cnotcontains 'COMPLETE differential and actual standard-account cleanup finished' -or $lines -cnotcontains 'REQUESTED EXIT CODE 0'){throw 'actual worker completion evidence missing'}
+}catch{$failure=$_.Exception.Message}
+finally{
+    if($proc -and -not $proc.HasExited){$proc.Kill();[void]$proc.WaitForExit(10000)}
+    $report=Join-Path $base 'report.txt'
+    if(Test-Path -LiteralPath $report){Get-Content -LiteralPath $report -Encoding UTF8}
+    foreach($stream in @('worker-stdout.txt','worker-stderr.txt')){
+        $path=Join-Path $base $stream
+        if(Test-Path -LiteralPath $path){
+            Write-Output ('WORKER STREAM '+$stream)
+            Get-Content -LiteralPath $path -TotalCount 200
+        }
+    }
+    if($sid){
+        Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" | Remove-CimInstance -ErrorAction Stop
+        Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction Stop
+        if(Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue){throw 'synthetic account retained'}
+        if(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"){throw 'synthetic profile retained'}
+        Write-Output 'PASS synthetic account/profile removed'
+    }
+    if(Test-Path -LiteralPath $base){
+        try{Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop}
+        catch{
+            # Only the exact random disposable fixture may need owner cleanup.
+            & takeown.exe /F $base /R /D Y | Out-Null
+            & icacls.exe $base /grant '*S-1-5-32-544:(OI)(CI)F' /T /C | Out-Null
+            Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop
+        }
+    }
+    if(Test-Path -LiteralPath $base){throw 'synthetic fixture retained'}
+    Write-Output 'PASS synthetic fixture removed'
+}
+if($failure){throw $failure}

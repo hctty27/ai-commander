@@ -17,7 +17,7 @@ mod platform;
 
 pub use platform::Store;
 #[cfg(windows)]
-pub(crate) use platform::WindowsTextOrigin;
+pub(crate) use platform::{WindowsCaseRename, WindowsTextOrigin};
 
 #[cfg(windows)]
 pub use platform::{
