@@ -513,9 +513,13 @@ fn main() -> Result<()> {
             } {
                 let message = match operation {
                     OsUserOperation::Pair => "expected remote --pair-os-user --prefix ABS",
-                    OsUserOperation::PairStatus => "expected remote --status-os-user-pair --prefix ABS",
+                    OsUserOperation::PairStatus => {
+                        "expected remote --status-os-user-pair --prefix ABS"
+                    }
                     OsUserOperation::LogoutPair => "expected remote --logout-os-user --prefix ABS",
-                    OsUserOperation::RepairPair => "expected remote --repair-os-user-pair --prefix ABS",
+                    OsUserOperation::RepairPair => {
+                        "expected remote --repair-os-user-pair --prefix ABS"
+                    }
                     #[cfg(windows)]
                     OsUserOperation::RepairPairStdin => unreachable!(),
                     OsUserOperation::Verify => "expected remote --verify-os-user --prefix ABS",
@@ -526,8 +530,10 @@ fn main() -> Result<()> {
                     OsUserOperation::Probe => "expected remote --probe-os-user-ready --prefix ABS",
                 };
                 #[cfg(windows)]
-                let (operation, tail) = if matches!(operation, OsUserOperation::Resume | OsUserOperation::RepairPair)
-                    && args.len() == 6
+                let (operation, tail) = if matches!(
+                    operation,
+                    OsUserOperation::Resume | OsUserOperation::RepairPair
+                ) && args.len() == 6
                     && args[5] == "--stop-on-stdin"
                 {
                     let op = if operation == OsUserOperation::Resume {
@@ -958,8 +964,15 @@ async fn bounded_device_pair_response(mut response: reqwest::Response) -> Result
         "OS-user pairing status or revocation was not authenticated; local pairing retained"
     );
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("OS-user pairing response interrupted")? {
-        ensure!(chunk.len() <= LIMIT - bytes.len(), "OS-user pairing response exceeds bound");
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("OS-user pairing response interrupted")?
+    {
+        ensure!(
+            chunk.len() <= LIMIT - bytes.len(),
+            "OS-user pairing response exceeds bound"
+        );
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -969,21 +982,30 @@ async fn bounded_device_pair_response(mut response: reqwest::Response) -> Result
 async fn query_os_user_pair_status(base: Url, paired: &OsUserPairRecord) -> Result<bool> {
     use ai_commander::wire::{DeviceStatusReceipt, DeviceStatusRequest};
     let http = ai_commander::tls_client::http_builder(
-        reqwest::Client::builder().no_proxy()
+        reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5)),
-    )?.build()?;
+    )?
+    .build()?;
     let request = DeviceStatusRequest {
         device_id: paired.device_id(),
         request_id: uuid::Uuid::new_v4(),
     };
-    let response = http.post(base.join("/device/status")?)
+    let response = http
+        .post(base.join("/device/status")?)
         .bearer_auth(paired.device_token())
-        .json(&request).send().await.context("OS-user pairing status unavailable; local pairing retained")?;
-    let receipt: DeviceStatusReceipt = serde_json::from_slice(&bounded_device_pair_response(response).await?)
-        .map_err(|_| anyhow::anyhow!("invalid authenticated OS-user pairing status receipt"))?;
-    ensure!(receipt.device_id == request.device_id && receipt.request_id == request.request_id,
-        "OS-user pairing status receipt mismatch; local pairing retained");
+        .json(&request)
+        .send()
+        .await
+        .context("OS-user pairing status unavailable; local pairing retained")?;
+    let receipt: DeviceStatusReceipt =
+        serde_json::from_slice(&bounded_device_pair_response(response).await?)
+            .map_err(|_| anyhow::anyhow!("invalid authenticated OS-user pairing status receipt"))?;
+    ensure!(
+        receipt.device_id == request.device_id && receipt.request_id == request.request_id,
+        "OS-user pairing status receipt mismatch; local pairing retained"
+    );
     Ok(receipt.revoked)
 }
 
@@ -991,18 +1013,32 @@ async fn query_os_user_pair_status(base: Url, paired: &OsUserPairRecord) -> Resu
 async fn confirm_os_user_pair_logout(base: Url, paired: &OsUserPairRecord) -> Result<()> {
     use ai_commander::wire::{SelfRevoke, SelfRevokeReceipt};
     let http = ai_commander::tls_client::http_builder(
-        reqwest::Client::builder().no_proxy()
+        reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5)),
-    )?.build()?;
-    let request = SelfRevoke { device_id: paired.device_id(), request_id: uuid::Uuid::new_v4() };
-    let response = http.post(base.join("/device/self-revoke")?)
-        .bearer_auth(paired.device_token()).json(&request).send().await
+    )?
+    .build()?;
+    let request = SelfRevoke {
+        device_id: paired.device_id(),
+        request_id: uuid::Uuid::new_v4(),
+    };
+    let response = http
+        .post(base.join("/device/self-revoke")?)
+        .bearer_auth(paired.device_token())
+        .json(&request)
+        .send()
+        .await
         .context("OS-user logout not confirmed; local pairing retained")?;
-    let receipt: SelfRevokeReceipt = serde_json::from_slice(&bounded_device_pair_response(response).await?)
-        .map_err(|_| anyhow::anyhow!("invalid authenticated OS-user logout receipt"))?;
-    ensure!(receipt.revoked && receipt.device_id == request.device_id && receipt.request_id == request.request_id,
-        "OS-user logout receipt mismatch; local pairing retained");
+    let receipt: SelfRevokeReceipt =
+        serde_json::from_slice(&bounded_device_pair_response(response).await?)
+            .map_err(|_| anyhow::anyhow!("invalid authenticated OS-user logout receipt"))?;
+    ensure!(
+        receipt.revoked
+            && receipt.device_id == request.device_id
+            && receipt.request_id == request.request_id,
+        "OS-user logout receipt mismatch; local pairing retained"
+    );
     Ok(())
 }
 

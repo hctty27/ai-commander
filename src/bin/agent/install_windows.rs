@@ -2,12 +2,12 @@
 //! elevation, background service, or remote relay mutation.
 use super::{
     LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, confirm_os_user_pair_logout,
-    create_os_user_receipt,
-    deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
-    perform_os_user_pair_stdin, print_os_user_pair_status, query_os_user_pair_status,
-    require_restricted_launch, require_unprivileged, run_os_user_runtime,
-    validate_dormant_os_user_receipt, validate_installed_scope, validate_intended_launch_scope,
-    validate_launch_version, validate_name, validate_relay, verify_os_user_pair,
+    create_os_user_receipt, deserialize_os_user_receipt, launch_root_flags, launch_version,
+    perform_os_user_pair, perform_os_user_pair_stdin, print_os_user_pair_status,
+    query_os_user_pair_status, require_restricted_launch, require_unprivileged,
+    run_os_user_runtime, validate_dormant_os_user_receipt, validate_installed_scope,
+    validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay,
+    verify_os_user_pair,
 };
 use ai_commander::agent_state::{
     BoundInstalledExecutable, MappedArtifact, OsUserPairRecord, Store, WindowsInstallPrefix,
@@ -338,12 +338,18 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             print_os_user_pair_status(Some(revoked));
         } else {
             recheck_launch()?;
-            ensure!(!prefix.dormant_pair_present()?, "local pairing changed during status check");
+            ensure!(
+                !prefix.dormant_pair_present()?,
+                "local pairing changed during status check"
+            );
             print_os_user_pair_status(None);
         }
         return Ok(());
     }
-    let repairing = matches!(operation, OsUserOperation::RepairPair | OsUserOperation::RepairPairStdin);
+    let repairing = matches!(
+        operation,
+        OsUserOperation::RepairPair | OsUserOperation::RepairPairStdin
+    );
     let logging_out = operation == OsUserOperation::LogoutPair;
     let verify = if repairing || logging_out {
         prefix.dormant_pair_present()?
@@ -363,7 +369,9 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         confirm_os_user_pair_logout(base, &paired)?;
         recheck_launch()?;
         prefix.archive_revoked_dormant_pair(&lock, held)?;
-        println!("Verified OS-user device revocation and local unpair. Existing local consent retained.");
+        println!(
+            "Verified OS-user device revocation and local unpair. Existing local consent retained."
+        );
         return Ok(());
     }
     if repairing {
@@ -372,8 +380,10 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
                 .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
             paired.validate_local_binding(receipt)?;
-            ensure!(query_os_user_pair_status(base.clone(), &paired)?,
-                "Existing device pairing remains valid; explicitly unpair before replacing it.");
+            ensure!(
+                query_os_user_pair_status(base.clone(), &paired)?,
+                "Existing device pairing remains valid; explicitly unpair before replacing it."
+            );
             recheck_launch()?;
             prefix.recheck_dormant_pair(&held)?;
             Some((held, paired.device_id()))
@@ -388,12 +398,17 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         recheck_launch()?;
         let bytes = paired.private_bytes(receipt)?;
         if let Some((held, old_id)) = old {
-            ensure!(paired.device_id() != old_id, "new pairing reused revoked device identity");
+            ensure!(
+                paired.device_id() != old_id,
+                "new pairing reused revoked device identity"
+            );
             prefix.replace_revoked_dormant_pair(&lock, held, &bytes)?;
         } else {
             prefix.publish_dormant_pair(&lock, &bytes)?;
         }
-        println!("Verified OS-user pairing repaired. Existing local consent retained; native runtime remains stopped.");
+        println!(
+            "Verified OS-user pairing repaired. Existing local consent retained; native runtime remains stopped."
+        );
         return Ok(());
     }
     if verify {

@@ -702,8 +702,14 @@ impl WindowsInstallPrefix {
             held.name == OS_USER_PAIR && identity(&held.file)? == held.id,
             "held revoked pairing identity changed"
         );
-        let named = relative_file(self.parent(), OS_USER_PAIR, &self.sid, GENERIC_READ,
-            SHARE_READ | SHARE_WRITE | SHARE_DELETE, false)?;
+        let named = relative_file(
+            self.parent(),
+            OS_USER_PAIR,
+            &self.sid,
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+            false,
+        )?;
         ensure!(
             identity(&named)? == held.id && read_bytes(&named, 8192)? == held.bytes,
             "revoked pairing receipt changed before local archive"
@@ -712,8 +718,14 @@ impl WindowsInstallPrefix {
         let backup = format!(".revoked-pair-{}.bak", uuid::Uuid::new_v4());
         rename_relative(&held.file, &backup, false)
             .context("verified revoked credential could not be archived")?;
-        let moved = relative_file(self.parent(), &backup, &self.sid, GENERIC_READ,
-            SHARE_READ | SHARE_WRITE | SHARE_DELETE, false)?;
+        let moved = relative_file(
+            self.parent(),
+            &backup,
+            &self.sid,
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+            false,
+        )?;
         ensure!(
             identity(&moved)? == held.id && read_bytes(&moved, 8192)? == held.bytes,
             "revoked credential archive verification failed"
@@ -742,7 +754,10 @@ impl WindowsInstallPrefix {
         );
         let id = self.stage(OS_USER_PAIR, false, Some(held.file), |temp| {
             write_bytes(temp, bytes)?;
-            ensure!(read_bytes(temp, 8192)? == bytes, "pairing receipt copy changed");
+            ensure!(
+                read_bytes(temp, 8192)? == bytes,
+                "pairing receipt copy changed"
+            );
             Ok(())
         })?;
         let final_record = self.dormant_pair_record()?;
