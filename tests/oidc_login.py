@@ -4,7 +4,7 @@ import uuid
 import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from tls_fixture import ca,leaf
 
-BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
+BIN=pathlib.Path(os.environ['AIC_PACKAGE_BIN_DIR']).resolve() if os.environ.get('AIC_PACKAGE_BIN_DIR') else pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 def port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 def b64(x):return base64.urlsafe_b64encode(x).decode().rstrip('=')
@@ -1041,6 +1041,11 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('actual native account initialized kernel and received exact ReadyAck',
                   observed.count(marker)==1 and native_token.encode() not in observed)
             wait_status(native_online,'relay publishes actual native runtime online only after final handshake')
+            if os.environ.get('AIC_PACKAGE_EXPECT_VERSION'):
+                expected_version=os.environ['AIC_PACKAGE_EXPECT_VERSION']
+                st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+                check('actual packaged native runtime reports only validated read-only release label',
+                      st==200 and any(row['id']==native_id and row.get('release_version')==expected_version for row in rows))
             check('native runtime contract CAS binds exact existing grant, no receipt or token mutation',
                   native_marker()==(0,'os_user_native_v1') and native_binding()==(*expected_native_binding[:-1],0)
                   and native_local_unchanged() and native_id in ids_for(dyn2) and native_id not in ids_for(access))

@@ -6,7 +6,7 @@ broker*; no actual root, public route or boot claim. No fake grant/readiness.
 import hashlib,io,json,os,pathlib,pty,re,select,signal,stat,subprocess,tarfile,tempfile,termios,fcntl,time
 REPO=pathlib.Path(__file__).resolve().parents[1]
 CANDIDATE=REPO/"scripts/install-remote-linux-os-user-native-final.candidate.sh"
-TAG="v0.2.0-preview.1"  # synthetic fixture only, never a published package
+TAG=os.environ.get("AIC_PACKAGE_EXPECT_VERSION","v0.2.0-preview.1")  # artifact-only or synthetic fixture
 ASSET=f"https://github.com/hctty27/ai-commander/releases/download/{TAG}/ai-commander-{TAG}-linux-x86_64-agent.tar.gz"
 READY="Verified native OS-user runtime ready (foreground session)."
 PROBE="Verified native OS-user readiness probe completed and stopped."
@@ -20,12 +20,23 @@ def execute(issuer,ca_cert,agent,approve_pair,online,disconnect,selected_read,ch
     with tempfile.TemporaryDirectory(prefix="aic-native-wrapper-") as td:
         lab=pathlib.Path(td);lab.chmod(0o700);fake=lab/"bin";fake.mkdir()
         inner=sha(agent)
-        members={n:(agent.read_bytes() if n=="agent" else b"synthetic actual executable fixture, not a release\n") for n in ("BUILD-INFO.txt","LICENSE","PREVIEW-NOTES.md","agent","device-install.md","install-linux.sh")}
-        members["SHA256SUMS"]="".join(hashlib.sha256(b).hexdigest()+"  "+n+"\n" for n,b in members.items()).encode()
-        package=lab/"actual-native-fixture.tar.gz"
-        with tarfile.open(package,"w:gz") as t:
-            for n,b in members.items():
-                m=tarfile.TarInfo(n);m.size=len(b);m.mode=0o755 if n=="agent" else 0o644;t.addfile(m,io.BytesIO(b))
+        if os.environ.get("AIC_PACKAGE_LINUX_ARCHIVE"):
+            package=pathlib.Path(os.environ["AIC_PACKAGE_LINUX_ARCHIVE"]).resolve()
+            assert package.name==f"ai-commander-{TAG}-linux-x86_64-agent.tar.gz"
+            # Independently ensure the actual candidate package contains
+            # the exact native image previously extracted and verified.
+            with tarfile.open(package,"r:gz") as t:
+                entries=t.getmembers()
+                assert len(entries)==7 and all(x.isfile() for x in entries)
+                assert {x.name for x in entries}=={"agent","install-linux.sh","device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"}
+                assert hashlib.sha256(t.extractfile("agent").read()).hexdigest()==inner
+        else:
+            members={n:(agent.read_bytes() if n=="agent" else b"synthetic actual executable fixture, not a release\n") for n in ("BUILD-INFO.txt","LICENSE","PREVIEW-NOTES.md","agent","device-install.md","install-linux.sh")}
+            members["SHA256SUMS"]="".join(hashlib.sha256(b).hexdigest()+"  "+n+"\n" for n,b in members.items()).encode()
+            package=lab/"actual-native-fixture.tar.gz"
+            with tarfile.open(package,"w:gz") as t:
+                for n,b in members.items():
+                    m=tarfile.TarInfo(n);m.size=len(b);m.mode=0o755 if n=="agent" else 0o644;t.addfile(m,io.BytesIO(b))
         pins=sha(package);original=CANDIDATE.read_text();candidate=original
         for a,b in (("version=UNAPPROVED","version="+TAG),("archive_sha=UNAPPROVED","archive_sha="+pins),
                     ("agent_sha=UNAPPROVED","agent_sha="+inner),("native_scope=0","native_scope=3"),
