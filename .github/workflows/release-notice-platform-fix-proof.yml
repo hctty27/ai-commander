@@ -1,0 +1,39 @@
+name: Tagged client release and retained platform fixture proof
+on:
+  push:
+    branches: ['experiment/release-notice-platform-fix-20261227']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-notice-platform-fix-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  agent-relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-notice-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-notice-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Build untagged server, explicit tagged agent
+        run: |
+          env -u AIC_RELEASE_VERSION cargo +1.91.1 build --locked --bin server
+          AIC_RELEASE_VERSION=v0.1.0-preview.0 cargo +1.91.1 build --locked --bin agent
+      - name: Real tagged client pairing, offline and resume
+        run: python3 -u tests/device_release_notice.py
