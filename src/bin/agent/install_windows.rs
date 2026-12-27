@@ -140,7 +140,13 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
-            "--allow-write" | "--allow-remote-https" => flags.push(flag.clone()),
+            "--allow-write" | "--allow-remote-https" | "--confirm-os-user-access" => {
+                flags.push(flag.clone())
+            }
+            "--access-mode" => {
+                flags.push(flag.clone());
+                flags.push(iter.next().context("missing access mode")?.clone());
+            }
             "--allow-command" | "--review-command" => {
                 flags.push(flag.clone());
                 flags.push(iter.next().context("missing exact command")?.clone());
@@ -184,6 +190,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     text_path(&prefix)?;
     text_path(&root)?;
     let options = LocalOptions::parse(&flags)?;
+    options.require_restricted()?;
     let additional_roots = canonical_launch_roots(options.additional_roots)?;
     validate_intended_launch_scope(&prefix, &root, &additional_roots)?;
     let name = name.context("missing --name")?;

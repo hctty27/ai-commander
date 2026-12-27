@@ -197,6 +197,8 @@ struct LocalOptions {
     commands: Vec<String>,
     review_commands: Vec<String>,
     additional_roots: Vec<(PathBuf, bool)>,
+    os_user_access: bool,
+    confirm_os_user_access: bool,
 }
 impl LocalOptions {
     fn parse(args: &[String]) -> Result<Self> {
@@ -204,6 +206,21 @@ impl LocalOptions {
         let mut args = args.iter();
         while let Some(flag) = args.next() {
             match flag.as_str() {
+                "--access-mode" => {
+                    ensure!(!options.os_user_access, "duplicate --access-mode");
+                    ensure!(
+                        args.next().map(String::as_str) == Some("os-user"),
+                        "--access-mode requires exactly os-user"
+                    );
+                    options.os_user_access = true;
+                }
+                "--confirm-os-user-access" => {
+                    ensure!(
+                        !options.confirm_os_user_access,
+                        "duplicate --confirm-os-user-access"
+                    );
+                    options.confirm_os_user_access = true;
+                }
                 "--allow-write" => {
                     ensure!(!options.allow_write, "duplicate --allow-write");
                     options.allow_write = true;
@@ -269,7 +286,31 @@ impl LocalOptions {
                 .all(|c| !options.commands.contains(c)),
             "the same exact command cannot be both direct and review-only"
         );
+        ensure!(
+            options.os_user_access == options.confirm_os_user_access,
+            "--access-mode os-user and --confirm-os-user-access must be supplied together"
+        );
+        if options.os_user_access {
+            ensure!(
+                !options.allow_write
+                    && options.commands.is_empty()
+                    && options.review_commands.is_empty()
+                    && options.additional_roots.is_empty(),
+                "OS-user access must not be combined with existing root or command grants"
+            );
+        }
         Ok(options)
+    }
+
+    // Parsing the explicit local consent request must never activate or
+    // persist it before the canonical receipt and trusted-client binding
+    // are independently integrated. All existing launches remain restricted.
+    fn require_restricted(&self) -> Result<()> {
+        ensure!(
+            !self.os_user_access,
+            "OS-user access is not enabled: verified local receipt and trusted relay grant are required"
+        );
+        Ok(())
     }
 }
 #[path = "agent/platform.rs"]
@@ -343,6 +384,7 @@ fn main() -> Result<()> {
                 #[cfg(windows)]
                 let r = install_windows::remote(&local, true)?;
                 let options = LocalOptions::parse(&r.args[4..])?;
+                options.require_restricted()?;
                 let base = validate_relay(&r.args[1], options.allow_remote_https)?;
                 #[cfg(unix)]
                 {
@@ -376,6 +418,7 @@ fn main() -> Result<()> {
         Some("logout") => {
             require_unprivileged("logout as the dedicated non-root device user")?;
             let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
+            options.require_restricted()?;
             ensure!(
                 !options.allow_write
                     && options.commands.is_empty()
@@ -516,6 +559,7 @@ fn validate_name(name: &str) -> Result<()> {
 #[tokio::main]
 async fn run(args: Vec<String>, preopened: Option<Arc<Store>>, resume_only: bool) -> Result<()> {
     let options = LocalOptions::parse(args.get(4..).context(USAGE)?)?;
+    options.require_restricted()?;
     let base = validate_relay(
         args.get(1)
             .context("agent BASE_URL AUTHORIZED_ROOT DEVICE_NAME")?,
@@ -1142,6 +1186,69 @@ mod local_options_tests {
         let command =
             LocalOptions::parse(&["--allow-command".into(), "--allow-root-read".into()]).unwrap();
         assert!(command.additional_roots.is_empty());
+    }
+    #[test]
+    fn os_user_consent_is_explicit_disjoint_and_nonactivating() {
+        for args in [
+            vec!["--access-mode", "os-user", "--confirm-os-user-access"],
+            vec!["--confirm-os-user-access", "--access-mode", "os-user"],
+            vec![
+                "--access-mode",
+                "os-user",
+                "--confirm-os-user-access",
+                "--allow-remote-https",
+            ],
+        ] {
+            let options =
+                LocalOptions::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .unwrap();
+            assert!(options.os_user_access && options.confirm_os_user_access);
+            assert!(options.require_restricted().is_err());
+        }
+        let absolute = std::env::temp_dir().canonicalize().unwrap();
+        let absolute = absolute.to_str().unwrap();
+        for extra in [
+            vec!["--allow-write"],
+            vec!["--allow-command", "echo ok"],
+            vec!["--review-command", "echo ok"],
+            vec!["--allow-root-read", absolute],
+            vec!["--allow-root-write", absolute],
+            vec!["--access-mode", "os-user"],
+            vec!["--confirm-os-user-access"],
+        ] {
+            let mut args = vec!["--access-mode", "os-user", "--confirm-os-user-access"];
+            args.extend(extra);
+            assert!(
+                LocalOptions::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+        for args in [
+            vec!["--access-mode"],
+            vec!["--access-mode", "os-user"],
+            vec!["--confirm-os-user-access"],
+            vec!["--access-mode", "restricted", "--confirm-os-user-access"],
+            vec!["--access-mode", "OS-USER", "--confirm-os-user-access"],
+        ] {
+            assert!(
+                LocalOptions::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+        for args in [
+            vec![],
+            vec!["--allow-write"],
+            vec!["--allow-command", "--access-mode"],
+            vec!["--review-command", "--confirm-os-user-access"],
+        ] {
+            let options =
+                LocalOptions::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .unwrap();
+            assert!(!options.os_user_access && !options.confirm_os_user_access);
+            options.require_restricted().unwrap();
+        }
+        assert_eq!(launch_version(&[]), 1);
+        assert!(validate_launch_version(3, &[]).is_err());
     }
     #[test]
     fn rejects_duplicate_and_missing_or_unknown_options() {
