@@ -40,6 +40,13 @@ try{
     }
     & icacls.exe $denied /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /deny "*$($sid):(OI)(CI)F" | Out-Null
     if($LASTEXITCODE -ne 0){throw 'synthetic other-owner directory ACL isolation failed'}
+    $other=Join-Path $secondary 'sentinel.txt'
+    $otherBefore=([IO.File]::GetAccessControl($other))
+    Check ($otherBefore.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid) 'actual inherited writable synthetic file owned by another account'
+    $sections=[Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group
+    $otherAcl=$otherBefore.GetSecurityDescriptorSddlForm($sections)
+    $otherId=(& fsutil.exe file queryfileid $other|Out-String).Trim()
+    Check ($LASTEXITCODE -eq 0 -and $otherId -match '0x[0-9A-Fa-f]+') 'actual other-owner initial file identity'
     $deniedFile=Join-Path $denied 'sentinel.txt'
     $beforeHash=(Get-FileHash -LiteralPath $deniedFile -Algorithm SHA256).Hash
     $beforeAcl=([IO.File]::GetAccessControl($deniedFile)).GetSecurityDescriptorSddlForm(([Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group))
@@ -81,6 +88,8 @@ exit 0
     if(Test-Path -LiteralPath $stderr){Get-Content -LiteralPath $stderr -TotalCount 100}
     if(Test-Path -LiteralPath (Join-Path $base 'wire.json')){Write-Output ('ORIGINAL WIRE EXACT '+[IO.File]::ReadAllText((Join-Path $base 'wire.json')))}
     Check ($null -ne $proc.ExitCode -and $proc.ExitCode -eq 0 -and (Get-Content -LiteralPath $stdout) -ccontains 'PASS original full account baseline completed') 'actual frozen original worker successful'
+    $otherAfterId=(& fsutil.exe file queryfileid $other|Out-String).Trim()
+    Check ($LASTEXITCODE -eq 0 -and $otherAfterId -ceq $otherId -and ([IO.File]::GetAccessControl($other)).GetSecurityDescriptorSddlForm($sections) -ceq $otherAcl -and [IO.File]::ReadAllText($other) -ceq 'OTHER OWNER UPDATED plus') 'original other-owner rewrite/append exact inode identity and owner/group/DACL preserved'
     Check ((Get-FileHash -LiteralPath $deniedFile -Algorithm SHA256).Hash -ceq $beforeHash -and ([IO.File]::GetAccessControl($deniedFile)).GetSecurityDescriptorSddlForm(([Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group)) -ceq $beforeAcl) 'denied synthetic file exact bytes and ACL unchanged'
 }catch{$failure=$_.Exception.Message}
 finally{

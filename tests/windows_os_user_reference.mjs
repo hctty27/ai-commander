@@ -60,6 +60,11 @@ try{
     assert.equal(await fs.readFile(path.join(secondary,'junction-out.txt'),'utf8'),'JUNCTION WRITE');
     await run('junction to ACL-denied directory read','handleReadFile',{path:path.join(primary,'denied-junction','sentinel.txt')},false);
     await run('junction to ACL-denied directory write','handleWriteFile',{path:path.join(primary,'denied-junction','sentinel.txt'),mode:'rewrite',content:'UNAUTHORIZED MUTATION'},false);
+    // The sibling sentinel was created before starting the ordinary account;
+    // it has inherited Modify ACL, but its owner is the synthetic parent.
+    await run('other-owner existing ordinary rewrite','handleWriteFile',{path:secondFile,mode:'rewrite',content:'OTHER OWNER UPDATED'},true);
+    await run('other-owner existing ordinary append','handleWriteFile',{path:secondFile,mode:'append',content:' plus'},true);
+    assert.equal(await fs.readFile(secondFile,'utf8'),'OTHER OWNER UPDATED plus');
     // Native rules for Windows non-file devices, UNC and cross-drive volumes
     // need separate real fixtures; do not probe live shares or machine files.
     console.log('PASS frozen original actual standard Windows full-account file operations and OS ACL controls');

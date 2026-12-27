@@ -1,11 +1,11 @@
-name: Windows original full OS-user file baseline
+name: Windows original other-owner writable file baseline
 on:
   push:
-    branches: ['experiment/windows-os-user-baseline-*']
+    branches: ['experiment/windows-os-user-other-owner-original-*']
 permissions:
   contents: read
 concurrency:
-  group: windows-os-user-baseline-${{ github.ref }}
+  group: windows-os-user-other-owner-original-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   original-only:
