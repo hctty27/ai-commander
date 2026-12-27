@@ -4325,11 +4325,24 @@ mod device_release_notice_tests {
                 if current["status"] == "online"
                     && current.get("platform").and_then(Value::as_str) == expected
                 {
+                    let mut exact = json!({
+                        "id": id,
+                        "device_name": "fixture-a",
+                        "status": "online",
+                    });
+                    if let Some(platform) = expected {
+                        exact["platform"] = json!(platform);
+                    }
+                    assert_eq!(current, exact);
+                    let mcp = row(&relay.list_mcp(), id);
+                    assert_eq!(mcp.get("platform").and_then(Value::as_str), expected);
+                    assert_eq!(mcp["id"], exact["id"]);
+                    assert_eq!(mcp["device_name"], exact["device_name"]);
+                    assert_eq!(mcp["status"], exact["status"]);
+                    assert_eq!(mcp["app_version"], Value::Null);
                     assert_eq!(
-                        row(&relay.list_mcp(), id)
-                            .get("platform")
-                            .and_then(Value::as_str),
-                        expected
+                        mcp.as_object().unwrap().len(),
+                        if expected.is_some() { 7 } else { 6 }
                     );
                     break;
                 }
@@ -4341,7 +4354,15 @@ mod device_release_notice_tests {
             loop {
                 let current = row(&read().await, id);
                 if current["status"] == "offline" {
-                    assert_eq!(current.get("platform").and_then(Value::as_str), expected);
+                    let mut exact = json!({
+                        "id": id,
+                        "device_name": "fixture-a",
+                        "status": "offline",
+                    });
+                    if let Some(platform) = expected {
+                        exact["platform"] = json!(platform);
+                    }
+                    assert_eq!(current, exact);
                     break;
                 }
                 assert!(Instant::now() < deadline, "connection not cleaned up");
