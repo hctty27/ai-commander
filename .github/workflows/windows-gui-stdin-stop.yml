@@ -11,15 +11,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - shell: pwsh
+      - shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          if((git rev-parse HEAD^) -cne '977c8b0a2dfc6e3122ac27e3c2342f505a93aa65'){throw 'wrong native source'}
+          if((git rev-parse HEAD^^) -cne '977c8b0a2dfc6e3122ac27e3c2342f505a93aa65'){throw 'wrong native source'}
           rustup toolchain install 1.91.1 --profile minimal --component rustfmt
           if($LASTEXITCODE){throw 'pinned toolchain unavailable'}
           cargo +1.91.1 fmt --all
