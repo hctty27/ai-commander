@@ -2,7 +2,7 @@
 
 The independent Rust agent requires no Node.js, npm, Python, or Rust toolchain on the target. Static musl compatibility is tested separately with a real signed CentOS 7 3.10 kernel. AI Commander supports independently hosted named HTTPS relays with Google OIDC owner login and scoped OAuth; literal loopback with a test owner token remains a separate fixture mode. The agent accepts a canonical named HTTPS relay only when the installer explicitly elects it locally. This does not imply compatibility with the official Desktop Commander hosted service or certify every target host.
 
-## Hosted one-command installation and boot service (v0.2.3)
+## Hosted one-command installation and boot service (v0.3.0)
 
 From the authenticated owner dashboard, copy the Linux setup command and run it
 under the current account you intend the device to use:
@@ -11,8 +11,15 @@ under the current account you intend the device to use:
 curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh
 ```
 
-The installer verifies the exact published Linux package and native executable
-checksums. On a normal non-root account, it requests explicit ordinary OS-account
+When the hosting service activates the separately verified v0.3.0 installer,
+the same short command selects that exact release. The dashboard can choose
+Chinese or English setup text; the fixed language-specific installation URLs
+are `https://ai-commander.hcsi.cc/install/zh/linux.sh` and
+`https://ai-commander.hcsi.cc/install/en/linux.sh`. The neutral URL remains
+available. The installer verifies the exact published Linux package and native
+executable checksums, and asks for a single local `y` confirmation; `n`, an
+empty reply or EOF cancels. Browser pairing approval is still required. On a normal non-root account, it requests explicit
+ordinary OS-account
 consent. A root installation is a distinct, explicitly disclosed Linux-root
 profile: the installer does not elevate an ordinary account, and root setup
 requires the current real and effective UID/GID to be 0. The owner must
@@ -33,8 +40,8 @@ the explicitly consented root identity; they never elevate an existing ordinary
 grant or fall back to another grant. Setup reports failure instead of claiming
 the device is online.
 
-Fresh ordinary and root setups are distinct from migration. The verified v0.2.2
-installation can be upgraded explicitly under the same account; the approved
+Fresh ordinary and root setups are distinct from migration. The verified v0.2.2 and v0.2.3
+installations can be upgraded explicitly under the same account; the approved
 installer stops only its exact recognized service gracefully and preserves the
 local consent, working directory and paired credential. Older Linux versions
 or unknown installations are refused rather than silently migrated. Repeat
@@ -50,11 +57,61 @@ revocation. Static CentOS 7 kernel compatibility is separately tested; actual
 CentOS 7 systemd boot and this version's full machine reboot remain unverified.
 A container fixture that simulates a service manager is not an actual boot test.
 
+## Standalone local MCP (no Cloud login or pairing)
+
+Verify the archive and independent expected checksum before running the
+extracted Agent. Configure a local MCP client to start it over stdin/stdout:
+
+```sh
+./agent mcp --confirm-local-os-user-access
+```
+
+An optional `--cwd ABS` chooses the initial working directory. A distinct
+explicit Linux root profile is available only to the actual root account:
+
+```sh
+./agent mcp --confirm-local-linux-root-access
+```
+
+Neither mode switches accounts or elevates privileges. Local access uses the
+same currently verified native 18-tool kernel, does not require a relay or
+cloud account, and has no cloud device selector or automatic URL fetch.
+Ordinary OS commands retain the account's normal OS network permissions.
+Only queued not-yet-dispatched calls can be canceled without executing; an
+operation already started is not rolled back. EOF and the supported local
+Linux stop signals clean up the Agent's owned process sessions.
+
+## Updating the installed Linux Agent
+
+The new one-click installer creates a verified same-account command under
+`~/.local/bin/ai-commander` when setup or an explicit supported upgrade succeeds.
+
+```sh
+ai-commander update
+```
+
+If your PATH does not include that directory, use the full current-account
+launcher path:
+
+```sh
+"$HOME/.local/bin/ai-commander" update
+```
+
+The updater selects the platform's approved release using the fixed official
+HTTPS origin, checks the immutable versioned installer against the selected
+digest, refuses downgrade and redirects, and asks for an explicit `y`
+confirmation before replacing a supported installed image. The same version
+without an interrupted upgrade makes no changes. The selected Chinese or
+English installer preference is private to this OS account and does not alter
+its authorization. An already installed older image without the launcher can
+use the original one-command setup. A separately extracted local-only Agent
+is not silently converted into a cloud-paired service.
+
 ## Legacy restricted installation documentation
 
 The following sections retain previous-version provenance and manual
 restricted-directory/command instructions (v1/v2 receipts). They do not
-describe the default v0.2.3 ordinary/root fresh setup.
+describe the default v0.3.0 ordinary/root fresh setup.
 
 ## Release provenance
 

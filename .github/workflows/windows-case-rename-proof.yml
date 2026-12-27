@@ -2,15 +2,18 @@ name: Windows case-only rename actual proof
 on:
   push:
     branches: [main]
-    paths: ['src/tools.rs', 'src/agent_state.rs', 'src/agent_state_windows*.rs', 'src/lib.rs', 'examples/file_view_reference.rs', 'Cargo.toml', 'Cargo.lock', 'tests/windows_case_rename_candidate.ps1', 'tests/windows_case_rename_primitive.ps1', 'tests/windows_case_rename_reference.mjs', '.github/workflows/windows-case-rename-proof.yml']
+    paths: ['agent/src/tools.rs', 'agent/src/agent_state.rs', 'agent/src/agent_state_windows*.rs', 'agent/src/lib.rs', 'agent/examples/file_view_reference.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'agent/protocol/**', 'agent/tests/windows_case_rename_candidate.ps1', 'agent/tests/windows_case_rename_primitive.ps1', 'agent/tests/windows_case_rename_reference.mjs', '.github/workflows/windows-case-rename-proof.yml']
   pull_request:
-    paths: ['src/tools.rs', 'src/agent_state.rs', 'src/agent_state_windows*.rs', 'src/lib.rs', 'examples/file_view_reference.rs', 'Cargo.toml', 'Cargo.lock', 'tests/windows_case_rename_candidate.ps1', 'tests/windows_case_rename_primitive.ps1', 'tests/windows_case_rename_reference.mjs', '.github/workflows/windows-case-rename-proof.yml']
+    paths: ['agent/src/tools.rs', 'agent/src/agent_state.rs', 'agent/src/agent_state_windows*.rs', 'agent/src/lib.rs', 'agent/examples/file_view_reference.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'agent/protocol/**', 'agent/tests/windows_case_rename_candidate.ps1', 'agent/tests/windows_case_rename_primitive.ps1', 'agent/tests/windows_case_rename_reference.mjs', '.github/workflows/windows-case-rename-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    working-directory: agent
 jobs:
   original-and-native:
     runs-on: windows-2022
@@ -29,7 +32,7 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD
           git diff --exit-code
-          for path in src/agent_state.rs src/agent_state_windows.rs src/agent_state_windows_case_rename.rs src/tools.rs tests/windows_case_rename_candidate.ps1 tests/windows_case_rename_primitive.ps1 tests/windows_case_rename_reference.mjs; do
+          for path in agent/src/agent_state.rs agent/src/agent_state_windows.rs agent/src/agent_state_windows_case_rename.rs agent/src/tools.rs agent/tests/windows_case_rename_candidate.ps1 agent/tests/windows_case_rename_primitive.ps1 agent/tests/windows_case_rename_reference.mjs; do
             hash="$(git rev-parse "HEAD:$path")"
             printf '%s %s\n' "$hash" "$path"
           done
@@ -37,13 +40,13 @@ jobs:
         with:
           repository: wonderwhy-er/DesktopCommanderMCP
           ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
-          path: frozen-upstream
+          path: agent/frozen-upstream
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
       - name: Build exact frozen original handlers
-        working-directory: frozen-upstream
+        working-directory: agent/frozen-upstream
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -61,10 +64,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            agent/target/debug
+          key: aic-agent-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
           restore-keys: |
-            aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-
+            aic-agent-win-case-primitive-${{ runner.arch }}-rust1.91.1-
       - name: Build exact native library test with no runtime additions
         shell: pwsh
         run: |
@@ -99,4 +102,4 @@ jobs:
           $ErrorActionPreference='Stop'
           & tests/windows_case_rename_candidate.ps1 -Candidate target/debug/examples/file_view_reference.exe
           if (-not $?) { exit 1 }
-      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 fmt --all --check

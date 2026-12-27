@@ -2,15 +2,18 @@ name: Dashboard i18n proof
 on:
   push:
     branches-ignore: ['experiment/**', 'bench/**', 'test/**']
-    paths: ['web/**', 'tests/dashboard_i18n.py', '.github/workflows/dashboard-i18n-proof.yml']
+    paths: ['cloud/web/**', 'cloud/tests/dashboard_i18n.py', '.github/workflows/dashboard-i18n-proof.yml']
   pull_request:
-    paths: ['web/**', 'tests/dashboard_i18n.py', '.github/workflows/dashboard-i18n-proof.yml']
+    paths: ['cloud/web/**', 'cloud/tests/dashboard_i18n.py', '.github/workflows/dashboard-i18n-proof.yml']
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
+defaults:
+  run:
+    working-directory: cloud
 jobs:
   chromium:
     runs-on: ubuntu-24.04
@@ -33,6 +36,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dashboard-i18n-synthetic
-          path: aic-dashboard-*.png
+          path: cloud/aic-dashboard-*.png
           if-no-files-found: warn
           retention-days: 3

@@ -2,16 +2,19 @@ name: Local policy runtime native proof
 on:
   push:
     branches: [main]
-    paths: ['src/agent_state*.rs', 'src/bin/agent.rs', 'src/lib.rs', 'src/local_policy.rs', 'src/tools.rs', 'Cargo.toml', 'Cargo.lock', 'tests/local_policy*.rs', 'tests/local_policy_runtime_*', '.github/workflows/local-policy-runtime-proof.yml']
+    paths: ['agent/src/agent_state*.rs', 'agent/src/bin/agent.rs', 'agent/src/lib.rs', 'agent/src/local_policy*.rs', 'agent/src/tools.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'agent/protocol/**', 'agent/tests/local_policy*.rs', 'agent/tests/local_policy_runtime_*', 'agent/tests/tls_fixture.py', '.github/workflows/local-policy-runtime-proof.yml']
   pull_request:
     branches: [main]
-    paths: ['src/agent_state*.rs', 'src/bin/agent.rs', 'src/lib.rs', 'src/local_policy.rs', 'src/tools.rs', 'Cargo.toml', 'Cargo.lock', 'tests/local_policy*.rs', 'tests/local_policy_runtime_*', '.github/workflows/local-policy-runtime-proof.yml']
+    paths: ['agent/src/agent_state*.rs', 'agent/src/bin/agent.rs', 'agent/src/lib.rs', 'agent/src/local_policy*.rs', 'agent/src/tools.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'agent/protocol/**', 'agent/tests/local_policy*.rs', 'agent/tests/local_policy_runtime_*', 'agent/tests/tls_fixture.py', '.github/workflows/local-policy-runtime-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    working-directory: agent
 jobs:
   runtime-native:
     strategy:
@@ -35,10 +38,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
           restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -49,7 +52,7 @@ jobs:
           mkdir -p evidence
           git rev-parse HEAD | tee evidence/head.txt
           rustc +1.91.1 -vV | tee evidence/rustc.txt
-          if cargo +1.91.1 fmt --check > evidence/rustfmt.txt 2>&1; then
+          if cargo +1.91.1 fmt --all --check > evidence/rustfmt.txt 2>&1; then
             echo "format PASS" | tee evidence/fmt-verdict.txt
           else
             echo "format FAIL (separate; source unchanged)" | tee evidence/fmt-verdict.txt
@@ -118,5 +121,5 @@ jobs:
         if: always()
         with:
           name: local-policy-runtime-${{ runner.os }}
-          path: evidence/
+          path: agent/evidence/
           if-no-files-found: error

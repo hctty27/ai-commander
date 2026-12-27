@@ -2,15 +2,18 @@ name: Approved repeat-install and guarded upgrade proof
 on:
   push:
     branches: [main]
-    paths: ['scripts/install-remote-*', 'src/bin/agent.rs', 'src/bin/agent/install.rs', 'src/bin/agent/install_windows.rs', 'src/agent_state*.rs', 'Cargo.toml', 'Cargo.lock', 'tests/install.py', 'tests/windows_stopped_upgrade.ps1', 'tests/online_install_linux_repeat.py', 'tests/windows_online_upgrade.ps1', '.github/workflows/repeat-upgrade-proof.yml']
+    paths: ['agent/scripts/install-remote-*', 'agent/src/bin/agent.rs', 'agent/src/bin/agent/install.rs', 'agent/src/bin/agent/install_windows.rs', 'agent/src/agent_state*.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'agent/protocol/**', 'agent/tests/install.py', 'agent/tests/windows_stopped_upgrade.ps1', 'agent/tests/online_install_linux_repeat.py', 'agent/tests/windows_online_upgrade.ps1', '.github/workflows/repeat-upgrade-proof.yml']
   pull_request:
-    paths: ['scripts/install-remote-*', 'src/bin/agent.rs', 'src/bin/agent/install.rs', 'src/bin/agent/install_windows.rs', 'src/agent_state*.rs', 'Cargo.toml', 'Cargo.lock', 'tests/install.py', 'tests/windows_stopped_upgrade.ps1', 'tests/online_install_linux_repeat.py', 'tests/windows_online_upgrade.ps1', '.github/workflows/repeat-upgrade-proof.yml']
+    paths: ['agent/scripts/install-remote-*', 'agent/src/bin/agent.rs', 'agent/src/bin/agent/install.rs', 'agent/src/bin/agent/install_windows.rs', 'agent/src/agent_state*.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'agent/protocol/**', 'agent/tests/install.py', 'agent/tests/windows_stopped_upgrade.ps1', 'agent/tests/online_install_linux_repeat.py', 'agent/tests/windows_online_upgrade.ps1', '.github/workflows/repeat-upgrade-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: repeat-upgrade-proof-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    working-directory: agent
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -28,10 +31,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
           restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 build --locked --bin agent
       - run: sudo python3 -u tests/online_install_linux_repeat.py target/debug/agent
   windows:
@@ -50,10 +53,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
           restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
       - name: Native standard-account repeat and conditional guarded upgrade
         shell: powershell

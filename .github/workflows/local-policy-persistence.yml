@@ -4,56 +4,61 @@ on:
     branches: ['main']
     paths:
       - '.github/workflows/local-policy-persistence.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/lib.rs'
-      - 'src/bin/agent.rs'
-      - 'src/bin/agent/**'
-      - 'src/agent_state*.rs'
-      - 'src/local_policy.rs'
-      - 'src/tools.rs'
-      - 'src/device_config.rs'
-      - 'src/process*.rs'
-      - 'src/search*.rs'
-      - 'src/file_view*.rs'
-      - 'src/history.rs'
-      - 'src/wire.rs'
-      - 'src/tls_client.rs'
-      - 'src/public_net.rs'
-      - 'tests/local_policy_runtime.rs'
-      - 'tests/local_policy_selector_platform.rs'
-      - 'tests/local_policy_persistence_*'
-      - 'tests/tls_fixture.py'
+      - 'agent/Cargo.toml'
+      - 'agent/Cargo.lock'
+      - 'agent/protocol/**'
+      - 'agent/src/lib.rs'
+      - 'agent/src/bin/agent.rs'
+      - 'agent/src/bin/agent/**'
+      - 'agent/src/agent_state*.rs'
+      - 'agent/src/local_policy*.rs'
+      - 'agent/src/tools.rs'
+      - 'agent/src/device_config.rs'
+      - 'agent/src/process*.rs'
+      - 'agent/src/search*.rs'
+      - 'agent/src/file_view*.rs'
+      - 'agent/src/history.rs'
+      - 'agent/protocol/src/wire.rs'
+      - 'agent/protocol/src/tls_client.rs'
+      - 'agent/protocol/src/public_net.rs'
+      - 'agent/tests/local_policy_runtime.rs'
+      - 'agent/tests/local_policy_selector_platform.rs'
+      - 'agent/tests/local_policy_persistence_*'
+      - 'agent/tests/tls_fixture.py'
   pull_request:
     branches: ['main']
     paths:
       - '.github/workflows/local-policy-persistence.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/lib.rs'
-      - 'src/bin/agent.rs'
-      - 'src/bin/agent/**'
-      - 'src/agent_state*.rs'
-      - 'src/local_policy.rs'
-      - 'src/tools.rs'
-      - 'src/device_config.rs'
-      - 'src/process*.rs'
-      - 'src/search*.rs'
-      - 'src/file_view*.rs'
-      - 'src/history.rs'
-      - 'src/wire.rs'
-      - 'src/tls_client.rs'
-      - 'src/public_net.rs'
-      - 'tests/local_policy_runtime.rs'
-      - 'tests/local_policy_selector_platform.rs'
-      - 'tests/local_policy_persistence_*'
-      - 'tests/tls_fixture.py'
+      - 'agent/Cargo.toml'
+      - 'agent/Cargo.lock'
+      - 'agent/protocol/**'
+      - 'agent/src/lib.rs'
+      - 'agent/src/bin/agent.rs'
+      - 'agent/src/bin/agent/**'
+      - 'agent/src/agent_state*.rs'
+      - 'agent/src/local_policy*.rs'
+      - 'agent/src/tools.rs'
+      - 'agent/src/device_config.rs'
+      - 'agent/src/process*.rs'
+      - 'agent/src/search*.rs'
+      - 'agent/src/file_view*.rs'
+      - 'agent/src/history.rs'
+      - 'agent/protocol/src/wire.rs'
+      - 'agent/protocol/src/tls_client.rs'
+      - 'agent/protocol/src/public_net.rs'
+      - 'agent/tests/local_policy_runtime.rs'
+      - 'agent/tests/local_policy_selector_platform.rs'
+      - 'agent/tests/local_policy_persistence_*'
+      - 'agent/tests/tls_fixture.py'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    working-directory: agent
 jobs:
   runtime-native:
     strategy:
@@ -76,10 +81,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
           restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -92,7 +97,7 @@ jobs:
           git rev-parse 'HEAD^{tree}' | tee evidence/tree.txt
           git diff --exit-code
           rustc +1.91.1 -vV | tee evidence/rustc.txt
-          if cargo +1.91.1 fmt --check > evidence/rustfmt.txt 2>&1; then
+          if cargo +1.91.1 fmt --all --check > evidence/rustfmt.txt 2>&1; then
             echo "format PASS" | tee evidence/fmt-verdict.txt
           else
             echo "format FAIL (separate; source unchanged)" | tee evidence/fmt-verdict.txt
@@ -159,5 +164,5 @@ jobs:
         if: always()
         with:
           name: local-policy-persistence-${{ runner.os }}
-          path: evidence/
+          path: agent/evidence/
           if-no-files-found: error

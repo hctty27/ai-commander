@@ -6,62 +6,60 @@ on:
   push:
     branches: [main]
     paths:
-      - 'scripts/install-remote-windows-persistent-v2.ps1'
-      - 'scripts/windows-boot-task.ps1'
-      - 'docs/online-install-windows-v2-candidate.md'
-      - 'tests/windows_oneclick_v2.ps1'
-      - 'tests/windows_oneclick_v2_mock_wire.py'
-      - 'tests/windows_oneclick_v2_https_fetch.py'
-      - 'tests/tls_fixture.py'
-      - 'src/bin/agent.rs'
-      - 'src/bin/agent/**'
-      - 'src/agent_state.rs'
-      - 'src/agent_state_windows*.rs'
-      - 'src/local_policy.rs'
-      - 'src/device_config.rs'
-      - 'src/tools.rs'
-      - 'src/tools/**'
-      - 'src/file_view.rs'
-      - 'src/file_view/**'
-      - 'src/process.rs'
-      - 'src/process/**'
-      - 'src/search.rs'
-      - 'src/search/**'
-      - 'src/wire.rs'
-      - 'src/protocol.rs'
-      - 'src/transport.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+      - 'agent/scripts/install-remote-windows-persistent-v2.ps1'
+      - 'agent/scripts/windows-boot-task.ps1'
+      - 'agent/docs/online-install-windows-v2-candidate.md'
+      - 'agent/tests/windows_oneclick_v2.ps1'
+      - 'agent/tests/windows_oneclick_v2_mock_wire.py'
+      - 'agent/tests/windows_oneclick_v2_https_fetch.py'
+      - 'agent/tests/tls_fixture.py'
+      - 'agent/src/bin/agent.rs'
+      - 'agent/src/bin/agent/**'
+      - 'agent/src/agent_state.rs'
+      - 'agent/src/agent_state_windows*.rs'
+      - 'agent/src/local_policy*.rs'
+      - 'agent/src/device_config.rs'
+      - 'agent/src/tools.rs'
+      - 'agent/src/tools/**'
+      - 'agent/src/file_view.rs'
+      - 'agent/src/file_view/**'
+      - 'agent/src/process.rs'
+      - 'agent/src/process/**'
+      - 'agent/src/search.rs'
+      - 'agent/src/search/**'
+      - 'agent/protocol/src/wire.rs'
+      - 'agent/protocol/**'
+      - 'agent/Cargo.toml'
+      - 'agent/Cargo.lock'
       - '.github/workflows/windows-online-install-v2.yml'
   pull_request:
     branches: [main]
     paths:
-      - 'scripts/install-remote-windows-persistent-v2.ps1'
-      - 'scripts/windows-boot-task.ps1'
-      - 'docs/online-install-windows-v2-candidate.md'
-      - 'tests/windows_oneclick_v2.ps1'
-      - 'tests/windows_oneclick_v2_mock_wire.py'
-      - 'tests/windows_oneclick_v2_https_fetch.py'
-      - 'tests/tls_fixture.py'
-      - 'src/bin/agent.rs'
-      - 'src/bin/agent/**'
-      - 'src/agent_state.rs'
-      - 'src/agent_state_windows*.rs'
-      - 'src/local_policy.rs'
-      - 'src/device_config.rs'
-      - 'src/tools.rs'
-      - 'src/tools/**'
-      - 'src/file_view.rs'
-      - 'src/file_view/**'
-      - 'src/process.rs'
-      - 'src/process/**'
-      - 'src/search.rs'
-      - 'src/search/**'
-      - 'src/wire.rs'
-      - 'src/protocol.rs'
-      - 'src/transport.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+      - 'agent/scripts/install-remote-windows-persistent-v2.ps1'
+      - 'agent/scripts/windows-boot-task.ps1'
+      - 'agent/docs/online-install-windows-v2-candidate.md'
+      - 'agent/tests/windows_oneclick_v2.ps1'
+      - 'agent/tests/windows_oneclick_v2_mock_wire.py'
+      - 'agent/tests/windows_oneclick_v2_https_fetch.py'
+      - 'agent/tests/tls_fixture.py'
+      - 'agent/src/bin/agent.rs'
+      - 'agent/src/bin/agent/**'
+      - 'agent/src/agent_state.rs'
+      - 'agent/src/agent_state_windows*.rs'
+      - 'agent/src/local_policy*.rs'
+      - 'agent/src/device_config.rs'
+      - 'agent/src/tools.rs'
+      - 'agent/src/tools/**'
+      - 'agent/src/file_view.rs'
+      - 'agent/src/file_view/**'
+      - 'agent/src/process.rs'
+      - 'agent/src/process/**'
+      - 'agent/src/search.rs'
+      - 'agent/src/search/**'
+      - 'agent/protocol/src/wire.rs'
+      - 'agent/protocol/**'
+      - 'agent/Cargo.toml'
+      - 'agent/Cargo.lock'
       - '.github/workflows/windows-online-install-v2.yml'
   workflow_dispatch:
 permissions:
@@ -69,6 +67,9 @@ permissions:
 concurrency:
   group: windows-online-install-v2-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    working-directory: agent
 jobs:
   synthetic-v2:
     runs-on: windows-2022
@@ -101,11 +102,11 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
           restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
-      - run: cargo +1.91.1 fmt --check
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --all --check
       - name: Compile actual native agent
         run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
       - name: Synthetic static pins, isolated validated HTTPS and actual ordinary-account PS5 v2 native WSS
