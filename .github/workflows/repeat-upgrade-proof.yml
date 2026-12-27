@@ -1,0 +1,108 @@
+name: Repeat install guarded upgrade proof
+on:
+  push:
+    branches:
+      - 'experiment/repeat-upgrade-*'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact isolated candidate source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "4087e7040cb0b4cccf582c0ae45749feb0a106e0"
+          test "$(git rev-parse HEAD^^)" = "2325aea621e172e17a363ebdcde34f85662e7bc7"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/repeat-upgrade-proof.yml"
+          test "$(git rev-parse 'HEAD:src/bin/agent/install.rs')" = "bae5e24b8de5e0f8012bdbf32a55db8799b13dda"
+          test "$(git rev-parse 'HEAD:src/bin/agent/install_windows.rs')" = "f7bab1896f01af89991efa7df3b9a83c2f5a8064"
+          test "$(git rev-parse 'HEAD:tests/install.py')" = "b3a548d474bd926d24829468237b3e18bab8c14e"
+          test "$(git rev-parse 'HEAD:tests/windows_stopped_upgrade.ps1')" = "5143c764fd38184a574152a48b094283a0a9ecdf"
+          test "$(git rev-parse 'HEAD:scripts/install-remote-linux-current.sh')" = "74040ecf38ea40eb515e705f4492d6b7bf09b952"
+          test "$(git rev-parse 'HEAD:tests/online_install_linux_repeat.py')" = "857b3406e2e48bffc5005aef8efdb0f480338997"
+          test "$(git rev-parse 'HEAD:scripts/install-remote-windows-current.ps1')" = "cb13b7845cc622378699ebae9ad7bcc07c81c526"
+          test "$(git rev-parse 'HEAD:tests/windows_online_upgrade.ps1')" = "b4bd67674c53e80a61443389ba924dcb77aaaa13"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 build --locked --bin agent --bin server
+      - name: Actual native stopped installer and CAS lifecycle
+        run: python3 -u tests/install.py
+      - name: Actual public preview, future package, paired identity and repeat installation
+        run: sudo python3 -u tests/online_install_linux_repeat.py "$PWD/target/debug/agent"
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact isolated candidate source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "4087e7040cb0b4cccf582c0ae45749feb0a106e0"
+          test "$(git rev-parse HEAD^^)" = "2325aea621e172e17a363ebdcde34f85662e7bc7"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/repeat-upgrade-proof.yml"
+          test "$(git rev-parse 'HEAD:src/bin/agent/install.rs')" = "bae5e24b8de5e0f8012bdbf32a55db8799b13dda"
+          test "$(git rev-parse 'HEAD:src/bin/agent/install_windows.rs')" = "f7bab1896f01af89991efa7df3b9a83c2f5a8064"
+          test "$(git rev-parse 'HEAD:tests/install.py')" = "b3a548d474bd926d24829468237b3e18bab8c14e"
+          test "$(git rev-parse 'HEAD:tests/windows_stopped_upgrade.ps1')" = "5143c764fd38184a574152a48b094283a0a9ecdf"
+          test "$(git rev-parse 'HEAD:scripts/install-remote-linux-current.sh')" = "74040ecf38ea40eb515e705f4492d6b7bf09b952"
+          test "$(git rev-parse 'HEAD:tests/online_install_linux_repeat.py')" = "857b3406e2e48bffc5005aef8efdb0f480338997"
+          test "$(git rev-parse 'HEAD:scripts/install-remote-windows-current.ps1')" = "cb13b7845cc622378699ebae9ad7bcc07c81c526"
+          test "$(git rev-parse 'HEAD:tests/windows_online_upgrade.ps1')" = "b4bd67674c53e80a61443389ba924dcb77aaaa13"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: aic-repeat-win-device-release-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-repeat-win-device-release-${{ runner.arch }}-rust1.91.1-
+      - run: cargo +1.91.1 fmt --check
+      - name: Build actual native candidate for package size bound
+        run: cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent
+      - name: Actual stopped native installer and CAS lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $agent=(Resolve-Path target/release/agent.exe).Path
+          if((Get-Item -LiteralPath $agent).Length -gt 32MB){throw 'actual built Windows agent exceeds published installer member limit'}
+          & tests/windows_stopped_installer.ps1 -Agent $agent
+          if(-not $?){exit 1}
+          & tests/windows_stopped_upgrade.ps1 -Agent $agent
+          if(-not $?){exit 1}
+      - name: Actual ordinary-account public preview and future guarded repeat install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $agent=(Resolve-Path target/release/agent.exe).Path
+          & tests/windows_online_upgrade.ps1 -CasAgent $agent
+          if(-not $?){exit 1}
