@@ -1,0 +1,45 @@
+name: Offline exact Windows v0.2.1 installer routes and repair binding
+on:
+  push:
+    branches: ['experiment/windows-v021-routes-*']
+permissions:
+  contents: read
+jobs:
+  exact-route-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Exact immutable old and new route bytes, owner auth isolation
+        run: cargo +1.91.1 test --locked --lib relay::installer_routes_tests::versioned_bootstraps_are_exact_public_bytes_without_opening_owner_routes -- --exact
+      - name: Check repository Rust formatting without mutating source
+        run: cargo +1.91.1 fmt --check
+  actual-ps5-binding:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline actual Windows PowerShell wrapper syntax and repair binding
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_v021_route_binding.ps1
+          if(-not $?){exit 1}
