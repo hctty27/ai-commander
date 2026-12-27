@@ -88,8 +88,48 @@ impl MutationText {
     }
 }
 
+// Legacy atomic publisher and dormant held existing inode share the
+// same bounded text preparation; legacy owner checks are unchanged.
 #[cfg(windows)]
-fn windows_mutation_text(origin: &crate::agent_state::WindowsTextOrigin) -> Result<MutationText> {
+enum WindowsMutationOrigin<'a> {
+    Legacy(crate::agent_state::WindowsTextOrigin),
+    Held(crate::os_user_path::WindowsOsUserTextOrigin<'a>),
+}
+#[cfg(windows)]
+impl WindowsMutationOrigin<'_> {
+    fn bytes(&self, limit: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Legacy(o) => o.bytes(limit),
+            Self::Held(o) => o.bytes(limit),
+        }
+    }
+    fn text(&self, limit: usize) -> Result<String> {
+        match self {
+            Self::Legacy(o) => o.text(limit),
+            Self::Held(o) => o.text(limit),
+        }
+    }
+    fn sample(&self, limit: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Legacy(o) => o.sample(limit),
+            Self::Held(o) => o.sample(limit),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Legacy(o) => o.is_empty(),
+            Self::Held(o) => o.is_empty(),
+        }
+    }
+    fn publish(self, bytes: &[u8], limit: usize) -> Result<()> {
+        match self {
+            Self::Legacy(o) => o.publish(bytes, limit),
+            Self::Held(o) => o.publish(bytes, limit),
+        }
+    }
+}
+#[cfg(windows)]
+fn windows_mutation_text(origin: &WindowsMutationOrigin<'_>) -> Result<MutationText> {
     if origin.sample(2)?.starts_with(&[0xff, 0xfe]) {
         MutationText::utf16le(&origin.bytes(MAX_BYTES as usize)?)
     } else {
@@ -488,6 +528,14 @@ struct RootCapability {
     dir: Dir,
     writable: bool,
 }
+// A single resolved OS-account operation view. Never a reusable directory
+// grant or a remote-configurable capability.
+#[cfg(any(target_os = "linux", windows))]
+struct BoundOsUserPath {
+    input: String,
+    relative: PathBuf,
+    display: PathBuf,
+}
 pub struct Executor {
     root: PathBuf,
     dir: Dir,
@@ -499,6 +547,8 @@ pub struct Executor {
     additional_roots: Vec<RootCapability>,
     secondary_scope: bool,
     policy_persistent: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    bound_os_user_path: Option<BoundOsUserPath>,
 }
 impl Executor {
     pub fn new(root: &Path) -> Result<Self> {
@@ -519,6 +569,8 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: false,
             policy_persistent: false,
+            #[cfg(any(target_os = "linux", windows))]
+            bound_os_user_path: None,
         })
     }
     pub fn disconnect(&self) -> Result<()> {
@@ -673,6 +725,8 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: true,
             policy_persistent: false,
+            #[cfg(any(target_os = "linux", windows))]
+            bound_os_user_path: None,
         }))
     }
     fn add_policy_config(&self, config: &mut Value) {
@@ -728,6 +782,14 @@ impl Executor {
         self
     }
     fn relative(&self, p: &str) -> Result<PathBuf> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(bound) = &self.bound_os_user_path {
+            ensure!(
+                bound.input == p,
+                "OS-account view permits only its exact resolved operation path"
+            );
+            return Ok(bound.relative.clone());
+        }
         let p = Path::new(p);
         if let Some(policy) = &self.policy {
             if let Ok(selected) = policy.select(p, Access::Read) {
@@ -1440,6 +1502,22 @@ impl Executor {
         result
     }
     fn write_tool(&self, name: &str, a: &Value) -> Result<String> {
+        #[cfg(windows)]
+        {
+            self.write_tool_inner(name, a, None)
+        }
+        #[cfg(not(windows))]
+        {
+            self.write_tool_inner(name, a)
+        }
+    }
+
+    fn write_tool_inner(
+        &self,
+        name: &str,
+        a: &Value,
+        #[cfg(windows)] mut held: Option<crate::os_user_path::WindowsOsUserTextOrigin<'_>>,
+    ) -> Result<String> {
         ensure!(
             self.allow_write,
             "file modification not enabled on this device"
@@ -1747,8 +1825,12 @@ impl Executor {
                 };
                 #[cfg(windows)]
                 if original.is_some() {
-                    let origin =
-                        crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?;
+                    let origin = match held.take() {
+                        Some(origin) => WindowsMutationOrigin::Held(origin),
+                        None => WindowsMutationOrigin::Legacy(
+                            crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?,
+                        ),
+                    };
                     ensure!(
                         a.get("mode").is_some() || origin.is_empty(),
                         "Existing file already has content; retry with explicit rewrite or append."
@@ -1950,8 +2032,12 @@ impl Executor {
                 }
                 #[cfg(windows)]
                 {
-                    let origin =
-                        crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?;
+                    let origin = match held.take() {
+                        Some(origin) => WindowsMutationOrigin::Held(origin),
+                        None => WindowsMutationOrigin::Legacy(
+                            crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?,
+                        ),
+                    };
                     let mut text = windows_mutation_text(&origin)?;
                     let (updated, preview) =
                         crate::edit::plan(&text.text, old, new, expect, MAX_BYTES as usize)?;
@@ -1977,6 +2063,12 @@ impl Executor {
         }
     }
     fn ui_metadata(&self, p: &Path, directory: bool, image: bool) -> Value {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(bound) = &self.bound_os_user_path {
+            if p == bound.relative {
+                return json!({"fileName":bound.display.file_name().unwrap_or_default().to_string_lossy(),"filePath":bound.display.to_string_lossy(),"fileType":file_view::preview_type(&bound.display,directory,image)});
+            }
+        }
         let full = self.root.join(
             p.components()
                 .filter(|c| !matches!(c, Component::CurDir))
@@ -2144,6 +2236,31 @@ impl Executor {
         Ok((result, ext, prior, example))
     }
     fn read_multi(&self, a: &Value) -> Result<Value> {
+        self.read_multi_with(a, |path, args, allow_shrink| {
+            self.scope_for(Path::new(path), Access::Read)
+                .and_then(|scope| match scope {
+                    Some(scope) => scope.read_local_typed(args, allow_shrink),
+                    None => self.read_local_typed(args, allow_shrink),
+                })
+        })
+    }
+
+    // Same batch accounting, retention/history semantics and exact prefix
+    // ordering for legacy or individually resolved OS-user operands.
+    fn read_multi_with(
+        &self,
+        a: &Value,
+        mut read_one: impl FnMut(
+            &str,
+            &Value,
+            bool,
+        ) -> Result<(
+            Value,
+            String,
+            Option<Value>,
+            Option<crate::excel_read::SheetExample>,
+        )>,
+    ) -> Result<Value> {
         let paths = a["paths"].as_array().context("paths must be an array")?;
         ensure!(paths.len() <= 10, "preview limit 10 files");
         let mut summary = vec![];
@@ -2159,12 +2276,7 @@ impl Executor {
         for path in paths {
             let path = path.as_str().context("path must be string")?;
             let args = json!({"path":path,"length":read_limit});
-            let result =
-                self.scope_for(Path::new(path), Access::Read)
-                    .and_then(|scope| match scope {
-                        Some(scope) => scope.read_local_typed(&args, allow_shrink),
-                        None => self.read_local_typed(&args, allow_shrink),
-                    });
+            let result = read_one(path, &args, allow_shrink);
             let (result, ext, prior, example) = match result {
                 Ok(v) => v,
                 Err(e) => {
@@ -2440,18 +2552,22 @@ impl Executor {
             Err(e) => fail(format!("{e:#}")),
         }
     }
+    fn write_tool_response(&self, name: &str, a: &Value, result: String) -> String {
+        if name == "write_file" {
+            write_response(
+                a["path"].as_str().unwrap_or(""),
+                a["mode"].as_str().unwrap_or("rewrite"),
+                a["content"].as_str().unwrap_or(""),
+                self.config.write_limit(),
+            )
+        } else {
+            result
+        }
+    }
     fn execute(&self, name: &str, a: &Value) -> Result<String> {
         if WRITE_TOOLS.contains(&name) {
             let result = self.write_tool(name, a)?;
-            if name == "write_file" {
-                return Ok(write_response(
-                    a["path"].as_str().unwrap_or(""),
-                    a["mode"].as_str().unwrap_or("rewrite"),
-                    a["content"].as_str().unwrap_or(""),
-                    self.config.write_limit(),
-                ));
-            }
-            return Ok(result);
+            return Ok(self.write_tool_response(name, a, result));
         }
         if name == "set_config_value" {
             let key = a["key"].as_str().context("missing config key")?;
@@ -3321,3 +3437,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[path = "os_user_file_kernel.rs"]
+#[allow(dead_code)] // Dormant, no remote dispatch.
+mod os_user_file_kernel;

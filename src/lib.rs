@@ -40,6 +40,9 @@ pub mod oauth_resource;
 mod office_search;
 #[cfg(feature = "runtime")]
 mod oidc_login;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+#[allow(dead_code)] // Dormant until trusted OS-user kernel readiness is wired.
+mod os_user_path;
 #[cfg(feature = "device-runtime")]
 mod pdf_images;
 #[cfg(feature = "device-runtime")]
