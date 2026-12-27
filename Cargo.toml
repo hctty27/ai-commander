@@ -96,6 +96,11 @@ path = "examples/search_reference.rs"
 required-features = ["device-runtime"]
 
 [[example]]
+name = "local_stdio_prototype"
+path = "examples/local_stdio_prototype.rs"
+required-features = ["device-runtime"]
+
+[[example]]
 name = "client_core_tls_probe"
 path = "examples/client_core_tls_probe.rs"
 required-features = ["client-core-fixture"]

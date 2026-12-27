@@ -77,3 +77,13 @@ pub mod tools;
 #[cfg(feature = "device-runtime")]
 pub mod url_read;
 pub mod wire;
+
+pub mod local_tool_catalog;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod os_user_identity;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod local_execution_authority;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod local_mcp_stdio;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+pub mod local_mcp_runtime;
