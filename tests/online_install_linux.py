@@ -22,6 +22,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scripts/install-remote-linux.sh"
+CURRENT = ROOT / "scripts/install-remote-linux-current.sh"
 JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
 SHORT_COMMAND = json.loads(re.search(r'const installCommands=Object\.freeze\(\{linux:("(?:\\.|[^"\\])*"),windows:', JS).group(1))
 SERVER_URL = "https://github.com/hctty27/ai-commander/releases/download/v0.1.0-preview.1/ai-commander-v0.1.0-preview.1-linux-x86_64-server.tar.gz"
@@ -37,6 +38,9 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
     script = base / "install.sh"
     shutil.copyfile(SOURCE, script)
     script.chmod(0o755)
+    current = base / "current.sh"
+    shutil.copyfile(CURRENT, current)
+    current.chmod(0o755)
     root_reject = subprocess.run(["sh", str(script)], capture_output=True, text=True)
     assert root_reject.returncode and "non-root" in root_reject.stderr
 
@@ -46,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
         os.chown(p, account.pw_uid, account.pw_gid)
         return p
 
-    def invoke(h, args=(), answer=None, want=None, extra=None, command=None):
+    def invoke(h, args=(), answer=None, want=None, extra=None, command=None, answers=()):
         master, slave = pty.openpty()
         def preexec():
             os.setsid()
@@ -61,6 +65,7 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
         os.close(slave)
         out = bytearray()
         sent = False
+        position = 0
         deadline = time.monotonic() + 210
         try:
             while time.monotonic() < deadline:
@@ -69,6 +74,9 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
                         out.extend(os.read(master, 8192))
                     except OSError:
                         break
+                if position < len(answers) and answers[position][0].encode() in out:
+                    os.write(master, answers[position][1].encode() + b"\n")
+                    position += 1
                 if answer is not None and b"Type install to confirm:" in out and not sent:
                     os.write(master, answer.encode() + b"\n")
                     sent = True
@@ -131,11 +139,19 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
     assert rc and "Installation exists" in out and marker.read_text() == "do not alter", out
 
     # Execute the exact copied command with a synthetic outer transport only.
-    # The actual versioned HTTP endpoint's unmodified bytes are independently
+    # The actual current and versioned HTTP endpoints' bytes are independently
     # checked by the relay test. Package fetches still use system curl.
     short_bin = base / "short-bin"
     short_bin.mkdir()
     short_curl = short_bin / "curl"
+    # No boot is requested in this fresh TTY regression. The separate boot
+    # lifecycle regression tests the actual pairing-to-service transition.
+    short_systemctl = short_bin / "systemctl"
+    short_systemctl.write_text("""#!/bin/sh
+[ "$*" = "show -p LoadState ai-commander.service" ] || exit 1
+printf '%s\\n' LoadState=not-found
+""")
+    short_systemctl.chmod(0o755)
     cert=base/"fixture-cert.pem"
     key=base/"fixture-key.pem"
     subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
@@ -150,13 +166,13 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
             seen.append(self.path)
             status=200
             if self.path=="/exact":
-                body=script.read_bytes()
+                body=current.read_bytes()
             elif self.path=="/isolated":
                 # Supply fixture-only local relay options before the unchanged
                 # real installer body, still executed directly from pipe stdin.
-                body=b'set -- --relay "$AIC_BOOTSTRAP_RELAY" --name synthetic-short-wrapper\n'+script.read_bytes()
+                body=b'set -- --relay "$AIC_BOOTSTRAP_RELAY" --name synthetic-short-wrapper\n'+current.read_bytes()
             elif self.path=="/bad-inner":
-                body=b'set -- --install-only\n'+script.read_bytes()
+                body=b'set -- --install-only\n'+current.read_bytes()
             else:
                 status=404
                 body=b""
@@ -196,7 +212,9 @@ os.execv('/usr/bin/curl',['curl',*args])
     assert rc and "checksum mismatch" in out and not (h/".local").exists() and not (h/"aic-allowed").exists(),out
     print("PASS exact direct pipe refuses corrupt released package before installation")
     h=home("short-cancel")
-    rc,out=invoke(h,command=SHORT_COMMAND,answer="cancel",extra={**short_env,"AIC_SHORT_MODE":"exact"})
+    chosen=h/"projects";chosen.mkdir();os.chown(chosen,account.pw_uid,account.pw_gid)
+    prompts=[("Authorized directory: ",str(chosen)),("Type read-only or read-write: ","read-only"),("Exact allowed command (empty to finish): ","")]
+    rc,out=invoke(h,command=SHORT_COMMAND,answer="cancel",answers=prompts,extra={**short_env,"AIC_SHORT_MODE":"exact"})
     assert rc and "Cancelled" in out and not (h/".local").exists() and not (h/"aic-allowed").exists(),out
     print("PASS exact direct curl pipe retains ordinary-user TTY cancellation")
 
@@ -237,14 +255,18 @@ os.execv('/usr/bin/curl',['curl',*args])
         assert (prefix / "agent").stat().st_uid == account.pw_uid
         assert (prefix / "agent").stat().st_mode & 0o111
         h=home("short-pair")
-        rc,out=invoke(h,command=SHORT_COMMAND,answer="install",want="Pairing code:",
+        chosen=h/"projects";chosen.mkdir();os.chown(chosen,account.pw_uid,account.pw_gid)
+        prompts=[("Authorized directory: ",str(chosen)),("Type read-only or read-write: ","read-only"),("Exact allowed command (empty to finish): ","")]
+        rc,out=invoke(h,command=SHORT_COMMAND,answer="install",answers=prompts,want="Pairing code:",
                       extra={**short_env,"AIC_SHORT_MODE":"isolated","AIC_BOOTSTRAP_RELAY":f"http://127.0.0.1:{port}"})
         assert "Installed verified agent" in out,out
         short_prefix=h/".local/share/ai-commander"
-        assert (short_prefix/"agent").is_file() and (h/"aic-allowed").is_dir()
+        assert (short_prefix/"agent").is_file() and chosen.is_dir() and not (h/"aic-allowed").exists()
+        cfg=json.loads((short_prefix/"launch.json").read_text())
+        assert cfg["root"]==str(chosen) and not cfg["allow_write"] and cfg["commands"]==[]
         assert digest(short_prefix/"agent")==digest(prefix/"agent")
         assert (short_prefix/"agent").stat().st_uid==account.pw_uid
-        print("PASS exact short command wrapper, actual published package install, isolated foreground pairing")
+        print("PASS exact current direct pipeline, user-selected scope, actual published package install, isolated pairing prompt")
         print("PASS actual public release download, nonroot install and isolated foreground pairing; checksum/root/existing/cancel failures")
     finally:
         relay.terminate()

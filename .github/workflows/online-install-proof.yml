@@ -1,10 +1,10 @@
-name: One-click online installer regression
+name: Windows one-click online installer regression
 on:
   push:
     branches: [main]
-    paths: ['scripts/install-remote-*', 'tests/online_install_linux.py', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
+    paths: ['web/dashboard.js', 'scripts/install-remote-windows.ps1', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
   pull_request:
-    paths: ['scripts/install-remote-*', 'tests/online_install_linux.py', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
+    paths: ['web/dashboard.js', 'scripts/install-remote-windows.ps1', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,15 +12,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: sh -n scripts/install-remote-linux.sh && python3 -m py_compile tests/online_install_linux.py && sha256sum scripts/install-remote-linux.sh
-      - run: sudo python3 tests/online_install_linux.py
   windows:
     runs-on: windows-2022
     timeout-minutes: 12

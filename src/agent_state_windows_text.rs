@@ -354,7 +354,7 @@ fn staged_copy(parent: &OwnedHandle, name: &str, original: &Snapshot) -> Result<
 // are not silently discarded by a replacement.
 const ORDINARY_FILE_ATTRIBUTES: u32 = 0x20 | 0x80;
 
-fn raw_id(handle: Handle) -> Result<FileIdInfo> {
+pub(super) fn raw_id(handle: Handle) -> Result<FileIdInfo> {
     let mut id = FileIdInfo::default();
     win(unsafe {
         GetFileInformationByHandleEx(

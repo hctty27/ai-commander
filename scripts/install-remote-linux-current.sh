@@ -1,12 +1,14 @@
 #!/bin/sh
 # Online bootstrap for the operator-approved current Linux x86_64 release.
 # Use only the authenticated service or independently verify this exact script.
+# The subshell is parsed in full before the direct curl | sh entry point runs.
+(
 set -eu
 umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" != 0 ] && [ "$(id -g)" != 0 ] || fail 'Use a dedicated non-root account (not sudo).'
-[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail 'This preview supports Linux x86_64 only.'
+[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail 'This installer supports Linux x86_64 only.'
 for cmd in curl tar sha256sum mktemp sort awk cmp stat; do command -v "$cmd" >/dev/null 2>&1 || fail "Missing required command: $cmd"; done
 
 # This current-route script is a separate artifact. The versioned preview.1
@@ -80,6 +82,11 @@ if [ ! -e "$prefix" ] && [ ! -L "$prefix" ]; then
         http://127.0.0.1:*) remote_https=0;;
         *) fail 'Use the published HTTPS relay or an explicitly selected literal IPv4 loopback test relay.';;
     esac
+    if [ "$install_only" = 0 ] && [ "$custom_root" = 0 ]; then
+        printf '\nChoose an existing absolute directory the device may access.\nThe current native policy supports one directory; it cannot include the private installation/state or the filesystem root.\nAuthorized directory: ' >/dev/tty || fail 'A local terminal is required.'
+        IFS= read -r root </dev/tty || fail 'No authorized directory selected.'
+        custom_root=1
+    fi
     case "$root" in /*) ;; *) fail 'The authorized root must be absolute.';; esac
     if [ "$custom_root" = 1 ]; then
         root=$(CDPATH= cd -- "$root" && pwd -P) || fail 'Custom root must exist.'
@@ -97,7 +104,43 @@ if [ ! -e "$prefix" ] && [ ! -L "$prefix" ]; then
     done
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/aic-remote.XXXXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT
+pair_pid=
+pair_stamp=
+boot_receipt=
+boot_done=0
+proc_stamp() {
+    # /proc field 22 after removing PID and parenthesized comm.
+    awk '{sub(/^.*\) /,""); print $20}' "/proc/$1/stat" 2>/dev/null
+}
+owned_pair_alive() {
+    [ -n "$pair_pid" ] && [ -n "$pair_stamp" ] &&
+        [ "$(proc_stamp "$pair_pid")" = "$pair_stamp" ]
+}
+stop_owned_pair() {
+    [ -n "$pair_pid" ] || return 0
+    if owned_pair_alive; then kill -TERM "$pair_pid" 2>/dev/null || :; fi
+    # Only this installer's own child, never a previously running device.
+    n=0
+    while owned_pair_alive && [ "$n" -lt 15 ]; do
+        sleep 1
+        n=$((n+1))
+    done
+    if owned_pair_alive; then
+        kill -KILL "$pair_pid" 2>/dev/null || :
+    fi
+    rc=0; wait "$pair_pid" || rc=$?
+    pair_pid=
+    pair_stamp=
+    return "$rc"
+}
+cleanup() {
+    stop_owned_pair || :
+    if [ -n "$boot_receipt" ] && [ "$boot_done" = 0 ] && command -v rollback_new_unit >/dev/null 2>&1; then
+        rollback_new_unit || printf '%s\n' 'Boot registration was interrupted; review systemctl status ai-commander.service and the newly created unit before manually stopping/disabling/removing it.' >&2
+    fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 fetch_release() {
@@ -190,11 +233,49 @@ EOF
     printf '%s\n' "Installed verified release $version. Pairing and configuration retained; restart your existing foreground agent or service yourself."
     exit 0
 fi
-printf '\nAI Commander %s\nRelay: %s\nDevice: %s\nInstall: %s\nAuthorized files (read-only): %s\nNo shell commands, auto-start or admin privileges will be enabled.\nType install to confirm: ' "$version" "$relay" "$name" "$prefix" "$root" >/dev/tty || fail 'A local terminal is required.'
+# Existing installs returned above; fresh setup prompts never modify their
+# root, permissions, pairing, or service state. Install-only is the explicit
+# advanced read-only local staging mode retained for existing tooling.
+set -- install --prefix "$prefix" --sha256 "$digest" --relay "$relay" --root "$root" --name "$name"
+[ "$remote_https" = 0 ] || set -- "$@" --allow-remote-https
+access=read-only
+commands=0
+if [ "$install_only" = 0 ]; then
+    printf '\nRead-only or read-write access inside your selected directory? Type read-only or read-write: ' >/dev/tty
+    IFS= read -r access </dev/tty || fail 'No access mode selected.'
+    case "$access" in read-only) ;; read-write) set -- "$@" --allow-write;; *) fail 'Invalid access mode.';; esac
+    printf '\nOptional exact shell commands. Commands run with your ordinary OS account, not root and are not constrained to the selected file directory.\nEnter only commands you reviewed and intend to authorize. No wildcard permission. Press Enter on an empty line to finish.\n' >/dev/tty
+    while :; do
+        printf 'Exact allowed command (empty to finish): ' >/dev/tty
+        IFS= read -r command_text </dev/tty || fail 'No command confirmation received.'
+        [ -n "$command_text" ] || break
+        [ "${#command_text}" -le 8192 ] && [ "$commands" -lt 128 ] || fail 'Command limit exceeded.'
+        if printf '%s' "$command_text" | LC_ALL=C grep -q '[[:cntrl:]]'; then fail 'Control characters in command.'; fi
+        set -- "$@" --allow-command "$command_text"
+        commands=$((commands+1))
+    done
+fi
+printf '\nAI Commander %s\nRelay: %s\nDevice: %s\nInstall: %s\nAuthorized directory (%s): %s\nExact locally allowed shell commands: %s\n' "$version" "$relay" "$name" "$prefix" "$access" "$root" "$commands" >/dev/tty
+# Print only entries the local operator just entered, never credentials.
+show_next=0
+for arg in "$@"; do
+    if [ "$show_next" = 1 ]; then printf '  %s\n' "$arg" >/dev/tty; show_next=0
+    elif [ "$arg" = --allow-command ]; then show_next=1; fi
+done
+if [ "$install_only" = 0 ]; then
+    for command_name in systemctl sudo journalctl grep sed wc date sleep; do
+        command -v "$command_name" >/dev/null 2>&1 || fail "Boot service setup requires $command_name; use --install-only for manual setup instead."
+    done
+    # Never adopt or replace an existing service, including a vendor unit.
+    load=$(systemctl show -p LoadState ai-commander.service 2>/dev/null) || :
+    [ "$load" = LoadState=not-found ] || fail 'Systemd unavailable or ai-commander.service already exists; no changes.'
+    printf 'After you pair this device, the installer will show the exact boot unit and ask separately before administrator approval. The agent will run as your normal, non-root account.\n' >/dev/tty
+else
+    printf 'Explicit install-only mode: no pairing, service, or automatic startup.\n' >/dev/tty
+fi
+printf 'Type install to confirm: ' >/dev/tty || fail 'A local terminal is required.'
 IFS= read -r answer </dev/tty || fail 'No confirmation received.'
 [ "$answer" = install ] || fail 'Cancelled; nothing installed.'
-# Repeat path checks just before installing. Native installation additionally
-# checks the canonical root, parent, digest, and no-clobber policy.
 [ ! -e "$prefix" ] && [ ! -L "$prefix" ] || fail 'Installation already exists.'
 for dir in "$home/.local" "$home/.local/share"; do
     if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then mkdir -m 700 -- "$dir"; fi
@@ -202,12 +283,159 @@ for dir in "$home/.local" "$home/.local/share"; do
 done
 if [ "$custom_root" = 0 ] && [ ! -e "$root" ] && [ ! -L "$root" ]; then mkdir -m 700 -- "$root"; fi
 [ -d "$root" ] && [ ! -L "$root" ] && [ "$(CDPATH= cd -- "$root" && pwd -P)" = "$root" ] || fail 'Unsafe authorized root.'
-set -- install --prefix "$prefix" --sha256 "$digest" --relay "$relay" --root "$root" --name "$name"
-[ "$remote_https" = 0 ] || set -- "$@" --allow-remote-https
 "$target/agent" "$@" || fail 'Native installation failed.'
 printf '\nInstalled verified agent at %s/agent\n' "$prefix"
 [ "$install_only" = 0 ] || exit 0
-rm -rf -- "$tmp"
-trap - EXIT HUP INT TERM
-printf '%s\n' 'Starting foreground pairing. Verify the code in the authenticated dashboard.'
-exec "$prefix/agent" remote
+
+# Pair only the new, locally approved device. Display its actual pairing code
+# and wait for "Device ready"; all traffic stays bound to the selected relay.
+printf '%s\n' 'Verify this new device in the authenticated dashboard. Waiting for pairing.'
+pair_log="$tmp/pairing.log"
+: >"$pair_log"
+"$prefix/agent" remote >"$pair_log" 2>&1 &
+pair_pid=$!
+pair_stamp=$(proc_stamp "$pair_pid") || fail 'The newly launched agent exited too early.'
+[ -n "$pair_stamp" ] || fail 'Could not identify the newly launched agent.'
+seen=0
+deadline=$(($(date +%s)+300))
+while :; do
+    lines=$(wc -l <"$pair_log" | awk '{print $1}')
+    if [ "$lines" -gt "$seen" ]; then
+        sed -n "$((seen+1)),${lines}p" "$pair_log"
+        seen=$lines
+    fi
+    if grep -q '^Device ready' "$pair_log"; then break; fi
+    owned_pair_alive || fail 'The new agent stopped before pairing completed. Installed configuration was retained; no service was created.'
+    [ "$(date +%s)" -lt "$deadline" ] || fail 'Pairing timed out; no service was created. The private installed configuration is retained.'
+    sleep 1
+done
+stop_owned_pair || fail 'The new foreground agent did not shut down normally; no service was created.'
+printf '%s\n' 'Pairing complete; preparing a resume-only boot service.'
+
+# The native generator independently checks private installed policy, exact
+# binary and saved paired state while stopped. It never writes a system unit.
+stage="$tmp/ai-commander.service"
+"$prefix/agent" service --system --prefix "$prefix" >"$stage" || fail 'Could not prepare trusted boot unit; paired installation retained.'
+cat "$stage" >/dev/tty
+printf '\nInstall this exact visible systemd unit, enable boot startup and start the paired device? You may need your local administrator password. Type boot to confirm: ' >/dev/tty
+IFS= read -r answer </dev/tty || fail 'No boot confirmation received; paired installation retained, no service created.'
+[ "$answer" = boot ] || fail 'Boot setup cancelled; paired installation retained, no service created.'
+load=$(systemctl show -p LoadState ai-commander.service 2>/dev/null) || :
+[ "$load" = LoadState=not-found ] || fail 'Service appeared before registration; no existing service was modified.'
+uid=$(id -u); gid=$(id -g)
+# Root does not trust or blindly copy user-controlled unit text. It generates
+# the fixed, ordinary-UID resume-only unit itself, checks against native
+# generation and publishes only to the fixed systemd destination, no-clobber.
+boot_receipt=$(sudo sh -c '
+    set -eu
+    umask 077
+    p=$1; u=$2; g=$3
+    case "$u:$g" in *[!0-9:]*) exit 1;; esac
+    [ -n "$u" ] && [ -n "$g" ] && [ "$u" != 0 ] && [ "$g" != 0 ] && [ "$u" = "${SUDO_UID-}" ] && [ "$g" = "${SUDO_GID-}" ] || exit 1
+    case "$p" in /*) ;; *) exit 1;; esac
+    case "$p" in *[!A-Za-z0-9/._\ -]*) exit 1;; esac
+    d=/etc/systemd/system
+    dest="$d/ai-commander.service"
+    test ! -e "$dest" && test ! -L "$dest" || exit 1
+    temp=$(mktemp "$d/.ai-commander-unit.XXXXXXXX")
+    trap '"'"'rm -f -- "$temp"'"'"' EXIT
+    cat >"$temp" <<EOF
+[Unit]
+Description=AI Commander independent device agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=$u
+Group=$g
+ExecStart="$p/agent" remote --resume-only --prefix "$p"
+Restart=no
+UMask=0077
+NoNewPrivileges=true
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cmp -s "$temp" -
+    chown root:root "$temp"
+    chmod 0644 "$temp"
+    ln -T -- "$temp" "$dest"
+    [ "$(stat -c "%u:%g:%a" -- "$dest")" = 0:0:644 ]
+    stat -c "%d:%i:%u:%g:%a" -- "$dest"
+' sh "$prefix" "$uid" "$gid" <"$stage") || fail 'Administrator registration was refused or failed; paired installation retained.'
+# A receipt binds cleanup to the exact root-owned unit we just created.
+# The ordinary account cannot change systemd unit ownership or contents.
+# Never stop/remove an unrelated service or one with unexpected drop-ins.
+unit_dest=/etc/systemd/system/ai-commander.service
+verify_new_unit() {
+    current=$(sudo stat -c '%d:%i:%u:%g:%a:%h' -- "$unit_dest") || return 1
+    [ "$current" = "$boot_receipt:1" ] || return 1
+    sudo cmp -s "$stage" "$unit_dest" || return 1
+    fragment=$(systemctl show -p FragmentPath ai-commander.service) || return 1
+    dropins=$(systemctl show -p DropInPaths ai-commander.service) || return 1
+    [ "$fragment" = "FragmentPath=$unit_dest" ] && [ "$dropins" = DropInPaths= ]
+}
+rollback_new_unit() {
+    verify_new_unit || return 1
+    sudo systemctl stop ai-commander.service || return 1
+    sudo systemctl disable ai-commander.service || return 1
+    # Re-check after stop/disable, then verify exact inode, owner, mode,
+    # link count and bytes inside root's fixed-path cleanup helper.
+    verify_new_unit || return 1
+    sudo sh -c '
+        set -eu
+        d=/etc/systemd/system/ai-commander.service
+        test ! -L "$d" && test -f "$d" || exit 1
+        [ "$(stat -c "%d:%i:%u:%g:%a:%h" -- "$d")" = "$1:1" ]
+        cmp -s "$d" -
+        rm -- "$d"
+    ' sh "$boot_receipt" <"$stage" || return 1
+    boot_receipt=
+    sudo systemctl daemon-reload || {
+        printf '%s\n' 'New unit file was removed, but systemd reload failed; run sudo systemctl daemon-reload.' >&2
+        return 1
+    }
+    printf '%s\n' 'Only the newly registered boot unit was removed; the paired local installation remains.' >&2
+}
+post_failure() {
+    error=$1
+    if rollback_new_unit; then
+        fail "$error Boot registration was rolled back; the paired installation remains."
+    fi
+    # Avoid repeated cleanup after a refusal or unexpected change.
+    boot_done=1
+    fail "$error Could not safely finish rollback. Review: sudo systemctl status ai-commander.service; if it is the newly created exact unit, stop/disable it and remove it before running sudo systemctl daemon-reload. Paired installation retained."
+}
+case "$boot_receipt" in ''|*[!0-9:]*) fail 'Could not verify new unit receipt; inspect the newly created unit before enabling it.';; esac
+sudo cmp -s "$stage" "$unit_dest" || post_failure 'Unit comparison failed; service not enabled.'
+sudo systemctl daemon-reload || post_failure 'Systemd reload failed; service not enabled.'
+verify_new_unit || post_failure 'Unexpected effective service or overrides; service not enabled.'
+sudo systemctl enable ai-commander.service || post_failure 'Service enable failed.'
+sudo systemctl start ai-commander.service || post_failure 'Service start failed.'
+systemctl is-enabled --quiet ai-commander.service || post_failure 'Could not verify boot enablement.'
+deadline=$(($(date +%s)+60))
+while :; do
+    systemctl is-active --quiet ai-commander.service || post_failure 'Service stopped before device was ready.'
+    main=$(systemctl show -p MainPID ai-commander.service)
+    main=${main#MainPID=}
+    case "$main" in ''|0|*[!0-9]*) post_failure 'Could not verify service process.';; esac
+    if ! awk -v u="$uid" -v g="$gid" '
+        /^Uid:/ {uid=($2==u && $3==u && $4==u && $5==u)}
+        /^Gid:/ {gid=($2==g && $3==g && $4==g && $5==g)}
+        END {exit !(uid && gid)}
+    ' "/proc/$main/status"; then
+        post_failure 'Service process identity could not be verified as your ordinary user.'
+    fi
+    if sudo journalctl --no-pager -o cat -n 100 _SYSTEMD_UNIT=ai-commander.service "_PID=$main" | grep -q '^Device ready'; then
+        boot_done=1
+        printf '%s\n' 'AI Commander paired, running in the background, and enabled for systemd boot startup.'
+        printf '%s\n' 'The service runs as your ordinary user. Stop it with: sudo systemctl stop ai-commander.service'
+        exit 0
+    fi
+    [ "$(date +%s)" -lt "$deadline" ] || post_failure 'Service is active but relay readiness could not be verified.'
+    sleep 1
+done
+)

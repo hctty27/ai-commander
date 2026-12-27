@@ -24,6 +24,8 @@ mod file_view;
 pub mod history;
 #[cfg(all(feature = "device-runtime", target_os = "linux"))]
 mod image_write;
+#[cfg(feature = "device-runtime")]
+pub mod local_policy;
 #[cfg(feature = "runtime")]
 pub mod named_server;
 #[cfg(feature = "runtime")]
