@@ -5,10 +5,10 @@ use super::{
     deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
     require_restricted_launch, require_unprivileged, validate_dormant_os_user_receipt,
     validate_installed_scope, validate_intended_launch_scope, validate_launch_version,
-    validate_name, validate_relay,
+    validate_name, validate_relay, verify_os_user_pair,
 };
 use ai_commander::agent_state::{
-    BoundInstalledExecutable, MappedArtifact, Store, WindowsInstallPrefix,
+    BoundInstalledExecutable, MappedArtifact, OsUserPairRecord, Store, WindowsInstallPrefix,
 };
 use ai_commander::local_policy::os_user::{LegacyScope, OsUserReceiptV3};
 use anyhow::{Context, Result, ensure};
@@ -296,7 +296,7 @@ fn install_dormant(path: &Path, config: &Launch, source: &MappedArtifact) -> Res
     Ok(())
 }
 
-pub fn pair_os_user(raw_prefix: &Path) -> Result<()> {
+pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
     require_unprivileged("pair as the dedicated non-admin device user")?;
     ensure!(raw_prefix.is_absolute(), "--prefix must be absolute");
     text_path(raw_prefix)?;
@@ -311,8 +311,24 @@ pub fn pair_os_user(raw_prefix: &Path) -> Result<()> {
         .context("missing local OS-user receipt")?;
     prefix.bind_dormant_anchor(&config.root, receipt.relay_origin(), receipt)?;
     let _binary = prefix.bind_running_executable(&config.sha256)?;
-    let lock = prefix.lock_dormant_pair()?;
+    let lock = prefix.lock_dormant_pair(verify)?;
     let base = validate_relay(&config.relay, config.allow_remote_https)?;
+    if verify {
+        let held = prefix.dormant_pair_record()?;
+        let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
+            .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+        paired.validate_local_binding(receipt)?;
+        verify_os_user_pair(base, receipt, &paired)?;
+        validate_dormant_config(&config)?;
+        ensure!(
+            prefix.read_launch()?.as_slice() == launch.bytes(),
+            "dormant launch changed during negotiation"
+        );
+        let _recheck = prefix.bind_running_executable(&config.sha256)?;
+        prefix.recheck_dormant_pair(&held)?;
+        println!("Dormant grant verified. Device remains inactive; no tool access was enabled.");
+        return Ok(());
+    }
     let paired = perform_os_user_pair(base, &config.name, receipt)?;
     // The original launch and executable handles held no-write/no-delete
     // through pairing. Revalidate actual account/consent and named identity.

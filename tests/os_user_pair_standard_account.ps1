@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Agent)
+param([Parameter(Mandatory=$true)][string]$Agent,[switch]$Verify)
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
 $nonce=[Guid]::NewGuid().ToString('N')
@@ -26,7 +26,9 @@ try {
     New-Item -ItemType Directory -Path $mockDir | Out-Null
     $python=(Get-Command python).Source
     $mockScript=(Resolve-Path -LiteralPath 'tests/os_user_pair_mock.py').Path
-    $mockProc=Start-Process -FilePath $python -ArgumentList @(('"{0}"' -f $mockScript),('"{0}"' -f $mockDir)) -PassThru
+    $mockArgs=@(('"{0}"' -f $mockScript),('"{0}"' -f $mockDir))
+    if ($Verify) {$mockArgs+= 'verify'}
+    $mockProc=Start-Process -FilePath $python -ArgumentList $mockArgs -PassThru
     $null=$mockProc.Handle
     $until=[DateTime]::UtcNow.AddSeconds(15)
     while (-not (Test-Path -LiteralPath (Join-Path $mockDir 'ready.json'))) {
@@ -39,6 +41,8 @@ $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=[Security.Principal.WindowsPrincipal]::new($identity)
 if ($identity.User.Value -ne '__SID__' -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'not expected standard account' }
 $lab='__FIXTURE__'
+$verify='__VERIFY__' -eq 'True'
+$verifyCases=@('good','legacy-ready','wrong-grant','wrong-client-nonce','invalid-server-nonce','extra-field','wrong-final-nonce','wrong-final-status','close-before-final','forbidden-upgrade','binary-challenge','oversize-challenge')
 $agent=Join-Path $lab 'agent.exe'
 $root=Join-Path $lab 'WorkingDirectory'
 New-Item -ItemType Directory -Path $root | Out-Null
@@ -109,7 +113,25 @@ try {
             $null=Invoke-Checked $binary @('remote','--pair-os-user','--prefix',$prefix) $false 'fresh dormant pairing'
             $null=Invoke-Checked $binary @('remote','--prefix',$prefix) $false 'OS-user launch is dormant'
             Check ([IO.File]::ReadAllText($record) -ceq $pairRaw) 'existing record changed'
-        } else { Check (-not (Test-Path -LiteralPath $record)) 'invalid record persisted' }
+            if ($verify) {
+                $recordTime=[IO.File]::GetLastWriteTimeUtc($record)
+                $acl=[IO.File]::GetAccessControl($record).Sddl
+                $null=Invoke-Checked $agent @('remote','--verify-os-user','--prefix',$prefix) $false 'actual installed executable'
+                foreach ($scenario in $verifyCases) {
+                    $result=Invoke-Checked $binary @('remote','--verify-os-user','--prefix',$prefix) ($scenario -eq 'good')
+                    Check ($result.Text.Contains('Dormant grant verified.') -eq ($scenario -eq 'good')) 'unexpected dormant verification'
+                    Check (-not $result.Text.Contains($saved.device_token)) 'verification leaked credential'
+                    Check ([IO.File]::ReadAllText($record) -ceq $pairRaw -and [IO.File]::ReadAllText($launch) -ceq $raw) 'verification modified receipt'
+                    Check ([IO.File]::GetLastWriteTimeUtc($record) -eq $recordTime -and [IO.File]::GetAccessControl($record).Sddl -eq $acl) 'record metadata changed'
+                    Check (@([IO.Directory]::GetFileSystemEntries($prefix)).Count -eq 3) 'verification retained extra files'
+                    Add-Content -LiteralPath $report -Value ("PASS actual Windows standard SID dormant WSS negotiation "+$scenario)
+                }
+                $null=Invoke-Checked $binary @('remote','--prefix',$prefix) $false 'OS-user launch is dormant'
+            }
+        } else {
+            Check (-not (Test-Path -LiteralPath $record)) 'invalid record persisted'
+            if ($verify) {$null=Invoke-Checked $binary @('remote','--verify-os-user','--prefix',$prefix) $false}
+        }
         Check (@([IO.Directory]::GetFileSystemEntries($prefix)).Count -eq $(if($success){3}else{2})) 'unexpected file or lock retained'
         Check ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -eq $hash) 'installed binary changed'
         Add-Content -LiteralPath $report -Value ("PASS actual Windows standard SID dormant pairing "+$name)
@@ -123,7 +145,7 @@ try {
 }
 
 '@
-    $body=$body.Replace('__SID__',$sid).Replace('__FIXTURE__',$fixture)
+    $body=$body.Replace('__SID__',$sid).Replace('__FIXTURE__',$fixture).Replace('__VERIFY__',[string]$Verify.IsPresent)
     $script=Join-Path $fixture 'proof.ps1'
     [IO.File]::WriteAllText($script,$body)
     $child=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $script)) -PassThru
@@ -137,7 +159,16 @@ try {
     foreach ($n in $names) { if ($stats.start.$n -ne 1) { throw 'incorrect start count' } }
     if ($stats.poll.good -ne 2) { throw 'incorrect pending retry count' }
     foreach ($n in @('old-poll','bad-grant','unexpected-409','reject-poll')) { if ($stats.poll.$n -ne 1) { throw 'incorrect poll count' } }
-    Write-Output 'PASS exact start/poll/PKCE counts, no WSS/redirect/network fallback; one private dormant receipt only'
+    if ($Verify) {
+        $expected=@('good','legacy-ready','wrong-grant','wrong-client-nonce','invalid-server-nonce','extra-field','wrong-final-nonce','wrong-final-status','close-before-final','forbidden-upgrade','binary-challenge','oversize-challenge')
+        if (@($stats.verify).Count -ne $expected.Count) {throw 'unexpected dormant verification count'}
+        for ($i=0;$i -lt $expected.Count;$i++) {
+            $name=$expected[$i];$actual=$stats.verify[$i]
+            if ($actual.name -cne $name -or $actual.hello -ne [int]($name -ne 'forbidden-upgrade') -or $actual.confirm -ne [int]($name -in @('good','wrong-final-nonce','wrong-final-status','close-before-final'))) {throw 'incorrect dormant verification frames'}
+        }
+        Write-Output 'PASS exact dormant handshake frame counts and no tool dispatch; existing receipt unchanged'
+    }
+    Write-Output 'PASS exact start/poll/PKCE counts, no pairing network fallback; one private dormant receipt only'
 } finally {
     if ($mockProc -and -not $mockProc.HasExited) { $mockProc.Kill(); $mockProc.WaitForExit(5000) | Out-Null }
     if ($child -and -not $child.HasExited) { $child.Kill(); $child.WaitForExit(5000) | Out-Null }

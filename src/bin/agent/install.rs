@@ -5,9 +5,10 @@ use super::{
     deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
     require_restricted_launch, validate_dormant_os_user_receipt, validate_installed_scope,
     validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay,
+    verify_os_user_pair,
 };
 use ai_commander::{
-    agent_state::Store,
+    agent_state::{OsUserPairRecord, Store},
     local_policy::os_user::{LegacyScope, OsUserReceiptV3},
 };
 use anyhow::{Context, Result, ensure};
@@ -602,7 +603,7 @@ fn dormant_absent_at(prefix: &File, name: &str) -> Result<bool> {
     }
 }
 
-pub fn pair_os_user(raw_prefix: &Path) -> Result<()> {
+pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
     nonroot()?;
     let prefix = prefix_path(raw_prefix)?;
     let prefix_dir = OpenOptions::new()
@@ -630,12 +631,16 @@ pub fn pair_os_user(raw_prefix: &Path) -> Result<()> {
     );
     const PAIR: &str = "os-user-pair.json";
     let check_absent = || -> Result<()> {
-        for name in [PAIR, STATE, UPGRADE] {
+        for name in [STATE, UPGRADE] {
             ensure!(
                 dormant_absent_at(&prefix_dir, name)?,
                 "fresh dormant pairing requires no existing pair record, state, or upgrade"
             );
         }
+        ensure!(
+            dormant_absent_at(&prefix_dir, PAIR)? != verify,
+            "fresh dormant pairing requires no existing pair record, state, or upgrade"
+        );
         Ok(())
     };
     check_absent()?;
@@ -725,6 +730,43 @@ pub fn pair_os_user(raw_prefix: &Path) -> Result<()> {
     check_binary(&mut binary)?;
     check_launch()?;
     let base = validate_relay(&config.relay, config.allow_remote_https)?;
+    if verify {
+        let read_pair = || -> Result<(File, Vec<u8>)> {
+            let mut file = open_named(PAIR)?;
+            let metadata = file.metadata()?;
+            private(&metadata, false)?;
+            ensure!(
+                metadata.nlink() == 1 && metadata.permissions().mode() & 0o777 == 0o600,
+                "invalid private dormant pair record"
+            );
+            let mut bytes = Vec::new();
+            (&mut file).take(8193).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() <= 8192,
+                "dormant pair record exceeds size bound"
+            );
+            Ok((file, bytes))
+        };
+        let (held_pair, original_pair) = read_pair()?;
+        let paired: OsUserPairRecord = serde_json::from_slice(&original_pair)
+            .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+        paired.validate_local_binding(receipt)?;
+        verify_os_user_pair(base, receipt, &paired)?;
+        check_named()?;
+        check_anchor()?;
+        check_binary(&mut binary)?;
+        check_launch()?;
+        check_absent()?;
+        let (named_pair, current_pair) = read_pair()?;
+        let held = held_pair.metadata()?;
+        let named = named_pair.metadata()?;
+        ensure!(
+            held.dev() == named.dev() && held.ino() == named.ino() && original_pair == current_pair,
+            "dormant pair record changed during negotiation"
+        );
+        println!("Dormant grant verified. Device remains inactive; no tool access was enabled.");
+        return Ok(());
+    }
     let paired = perform_os_user_pair(base, &config.name, receipt)?;
     // Revalidate local consent and actual held objects before recording the
     // owner-approved dormant credential. Never enter the ordinary Store.

@@ -294,6 +294,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dormant_handshake_is_strict_and_bound() {
+        let device_id = Uuid::new_v4();
+        let access_grant = AccessGrant::new(
+            AccessMode::FullCurrentAccountV1,
+            Uuid::new_v4(),
+            7,
+            "a".repeat(64),
+        )
+        .unwrap();
+        let client_nonce = secret();
+        let server_nonce = secret();
+        let frames = [
+            FullGrantFrame::Hello {
+                device_id,
+                access_grant: access_grant.clone(),
+                client_nonce: client_nonce.clone(),
+            },
+            FullGrantFrame::Challenge {
+                device_id,
+                access_grant: access_grant.clone(),
+                client_nonce: client_nonce.clone(),
+                server_nonce: server_nonce.clone(),
+            },
+            FullGrantFrame::Confirm {
+                device_id,
+                access_grant: access_grant.clone(),
+                client_nonce: client_nonce.clone(),
+                server_nonce: server_nonce.clone(),
+            },
+            FullGrantFrame::Verified {
+                device_id,
+                access_grant,
+                client_nonce: client_nonce.clone(),
+                server_nonce,
+                status: FullGrantStatus::PendingActivation,
+            },
+        ];
+        for frame in &frames {
+            assert!(frame.valid());
+            let value = serde_json::to_value(frame).unwrap();
+            assert_eq!(
+                serde_json::from_value::<FullGrantFrame>(value.clone()).unwrap(),
+                *frame
+            );
+            let mut extra = value.clone();
+            extra["unexpected"] = serde_json::json!(true);
+            assert!(serde_json::from_value::<FullGrantFrame>(extra).is_err());
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove("client_nonce");
+            assert!(serde_json::from_value::<FullGrantFrame>(missing).is_err());
+            for (key, bad) in [
+                ("device_id", serde_json::json!(Uuid::nil())),
+                ("client_nonce", serde_json::json!("invalid")),
+            ] {
+                let mut invalid = value.clone();
+                invalid[key] = bad;
+                assert!(
+                    !serde_json::from_value::<FullGrantFrame>(invalid)
+                        .unwrap()
+                        .valid()
+                );
+            }
+            if value.get("server_nonce").is_some() {
+                let mut invalid = value;
+                invalid["server_nonce"] = serde_json::json!(client_nonce);
+                assert!(
+                    !serde_json::from_value::<FullGrantFrame>(invalid)
+                        .unwrap()
+                        .valid()
+                );
+            }
+        }
+        assert!(
+            serde_json::from_value::<FullGrantFrame>(
+                serde_json::json!({"status":"ready","device_id":device_id})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn full_pair_replies_require_explicit_mode_and_exact_shape() {
         let start = serde_json::json!({
             "device_code":secret(), "user_code":"012345ABCDEF", "expires_in":300,
