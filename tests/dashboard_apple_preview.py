@@ -103,7 +103,7 @@ with sync_playwright() as p:
                 visible=page.locator("body").inner_text()
                 assert not any(word in visible.lower() for word in ("beta","preview","测试版","预览版")),visible
                 assert ("本机确认系统账号权限" if lang=="zh-CN" else "Confirm OS account access locally") not in visible
-                assert ("后台运行需本机授权" if lang=="zh-CN" else "background startup needs local authorization.") in visible
+                assert ("后台运行需本机授权" if lang=="zh-CN" else "background startup needs local authorization.") not in visible
                 assert not page.locator('a[href*="upstream-parity.md"]').count()
                 assert ("HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。" if lang=="zh-CN" else "HTTPS runs the installer directly; the package checksum is verified, not the script.") not in visible
                 assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
