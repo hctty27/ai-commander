@@ -567,6 +567,15 @@ async fn run_session(
         FULL_GRANT_HANDSHAKE_HEADER,
         HeaderValue::from_static(FULL_RUNTIME_HANDSHAKE_VERSION),
     );
+    // Same read-only release dashboard label as the legacy agent.
+    // Never infer a published tag from Cargo metadata or local configuration.
+    if let Some(version) = option_env!("AIC_RELEASE_VERSION")
+        .filter(|version| crate::wire::valid_release_version(version))
+    {
+        request
+            .headers_mut()
+            .insert("x-aic-release-version", HeaderValue::from_static(version));
+    }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
     let config = WebSocketConfig::default()
