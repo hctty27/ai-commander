@@ -888,6 +888,29 @@ impl WindowsInstallPrefix {
         Ok(BoundInstalledExecutable { _file: file })
     }
 
+    /// Recheck the exact native mapped name and held no-write/no-delete
+    /// executable identity before each runtime admission. The initial
+    /// bind_running_executable performed the full artifact hash.
+    pub fn recheck_bound_executable(&self, held: &BoundInstalledExecutable) -> anyhow::Result<()> {
+        let file = &held._file;
+        private_executable(file, &self.sid)?;
+        let path = final_path(file, 2)?;
+        let named = open_executable(
+            self.parent(),
+            BINARY,
+            &self.sid,
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        )?;
+        ensure!(
+            image_name()? == path
+                && final_path(file, 2)? == path
+                && identity(&named)? == identity(file)?,
+            "installed executable identity changed during runtime"
+        );
+        Ok(())
+    }
+
     pub fn replace_binary(
         &self,
         old: InstalledExecutable,

@@ -1,3 +1,6 @@
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+#[path = "bin/agent/platform.rs"]
+mod agent_platform;
 #[cfg(feature = "device-runtime")]
 pub mod agent_state;
 #[cfg(feature = "runtime")]
@@ -22,6 +25,8 @@ mod excel_edit;
 mod excel_read;
 #[cfg(feature = "device-runtime")]
 mod file_view;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+pub mod full_runtime_client;
 #[cfg(feature = "device-runtime")]
 pub mod history;
 #[cfg(all(feature = "device-runtime", target_os = "linux"))]

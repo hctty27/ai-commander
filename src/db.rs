@@ -65,7 +65,7 @@ impl Db {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))")?;
         // A bound row is explicit and separate from legacy device records.
         // No public route creates or changes this row in this phase.
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)));")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT);")?;
         // Existing dormant rows default to pending, never authenticated by a
         // legacy WSS handshake after migration.
         let mut columns = conn.prepare("PRAGMA table_info(device_bindings)")?;
@@ -75,6 +75,9 @@ impl Db {
         drop(columns);
         if !names.iter().any(|name| name == "wire_pending") {
             conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1));")?;
+        }
+        if !names.iter().any(|name| name == "runtime_contract") {
+            conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN runtime_contract TEXT;")?;
         }
         let orphaned: i64 = conn.query_row("SELECT count(*) FROM device_bindings b LEFT JOIN devices d ON d.id=b.device_id WHERE d.id IS NULL", [], |row| row.get(0))?;
         ensure!(orphaned == 0, "orphaned durable device binding");
@@ -109,7 +112,7 @@ impl Db {
     pub fn devices(&self) -> Result<Vec<SavedDevice>> {
         let mut q = self
             .conn
-            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id")?;
+            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id")?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -120,14 +123,15 @@ impl Db {
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut out = vec![];
         for row in rows {
-            let (id, name, h, revoked, client, grant, epoch, pending) = row?;
-            let binding = match (client, grant, epoch, pending) {
-                (None, None, None, None) => None,
-                (Some(client), Some(grant), Some(epoch), Some(pending)) => {
+            let (id, name, h, revoked, client, grant, epoch, pending, contract) = row?;
+            let binding = match (client, grant, epoch, pending, contract) {
+                (None, None, None, None, None) => None,
+                (Some(client), Some(grant), Some(epoch), Some(pending), contract) => {
                     let grant_id: Uuid = grant.parse()?;
                     ensure!(
                         grant == grant_id.to_string(),
@@ -137,11 +141,12 @@ impl Db {
                         matches!(pending, 0 | 1),
                         "invalid durable wire pending marker"
                     );
-                    Some(DeviceBinding::restored(
+                    Some(DeviceBinding::restored_runtime(
                         client,
                         grant_id,
                         epoch.try_into()?,
                         pending == 1,
+                        contract.as_deref(),
                     )?)
                 }
                 _ => anyhow::bail!("incomplete durable device binding"),
@@ -184,6 +189,31 @@ impl Db {
         )?;
         tx.execute("INSERT INTO device_bindings(device_id,client_id,grant_id,epoch,wire_pending) VALUES(?1,?2,?3,?4,1)", params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?])?;
         tx.execute("INSERT INTO audit(event_json) VALUES(?1)", [audit])?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// The exact same authenticated bound device and selected grant are
+    /// committed after the typed native runtime ConfirmActive. A historical
+    /// false pending marker without the explicit contract is not eligible.
+    /// This records durable eligibility, never an online Connection.
+    pub(crate) fn activate_full_runtime(
+        &self,
+        id: Uuid,
+        token_hash: &[u8; 32],
+        binding: &DeviceBinding,
+        event: &str,
+    ) -> Result<()> {
+        ensure!(
+            binding.wire_pending() || binding.runtime_activated(),
+            "stale full runtime marker"
+        );
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE device_bindings SET wire_pending=0, runtime_contract='os_user_native_v1' WHERE device_id=?1 AND client_id=?2 AND grant_id=?3 AND epoch=?4 AND ((wire_pending=1 AND runtime_contract IS NULL) OR (wire_pending=0 AND runtime_contract='os_user_native_v1')) AND EXISTS(SELECT 1 FROM devices d WHERE d.id=?1 AND d.token_hash=?5 AND d.revoked=0)",
+            params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?,token_hash.as_slice()],
+        )?;
+        ensure!(changed == 1, "durable full runtime authorization changed");
+        tx.execute("INSERT INTO audit(event_json) VALUES(?1)", [event])?;
         tx.commit()?;
         Ok(())
     }
@@ -301,6 +331,84 @@ mod full_pending_transaction_tests {
         assert_eq!(rows[0].id, id);
         assert!(rows[0].binding.as_ref().unwrap().wire_pending());
         assert_eq!(db.recent_audit().unwrap().len(), 1);
+        drop(db);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn full_runtime_activation_exact_cas_and_audit_rollback() {
+        use std::os::unix::fs::DirBuilderExt;
+        let temp = std::env::temp_dir().join(format!("aic-full-runtime-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temp)
+            .unwrap();
+        let db = Db::open(&temp.join("relay.sqlite")).unwrap();
+        let grant = Uuid::new_v4();
+        let binding = DeviceBinding::new("fixture-client".into(), grant, 1).unwrap();
+        let id = Uuid::new_v4();
+        let hash = [7_u8; 32];
+        db.insert_full_pending(id, "fixture", &hash, &binding, "{}")
+            .unwrap();
+        assert!(
+            db.activate_full_runtime(id, &[8; 32], &binding, "{}")
+                .is_err()
+        );
+        let stale = DeviceBinding::new("fixture-client".into(), grant, 2).unwrap();
+        assert!(db.activate_full_runtime(id, &hash, &stale, "{}").is_err());
+        let wrong_client = DeviceBinding::new("fixture-other".into(), grant, 1).unwrap();
+        assert!(
+            db.activate_full_runtime(id, &hash, &wrong_client, "{}")
+                .is_err()
+        );
+        db.conn.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert!(db.activate_full_runtime(id, &hash, &binding, "{}").is_err());
+        assert!(
+            db.devices().unwrap()[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .wire_pending()
+        );
+        assert!(
+            !db.devices().unwrap()[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .runtime_activated()
+        );
+        assert_eq!(db.recent_audit().unwrap().len(), 1);
+        db.conn.execute_batch("DROP TRIGGER fail_audit").unwrap();
+        db.activate_full_runtime(id, &hash, &binding, "{}").unwrap();
+        let restored = db.devices().unwrap()[0].binding.clone().unwrap();
+        assert!(!restored.wire_pending() && restored.runtime_activated());
+        db.activate_full_runtime(id, &hash, &restored, "{}")
+            .unwrap();
+        assert_eq!(db.recent_audit().unwrap().len(), 3);
+        db.upsert(id, "fixture", &hash, true).unwrap();
+        assert!(
+            db.activate_full_runtime(id, &hash, &restored, "{}")
+                .is_err()
+        );
+        assert_eq!(db.recent_audit().unwrap().len(), 3);
+        db.conn
+            .execute(
+                "UPDATE device_bindings SET runtime_contract='fake' WHERE device_id=?1",
+                [id.to_string()],
+            )
+            .unwrap();
+        assert!(db.devices().is_err());
+        db.conn
+            .execute(
+                "UPDATE device_bindings SET runtime_contract=NULL WHERE device_id=?1",
+                [id.to_string()],
+            )
+            .unwrap();
+        let historical = db.devices().unwrap()[0].binding.clone().unwrap();
+        assert!(!historical.wire_pending() && !historical.runtime_activated());
+        assert!(
+            db.activate_full_runtime(id, &hash, &historical, "{}")
+                .is_err()
+        );
         drop(db);
         std::fs::remove_dir_all(temp).unwrap();
     }

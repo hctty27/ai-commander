@@ -17,6 +17,24 @@ pub const FULL_RUNTIME_HANDSHAKE_VERSION: &str = "full_grant_runtime_v1";
 pub const FULL_RUNTIME_HANDSHAKE_MAX_FRAME: usize = 8192;
 pub const FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 pub const FULL_RUNTIME_MAX_FRAME: usize = 2 * 1024 * 1024;
+/// The staged v1 native kernel must actually support every one of these
+/// tools before Ready. No caller-selected capability expansion.
+pub const FULL_RUNTIME_CAPABILITIES_V1: &[&str] = &[
+    "read_file",
+    "read_multiple_files",
+    "get_file_info",
+    "list_directory",
+    "write_file",
+    "edit_block",
+    "create_directory",
+    "move_file",
+    "start_process",
+    "read_process_output",
+    "interact_with_process",
+    "list_sessions",
+    "force_terminate",
+    "kill_process",
+];
 const MAX_RECENT_JOB_IDS: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -372,6 +390,20 @@ impl FullRuntimeTranscript {
         }
         self.phase = expected;
         Ok(())
+    }
+
+    // Structural stamp of the authenticated challenge phase only. A caller
+    // still needs the actual TLS/bearer transcript and local native consent;
+    // this value is not an authorization or a kernel readiness proof.
+    pub fn challenge_stamp(&self) -> Option<FullRuntimeStamp> {
+        if self.phase != FullRuntimePhase::Challenge {
+            return None;
+        }
+        Some(FullRuntimeStamp {
+            device_id: self.device_id,
+            access_grant: self.access_grant.clone(),
+            session_generation: self.session_generation?,
+        })
     }
 
     // Matching wire stamp only, not a validated kernel or grant. Callers

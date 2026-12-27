@@ -11,9 +11,11 @@ use crate::{
     wire::{
         AccessGrant, CLOSE_DUPLICATE, CLOSE_REVOKED, CLOSE_SHUTDOWN, FULL_GRANT_HANDSHAKE_HEADER,
         FULL_GRANT_HANDSHAKE_VERSION, FULL_GRANT_MAX_FRAME, FULL_GRANT_TIMEOUT_SECS,
-        FULL_RUNTIME_HANDSHAKE_MAX_FRAME, FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS,
-        FULL_RUNTIME_HANDSHAKE_VERSION, FullGrantFrame, FullGrantStatus, FullRuntimeContract,
-        FullRuntimeFrame, FullRuntimeTranscript, Job, Reply, challenge, digest, fail, ok, secret,
+        FULL_RUNTIME_CAPABILITIES_V1, FULL_RUNTIME_HANDSHAKE_MAX_FRAME,
+        FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS, FULL_RUNTIME_HANDSHAKE_VERSION,
+        FULL_RUNTIME_MAX_FRAME, FullGrantFrame, FullGrantStatus, FullRuntimeContract,
+        FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
+        FullRuntimeTranscript, Job, Reply, challenge, digest, fail, ok, secret,
     },
 };
 use anyhow::{Result, ensure};
@@ -117,15 +119,24 @@ impl Device {
         self.binding_stamp() == c.binding_stamp
     }
     fn wire_ready(&self) -> bool {
-        // A durable marker alone cannot authorize the legacy execution wire.
-        // No bound runtime session can be active until its native kernel and
-        // exact typed readiness exchange are integrated.
-        self.binding.is_none()
+        self.binding.as_ref().map_or_else(
+            || self.conn.as_ref().is_none_or(|c| c.runtime.is_none()),
+            |b| {
+                b.runtime_activated()
+                    && self.conn.as_ref().is_none_or(|c| {
+                        c.runtime.as_ref().is_some_and(|stamp| {
+                            stamp.session_generation() == c.generation
+                                && b.access_grant().as_ref() == Some(stamp.access_grant())
+                        })
+                    })
+            },
+        )
     }
 }
 #[derive(Clone)]
 struct Connection {
     generation: Uuid,
+    runtime: Option<FullRuntimeStamp>,
     // Optional authenticated-connection claim, never an authorization input.
     release_version: Option<String>,
     queue: mpsc::Sender<Dispatch>,
@@ -141,6 +152,15 @@ struct Dispatch {
     job: Job,
     reply: oneshot::Sender<Value>,
 }
+// Only the independently tested native file and owned terminal kernel
+// contract is routable. URL/document worker/config/history/system process
+// APIs remain unavailable; the native kernel rechecks operation semantics.
+fn full_runtime_tool(tool: &str, args: &Value) -> bool {
+    args.is_object()
+        && FULL_RUNTIME_CAPABILITIES_V1.contains(&tool)
+        && !(tool == "read_file" && args.get("isUrl").is_some_and(|v| v != &Value::Bool(false)))
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Audit {
     time: u64,
@@ -679,14 +699,51 @@ impl Relay {
         true
     }
     fn call_result(&self, id: Uuid, client_id: Option<&str>) -> Value {
-        let i = self.inner.lock().unwrap();
+        let bound = {
+            let i = self.inner.lock().unwrap();
+            i.calls
+                .get(&id)
+                .and_then(|c| i.devices.get(&c.device))
+                .is_some_and(|d| d.binding.is_some())
+        };
+        if bound {
+            let Some(client) = client_id else {
+                return fail("unknown or expired call_id");
+            };
+            return self
+                .pairing_issuer
+                .as_ref()
+                .and_then(|issuer| {
+                    issuer
+                        .with_pairing_client(client, |_| {
+                            let i = self.inner.lock().unwrap();
+                            Some(Self::call_result_inner(&i, id, Some(client), true))
+                        })
+                        .ok()
+                        .flatten()
+                        .flatten()
+                })
+                .unwrap_or_else(|| fail("unknown or expired call_id"));
+        }
+        Self::call_result_inner(&self.inner.lock().unwrap(), id, client_id, false)
+    }
+    fn call_result_inner(
+        i: &Inner,
+        id: Uuid,
+        client_id: Option<&str>,
+        bound_authorized: bool,
+    ) -> Value {
         let Some(c) = i.calls.get(&id) else {
             return fail("unknown or expired call_id");
         };
         let Some(d) = i.devices.get(&c.device) else {
             return fail("device has been revoked");
         };
-        if !d.wire_ready() || !d.allows(client_id) || !d.call_binding_matches(c) {
+        if (d.binding.is_some() && (!bound_authorized || !i.healthy))
+            || !d.wire_ready()
+            || !d.allows(client_id)
+            || !d.call_binding_matches(c)
+        {
             return fail("unknown or expired call_id");
         }
         if d.revoked {
@@ -695,7 +752,29 @@ impl Relay {
         c.as_tool_result()
     }
     fn recent_deferred(&self, limit: usize, client_id: Option<&str>) -> Value {
-        let i = self.inner.lock().unwrap();
+        // Current selected-client eligibility is checked with issuer->relay
+        // locking. Ordinary legacy records remain visible as before.
+        if let (Some(client), Some(issuer)) = (client_id, self.pairing_issuer.as_ref()) {
+            if let Some(result) = issuer
+                .with_pairing_client(client, |_| {
+                    let i = self.inner.lock().unwrap();
+                    Some(Self::recent_deferred_inner(&i, limit, Some(client), true))
+                })
+                .ok()
+                .flatten()
+                .flatten()
+            {
+                return result;
+            }
+        }
+        Self::recent_deferred_inner(&self.inner.lock().unwrap(), limit, client_id, false)
+    }
+    fn recent_deferred_inner(
+        i: &Inner,
+        limit: usize,
+        client_id: Option<&str>,
+        bound_authorized: bool,
+    ) -> Value {
         let mut rows = i
             .calls
             .values()
@@ -703,6 +782,7 @@ impl Relay {
                 r.deferred
                     && i.devices.get(&r.device).is_some_and(|d| {
                         !d.revoked
+                            && (d.binding.is_none() || (bound_authorized && i.healthy))
                             && d.wire_ready()
                             && d.allows(client_id)
                             && d.call_binding_matches(r)
@@ -718,8 +798,62 @@ impl Relay {
         )
         .to_string())
     }
+
+    // Snapshot relay first, release, then issuer -> relay lock order. A
+    // matching wire stamp is not authority without current selected OAuth
+    // eligibility, exact durable activation and current connection generation.
+    fn with_current_runtime<R>(
+        &self,
+        stamp: &FullRuntimeStamp,
+        f: impl FnOnce(&mut Inner) -> Option<R>,
+    ) -> Option<R> {
+        fn current(i: &Inner, stamp: &FullRuntimeStamp) -> Option<String> {
+            if !i.healthy {
+                return None;
+            }
+            let d = i.devices.get(&stamp.device_id())?;
+            if d.revoked || !d.wire_ready() {
+                return None;
+            }
+            let b = d.binding.as_ref()?;
+            let c = d.conn.as_ref()?;
+            if c.generation != stamp.session_generation()
+                || c.runtime.as_ref() != Some(stamp)
+                || b.access_grant().as_ref() != Some(stamp.access_grant())
+            {
+                return None;
+            }
+            Some(b.exact_client_id().to_owned())
+        }
+        let client = {
+            let i = self.inner.lock().unwrap();
+            current(&i, stamp)?
+        };
+        self.pairing_issuer
+            .as_ref()?
+            .with_pairing_client(&client, |_| {
+                let mut i = self.inner.lock().unwrap();
+                if current(&i, stamp).as_deref() != Some(client.as_str()) {
+                    return None;
+                }
+                f(&mut i)
+            })
+            .ok()
+            .flatten()
+            .flatten()
+    }
+    fn mark_runtime_executing(&self, stamp: &FullRuntimeStamp, id: Uuid) -> bool {
+        self.with_current_runtime(stamp, |i| {
+            Self::mark_executing_inner(i, stamp.device_id(), stamp.session_generation(), id)
+                .then_some(())
+        })
+        .is_some()
+    }
     fn mark_executing(&self, device: Uuid, generation: Uuid, id: Uuid) -> bool {
         let mut i = self.inner.lock().unwrap();
+        Self::mark_executing_inner(&mut i, device, generation, id)
+    }
+    fn mark_executing_inner(i: &mut Inner, device: Uuid, generation: Uuid, id: Uuid) -> bool {
         if !i.healthy
             || i.devices
                 .get(&device)
@@ -733,6 +867,7 @@ impl Relay {
             return false;
         };
         if c.status != "pending"
+            || c.device != device
             || i.devices
                 .get(&device)
                 .is_none_or(|d| !d.call_binding_matches(&c))
@@ -740,7 +875,7 @@ impl Relay {
             return false;
         }
         c.status = "executing".into();
-        Self::remember(&mut i, c)
+        Self::remember(i, c)
     }
     async fn dispatch(&self, device: Uuid, tool: String, args: Value) -> Value {
         self.dispatch_inner(device, tool, args, None, None, false)
@@ -780,10 +915,17 @@ impl Relay {
             review_once: approval.is_some() && tool == "start_process",
         };
         let id = job.id;
-        let c = {
-            let mut i = self.inner.lock().unwrap();
+        let snapshot = self
+            .inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device)
+            .and_then(|d| d.conn.as_ref())
+            .and_then(|c| c.runtime.clone());
+        let prepare = |i: &mut Inner| -> std::result::Result<Connection, Value> {
             if !i.healthy {
-                return fail("persistent state or audit unavailable");
+                return Err(fail("persistent state or audit unavailable"));
             }
             let conn = i
                 .devices
@@ -796,30 +938,40 @@ impl Relay {
                 .and_then(|d| d.conn.clone().map(|c| (c, d.binding_stamp())));
             let Some((c, binding_stamp)) = conn else {
                 audit(
-                    &mut i,
+                    i,
                     Some(device),
                     "tool_call",
                     Some(&tool),
                     "denied_unavailable",
                 );
-                return fail("device not paired, revoked or offline");
+                return Err(fail("device not paired, revoked or offline"));
             };
+            // Runtime transport has its own fixed capability set and no
+            // legacy review authority or owner-shutdown Job.
+            if c.runtime.is_some()
+                && (!full_runtime_tool(&tool, &job.args) || approval.is_some() || owner_shutdown)
+            {
+                return Err(fail("tool unavailable in current full-account runtime"));
+            }
+            if c.runtime != snapshot {
+                return Err(fail("device connection changed; nothing ran"));
+            }
             // Native persistent tool history has no grant epoch yet. Do not
             // expose pre-binding history until the native history contract is
             // explicitly migrated; legacy devices are unaffected.
             if binding_stamp.is_some() && HISTORY_TOOLS.contains(&tool.as_str()) {
-                return fail(
+                return Err(fail(
                     "bound device history is unavailable pending grant-scoped native history",
-                );
+                ));
             }
             if approval
                 .as_ref()
                 .is_some_and(|r| r.generation != c.generation)
             {
-                return fail("review invalidated by device reconnect; nothing ran");
+                return Err(fail("review invalidated by device reconnect; nothing ran"));
             }
             if i.calls.contains_key(&id) {
-                return fail("call ID already used; nothing ran");
+                return Err(fail("call ID already used; nothing ran"));
             }
             if i.calls.len() >= 512 {
                 let oldest = i
@@ -829,21 +981,31 @@ impl Relay {
                     .min_by_key(|r| (r.created, r.id))
                     .map(|r| r.id);
                 let Some(old) = oldest else {
-                    return fail("remote queue capacity reached");
+                    return Err(fail("remote queue capacity reached"));
                 };
                 if let Some(db) = &i.db {
                     if db.delete_call(old).is_err() {
-                        return fail("could not prune call history");
+                        return Err(fail("could not prune call history"));
                     }
                 }
                 i.calls.remove(&old);
             }
             let mut record = RecordedCall::new(id, device, tool.clone());
             record.binding_stamp = binding_stamp;
-            if !Self::remember(&mut i, record) {
-                return fail("could not persist call; not dispatched");
+            if !Self::remember(i, record) {
+                return Err(fail("could not persist call; not dispatched"));
             };
-            c
+            Ok(c)
+        };
+        let prepared = if let Some(stamp) = snapshot.as_ref() {
+            self.with_current_runtime(stamp, |i| Some(prepare(i)))
+                .unwrap_or_else(|| Err(fail("device runtime authorization unavailable")))
+        } else {
+            prepare(&mut self.inner.lock().unwrap())
+        };
+        let c = match prepared {
+            Ok(c) => c,
+            Err(error) => return error,
         };
         let relay = self.clone();
         let (final_tx, mut final_rx) = oneshot::channel();
@@ -857,26 +1019,34 @@ impl Relay {
                 fail("call worker stopped; execution outcome uncertain; do not retry automatically")
             }
             Err(_) => {
-                let mut i = self.inner.lock().unwrap();
-                let Some(mut c) = i.calls.get(&id).cloned() else {
-                    return fail("call record unavailable");
+                let defer = |i: &mut Inner| {
+                    let Some(mut c) = i.calls.get(&id).cloned() else {
+                        return fail("call record unavailable");
+                    };
+                    if i.devices.get(&device).is_none_or(|d| {
+                        d.revoked
+                            || !d.wire_ready()
+                            || !d.call_binding_matches(&c)
+                            || c.device != device
+                    }) {
+                        return fail(
+                            "device revoked or authorization changed; execution may be uncertain; not retried",
+                        );
+                    }
+                    c.deferred = true;
+                    let result = c.as_tool_result();
+                    if !Self::remember(i, c) {
+                        return fail(
+                            "could not persist deferred state; execution may be in progress; do not retry automatically",
+                        );
+                    };
+                    result
                 };
-                if i.devices
-                    .get(&device)
-                    .is_none_or(|d| d.revoked || !d.wire_ready() || !d.call_binding_matches(&c))
-                {
-                    return fail(
-                        "device revoked or authorization changed; execution may be uncertain; not retried",
-                    );
+                if let Some(stamp) = snapshot.as_ref() {
+                    self.with_current_runtime(stamp, |i| Some(defer(i))).unwrap_or_else(|| fail("device runtime authorization changed; execution may be uncertain; not retried"))
+                } else {
+                    defer(&mut self.inner.lock().unwrap())
                 }
-                c.deferred = true;
-                let result = c.as_tool_result();
-                if !Self::remember(&mut i, c) {
-                    return fail(
-                        "could not persist deferred state; execution may be in progress; do not retry automatically",
-                    );
-                };
-                result
             }
         }
     }
@@ -884,6 +1054,12 @@ impl Relay {
         let id = job.id;
         let (tx, rx) = oneshot::channel();
         let result = tokio::time::timeout(Duration::from_secs(10), async {
+            if c.runtime
+                .as_ref()
+                .is_some_and(|stamp| self.with_current_runtime(stamp, |_| Some(())).is_none())
+            {
+                return Err(());
+            }
             c.queue
                 .send(Dispatch { job, reply: tx })
                 .await
@@ -891,21 +1067,74 @@ impl Relay {
             rx.await.map_err(|_| ())
         })
         .await;
-        let mut i = self.inner.lock().unwrap();
+        let result = match result {
+            Ok(Ok(v)) => v,
+            _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
+        };
+        if let Some(stamp) = c.runtime.as_ref() {
+            // Never persist or return a runtime reply after selected client
+            // authorization/generation changes. The generic uncertain result
+            // carries no peer output even when side effects already occurred.
+            let mut value = Some(result);
+            if let Some(done) = self.with_current_runtime(stamp, |i| {
+                Some(Self::finish_call(
+                    i,
+                    device,
+                    &tool,
+                    id,
+                    &c,
+                    value.take().unwrap(),
+                    true,
+                ))
+            }) {
+                return done;
+            }
+            let mut i = self.inner.lock().unwrap();
+            return Self::finish_call(
+                &mut i,
+                device,
+                &tool,
+                id,
+                &c,
+                fail("runtime authorization changed"),
+                false,
+            );
+        }
+        Self::finish_call(
+            &mut self.inner.lock().unwrap(),
+            device,
+            &tool,
+            id,
+            &c,
+            result,
+            true,
+        )
+    }
+    fn finish_call(
+        i: &mut Inner,
+        device: Uuid,
+        tool: &str,
+        id: Uuid,
+        c: &Connection,
+        result: Value,
+        authorization_current: bool,
+    ) -> Value {
         let Some(mut record) = i.calls.get(&id).cloned() else {
             return fail("call record unavailable");
         };
         let still = i
             .devices
             .get(&device)
-            .filter(|d| !d.revoked && d.wire_ready() && d.call_binding_matches(&record))
+            .filter(|d| {
+                !d.revoked
+                    && d.wire_ready()
+                    && d.call_binding_matches(&record)
+                    && record.device == device
+            })
             .and_then(|d| d.conn.as_ref())
-            .is_some_and(|q| q.generation == c.generation);
-        let result = if still {
-            match result {
-                Ok(Ok(v)) => v,
-                _ => fail("agent disconnected or timed out; outcome may be uncertain; not retried"),
-            }
+            .is_some_and(|q| q.generation == c.generation && q.runtime == c.runtime);
+        let result = if still && authorization_current {
+            result
         } else {
             fail("device revoked or disconnected before result delivery; not retried")
         };
@@ -923,12 +1152,12 @@ impl Relay {
             "completed".into()
         };
         record.result = Some(result.clone());
-        let saved = Self::remember(&mut i, record);
+        let saved = Self::remember(i, record);
         audit(
-            &mut i,
+            i,
             Some(device),
             "tool_call",
-            Some(&tool),
+            Some(tool),
             if saved && result["isError"] != true {
                 "completed"
             } else {
@@ -941,9 +1170,9 @@ impl Relay {
                     let _ = conn.stop.send(ConnectionStop::Shutdown);
                 }
             }
-            audit(&mut i, Some(device), "agent_connection", None, "offline");
+            audit(i, Some(device), "agent_connection", None, "offline");
         }
-        if saved {
+        if saved && (c.runtime.is_none() || i.healthy) {
             result
         } else {
             fail("call executed but result could not be retained; do not retry automatically")
@@ -1075,6 +1304,32 @@ async fn disconnect_device(
 ) -> Response {
     if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    }
+    {
+        let mut i = s.inner.lock().unwrap();
+        if i.devices
+            .get(&p.device_id)
+            .is_some_and(|d| d.binding.is_some())
+        {
+            let Some(conn) = i
+                .devices
+                .get_mut(&p.device_id)
+                .filter(|d| !d.revoked && d.wire_ready())
+                .and_then(|d| d.conn.take())
+                .filter(|c| c.runtime.is_some())
+            else {
+                return Json(fail("device not paired, revoked or offline")).into_response();
+            };
+            let _ = conn.stop.send(ConnectionStop::Shutdown);
+            audit(
+                &mut i,
+                Some(p.device_id),
+                "agent_connection",
+                None,
+                "offline",
+            );
+            return Json(ok("device disconnected")).into_response();
+        }
     }
     Json(
         s.dispatch_inner(p.device_id, "shutdown".into(), json!({}), None, None, true)
@@ -1684,10 +1939,13 @@ fn bound_full_snapshot(
     if device.revoked || device.conn.is_some() || !bool::from(device.token_hash.ct_eq(token_hash)) {
         return None;
     }
-    let binding = device
-        .binding
-        .as_ref()
-        .filter(|b| !require_pending || b.wire_pending())?;
+    let binding = device.binding.as_ref().filter(|b| {
+        if require_pending {
+            b.wire_pending()
+        } else {
+            b.wire_pending() || b.runtime_activated()
+        }
+    })?;
     Some((
         binding.exact_client_id().to_owned(),
         binding.access_grant()?,
@@ -1888,9 +2146,9 @@ async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut sock
     }
 }
 
-// Runtime negotiation is a separate protocol. The exact authenticated
-// transcript is prepared for a future native kernel, but this build never
-// acknowledges readiness, installs a Connection, or sends an executable Job.
+// Runtime negotiation is a separate authenticated protocol. The peer
+// contract is a negotiated readiness claim, not software attestation. Only
+// the exact bound generation can publish an actual native Connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AgentWire {
     Legacy,
@@ -1933,7 +2191,13 @@ async fn runtime_frame_send(
     )
 }
 
-async fn full_runtime_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut socket: WebSocket) {
+async fn full_runtime_handshake(
+    s: Relay,
+    id: Uuid,
+    token_hash: [u8; 32],
+    release_version: Option<String>,
+    mut socket: WebSocket,
+) {
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
     let generation = Uuid::new_v4();
@@ -1947,7 +2211,7 @@ async fn full_runtime_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut so
         send_agent_close(&mut socket, 1008, "full runtime handshake unavailable").await;
         return;
     };
-    let _slot = FullHandshakeSlot {
+    let slot = FullHandshakeSlot {
         relay: s.clone(),
         device: id,
         generation,
@@ -1995,7 +2259,7 @@ async fn full_runtime_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut so
         access_grant: grant.clone(),
         client_nonce: client_nonce.clone(),
         execution_contract: *execution_contract,
-        server_nonce,
+        server_nonce: server_nonce.clone(),
         session_generation: generation,
     };
     if transcript.observe(&challenge).is_err()
@@ -2014,32 +2278,149 @@ async fn full_runtime_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut so
         return;
     }
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
-        if current != &grant || i.full_handshake_slots.get(&id) != Some(&generation) {
-            return None;
-        }
-        // Record negotiation only, never the unverified peer's actual kernel
-        // state. No persistence of readiness or active grant occurs here.
-        audit(
-            i,
-            Some(id),
-            "full_runtime_handshake",
-            None,
-            "pending_execution_kernel",
-        );
-        i.healthy.then_some(())
+        (current == &grant && i.full_handshake_slots.get(&id) == Some(&generation)).then_some(())
     })
     .is_none()
     {
         send_agent_close(&mut socket, 1008, "full runtime authorization changed").await;
         return;
     }
-    transcript.abort();
-    send_agent_close(
-        &mut socket,
-        1008,
-        "full runtime execution kernel not enabled",
-    )
-    .await;
+    let activated = FullRuntimeFrame::Activated {
+        device_id: id,
+        access_grant: grant.clone(),
+        client_nonce: client_nonce.clone(),
+        execution_contract: *execution_contract,
+        server_nonce: server_nonce.clone(),
+        session_generation: generation,
+    };
+    if transcript.observe(&activated).is_err()
+        || !runtime_frame_send(&mut socket, deadline, &activated).await
+    {
+        return;
+    }
+    let Some(confirm @ FullRuntimeFrame::ConfirmActive { .. }) =
+        runtime_frame_recv(&mut socket, deadline).await
+    else {
+        send_agent_close(
+            &mut socket,
+            1008,
+            "invalid full runtime activation confirmation",
+        )
+        .await;
+        return;
+    };
+    if transcript.observe(&confirm).is_err() {
+        send_agent_close(&mut socket, 1008, "invalid full runtime activation binding").await;
+        return;
+    }
+    let ready_ack = FullRuntimeFrame::ReadyAck {
+        device_id: id,
+        access_grant: grant.clone(),
+        client_nonce: client_nonce.clone(),
+        execution_contract: *execution_contract,
+        server_nonce,
+        session_generation: generation,
+    };
+    if transcript.observe(&ready_ack).is_err() {
+        return;
+    }
+    let Some(stamp) = transcript.completed_stamp() else {
+        return;
+    };
+    // The pending marker is cleared only after exact native ConfirmActive
+    // and the selected-client/ledger CAS. It records a negotiated contract,
+    // not online state. A failed final send cannot leave an executable
+    // Connection; all future reconnects must repeat the typed handshake.
+    if s.with_current_bound_full(id, &token_hash, false, |i, current| {
+        if current != &grant || i.full_handshake_slots.get(&id) != Some(&generation) {
+            return None;
+        }
+        let binding = i.devices.get(&id)?.binding.as_ref()?.clone();
+        let event = Audit {
+            time: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            device: Some(id),
+            event: "full_runtime_handshake".into(),
+            tool: None,
+            outcome: "native_contract_confirmed".into(),
+        };
+        let Some(db) = i.db.as_ref() else {
+            return None;
+        };
+        if db
+            .activate_full_runtime(
+                id,
+                &token_hash,
+                &binding,
+                &serde_json::to_string(&event).ok()?,
+            )
+            .is_err()
+        {
+            i.healthy = false;
+            return None;
+        }
+        i.devices
+            .get_mut(&id)?
+            .binding
+            .as_mut()?
+            .mark_runtime_activated();
+        i.audit.push_back(event);
+        while i.audit.len() > 2048 {
+            i.audit.pop_front();
+        }
+        Some(())
+    })
+    .is_none()
+    {
+        send_agent_close(
+            &mut socket,
+            1008,
+            "full runtime durable authorization unavailable",
+        )
+        .await;
+        return;
+    }
+    if !runtime_frame_send(&mut socket, deadline, &ready_ack).await {
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<Dispatch>(16);
+    let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
+    // Do not publish online, or permit enqueue, until final ReadyAck was
+    // successfully sent and the exact same authorization is still current.
+    if s.with_current_bound_full(id, &token_hash, false, |i, current| {
+        if current != &grant || i.full_handshake_slots.get(&id) != Some(&generation) {
+            return None;
+        }
+        if !i.devices.get(&id)?.binding.as_ref()?.runtime_activated() {
+            return None;
+        }
+        audit(i, Some(id), "agent_connection", None, "online");
+        if !i.healthy {
+            return None;
+        }
+        i.devices.get_mut(&id)?.conn = Some(Connection {
+            generation,
+            runtime: Some(stamp.clone()),
+            release_version,
+            queue: tx,
+            stop: stop_tx,
+        });
+        Some(())
+    })
+    .is_none()
+    {
+        send_agent_close(
+            &mut socket,
+            1008,
+            "full runtime authorization changed before connection",
+        )
+        .await;
+        return;
+    }
+    drop(slot);
+    full_runtime_conn(s, socket, transcript, stamp, rx, stop_rx).await;
 }
 
 async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
@@ -2099,6 +2480,14 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         }
         (*id, wire)
     };
+    // Read the optional claim only after validating the device credential;
+    // duplicates and malformed values are simply unknown, never a policy input.
+    let mut versions = h.get_all("x-aic-release-version").iter();
+    let release_version = versions
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
+        .map(str::to_owned);
     if wire == AgentWire::Runtime {
         if s.with_current_bound_full(id, &sha, false, |i, _| {
             (!i.full_handshake_slots.contains_key(&id)).then_some(())
@@ -2111,9 +2500,11 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             );
         }
         return ws
-            .max_message_size(FULL_RUNTIME_HANDSHAKE_MAX_FRAME)
-            .max_frame_size(FULL_RUNTIME_HANDSHAKE_MAX_FRAME)
-            .on_upgrade(move |socket| full_runtime_handshake(s, id, sha, socket));
+            // Application handshake frames still have their strict 8KiB
+            // cap. The negotiated runtime result transport is bounded at 2MiB.
+            .max_message_size(FULL_RUNTIME_MAX_FRAME)
+            .max_frame_size(FULL_RUNTIME_MAX_FRAME)
+            .on_upgrade(move |socket| full_runtime_handshake(s, id, sha, release_version, socket));
     }
     if wire == AgentWire::Verify {
         if s.with_current_pending_full(id, &sha, |i, _| {
@@ -2131,14 +2522,6 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             .max_frame_size(FULL_GRANT_MAX_FRAME)
             .on_upgrade(move |socket| full_grant_handshake(s, id, sha, socket));
     }
-    // Read the optional claim only after validating the device credential;
-    // duplicates and malformed values are simply unknown, never a policy input.
-    let mut versions = h.get_all("x-aic-release-version").iter();
-    let release_version = versions
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
-        .map(str::to_owned);
     ws.max_message_size(2 * 1024 * 1024)
         .on_upgrade(move |socket| agent_conn(s, id, socket, release_version))
 }
@@ -2170,6 +2553,7 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: 
                 Some(d) => {
                     d.conn = Some(Connection {
                         generation,
+                        runtime: None,
                         release_version,
                         queue: tx,
                         stop: stop_tx,
@@ -2251,6 +2635,138 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: 
     }
     disconnect(&s, id, generation);
 }
+
+async fn full_runtime_conn(
+    s: Relay,
+    mut socket: WebSocket,
+    mut transcript: FullRuntimeTranscript,
+    stamp: FullRuntimeStamp,
+    mut rx: mpsc::Receiver<Dispatch>,
+    mut stop_rx: watch::Receiver<ConnectionStop>,
+) {
+    let id = stamp.device_id();
+    let generation = stamp.session_generation();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+    let mut last_heard = Instant::now();
+    let mut authorization_lost = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => break,
+            frame = socket.next() => match frame {
+                Some(Ok(Message::Pong(_))) => last_heard = Instant::now(),
+                Some(Ok(Message::Ping(p))) => {
+                    last_heard = Instant::now();
+                    if socket.send(Message::Pong(p)).await.is_err() { break; }
+                }
+                _ => break,
+            },
+            _ = heartbeat.tick() => {
+                if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
+                    authorization_lost = true;
+                    break;
+                }
+                if last_heard.elapsed() > Duration::from_secs(20)
+                    || socket.send(Message::Ping(vec![1].into())).await.is_err() { break; }
+            },
+            msg = rx.recv() => {
+                let Some(dispatch) = msg else { break; };
+                if dispatch.reply.is_closed() { continue; }
+                let expected = dispatch.job.id;
+                // A runtime job is freshly constructed from the authenticated
+                // connection stamp, never parsed from caller authority fields.
+                if dispatch.job.review_once || !full_runtime_tool(&dispatch.job.tool, &dispatch.job.args) {
+                    let _ = dispatch.reply.send(fail("tool unavailable in current full-account runtime"));
+                    continue;
+                }
+                if !s.mark_runtime_executing(&stamp, expected) {
+                    let _ = dispatch.reply.send(fail("call no longer authorized"));
+                    if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
+                        authorization_lost = true;
+                        break;
+                    }
+                    continue;
+                }
+                let job = FullRuntimeJob {
+                    device_id: id,
+                    access_grant: stamp.access_grant().clone(),
+                    session_generation: generation,
+                    id: expected,
+                    tool: dispatch.job.tool,
+                    args: dispatch.job.args,
+                };
+                if transcript.check_job(&job).is_err() {
+                    let _ = dispatch.reply.send(fail("runtime job stamp or replay invalid; nothing ran"));
+                    break;
+                }
+                let reply = tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => None,
+                    r = tokio::time::timeout(Duration::from_secs(8), runtime_exchange(&mut socket, job)) => r.ok().and_then(Result::ok),
+                };
+                match reply {
+                    Some(r) if stamp.matches_reply(expected, &r) => {
+                        last_heard = Instant::now();
+                        // Recheck current selected OAuth grant after the job,
+                        // before any output leaves this transport. The call
+                        // worker separately checks again while persisting.
+                        if s.with_current_runtime(&stamp, |_| Some(())).is_none() {
+                            authorization_lost = true;
+                            let _ = dispatch.reply.send(fail("device runtime authorization changed; execution outcome uncertain; not retried"));
+                            break;
+                        }
+                        let _ = dispatch.reply.send(r.result);
+                    }
+                    _ => {
+                        let _ = dispatch.reply.send(fail("runtime reply invalid or interrupted; execution outcome uncertain; not retried"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    transcript.abort();
+    let terminal = *stop_rx.borrow();
+    match terminal {
+        ConnectionStop::Revoked => {
+            send_agent_close(&mut socket, CLOSE_REVOKED, "device revoked").await
+        }
+        ConnectionStop::Shutdown => {
+            send_agent_close(&mut socket, CLOSE_SHUTDOWN, "device shutdown").await
+        }
+        ConnectionStop::Running if authorization_lost => {
+            send_agent_close(&mut socket, CLOSE_REVOKED, "runtime authorization changed").await
+        }
+        ConnectionStop::Running => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
+        }
+    }
+    disconnect(&s, id, generation);
+}
+async fn runtime_exchange(socket: &mut WebSocket, job: FullRuntimeJob) -> Result<FullRuntimeReply> {
+    let text = serde_json::to_string(&job)?;
+    ensure!(
+        text.len() <= FULL_RUNTIME_MAX_FRAME,
+        "runtime job exceeds transport bound"
+    );
+    socket.send(Message::Text(text.into())).await?;
+    while let Some(frame) = socket.next().await {
+        match frame? {
+            Message::Text(t) => {
+                ensure!(
+                    t.len() <= FULL_RUNTIME_MAX_FRAME,
+                    "runtime reply exceeds transport bound"
+                );
+                return Ok(serde_json::from_str(&t)?);
+            }
+            Message::Ping(p) => socket.send(Message::Pong(p)).await?,
+            Message::Pong(_) => {}
+            _ => anyhow::bail!("runtime connection terminated"),
+        }
+    }
+    anyhow::bail!("runtime connection terminated")
+}
+
 async fn exchange(socket: &mut WebSocket, job: Job) -> Result<Reply> {
     socket
         .send(Message::Text(serde_json::to_string(&job)?.into()))
@@ -3454,6 +3970,7 @@ mod dormant_client_binding_tests {
                     revoked: false,
                     conn: Some(Connection {
                         generation,
+                        runtime: None,
                         release_version: None,
                         queue: tx,
                         stop,
@@ -3597,6 +4114,7 @@ mod stale_wire_pending_tests {
                         revoked: false,
                         conn: Some(Connection {
                             generation,
+                            runtime: None,
                             release_version: None,
                             queue,
                             stop,

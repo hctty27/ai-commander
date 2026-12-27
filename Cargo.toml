@@ -43,6 +43,7 @@ device-runtime = [
     "dep:quick-xml",
     "dep:calamine",
     "dep:url",
+    "dep:brush-parser",
 ]
 # Deliberately absent from production/default builds; loopback-only test fixture.
 url-fixture = ["runtime"]
@@ -137,6 +138,9 @@ axum-server = { version = "=0.7.3", default-features = false, features = ["tls-r
 rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
 rustls-pemfile = "2"
 url = { version = "2", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+brush-parser = { version = "=0.4.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [

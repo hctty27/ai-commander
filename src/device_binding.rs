@@ -1,4 +1,4 @@
-//! Relay-side durable client binding; no public enrollment or mutation route yet.
+//! Relay-side durable exact client binding and explicit typed runtime activation marker.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,6 +13,7 @@ pub(crate) struct DeviceBinding {
     grant_id: Uuid,
     epoch: u64,
     wire_pending: bool,
+    runtime_activated: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +37,7 @@ impl DeviceBinding {
             grant_id,
             epoch,
             wire_pending: true,
+            runtime_activated: false,
         })
     }
     pub(crate) fn restored(
@@ -44,9 +46,31 @@ impl DeviceBinding {
         epoch: u64,
         wire_pending: bool,
     ) -> Result<Self> {
+        Self::restored_runtime(client_id, grant_id, epoch, wire_pending, None)
+    }
+    pub(crate) fn restored_runtime(
+        client_id: String,
+        grant_id: Uuid,
+        epoch: u64,
+        wire_pending: bool,
+        contract: Option<&str>,
+    ) -> Result<Self> {
         let mut binding = Self::new(client_id, grant_id, epoch)?;
         binding.wire_pending = wire_pending;
+        binding.runtime_activated = match contract {
+            None => false,
+            Some("os_user_native_v1") if !wire_pending => true,
+            Some(_) => anyhow::bail!("invalid durable full runtime marker"),
+        };
         Ok(binding)
+    }
+    pub(crate) fn runtime_activated(&self) -> bool {
+        self.runtime_activated && !self.wire_pending
+    }
+    pub(crate) fn mark_runtime_activated(&mut self) {
+        // Caller must have committed exact durable runtime CAS first.
+        self.runtime_activated = true;
+        self.wire_pending = false;
     }
     pub(crate) fn wire_pending(&self) -> bool {
         self.wire_pending

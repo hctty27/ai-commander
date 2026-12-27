@@ -747,8 +747,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('verified handshake never marks online or clears pending',flag==(1,) and next(x for x in rows if x['id']==full_id)['status']=='offline')
         st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
         check('verified dormant handshake still refuses file tool dispatch',st==200 and b['result']['isError'] is True)
-        # Runtime wire negotiates exact authenticated scope only. No real
-        # native kernel is activated in this build, even on valid Ready.
+        # Raw runtime controls never send a successful ConfirmActive. Only
+        # the actual installed native kernel below may activate.
         runtime_header=('full_grant_runtime_v1',)
         def runtime_hello(device_id,access_grant,nonce=None):
             return {**hello_for(device_id,access_grant,nonce),'type':'full_runtime_hello_v1','execution_contract':'os_user_native_v1'}
@@ -761,9 +761,17 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             generation=__import__('uuid').UUID(out['session_generation'])
             assert generation.int!=0 and str(generation)==out['session_generation']
             return {**out,'type':'full_runtime_ready_v1'}
-        def runtime_pending(w,ready,label):
+        def runtime_activated(w,ready):
             w.send(ready)
-            check(label,w.recv()==('close',1008) and w.close_reason=='full runtime execution kernel not enabled')
+            out=w.recv()
+            assert out=={**ready,'type':'full_runtime_activated_v1'}
+            return {**out,'type':'full_runtime_confirm_active_v1'}
+        def runtime_pending(w,ready,label):
+            confirm=runtime_activated(w,ready)
+            # Deliberate wrong generation; never synthesize a successful
+            # activation for a raw fixture without a native kernel.
+            w.send({**confirm,'session_generation':str(uuid.uuid4())})
+            check(label,w.recv()==('close',1008))
         with RawFullWs(secrets.token_urlsafe(32),runtime_header) as w:
             check('runtime requires authentic current device credential',w.status==401)
         with RawFullWs(legacy_token,runtime_header) as w:
@@ -787,7 +795,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 check('runtime and dormant verify share one device handshake slot',dup.status==409)
             st,b,_=client_tool(dyn2,'start_process',{'deviceId':full_id,'command':'printf dormant-runtime-check'})
             check('runtime readiness negotiation cannot route terminal before kernel',st==200 and b['result']['isError'] is True)
-            runtime_pending(w,prior_ready,'exact runtime Ready closes pending kernel without Activated or ReadyAck')
+            runtime_pending(w,prior_ready,'raw Activated cannot reach ReadyAck with wrong generation')
         with RawFullWs(full_token,runtime_header) as w:
             fresh=runtime_ready(w,runtime_hello(full_id,grant))
             check('runtime reconnect uses fresh server nonce and session generation',fresh['server_nonce']!=prior_ready['server_nonce'] and fresh['session_generation']!=prior_ready['session_generation'])
@@ -804,12 +812,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 check('runtime wrong readiness stamp/phase refused',w.recv()==('close',1008))
         with RawFullWs(full_token,runtime_header) as w:
             ready=runtime_ready(w,runtime_hello(full_id,grant))
-            runtime_pending(w,ready,'fresh exact runtime readiness remains inactive after refusals')
+            runtime_pending(w,ready,'fresh raw runtime wrong confirmation remains inactive')
         with sqlite3.connect(named_db) as con:
-            flag=con.execute('SELECT wire_pending FROM device_bindings WHERE device_id=?',(full_id,)).fetchone()
+            flag=con.execute('SELECT wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(full_id,)).fetchone()
             observations=[json.loads(row[0]) for row in con.execute("SELECT event_json FROM audit WHERE json_extract(event_json,'$.device')=?",(full_id,))]
             runtime_count=con.execute("SELECT count(*) FROM remote_calls WHERE json_extract(record_json,'$.device')=?",(full_id,)).fetchone()[0]
-        check('runtime transcript observations persist only pending kernel, no calls or online state',flag==(1,) and runtime_count==0 and sum(row['event']=='full_runtime_handshake' and row['outcome']=='pending_execution_kernel' for row in observations)==2 and not any(row['event']=='agent_connection' and row['outcome']=='online' for row in observations))
+        check('raw partial transcripts persist no native contract, calls or online state',flag==(1,None) and runtime_count==0 and not any(row['event']=='full_runtime_handshake' and row['outcome']=='native_contract_confirmed' for row in observations) and not any(row['event']=='agent_connection' and row['outcome']=='online' for row in observations))
         rows=req(issuer+'/devices',headers={'Cookie':sess})[1]
         check('runtime pending kernel remains offline for owner and invisible to unbound client',next(x for x in rows if x['id']==full_id)['status']=='offline' and full_id not in ids_for(access))
         st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
@@ -824,6 +832,17 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('runtime revoked mid-negotiation refuses Ready',w.recv()==('close',1008) and 'authorization changed' in w.close_reason)
         with RawFullWs(ra['device_token'],runtime_header) as w:
             check('revoked runtime token cannot reconnect',w.status==401)
+        runtime_confirm_mid,rcv=full_start('synthetic-runtime-revoke-before-confirm')
+        assert req(issuer+'/device/approve',obj={'user_code':runtime_confirm_mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
+        st,rca,_=req(issuer+'/device/poll',obj={'device_code':runtime_confirm_mid['device_code'],'code_verifier':rcv,'requested_access':mode});assert st==200
+        with RawFullWs(rca['device_token'],runtime_header) as w:
+            confirm=runtime_activated(w,runtime_ready(w,runtime_hello(rca['device_id'],rca['access_grant'])))
+            check('owner revokes raw runtime between Activated and ConfirmActive',req(issuer+'/device/revoke',obj={'device_id':rca['device_id']},headers=full_headers)[0]==200)
+            w.send(confirm)
+            check('revoked raw runtime never receives ReadyAck',w.recv()==('close',1008))
+        with sqlite3.connect(named_db) as con:
+            marker=con.execute('SELECT wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(rca['device_id'],)).fetchone()
+        check('revoked pre-confirmation raw device never acquires runtime contract',marker==(1,None))
         # Actual ordinary-account installed native agent -> signed owner pair ->
         # actual TLS WSS dormant verification. This is not a native Executor.
         import select, stat
@@ -959,11 +978,132 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         ordinary_output=native_call(native_bin,['remote','--prefix',str(native_prefix)],False,b'OS-user launch is dormant')
         check('legacy native remote is refused and local receipt remains unchanged',
               native_token.encode() not in ordinary_output and native_local_unchanged() and native_binding()==expected_native_binding)
+        # ONLY this actual installed ordinary-account native kernel completes
+        # the valid runtime transcript. Raw fixtures above never activate.
+        def native_marker():
+            with sqlite3.connect(named_db) as con:
+                return con.execute('SELECT wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(native_id,)).fetchone()
+        def native_online():
+            st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+            return st==200 and any(row['id']==native_id and row['device_name']==native_name and row['status']=='online' for row in rows)
+        def wait_status(predicate,label):
+            deadline=time.monotonic()+10
+            while not predicate():
+                assert time.monotonic()<deadline,label
+                time.sleep(.05)
+            check(label,True)
+        def start_native_runtime():
+            p=subprocess.Popen([str(native_bin),'remote','--run-os-user','--prefix',str(native_prefix)],
+                               env=native_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=0)
+            procs.append(p)
+            observed=b'';deadline=time.monotonic()+20
+            marker=b'Verified native OS-user runtime ready (foreground session).'
+            while marker not in observed:
+                remaining=deadline-time.monotonic()
+                assert remaining>0 and p.poll() is None,'actual native runtime failed before ready'
+                readable,_,_=select.select([p.stdout],[],[],remaining)
+                assert readable,'actual native runtime ready deadline'
+                chunk=os.read(p.stdout.fileno(),4096)
+                assert chunk and len(observed)+len(chunk)<=8192,'native runtime bounded readiness transcript'
+                observed+=chunk
+            check('actual native account initialized kernel and received exact ReadyAck',
+                  observed.count(marker)==1 and native_token.encode() not in observed)
+            wait_status(native_online,'relay publishes actual native runtime online only after final handshake')
+            check('native runtime contract CAS binds exact existing grant, no receipt or token mutation',
+                  native_marker()==(0,'os_user_native_v1') and native_binding()==(*expected_native_binding[:-1],0)
+                  and native_local_unchanged() and native_id in ids_for(dyn2) and native_id not in ids_for(access))
+            return p,observed
+        def stop_native_runtime(p,observed):
+            tail,_=p.communicate(timeout=15)
+            check('actual native runtime stops cooperatively without exposing credential',
+                  p.returncode==0 and native_token.encode() not in observed+tail and len(observed)+len(tail)<=8192)
+        runtime_proc,runtime_output=start_native_runtime()
+        with RawFullWs(native_token,()) as w:
+            check('activated exact bound token cannot downgrade to legacy wire',w.status==403)
+        with RawFullWs(native_token,runtime_header) as w:
+            check('actual active native session cannot be displaced by duplicate runtime handshake',w.status==409)
+        def native_tool(name,args=None,success=True,token=None):
+            request_args={'deviceId':native_id,**(args or {})}
+            t=token or dyn2
+            st,b,_=completed(client_tool(t,name,request_args),lambda cid:client_tool(t,'get_tool_result',{'call_id':cid}))
+            result=b.get('result',{})
+            check('actual full runtime '+name+' '+('accepted' if success else 'refused'),
+                  st==200 and isinstance(result,dict) and (result.get('isError') is not True)==success)
+            assert native_token not in json.dumps(result),'native credential in tool response'
+            return result
+        def result_text(result):
+            return '\n'.join(item.get('text','') for item in result.get('content',[]) if item.get('type')=='text')
+        other_root=pathlib.Path(td)/'native-full-other'
+        other_root.mkdir()
+        outside=other_root/'outside.txt'
+        outside.write_text('ordinary sibling outside the working directory',encoding='utf8')
+        result=native_tool('read_file',{'path':str(outside)})
+        check('actual selected client reads ordinary permitted sibling outside cwd',outside.read_text() in result_text(result))
+        result=native_tool('read_multiple_files',{'paths':['proof.txt',str(outside)]})
+        check('actual mixed batch returns both ordinary account files','native dormant sentinel' in result_text(result) and outside.read_text() in result_text(result))
+        native_tool('get_file_info',{'path':str(outside)})
+        check('actual native list traverses permitted sibling','outside.txt' in result_text(native_tool('list_directory',{'path':str(other_root),'depth':1})))
+        created=other_root/'created.txt'
+        native_tool('write_file',{'path':str(created),'content':'alpha','mode':'rewrite'})
+        check('actual native ordinary write persisted exact bytes',created.read_bytes()==b'alpha')
+        native_tool('edit_block',{'file_path':str(created),'old_string':'alpha','new_string':'beta','expected_replacements':1})
+        check('actual native ordinary edit preserved expected bytes',created.read_bytes()==b'beta')
+        child_dir=other_root/'new'/'deep'
+        native_tool('create_directory',{'path':str(child_dir)})
+        check('actual native ordinary mkdir created directory',child_dir.is_dir())
+        moved=child_dir/'moved.txt'
+        native_tool('move_file',{'source':str(created),'destination':str(moved)})
+        check('actual native ordinary move preserved bytes',not created.exists() and moved.read_bytes()==b'beta')
+        native_tool('read_file',{'path':str(native_pair)},False)
+        native_tool('read_file',{'path':str(outside)},False,token=access)
+        native_tool('read_file',{'path':'https://foreign.invalid/no-fetch','isUrl':True},False)
+        native_tool('get_config',{},False)
+        native_tool('list_processes',{},False)
+        native_tool('shutdown',{},False)
+        started=native_tool('start_process',{'command':"printf 'native-runtime-terminal-marker'","timeout_ms":1000})
+        pid=started.get('structuredContent',{}).get('pid')
+        assert isinstance(pid,int) and pid>0,'actual native terminal PID missing'
+        output=native_tool('read_process_output',{'pid':pid,'timeout_ms':1000})
+        check('actual native terminal emitted exact marker','native-runtime-terminal-marker' in result_text(started)+result_text(output))
+        native_tool('start_process',{'command':'sudo --version','timeout_ms':1000},False)
+        interactive=native_tool('start_process',{'command':'cat','timeout_ms':50})
+        cat_pid=interactive['structuredContent']['pid']
+        text=native_tool('interact_with_process',{'pid':cat_pid,'input':'native-runtime-interact','timeout_ms':1000,'wait_for_prompt':False})
+        follow=native_tool('read_process_output',{'pid':cat_pid,'timeout_ms':1000})
+        check('actual owned terminal interaction returned marker','native-runtime-interact' in result_text(text)+result_text(follow))
+        sessions=native_tool('list_sessions')
+        check('actual runtime list_sessions includes owned running cat',any(x['pid']==cat_pid for x in sessions['structuredContent']['sessions']))
+        native_tool('force_terminate',{'pid':cat_pid})
+        owned=native_tool('start_process',{'command':'sleep 60','timeout_ms':50})
+        native_tool('kill_process',{'pid':owned['structuredContent']['pid']})
+        native_tool('kill_process',{'pid':2147483646},False)
+        cleanup=native_tool('start_process',{'command':'sleep 60','timeout_ms':50})
+        cleanup_pid=cleanup['structuredContent']['pid']
+        # Read only the exact returned owned child's synthetic process ID,
+        # never signal or inspect unrelated processes.
+        def process_identity(pid):
+            try:return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].strip().split()[19]
+            except FileNotFoundError:return None
+        cleanup_identity=process_identity(cleanup_pid)
+        assert cleanup_identity is not None,'owned cleanup session missing'
+        st,b,_=req(issuer+'/device/disconnect',obj={'device_id':native_id},headers=full_headers)
+        check('signed owner requests explicit runtime disconnect, not a legacy shutdown job',st==200 and b.get('isError') is not True)
+        stop_native_runtime(runtime_proc,runtime_output)
+        wait_status(native_offline,'actual native runtime offline after explicit owner disconnect')
+        wait_status(lambda:process_identity(cleanup_pid)!=cleanup_identity,'actual owned runtime child cleaned up on disconnect')
+        native_tool('read_file',{'path':str(outside)},False)
+        check('disconnect preserves exact local receipt and durable runtime contract',native_local_unchanged() and native_marker()==(0,'os_user_native_v1'))
+        runtime_proc,runtime_output=start_native_runtime()
+        check('actual native reconnect uses same consent and real current grant with fresh session',outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
+        with sqlite3.connect(named_db) as con:
+            confirms=con.execute("SELECT count(*) FROM audit WHERE json_extract(event_json,'$.device')=? AND json_extract(event_json,'$.event')='full_runtime_handshake' AND json_extract(event_json,'$.outcome')='native_contract_confirmed'",(native_id,)).fetchone()[0]
+        check('only two actual native sessions acquired runtime contract',confirms==2)
         st,_,_=req(issuer+'/device/revoke',obj={'device_id':native_id},headers=full_headers)
-        check('signed owner can revoke actual installed dormant device',st==200)
-        denied_output=native_call(native_bin,['remote','--verify-os-user','--prefix',str(native_prefix)],False)
-        check('actual revoked native device cannot renegotiate and cannot modify local receipt',
-              b'Dormant grant verified.' not in denied_output and native_token.encode() not in denied_output
+        check('signed owner can revoke actual installed active runtime',st==200)
+        stop_native_runtime(runtime_proc,runtime_output)
+        denied_output=native_call(native_bin,['remote','--run-os-user','--prefix',str(native_prefix)],False)
+        check('actual revoked native device cannot activate and cannot modify local receipt',
+              b'Verified native OS-user runtime ready' not in denied_output and native_token.encode() not in denied_output
               and native_id not in ids_for(dyn2) and native_local_unchanged())
         # A different dormant device is revoked after challenge, before confirm.
         mid,mid_v=full_start('synthetic-full-revoke-mid-handshake')
@@ -1018,7 +1158,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('pending full selection and WSS refusal survive real relay restart',full_ws()==403 and full_id in ids_for(dyn2) and full_id not in ids_for(access))
         with RawFullWs(full_token,runtime_header) as w:
             ready=runtime_ready(w,runtime_hello(full_id,grant))
-            runtime_pending(w,ready,'runtime readiness remains pending after actual persisted relay restart')
+            runtime_pending(w,ready,'raw runtime remains pending after actual persisted relay restart')
         with RawFullWs(full_token) as w:
             restart_confirm=challenge_for(w,hello_for(full_id,grant))
             verified(w,restart_confirm,'durable exact grant can verify fresh dormant handshake after restart')

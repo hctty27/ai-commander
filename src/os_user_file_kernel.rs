@@ -3,6 +3,10 @@
 use super::*;
 use crate::os_user_path::{OsUserPathContext, OsUserPathIntent, ResolvedOsUserPath};
 
+#[path = "os_user_kernel.rs"]
+mod checked_kernel;
+pub(crate) use checked_kernel::OsUserKernel;
+
 impl Executor {
     // Private, only called by a checked local kernel/proof. This is not
     // a legacy root grant: the view contains exactly one resolved binding.
