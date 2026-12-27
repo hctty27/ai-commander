@@ -39,13 +39,15 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/release
-            target/x86_64-unknown-linux-musl/release
-          key: aic-benchmark-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+            agent/target/x86_64-unknown-linux-musl/release
+            cloud/target/x86_64-unknown-linux-musl/release
+          key: aic-benchmark-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('agent/Cargo.lock','agent/Cargo.toml','cloud/Cargo.lock','cloud/Cargo.toml','agent/protocol/Cargo.toml') }}
           restore-keys: |
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
       - name: Compile production-profile Rust binaries and the synthetic driver
-        run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example performance_driver
+        run: |
+          cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent --example performance_driver
+          cargo +1.91.1 build --manifest-path cloud/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin server
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       - name: Build the pre-optimization driver for a same-run comparison
@@ -54,17 +56,14 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           set -euo pipefail
-          bins="$PWD/target/x86_64-unknown-linux-musl/release"
-          mkdir -p "$RUNNER_TEMP/aic-after/examples" "$RUNNER_TEMP/aic-before/examples"
-          cp "$bins/agent" "$bins/server" "$RUNNER_TEMP/aic-after/"
-          cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-after/examples/"
+          mkdir -p "$RUNNER_TEMP/aic-before/examples"
           git worktree add --detach "$RUNNER_TEMP/aic-unoptimized" 09016247aef42b50905ec8141ad411f386dd8279
           (
-            export CARGO_TARGET_DIR="$PWD/target"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/aic-before-target"
             cd "$RUNNER_TEMP/aic-unoptimized"
             cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_driver
           )
-          cp "$bins/examples/performance_driver" "$RUNNER_TEMP/aic-before/examples/"
+          cp "$RUNNER_TEMP/aic-before-target/x86_64-unknown-linux-musl/release/examples/performance_driver" "$RUNNER_TEMP/aic-before/examples/"
       - name: Compile the unmodified original sources
         working-directory: frozen-upstream
         env:
@@ -75,17 +74,20 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
           rg --version
+      - name: Stage exact independent binaries and frozen original for legacy-shaped fixtures
+        run: |
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-bench" --profile release --triple x86_64-unknown-linux-musl --bin agent --bin server --bin examples/performance_driver --frozen-upstream
       - name: Benchmark direct and local transport paths separately
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/aic-perf"
           failed=0
-          bins="$PWD/target/x86_64-unknown-linux-musl/release"
+          mixed="$RUNNER_TEMP/aic-mixed-bench"
+          bins="$mixed/target/x86_64-unknown-linux-musl/release"
           compare=""
           groups="direct transport"
           if [[ "$GITHUB_REF_NAME" == perf/device-runtime-* ]]; then
-            bins="$RUNNER_TEMP/aic-after"
             compare="$RUNNER_TEMP/aic-before"
             groups="direct transport profile"
           fi
@@ -100,7 +102,7 @@ jobs:
               --upstream "$4/frozen-upstream" \
               --bin-dir "$7" \
               --output "$5/$6" --group "$6" ${8:+--compare-bin-dir "$8"}
-          ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-perf" "$group" "$bins" "$compare" || failed=1
+          ' _ "$(id -un)" "$PATH" "$python" "$mixed" "$RUNNER_TEMP/aic-perf" "$group" "$bins" "$compare" || failed=1
           if [[ -f "$RUNNER_TEMP/aic-perf/$group/summary.md" ]]; then
             cat "$RUNNER_TEMP/aic-perf/$group/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi

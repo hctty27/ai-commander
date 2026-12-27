@@ -2,9 +2,9 @@ name: AI Commander release notice proof
 on:
   push:
     branches: [main]
-    paths: ['src/bin/agent.rs', 'src/relay.rs', 'src/wire.rs', 'src/wire_full_runtime.rs', 'src/full_runtime_client.rs', 'src/agent_state*.rs', 'Cargo.toml', 'Cargo.lock', 'web/**', 'frontend/**', 'tests/device_release_notice.py', 'tests/device_metadata_parity.py', 'tests/dashboard_release_notice.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/release-notice-proof.yml']
+    paths: ['agent/src/bin/agent.rs', 'cloud/src/relay.rs', 'agent/protocol/**', 'agent/src/full_runtime_client.rs', 'agent/src/agent_state*.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'cloud/Cargo.toml', 'cloud/Cargo.lock', 'cloud/web/**', 'cloud/frontend/**', 'cloud/tests/device_release_notice.py', 'agent/tests/device_metadata_parity.py', 'cloud/tests/dashboard_release_notice.py', 'cloud/tests/dashboard_i18n.py', 'cloud/tests/dashboard_mobile.py', 'cloud/tests/requirements-sdk.txt', 'agent/tests/stage_mixed_workspace.py', '.github/workflows/release-notice-proof.yml']
   pull_request:
-    paths: ['src/bin/agent.rs', 'src/relay.rs', 'src/wire.rs', 'src/wire_full_runtime.rs', 'src/full_runtime_client.rs', 'src/agent_state*.rs', 'Cargo.toml', 'Cargo.lock', 'web/**', 'frontend/**', 'tests/device_release_notice.py', 'tests/device_metadata_parity.py', 'tests/dashboard_release_notice.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/release-notice-proof.yml']
+    paths: ['agent/src/bin/agent.rs', 'cloud/src/relay.rs', 'agent/protocol/**', 'agent/src/full_runtime_client.rs', 'agent/src/agent_state*.rs', 'agent/Cargo.toml', 'agent/Cargo.lock', 'cloud/Cargo.toml', 'cloud/Cargo.lock', 'cloud/web/**', 'cloud/frontend/**', 'cloud/tests/device_release_notice.py', 'agent/tests/device_metadata_parity.py', 'cloud/tests/dashboard_release_notice.py', 'cloud/tests/dashboard_i18n.py', 'cloud/tests/dashboard_mobile.py', 'cloud/tests/requirements-sdk.txt', 'agent/tests/stage_mixed_workspace.py', '.github/workflows/release-notice-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,11 +45,11 @@ jobs:
           python3 - "$RUNNER_TEMP/release-notice-paths" "$GITHUB_OUTPUT" <<'PY'
           import pathlib, sys
           names = [p for p in pathlib.Path(sys.argv[1]).read_bytes().split(b'\x00') if p]
-          ui = (b'web/', b'frontend/', b'tests/dashboard_')
-          native_exact = {b'src/bin/agent.rs', b'src/full_runtime_client.rs',
-                          b'tests/device_release_notice.py', b'tests/device_metadata_parity.py'}
+          ui = (b'cloud/web/', b'cloud/frontend/', b'cloud/tests/dashboard_')
+          native_exact = {b'agent/src/bin/agent.rs', b'agent/src/full_runtime_client.rs',
+                          b'cloud/tests/device_release_notice.py', b'agent/tests/device_metadata_parity.py'}
           def native_only(name):
-              return name in native_exact or (name.startswith(b'src/agent_state') and name.endswith(b'.rs'))
+              return name in native_exact or (name.startswith(b'agent/src/agent_state') and name.endswith(b'.rs'))
           # Relay/wire/Cargo/workflow/shared requirements affect both.
           # A pure UI change does not alter the actual tagged agent build;
           # a pure native agent change does not alter mocked browser UI.
@@ -76,32 +76,36 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-notice-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+            agent/target/debug
+            cloud/target/debug
+          key: aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock','agent/Cargo.toml','agent/protocol/Cargo.toml','cloud/Cargo.lock','cloud/Cargo.toml') }}
           restore-keys: |
-            aic-notice-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - name: Record formatting independently of tests
         id: formatting
         shell: bash
         run: |
-          if cargo +1.91.1 fmt --check; then
+          if cargo +1.91.1 fmt --manifest-path agent/Cargo.toml --all -- --check && cargo +1.91.1 fmt --manifest-path cloud/Cargo.toml --all -- --check; then
             echo "passed=true" >> "$GITHUB_OUTPUT"
           else
             echo "passed=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Real authenticated WebSocket and REST metadata boundary
         run: |
-          cargo +1.91.1 test --locked --lib release_version_tests -- --nocapture
-          cargo +1.91.1 test --locked --lib device_release_notice_tests -- --nocapture
+          cargo +1.91.1 test --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --lib release_version_tests -- --nocapture
+          cargo +1.91.1 test --manifest-path cloud/Cargo.toml --locked --lib device_release_notice_tests -- --nocapture
       - name: Existing untagged client and MCP compatibility
         run: |
-          env -u AIC_RELEASE_VERSION cargo +1.91.1 build --locked --bin agent --bin server
-          python3 -u tests/device_metadata_parity.py
+          env -u AIC_RELEASE_VERSION cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
+          cargo +1.91.1 build --manifest-path cloud/Cargo.toml --locked --bin server
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-untagged" --bin agent --bin server
+          python3 -u "$RUNNER_TEMP/aic-mixed-untagged/tests/device_metadata_parity.py"
       - name: Actual explicit build stamp through real client pairing and connection
         run: |
-          AIC_RELEASE_VERSION=v0.1.0-preview.0 cargo +1.91.1 build --locked --bin agent
-          python3 -u tests/device_release_notice.py
+          AIC_RELEASE_VERSION=v0.1.0-preview.0 cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-stamped" --bin agent --bin server
+          python3 -u "$RUNNER_TEMP/aic-mixed-stamped/tests/device_release_notice.py"
       - name: Enforce recorded rustfmt
         if: always()
         run: test "${{ steps.formatting.outputs.passed }}" = true
@@ -119,13 +123,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m pip install -r cloud/tests/requirements-sdk.txt
       - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
       - name: Actual rendered dashboard version notices in both locales and 320/390/desktop
-        run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
+        run: python3 -u cloud/tests/dashboard_release_notice.py ${{ matrix.engine }}
       - name: Existing desktop Chromium locale/session/copy regression
         if: matrix.engine == 'chromium'
-        run: python3 -u tests/dashboard_i18n.py
+        run: python3 -u cloud/tests/dashboard_i18n.py
       - name: Existing mobile matrix and interaction regressions
         if: always()
-        run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
+        run: python3 -u cloud/tests/dashboard_mobile.py ${{ matrix.engine }}

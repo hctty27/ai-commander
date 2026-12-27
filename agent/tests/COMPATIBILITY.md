@@ -25,9 +25,26 @@ cd /tmp/aic-compat-d37f364
 # original test prerequisites; use a disposable local fixture environment.
 ```
 
-For a mixed *current* regression, build Cloud independently and stage only
-the matching compiled Cloud test server into an isolated Agent test target
-when an existing test expects both binaries in one target/debug directory.
+For a mixed *current* regression, build Agent and Cloud independently and
+stage exact compiled binaries into a disposable legacy-shaped test directory:
+
+```sh
+cargo build --manifest-path agent/Cargo.toml --locked --bin agent
+cargo build --manifest-path cloud/Cargo.toml --locked --bin server --bin auth_server
+stage="$(mktemp -d)"
+rmdir "$stage"
+python3 agent/tests/stage_mixed_workspace.py --output "$stage" --bin agent --bin server --bin auth_server
+python3 "$stage/tests/device_metadata_parity.py"
+AIC_TENANT_RELAY_MATRIX=1 python3 "$stage/tests/tenant_account_http.py"
+```
+
+The adapter records the exact source commit, binary workspace, SHA256 and
+length, copies only tracked fixture inputs, rejects divergent duplicate
+fixtures, and never creates a combined Cargo workspace. For static-musl
+workflows pass `--profile release --triple x86_64-unknown-linux-musl`; optional
+examples are selected with `--bin examples/performance_driver` or
+`--bin examples/legacy_smoke`. The frozen original checkout is accepted only
+at the known exact reference commit via `--frozen-upstream`.
 Do not make the Cloud depend on Agent runtime or use real device/account data.
 The old root-level copied fixtures are retained until the canonical
 cross-workspace CI adapter is independently proven; this file does not claim

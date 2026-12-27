@@ -22,7 +22,7 @@ jobs:
           mkdir -p boot-evidence
           git rev-parse HEAD > boot-evidence/commit.txt
           git rev-parse HEAD^{tree} > boot-evidence/tree.txt
-          for path in tests/systemd_boot_guest.py tests/systemd_boot_vm.sh scripts/install-linux.sh src/bin/agent.rs src/bin/agent/install.rs; do
+          for path in agent/tests/systemd_boot_guest.py agent/tests/systemd_boot_vm.sh agent/scripts/install-linux.sh agent/src/bin/agent.rs agent/src/bin/agent/install.rs cloud/src/bin/server.rs; do
             printf '%s %s\n' "$(git rev-parse "HEAD:$path")" "$path"
           done > boot-evidence/source-blobs.txt
       - run: rustup toolchain install 1.91.1 --profile minimal
@@ -34,9 +34,11 @@ jobs:
       - name: Build exact static pair from locked source
         run: |
           set -euo pipefail
-          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+          cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent
+          cargo +1.91.1 build --manifest-path cloud/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin server --example legacy_smoke
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-systemd" --profile release --triple x86_64-unknown-linux-musl --bin agent --bin server --bin examples/legacy_smoke
           for f in agent server; do
-            path="target/x86_64-unknown-linux-musl/release/$f"
+            path="$RUNNER_TEMP/aic-mixed-systemd/target/x86_64-unknown-linux-musl/release/$f"
             file "$path"
             readelf -l "$path" > "boot-evidence/$f-readelf.txt"
             ! grep -q INTERP "boot-evidence/$f-readelf.txt"
@@ -45,9 +47,10 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       - name: Full guest boot, two reboots, actual service and authenticated MCP
         run: |
-          bash -n tests/systemd_boot_vm.sh
-          python3 -c 'import ast; ast.parse(open("tests/systemd_boot_guest.py").read())'
-          bash tests/systemd_boot_vm.sh target/x86_64-unknown-linux-musl/release boot-evidence
+          mixed="$RUNNER_TEMP/aic-mixed-systemd"
+          bash -n "$mixed/tests/systemd_boot_vm.sh"
+          python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$mixed/tests/systemd_boot_guest.py"
+          bash "$mixed/tests/systemd_boot_vm.sh" "$mixed/target/x86_64-unknown-linux-musl/release" "$PWD/boot-evidence"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
