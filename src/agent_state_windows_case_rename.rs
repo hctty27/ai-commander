@@ -4,6 +4,7 @@ use super::*;
 use cap_std::fs::Dir;
 
 const FILE_CASE_SENSITIVE_INFO_CLASS: u32 = 23;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const ORDINARY_ATTRIBUTES: u32 = 0x20 | 0x80;
 
 fn root_identity(cap: &Dir) -> Result<FileIdInfo> {
@@ -186,10 +187,13 @@ impl WindowsCaseRename {
             "case rename source volume mismatch",
         )?;
         exact_leaf(parent, from, to)?;
+        // READ_CONTROL alone cannot query BY_HANDLE_FILE_INFORMATION.
+        // Request only native attribute-read authority in addition to the
+        // existing security-descriptor read, not data/write/delete access.
         let alias = relative_raw(
             parent,
             OsStr::new(to),
-            READ_CONTROL,
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
             SHARE_READ | SHARE_WRITE | SHARE_DELETE,
             false,
             None,
