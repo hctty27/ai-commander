@@ -2627,6 +2627,261 @@ mod gui {
             }
         }
         #[test]
+        #[ignore = "requires disposable ordinary-account native pairing fixture"]
+        fn actual_controller_native_pairing_lifecycle() {
+            // This is actual GUI-controller code and actual verified installed
+            // agent.exe. The hosted runner has no Explorer notification shell;
+            // only that shell registration is outside this proof.
+            let prefix_path = PathBuf::from(std::env::var_os("AIC_TRAY_PAIR_CTRL_PREFIX").unwrap());
+            let mock = PathBuf::from(std::env::var_os("AIC_TRAY_PAIR_CTRL_MOCK").unwrap());
+            assert_eq!(
+                std::env::var("AIC_TRAY_PAIR_CTRL_FIXTURE").as_deref(),
+                Ok("disposable-ci")
+            );
+            let lab = prefix_path.parent().and_then(Path::parent).unwrap();
+            let leaf = lab.file_name().unwrap().to_str().unwrap();
+            let nonce = leaf.strip_prefix("aic-tray-repair-").unwrap();
+            assert_eq!(nonce.len(), 32);
+            assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(prefix_path, lab.join("WorkingDirectory").join("good"));
+            assert_eq!(mock, lab.join("mock"));
+            require_unprivileged("ordinary fixture required").unwrap();
+            let mut prefix = WindowsInstallPrefix::open_existing(&prefix_path).unwrap();
+            let launch: Launch =
+                serde_json::from_slice(prefix.launch_record().unwrap().bytes()).unwrap();
+            let origin = reqwest::Url::parse(&launch.relay)
+                .unwrap()
+                .origin()
+                .ascii_serialization();
+            assert!(origin.starts_with("http://127.0.0.1:"));
+            launch
+                .os_user_grant
+                .validate_launch(
+                    launch.version,
+                    &current_os_user_subject().unwrap(),
+                    &launch.root,
+                    &origin,
+                    LegacyScope {
+                        allow_write: launch.allow_write,
+                        commands: launch.commands.len(),
+                        review_commands: launch.review_commands.len(),
+                        additional_roots: launch.additional_roots.len(),
+                    },
+                )
+                .unwrap();
+            prefix
+                .bind_dormant_anchor(&launch.root, &origin, &launch.os_user_grant)
+                .unwrap();
+            let prefix = Rc::new(prefix);
+            let paired = prefix.dormant_pair_record().unwrap();
+            let before = paired.bytes().to_vec();
+            let before_time = std::fs::metadata(prefix_path.join("os-user-pair.json"))
+                .unwrap()
+                .modified()
+                .unwrap();
+            drop(paired);
+            let first: serde_json::Value = serde_json::from_slice(&before).unwrap();
+            let first_id = first["device_id"].as_str().unwrap().to_owned();
+            let ready: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(mock.join("ready.json")).unwrap()).unwrap();
+            assert_eq!(first_id, ready["first_id"].as_str().unwrap());
+            let InstanceState::Primary(guard) = one_instance(&prefix).unwrap() else {
+                panic!("fresh GUI fixture instance");
+            };
+            let controller = Controller::launch(&prefix, launch.clone(), guard, true, 0).unwrap();
+            CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller));
+            unsafe extern "system" fn dummy(
+                hwnd: HWND,
+                msg: u32,
+                wp: WPARAM,
+                lp: LPARAM,
+            ) -> LRESULT {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+            let instance = unsafe { GetModuleHandleW(null()) };
+            let name = wide("AICommanderPairControllerTestOwner");
+            let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
+            wc.hInstance = instance;
+            wc.lpfnWndProc = Some(dummy);
+            wc.lpszClassName = name.as_ptr();
+            assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+            let owner = unsafe {
+                CreateWindowExW(
+                    0,
+                    name.as_ptr(),
+                    wide("Synthetic pairing controller").as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                )
+            };
+            assert!(!owner.is_null());
+            let drive = |label: &str, predicate: &dyn Fn(&Controller) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let (status, view, finished) = CONTROLLER.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        let c = slot.as_mut().unwrap();
+                        c.tick();
+                        let status = c.status.load(Ordering::Acquire);
+                        c.shown = status;
+                        (status, c.view(), predicate(c))
+                    });
+                    update_panel(status);
+                    update_pair_panel(&view);
+                    if finished {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "controller fixture deadline: {label}"
+                    );
+                    thread::sleep(Duration::from_millis(30));
+                }
+                println!("PASS {label}");
+            };
+            let stats = || -> serde_json::Value {
+                for _ in 0..50 {
+                    if let Ok(raw) = std::fs::read(mock.join("stats.json")) {
+                        if let Ok(value) = serde_json::from_slice(&raw) {
+                            return value;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                panic!("synthetic statistics unavailable");
+            };
+            let click_action = || {
+                let panel = panel_hwnd().unwrap();
+                unsafe {
+                    SendMessageW(panel, WM_COMMAND, PAIR_ACTION as WPARAM, 0);
+                }
+            };
+            let check_preserved = || {
+                assert_eq!(
+                    prefix.dormant_pair_record().unwrap().bytes(),
+                    before.as_slice()
+                );
+                assert_eq!(
+                    std::fs::metadata(prefix_path.join("os-user-pair.json"))
+                        .unwrap()
+                        .modified()
+                        .unwrap(),
+                    before_time
+                );
+            };
+            drive("actual tray starts exact paired native runtime", &|c| {
+                c.pair == PairState::Paired
+                    && c.status.load(Ordering::Acquire) == READY
+                    && mock.join("old-active.marker").is_file()
+            });
+            std::fs::write(mock.join("status-fault"), "403").unwrap();
+            ask_pair(owner, PairAction::Status);
+            drive(
+                "ambiguous status never exposes re-pair or mutates active pairing",
+                &|c| {
+                    c.control.is_none()
+                        && c.pair == PairState::Unknown
+                        && !c.can_pair_action(PairAction::Repair)
+                },
+            );
+            check_preserved();
+            std::fs::remove_file(mock.join("status-fault")).unwrap();
+            ask_pair(owner, PairAction::Status);
+            drive(
+                "authenticated typed status restores paired menu only",
+                &|c| c.control.is_none() && c.pair == PairState::Paired,
+            );
+            std::fs::write(
+                mock.join(format!("owner-revoke-{first_id}")),
+                "synthetic owner revoke",
+            )
+            .unwrap();
+            drive(
+                "owner revoked native runtime stopped and exact status proves revoked",
+                &|c| c.idle() && c.pair == PairState::Revoked,
+            );
+            ask_pair(owner, PairAction::Repair);
+            assert_eq!(
+                CONTROLLER.with(|slot| slot.borrow().as_ref().unwrap().view()),
+                PairView::Confirm(PairAction::Repair)
+            );
+            unsafe {
+                SendMessageW(panel_hwnd().unwrap(), WM_COMMAND, IDCANCEL as WPARAM, 0);
+            }
+            assert!(CONTROLLER.with(|slot| slot.borrow().as_ref().unwrap().confirm.is_none()));
+            assert_eq!(stats()["start"], 1);
+            check_preserved();
+            println!("PASS close confirmation does not dispatch pairing or change receipt");
+            ask_pair(owner, PairAction::Repair);
+            click_action();
+            drive(
+                "actual repair code appears in same native modeless panel",
+                &|c| matches!(c.view(), PairView::Code(_)),
+            );
+            click_action();
+            drive(
+                "actual GUI STOP cancels repair and revalidates revoked status",
+                &|c| c.idle() && c.pair == PairState::Revoked,
+            );
+            check_preserved();
+            assert_eq!(stats()["start"], 2);
+            ask_pair(owner, PairAction::Repair);
+            click_action();
+            drive(
+                "new actual paired native runtime resumes only after confirmed repair",
+                &|c| {
+                    c.control.is_none()
+                        && c.pair == PairState::Paired
+                        && c.status.load(Ordering::Acquire) == READY
+                        && mock.join("new-active.marker").is_file()
+                },
+            );
+            let after: serde_json::Value =
+                serde_json::from_slice(prefix.dormant_pair_record().unwrap().bytes()).unwrap();
+            assert_eq!(after["device_id"], ready["replacement_id"]);
+            assert_eq!(after["local_receipt"], first["local_receipt"]);
+            ask_pair(owner, PairAction::Logout);
+            click_action();
+            drive(
+                "actual GUI unpair gracefully stops owned runtime then confirms native logout",
+                &|c| c.idle() && c.pair == PairState::Unpaired,
+            );
+            prefix.ensure_fresh_dormant_pair().unwrap();
+            assert_eq!(stats()["self_revoke"], 1);
+            assert_eq!(stats()["start"], 3);
+            assert_eq!(stats()["unexpected"], 0);
+            close_panel();
+            CONTROLLER.with(|slot| *slot.borrow_mut() = None);
+            let InstanceState::Primary(guard) = one_instance(&prefix).unwrap() else {
+                panic!("fresh unpaired tray instance");
+            };
+            CONTROLLER.with(|slot| {
+                *slot.borrow_mut() =
+                    Some(Controller::launch(&prefix, launch, guard, false, 0).unwrap())
+            });
+            drive(
+                "unpaired tray reopen starts only read-only status and no native runtime",
+                &|c| {
+                    c.idle()
+                        && c.pair == PairState::Unpaired
+                        && c.can_pair_action(PairAction::Repair)
+                },
+            );
+            assert_eq!(stats()["scenarios"].as_array().unwrap().len(), 2);
+            CONTROLLER.with(|slot| *slot.borrow_mut() = None);
+            unsafe {
+                DestroyWindow(owner);
+            }
+        }
+
+        #[test]
         fn native_status_markers_are_exact() {
             let s = AtomicU8::new(CONNECTING);
             update_from_line(b"untrusted unrelated ready", &s);

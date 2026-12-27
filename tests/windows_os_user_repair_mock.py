@@ -11,6 +11,8 @@ SIBLING = LAB.parent / "Sibling"
 PREFIX = ROOT / "good"
 MODE = "full_current_account_v1"
 SCENARIOS = ["old", "new"]
+TRAY_CONTROLLER = len(sys.argv)==3 and sys.argv[2]=="--tray-controller"
+assert len(sys.argv)==2 or TRAY_CONTROLLER
 def secret(label): return base64.urlsafe_b64encode(hashlib.sha256(label.encode()).digest()).decode().rstrip("=")
 def uid(label): return str(uuid.uuid5(uuid.NAMESPACE_URL,"synthetic-win-runtime:"+label))
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
@@ -163,16 +165,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             result,_=job("read_file",{"path":"sentinel.txt"})
             assert "UPGRADE-SENTINEL" in "\n".join(x.get("text","") for x in result.get("content",[]))
             (LAB/(name+"-active.marker")).write_text("authenticated native read succeeded")
-            until=time.monotonic()+20
-            while not (LAB/(name+"-stop.ok")).is_file():
-                if time.monotonic()>=until:raise AssertionError("standard worker did not release runtime")
-                time.sleep(.05)
-            # Explicit owner-style disconnect (not revocation); same exact
-            # grant remains usable when upgraded executable reconnects.
-            send(struct.pack("!H",4002)+b"synthetic owner disconnect",8)
-            assert recv() is None
-            phase["owner_disconnect"]=True;save()
-            check(True,"actual native "+name+" authenticated runtime disconnected")
+            if TRAY_CONTROLLER:
+                if name=="old":
+                    until=time.monotonic()+20
+                    while not (LAB/("owner-revoke-"+DEVICE)).is_file():
+                        if time.monotonic()>=until:raise AssertionError("controller did not request synthetic owner revoke")
+                        time.sleep(.05)
+                    device["revoked"]=True
+                    send(struct.pack("!H",4001)+b"synthetic owner revoke",8)
+                    assert recv() is None
+                    phase["owner_revoke"]=True
+                else:
+                    # The actual tray controller sends STOP through its own
+                    # private agent stdin pipe before requesting self-revoke.
+                    assert recv() is None
+                    phase["local_stop"]=True
+                save()
+                check(True,"actual tray-owned "+name+" authenticated runtime closed")
+            else:
+                until=time.monotonic()+20
+                while not (LAB/(name+"-stop.ok")).is_file():
+                    if time.monotonic()>=until:raise AssertionError("standard worker did not release runtime")
+                    time.sleep(.05)
+                # Explicit owner-style disconnect (not revocation); same exact
+                # grant remains usable when upgraded executable reconnects.
+                send(struct.pack("!H",4002)+b"synthetic owner disconnect",8)
+                assert recv() is None
+                phase["owner_disconnect"]=True;save()
+                check(True,"actual native "+name+" authenticated runtime disconnected")
         except Exception as e:
             stats["unexpected"]+=1;save()
             # Never log raw peer data or bearer bytes.

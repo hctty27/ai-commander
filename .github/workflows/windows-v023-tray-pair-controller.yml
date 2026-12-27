@@ -1,0 +1,57 @@
+name: Actual standard-account tray controller native pairing proof
+on:
+  push:
+    branches: [test/windows-v023-tray-pair-controller-once]
+permissions:
+  contents: read
+concurrency:
+  group: windows-v023-tray-pair-controller
+  cancel-in-progress: true
+jobs:
+  tray-controller:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-
+      - name: Exact product and test-only source formatting
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD^) -cne '71fe015a1871cb73ee454db5c059d417c27d05da'){throw 'wrong source'}
+          cargo +1.91.1 fmt --all
+          if($LASTEXITCODE){throw 'format failed'}
+          $files=@(git diff --name-only)
+          if($files.Count -gt 1 -or ($files.Count -eq 1 -and $files[0] -cne 'src/bin/agent_tray.rs')){throw 'unexpected formatting'}
+          git diff -- src/bin/agent_tray.rs
+          git hash-object src/bin/agent_tray.rs
+          python -m py_compile tests/windows_os_user_repair_mock.py
+          if($LASTEXITCODE){throw 'synthetic mock syntax failed'}
+      - name: Build actual native agent and actual compiled GUI fixture
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent
+          if($LASTEXITCODE){throw 'native build failed'}
+          $records=@(cargo +1.91.1 test --locked --release --no-default-features --features device-runtime --bin agent-tray --no-run --message-format=json)
+          if($LASTEXITCODE){throw 'tray controller compile failed'}
+          $exe=@($records|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'agent-tray' -and $_.executable}|ForEach-Object {$_.executable})
+          if($exe.Count -ne 1){throw 'expected one actual tray harness'}
+          & tests/windows_tray_pair_controller_standard_account.ps1 -Agent (Resolve-Path -LiteralPath target/release/agent.exe).Path -Harness $exe[0]
+          git diff --check
