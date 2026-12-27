@@ -1,0 +1,144 @@
+name: Current Linux same-host direct performance
+on:
+  push:
+    branches: ['experiment/current-linux-perf-d05b2a']
+permissions:
+  contents: read
+concurrency:
+  group: current-linux-perf-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  paired-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact runtime and validated direct harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = d05b2a03ccef9a572690c56e6ee6376728774d86
+          test "$(git rev-parse 'HEAD~1^{tree}')" = a051667134050d321d1197d4e27dad6dc3200257
+          actual="$(git diff --name-only HEAD^ HEAD)"
+          expected="$(printf '%s\n' .github/workflows/current-linux-perf.yml examples/performance_current_mutation.rs tests/performance_current_mutation.py tests/performance_current_mutation_upstream.mjs)"
+          printf 'Actual paths:\n%s\nExpected paths:\n%s\n' "$actual" "$expected"
+          test "$actual" = "$expected"
+          test "$(git rev-parse 'HEAD:tests/performance_benchmark.py')" = 5c6f2cf0238f510febf4acad23f89614024e714d
+          test "$(git rev-parse 'HEAD:tests/performance_upstream.mjs')" = 4e082b9dc66844741f2439bf0c063b0dc48bfa12
+          test "$(git rev-parse 'HEAD:examples/performance_driver.rs')" = 4904ca07e16e3f5f1c964d1580b15ab62d6e2571
+          mkdir -p "$RUNNER_TEMP/aic-current-perf"
+          {
+            git rev-parse HEAD HEAD^
+            git rev-parse 'HEAD~1^{tree}'
+            for f in src/tools.rs Cargo.toml Cargo.lock tests/performance_benchmark.py tests/performance_upstream.mjs examples/performance_driver.rs examples/performance_current_mutation.rs tests/performance_current_mutation.py tests/performance_current_mutation_upstream.mjs; do
+              printf '%s %s\n' "$(git rev-parse "HEAD:$f")" "$f"
+            done
+          } | tee "$RUNNER_TEMP/aic-current-perf/provenance.txt"
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+          if ! command -v musl-gcc >/dev/null || ! command -v ip >/dev/null || ! command -v rg >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends musl-tools ripgrep iproute2
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/x86_64-unknown-linux-musl/release
+          key: aic-benchmark-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-benchmark-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
+      - name: Compile exact production-profile direct driver only
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          env -u AIC_RELEASE_VERSION cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_driver
+          sha256sum target/x86_64-unknown-linux-musl/release/examples/performance_driver | tee -a "$RUNNER_TEMP/aic-current-perf/provenance.txt"
+      - name: Compile exact frozen public handlers
+        working-directory: frozen-upstream
+        shell: bash
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          test -f dist/index.js
+          test -f dist/handlers/filesystem-handlers.js
+          test -f dist/handlers/edit-search-handlers.js
+          node --version
+          rg --version
+      - name: Validated direct matched logical read/search/terminal work
+        id: direct
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$(command -v python3)"
+          # Only the previously validated direct group. Never start the
+          # relay, transport comparison or unrelated diagnostic/strace modes.
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
+              "$3" "$4/tests/performance_benchmark.py" \
+              --upstream "$4/frozen-upstream" \
+              --bin-dir "$4/target/x86_64-unknown-linux-musl/release" \
+              --output "$5/direct" --group direct
+          ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-current-perf"
+          cat "$RUNNER_TEMP/aic-current-perf/direct/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Supplemental paired equal mutation and Excel groups
+        if: always() && (steps.direct.outcome == 'success' || steps.direct.outcome == 'failure')
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          env -u AIC_RELEASE_VERSION cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example performance_current_mutation
+          sha256sum target/x86_64-unknown-linux-musl/release/examples/performance_current_mutation | tee -a "$RUNNER_TEMP/aic-current-perf/provenance.txt"
+          failed=0
+          python="$(command -v python3)"
+          for group in mutation excel; do
+            sudo unshare --net -- bash -ceu '
+              ip link set lo up
+              exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
+                "$3" "$4/tests/performance_current_mutation.py" \
+                --upstream "$4/frozen-upstream" \
+                --bin-dir "$4/target/x86_64-unknown-linux-musl/release" \
+                --output "$5/$6" --group "$6"
+            ' _ "$(id -un)" "$PATH" "$python" "$PWD" "$RUNNER_TEMP/aic-current-perf" "$group" || failed=1
+            if [[ -f "$RUNNER_TEMP/aic-current-perf/$group/summary.json" ]]; then
+              printf '\n## Supplemental %s (only matched comparisons)\n\n' "$group" >> "$GITHUB_STEP_SUMMARY"
+              cat "$RUNNER_TEMP/aic-current-perf/$group/summary.json" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-current-linux-direct-performance
+          path: ${{ runner.temp }}/aic-current-perf
+          if-no-files-found: error
