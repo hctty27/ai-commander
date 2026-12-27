@@ -1,0 +1,21 @@
+name: Windows repeat tray installer proof
+on:
+  push:
+    branches: ['experiment/windows-v022-wrapper-*']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build actual native device and tray
+        run: cargo build --locked --no-default-features --features device-runtime --bin agent --bin agent-tray
+      - name: Run actual public prior to synthetic future installer
+        shell: powershell
+        run: .\tests\windows_v022_upgrade_installer.ps1 -Agent .\target\debug\agent.exe -Tray .\target\debug\agent-tray.exe
