@@ -1,0 +1,120 @@
+name: Independent Agent export proof (once)
+on:
+  push:
+    branches: [test/agent-standalone-export-once]
+permissions:
+  contents: read
+jobs:
+  linux-export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build exact isolated Agent-only export
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object agent/src/bin/agent.rs)" = 5786f7d1860039bc85db5f35dc7a00112247f382
+          test "$(git hash-object agent/protocol/src/local_tool_catalog.rs)" = de445767455efc212daed109d39937031bba8cb3
+          test "$(git hash-object agent/protocol/src/inventory.rs)" = b93c4cd50371a1c265b8067520e5f813d28c0b72
+          export_dir="$(mktemp -d)"
+          printf 'AIC_EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
+          git archive --format=tar HEAD:agent | tar -xf - -C "$export_dir"
+          chmod 0755 "$export_dir"
+          cp Cargo.lock "$export_dir/../aic-original-lock-${GITHUB_RUN_ID}.toml"
+          cd "$export_dir"
+          test ! -e ../cloud
+          test ! -e src/relay.rs && test ! -e src/db.rs && test ! -e src/bin/server.rs
+          cargo metadata --format-version 1 > metadata.json
+          python3 - <<'PY'
+          import json, pathlib, os, tomllib
+          old=tomllib.loads((pathlib.Path.cwd().parent/f"aic-original-lock-{os.environ['GITHUB_RUN_ID']}.toml").read_text())
+          new=tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          ids=lambda x:{(p["name"],p["version"],p.get("source"),p.get("checksum")) for p in x["package"] if "source" in p}
+          assert ids(new)<=ids(old), "export attempted dependency version/checksum drift"
+          forbidden={"rusqlite","libsqlite3-sys","axum","axum-server","rmcp","oxide-auth","oxide-auth-axum","openidconnect"}
+          assert not forbidden & {p["name"] for p in new["package"]}, "Cloud dependency present"
+          meta=json.loads(pathlib.Path("metadata.json").read_text())
+          local={p["name"] for p in meta["packages"] if p["source"] is None}
+          assert local=={"ai-commander","ai-commander-protocol"},local
+          print("PASS isolated Agent workspace and pinned dependency provenance",len(new["package"]))
+          PY
+          printf '%s\n' 'AIC_AGENT_LOCK_BEGIN'
+          cat Cargo.lock
+          printf '%s\n' 'AIC_AGENT_LOCK_END'
+          cargo build --locked --bin agent --bin agent-tray
+          cargo test --locked -p ai-commander-protocol --no-default-features --lib
+          cargo test --locked --lib local_mcp_stdio -- --nocapture
+          sha256sum target/debug/agent
+      - name: Actual isolated local ordinary and root stdio from export
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof
+          DOCKER
+          docker build -t aic-export-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$AIC_EXPORT_DIR,target=/proof,readonly" aic-export-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            rm /run/aic-disposable-root-proof
+          '
+      - name: Format isolated workspace
+        shell: bash
+        run: |
+          cd "$AIC_EXPORT_DIR"
+          cargo fmt --all -- --check
+  windows-export:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Native Windows build from independent Agent-only export
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $export = Join-Path $env:RUNNER_TEMP ('aic-export-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory $export | Out-Null
+          $archive = "$export.tar"
+          git archive --format=tar --output=$archive HEAD:agent
+          if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
+          tar -xf $archive -C $export
+          if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
+          Remove-Item $archive
+          $env:AIC_EXPORT_DIR = $export
+          "AIC_EXPORT_DIR=$export" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Set-Location $export
+          if (Test-Path src/relay.rs) { throw 'Cloud source unexpectedly present' }
+          cargo metadata --format-version 1 | Out-File -Encoding utf8 metadata.json
+          if ($LASTEXITCODE -ne 0) { throw 'metadata failed' }
+          $meta = Get-Content metadata.json -Raw | ConvertFrom-Json -Depth 100
+          $local = @($meta.packages | Where-Object { $null -eq $_.source } | ForEach-Object { $_.name } | Sort-Object)
+          if (($local -join ',') -ne 'ai-commander,ai-commander-protocol') { throw 'Unexpected local dependency' }
+          $forbidden = @('rusqlite','libsqlite3-sys','axum','axum-server','rmcp','oxide-auth','oxide-auth-axum','openidconnect')
+          if (@($meta.packages | Where-Object { $_.name -in $forbidden }).Count) { throw 'Cloud dependency present' }
+          cargo build --locked --bin agent --bin agent-tray
+          if ($LASTEXITCODE -ne 0) { throw 'Agent build failed' }
+          cargo test --locked -p ai-commander-protocol --no-default-features --lib
+          if ($LASTEXITCODE -ne 0) { throw 'protocol tests failed' }
+          cargo test --locked --lib local_mcp_stdio -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'stdio unit tests failed' }
+          Get-FileHash -Algorithm SHA256 target/debug/agent.exe,target/debug/agent-tray.exe
+          Write-Host 'PASS independent Windows native build and protocol/stdio tests'
+      - name: Actual native Windows standard-account stdio from export
+        shell: pwsh
+        run: |
+          Set-Location $env:AIC_EXPORT_DIR
+          powershell -NoProfile -File tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Actual standard-account stdio failed' }
