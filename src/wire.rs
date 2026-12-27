@@ -272,6 +272,22 @@ impl FullGrantFrame {
 mod full_runtime;
 pub use full_runtime::*;
 
+// Authenticated device-owned status is advisory and never mutates state.
+// The fresh request ID binds the response to this particular request.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceStatusRequest {
+    pub device_id: Uuid,
+    pub request_id: Uuid,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceStatusReceipt {
+    pub device_id: Uuid,
+    pub request_id: Uuid,
+    pub revoked: bool,
+}
+
 // Device self-revocation is separate from owner administration and MCP.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
