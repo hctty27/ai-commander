@@ -5,7 +5,7 @@
 //! not a trusted grant or a native kernel readiness proof. Production callers
 //! must separately establish the authenticated relay/client and actual local
 //! account/kernel before the future runtime protocol can become routable.
-use super::{AccessGrant, canonical_device_secret};
+use super::{AccessGrant, AccessMode, canonical_device_secret};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -45,6 +45,23 @@ const MAX_RECENT_JOB_IDS: usize = 8192;
 pub enum FullRuntimeContract {
     #[serde(rename = "os_user_native_v1")]
     OsUserNativeV1,
+    #[serde(rename = "linux_root_native_v1")]
+    LinuxRootNativeV1,
+}
+impl FullRuntimeContract {
+    pub fn for_access_mode(mode: AccessMode) -> Self {
+        match mode {
+            AccessMode::FullCurrentAccountV1 => Self::OsUserNativeV1,
+            AccessMode::FullLinuxRootV1 => Self::LinuxRootNativeV1,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OsUserNativeV1 => "os_user_native_v1",
+            Self::LinuxRootNativeV1 => "linux_root_native_v1",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -289,6 +306,7 @@ impl FullRuntimeFrame {
     pub fn valid(&self) -> bool {
         let f = self.fields();
         !f.device_id.is_nil()
+            && f.execution_contract == FullRuntimeContract::for_access_mode(f.access_grant.mode())
             && canonical_device_secret(f.client_nonce)
             && match (f.server_nonce, f.session_generation) {
                 (None, None) => f.phase == FullRuntimePhase::Hello,

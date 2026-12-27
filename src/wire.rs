@@ -26,6 +26,16 @@ pub fn challenge(s: &str) -> String {
 pub enum AccessMode {
     #[serde(rename = "full_current_account_v1")]
     FullCurrentAccountV1,
+    #[serde(rename = "full_linux_root_v1")]
+    FullLinuxRootV1,
+}
+impl AccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullCurrentAccountV1 => "full_current_account_v1",
+            Self::FullLinuxRootV1 => "full_linux_root_v1",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -129,7 +139,11 @@ pub(crate) fn canonical_device_secret(value: &str) -> bool {
 
 impl FullPairStartResponse {
     pub fn valid(&self) -> bool {
-        self.requested_access == AccessMode::FullCurrentAccountV1
+        self.valid_for(AccessMode::FullCurrentAccountV1)
+    }
+
+    pub fn valid_for(&self, expected: AccessMode) -> bool {
+        self.requested_access == expected
             && self.expires_in == 300
             && self.interval == 2
             && canonical_device_secret(&self.device_code)
@@ -158,9 +172,13 @@ pub struct FullPairPollResponse {
 
 impl FullPairPollResponse {
     pub fn valid(&self) -> bool {
+        self.valid_for(AccessMode::FullCurrentAccountV1)
+    }
+
+    pub fn valid_for(&self, expected: AccessMode) -> bool {
         !self.device_id.is_nil()
             && canonical_device_secret(&self.device_token)
-            && self.access_grant.mode() == AccessMode::FullCurrentAccountV1
+            && self.access_grant.mode() == expected
     }
 }
 
