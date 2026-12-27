@@ -89,7 +89,7 @@ def assert_layout(page, label, touch=True):
           bodyWidth:document.body.scrollWidth, bad, small};
     }""")
     assert metrics["documentWidth"] <= metrics["viewport"]+1 and metrics["bodyWidth"] <= metrics["viewport"]+1, (label,metrics)
-    assert not metrics["badbadbadbad"], (label,metrics)
+    assert not metrics["bad"], (label,metrics)
     if touch:
         assert not metrics["small"], (label,metrics)
     if page.locator("#app").is_visible():
@@ -247,7 +247,7 @@ def interaction(browser, engine, device, lang):
     page.locator("#pair-approve").tap()
     assert page.locator("#pair-confirm").is_hidden()
     page.locator("#message").filter(has_text="设备已授权" if lang=="zh-CN" else "Authorized.").wait_for()
-    assert page.locator("#pair-code").input_value()==""
+    expect(page.locator("#pair-code")).to_have_value("")
     page.set_viewport_size({"width":844,"height":390})
     assert_layout(page,(engine,lang,"orientation changed"))
     # The app's accessible confirmation is not a browser-native dialog.
