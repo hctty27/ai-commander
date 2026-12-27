@@ -47,6 +47,25 @@ function FileSha256([string]$file) {
     } finally { $algorithm.Dispose() }
 }
 function Check([bool]$ok,[string]$label){if(-not $ok){throw $label}; Add-Content -LiteralPath $report -Value "PASS $label"}
+function Require-Acl([string]$path,[int]$mask) {
+    if ([IO.Directory]::Exists($path)) { $acl=[IO.Directory]::GetAccessControl($path) }
+    else { $acl=[IO.File]::GetAccessControl($path) }
+    $owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    Check ($owner -eq $expectedSid -and $acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference.Value -eq $expectedSid -and $rules[0].AccessControlType -eq 'Allow' -and -not $rules[0].IsInherited -and [int]$rules[0].FileSystemRights -eq $mask) ('exact protected owner-only ACL on '+[IO.Path]::GetFileName($path))
+}
+function New-PrivateFile([string]$path,[byte[]]$bytes) {
+    # Actual protected owner-only synthetic fixture creation. No real credential.
+    $owner=[Security.Principal.SecurityIdentifier]::new($expectedSid)
+    $acl=[Security.AccessControl.FileSecurity]::new()
+    $acl.SetOwner($owner)
+    $acl.SetAccessRuleProtection($true,$false)
+    $rights=[Security.AccessControl.FileSystemRights]0x13019f
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,$rights,[Security.AccessControl.AccessControlType]::Allow))
+    $stream=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,$rights,[IO.FileShare]::Read,4096,[IO.FileOptions]::None,$acl)
+    try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) }
+    finally { $stream.Dispose() }
+}
 function ExpectFailure([scriptblock]$run,[string]$message,[string]$label){
     $ok=$false
     try{& $run}catch{
@@ -114,6 +133,26 @@ try {
     Check (-not(Test-Path (Join-Path $prefix 'state\credential.json'))) 'no auto-pair or production call'
     $oldHash='4d1c45ff7bcd1b602fb86aa7b4e88c41bad83d20f63ce01698e89581e4d99b7f'
     Check ($hash -ceq $oldHash) 'installed published preview.1 inner digest exact'
+    # Native Windows install persists the GetFinalPathNameByHandleW DOS path
+    # with the extended-length prefix, not the caller's original DOS spelling.
+    # Preserve exact persisted launch bytes, not an assumed noncanonical value.
+    $beforeLaunchBytes=[IO.File]::ReadAllBytes($launch)
+    $strictUtf8=[Text.UTF8Encoding]::new($false,$true)
+    $beforeLaunchText=$strictUtf8.GetString($beforeLaunchBytes)
+    $beforeConfig=$beforeLaunchText | ConvertFrom-Json
+    $canonicalRoot='\\?\'+$root
+    Add-Content -LiteralPath $report -Value ('ROOT SHAPE initial canonical='+($beforeConfig.root -ieq $canonicalRoot)+' initial raw DOS='+($beforeConfig.root -ieq $root))
+    Check ($beforeConfig.root -ieq $canonicalRoot) 'initial native launch authorizes exact canonical fixture root'
+    $expectedFields=@('version','relay','root','name','sha256','allow_write','allow_remote_https','commands') | Sort-Object
+    $actualFields=@($beforeConfig.PSObject.Properties | ForEach-Object {$_.Name}) | Sort-Object
+    Check (($actualFields -join ',') -ceq ($expectedFields -join ',')) 'initial native launch has exactly the expected fields'
+    Check ($beforeConfig.version -eq 1 -and $beforeConfig.name -ceq 'synthetic-online-ci' -and $beforeConfig.relay -ceq 'https://ai-commander.hcsi.cc/' -and $beforeConfig.allow_write -is [bool] -and -not $beforeConfig.allow_write -and $beforeConfig.allow_remote_https -is [bool] -and $beforeConfig.allow_remote_https -and $beforeConfig.commands -is [Array] -and @($beforeConfig.commands).Count -eq 0) 'initial native launch name relay and read-only command policy correct'
+    Require-Acl $prefix 0x1f01ff
+    Require-Acl $agent 0x1301bf
+    Require-Acl $launch 0x13019f
+    Require-Acl (Join-Path $prefix 'state') 0x1f01ff
+    Require-Acl (Join-Path $prefix 'state\lock') 0x13019f
+    Check ([regex]::Matches($beforeLaunchText,[regex]::Escape($oldHash)).Count -eq 1 -and $beforeConfig.sha256 -ceq $oldHash) 'old digest occurs exactly once in stored launch metadata'
     $env:AIC_ONLINE_INSTALL_TEST_ANSWER='UNEXPECTED'
     $missing=Join-Path $base 'missing.zip'
     $output=(& $installer -Root $root -Prefix $prefix -Name 'different-name' -PackageFile $missing -InstallOnly 6>&1 | Out-String)
@@ -185,7 +224,8 @@ try {
         [IO.File]::WriteAllText($future,$candidate,$utf8)
         $state=Join-Path $prefix 'state'
         $credential=Join-Path $state 'credential.json'
-        [IO.File]::WriteAllText($credential,'{"relay":"https://ai-commander.hcsi.cc/","device_id":"00000000-0000-4000-8000-000000000001","device_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}',$utf8)
+        New-PrivateFile $credential ($utf8.GetBytes('{"relay":"https://ai-commander.hcsi.cc/","device_id":"00000000-0000-4000-8000-000000000001","device_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'))
+        Require-Acl $credential 0x13019f
         $credentialHash=FileSha256 $credential
         $env:AIC_ONLINE_INSTALL_TEST_ANSWER='CANCEL'
         ExpectFailure {& $future -Root $root -Prefix $prefix -Name 'ignored' -PackageFile $casZip -InstallOnly} 'Cancelled' 'newer version cancellation'
@@ -213,7 +253,19 @@ try {
         & $future -Root $root -Prefix $prefix -Name 'ignored' -PackageFile $casZip -InstallOnly
         $configObject=([IO.File]::ReadAllText($launch) | ConvertFrom-Json)
         Check ((FileSha256 $agent) -ceq $casHash -and $configObject.sha256 -ceq $casHash -and (FileSha256 $credential) -ceq $credentialHash -and -not(Test-Path (Join-Path $prefix '.upgrade.json'))) 'exact target recovery completes and credential retained'
-        Check ($configObject.name -ceq 'synthetic-online-ci' -and $configObject.root -ieq $root -and -not $configObject.allow_write -and $configObject.commands.Count -eq 0) 'local authorization and device name preserved'
+        # Compare actual new launch bytes with actual old launch bytes after
+        # replacing only the unique, authenticated 64-character artifact digest.
+        $expectedLaunchBytes=$strictUtf8.GetBytes($beforeLaunchText.Replace($oldHash,$casHash))
+        $afterLaunchBytes=[IO.File]::ReadAllBytes($launch)
+        Add-Content -LiteralPath $report -Value ('ROOT SHAPE after matches initial='+($configObject.root -ceq $beforeConfig.root)+' after canonical='+($configObject.root -ieq $canonicalRoot)+' after raw DOS='+($configObject.root -ieq $root))
+        Check ([Convert]::ToBase64String($afterLaunchBytes) -ceq [Convert]::ToBase64String($expectedLaunchBytes)) 'every launch byte preserved except verified artifact checksum'
+        Check ($configObject.name -ceq $beforeConfig.name -and $configObject.root -ceq $beforeConfig.root -and $configObject.root -ieq $canonicalRoot -and $configObject.relay -ceq $beforeConfig.relay -and $configObject.allow_write -eq $false -and $configObject.allow_remote_https -eq $true -and @($configObject.commands).Count -eq 0) 'local authorization and device name preserved'
+        Require-Acl $prefix 0x1f01ff
+        Require-Acl $agent 0x1301bf
+        Require-Acl $launch 0x13019f
+        Require-Acl $state 0x1f01ff
+        Require-Acl (Join-Path $state 'lock') 0x13019f
+        Require-Acl $credential 0x13019f
         $env:AIC_ONLINE_INSTALL_TEST_ANSWER='UNEXPECTED'
         $output=(& $future -Root $root -Prefix $prefix -Name 'ignored' -PackageFile $missing -InstallOnly 6>&1 | Out-String)
         Check ($output.Contains('already up to date')) 'updated target now idempotent'
