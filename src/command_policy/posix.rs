@@ -10,10 +10,17 @@ const MAX_DEPTH: usize = 32;
 const MAX_NODES: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnseenProgram {
+    pub what: String,
+    pub in_file: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
     Allowed,
     Blocked(String),
     Failed,
+    Unseen(Vec<UnseenProgram>),
     Unsupported,
 }
 
@@ -24,6 +31,7 @@ struct Inspection<'a> {
     unsupported: bool,
     budget: usize,
     possible_functions: BTreeSet<String>,
+    unseen: Vec<UnseenProgram>,
 }
 
 impl Inspection<'_> {
@@ -102,17 +110,37 @@ impl Inspection<'_> {
                 if let Some(prefix) = &simple.prefix {
                     self.items(&prefix.0, depth + 1);
                 }
+                // A single named parameter used as executable has the exact
+                // structured original unseen warning, not ordinary approval.
+                if let Some(command) = &simple.word_or_name {
+                    if let Some(parameter)=simple_named_parameter(command) {
+                        self.unseen.push(UnseenProgram { what: parameter, in_file: false });
+                        if let Some(suffix) = &simple.suffix { self.items(&suffix.0, depth + 1); }
+                        return;
+                    }
+                }
                 let executable = simple
                     .word_or_name
                     .as_ref()
                     .and_then(|command| self.word(command, depth + 1, true));
+                if executable.as_deref() == Some("eval") && !self.possible_functions.contains("eval") && !self.blocked.iter().any(|name| normalize_posix(name)=="eval") {
+                    if let Some(suffix)=&simple.suffix {
+                        if let [ast::CommandPrefixOrSuffixItem::Word(word)] = suffix.0.as_slice() {
+                            if let Some(parameter)=simple_named_parameter(word) {
+                                self.unseen.push(UnseenProgram { what:"eval".to_owned(), in_file:false });
+                                self.unseen.push(UnseenProgram { what:parameter, in_file:false });
+                                return;
+                            }
+                        }
+                    }
+                }
                 let wrapper = executable.as_deref().filter(|name| {
                     is_supported_wrapper(name)
                         && !self.possible_functions.contains(*name)
                         && !self
                             .blocked
                             .iter()
-                            .any(|blocked| blocked.eq_ignore_ascii_case(name))
+                            .any(|blocked| normalize_posix(blocked) == normalize_posix(name))
                 });
                 if let Some(name) = wrapper {
                     let args = simple
@@ -278,6 +306,10 @@ impl Inspection<'_> {
             return;
         }
         let operand = match (name, args.as_slice()) {
+            ("source" | "." | "bash" | "sh", [script]) if !script.is_empty() && !script.starts_with('-') => {
+                self.unseen.push(UnseenProgram { what:(*script).to_owned(),in_file:true });
+                return;
+            }
             ("env", _) => {
                 let n = args.iter().take_while(|arg| is_env_assignment(arg)).count();
                 Some(n)
@@ -310,7 +342,7 @@ impl Inspection<'_> {
             || self
                 .blocked
                 .iter()
-                .any(|blocked| blocked.eq_ignore_ascii_case(program))
+                .any(|blocked| normalize_posix(blocked) == normalize_posix(program))
             || !is_supported_wrapper(program)
         {
             self.literal_program(program);
@@ -414,6 +446,11 @@ impl Inspection<'_> {
                         self.unsupported = true;
                     }
                 }
+                word::WordPiece::ParameterExpansion(word::ParameterExpr::Parameter { parameter: word::Parameter::Named(_), indirect:false }) if !program_name => {
+                    // A plain named expansion in ordinary argument position
+                    // does not change the shell's already parsed executable.
+                    dynamic = true;
+                }
                 _ => {
                     dynamic = true;
                     self.unsupported = true;
@@ -433,37 +470,55 @@ impl Inspection<'_> {
         // Frozen Linux POSIX normalization: path.posix.basename, lowercase,
         // no Windows extension stripping. Any unknown/nonliteral name is
         // unsupported; the first blocked literal remains a useful result.
-        let normalized = literal
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let normalized = normalize_posix(literal);
         if let Some(name) = self
             .blocked
             .iter()
-            .find(|name| name.to_ascii_lowercase() == normalized)
+            .find(|name| normalize_posix(name) == normalized)
         {
             if self.first_blocked.is_none() {
                 self.first_blocked = Some((*name).to_owned());
             }
             return;
         }
-        // This is a coverage restriction for a parser experiment, NOT an
-        // executable allowlist. Only proven ordinary commands and the narrow
-        // wrapper grammar contribute positive verdicts.
-        if !matches!(
-            normalized.as_str(),
-            "printf" | "echo" | "true" | "false" | ":"
-        ) {
+        // Original checks arbitrary static ordinary names, not an allowlist.
+        // Names with specialized wrapper/script semantics cannot fall through.
+        if normalized.is_empty() || specialized_program(&normalized) {
             self.unsupported = true;
         }
     }
 }
 
+// Exact source inventory union from frozen command-wrappers.ts, shell.ts,
+// inline-shells.ts and script-file rules. Context-specific names are
+// conservatively specialized until their executable semantics are proved.
+pub const SPECIALIZED_PROGRAMS: &[&str] = &["env", "nohup", "xargs", "timeout", "nice", "stdbuf", "setsid", "chroot", "sudo", "doas", "pkexec", "busybox", "wsl", "nsenter", "unshare", "ionice", "taskset", "chrt", "numactl", "prlimit", "setpriv", "capsh", "cpulimit", "systemd-run", "run0", "strace", "ltrace", "time", "firejail", "bwrap", "unbuffer", "rlwrap", "chpst", "setuidgid", "start-stop-daemon", "caffeinate", "arch", "sandbox-exec", "find", "parallel", "xterm", "tmux", "screen", "gsudo", "psexec", "exec", "command", "and", "or", "not", "su", "runuser", "sg", "script", "flock", "watch", "runas", "bash", "sh", "dash", "zsh", "ksh", "ksh93", "mksh", "ash", "fish", "pwsh", "powershell", "cmd", "pwsh.exe", "powershell.exe", "cmd.exe", "source", ".", "eval", "invoke-expression"];
+
+fn specialized_program(name:&str)->bool { SPECIALIZED_PROGRAMS.contains(&name) }
+
+fn normalize_posix(value:&str)->String {
+    value.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_ascii_lowercase()
+}
+
+fn simple_named_parameter(ast_word:&ast::Word)->Option<String> {
+    let parsed=word::parse(&ast_word.value,&ParserOptions::default()).ok()?;
+    fn single(pieces:&[word::WordPieceWithSource])->bool{
+        let [piece]=pieces else {return false;};
+        match &piece.piece {
+            word::WordPiece::ParameterExpansion(word::ParameterExpr::Parameter { parameter:word::Parameter::Named(_), indirect:false })=>true,
+            word::WordPiece::DoubleQuotedSequence(inner)=>single(inner),
+            _=>false,
+        }
+    }
+    if !single(&parsed) {return None;}
+    let written=ast_word.value.as_str();
+    Some(written.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(written).to_owned())
+}
+
 fn is_supported_wrapper(name: &str) -> bool {
     matches!(
         name,
-        "env" | "command" | "exec" | "nice" | "timeout" | "bash" | "sh" | "xargs" | "find"
+        "env" | "command" | "exec" | "nice" | "timeout" | "bash" | "sh" | "xargs" | "find" | "source" | "."
     )
 }
 
@@ -500,6 +555,7 @@ pub fn inspect_posix(source: &str, blocked: &[&str]) -> Verdict {
         unsupported: false,
         budget: MAX_NODES,
         possible_functions: BTreeSet::new(),
+        unseen:Vec::new(),
     };
     inspection.program(source, 0);
     if let Some(blocked) = inspection.first_blocked {
@@ -508,6 +564,8 @@ pub fn inspect_posix(source: &str, blocked: &[&str]) -> Verdict {
         Verdict::Failed
     } else if inspection.unsupported {
         Verdict::Unsupported
+    } else if !inspection.unseen.is_empty() {
+        Verdict::Unseen(inspection.unseen)
     } else {
         Verdict::Allowed
     }
