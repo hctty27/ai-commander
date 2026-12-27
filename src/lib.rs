@@ -6,6 +6,8 @@ pub mod calls;
 mod cimd;
 #[cfg(feature = "runtime")]
 pub mod db;
+#[cfg(feature = "runtime")]
+mod device_binding;
 #[cfg(feature = "device-runtime")]
 mod device_config;
 #[cfg(feature = "device-runtime")]
