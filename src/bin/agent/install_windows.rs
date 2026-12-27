@@ -520,6 +520,10 @@ fn upgrade_os_user(
     validate_dormant_config(&current)?;
     let lock = prefix.lock_dormant_upgrade(&launch)?;
     let observed_launch = launch.bytes().to_vec();
+    ensure!(
+        serde_json::to_vec_pretty(&current)? == observed_launch,
+        "OS-user upgrade requires the exact canonical stored launch"
+    );
     let held_pair = prefix.dormant_upgrade_pair_record()?;
     let paired: OsUserPairRecord = serde_json::from_slice(held_pair.bytes())
         .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
@@ -537,6 +541,7 @@ fn upgrade_os_user(
                 && journal.new_sha256 == digest
                 && journal.new_sha256 != journal.old.sha256
                 && validate_digest(&journal.old_launch_sha256)? == journal.old_launch_sha256
+                && bytes_digest(&serde_json::to_vec_pretty(&journal.old)?) == journal.old_launch_sha256
                 && validate_digest(&journal.pair_fingerprint)? == journal.pair_fingerprint,
             "interrupted OS-user upgrade requires the same verified artifact and valid journal"
         );
