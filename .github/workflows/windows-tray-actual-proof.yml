@@ -1,0 +1,37 @@
+name: Actual visible Windows notification tray lifecycle
+on:
+  push:
+    branches: ['experiment/windows-tray-actual-*']
+permissions:
+  contents: read
+jobs:
+  actual-visible-tray:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --bin agent-tray
+      - name: Actual ordinary SID visible notification controller, native child, status and Exit
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_tray_actual.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe
+          if(-not $?){exit 1}
