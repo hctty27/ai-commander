@@ -1878,6 +1878,7 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
             Some(p) => {
                 json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
+                "authorized_clients":true,
                 "google_link_available":p.is_local() && s.admin_session.is_some()})
             }
             None => {
