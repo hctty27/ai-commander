@@ -52,6 +52,7 @@ dependencies = [
  "brush-parser",
  "calamine",
  "cap-std",
+ "cc",
  "chrono",
  "flate2",
  "futures-util",

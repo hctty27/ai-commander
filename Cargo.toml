@@ -164,6 +164,11 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_UI_Shell",
 ] }
 
+# The native Windows SDK resource compiler lookup reuses the already locked
+# cc build tool; no new runtime dependency.
+[target.'cfg(windows)'.build-dependencies]
+cc = "=1.15.0"
+
 [profile.release]
 strip = true
 lto = "thin"

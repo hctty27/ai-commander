@@ -48,10 +48,10 @@ mod gui {
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
-                KillTimer, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_STRING, MSG,
+                DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IMAGE_ICON,
+                KillTimer, LR_SHARED, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_STRING, MSG,
                 MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-                SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
+                SetForegroundWindow, SetTimer, SM_CXSMICON, SM_CYSMICON, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
                 WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL,
                 WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
             },
@@ -59,6 +59,7 @@ mod gui {
     };
 
     const ICON: u32 = 1;
+    const APP_ICON_RESOURCE: usize = 101;
     const CALLBACK: u32 = WM_APP + 1;
     const STATUS: usize = 1;
     const EXIT: usize = 2;
@@ -401,7 +402,26 @@ mod gui {
         data.uID = ICON;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = CALLBACK;
-        data.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+        // Native shared icon handle from this exact executable's resource,
+        // not the generic Windows application icon. The shell scales the
+        // chosen multi-resolution icon to the notification area's metrics.
+        let instance = unsafe { GetModuleHandleW(null()) };
+        if instance.is_null() {
+            return false;
+        }
+        data.hIcon = unsafe {
+            LoadImageW(
+                instance,
+                APP_ICON_RESOURCE as *const u16,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_SHARED,
+            )
+        };
+        if data.hIcon.is_null() {
+            return false;
+        }
         for (slot, c) in data.szTip.iter_mut().zip(tip(status).encode_utf16()) {
             *slot = c;
         }
@@ -590,6 +610,11 @@ mod gui {
         }
         let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
         wc.hInstance = instance;
+        wc.hIcon = unsafe { LoadIconW(instance, APP_ICON_RESOURCE as *const u16) };
+        if wc.hIcon.is_null() {
+            record_status(&prefix, 15, FAILED);
+            anyhow::bail!("Could not load the AI Commander application icon.");
+        }
         wc.lpfnWndProc = Some(window_proc);
         wc.lpszClassName = class.as_ptr();
         if unsafe { RegisterClassW(&wc) } == 0 {
