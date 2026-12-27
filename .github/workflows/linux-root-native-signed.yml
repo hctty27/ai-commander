@@ -1,0 +1,70 @@
+name: Native Linux root profile and signed owner proof (disposable only)
+on:
+  push:
+    branches: [test/linux-root-native-signed-once]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build exact combined relay and native binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "febf932d53e13303f938976fde50dd6fe912001d"
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          cargo +1.91.1 fmt --all
+          git diff
+          for p in src/local_policy_os_user.rs src/bin/agent.rs src/agent_state.rs src/full_runtime_client.rs src/os_user_path_unix.rs src/os_user_kernel.rs src/bin/agent/install.rs src/db.rs src/device_binding.rs src/relay.rs src/wire.rs src/wire_full_runtime.rs; do
+            echo "TESTED BLOB $p $(git hash-object "$p")"
+          done
+          cargo +1.91.1 build --locked --bin agent --bin server --bin auth_server
+          cargo +1.91.1 test --locked --bin agent linux_root_consent_is_distinct_and_install_only -- --nocapture
+          cargo +1.91.1 test --locked --lib local_policy::os_user::tests -- --nocapture
+          cargo +1.91.1 test --locked --lib --no-run --message-format=json > "$RUNNER_TEMP/root-unit-build.json"
+          python3 - "$RUNNER_TEMP/root-unit-build.json" <<'PY'
+          import json,pathlib,sys
+          files=[j["executable"] for line in open(sys.argv[1]) if (j:=json.loads(line)).get("reason")=="compiler-artifact" and j.get("executable") and j["target"]["name"]=="ai_commander" and "lib" in j["target"]["kind"]]
+          assert len(files)==1,files
+          path=pathlib.Path(files[0]).relative_to(pathlib.Path.cwd())
+          pathlib.Path("root-test-binary.txt").write_text(str(path))
+          PY
+          sha256sum target/debug/agent target/debug/server target/debug/auth_server "$(cat root-test-binary.txt)"
+      - name: Create disposable test container image (no host/root service)
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aic-root-image"
+          mkdir "$d"
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof && printf '%s\n' 'aic-proof ALL=(root) NOPASSWD: /usr/bin/python3 /proof/tests/linux_root_native_runtime.py *' > /etc/sudoers.d/aic-proof && chmod 0440 /etc/sudoers.d/aic-proof && visudo -cf /etc/sudoers.d/aic-proof
+          DOCKER
+          docker build --pull -t aic-root-synthetic-proof "$d"
+      - name: Actual root UID0 native and signed ordinary/root owner regression inside isolated container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --mount "type=bind,source=$PWD,target=/proof,readonly" aic-root-synthetic-proof bash -euc '
+            cd /proof
+            test -f /.dockerenv
+            test "$(id -u):$(id -g)" = 0:0
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            mkdir -m 0700 "/run/aic-root-proof-$nonce"
+            mkdir -m 0700 /tmp/aic-root-unit
+            bin="/proof/$(cat root-test-binary.txt)"
+            env AIC_TEST_DISPOSABLE_ROOT=1 TMPDIR=/tmp/aic-root-unit "$bin" actual_linux_root_v4_receipt_disjointness --ignored --nocapture
+            env AIC_TEST_DISPOSABLE_ROOT=1 TMPDIR=/tmp/aic-root-unit "$bin" actual_linux_root_held_path_profile --ignored --nocapture
+            runuser -u aic-proof -- env HOME=/home/aic-proof AIC_TEST_LINUX_ROOT_RUNTIME=1 PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/oidc_login.py
+            test -z "$(ls -A "/run/aic-root-proof-$nonce")"
+            rmdir "/run/aic-root-proof-$nonce" /tmp/aic-root-unit
+          '
