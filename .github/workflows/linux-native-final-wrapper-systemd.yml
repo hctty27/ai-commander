@@ -1,0 +1,59 @@
+name: Actual signed Linux native wrapper and isolated systemd unit
+on:
+  push:
+    branches: [test/linux-native-final-wrapper-systemd-once]
+permissions:
+  contents: read
+concurrency:
+  group: linux-native-final-wrapper-systemd
+  cancel-in-progress: true
+jobs:
+  actual:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact native lifecycle and isolated wrapper fixture provenance
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD~1)" = 94df5d22de2a103012ead505abf202e2f82f6bce
+          test "$(git rev-parse HEAD~1^{tree})" = 24b9f37f82b630e8352f8fa9829a883dc1d26b5a
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-os-user-native-final.candidate.sh)" = 8728eebe8c1b3fb3a62df7fdfb646083229e87fd
+          test "$(git rev-parse HEAD:tests/linux_native_final_wrapper.py)" = c30d613b5b2425c7b3482001a3fb1f10b9d26efc
+          test "$(git rev-parse HEAD:tests/linux_native_systemd_fixture.py)" = 7314f8318a5b5b74f8b60e9b2c2aa138cca94d2a
+          test "$(git rev-parse HEAD:tests/oidc_login.py)" = 5808091ca6d9120ceb071fa6eb5fa753106f4004
+          test "$(id -u)" != 0
+          sh -n scripts/install-remote-linux-os-user-native-final.candidate.sh
+          python3 -c 'import ast,pathlib; [ast.parse(pathlib.Path(p).read_text()) for p in ("tests/linux_native_final_wrapper.py","tests/linux_native_systemd_fixture.py","tests/oidc_login.py")]'
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - run: cargo +1.91.1 fmt --check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --bin server --bin auth_server --bin agent
+      - name: Actual signed TLS relay, native one-click proof and isolated transient systemd if supported
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sha256sum target/debug/agent target/debug/server target/debug/auth_server
+          real_systemd=0
+          if [ "$(cat /proc/1/comm)" = systemd ] && test -x /usr/bin/systemd-run && sudo -n true; then
+            real_systemd=1
+          else
+            echo '::notice::Runner cannot perform actual transient systemd proof; wrapper uses isolated manager only, no real service/boot claim.'
+          fi
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- env AIC_TEST_LINUX_NATIVE_WRAPPER=1 AIC_TEST_SYSTEMD_RUNTIME="$3" python3 -u "$2"' bash "$(id -un)" "$PWD/tests/oidc_login.py" "$real_systemd"
