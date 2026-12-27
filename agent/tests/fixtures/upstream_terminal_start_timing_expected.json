@@ -1,0 +1,45 @@
+{
+  "upstream": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+  "results": {
+    "exit-two-streams": [
+      "Process started with PID N (shell: /bin/sh)\nInitial output:\nfirst\n测试\nlast\n\n✅ Process N has finished execution\n\n📊 Timing Information:\n  Exit Reason: process_exit\n  Total Duration: Nms\n  Time to First Output: Nms\n  Output Window: Nms\n\n  Output Events (3 total):\n    [1] +Nms | stdout | 6b\n       \"first\\n\"\n    [2] +Nms | stderr | 3b\n       \"测试\\n\"\n    [3] +Nms | stdout | 5b\n       \"last\\n\"\n",
+      {
+        "shell": "/bin/sh",
+        "status": "finished",
+        "waitCapped": false
+      }
+    ],
+    "stdout-prompt": [
+      "Process started with PID N (shell: /bin/sh)\nInitial output:\n>>> \n🔄 Process N is waiting for input (detected: \">>>\")\n\n📊 Timing Information:\n  Exit Reason: early_exit_quick_pattern\n  Total Duration: Nms\n  Time to First Output: Nms\n  Output Window: Nms\n\n  Output Events (1 total):\n    [1] +Nms | stdout | 4b | 🎯 quick_pattern\n       \">>> \"\n",
+      {
+        "shell": "/bin/sh",
+        "status": "waiting_for_input",
+        "waitCapped": false
+      }
+    ],
+    "stderr-prompt": [
+      "Process started with PID N (shell: /bin/sh)\nInitial output:\n>>> \n🔄 Process N is waiting for input (detected: \">>>\")\n\n📊 Timing Information:\n  Exit Reason: early_exit_periodic_check\n  Total Duration: Nms\n  Time to First Output: Nms\n  Output Window: Nms\n\n  Output Events (1 total):\n    [1] +Nms | stderr | 4b\n       \">>> \"\n",
+      {
+        "shell": "/bin/sh",
+        "status": "waiting_for_input",
+        "waitCapped": false
+      }
+    ],
+    "timeout-output": [
+      "Process started with PID N (shell: /bin/sh)\nInitial output:\nstarted\n\n⏳ Process is running. Use read_process_output to get more output.\n\n📊 Timing Information:\n  Exit Reason: timeout\n  Total Duration: Nms\n  Time to First Output: Nms\n  Output Window: Nms\n\n  Output Events (1 total):\n    [1] +Nms | stdout | 8b\n       \"started\\n\"\n",
+      {
+        "shell": "/bin/sh",
+        "status": "running",
+        "waitCapped": false
+      }
+    ],
+    "silent-exit": [
+      "Process started with PID N (shell: /bin/sh)\nInitial output:\n\n✅ Process N has finished execution\n\n📊 Timing Information:\n  Exit Reason: process_exit\n  Total Duration: Nms\n",
+      {
+        "shell": "/bin/sh",
+        "status": "finished",
+        "waitCapped": false
+      }
+    ]
+  }
+}

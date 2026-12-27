@@ -1,0 +1,35 @@
+/* Uses the existing dashboard theme tokens; dormant until explicitly mounted. */
+.email-auth { min-width:0; }
+.email-auth h1,.email-auth h2 { font-size: clamp(19px,2.3vw,24px); margin: 0 0 18px; outline-offset: 4px; overflow-wrap:anywhere; }
+.email-auth h1:focus-visible,.email-auth h2:focus-visible { outline:2px solid var(--accent); border-radius:4px; }
+.email-auth-form { display:grid; gap:14px; }
+.email-auth-field { display:grid; gap:6px; min-width:0; }
+.email-auth-field label { font-weight:600; font-size:14px; color:var(--ink); }
+.email-auth-field input { min-width:0; }
+.email-auth .email-submit { width:100%; min-height:48px; margin-top:4px; gap:10px; }
+.email-auth .email-submit .loading-ring { width:15px; height:15px; border-color:currentColor; border-right-color:transparent; }
+.email-auth .email-reveal { flex:none; min-width:44px; min-height:44px; }
+.email-auth-nav { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px; margin-top:8px; }
+.email-auth-nav .quiet,.email-back { color:var(--accent); font-weight:600; min-height:44px; padding-inline:5px; background:transparent; }
+.email-auth-nav .quiet:hover,.email-back:hover { background:var(--soft); }
+.email-back { display:flex; margin:8px auto 0; }
+.email-auth-status { display:grid; gap:9px; text-align:center; padding:12px 0 18px; }
+.email-auth-status .icon { width:34px; height:34px; color:var(--accent); margin:0 auto 4px; }
+.email-auth-status p { margin:0; overflow-wrap:anywhere; }
+@media(max-width:380px){.email-auth-nav{justify-content:center}}
+
+.account-panel { min-width:0; }
+.account-identity { display:flex; gap:12px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
+.account-identity-label { display:grid; gap:4px; min-width:0; flex:1 1 180px; }
+.account-identity-label strong { overflow-wrap:anywhere; }
+.account-provider { color:var(--muted); font-size:13px; border:1px solid var(--rule); border-radius:12px; padding:4px 9px; }
+.account-linked { margin:8px 0 0; }
+.account-link-trigger { margin-top:16px; }
+.account-link-form { margin-top:16px; }
+.account-link-form p { margin:0; }
+.account-link-actions { flex-wrap:wrap; }
+.account-link-actions button { overflow-wrap:anywhere; white-space:normal; min-height:44px; }
+
+.auth-divider { display:flex; align-items:center; gap:10px; margin:14px 0; color:var(--muted); font-size:13px; }
+.auth-divider::before,.auth-divider::after { content:''; height:1px; background:var(--rule); flex:1; }
+#account-root { margin-block-start:16px; }

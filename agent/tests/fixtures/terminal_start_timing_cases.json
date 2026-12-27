@@ -1,0 +1,27 @@
+[
+  {
+    "id": "exit-two-streams",
+    "command": "printf 'first\\n'; sleep 0.12; printf '测试\\n' >&2; sleep 0.12; printf 'last\\n'; sleep 0.05",
+    "timeout_ms": 1000
+  },
+  {
+    "id": "stdout-prompt",
+    "command": "printf '>>> '; IFS= read -r v; printf 'answer:%s\\n' \"$v\"",
+    "timeout_ms": 1000
+  },
+  {
+    "id": "stderr-prompt",
+    "command": "printf '>>> ' >&2; IFS= read -r v",
+    "timeout_ms": 1000
+  },
+  {
+    "id": "timeout-output",
+    "command": "printf 'started\\n'; sleep 1",
+    "timeout_ms": 100
+  },
+  {
+    "id": "silent-exit",
+    "command": "sleep 0.05",
+    "timeout_ms": 1000
+  }
+]

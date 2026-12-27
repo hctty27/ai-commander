@@ -1,0 +1,58 @@
+{
+  "metadata": {
+    "isDocx": true,
+    "paragraphCount": 6,
+    "tableCount": 2,
+    "imageCount": 2,
+    "wordCount": 10
+  },
+  "raw": [
+    {
+      "params": {
+        "offset": 9999,
+        "length": 2
+      },
+      "content": "[DOCX XML: lines 9999-9998 of 59 (-9940 remaining)]\n",
+      "metadata": {
+        "isDocx": true,
+        "lineCount": 59
+      }
+    },
+    {
+      "params": {
+        "offset": 1,
+        "length": 2
+      },
+      "content": "[DOCX XML: lines 1-2 of 59 (56 remaining)]\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\n  <w:body>",
+      "metadata": {
+        "isDocx": true,
+        "lineCount": 59
+      }
+    },
+    {
+      "params": {
+        "offset": 2,
+        "length": 0
+      },
+      "content": "[DOCX XML: lines 2-1 of 59 (57 remaining)]\n",
+      "metadata": {
+        "isDocx": true,
+        "lineCount": 59
+      }
+    },
+    {
+      "params": {
+        "offset": -9999,
+        "length": 2
+      },
+      "content": "[DOCX XML: lines 0-58 of 59 (0 remaining)]\n<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\n  <w:body>\n    <w:p>\n      <w:r>\n        <w:t xml:space=\"preserve\">Alpha </w:t>\n        <w:t>beta</w:t>\n      </w:r>\n    </w:p>\n    <w:p/>\n    <w:p />\n    <w:p>\n      <w:r>\n        <w:t>gamma&amp;delta</w:t>\n        <w:t xml:space=\"preserve\"> xyq﻿z </w:t>\n        <w:drawing>\n          <wp:inline/>\n        </w:drawing>\n        <w:drawing/>\n        <w:drawing />\n      </w:r>\n    </w:p>\n    <w:tbl>\n      <w:tr>\n        <w:tc>\n          <w:p>\n            <w:r>\n              <w:t>cell one</w:t>\n            </w:r>\n          </w:p>\n          <w:tbl>\n            <w:tr>\n              <w:tc>\n                <w:p>\n                  <w:r>\n                    <w:t xml:space=\"preserve\"> nested cell </w:t>\n                  </w:r>\n                </w:p>\n              </w:tc>\n            </w:tr>\n          </w:tbl>\n        </w:tc>\n      </w:tr>\n    </w:tbl>\n    <w:tbl/>\n    <w:sdt>\n      <w:sdtContent>\n        <w:p>\n          <w:r>\n            <w:t>control </w:t>\n            <w:t>text</w:t>\n          </w:r>\n        </w:p>\n      </w:sdtContent>\n    </w:sdt>\n    <mc:AlternateContent/>\n    <w:sectPr/>\n  </w:body>\n</w:document>",
+      "metadata": {
+        "isDocx": true,
+        "lineCount": 59
+      }
+    }
+  ],
+  "bad": {
+    "isDocx": true
+  }
+}
