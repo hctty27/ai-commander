@@ -1810,7 +1810,17 @@ impl Executor {
                         {
                             return Ok(format!("Successfully moved {from} to {to}"));
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(windows)]
+                        if existing.is_file()
+                            && !existing.file_type().is_symlink()
+                            && let Ok(rename) = crate::agent_state::WindowsCaseRename::prepare(
+                                &self.root, &self.dir, from, to, &f, &t,
+                            )
+                        {
+                            rename.commit()?;
+                            return Ok(format!("Successfully moved {from} to {to}"));
+                        }
+                        #[cfg(not(any(target_os = "linux", windows)))]
                         let _ = existing;
                         bail!("destination exists; preview does not overwrite");
                     }
