@@ -1,0 +1,151 @@
+name: Publish exact verified Windows-only v0.2.1 (no rebuild)
+on:
+  push:
+    branches: [test/v021-windows-publish-once]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: v021-windows-publish
+  cancel-in-progress: false
+env:
+  SOURCE: e80b8d880de9a531598e7e0272b1f40383990464
+  SOURCE_TREE: c0c9890d797488c5043c2bfb3a8537b5fe2309d3
+  TAG: v0.2.1
+  PROOF: c77eedfabd429baeee712788bb8ea860708edd24
+  PROOF_RUN: '52106973208'
+  ARTIFACT: '17974829723'
+  ARTIFACT_SHA: 3d57d694f417010286b4150afb5d4e9684c078d112494c6da11d70404172ec60
+  AIC_PACKAGE_BUILD_RUN: '52105954215'
+  BUILD_PROOF: b59de68cdf54bbd2c5e2fe330c942f009b23fb86
+  BUILD_ARTIFACT: '17974752281'
+  BUILD_ARTIFACT_SHA: ddcff6db20b168577d775591aaa81d554d598fc5461ec58a9b02863caa76d816
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact final source, green build and unused stable tag gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/v021-windows-publish-once
+          test "$(git rev-parse HEAD^)" = "$PROOF"
+          test "$(git rev-parse HEAD~3)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$SOURCE_TREE"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/v021-windows-publish.yml"
+          test "$(git rev-parse HEAD:tests/package_v021_windows.py)" = "30d2138cd4bd8c1ebc3b64028c5544d8aa829205"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PROOF_RUN" | jq -e --arg sha "$PROOF" '.head_sha==$sha and .status=="completed" and .conclusion=="success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PROOF_RUN/jobs" | jq -e '(.jobs|map(.name)|sort)==["actual-native","independent-manifest"] and all(.jobs[];.conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$AIC_PACKAGE_BUILD_RUN" | jq -e --arg sha "$BUILD_PROOF" '.head_sha==$sha and .status=="completed"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$AIC_PACKAGE_BUILD_RUN/jobs" | jq -e '[.jobs[]|select(.name=="build-windows" and .id==161117627974 and .conclusion=="success")]|length==1'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BUILD_ARTIFACT" | jq -e --arg dig "sha256:$BUILD_ARTIFACT_SHA" --argjson run "$AIC_PACKAGE_BUILD_RUN" --arg sha "$BUILD_PROOF" '.name=="v021-windows-package" and .expired==false and .digest==$dig and .workflow_run.id==$run and .workflow_run.head_sha==$sha'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52106957371" | jq -e '.status=="completed" and .conclusion=="success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" | jq -e --arg dig "sha256:$ARTIFACT_SHA" --argjson run "$PROOF_RUN" --arg sha "$PROOF" '.name=="v021-verified-windows-artifact-candidate" and .expired==false and .digest==$dig and .workflow_run.id==$run and .workflow_run.head_sha==$sha'
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s -e --arg tag "$TAG" 'all((add // [])[]; .tag_name!=$tag)'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.0" --jq .object.sha)" = 179445ec4c9b3bb958b9bde9dd00a4b1e4a14705
+      - name: Download exact artifact ZIP and independently verify each member
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT/zip" > verified-artifact.zip
+          echo "$ARTIFACT_SHA  verified-artifact.zip" | sha256sum -c -
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BUILD_ARTIFACT/zip" > original-build-artifact.zip
+          echo "$BUILD_ARTIFACT_SHA  original-build-artifact.zip" | sha256sum -c -
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,stat,sys,zipfile
+          sys.path.insert(0,"tests")
+          from package_v021_windows import NAME,verify
+          expected_manifest=json.loads('''{"additional_validation_ci_run":52106973208,"artifact_only":true,"build_platforms":["windows-x64"],"linux_release_unchanged":"v0.2.0","packages":[{"member_sizes":{"BUILD-INFO.txt":265,"LICENSE":1108,"PREVIEW-NOTES.md":488,"SHA256SUMS":671,"agent-tray.exe":859648,"agent.exe":10830336,"windows-boot-task.ps1":14874,"windows-device-install.md":8326,"windows-os-user-boot-task.ps1":17446},"members":{"BUILD-INFO.txt":"387e5b0be4f33f7bae482b60744e204d4d213830345acbd8a039f3905f4e7cfc","LICENSE":"e77cff545e0506903bf6a4bf29169fa40911eb76d70d239267df10c5c59370dd","PREVIEW-NOTES.md":"80248a05b703bc53981ee5cc54462535dcc4ca4ffc936c78dccb1da64327c996","agent-tray.exe":"0172bef1d5448930a3f4b99d01fc71c5b1f639cf8492f9e9959d6d2d3c65507b","agent.exe":"a12864c4caba00a299c555576c0da2023d987ed7455acc08cd6359f8d800d866","windows-boot-task.ps1":"6bd2194f7210216ef6208688ad55edd3d8b68eebd3a7029260b8ae9caaf2cc1b","windows-device-install.md":"26d3ac4feac2d7ee74f9dcb6e3b716cf5d6e2aa1345141b8f3a9ff28b5e145d1","windows-os-user-boot-task.ps1":"3fd1f4e3bf36e2baf3fb8e89649c97ed2b9e605bdc455ce3ae0b94a50884904d"},"name":"ai-commander-v0.2.1-windows-x64-agent.zip","sha256":"d1a93c3591087f236c30d1daca42eb980d48389714db3225005f2e84ec75edf3","size":4833928}],"published":false,"source_commit":"e80b8d880de9a531598e7e0272b1f40383990464","source_tree":"c0c9890d797488c5043c2bfb3a8537b5fe2309d3","validated_ci_run":52105954215,"version":"v0.2.1","windows_actual_explorer_signin_verified":false,"windows_unattended_reboot_verified":false}''')
+          names={NAME,"release-manifest.json","SHA256SUMS"}
+          out=pathlib.Path("deliver");out.mkdir()
+          with zipfile.ZipFile("verified-artifact.zip") as z:
+              assert len(z.infolist())==3 and set(z.namelist())==names
+              for i in z.infolist():
+                  assert not i.is_dir() and not stat.S_ISLNK(i.external_attr>>16) and 0<i.file_size<=512*1024*1024
+                  (out/i.filename).write_bytes(z.read(i))
+          raw=(out/"release-manifest.json").read_bytes()
+          assert json.loads(raw)==expected_manifest
+          assert raw==(json.dumps(expected_manifest,indent=2,sort_keys=True)+"\n").encode()
+          os.environ["GITHUB_RUN_ID"]=os.environ["PROOF_RUN"]
+          with zipfile.ZipFile("original-build-artifact.zip") as z:
+              assert z.namelist()==[NAME] and z.read(NAME)==(out/NAME).read_bytes()
+          assert verify(out/NAME)==expected_manifest["packages"][0]
+          sums="".join(hashlib.sha256((out/n).read_bytes()).hexdigest()+"  "+n+"\n" for n in sorted(names-{"SHA256SUMS"}))
+          assert (out/"SHA256SUMS").read_text()==sums
+          PY
+          (cd deliver && sha256sum -c SHA256SUMS)
+      - name: Create one draft and verify its existing ID and exact three assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          cat > release-notes.md <<'NOTES'
+          # AI Commander v0.2.1
+          
+          Windows x64 device-only startup and visible tray lifecycle fix. Linux v0.2.0 remains the current Linux release; no Linux package was rebuilt or replaced.
+          
+          Existing ordinary-account pairing and local consent are retained on the explicitly confirmed compatible upgrade path. Verified Windows native package, ordinary standard-account no-console runtime, graceful local stop/EOF/revoke and bounded transient initial connection retry.
+          
+          Actual unattended Windows reboot and actual Explorer sign-in on a real user device have not been verified. Hosted synthetic accounts do not provide a real interactive desktop. The no-WTS startup failure path is tested honestly and rolls back the attempted task/shortcut transition instead of claiming successful startup. Independent Rust implementation; no claim about closed-source hosted Desktop Commander parity.
+          
+          Package provenance: exact build 52105954215 (successful Windows build job), exact subsequent native and manifest verification 52106973208, dashboard/OAuth proof 52106957371. Reused original Windows archive unchanged without rebuilding. The merged dashboard source is included in this release's commit; hosted activation is separate.
+          NOTES
+          gh release create "$TAG" deliver/* --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --title "AI Commander v0.2.1 (Windows)" --notes-file release-notes.md --draft --latest=false
+          # Drafts have an untagged HTML slug; authenticated list, not tags API.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s -e --arg tag "$TAG" '[(add // [])[]|select(.tag_name==$tag)]|if length==1 then .[0] else error("not one exact release") end' > draft.json
+          python3 - <<'PY'
+          import hashlib,json,pathlib,os
+          d=json.load(open("draft.json"))
+          assert d["draft"] and not d["prerelease"] and d["tag_name"]==os.environ["TAG"] and d["target_commitish"]==os.environ["SOURCE"]
+          assert d["name"]=="AI Commander v0.2.1 (Windows)" and os.environ["PROOF_RUN"] in d["body"]
+          files={p.name:p for p in pathlib.Path("deliver").iterdir()}
+          assert len(d["assets"])==3 and {a["name"] for a in d["assets"]}==set(files)
+          for a in d["assets"]:
+              p=files[a["name"]]; assert a["state"]=="uploaded" and a["size"]==p.stat().st_size and a["digest"]=="sha256:"+hashlib.sha256(p.read_bytes()).hexdigest()
+          print("Verified exact draft release ID",d["id"])
+          PY
+          mkdir draft-download
+          while IFS=$'\t' read -r id leaf; do
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "draft-download/$leaf"
+            cmp "deliver/$leaf" "draft-download/$leaf"
+          done < <(jq -r '.assets[]|[.id,.name]|@tsv' draft.json)
+          diff -qr deliver draft-download
+          (cd draft-download && sha256sum -c SHA256SUMS)
+      - name: Publish the exact verified draft, latest stable, verify anonymous public bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          id="$(jq -er '.id' draft.json)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" | jq -e --arg tag "$TAG" --arg source "$SOURCE" '.draft and .tag_name==$tag and .target_commitish==$source'
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)'
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -F prerelease=false -f make_latest=true > published.json
+          jq -e --arg tag "$TAG" --argjson id "$id" '.id==$id and .tag_name==$tag and (.draft|not) and (.prerelease|not) and (.assets|length)==3' published.json
+          jq '{id,html_url,tag_name,published_at}' published.json
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e --arg tag "$TAG" '.tag_name==$tag'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.0" --jq .object.sha)" = 179445ec4c9b3bb958b9bde9dd00a4b1e4a14705
+          mkdir public-download
+          for file in deliver/*; do
+            leaf="$(basename "$file")"
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 120 "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$leaf" -o "public-download/$leaf"
+            cmp "$file" "public-download/$leaf"
+          done
+          (cd public-download && sha256sum -c SHA256SUMS && sha256sum SHA256SUMS)
+          echo "Formal Windows-only v0.2.1 published, all three public bytes exact; v0.2.0 tag unchanged."
