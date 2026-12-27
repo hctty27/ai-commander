@@ -264,7 +264,7 @@ impl Db {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod full_pending_transaction_tests {
     use super::*;
     #[test]

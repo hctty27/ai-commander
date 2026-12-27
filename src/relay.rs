@@ -109,6 +109,9 @@ impl Device {
     fn call_binding_matches(&self, c: &RecordedCall) -> bool {
         self.binding_stamp() == c.binding_stamp
     }
+    fn wire_ready(&self) -> bool {
+        self.binding.as_ref().is_none_or(|b| !b.wire_pending())
+    }
 }
 #[derive(Clone)]
 struct Connection {
@@ -408,7 +411,7 @@ impl Relay {
         let mut online = i
             .devices
             .iter()
-            .filter(|(_, d)| !d.revoked && d.conn.is_some() && d.allows(client_id))
+            .filter(|(_, d)| !d.revoked && d.wire_ready() && d.conn.is_some() && d.allows(client_id))
             .map(|(id, _)| *id);
         let one = online.next()?;
         if online.next().is_some() {
@@ -427,7 +430,7 @@ impl Relay {
                     let mut row = json!({
                         "id": id,
                         "device_name": d.name,
-                        "status": if d.conn.is_some() {"online"} else {"offline"}
+                        "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"}
                     });
                     if let Some(version) = d.conn.as_ref().and_then(|c| c.release_version.as_ref())
                     {
@@ -461,7 +464,7 @@ impl Relay {
                     json!({
                         "id": id,
                         "device_name": d.name,
-                        "status": if d.conn.is_some() {"online"} else {"offline"},
+                        "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"},
                         "last_connection_event_at_unix_seconds": event.map(|e| e.time),
                         "last_connection_event": event.map(|e| e.outcome.as_str()),
                         "app_version": Value::Null,
@@ -519,7 +522,7 @@ impl Relay {
             .filter(|d| !d.revoked && d.allows(client_id))
         {
             devices += 1;
-            online += d.conn.is_some() as usize;
+            online += (d.wire_ready() && d.conn.is_some()) as usize;
         }
         let mut counts = [0usize; 6];
         // These are retained journal records for devices the owner can still
@@ -527,7 +530,9 @@ impl Relay {
         for call in i.calls.values().filter(|call| {
             i.devices
                 .get(&call.device)
-                .is_some_and(|d| !d.revoked && d.allows(client_id) && d.call_binding_matches(call))
+                .is_some_and(|d| {
+                    !d.revoked && d.wire_ready() && d.allows(client_id) && d.call_binding_matches(call)
+                })
         }) {
             counts[match call.status.as_str() {
                 "pending" => 0,
@@ -670,7 +675,7 @@ impl Relay {
         let Some(d) = i.devices.get(&c.device) else {
             return fail("device has been revoked");
         };
-        if !d.allows(client_id) || !d.call_binding_matches(c) {
+        if !d.wire_ready() || !d.allows(client_id) || !d.call_binding_matches(c) {
             return fail("unknown or expired call_id");
         }
         if d.revoked {
@@ -686,7 +691,7 @@ impl Relay {
             .filter(|r| {
                 r.deferred
                     && i.devices.get(&r.device).is_some_and(|d| {
-                        !d.revoked && d.allows(client_id) && d.call_binding_matches(r)
+                        !d.revoked && d.wire_ready() && d.allows(client_id) && d.call_binding_matches(r)
                     })
             })
             .collect::<Vec<_>>();
@@ -704,7 +709,7 @@ impl Relay {
         if !i.healthy
             || i.devices
                 .get(&device)
-                .filter(|d| !d.revoked)
+                .filter(|d| !d.revoked && d.wire_ready())
                 .and_then(|d| d.conn.as_ref())
                 .is_none_or(|c| c.generation != generation)
         {
@@ -770,7 +775,9 @@ impl Relay {
                 .devices
                 .get(&device)
                 .filter(|d| {
-                    !d.revoked && (d.allows(client_id) || (owner_shutdown && tool == "shutdown"))
+                    !d.revoked
+                        && d.wire_ready()
+                        && (d.allows(client_id) || (owner_shutdown && tool == "shutdown"))
                 })
                 .and_then(|d| d.conn.clone().map(|c| (c, d.binding_stamp())));
             let Some((c, binding_stamp)) = conn else {
@@ -842,7 +849,7 @@ impl Relay {
                 };
                 if i.devices
                     .get(&device)
-                    .is_none_or(|d| d.revoked || !d.call_binding_matches(&c))
+                    .is_none_or(|d| d.revoked || !d.wire_ready() || !d.call_binding_matches(&c))
                 {
                     return fail(
                         "device revoked or authorization changed; execution may be uncertain; not retried",
@@ -877,7 +884,7 @@ impl Relay {
         let still = i
             .devices
             .get(&device)
-            .filter(|d| !d.revoked && d.call_binding_matches(&record))
+            .filter(|d| !d.revoked && d.wire_ready() && d.call_binding_matches(&record))
             .and_then(|d| d.conn.as_ref())
             .is_some_and(|q| q.generation == c.generation);
         let result = if still {
@@ -2993,7 +3000,7 @@ mod dormant_client_binding_tests {
         let (tx, _rx) = mpsc::channel(1);
         let (stop, _stopped) = watch::channel(ConnectionStop::Running);
         let a = DeviceBinding::new("client-A".into(), grant, 1).unwrap();
-        let b = DeviceBinding::new("client-A".into(), grant, 2).unwrap();
+        let b = DeviceBinding::restored("client-A".into(), grant, 2, false).unwrap();
         let mut stale = RecordedCall::new(old, device, "read_file".into());
         stale.binding_stamp = Some(a.stamp());
         stale.deferred = true;
@@ -3121,5 +3128,76 @@ mod full_pending_pair_tests {
             StatusCode::NOT_FOUND
         );
         assert!(relay.inner.lock().unwrap().devices.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stale_wire_pending_tests {
+    use super::*;
+    use crate::device_binding::DeviceBinding;
+
+    #[tokio::test]
+    async fn pending_binding_refuses_even_artificial_stale_connection() {
+        let relay = Relay::new(&secret()).unwrap();
+        let id = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let grant = DeviceBinding::new("fixture-A".into(), Uuid::new_v4(), 1).unwrap();
+        let call_id = Uuid::new_v4();
+        let mut record = RecordedCall::new(call_id, id, "read_file".into());
+        record.binding_stamp = Some(grant.stamp());
+        record.deferred = true;
+        let (queue, mut rx) = mpsc::channel(1);
+        let (stop, _stopped) = watch::channel(ConnectionStop::Running);
+        {
+            let mut i = relay.inner.lock().unwrap();
+            i.devices.insert(
+                id,
+                Device {
+                    name: "synthetic".into(),
+                    token_hash: digest(&secret()),
+                    revoked: false,
+                    conn: Some(Connection {
+                        generation,
+                        release_version: None,
+                        queue,
+                        stop,
+                    }),
+                    binding: Some(grant),
+                },
+            );
+            i.calls.insert(call_id, record);
+        }
+        assert_eq!(
+            relay.list_mcp_for(Some("fixture-A"))[0]["status"],
+            "offline"
+        );
+        assert!(relay.select_device(None, Some("fixture-A")).is_none());
+        assert!(!relay.mark_executing(id, generation, call_id));
+        assert_eq!(
+            relay.call_result(call_id, Some("fixture-A"))["isError"],
+            true
+        );
+        assert_eq!(
+            relay.recent_deferred(20, Some("fixture-A"))["content"][0]["text"],
+            "[]"
+        );
+        assert_eq!(
+            relay
+                .dispatch_mcp(
+                    id,
+                    "read_file".into(),
+                    json!({"path":"synthetic"}),
+                    Some("fixture-A"),
+                )
+                .await["isError"],
+            true
+        );
+        assert_eq!(
+            relay
+                .dispatch_inner(id, "shutdown".into(), json!({}), None, None, true)
+                .await["isError"],
+            true
+        );
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 }
