@@ -1,0 +1,78 @@
+name: Actual native OS-user runtime signed-owner TLS proof
+on:
+  push:
+    branches: [test/full-runtime-native-linux-proof-once]
+permissions:
+  contents: read
+concurrency:
+  group: full-runtime-native-linux-proof
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact coherent product and fixture gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/full-runtime-native-linux-proof-once
+          test "$(git rev-parse HEAD^)" = 17344589af3124cc50466c2dcd57bd6a97564221
+          test "$(git rev-parse HEAD~1^{tree})" = 15108cfcce8024440431bbedfbaeadcb69aeff98
+          test "$(git rev-parse HEAD~2)" = 5fb235ae61457bbe8d508d98ff027b7597ca7588
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/full-runtime-native-linux-proof.yml
+          test "$(git rev-parse HEAD:tests/oidc_login.py)" = e48b91b58eb103c03d278977e82718817acb1244
+          test "$(git rev-parse HEAD:src/full_runtime_client.rs)" = ac6ed030cf5410697f0d27e89b70942e2f1ce021
+          test "$(git rev-parse HEAD:src/relay.rs)" = ad885a874875af0fd66692745a5fac6f5fe7da78
+          test "$(git rev-parse HEAD:src/os_user_kernel.rs)" = f51ae77ce8e033cbc2686a3fb330197242d42542
+          test "$(id -u)" != 0
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Disposable format and exact tested-source hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt
+          cargo +1.91.1 fmt --check
+          git diff --check
+          while IFS= read -r path; do
+            case "$path" in
+              examples/os_user_path_linux_probe.rs|examples/windows_os_user_path_probe.rs|examples/windows_os_user_resolver_probe.rs|src/agent_state_windows_install.rs|src/bin/agent.rs|src/bin/agent/install.rs|src/bin/agent/install_windows.rs|src/command_policy/posix.rs|src/db.rs|src/device_binding.rs|src/full_runtime_client.rs|src/lib.rs|src/os_user_file_kernel.rs|src/os_user_kernel.rs|src/process.rs|src/process/os_user_terminal_tests.rs|src/relay.rs|src/tools.rs|src/wire_full_runtime.rs) ;;
+              *) echo "Unexpected formatting change: $path"; exit 1 ;;
+            esac
+          done < <(git diff --name-only)
+          git diff --
+          for path in Cargo.lock Cargo.toml examples/os_user_path_linux_probe.rs examples/windows_os_user_path_probe.rs examples/windows_os_user_resolver_probe.rs src/agent_state_windows_install.rs src/bin/agent.rs src/bin/agent/install.rs src/bin/agent/install_windows.rs src/command_policy/posix.rs src/db.rs src/device_binding.rs src/full_runtime_client.rs src/lib.rs src/os_user_file_kernel.rs src/os_user_kernel.rs src/process.rs src/process/os_user_terminal_tests.rs src/relay.rs src/tools.rs src/wire_full_runtime.rs tests/oidc_login.py; do
+            printf 'TESTED BLOB %s %s\n' "$(git hash-object --path="$path" "$path")" "$path"
+          done
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-
+      - name: Compile actual native and relay binaries
+        run: cargo +1.91.1 build --locked --bin server --bin auth_server --bin agent
+      - run: cargo +1.91.1 test --locked --lib wire::full_runtime::tests
+      - run: cargo +1.91.1 test --locked --lib db::full_pending_transaction_tests
+      - run: cargo +1.91.1 test --locked --lib stale_wire_pending_tests
+      - name: Actual native ordinary-account owned terminal lifecycle
+        run: cargo +1.91.1 test --locked --lib process::os_user_terminal_tests::actual_os_user_native_terminal_lifecycle -- --ignored --nocapture
+      - name: Actual signed-owner installed native grant activation, core files, terminal and revocation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tests/oidc_login.py
+          test "$(id -u)" != 0
+          sha256sum target/debug/agent target/debug/server target/debug/auth_server
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- python3 -u "$2"' bash "$(id -un)" "$PWD/tests/oidc_login.py"
