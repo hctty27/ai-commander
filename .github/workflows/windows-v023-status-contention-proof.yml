@@ -1,0 +1,15 @@
+name: Actual Windows status contention isolated retry
+on:
+  push:
+    branches: ['experiment/windows-v023-status-contention-*']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Actual ordinary status contention and owner cleanup
+        shell: powershell
+        run: .\tests\windows_v021_tray_status_contention.ps1 -Script scripts/install-remote-windows-v0.2.3-candidate.ps1
