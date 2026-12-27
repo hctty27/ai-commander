@@ -1,0 +1,176 @@
+name: Actual dormant OS-user ordinary terminal kernel proof
+on:
+  push:
+    branches: ['test/os-user-terminal-actual-9f3800a']
+permissions:
+  contents: read
+concurrency:
+  group: os-user-terminal-actual-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-terminal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - name: Verify detached test-only product ref and parser provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = b5a304ab762ef95c65ad6ad729bd488eee1442ba
+          test "$(git rev-parse HEAD~4)" = 9f3800a46e464a53b95ee7d19ca745369e9a86c4
+          test "$(git rev-parse 'HEAD~4^{tree}')" = a22a4ea8c86efd4648fb6bc9011b95174ea9b067
+          expected="$(printf '%s\n' .github/workflows/os-user-terminal-actual-proof.yml tests/windows_os_user_terminal_proof.ps1)"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          expected="$(printf '%s\n' Cargo.lock Cargo.toml src/os_user_path.rs src/process.rs src/process/os_user_admission_tests.rs src/process/windows.rs tests/windows_policy_probe/src/lib.rs)"
+          test "$(git diff --name-only HEAD~4 HEAD^)" = "$expected"
+          test "$(git rev-parse 'HEAD:src/command_policy/posix.rs')" = 71b066987abecfd118443018d2ad89523b239f3f
+          test "$(git rev-parse 'HEAD:tests/windows_policy_probe/worker.ps1')" = 7dad51ba6ba4b5bc842f3c510bb428cbf2b60f5f
+          test "$(git rev-parse 'HEAD:src/process.rs')" = 55c14d2bb2c2016a75c11c72a2177a034651ef6c
+          test "$(git rev-parse 'HEAD:src/process/os_user_admission_tests.rs')" = 64914055ea2ac6b1764a53429bdc11b5aa49d252
+          test "$(git rev-parse 'HEAD:src/process/windows.rs')" = 4acd7f6c5d5931e134936ab16c19950d5c80f123
+          test "$(git rev-parse 'HEAD:Cargo.lock')" = 860af2ba7479c299ef0864d15fe235dc2c87d2ea
+          test "$(git show 'HEAD:Cargo.lock' | sha256sum | cut -d ' ' -f1)" = 834c3a268ce709c3b71ca7b7c89023a55b5835853ef1990205e3934fddacfb13
+          git diff --exit-code HEAD~4 HEAD -- src/bin src/lib.rs src/tools.rs src/local_policy.rs
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: os-user-terminal-actual-${{ runner.os }}
+      - name: Format only candidate and resolve dev-only dependencies without refreshing old packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kernel-terminal"
+          cargo +1.91.1 fmt --all
+          cargo +1.91.1 fmt --all --check
+          git diff --check
+          git diff --name-only | while read -r f; do
+            case "$f" in src/process.rs|src/process/os_user_admission_tests.rs|src/process/windows.rs|tests/windows_policy_probe/src/lib.rs) ;; *) exit 1 ;; esac
+          done
+          git hash-object src/process.rs src/process/os_user_admission_tests.rs src/process/windows.rs tests/windows_policy_probe/src/lib.rs
+          git diff -- src/process.rs src/process/os_user_admission_tests.rs src/process/windows.rs tests/windows_policy_probe/src/lib.rs > "$RUNNER_TEMP/kernel-terminal/rustfmt.patch"
+          echo KERNEL_RUSTFMT_PATCH_BEGIN
+          cat "$RUNNER_TEMP/kernel-terminal/rustfmt.patch"
+          echo KERNEL_RUSTFMT_PATCH_END
+          cargo +1.91.1 fetch --locked
+          cargo +1.91.1 metadata --locked --offline --no-default-features --features device-runtime --format-version=1 > "$RUNNER_TEMP/kernel-terminal/metadata.json"
+          git hash-object Cargo.lock
+          sha256sum Cargo.lock
+          git diff -- Cargo.lock > "$RUNNER_TEMP/kernel-terminal/lock.patch"
+          echo KERNEL_LOCK_PATCH_BEGIN
+          cat "$RUNNER_TEMP/kernel-terminal/lock.patch"
+          echo KERNEL_LOCK_PATCH_END
+          cp Cargo.lock "$RUNNER_TEMP/kernel-terminal/Cargo.lock"
+          python - <<'PY'
+          import subprocess,tomllib,pathlib
+          old=tomllib.loads(subprocess.check_output(["git","show","HEAD~4:Cargo.lock"],text=True))
+          new=tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          key=lambda p:(p["name"],p["version"],p.get("source"))
+          def resolve(spec,packages):
+              words=spec.split(" ",2)
+              candidates=[p for p in packages if p["name"]==words[0]]
+              if len(words)>1: candidates=[p for p in candidates if p["version"]==words[1]]
+              if len(words)>2:
+                  source=words[2]
+                  assert source.startswith("(") and source.endswith(")"),spec
+                  candidates=[p for p in candidates if p.get("source")==source[1:-1]]
+              assert len(candidates)==1,(spec,[key(p) for p in candidates])
+              return key(candidates[0])
+          def deps(package,packages):
+              return {resolve(spec,packages) for spec in package.get("dependencies",[])}
+          n={key(p):p for p in new["package"]}
+          parser=resolve("brush-parser 0.4.0",new["package"])
+          for p in old["package"]:
+              q=n.get(key(p))
+              assert q is not None,p
+              assert {k:v for k,v in p.items() if k!="dependencies"}=={k:v for k,v in q.items() if k!="dependencies"},(p,q)
+              expected=deps(p,old["package"])
+              if p["name"]=="ai-commander": expected.add(parser)
+              if p["name"]=="uuid" and p["version"]=="1.30.0": expected.add(resolve("uuid-rng-internal 1.30.0",new["package"]))
+              assert expected==deps(q,new["package"]),(p["name"],expected,deps(q,new["package"]))
+          assert len(old["package"])==401 and len(new["package"])==441
+          import json,os
+          md=json.loads(pathlib.Path(os.environ["RUNNER_TEMP"],"kernel-terminal","metadata.json").read_text(encoding="utf-8-sig"))
+          brush=next(p for p in md["packages"] if p["name"]=="brush-parser" and p["version"]=="0.4.0")
+          uuid=next(p for p in md["packages"] if p["name"]=="uuid" and p["version"]=="1.30.0")
+          uuid_dep=[d for d in brush["dependencies"] if d["name"]=="uuid"]
+          assert len(uuid_dep)==1 and "js" in uuid_dep[0]["features"],uuid_dep
+          internal=[d for d in uuid["dependencies"] if d["name"]=="uuid-rng-internal"]
+          assert internal and all(d.get("target") == 'cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none")))' for d in internal),internal
+          print("PASS exact prior lock metadata, two precise dev-resolution edges only, brush uuid/js and exact wasm target-only internal dependency",internal)
+          PY
+          baseline="$RUNNER_TEMP/kernel-terminal-baseline"
+          git worktree add --detach "$baseline" HEAD~4
+          trap 'git worktree remove --force "$baseline" || true' EXIT
+          for profile in device-runtime runtime; do
+            args=(--locked --offline --no-default-features --features "$profile" --edges normal,build,features --format "{p}|{f}")
+            (cd "$baseline"; cargo +1.91.1 tree "${args[@]}") > "$RUNNER_TEMP/kernel-terminal/$profile-before.txt"
+            cargo +1.91.1 tree "${args[@]}" > "$RUNNER_TEMP/kernel-terminal/$profile-after.txt"
+            python - "$RUNNER_TEMP/kernel-terminal/$profile-before.txt" "$RUNNER_TEMP/kernel-terminal/$profile-after.txt" <<'PY'
+          import pathlib,re,sys
+          def graph(p):
+              return re.sub(r"ai-commander v0\.1\.0 \([^\n)]*\)", "ai-commander v0.1.0",pathlib.Path(p).read_text(encoding="utf-8-sig"))
+          a,b=map(graph,sys.argv[1:])
+          if a!=b:
+              import difflib
+              print("".join(difflib.unified_diff(a.splitlines(True),b.splitlines(True)))[:65536])
+              raise SystemExit("Actual no-dev runtime normal/build/feature graph changed")
+          print("PASS exact normal/build/features graph unchanged",sys.argv[1])
+          PY
+          done
+          git worktree remove --force "$baseline"
+          trap - EXIT
+          cargo +1.91.1 tree --locked --offline --no-default-features --features device-runtime --edges features,normal,build,dev -i brush-parser > "$RUNNER_TEMP/kernel-terminal/dev-parser-tree.txt"
+          cat "$RUNNER_TEMP/kernel-terminal/dev-parser-tree.txt"
+      - name: Compile actual production library test binary offline, test-only admission
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --offline --no-default-features --features device-runtime --lib --no-run --message-format=json > "$RUNNER_TEMP/kernel-terminal/test-build.jsonl"
+          python - "$RUNNER_TEMP/kernel-terminal/test-build.jsonl" "$RUNNER_TEMP/kernel-terminal/exe.txt" <<'PY'
+          import json,sys,pathlib
+          rows=[json.loads(s) for s in pathlib.Path(sys.argv[1]).read_text().splitlines() if s.strip()]
+          exe=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="ai_commander" and r.get("profile",{}).get("test")]
+          assert len(exe)==1,exe
+          pathlib.Path(sys.argv[2]).write_text(exe[0])
+          print("Actual test executable:",exe[0])
+          PY
+          cmp Cargo.lock "$RUNNER_TEMP/kernel-terminal/Cargo.lock"
+      - name: Actual ordinary Linux token and no-egress local fixture
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$(cat "$RUNNER_TEMP/kernel-terminal/exe.txt")"
+          test "$(id -u)" -ne 0
+          sudo unshare --net -- bash -ceu '
+            exec runuser -u "$1" -- "$2" process::os_user_admission_tests::actual_os_user_admission_existing_process_lifecycle --exact --nocapture
+          ' _ "$(id -un)" "$exe" | tee "$RUNNER_TEMP/kernel-terminal/native-result.txt"
+          grep -F 'ACTUAL_ORDINARY_WRITE_LIST_READ_PIPELINE_OK' "$RUNNER_TEMP/kernel-terminal/native-result.txt"
+          grep -F 'ACTUAL_UNSEEN_WARNING' "$RUNNER_TEMP/kernel-terminal/native-result.txt"
+          grep -F 'ACTUAL_REFUSED_AND_MISMATCHED_NO_SPAWN' "$RUNNER_TEMP/kernel-terminal/native-result.txt"
+          grep -F 'ACTUAL_OWNED_SESSION_CLEANUP_OK' "$RUNNER_TEMP/kernel-terminal/native-result.txt"
+      - name: Actual ordinary Windows token in disposable account
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe=Get-Content -Raw "$env:RUNNER_TEMP/kernel-terminal/exe.txt"
+          & tests/windows_os_user_terminal_proof.ps1 -Candidate $exe | Tee-Object -FilePath "$env:RUNNER_TEMP/kernel-terminal/native-result.txt"
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-terminal-actual-${{ runner.os }}
+          path: ${{ runner.temp }}/kernel-terminal
