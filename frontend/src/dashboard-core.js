@@ -5,6 +5,8 @@ import { mountPairPanel } from './pairing.ts';
 import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
 import { mountAccountViews } from './account-view';
+import { mountAuthorizedClients } from './authorized-clients';
+import { readAuthorizedClients } from './authorized-clients-contract';
 import { emailAuthText } from './email-auth-copy';
 import { captureAccountFlow, readAccountCapabilities, submitAccount, linkGoogle } from './account-http';
 const zh={
@@ -30,16 +32,22 @@ const zh={
   "Connect your computers and use them with AI assistants.": "连接电脑，让 AI 助手直接协助你工作。",
   "Refresh": "刷新",
   "Registered devices": "已注册设备",
+  "Authorized clients": "已授权客户端",
+  "Authorized": "已授权",
+  "Client details": "客户端详情",
+  "Authorized at {time}": "授权时间：{time}",
+  "Loading authorized clients…": "正在加载已授权客户端…",
+  "Could not load authorized clients": "无法加载已授权客户端",
+  "No authorized clients yet.": "暂无已授权客户端。",
+  "Revoke client authorization": "撤销客户端授权",
+  "Revoke {name} for this account? The client must be authorized again. Devices remain paired.": "确定撤销 {name} 对当前账户的授权？该客户端需要重新授权，设备配对保留。",
+  "Client authorization revoked": "已撤销客户端授权",
   "Pair a device": "配对设备",
   "Install the client": "安装客户端",
   "Operating system": "操作系统",
-  "v0.2.3 · Run in a Linux terminal as the current OS user.": "v0.2.3 · 在 Linux 终端以当前系统账户运行。",
-  "v0.2.3 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.": "v0.2.3 · 普通权限的 64 位 PowerShell。管理员组登录后启动；标准本地账号使用开机任务。",
   "Installation command": "安装命令",
   "Copy command": "复制命令",
-  "HTTPS runs the installer directly; the package checksum is verified, not the script.": "HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。",
   "Copy the command from the field": "复制失败，请手动复制命令",
-  "Confirm OS account access locally, then select the MCP client. Action approvals stay separate; background startup needs local authorization.": "本机确认系统账号权限，配对时选择 MCP 客户端。操作审批独立；后台运行需本机授权。",
   "Verify the device": "验证设备",
   "Enter the code shown on your device.": "输入设备显示的验证码。",
   "Verification code": "验证码",
@@ -121,7 +129,7 @@ function applyLocale(){
  for(const n of document.querySelectorAll('[data-i18n]'))n.textContent=t(n.dataset.i18n);
  for(const n of document.querySelectorAll('[data-placeholder]'))n.placeholder=t(n.dataset.placeholder);
  for(const n of document.querySelectorAll('[data-aria]'))n.setAttribute('aria-label',t(n.dataset.aria));
- languageControl.setLocale(locale);themeControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);accountViews.setLocale(locale);
+ languageControl.setLocale(locale);themeControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);accountViews.setLocale(locale);authorizedClientView.setLocale(locale);
  if(loggedIn())renderDevices();
  if(lastMessage)$('message').textContent=t(lastMessage.key,lastMessage.values);
 }
@@ -132,7 +140,8 @@ function showError(error){if(error instanceof StaleSession)return;message(error 
 
 const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noticeTimer=null,refreshTimer=null;
 let sessionEpoch=0, sessionController=new AbortController(),authInitController=null,signoutPending=false;
-let accountCapabilities={enabled:false,registration:false,identity:null};
+let accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
+let authorizedClientRows=[],authorizedClientRevision=0;
 const accountFlow=captureAccountFlow(new URL(location.href),path=>history.replaceState(null,'',path));
 function ensureSession(epoch){if(epoch!==sessionEpoch)throw new StaleSession()}
 function combineSignal(outer){
@@ -235,9 +244,41 @@ async function deviceAction(kind,d){
 const deviceView=mountDevices(t,deviceRelease,deviceAction);
 function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale)}
 async function refresh(signal,epoch=sessionEpoch){ensureSession(epoch);if(!loggedIn())return;const d=await request('/devices','GET',undefined,signal,epoch);ensureSession(epoch);if(!loggedIn())return;devices=d;renderDevices()}
+async function refreshAuthorizedClients(epoch=sessionEpoch){
+ ensureSession(epoch);
+ if(!loggedIn()||!accountCapabilities.authorizedClients)return;
+ const revision=++authorizedClientRevision,controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),12000);
+ authorizedClientView.update(authorizedClientRows,'loading',epoch);
+ try{
+   const result=readAuthorizedClients(await request('/account/clients','GET',undefined,controller.signal,epoch));
+   ensureSession(epoch);
+   if(revision!==authorizedClientRevision)return;
+   authorizedClientRows=result;authorizedClientView.update(result,'ready',epoch);
+ }catch(e){
+   if(epoch!==sessionEpoch||revision!==authorizedClientRevision)return;
+   authorizedClientRows=[];authorizedClientView.update([],'error',epoch);
+ }finally{clearTimeout(deadline)}
+}
+async function revokeAuthorizedClient(client){
+ const epoch=sessionEpoch;
+ if(!loggedIn()||!accountCapabilities.authorizedClients||!authorizedClientRows.some(row=>row.client_id===client.client_id))return;
+ const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),15000);
+ try{
+   const result=await request('/account/clients/revoke','POST',{client_id:client.client_id},controller.signal,epoch);
+   ensureSession(epoch);
+   if(!result||result.revoked!==true)throw new UiError('Unexpected response');
+   authorizedClientRows=authorizedClientRows.filter(row=>row.client_id!==client.client_id);
+   ++authorizedClientRevision;
+   authorizedClientView.update(authorizedClientRows,'ready',epoch);
+   message('Client authorization revoked');
+ }catch(e){if(epoch===sessionEpoch)showError(e)}
+ finally{clearTimeout(deadline)}
+ if(epoch===sessionEpoch)await refreshAuthorizedClients(epoch);
+}
 function invalidateSession(){
  sessionController.abort();sessionController=new AbortController();sessionEpoch++;
- owner='';csrf='';devices=[];accountCapabilities.identity=null;clearInterval(refreshTimer);clearMessage();
+ owner='';csrf='';devices=[];accountCapabilities.identity=null;accountCapabilities.authorizedClients=false;clearInterval(refreshTimer);clearMessage();
+ authorizedClientRows=[];++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
  $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;
  accountViews.setIdentity(null);deviceView.update([],locale);pairView.reset();
@@ -259,6 +300,8 @@ async function enterDashboard(signal,epoch=sessionEpoch){
  $('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;
  const identity=accountCapabilities.identity;
  accountViews.setIdentity(identity);$('account-root').hidden=!identity;
+ $('authorized-clients').hidden=!accountCapabilities.authorizedClients;
+ if(accountCapabilities.authorizedClients)void refreshAuthorizedClients(epoch);
  const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);
  clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden)refresh(undefined,epoch).catch(e=>showError(e))},5000)
 }
@@ -310,7 +353,7 @@ async function initAuth(){
  invalidateSession();
  const epoch=sessionEpoch,controller=new AbortController();
  authInitController=controller;
- accountCapabilities={enabled:false,registration:false,identity:null};
+ accountCapabilities={enabled:false,registration:false,identity:null,authorizedClients:false};
  mode='loading';
  $('signin').hidden=true;
  $('app').hidden=true;
@@ -406,6 +449,7 @@ const pairView=mountPairPanel(locale,t,installCommands,
  showError,
  key=>{if(key)message(key,true);else {clearMatchingMessage('Enter the verification code.');clearMatchingMessage('Use the 12-character code (0–9, A–F).')}});
 const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
+const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient);
 const accountViews=mountAccountViews(locale,emailSubmit,googleLink,key=>{message(key,true);if(key==='Sign out before switching accounts.')$('retry').hidden=false},clearMatchingMessage,()=>void initAuth(),emailViewChanged);
 const initialTheme=readTheme();
 applyTheme(initialTheme,false);
@@ -417,7 +461,7 @@ $('reload').onclick=async()=>{
  const epoch=sessionEpoch;
  button.disabled=true;
  button.setAttribute('aria-busy','true');
- try{await refresh(undefined,epoch)}
+ try{await Promise.all([refresh(undefined,epoch),refreshAuthorizedClients(epoch)])}
  catch(e){showError(e)}
  finally{if(epoch===sessionEpoch){button.disabled=false;button.setAttribute('aria-busy','false')}}
 };
