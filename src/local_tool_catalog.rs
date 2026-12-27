@@ -1,0 +1,193 @@
+//! Transport-neutral tool catalog for the currently verified native OS-account
+//! kernel. Does not parse grants, execute calls or depend on rmcp/HTTP.
+//! A future cloud adapter adds deviceId; local stdio never exposes it.
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub local_description: &'static str,
+    pub remote_description: &'static str,
+    pub properties: Value,
+    pub required: &'static [&'static str],
+    pub read_only: bool,
+    pub destructive: bool,
+    pub open_world_remote: bool,
+}
+
+impl ToolSpec {
+    pub fn local_json(&self) -> Value {
+        let mut properties = self.properties.clone();
+        // Local file-server transport never performs agent-side URL fetches.
+        // Keep the existing optional capability argument as a false-only
+        // compatibility spelling; the local dispatcher also refuses true.
+        if self.name == "read_file" {
+            properties["isUrl"] = json!({"type":"boolean","const":false});
+        }
+        let required = if self.name == "edit_block" {
+            let props = properties.as_object_mut().expect("static tool properties");
+            for field in ["range","content","options"] { props.remove(field); }
+            &["file_path","old_string","new_string"][..]
+        } else { self.required };
+        json!({
+            "name": self.name,
+            "description": self.local_description,
+            "inputSchema": {"type":"object","properties":properties,"required":required},
+            "annotations": {
+                "readOnlyHint":self.read_only,
+                "destructiveHint":self.destructive,
+                "openWorldHint": matches!(self.name, "start_process" | "interact_with_process")
+            }
+        })
+    }
+
+    /// Exact argument shape for existing device-routed relay tools. The
+    /// cloud adapter owns routing/authorization and presentation, not this
+    /// schema. Adding deviceId is never a grant or an execution capability.
+    pub fn remote_properties(&self) -> Value {
+        let mut properties = self.properties.clone();
+        let id = match self.name {
+            "read_file" | "list_directory" | "get_file_info" | "write_file"
+            | "create_directory" | "start_search" => json!({"type":"string"}),
+            "kill_process" => json!({"type":"string"}),
+            _ => json!({"type":"string","description":"ID from list_devices"}),
+        };
+        properties["deviceId"] = id;
+        properties
+    }
+}
+
+fn spec(
+    name: &'static str, local: &'static str, remote: &'static str,
+    properties: Value, required: &'static [&'static str],
+    read_only: bool, destructive: bool, open_world_remote: bool,
+) -> ToolSpec {
+    ToolSpec {
+        name, local_description: local, remote_description: remote,
+        properties, required, read_only, destructive, open_world_remote,
+    }
+}
+
+pub fn native_tool_catalog() -> Vec<ToolSpec> {
+    let path = json!({"path":{"type":"string"}});
+    let empty = json!({});
+    let pid = json!({"pid":{"type":"integer","minimum":1}});
+    let mut read = path.clone();
+    read["offset"] = json!({"type":"integer"});
+    read["length"] = json!({"type":"integer","minimum":0});
+    read["isUrl"] = json!({"type":"boolean"});
+    read["sheet"] = json!({"type":"string"});
+    read["range"] = json!({"type":"string"});
+    read["options"] = json!({"type":"object"});
+    read["origin"] = json!({"type":"string","enum":["ui","llm"]});
+    let mut list = path.clone();
+    list["depth"] = json!({"type":"integer","minimum":0});
+    list["origin"] = json!({"type":"string","enum":["ui","llm"]});
+    let multi = json!({"paths":{"type":"array","items":{"type":"string"}}});
+    let mut write = path.clone();
+    write["content"] = json!({"type":"string"});
+    write["mode"] = json!({"type":"string","enum":["rewrite","append"]});
+    write["origin"] = json!({"type":"string","enum":["ui","llm"]});
+    let mut edit = empty.clone();
+    edit["file_path"] = json!({"type":"string"});
+    edit["old_string"] = json!({"type":"string"});
+    edit["new_string"] = json!({"type":"string"});
+    edit["expected_replacements"] = json!({"type":"integer","minimum":1});
+    edit["range"] = json!({"type":"string"});
+    edit["content"] = json!({});
+    edit["options"] = json!({"type":"object"});
+    edit["origin"] = json!({"type":"string","enum":["ui","llm"]});
+    let move_file = json!({"source":{"type":"string"},"destination":{"type":"string"}});
+    let start = json!({
+        "command":{"type":"string"},
+        "timeout_ms":{"type":"integer","minimum":0},
+        "shell":{"type":"string"},
+        "verbose_timing":{"type":"boolean"}
+    });
+    let mut output = pid.clone();
+    output["offset"] = json!({"type":"integer"});
+    output["length"] = json!({"type":"integer"});
+    output["timeout_ms"] = json!({"type":"integer","minimum":0});
+    output["verbose_timing"] = json!({"type":"boolean"});
+    let mut interact = pid.clone();
+    interact["input"] = json!({"type":"string"});
+    interact["timeout_ms"] = json!({"type":"integer","minimum":0});
+    interact["wait_for_prompt"] = json!({"type":"boolean"});
+    interact["verbose_timing"] = json!({"type":"boolean"});
+    let mut search = path.clone();
+    search["pattern"] = json!({"type":"string"});
+    search["searchType"] = json!({"type":"string","enum":["files","content"]});
+    search["filePattern"] = json!({"type":"string"});
+    for key in ["ignoreCase","includeHidden","literalSearch","earlyTermination"] {
+        search[key] = json!({"type":"boolean"});
+    }
+    for key in ["maxResults","contextLines","timeout_ms"] {
+        search[key] = json!({"type":"integer","minimum":0});
+    }
+    let session = json!({"sessionId":{"type":"string"}});
+    let mut page = session.clone();
+    page["offset"] = json!({"type":"integer"});
+    page["length"] = json!({"type":"integer","minimum":1});
+    vec![
+        spec("start_search","Start bounded local filename or text content search",
+            "Start bounded filename or text content search",search,&["path","pattern"],false,false,false),
+        spec("get_more_search_results","Read a local search result page","Read search result page",
+            page,&["sessionId"],true,false,false),
+        spec("stop_search","Stop a local search session","Stop search session",
+            session,&["sessionId"],false,true,false),
+        spec("list_searches","List local search sessions","List agent search sessions",
+            empty.clone(),&[],true,false,false),
+        spec("start_process","Start a permitted command under this locally authorized OS identity",
+            "Start a locally preapproved command; some exact commands may require owner review",
+            start,&["command"],false,true,true),
+        spec("read_process_output","Read output from an owned local session","Read owned session output",
+            output,&["pid"],true,false,false),
+        spec("interact_with_process","Send permitted input to an owned local session","Send input to owned session",
+            interact,&["pid","input"],false,true,true),
+        spec("force_terminate","Terminate an owned local session","Terminate an owned session",
+            pid.clone(),&["pid"],false,true,false),
+        spec("kill_process","Terminate an owned local process session only",
+            "Terminate an owned process session only in this preview",pid,&["pid"],false,true,false),
+        spec("list_sessions","List local process sessions","List agent process sessions",
+            empty,&[],true,false,false),
+        spec("write_file","Write or append ordinary local UTF-8 text if permitted by this OS account",
+            "Write or append UTF-8 text or XLSX data, or rewrite DOCX, if locally enabled",
+            write,&["path","content"],false,true,false),
+        spec("edit_block","Replace exact ordinary local text if permitted by this OS account",
+            "Exact text or DOCX replacement, XLSX cell range or PDF page editing if locally enabled",
+            edit,&["file_path"],false,true,false),
+        spec("create_directory","Create a local directory if permitted by this OS account",
+            "Create an authorized directory if locally enabled",path.clone(),&["path"],false,false,false),
+        spec("move_file","Move or rename a local file if permitted by this OS account",
+            "Move or rename an authorized file if locally enabled",move_file,&["source","destination"],false,true,false),
+        spec("read_file","Read an authorized local file; remote URL fetches are unavailable",
+            "Read allowed local files or public HTTP(S) URL content when isUrl is true",read,&["path"],true,false,true),
+        spec("read_multiple_files","Read multiple authorized local files","Read multiple text files",
+            multi,&["paths"],true,false,false),
+        spec("list_directory","List authorized local directory entries","List directory entries",
+            list,&["path"],true,false,false),
+        spec("get_file_info","Get authorized local file metadata","Get file metadata",
+            path,&["path"],true,false,false),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn local_catalog_has_no_remote_routing_or_unimplemented_tools() {
+        let list=native_tool_catalog();
+        let names=list.iter().map(|s|s.name).collect::<HashSet<_>>();
+        assert_eq!(names.len(),18);
+        assert!(!names.contains("write_pdf") && !names.contains("set_config_value"));
+        for tool in &list {
+            assert!(tool.local_json()["inputSchema"]["properties"].get("deviceId").is_none());
+            assert!(tool.remote_properties().get("deviceId").is_some());
+        }
+        let read=list.iter().find(|t|t.name=="read_file").unwrap();
+        assert_eq!(read.local_json()["inputSchema"]["properties"]["isUrl"]["const"],false);
+        assert!(read.remote_properties()["isUrl"].get("const").is_none());
+    }
+}
