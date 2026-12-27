@@ -1,0 +1,54 @@
+name: One-click preview.1 install actual release proof
+on:
+  push:
+    branches: [test/online-install-preview1-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact script blobs and syntax
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = 1bab8a03f1bb975d17e3acb672b42c7b141633bc
+          test "$(git rev-parse 'HEAD:scripts/install-remote-linux.sh')" = 45c44af3972d5c0aa3af9e2aa1a97a5142131b07
+          test "$(git rev-parse 'HEAD:tests/online_install_linux.py')" = ff9d69e53829b6236274a53daff611948e9a0dd6
+          sh -n scripts/install-remote-linux.sh
+          python3 -m py_compile tests/online_install_linux.py
+          sha256sum scripts/install-remote-linux.sh
+      - name: Real nonroot download, native install and synthetic foreground pairing
+        run: sudo python3 tests/online_install_linux.py
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact script blobs and syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse 'HEAD^') -ne '1bab8a03f1bb975d17e3acb672b42c7b141633bc') { throw 'wrong parent' }
+          if ((git rev-parse 'HEAD:scripts/install-remote-windows.ps1') -ne '3374d99a1c183de1600c344a3294f204e0a564db') { throw 'wrong script blob' }
+          if ((git rev-parse 'HEAD:tests/windows_online_install.ps1') -ne '0c40e7f5ba102fdbc5cce5026bfdc91e029b49cb') { throw 'wrong test blob' }
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install-remote-windows.ps1).Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'installer syntax error' }
+          (Get-FileHash -Algorithm SHA256 scripts/install-remote-windows.ps1).Hash
+      - name: Actual native standard-account download and verified install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_online_install.ps1
+          if (-not $?) { exit 1 }
