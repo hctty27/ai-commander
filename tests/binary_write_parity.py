@@ -222,7 +222,21 @@ with tempfile.TemporaryDirectory(prefix="aic-binary-write-") as td:
             check("ordinary text result and permission unchanged "+name,not actual[name].get("isError") and snapshot(root,name)==expect and (root/name).stat().st_mode&0o777==0o640)
             if refroot:
                 check("ordinary text bytes exactly original "+name,snapshot(root,name)==snapshot(refroot,name))
-        check("existing UTF16 append refusal unchanged; no encoding corruption",actual["utf16-append.txt"].get("isError") is True and snapshot(root,"utf16-append.txt")==initial["utf16-append.txt"])
+        if mode=="baseline":
+            check("historical baseline refuses existing UTF16 append",actual["utf16-append.txt"].get("isError") is True and snapshot(root,"utf16-append.txt")==initial["utf16-append.txt"])
+        else:
+            # Intentional improvement over the frozen original's unsafe mixed
+            # encoding and the earlier preview's refusal. This fixture is
+            # strictly valid BOM UTF-16LE, including the appended surrogate pair.
+            name="utf16-append.txt"
+            content=cases[name][0]
+            expect=initial[name]+content.encode("utf-16-le")
+            check("existing UTF16 append preserves exact encoded bytes and permission",
+                  not actual[name].get("isError") and snapshot(root,name)==expect
+                  and snapshot(root,name).decode("utf-16")=="原文"+content
+                  and (root/name).stat().st_mode&0o777==0o640)
+            if refroot:
+                check("UTF16 append intentionally avoids original mixed encoding",snapshot(root,name)!=snapshot(refroot,name))
         escaped=write(outside,"wrong","rewrite")
         check("binary classification cannot expand path authority",escaped.get("isError") is True and outside.read_bytes()==initial["rewrite.dat"])
         check("no staged leftovers",all(not p.name.startswith(".ai-commander-") for p in root.iterdir()))
