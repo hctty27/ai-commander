@@ -73,12 +73,20 @@ try {
     }
     $ready = Get-Content -LiteralPath $readyPath -Raw | ConvertFrom-Json
     Copy-Item -LiteralPath $ready.ca -Destination (Join-Path $fixture 'synthetic-ca.pem')
+    Copy-Item -LiteralPath $ready.wrong_ca -Destination (Join-Path $fixture 'synthetic-wrong-ca.pem')
+    $caPin=(Get-FileHash -LiteralPath $ready.ca -Algorithm SHA256).Hash.ToLowerInvariant()
+    $wrongCaPin=(Get-FileHash -LiteralPath $ready.wrong_ca -Algorithm SHA256).Hash.ToLowerInvariant()
     # Local synthetic script with no secret; use normal local-script policy.
     # Password never appears in commands, environment, logs, or on disk.
     $body = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
 $origin = '__ORIGIN__'
+$originBase=$origin.TrimEnd('/')
+$originUri=[Uri]$originBase
+if($originUri.Scheme -cne 'https' -or $originUri.Host -cne '127.0.0.1' -or $originUri.Port -le 0 -or $originUri.AbsolutePath -cne '/' -or $originUri.UserInfo -or $originUri.Query -or $originUri.Fragment){throw 'fixture must use exact loopback HTTPS origin'}
+$caPin='__CA_PIN__'
+$wrongCaPin='__WRONG_CA_PIN__'
 $expectedSid = '__SID__'
 $agent = Join-Path $base 'bin\agent.exe'
 $first = Join-Path $base 'first'
@@ -115,9 +123,9 @@ function Run-Binary([string]$exe,[string[]]$argv,[bool]$ok=$true,[string]$expect
     }
     return $out
 }
-# Only the local synthetic owner consent prompts are controlled by this
-# fixture. The actual installer script, Invoke-WebRequest TLS transport,
-# native installation/upgrade and WSS device behavior are all real.
+# Local synthetic owner consent prompts and loopback-only HTTPS transport
+# are fixture adapters. Actual installer package verification, native
+# installation/upgrade and WSS device behavior remain real.
 function Read-Host {
     param([string]$Prompt,[switch]$AsSecureString)
     if($AsSecureString -or $null -eq $global:AicOneclickFixtureAnswers -or $global:AicOneclickFixtureAnswers.Count -eq 0){throw 'unexpected prompt; no elevation or real account password allowed'}
@@ -152,24 +160,71 @@ function Check-Private([string]$path,[int]$mask) {
     $ace=$raw.DiscretionaryAcl[0]
     Check ($ace.AceType -eq [Security.AccessControl.AceType]::AccessAllowed -and $ace.AceFlags -eq [Security.AccessControl.AceFlags]::None -and $ace.SecurityIdentifier.Value -eq $expectedSid -and $ace.AccessMask -eq $mask) ('exact actual receipt owner ACE '+[IO.Path]::GetFileName($path))
 }
-$cert=$null;$certAdded=$false
+
+# The exact test CA never enters any Windows certificate store. Use the
+# already installed Git for Windows curl/OpenSSL process with its explicit
+# CA file and ordinary built-in certificate and hostname verification.
+# No certificate-validation callback, insecure flag, redirect, proxy or
+# global trust/configuration is used. Scope the adapter to synthetic URLs.
+function Invoke-FixtureHttps([string]$Uri,[string]$OutFile,[string]$Certificate) {
+    if($Uri -cnotin @("$originBase/tls-probe","$originBase/packages/first.zip","$originBase/packages/next.zip")){
+        throw 'fixture HTTPS adapter refuses any other endpoint'
+    }
+    $oldError=$ErrorActionPreference;$ErrorActionPreference='Continue'
+    try{
+        $output=& $curl --disable --silent --show-error --fail --noproxy '*' --proto '=https' --proto-redir '=https' --max-redirs 0 --connect-timeout 5 --max-time 30 --cacert $Certificate --output $OutFile --write-out '%{http_code}' $Uri 2>&1|Out-String
+        $code=$LASTEXITCODE
+    }finally{$ErrorActionPreference=$oldError}
+    $reported=$output.Trim() -replace '[A-Za-z0-9_-]{40,}','[redacted]'
+    if($reported.Length -gt 500){$reported=$reported.Substring(0,500)+'[truncated]'}
+    Add-Content -LiteralPath $report -Value ("FIXTURE HTTPS exit="+$code+' output='+$reported)
+    return @{Code=$code;Output=$output.Trim()}
+}
+function AssertFixtureCAAbsent {
+    $checkStore=[Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
+    try{
+        $checkStore.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+        Check ($checkStore.Certificates.Find([Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,$cert.Thumbprint,$false).Count -eq 0) 'synthetic CA absent from effective ordinary account root trust store'
+    }finally{$checkStore.Close()}
+}
+
+$cert=$null
 try {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     Check ($identity.User.Value -eq $expectedSid -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -and @($identity.Groups|Where-Object {$_.Value -eq 'S-1-5-32-544'}).Count -eq 0) 'actual fresh local standard account token'
-    Check ((Get-Command Invoke-WebRequest).CommandType -eq 'Cmdlet') 'real native PowerShell HTTPS downloader, no mock'
-    # Trust this one isolated CA only in the fresh synthetic user's own
-    # CurrentUser store; no machine store, validation bypass or shared trust.
-    $pem=[IO.File]::ReadAllText((Join-Path $base 'synthetic-ca.pem'))
+    Check ((Get-Command Invoke-WebRequest).CommandType -eq 'Cmdlet') 'unmodified native PowerShell HTTPS downloader exists; synthetic per-request CA adapter used in this fixture only'
+    $certFile=Join-Path $base 'synthetic-ca.pem'
+    $wrongCertFile=Join-Path $base 'synthetic-wrong-ca.pem'
+    Check ((Digest $certFile) -ceq $caPin -and (Digest $wrongCertFile) -ceq $wrongCaPin -and $caPin -cne $wrongCaPin) 'two independent generated CA files match exact parent fixture pins'
+    $pem=[IO.File]::ReadAllText($certFile)
     $der=[Convert]::FromBase64String(($pem -replace '-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s',''))
     $cert=[Security.Cryptography.X509Certificates.X509Certificate2]::new($der)
-    $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
-    try{
-        $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-        Check ($store.Certificates.Find([Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,$cert.Thumbprint,$false).Count -eq 0) 'synthetic CA was not already trusted'
-        $store.Add($cert);$certAdded=$true
-        Check ($store.Certificates.Find([Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,$cert.Thumbprint,$false).Count -eq 1) 'exact synthetic CA trusted only in ordinary account current-user store'
-    }finally{$store.Close()}
+    AssertFixtureCAAbsent
+    $curl=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Git\mingw64\bin\curl.exe'
+    Check ([IO.File]::Exists($curl)) 'trusted hosted Git curl executable present'
+    $version=(& $curl --disable --version|Out-String)
+    Check ($LASTEXITCODE -eq 0 -and $version -match '(OpenSSL|LibreSSL)/') 'hosted Git curl has actual explicit-CA-capable OpenSSL TLS backend'
+    $probe=Join-Path $localHome 'tls-probe.json'
+    Add-Content -LiteralPath $report -Value 'TLS STAGE wrong independent CA request, bounded 30 seconds; no HTTP expected'
+    $r=Invoke-FixtureHttps "$originBase/tls-probe" $probe $wrongCertFile
+    Check ($r.Code -eq 60 -and (-not(Test-Path -LiteralPath $probe) -or (Get-Item -LiteralPath $probe).Length -eq 0)) 'wrong independent CA rejected by actual TLS verification before any HTTP'
+    if(Test-Path -LiteralPath $probe){Remove-Item -LiteralPath $probe -Force}
+    Add-Content -LiteralPath $report -Value 'TLS STAGE exact scoped CA request, bounded 30 seconds'
+    $r=Invoke-FixtureHttps "$originBase/tls-probe" $probe $certFile
+    Check ($r.Code -eq 0 -and $r.Output -ceq '200' -and (([IO.File]::ReadAllText($probe)|ConvertFrom-Json).fixture -ceq 'AIC SYNTHETIC TLS PROBE')) 'actual loopback HTTPS with exact per-request CA and normal hostname verification'
+    Remove-Item -LiteralPath $probe -Force
+    # Define only after verifying the native built-in and the real HTTPS
+    # transport. This adapter is inside this disposable test worker only.
+    function Invoke-WebRequest {
+        param([string]$Uri,[switch]$UseBasicParsing,[string]$OutFile,[int]$TimeoutSec,[int]$MaximumRedirection)
+        if(-not $UseBasicParsing -or $TimeoutSec -ne 120 -or $MaximumRedirection -ne 5 -or $Uri -cnotin @("$originBase/packages/first.zip","$originBase/packages/next.zip")){throw 'unexpected fixture installer HTTPS request'}
+        $full=[IO.Path]::GetFullPath($OutFile)
+        $stage=[IO.Path]::GetDirectoryName($full)
+        if([IO.Path]::GetDirectoryName($stage) -ine $localHome -or [IO.Path]::GetFileName($stage) -cnotmatch '^aic-download-[0-9a-f]{32}$' -or [IO.Path]::GetFileName($full) -cne 'package.zip' -or (Test-Path -LiteralPath $full) -or ((Get-Item -LiteralPath $stage -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'fixture HTTPS output outside exact installer staging'}
+        $r=Invoke-FixtureHttps $Uri $full $certFile
+        if($r.Code -ne 0 -or $r.Output -cne '200' -or -not [IO.File]::Exists($full)){throw 'actual scoped fixture HTTPS transfer failed'}
+    }
     $utf8=[Text.UTF8Encoding]::new($false)
     $markers=@{first='PRIMARY';second='SECONDARY';third='THIRD';outside='OUTSIDE'}
     foreach($name in $markers.Keys){
@@ -278,17 +333,10 @@ try {
     Add-Content -LiteralPath $report -Value ("FAIL " + ($_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'))
     $failed = $true
 } finally {
-    if($certAdded){
-        try{
-            $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
-            try{
-                $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-                $store.Remove($cert)
-                Check ($store.Certificates.Find([Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,$cert.Thumbprint,$false).Count -eq 0) 'exact temporary synthetic CA removed from ordinary account trust store'
-            }finally{$store.Close()}
-        }catch{Add-Content -LiteralPath $report -Value 'FAIL synthetic CA cleanup';$failed=$true}
+    if($cert){
+        try{AssertFixtureCAAbsent}catch{Add-Content -LiteralPath $report -Value 'FAIL unexpected synthetic CA trust';$failed=$true}
+        $cert.Dispose()
     }
-    if($cert){$cert.Dispose()}
     foreach ($owned in @($prefix,$legacy,$invalid)) {
         if (Test-Path -LiteralPath $owned) {
             try { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
@@ -299,7 +347,7 @@ try {
 if ($failed) { exit 1 }
 exit 0
 '@
-    $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid)
+    $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid).Replace('__CA_PIN__',$caPin).Replace('__WRONG_CA_PIN__',$wrongCaPin)
     # CreateProcessWithLogonW has a small command-line bound. Use a short
     # -File invocation, not an oversized encoded command. No policy bypass.
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
@@ -315,7 +363,7 @@ exit 0
     Show-Evidence
     if ($null -eq $standard.ExitCode -or $standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
     $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
-    Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.scope_checks -eq 31 -and $counts.resume_checks -eq 7 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0 -and $counts.download_first -eq 4 -and $counts.download_next -eq 1) 'actual Windows standard-account one-click HTTPS package and installed v2 WSS lifecycle counts'
+    Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.scope_checks -eq 31 -and $counts.resume_checks -eq 7 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0 -and $counts.download_first -eq 4 -and $counts.download_next -eq 1 -and $counts.tls_probe -eq 1) 'actual Windows standard-account one-click HTTPS package and installed v2 WSS lifecycle counts'
     Get-Content -LiteralPath (Join-Path $mockDir 'server.out') | Write-Output
 } catch {
     $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'

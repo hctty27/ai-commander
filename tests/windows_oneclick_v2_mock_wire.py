@@ -33,12 +33,13 @@ first, second, third, outside = (fixture / name for name in ("first", "second", 
 state = fixture / "install" / "state"
 root.mkdir(parents=True, exist_ok=True)
 trusted, ca_key = ca(root, "foreground-synthetic-ca")
+wrong_trusted, _wrong_key = ca(root, "foreground-synthetic-unrelated-ca")
 cert, cert_key = leaf(root, trusted, ca_key, "foreground-synthetic-leaf")
 token = secrets.token_urlsafe(32)
 device_id = str(uuid.uuid4())
 device_code = secrets.token_urlsafe(32)
 expected_challenge = None
-stats = {"start": 0, "poll": 0, "ws": 0, "scope_checks": 0, "resume_checks": 0, "shutdown": 0, "revoke": 0, "errors": 0, "download_first": 0, "download_next": 0}
+stats = {"start": 0, "poll": 0, "ws": 0, "scope_checks": 0, "resume_checks": 0, "shutdown": 0, "revoke": 0, "errors": 0, "download_first": 0, "download_next": 0, "tls_probe": 0}
 guard = threading.Lock()
 
 def count(key):
@@ -202,6 +203,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            if self.path == "/tls-probe":
+                require(self.headers.get("Upgrade") is None, "ordinary HTTPS probe route")
+                count("tls_probe")
+                self.out(200, {"fixture": "AIC SYNTHETIC TLS PROBE"})
+                return
             if self.path in ("/packages/first.zip", "/packages/next.zip"):
                 key = self.path.split("/")[-1].split(".")[0]
                 require(self.headers.get("Upgrade") is None, "ordinary HTTPS package route")
@@ -320,6 +326,6 @@ for key, filename in [("first", "installer-first.ps1"), ("next", "installer-next
 (fixture / "fixture-pins.json").write_text(json.dumps({
     key: {name: value for name, value in row.items() if name != "path"} for key, row in packages.items()
 }), encoding="utf-8")
-(root / "ready.json").write_text(json.dumps({"origin": origin + "/", "ca": str(trusted)}), encoding="utf-8")
+(root / "ready.json").write_text(json.dumps({"origin": origin + "/", "ca": str(trusted), "wrong_ca": str(wrong_trusted)}), encoding="utf-8")
 print("MOCK Ready: loopback TLS only (not real relay)", flush=True)
 server.serve_forever()
