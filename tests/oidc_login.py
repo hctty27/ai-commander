@@ -944,6 +944,26 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             root_native_execute(issuer,ca_cert,BIN/'agent',approve_native_root,root_native_online,
                                 lambda tool,args:client_tool(dyn2,tool,args),
                                 lambda tool,args:client_tool(access,tool,args),revoke_native_root,check)
+        if os.environ.get('AIC_TEST_LINUX_PAIR_REPAIR')=='1':
+            from linux_pair_repair import execute as linux_pair_repair_execute
+            old_linux_agent=pathlib.Path(os.environ['AIC_TEST_OLD_LINUX_AGENT'])
+            def approve_linux_repair(code,requested_mode,name):
+                assert requested_mode in (mode,root_mode)
+                st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
+                check('actual Linux repair owner sees exact account scope and device name',st==200 and opts['device_name']==name and opts['requested_access']==requested_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
+                approval={'user_code':code,'selected_client_id':dynamic}
+                if requested_mode==root_mode:
+                    approval['requested_access']=requested_mode
+                st,response,_=req(issuer+'/device/approve',obj=approval,headers=full_headers)
+                check('actual Linux repair signed owner explicitly approves exact scope',st==200 and response=={'approved':True,'requested_access':requested_mode})
+            def repair_online(device):
+                st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+                assert st==200
+                return any(row['id']==device and row['status']=='online' for row in rows)
+            def repair_revoke(device):
+                check('actual Linux repair signed owner revokes selected device',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
+            linux_pair_repair_execute(issuer,ca_cert,old_linux_agent,BIN/'agent',approve_linux_repair,
+                                      repair_online,lambda tool,args:client_tool(dyn2,tool,args),repair_revoke,check)
         # Actual ordinary-account installed native agent -> signed owner pair ->
         # actual TLS WSS dormant verification. This is not a native Executor.
         import select, stat
