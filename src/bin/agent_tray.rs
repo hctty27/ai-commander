@@ -38,43 +38,46 @@ mod gui {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
-            WPARAM, RECT,
+            RECT, WPARAM,
         },
         Graphics::Gdi::{
-            CreateFontW, DeleteObject, GetStockObject, DEFAULT_GUI_FONT, COLOR_WINDOW, CreateSolidBrush, FillRect, HBRUSH,
-            COLOR_WINDOWTEXT, GetSysColor, GetSysColorBrush, SetTextColor, SetBkColor, HFONT,
-            CreateCompatibleDC, CreateDIBSection, SelectObject, DeleteDC, BITMAPINFO,
-            BI_RGB, DIB_RGB_COLORS, HBITMAP, MonitorFromPoint, GetMonitorInfoW, MONITORINFO,
-            MONITOR_DEFAULTTONEAREST,
+            BI_RGB, BITMAPINFO, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC,
+            CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, FillRect, GetMonitorInfoW, GetStockObject, GetSysColor,
+            GetSysColorBrush, HBITMAP, HBRUSH, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint, SelectObject, SetBkColor, SetTextColor,
         },
-        System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, Threading::CreateMutexW},
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Threading::CreateMutexW,
+        },
         UI::{
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-                IMAGE_ICON, KillTimer, LR_SHARED, LoadIconW, LoadImageW, MB_ICONERROR,
-                MB_OK, MF_STRING, MF_SEPARATOR, MSG, MessageBoxW, PostMessageW,
+                AdjustWindowRectEx, AppendMenuW, BS_DEFPUSHBUTTON, CreatePopupMenu,
+                CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow,
+                DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetMenuItemCount,
+                GetMenuState, GetMenuStringW, GetMessageW, GetSystemMetrics, IDC_ARROW, IDCANCEL,
+                IDOK, IMAGE_ICON, IsDialogMessageW, IsWindow, KillTimer, LR_SHARED, LoadCursorW,
+                LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MENUITEMINFOW, MF_BYPOSITION,
+                MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MessageBoxW, PostMessageW,
                 PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-                SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
-                WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL,
-                WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-                AdjustWindowRectEx, IsDialogMessageW, IsWindow, ShowWindow,
-                DrawIconEx, DI_NORMAL, SetMenuItemInfoW, MENUITEMINFOW, MIIM_BITMAP,
-                GetMenuItemCount, GetMenuStringW, GetMenuState, MF_BYPOSITION,
-                SetWindowTextW, SendMessageW, SW_RESTORE, SW_SHOWNORMAL,
-                WS_CAPTION, WS_SYSMENU, WS_POPUP, WS_CHILD, WS_VISIBLE, WS_TABSTOP,
-                WS_EX_CONTROLPARENT, BS_DEFPUSHBUTTON, SS_ICON, WM_SETFONT, WM_CTLCOLORSTATIC,
-                WM_NCDESTROY, IDOK, IDCANCEL, LoadCursorW, IDC_ARROW, WM_ERASEBKGND, GetClientRect,
+                SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
+                SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
+                TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
+                WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
+                WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
+                WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
             },
         },
     };
 
     const ICON: u32 = 1;
     const APP_ICON_RESOURCE: usize = 101;
+    const STATIC_ICON_STYLE: u32 = 0x0000_0003; // SS_ICON (Win32 static control)
     const CALLBACK: u32 = WM_APP + 1;
     const STATUS: usize = 1;
     const EXIT: usize = 2;
@@ -408,7 +411,12 @@ mod gui {
         }
     }
     fn tip(status: u8) -> String {
-        format!("AI Commander - {}", status_label(status))
+        let label = if chinese() {
+            panel_text(status, true).0
+        } else {
+            status_label(status)
+        };
+        format!("AI Commander - {label}")
     }
     fn notify(hwnd: HWND, action: u32, status: u8) -> bool {
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -449,23 +457,42 @@ mod gui {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetFocus(hwnd: HWND) -> HWND;
-        fn SystemParametersInfoW(action: u32, param: u32, data: *mut std::ffi::c_void, flags: u32) -> i32;
+        fn SystemParametersInfoW(
+            action: u32,
+            param: u32,
+            data: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> i32;
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn RegGetValueW(key: *mut std::ffi::c_void, subkey: *const u16, value: *const u16,
-            flags: u32, kind: *mut u32, data: *mut std::ffi::c_void, size: *mut u32) -> i32;
+        fn RegGetValueW(
+            key: *mut std::ffi::c_void,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut std::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
     }
     #[link(name = "dwmapi")]
     unsafe extern "system" {
-        fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const std::ffi::c_void, size: u32) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            attribute: u32,
+            value: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
     }
     fn owner_dpi(hwnd: HWND) -> u32 {
         // Win10 1607+ has GetDpiForWindow; older Windows can use the
         // normal DPI virtualization fallback without a loader dependency.
         unsafe {
             let module = GetModuleHandleW(wide("user32.dll").as_ptr());
-            if module.is_null() { return 96; }
+            if module.is_null() {
+                return 96;
+            }
             if let Some(proc) = GetProcAddress(module, b"GetDpiForWindow\0".as_ptr()) {
                 let get: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(proc);
                 return get(hwnd).clamp(96, 480);
@@ -475,17 +502,40 @@ mod gui {
     }
     fn dark_apps() -> bool {
         #[repr(C)]
-        struct Contrast { size: u32, flags: u32, scheme: *mut u16 }
-        let mut contrast = Contrast { size: std::mem::size_of::<Contrast>() as u32, flags: 0, scheme: null_mut() };
+        struct Contrast {
+            size: u32,
+            flags: u32,
+            scheme: *mut u16,
+        }
+        let mut contrast = Contrast {
+            size: std::mem::size_of::<Contrast>() as u32,
+            flags: 0,
+            scheme: null_mut(),
+        };
         let mut light = 1u32;
         let mut size = 4u32;
         unsafe {
-            if SystemParametersInfoW(0x0042, contrast.size, (&mut contrast as *mut Contrast).cast(), 0) == 0
-                || contrast.flags & 1 != 0 { return false; }
-            RegGetValueW(0x80000001u32 as i32 as isize as *mut _, 
+            if SystemParametersInfoW(
+                0x0042,
+                contrast.size,
+                (&mut contrast as *mut Contrast).cast(),
+                0,
+            ) == 0
+                || contrast.flags & 1 != 0
+            {
+                return false;
+            }
+            RegGetValueW(
+                0x80000001u32 as i32 as isize as *mut _,
                 wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
-                wide("AppsUseLightTheme").as_ptr(), 0x10, null_mut(),
-                (&mut light as *mut u32).cast(), &mut size) == 0 && size == 4 && light == 0
+                wide("AppsUseLightTheme").as_ptr(),
+                0x10,
+                null_mut(),
+                (&mut light as *mut u32).cast(),
+                &mut size,
+            ) == 0
+                && size == 4
+                && light == 0
         }
     }
     fn chinese() -> bool {
@@ -494,23 +544,56 @@ mod gui {
     fn choose(zh: bool, en: &'static str, cn: &'static str) -> &'static str {
         if zh { cn } else { en }
     }
-    fn local(en: &'static str, cn: &'static str) -> &'static str {
-        choose(chinese(), en, cn)
-    }
     fn panel_text(status: u8, zh: bool) -> (&'static str, &'static str) {
         match status {
-            CONNECTING => (choose(zh, "Connecting", "正在连接"), choose(zh,
-                "Establishing the authenticated native session.", "正在建立经过身份验证的本机连接。")),
-            READY => (choose(zh, "Connected", "已连接"), choose(zh,
-                "The native session is ready. Confirm online status in your dashboard.", "本机连接已就绪，可在管理页面确认在线状态。")),
-            RECONNECTING => (choose(zh, "Reconnecting", "正在重连"), choose(zh,
-                "The native agent is retrying a temporary connection failure.", "客户端正在重试临时连接故障。")),
-            STOPPING => (choose(zh, "Stopping safely", "正在安全停止"), choose(zh,
-                "The native agent is completing its owned cleanup.", "客户端正在完成本机资源清理。")),
-            STOPPED => (choose(zh, "Stopped", "已停止"), choose(zh,
-                "The native session has ended. Exit and reopen AI Commander to connect again.", "本机连接已结束。退出并重新打开 AI Commander 可再次连接。")),
-            _ => (choose(zh, "Connection or startup failed", "连接或启动失败"), choose(zh,
-                "Check the authenticated dashboard or run the normal installer. Pairing is retained.", "请检查管理页面或运行正常安装程序。已有配对保留。")),
+            CONNECTING => (
+                choose(zh, "Connecting", "正在连接"),
+                choose(
+                    zh,
+                    "Establishing the authenticated native session.",
+                    "正在建立经过身份验证的本机连接。",
+                ),
+            ),
+            READY => (
+                choose(zh, "Connected", "已连接"),
+                choose(
+                    zh,
+                    "The native session is ready. Confirm online status in your dashboard.",
+                    "本机连接已就绪，可在管理页面确认在线状态。",
+                ),
+            ),
+            RECONNECTING => (
+                choose(zh, "Reconnecting", "正在重连"),
+                choose(
+                    zh,
+                    "The native agent is retrying a temporary connection failure.",
+                    "客户端正在重试临时连接故障。",
+                ),
+            ),
+            STOPPING => (
+                choose(zh, "Stopping safely", "正在安全停止"),
+                choose(
+                    zh,
+                    "The native agent is completing its owned cleanup.",
+                    "客户端正在完成本机资源清理。",
+                ),
+            ),
+            STOPPED => (
+                choose(zh, "Stopped", "已停止"),
+                choose(
+                    zh,
+                    "The native session has ended. Exit and reopen AI Commander to connect again.",
+                    "本机连接已结束。退出并重新打开 AI Commander 可再次连接。",
+                ),
+            ),
+            _ => (
+                choose(zh, "Connection or startup failed", "连接或启动失败"),
+                choose(
+                    zh,
+                    "Check the authenticated dashboard or run the normal installer. Pairing is retained.",
+                    "请检查管理页面或运行正常安装程序。已有配对保留。",
+                ),
+            ),
         }
     }
     fn version_text(zh: bool) -> String {
@@ -537,7 +620,9 @@ mod gui {
                 if !self.body_font.is_null() {
                     DeleteObject(self.body_font as _);
                 }
-                if !self.dark_brush.is_null() { DeleteObject(self.dark_brush as _); }
+                if !self.dark_brush.is_null() {
+                    DeleteObject(self.dark_brush as _);
+                }
             }
         }
     }
@@ -549,7 +634,9 @@ mod gui {
     }
     fn close_panel() {
         if let Some(hwnd) = panel_hwnd() {
-            unsafe { DestroyWindow(hwnd); }
+            unsafe {
+                DestroyWindow(hwnd);
+            }
         }
     }
     fn update_panel(status: u8) {
@@ -565,16 +652,22 @@ mod gui {
     unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_COMMAND if (wp & 0xffff) == IDOK as usize || (wp & 0xffff) == IDCANCEL as usize => {
-                unsafe { DestroyWindow(hwnd); }
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
                 0
             }
             WM_CLOSE => {
-                unsafe { DestroyWindow(hwnd); }
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
                 0
             }
             WM_CTLCOLORSTATIC => unsafe {
                 let dc = wp as _;
-                let dark = PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.dark_brush)).unwrap_or(null_mut());
+                let dark = PANEL
+                    .with(|slot| slot.borrow().as_ref().map(|p| p.dark_brush))
+                    .unwrap_or(null_mut());
                 if !dark.is_null() {
                     SetTextColor(dc, 0x00ebebeb);
                     SetBkColor(dc, 0x00202020);
@@ -586,10 +679,15 @@ mod gui {
                 }
             },
             WM_ERASEBKGND => unsafe {
-                let dark = PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.dark_brush)).unwrap_or(null_mut());
+                let dark = PANEL
+                    .with(|slot| slot.borrow().as_ref().map(|p| p.dark_brush))
+                    .unwrap_or(null_mut());
                 if !dark.is_null() {
                     let mut bounds: RECT = std::mem::zeroed();
-                    if GetClientRect(hwnd, &mut bounds) != 0 { FillRect(wp as _, &bounds, dark); return 1; }
+                    if GetClientRect(hwnd, &mut bounds) != 0 {
+                        FillRect(wp as _, &bounds, dark);
+                        return 1;
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             },
@@ -611,23 +709,60 @@ mod gui {
     fn panel_font(dpi: u32, points: i32, weight: i32) -> HFONT {
         unsafe {
             CreateFontW(
-                -scale(points, dpi), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 0, 0,
+                -scale(points, dpi),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
                 wide("Segoe UI").as_ptr(),
             )
         }
     }
-    fn child_control(hwnd: HWND, class: &str, text: &str, style: u32, id: usize,
-        rect: (i32, i32, i32, i32), dpi: u32, font: HFONT) -> Result<HWND> {
+    fn child_control(
+        hwnd: HWND,
+        class: &str,
+        text: &str,
+        style: u32,
+        id: usize,
+        rect: (i32, i32, i32, i32),
+        dpi: u32,
+        font: HFONT,
+    ) -> Result<HWND> {
         let (x, y, w, h) = rect;
         let child = unsafe {
-            CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style, scale(x, dpi), scale(y, dpi),
-                scale(w, dpi), scale(h, dpi), hwnd, id as _, GetModuleHandleW(null()), null())
+            CreateWindowExW(
+                0,
+                wide(class).as_ptr(),
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                scale(x, dpi),
+                scale(y, dpi),
+                scale(w, dpi),
+                scale(h, dpi),
+                hwnd,
+                id as _,
+                GetModuleHandleW(null()),
+                null(),
+            )
         };
         ensure!(!child.is_null(), "Could not create status panel control.");
-        let selected = if font.is_null() { unsafe { GetStockObject(DEFAULT_GUI_FONT) as HFONT } } else { font };
+        let selected = if font.is_null() {
+            unsafe { GetStockObject(DEFAULT_GUI_FONT) as HFONT }
+        } else {
+            font
+        };
         if !selected.is_null() {
-            unsafe { SendMessageW(child, WM_SETFONT, selected as WPARAM, 1); }
+            unsafe {
+                SendMessageW(child, WM_SETFONT, selected as WPARAM, 1);
+            }
         }
         Ok(child)
     }
@@ -644,11 +779,21 @@ mod gui {
         wc.lpszClassName = class.as_ptr();
         // Registration remains valid when the panel is dismissed/reopened.
         let registered = unsafe { RegisterClassW(&wc) };
-        ensure!(registered != 0 || unsafe { GetLastError() } == 1410, "Could not register status panel.");
+        ensure!(
+            registered != 0 || unsafe { GetLastError() } == 1410,
+            "Could not register status panel."
+        );
         let dpi = owner_dpi(owner);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let mut bounds = RECT { left: 0, top: 0, right: scale(460, dpi), bottom: scale(278, dpi) };
-        unsafe { AdjustWindowRectEx(&mut bounds, style, 0, WS_EX_CONTROLPARENT); }
+        let mut bounds = RECT {
+            left: 0,
+            top: 0,
+            right: scale(460, dpi),
+            bottom: scale(278, dpi),
+        };
+        unsafe {
+            AdjustWindowRectEx(&mut bounds, style, 0, WS_EX_CONTROLPARENT);
+        }
         let mut pointer: POINT = unsafe { std::mem::zeroed() };
         let mut monitor: MONITORINFO = unsafe { std::mem::zeroed() };
         monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -664,39 +809,121 @@ mod gui {
             }
         }
         let hwnd = unsafe {
-            CreateWindowExW(WS_EX_CONTROLPARENT, class.as_ptr(),
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                class.as_ptr(),
                 wide(choose(zh, "AI Commander - Status", "AI Commander - 状态")).as_ptr(),
-                style, x, y, bounds.right - bounds.left,
-                bounds.bottom - bounds.top, owner, null_mut(), instance, null())
+                style,
+                x,
+                y,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                owner,
+                null_mut(),
+                instance,
+                null(),
+            )
         };
         ensure!(!hwnd.is_null(), "Could not create status panel.");
         let mut panel = StatusPanel {
-            hwnd, state: null_mut(), detail: null_mut(), close: null_mut(),
-            heading_font: panel_font(dpi, 23, 600), body_font: panel_font(dpi, 16, 400), zh,
-            dark_brush: if dark_apps() { unsafe { CreateSolidBrush(0x00202020) } } else { null_mut() },
+            hwnd,
+            state: null_mut(),
+            detail: null_mut(),
+            close: null_mut(),
+            heading_font: panel_font(dpi, 23, 600),
+            body_font: panel_font(dpi, 16, 400),
+            zh,
+            dark_brush: if dark_apps() {
+                unsafe { CreateSolidBrush(0x00202020) }
+            } else {
+                null_mut()
+            },
         };
         let result = (|| -> Result<()> {
-            let icon = child_control(hwnd, "STATIC", "", SS_ICON, 100,
-                (24, 20, 40, 40), dpi, null_mut())?;
-            unsafe { SendMessageW(icon, 0x0170, wc.hIcon as WPARAM, 0); } // STM_SETICON
-            child_control(hwnd, "STATIC", "AI Commander", 0, 101,
-                (78, 18, 350, 32), dpi, panel.heading_font)?;
-            child_control(hwnd, "STATIC", &version_text(zh), 0, 102,
-                (78, 53, 350, 24), dpi, panel.body_font)?;
+            let icon = child_control(
+                hwnd,
+                "STATIC",
+                "",
+                STATIC_ICON_STYLE,
+                100,
+                (24, 20, 40, 40),
+                dpi,
+                null_mut(),
+            )?;
+            unsafe {
+                SendMessageW(icon, 0x0170, wc.hIcon as WPARAM, 0);
+            } // STM_SETICON
+            child_control(
+                hwnd,
+                "STATIC",
+                "AI Commander",
+                0,
+                101,
+                (78, 18, 350, 32),
+                dpi,
+                panel.heading_font,
+            )?;
+            child_control(
+                hwnd,
+                "STATIC",
+                &version_text(zh),
+                0,
+                102,
+                (78, 53, 350, 24),
+                dpi,
+                panel.body_font,
+            )?;
             let (label, description) = panel_text(status, zh);
-            panel.state = child_control(hwnd, "STATIC", label, 0, 103,
-                (24, 94, 412, 34), dpi, panel.heading_font)?;
-            panel.detail = child_control(hwnd, "STATIC", description, 0, 104,
-                (24, 137, 412, 62), dpi, panel.body_font)?;
-            child_control(hwnd, "STATIC",
-                choose(zh, "Close this panel to keep AI Commander running.", "关闭此窗口不会退出 AI Commander。"),
-                0, 105, (24, 204, 412, 28), dpi, panel.body_font)?;
-            panel.close = child_control(hwnd, "BUTTON", choose(zh, "Close", "关闭"),
-                BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK as usize, (335, 236, 101, 30), dpi, panel.body_font)?;
+            panel.state = child_control(
+                hwnd,
+                "STATIC",
+                label,
+                0,
+                103,
+                (24, 94, 412, 34),
+                dpi,
+                panel.heading_font,
+            )?;
+            panel.detail = child_control(
+                hwnd,
+                "STATIC",
+                description,
+                0,
+                104,
+                (24, 137, 412, 62),
+                dpi,
+                panel.body_font,
+            )?;
+            child_control(
+                hwnd,
+                "STATIC",
+                choose(
+                    zh,
+                    "Close this panel to keep AI Commander running.",
+                    "关闭此窗口不会退出 AI Commander。",
+                ),
+                0,
+                105,
+                (24, 204, 412, 28),
+                dpi,
+                panel.body_font,
+            )?;
+            panel.close = child_control(
+                hwnd,
+                "BUTTON",
+                choose(zh, "Close", "关闭"),
+                BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+                IDOK as usize,
+                (335, 236, 101, 30),
+                dpi,
+                panel.body_font,
+            )?;
             Ok(())
         })();
         if let Err(error) = result {
-            unsafe { DestroyWindow(hwnd); }
+            unsafe {
+                DestroyWindow(hwnd);
+            }
             return Err(error);
         }
         if !panel.dark_brush.is_null() {
@@ -705,9 +932,7 @@ mod gui {
             let dark = 1i32;
             unsafe {
                 let ptr = (&dark as *const i32).cast();
-                if DwmSetWindowAttribute(hwnd, 20, ptr, 4) < 0 {
-                    DwmSetWindowAttribute(hwnd, 19, ptr, 4);
-                }
+                DwmSetWindowAttribute(hwnd, 20, ptr, 4);
             }
         }
         PANEL.with(|slot| *slot.borrow_mut() = Some(panel));
@@ -715,15 +940,26 @@ mod gui {
     }
     fn show_panel(owner: HWND, status: u8) -> Result<HWND> {
         let existing = panel_hwnd().filter(|h| unsafe { IsWindow(*h) != 0 });
-        let hwnd = if let Some(hwnd) = existing { hwnd } else {
+        let hwnd = if let Some(hwnd) = existing {
+            hwnd
+        } else {
             create_panel(owner, status, chinese())?
         };
         update_panel(status);
         let close = PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.close));
         unsafe {
-            ShowWindow(hwnd, if existing.is_some() { SW_RESTORE } else { SW_SHOWNORMAL });
+            ShowWindow(
+                hwnd,
+                if existing.is_some() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOWNORMAL
+                },
+            );
             SetForegroundWindow(hwnd);
-            if let Some(close) = close { SetFocus(close); }
+            if let Some(close) = close {
+                SetFocus(close);
+            }
         }
         Ok(hwnd)
     }
@@ -766,12 +1002,24 @@ mod gui {
             let instance = GetModuleHandleW(null());
             let cx = GetSystemMetrics(SM_CXSMICON);
             let cy = GetSystemMetrics(SM_CYSMICON);
-            if cx <= 0 || cy <= 0 || cx > 128 || cy > 128 { return null_mut(); }
-            let icon = LoadImageW(instance, APP_ICON_RESOURCE as *const u16,
-                IMAGE_ICON, cx, cy, LR_SHARED);
-            if icon.is_null() { return null_mut(); }
+            if cx <= 0 || cy <= 0 || cx > 128 || cy > 128 {
+                return null_mut();
+            }
+            let icon = LoadImageW(
+                instance,
+                APP_ICON_RESOURCE as *const u16,
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_SHARED,
+            );
+            if icon.is_null() {
+                return null_mut();
+            }
             let dc = CreateCompatibleDC(null_mut());
-            if dc.is_null() { return null_mut(); }
+            if dc.is_null() {
+                return null_mut();
+            }
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
             info.bmiHeader.biWidth = cx;
@@ -782,23 +1030,32 @@ mod gui {
             let mut bits = null_mut();
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if bitmap.is_null() || bits.is_null() {
-                if !bitmap.is_null() { DeleteObject(bitmap as _); }
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap as _);
+                }
                 DeleteDC(dc);
                 return null_mut();
             }
             std::ptr::write_bytes(bits as *mut u8, 0, (cx * cy * 4) as usize);
             let before = SelectObject(dc, bitmap as _);
             if before.is_null() || before as isize == -1 {
-                DeleteObject(bitmap as _); DeleteDC(dc); return null_mut();
+                DeleteObject(bitmap as _);
+                DeleteDC(dc);
+                return null_mut();
             }
             let drawn = DrawIconEx(dc, 0, 0, icon as _, cx, cy, 0, null_mut(), DI_NORMAL);
             SelectObject(dc, before);
             DeleteDC(dc);
-            if drawn == 0 { DeleteObject(bitmap as _); return null_mut(); }
+            if drawn == 0 {
+                DeleteObject(bitmap as _);
+                return null_mut();
+            }
             bitmap
         }
     }
-    fn create_tray_menu(zh: bool) -> Result<(windows_sys::Win32::UI::WindowsAndMessaging::HMENU, HBITMAP)> {
+    fn create_tray_menu(
+        zh: bool,
+    ) -> Result<(windows_sys::Win32::UI::WindowsAndMessaging::HMENU, HBITMAP)> {
         unsafe {
             let menu = CreatePopupMenu();
             ensure!(!menu.is_null(), "Could not create tray menu.");
@@ -806,7 +1063,8 @@ mod gui {
             let exit = wide(choose(zh, "Exit AI Commander", "退出 AI Commander"));
             if AppendMenuW(menu, MF_STRING, STATUS, status.as_ptr()) == 0
                 || AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0
-                || AppendMenuW(menu, MF_STRING, EXIT, exit.as_ptr()) == 0 {
+                || AppendMenuW(menu, MF_STRING, EXIT, exit.as_ptr()) == 0
+            {
                 DestroyMenu(menu);
                 anyhow::bail!("Could not create tray menu actions.");
             }
@@ -825,7 +1083,9 @@ mod gui {
         }
     }
     fn menu(hwnd: HWND) {
-        if MENU_OPEN.with(|open| open.replace(true)) { return; }
+        if MENU_OPEN.with(|open| open.replace(true)) {
+            return;
+        }
         let result = create_tray_menu(chinese());
         match result {
             Ok((menu, bitmap)) => unsafe {
@@ -835,7 +1095,9 @@ mod gui {
                 let choice = TrackPopupMenu(menu, TPM_RETURNCMD, point.x, point.y, 0, hwnd, null());
                 PostMessageW(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(menu);
-                if !bitmap.is_null() { DeleteObject(bitmap as _); }
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap as _);
+                }
                 MENU_OPEN.with(|open| open.set(false));
                 match choice as usize {
                     STATUS => show_status(hwnd),
@@ -1088,12 +1350,65 @@ mod gui {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[repr(C)]
+        struct ProcessMemoryCountersEx {
+            cb: u32,
+            faults: u32,
+            peak_working_set: usize,
+            working_set: usize,
+            peak_paged_pool: usize,
+            paged_pool: usize,
+            peak_nonpaged_pool: usize,
+            nonpaged_pool: usize,
+            pagefile: usize,
+            peak_pagefile: usize,
+            private_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetProcessMemoryInfo(
+                process: HANDLE,
+                counters: *mut ProcessMemoryCountersEx,
+                size: u32,
+            ) -> i32;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetGuiResources(process: HANDLE, flag: u32) -> u32;
+        }
+        fn resources() -> (u32, u32, usize, usize) {
+            unsafe {
+                let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+                let mut c: ProcessMemoryCountersEx = std::mem::zeroed();
+                c.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+                let size = c.cb;
+                assert_ne!(K32GetProcessMemoryInfo(process, &mut c, size), 0);
+                (
+                    GetGuiResources(process, 0),
+                    GetGuiResources(process, 1),
+                    c.working_set,
+                    c.private_usage,
+                )
+            }
+        }
         #[test]
         fn localized_panel_labels_are_distinct_and_safe() {
             for zh in [false, true] {
-                let labels: Vec<_> = (CONNECTING..=FAILED).map(|state| panel_text(state, zh).0).collect();
-                assert_eq!(labels.iter().collect::<std::collections::HashSet<_>>().len(), 6);
-                assert!(panel_text(READY, zh).1.contains(if zh { "管理页面" } else { "dashboard" }));
+                let labels: Vec<_> = (CONNECTING..=FAILED)
+                    .map(|state| panel_text(state, zh).0)
+                    .collect();
+                assert_eq!(
+                    labels
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    6
+                );
+                assert!(panel_text(READY, zh).1.contains(if zh {
+                    "管理页面"
+                } else {
+                    "dashboard"
+                }));
                 assert!(!version_text(zh).is_empty());
             }
             assert_eq!(scale(24, 96), 24);
@@ -1107,7 +1422,12 @@ mod gui {
                 let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
                 String::from_utf16_lossy(&text[..len.max(0) as usize])
             }
-            unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe extern "system" fn owner_proc(
+                hwnd: HWND,
+                msg: u32,
+                wp: WPARAM,
+                lp: LPARAM,
+            ) -> LRESULT {
                 unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
             }
             unsafe {
@@ -1118,8 +1438,20 @@ mod gui {
                 wc.lpfnWndProc = Some(owner_proc);
                 wc.lpszClassName = owner_class.as_ptr();
                 assert_ne!(RegisterClassW(&wc), 0);
-                let owner = CreateWindowExW(0, owner_class.as_ptr(), wide("Test owner").as_ptr(),
-                    0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
+                let owner = CreateWindowExW(
+                    0,
+                    owner_class.as_ptr(),
+                    wide("Test owner").as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                );
                 assert!(!owner.is_null());
                 for zh in [false, true] {
                     let first = create_panel(owner, CONNECTING, zh).unwrap();
@@ -1134,7 +1466,11 @@ mod gui {
                         let actual = PANEL.with(|slot| {
                             let slot = slot.borrow();
                             let panel = slot.as_ref().unwrap();
-                            (window_text(panel.state), window_text(panel.detail), window_text(panel.close))
+                            (
+                                window_text(panel.state),
+                                window_text(panel.detail),
+                                window_text(panel.close),
+                            )
                         });
                         assert_eq!(actual.0, label);
                         assert_eq!(actual.1, detail);
@@ -1152,15 +1488,56 @@ mod gui {
                     assert_eq!(IsWindow(owner), 1);
                     let (menu, bitmap) = create_tray_menu(zh).unwrap();
                     assert_eq!(GetMenuItemCount(menu), 3);
-                    for (position, expected) in [(0, choose(zh, "Status", "查看状态")), (2, choose(zh, "Exit AI Commander", "退出 AI Commander"))] {
+                    for (position, expected) in [
+                        (0, choose(zh, "Status", "查看状态")),
+                        (2, choose(zh, "Exit AI Commander", "退出 AI Commander")),
+                    ] {
                         let mut label = [0u16; 128];
-                        let len = GetMenuStringW(menu, position, label.as_mut_ptr(), label.len() as i32, MF_BYPOSITION);
-                        assert_eq!(String::from_utf16_lossy(&label[..len.max(0) as usize]), expected);
+                        let len = GetMenuStringW(
+                            menu,
+                            position,
+                            label.as_mut_ptr(),
+                            label.len() as i32,
+                            MF_BYPOSITION,
+                        );
+                        assert_eq!(
+                            String::from_utf16_lossy(&label[..len.max(0) as usize]),
+                            expected
+                        );
                     }
                     assert_ne!(GetMenuState(menu, 1, MF_BYPOSITION) & MF_SEPARATOR, 0);
                     DestroyMenu(menu);
-                    if !bitmap.is_null() { DeleteObject(bitmap as _); }
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap as _);
+                    }
                 }
+                let idle = resources();
+                assert!(idle.1 > 0, "actual Win32 owner USER resource expected");
+                let open = create_panel(owner, READY, false).unwrap();
+                ShowWindow(open, SW_SHOWNORMAL);
+                let visible = resources();
+                close_panel();
+                for i in 0..32 {
+                    let opened = create_panel(owner, READY, i % 2 == 0).unwrap();
+                    ShowWindow(opened, SW_SHOWNORMAL);
+                    assert_eq!(show_panel(owner, RECONNECTING).unwrap(), opened);
+                    close_panel();
+                    let (menu, bitmap) = create_tray_menu(i % 2 == 0).unwrap();
+                    DestroyMenu(menu);
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap as _);
+                    }
+                }
+                let closed = resources();
+                println!(
+                    "actual native UI resources GDI/USER/working/private bytes: idle={idle:?}, panel={visible:?}, after32={closed:?}"
+                );
+                assert_eq!(
+                    (closed.0, closed.1),
+                    (idle.0, idle.1),
+                    "GDI/USER resources must return to warmed idle count"
+                );
+                assert!(panel_hwnd().is_none());
                 DestroyWindow(owner);
             }
         }
