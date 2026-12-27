@@ -1,0 +1,72 @@
+name: Windows synthetic HTTPS one-click v2 policy proof
+on:
+  push:
+    branches:
+      - 'experiment/windows-oneclick-v2-https-startup-*'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual-oneclick:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact detached installer and already green native v2 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "cd666d540fb73a901a824dc6bbb9fd730b037537"
+          test "$(git rev-parse HEAD^^)" = "362ae1fe9a0a8128cbf126f9422544a23b789b9b"
+          test "$(git rev-parse HEAD^^^)" = "162aa7f47a63d2484faa95fa896cf46dae091d41"
+          test "$(git rev-parse 'HEAD~3^{tree}')" = "69fcee1095756b8bed7bd53bebc98f1ac535c092"
+          test "$(git rev-parse 'HEAD:scripts/install-remote-windows-persistent-v2.ps1')" = "2144332963dfa293712bf6dd1d64031bb7d95df6"
+          test "$(git rev-parse 'HEAD:scripts/windows-boot-task.ps1')" = "97704bb2920391996da3900d8667a73ae935cc61"
+          test "$(git rev-parse 'HEAD:tests/windows_oneclick_v2_mock_wire.py')" = "f415115ce72e983a6a1596911bfdb996303ada7b"
+          test "$(git rev-parse 'HEAD:tests/windows_oneclick_v2.ps1')" = "4a038d137021237a3e2153769e633da321b205a0"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/windows-oneclick-v2-https-proof.yml"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ | tr '\n' ' ')" = "tests/windows_oneclick_v2.ps1 tests/windows_oneclick_v2_mock_wire.py "
+          git diff --exit-code HEAD^^^ HEAD -- src Cargo.toml Cargo.lock scripts/install-remote-windows.ps1 scripts/install-remote-windows-current.ps1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Parse local fixture and exact installer without execution
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($path in @('scripts/install-remote-windows-persistent-v2.ps1','scripts/windows-boot-task.ps1','tests/windows_oneclick_v2.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path,[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+          python -m py_compile tests/windows_oneclick_v2_mock_wire.py
+          if($LASTEXITCODE -ne 0){exit 1}
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - name: Actual disposable ordinary Windows account HTTPS archive, explicit local consent, native v2 WSS and stopped upgrade
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_oneclick_v2.ps1 -Agent target/debug/agent.exe
+          if (-not $?) { exit 1 }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit 1 }
