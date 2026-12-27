@@ -1,0 +1,84 @@
+name: DOCX entity search candidate (isolated)
+on:
+  push:
+    branches: [test/docx-entity-search-candidate-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact candidate and baseline ancestry
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 13b3e2cbd86234c2a80c25e24b7a0868c5baa28d
+          test "$(git rev-parse HEAD^^)" = e2694ea991aa39a2abb30b6141fab6e5a9b146a0
+          test "$(git rev-parse HEAD^^^)" = 8cb9acc6be7aabbec2d2e071ab0af112ac02741c
+          test "$(git rev-parse '13b3e2cbd86234c2a80c25e24b7a0868c5baa28d^{tree}')" = 16d128416df2724aaa9b3db666184dbfe55a1255
+          test "$(git rev-parse 'e2694ea991aa39a2abb30b6141fab6e5a9b146a0^{tree}')" = de367f2cdb4a3fa0aa0a446cf13d1ae2ff970293
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/docx-entity-search-candidate.yml
+          test "$(git diff --name-only HEAD^^ HEAD^ | wc -l)" = 2
+          test "$(git rev-parse 'HEAD:src/office_search.rs')" = 4a0423c24bd4133c88c49203f9a647e1d8d28ffc
+          test "$(git rev-parse 'HEAD:tests/upstream_docx_entity_search_candidate.mjs')" = 3c5afe5f5ef0395b4da7787f55a5db66a8de2b51
+          test "$(git rev-parse 'HEAD^^:src/office_search.rs')" = fa0ee891e9e1802ce2cd13c4327c09656e7143cb
+          test "$(git rev-parse 'HEAD:examples/search_reference.rs')" = fd25d99c5b85c6bce106499826a083025c55ee80
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          git rev-parse HEAD^{tree} > evidence/tree.txt
+          git worktree add --detach "$RUNNER_TEMP/old-docx" HEAD^^
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+      - name: Build frozen original
+        working-directory: frozen-upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:src/search-manager.ts')" = f37df7539d4853e66b76be73a463ef33bcba1d0d
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          git rev-parse HEAD > ../evidence/upstream-commit.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Build distinct binaries and test actual three-way comparison
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          if cargo +1.91.1 fmt --check > evidence/fmt.log 2>&1; then echo PASS > evidence/fmt-verdict.txt; else echo FAIL > evidence/fmt-verdict.txt; cat evidence/fmt.log; fi
+          cargo +1.91.1 test --locked --release --lib docx_search_visible_entities | tee evidence/unit.log
+          (cd "$RUNNER_TEMP/old-docx" && CARGO_TARGET_DIR="$RUNNER_TEMP/old-docx-target" cargo +1.91.1 build --locked --release --example search_reference)
+          cargo +1.91.1 build --locked --release --example search_reference
+          cp "$RUNNER_TEMP/old-docx-target/release/examples/search_reference" "$RUNNER_TEMP/old-docx-bin"
+          cp target/release/examples/search_reference "$RUNNER_TEMP/new-docx-bin"
+          sha256sum "$RUNNER_TEMP/old-docx-bin" "$RUNNER_TEMP/new-docx-bin" > evidence/binary-sha256.txt
+          test "$(cut -d' ' -f1 evidence/binary-sha256.txt | sort -u | wc -l)" = 2
+          node --check tests/upstream_docx_entity_search_candidate.mjs
+          node tests/upstream_docx_entity_search_candidate.mjs "$PWD/frozen-upstream" "$RUNNER_TEMP/old-docx-bin" "$RUNNER_TEMP/new-docx-bin" "$PWD/evidence" | tee evidence/compare.log
+          test -s evidence/visible.docx
+          test -s evidence/malformed.docx
+          test -s evidence/candidate-wires.json
+          sha256sum evidence/*.json evidence/*.docx evidence/compare.log > evidence/wires-sha256.txt
+          git diff --exit-code
+          grep -qx PASS evidence/fmt-verdict.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: docx-entity-search-candidate
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
