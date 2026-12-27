@@ -1,0 +1,97 @@
+name: OS-user receipt v3 nonactivating schema proof
+on:
+  push:
+    branches: ['test/os-user-receipt-v3-bd7cbaa']
+permissions:
+  contents: read
+concurrency:
+  group: os-user-receipt-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  schema-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact nonactivating candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 72e5aee7906f22e8dc45ad582403a179e80d80b5
+          test "$(git rev-parse HEAD^^)" = bd7cbaa12fc15f66cfd8369debf0e39e2b36c81a
+          test "$(git rev-parse 'HEAD~2^{tree}')" = 3ce51be428a73de3ae86d824b9c5121d7410932e
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/os-user-receipt-proof.yml"
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "$(printf '%s\n' src/local_policy.rs src/local_policy_os_user.rs)"
+          test "$(git rev-parse 'HEAD:src/local_policy.rs')" = 602b8d1dc2629f9b065c4f0b8fcb3405dcbea192
+          test "$(git rev-parse 'HEAD:src/local_policy_os_user.rs')" = 15ec2d29f2376a6fea83b611f521438c421b18e5
+      - uses: actions/checkout@v4
+        if: runner.os == 'Linux'
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - name: Exact frozen default blocklist inventory
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C frozen-upstream rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git -C frozen-upstream rev-parse 'HEAD:src/config-manager.ts')" = 4cb89f2d5fdc3fd0b81b1cd192fbdbcdcd5251fd
+          python3 - <<'PY'
+          import pathlib,re
+          original=pathlib.Path("frozen-upstream/src/config-manager.ts").read_text()
+          original=original.split("blockedCommands: [",1)[1].split("],",1)[0]
+          native=pathlib.Path("src/local_policy_os_user.rs").read_text()
+          native=native.split("pub const FROZEN_DEFAULT_BLOCKED_COMMANDS: &[&str] = &[",1)[1].split("];",1)[0]
+          old=re.findall(r'"([a-z]+)"',original)
+          new=re.findall(r'"([a-z]+)"',native)
+          assert len(old)==33 and old==new,(old,new)
+          print("PASS exact 33 ordered frozen default blocklist entries (inventory only, no command parser verdict claim)")
+          PY
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Format candidate only and record tested source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt --all
+          cargo +1.91.1 fmt --check
+          test "$(git diff --name-only)" = src/local_policy_os_user.rs || test -z "$(git diff --name-only)"
+          git diff --check
+          git hash-object --path=src/local_policy_os_user.rs src/local_policy_os_user.rs
+          git diff -- src/local_policy_os_user.rs > "$RUNNER_TEMP/receipt-rustfmt.patch"
+          test "$(wc -c < "$RUNNER_TEMP/receipt-rustfmt.patch")" -le 65536
+          echo RECEIPT_RUSTFMT_PATCH_BEGIN
+          cat "$RUNNER_TEMP/receipt-rustfmt.patch"
+          echo RECEIPT_RUSTFMT_PATCH_END
+          cp src/local_policy_os_user.rs "$RUNNER_TEMP/receipt-formatted.rs"
+      - name: Native local receipt and existing restricted policy tests
+        run: |
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib local_policy:: -- --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: os-user-schema-proof-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/receipt-rustfmt.patch
+            ${{ runner.temp }}/receipt-formatted.rs
