@@ -90,6 +90,16 @@ function New-PrivateFile([string]$path,[byte[]]$bytes) {
     $stream=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,$rights,[IO.FileShare]::Read,4096,[IO.FileOptions]::None,$acl)
     try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally {$stream.Dispose()}
 }
+# Start-Process -Credential can inherit the runner administrator's TEMP.
+# Compile the test-only NTFS identity helper in an ordinary-owner-created
+# disposable directory; never change another user's permissions.
+$workerTemp=Join-Path $lab 'worker-temp'
+New-Item -ItemType Directory -Path $workerTemp | Out-Null
+$tempOwner=[IO.Directory]::GetAccessControl($workerTemp).GetOwner([Security.Principal.SecurityIdentifier]).Value
+Check ($tempOwner -ceq '__SID__') 'ordinary worker owns private fixture compiler temp'
+$env:TEMP=$workerTemp
+$env:TMP=$workerTemp
+Check ([IO.Path]::GetTempPath().TrimEnd('\') -ceq $workerTemp.TrimEnd('\')) 'compiler temp resolves only to disposable worker directory'
 Add-Type -TypeDefinition @"
 using System;
 using System.IO;
