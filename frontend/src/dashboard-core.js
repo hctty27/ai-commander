@@ -25,8 +25,9 @@ const zh={
   "1. Install the client": "1. 安装客户端",
   "Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.": "在需要连接的电脑上，用普通账号运行命令，无需管理员或 root 权限。",
   "Operating system": "操作系统",
-  "Paste into a Linux terminal.": "复制到 Linux 终端运行。",
-  "Paste into ordinary 64-bit Windows PowerShell.": "复制到普通权限的 64 位 Windows PowerShell 运行。",
+  "v0.2.0 · Paste into a Linux terminal.": "v0.2.0 · 复制到 Linux 终端运行。",
+  "v0.2.1 · Run in non-elevated x64 PowerShell. Admin-group accounts start at sign-in; standard local accounts use a boot task.": "v0.2.1 · 在普通权限的 64 位 PowerShell 中运行。管理员组账号登录后启动；标准本地账号使用开机任务。",
+  "Platform not reported · check the installer version": "系统未上报 · 请查看对应安装版本",
   "Installation command": "安装命令",
   "Copy command": "复制命令",
   "The command downloads and directly executes the installer over HTTPS. The installer verifies the package checksum before installation; the command does not separately verify the downloaded script.": "命令通过 HTTPS 下载并直接执行安装脚本。脚本会在安装前验证发布包的校验值；命令本身不独立验证下载的脚本。",
@@ -132,7 +133,7 @@ async function request(path,method='GET',body){
 }
 // Checked against the published GitHub release; updated only after a new
 // release is actually published. No external queries or automatic upgrades.
-const publishedReleases=Object.freeze({Preview:'v0.1.0-preview.1',Stable:'v0.2.0'});
+const publishedReleases=Object.freeze({Preview:'v0.1.0-preview.1'});
 function parseReleaseTag(raw){
  if(typeof raw!=='string'||raw.length>64)return null;
  const m=/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(raw);
@@ -159,12 +160,16 @@ function deviceRelease(d){
  const tag=d.status==='online'?parseReleaseTag(d.release_version):null;
  if(!tag)return {label:t('Version not reported')};
  const info={label:t('Device-reported {version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
- // Release notices remain advisory and compare only the same channel.
+ // Stable releases differ by platform; the device wire reports only a version.
+ // Never infer OS from a name, a version, or a browser/device request.
+ if(tag.channel==='Stable'){
+  info.status=t('Platform not reported · check the installer version');
+  return info;
+ }
+ // Preview notices remain advisory and compare only that same channel.
  const publishedRelease=publishedReleases[tag.channel];
  const published=parseReleaseTag(publishedRelease);
- if(tag.channel==='Stable'&&!published){
-  info.status=t('No stable release listed');
- }else if(published?.channel===tag.channel){
+ if(published?.channel===tag.channel){
   const order=compareReleaseTags(tag,published),preview=tag.channel==='Preview';
   if(order<0){
    info.link=t(preview?'Preview update available: {version}':'Stable update available: {version}',{version:publishedRelease});

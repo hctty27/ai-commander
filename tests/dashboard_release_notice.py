@@ -15,8 +15,9 @@ CASES=[
  ("equal", "v0.1.0-preview.1", "online"),
  ("newer", "v0.1.0-preview.10", "online"),
  ("stable", "v0.1.0", "online"),
- ("stable-equal", "v0.2.0", "online"),
- ("stable-newer", "v0.2.1", "online"),
+ ("stable-linux", "v0.2.0", "online"),
+ ("stable-windows", "v0.2.1", "online"),
+ ("stable-future", "v0.2.2", "online"),
  ("other-pre", "v0.1.0-rc.1", "online"),
  ("unknown", None, "online"),
  ("invalid", "v0.1.0-preview.01", "online"),
@@ -26,7 +27,6 @@ CASES=[
  ("build", "v0.1.0-preview.1+local.001", "online"),
 ]
 RELEASE="https://github.com/hctty27/ai-commander/releases/tag/v0.1.0-preview.1"
-STABLE_RELEASE="https://github.com/hctty27/ai-commander/releases/tag/v0.2.0"
 def fixture(page):
     requests=[]
     def route(r):
@@ -71,17 +71,18 @@ def check(page, lang, width):
     assert row("older").locator(".version-update").get_attribute("href")==RELEASE
     assert ("可升级预览版" if zh else "Preview update available") in row("older").inner_text()
     assert ("仅支持手动升级" if zh else "Manual upgrade only") in row("older").inner_text()
-    assert page.locator(".version-update").count()==2
+    assert page.locator(".version-update").count()==1
     for name in ["equal","build"]:
         assert ("与当前已发布预览版一致" if zh else "Matches published preview") in row(name).inner_text()
     assert ("高于当前已发布预览版" if zh else "Newer than the published preview") in row("newer").inner_text()
-    assert row("stable").locator(".version-update").get_attribute("href")==STABLE_RELEASE
-    assert ("可升级稳定版" if zh else "Stable update available") in row("stable").inner_text()
-    assert ("仅支持手动升级" if zh else "Manual upgrade only") in row("stable").inner_text()
-    assert ("与当前已发布稳定版一致" if zh else "Matches published stable version") in row("stable-equal").inner_text()
-    assert ("高于当前已发布稳定版" if zh else "Newer than the published stable version") in row("stable-newer").inner_text()
-    assert not row("stable-equal").locator(".version-update").count()
-    assert not row("stable-newer").locator(".version-update").count()
+    for name in ["stable","stable-linux","stable-windows","stable-future"]:
+        # Version alone cannot tell which platform issued it.
+        box=row(name).locator(".row-version")
+        assert box.locator(".version-status").inner_text()==("系统未上报 · 请查看对应安装版本" if zh else "Platform not reported · check the installer version")
+        assert not box.locator(".version-update").count()
+        assert ("可升级稳定版" if zh else "Stable update available") not in box.inner_text()
+        assert ("与当前已发布稳定版一致" if zh else "Matches published stable version") not in box.inner_text()
+        assert ("高于当前已发布稳定版" if zh else "Newer than the published stable version") not in box.inner_text()
     assert ("稳定版" if zh else "Stable") in row("stable").inner_text()
     assert ("预发布版" if zh else "Pre-release") in row("other-pre").inner_text()
     assert not page.locator(".row-version img").count()

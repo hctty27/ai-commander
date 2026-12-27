@@ -19,7 +19,7 @@ const visibleClients=computed(()=>full.value?(locked.value?full.value.eligible_c
 const canApprove=computed(()=>Boolean(verified.value&&!pending.value&&(!full.value||(selectedClientId.value!==null&&visibleClients.value.some(c=>c.client_id===selectedClientId.value)))))
 watch(()=>props.resetNonce,()=>{generation++;code.value='';verified.value=null;selectedClientId.value=null;pending.value=false})
 const text=(key:string)=>{void props.locale;return props.translate(key)}
-const hint=computed(()=>text(os.value==='linux'?'Paste into a Linux terminal.':'Paste into ordinary 64-bit Windows PowerShell.'))
+const hint=computed(()=>text(os.value==='linux'?'v0.2.0 · Paste into a Linux terminal.':'v0.2.1 · Run in non-elevated x64 PowerShell. Admin-group accounts start at sign-in; standard local accounts use a boot task.'))
 async function verify() {
   const revision=++generation
   pending.value=true

@@ -6,15 +6,53 @@ AI Commander service, not the vendor's hosted Desktop Commander service.
 
 ## Hosted one-command setup
 
-Run the following command in ordinary Windows PowerShell as an existing local standard account, not as administrator:
+Run the following command in ordinary Windows PowerShell under the intended non-elevated current Windows account (including a filtered administrator-member account), not with Run as administrator:
 
 ```powershell
 irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex
 ```
 
-The v0.1.0 current installer verifies its exact published archive, executable and boot-helper checksums. Select existing authorized directories, per-directory file permissions and any exact shell commands; review the choices locally. The default normal setup requests explicit consent for persistent startup. After first pairing, it stops its own initial console process before preparing the verified password-based BootTrigger task. Registering requires a separate local administrator/UAC confirmation and the ordinary account's password entered in the local prompt. It does not grant additional rights, use SYSTEM, or transmit the password. Real unattended Windows reboot remains unverified; task registration and demand start are distinct from a machine reboot. An explicit foreground-only installation remains available. Repeating an existing installation never silently widens local grants or installs a new task.
+### Windows v0.2.1
 
-## Install as the dedicated ordinary account
+The installer verifies the exact Windows package, native agent, tray
+executable and boot helper before use. Fresh installations request one
+explicit local OS-user consent; the owner selects the authorized client in the
+dashboard. The device runs with the ordinary current Windows account's
+permissions, without elevation or a default dedicated file folder.
+
+An existing compatible v0.2.0 OS-user installation is upgraded only after
+explicit approval and when its native runtime is stopped. Its local consent,
+device name and pairing are retained. Repeating v0.2.1 reports that it is
+already current without downloading, changing startup or re-pairing.
+
+For eligible ordinary local accounts the installer can configure boot startup
+with a separate explicit local administrator confirmation and password prompt.
+For non-elevated filtered administrator-member or other accounts not eligible
+for that boot path, it uses the current user's sign-in startup task. The
+agent runs without a console; the native tray provides local status and Exit
+in an interactive session. Tray Exit stops the current local session; it does\nnot uninstall the device or revoke its pairing. Full v3 uninstall is not\nincluded in this startup update. A failed startup-task transition is reported and
+the existing startup entry is retained rather than falsely reporting online.
+Actual unattended Windows reboot and real Explorer sign-in startup on a user
+device have not been verified; hosted demand-start and native no-console
+lifecycle tests are not equivalent to either.
+
+If the same version is installed but startup needs repair, use the explicit
+repair option after stopping the current agent:
+
+```powershell
+irm https://ai-commander.hcsi.cc/install/windows-repair.ps1 | iex
+```
+
+The versioned v0.2.1 repair route is also available at\n\`https://ai-commander.hcsi.cc/install/v0.2.1/windows-repair.ps1\`. The repair operation asks for local approval and does not silently change an
+existing boot task into a sign-in task or widen a device grant.
+
+## Legacy restricted installations (v1/v2 local receipts)
+
+The following manual directory and command policy instructions describe
+legacy restricted installations, not the default v0.2.1 OS-user installer.
+Existing restricted grants are not automatically migrated.
+
+### Install as the dedicated ordinary account
 
 Obtain the intended verified Windows x64 `agent.exe` and independently
 published release SHA-256 value. Check the exact intended commit and artifact
@@ -56,7 +94,7 @@ dashboard before authorizing. Wait for `Device ready`. Ctrl+C stops the agent
 while preserving its credential. Reconnect uses the saved credential and
 never silently changes the selected origin or local policy.
 
-## Optional boot task without an interactive Windows login
+### Optional boot task without an interactive Windows login
 
 Foreground operation does not require the scheduler. If persistent boot
 operation is intentionally desired, first pair successfully under the dedicated
@@ -112,7 +150,7 @@ does not delete local state, credentials or authorized files. Review the
 account's batch-logon right separately with the administrator. Do not run
 interactive and boot modes concurrently.
 
-## Stop, revoke and uninstall
+### Stop, revoke and uninstall
 
 Stop foreground or scheduled operation before upgrade or removal. Disconnection
 retains authorization; Dashboard Revoke or explicit stopped

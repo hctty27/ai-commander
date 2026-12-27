@@ -13,6 +13,7 @@ use ai_commander::agent_state::{
 use ai_commander::local_policy::os_user::{LegacyScope, OsUserReceiptV3};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -21,7 +22,7 @@ use std::{
 const STATE: &str = "state";
 const BINARY: &str = "agent.exe";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX]  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX]  # stopped device; mandatory observed-image CAS for v3 OS-user; retry exact target after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -484,6 +485,193 @@ fn decode_journal(bytes: &[u8], prefix: &WindowsInstallPrefix) -> Result<Upgrade
     Ok(journal)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OsUserUpgradeJournal {
+    old: Launch,
+    new_sha256: String,
+    old_launch_sha256: String,
+    pair_fingerprint: String,
+}
+
+fn bytes_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Only an independently verified external artifact can replace a stopped
+/// paired v3 executable. The same launch lock held by existing v0.2 runtime
+/// prevents overlap. The exclusively held journal then blocks both old and
+/// new runtimes while the old launch handle is released for atomic rename.
+fn upgrade_os_user(
+    mut prefix: WindowsInstallPrefix,
+    initial: Launch,
+    source: &MappedArtifact,
+    digest: &str,
+    from_digest: Option<&str>,
+) -> Result<()> {
+    let expected = from_digest
+        .context("OS-user upgrade requires --from-sha256 for the observed installed executable")?;
+    validate_dormant_config(&initial)?;
+    let receipt = initial
+        .os_user_grant
+        .as_ref()
+        .context("missing local OS-user receipt")?;
+    prefix.bind_dormant_anchor(&initial.root, receipt.relay_origin(), receipt)?;
+    let launch = prefix.launch_record()?;
+    let current: Launch =
+        serde_json::from_slice(launch.bytes()).context("invalid launch configuration")?;
+    ensure!(
+        current == initial,
+        "launch configuration changed before upgrade lock"
+    );
+    validate_dormant_config(&current)?;
+    let lock = prefix.lock_dormant_upgrade(&launch)?;
+    let observed_launch = launch.bytes().to_vec();
+    ensure!(
+        serde_json::to_vec_pretty(&current)? == observed_launch,
+        "OS-user upgrade requires the exact canonical stored launch"
+    );
+    let held_pair = prefix.dormant_upgrade_pair_record()?;
+    let paired: OsUserPairRecord = serde_json::from_slice(held_pair.bytes())
+        .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+    paired.validate_local_binding(receipt)?;
+    let pair_fingerprint = prefix.dormant_upgrade_pair_fingerprint(&held_pair)?;
+    let installed = prefix.installed_executable()?;
+    ensure!(
+        installed.digest() == expected,
+        "installed executable changed since OS-user upgrade confirmation"
+    );
+
+    let (journal, journal_handle) = if let Some(handle) = prefix.journal_record()? {
+        let journal: OsUserUpgradeJournal =
+            serde_json::from_slice(handle.bytes()).context("invalid OS-user upgrade journal")?;
+        validate_dormant_config(&journal.old)?;
+        ensure!(
+            validate_digest(&journal.new_sha256)? == journal.new_sha256
+                && journal.new_sha256 == digest
+                && journal.new_sha256 != journal.old.sha256
+                && validate_digest(&journal.old_launch_sha256)? == journal.old_launch_sha256
+                && bytes_digest(&serde_json::to_vec_pretty(&journal.old)?)
+                    == journal.old_launch_sha256
+                && validate_digest(&journal.pair_fingerprint)? == journal.pair_fingerprint,
+            "interrupted OS-user upgrade requires the same verified artifact and valid journal"
+        );
+        ensure!(
+            journal.pair_fingerprint == pair_fingerprint,
+            "OS-user upgrade journal pairing receipt changed"
+        );
+        (journal, handle)
+    } else {
+        ensure!(
+            installed.digest() == current.sha256,
+            "installed executable checksum mismatch"
+        );
+        if current.sha256 == digest {
+            println!("Verified Windows OS-user agent already at requested checksum; no changes.");
+            return Ok(());
+        }
+        let journal = OsUserUpgradeJournal {
+            old: current.clone(),
+            new_sha256: digest.to_owned(),
+            old_launch_sha256: bytes_digest(&observed_launch),
+            pair_fingerprint: pair_fingerprint.clone(),
+        };
+        let bytes = serde_json::to_vec(&journal)?;
+        ensure!(
+            bytes.len() <= MAX_CONFIG + 1024,
+            "upgrade journal exceeds size bound"
+        );
+        let mut next = current.clone();
+        next.sha256 = digest.to_owned();
+        ensure!(
+            serde_json::to_vec_pretty(&next)?.len() <= MAX_CONFIG,
+            "launch configuration too large"
+        );
+        ensure!(
+            prefix.dormant_upgrade_pair_fingerprint(&held_pair)? == pair_fingerprint,
+            "OS-user pairing receipt changed before journal publication"
+        );
+        let handle = prefix.publish_journal(&bytes)?;
+        (journal, handle)
+    };
+    let mut next = journal.old.clone();
+    next.sha256 = digest.to_owned();
+    validate_dormant_config(&next)?;
+    let next_bytes = serde_json::to_vec_pretty(&next)?;
+    ensure!(
+        next_bytes.len() <= MAX_CONFIG,
+        "launch configuration too large"
+    );
+    ensure!(
+        (current == journal.old && bytes_digest(&observed_launch) == journal.old_launch_sha256)
+            || (current == next && observed_launch == next_bytes),
+        "OS-user upgrade journal does not match exact stored launch"
+    );
+    ensure!(
+        (current == journal.old && installed.digest() == journal.old.sha256)
+            || installed.digest() == next.sha256,
+        "unexpected installed checksum during OS-user upgrade"
+    );
+    paired.validate_local_binding(
+        next.os_user_grant
+            .as_ref()
+            .context("missing local OS-user receipt")?,
+    )?;
+
+    // Held DELETE-access journal with SHARE_READ excludes another upgrader;
+    // both old/new runtime check the journal is absent before and after their
+    // launch lock. Drop the no-delete launch handles only after this durable
+    // exclusion is in place. No new state directory or credential is made.
+    drop(lock);
+    drop(launch);
+    if installed.digest() != next.sha256 {
+        prefix.replace_binary(installed, source, digest)?;
+    } else {
+        drop(installed);
+    }
+    ensure!(
+        prefix.dormant_upgrade_pair_fingerprint(&held_pair)? == pair_fingerprint,
+        "OS-user pairing receipt changed during executable replacement"
+    );
+    if current != next {
+        let old = prefix.launch_record()?;
+        ensure!(
+            old.bytes() == observed_launch.as_slice(),
+            "OS-user launch changed during upgrade"
+        );
+        prefix.replace_launch(old, &next_bytes)?;
+    }
+    let final_launch = prefix.launch_record()?;
+    ensure!(
+        final_launch.bytes() == next_bytes.as_slice(),
+        "final OS-user launch mismatch"
+    );
+    validate_dormant_config(&next)?;
+    paired.validate_local_binding(
+        next.os_user_grant
+            .as_ref()
+            .context("missing local OS-user receipt")?,
+    )?;
+    let verified = prefix.installed_executable()?;
+    ensure!(
+        verified.digest() == digest,
+        "final upgraded OS-user executable checksum mismatch"
+    );
+    ensure!(
+        prefix.dormant_upgrade_pair_fingerprint(&held_pair)? == pair_fingerprint,
+        "final OS-user pairing receipt changed"
+    );
+    // Hold final launch/image/pair while removing only the exact journal.
+    // No claim of NTFS power-loss metadata durability.
+    prefix.finish_journal(journal_handle)?;
+    drop(verified);
+    drop(final_launch);
+    println!(
+        "Verified Windows OS-user agent upgraded. Existing local consent and paired credential retained; no device was started."
+    );
+    Ok(())
+}
+
 pub fn upgrade(args: &[String]) -> Result<()> {
     require_unprivileged("upgrade as a dedicated non-admin device user")?;
     let (mut path, mut digest, mut from_digest) = (None, None, None);
@@ -511,6 +699,9 @@ pub fn upgrade(args: &[String]) -> Result<()> {
     let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
     let initial: Launch =
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+    if initial.version == 3 || initial.os_user_grant.is_some() {
+        return upgrade_os_user(prefix, initial, &source, &digest, from_digest.as_deref());
+    }
     require_restricted_launch(initial.version, initial.os_user_grant.as_ref())?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
