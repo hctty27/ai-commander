@@ -1,0 +1,20 @@
+name: Actual Windows ordinary private tray status sharing and replacement
+on:
+  push:
+    branches: ['experiment/windows-v021-status-sharing-*']
+permissions:
+  contents: read
+jobs:
+  actual-private-status:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Actual PS5 ordinary NTFS owner-private status contention and terminal controls
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_v021_tray_status_contention.ps1
+          if(-not $?){exit 1}
