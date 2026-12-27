@@ -1,0 +1,33 @@
+name: Verify exact unified Windows executable and tray icon
+on:
+  push:
+    branches: [test/windows-unified-icon-once]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD^) -cne '2dfe620b124ff6b988872164780688d1e2a8c515'){throw 'wrong core source'}
+          if((git rev-parse 'HEAD:assets/ai-commander.ico') -cne 'fff13cfaf5ec087b20e5e9550445cf759fc896d7'){throw 'wrong icon'}
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          if($LASTEXITCODE){throw 'pinned toolchain unavailable'}
+          cargo +1.91.1 fmt --all
+          if($LASTEXITCODE){throw 'fmt failed'}
+          git diff
+          foreach($p in @('build.rs','src/bin/agent_tray.rs','Cargo.toml','Cargo.lock','assets/ai-commander.ico')){Write-Host "TESTED BLOB $p $(git hash-object $p)"}
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --bin agent-tray
+          if($LASTEXITCODE){throw 'native build failed'}
+          python tests/windows_unified_icon.py target/debug/agent.exe target/debug/agent-tray.exe
+          if($LASTEXITCODE){throw 'native icon proof failed'}
