@@ -404,7 +404,7 @@ impl Relay {
             .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route(
                 "/install/linux.sh",
-                get(install_linux_v022).head(reject_install_head),
+                get(install_linux_v023).head(reject_install_head),
             )
             .route(
                 "/install/windows.ps1",
@@ -430,6 +430,10 @@ impl Relay {
             .route(
                 "/install/v0.2.2/linux.sh",
                 get(install_linux_v022).head(reject_install_head),
+            )
+            .route(
+                "/install/v0.2.3/linux.sh",
+                get(install_linux_v023).head(reject_install_head),
             )
             .route(
                 "/install/v0.2.0/windows.ps1",
@@ -1285,6 +1289,12 @@ async fn install_linux_v022() -> Response {
     web_asset(
         "text/plain; charset=utf-8",
         include_str!("../scripts/install-remote-linux-v0.2.2.sh"),
+    )
+}
+async fn install_linux_v023() -> Response {
+    web_asset(
+        "text/plain; charset=utf-8",
+        include_str!("../scripts/install-remote-linux-v0.2.3.sh"),
     )
 }
 async fn install_windows() -> Response {
@@ -4023,9 +4033,16 @@ mod installer_routes_tests {
                 false,
             ),
             (
+                "/install/v0.2.3/linux.sh",
+                include_bytes!("../scripts/install-remote-linux-v0.2.3.sh").as_slice(),
+                "f74a2fa925fdea02b182f6fc8b0c0a92bb1ccb221181765f463c31eca33ea617",
+                false,
+                false,
+            ),
+            (
                 "/install/linux.sh",
-                include_bytes!("../scripts/install-remote-linux-v0.2.2.sh").as_slice(),
-                "d29a024622760cf5f1c62b4898a271154ca7bf2197dfd2078a6641778bb81fc9",
+                include_bytes!("../scripts/install-remote-linux-v0.2.3.sh").as_slice(),
+                "f74a2fa925fdea02b182f6fc8b0c0a92bb1ccb221181765f463c31eca33ea617",
                 true,
                 false,
             ),
@@ -4116,6 +4133,7 @@ mod installer_routes_tests {
                 || path.starts_with("/install/v0.2.0/")
                 || path.starts_with("/install/v0.2.1/")
                 || path.starts_with("/install/v0.2.2/")
+                || path.starts_with("/install/v0.2.3/")
             {
                 assert_eq!(
                     client.head(&url).send().await.unwrap().status(),
@@ -4231,6 +4249,7 @@ mod installer_routes_tests {
             "/install/unknown",
             "/install/linux.sh/extra",
             "/install/v0.2.2/linux.sh/extra",
+            "/install/v0.2.3/linux.sh/extra",
             "/install/windows.ps1/extra",
             "/install/windows-repair.ps1/extra",
             "/install/v0.2.1/windows-repair.ps1/extra",
