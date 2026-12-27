@@ -68,7 +68,7 @@ def assert_layout(page, label, touch=True):
     metrics = page.evaluate("""() => {
       const viewport = document.documentElement.clientWidth;
       const visible = e => !!(e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
-      const selectors = '#app article, #signin, #pair-code, #endpoint, button, .login-link';
+      const selectors = '#app article, #signin, #pair-code, #endpoint, #install-command, button, .login-link';
       const bad = [...document.querySelectorAll(selectors)].filter(visible).flatMap(e => {
         const box=e.getBoundingClientRect();
         const outside=box.left < -1 || box.right > viewport+1;
@@ -119,6 +119,7 @@ def mobile_matrix(browser, engine, device):
                 state,requests = fixture(page)
                 errors=[]
                 page.on("pageerror",lambda e:errors.append(str(e)))
+                page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {configurable:true,value:{writeText:async text=>{window.__installerCopied=text;}}});""")
                 page.goto(ORIGIN+"/")
                 page.locator("#app").wait_for(state="visible")
                 expected="zh-CN" if lang=="zh-CN" else "en"
@@ -139,6 +140,14 @@ def mobile_matrix(browser, engine, device):
                 if engine=="chromium":
                     assert capabilities["coarse"] and capabilities["maxTouchPoints"]>0,(engine,w,h,capabilities)
                 assert_layout(page,(engine,w,h,expected))
+                for platform in ("windows","linux"):
+                    page.locator("#install-"+platform).tap()
+                    assert page.locator("#install-"+platform).get_attribute("aria-pressed")=="true"
+                    command=page.locator("#install-command").inner_text()
+                    assert "https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/" in command
+                    page.locator("#copy-install").tap()
+                    assert page.evaluate("window.__installerCopied")==command
+                    assert_layout(page,(engine,w,h,expected,platform))
                 assert page.locator("#pair-code").evaluate("e=>parseFloat(getComputedStyle(e).fontSize)")>=16
                 assert page.locator("#pair-code").get_attribute("autocapitalize")=="characters"
                 assert page.locator("#pair-code").get_attribute("spellcheck")=="false"

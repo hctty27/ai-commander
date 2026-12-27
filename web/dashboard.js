@@ -20,6 +20,17 @@ const zh={
   "Manage the computers linked to your account.": "管理与你的账号关联的电脑。",
   "Pair a device": "配对设备",
   "Start the device agent. Enter the code displayed on your computer.": "启动设备客户端，输入电脑上显示的验证码。",
+  "1. Install the client": "1. 安装客户端",
+  "Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.": "在需要连接的电脑上，用普通账号运行命令，无需管理员或 root 权限。",
+  "Operating system": "操作系统",
+  "Paste into a Linux terminal.": "复制到 Linux 终端运行。",
+  "Paste into ordinary 64-bit Windows PowerShell.": "复制到普通权限的 64 位 Windows PowerShell 运行。",
+  "Installation command": "安装命令",
+  "Copy command": "复制命令",
+  "Copy the command from the field": "复制失败，请手动复制命令",
+  "Preview: read-only access to the dedicated aic-allowed directory. No background service is installed. Keep the terminal open until the device is paired.": "预览版：仅允许读取专用 aic-allowed 目录，不安装后台服务。配对完成前请保持终端打开。",
+  "2. Verify the device": "2. 验证设备",
+  "Enter the code displayed on your computer and confirm the device.": "输入电脑上显示的验证码并确认设备。",
   "Verification code": "验证码",
   "Device code": "设备验证码",
   "Verify": "验证",
@@ -58,6 +69,17 @@ const zh={
   "Sign in with the verified owner account.": "请使用已验证的所有者账号登录。",
   "Copy this URL when adding a remote MCP connector.": "添加远程 MCP 连接器时，复制此地址。"
 };
+const installCommands=Object.freeze({linux:"(set -eu; umask 077; f=$(mktemp); trap 'rm -f -- \"$f\"' EXIT; curl -fLSs --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o \"$f\" https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/linux.sh; printf '%s  %s\\n' 'cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360' \"$f\" | sha256sum -c; sh \"$f\")",windows:"& { $ErrorActionPreference = 'Stop'; $d = Join-Path $env:TEMP ('aic-' + [guid]::NewGuid()); New-Item -ItemType Directory -Path $d | Out-Null; $f = Join-Path $d 'install.ps1'; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/windows.ps1' -OutFile $f; if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ine '0c4da37b337ccdd002a4113decc26bd11d322e1fa0918acf2c45c2782b4debcb') { throw 'Installer hash mismatch' }; & $f } finally { Remove-Item -LiteralPath $d -Recurse -Force } }"});
+let installOS='linux';
+function selectInstallOS(os){
+ installOS=os;
+ $('install-linux').setAttribute('aria-pressed',String(os==='linux'));
+ $('install-windows').setAttribute('aria-pressed',String(os==='windows'));
+ const hint=$('install-hint');
+ hint.dataset.i18n=os==='linux'?'Paste into a Linux terminal.':'Paste into ordinary 64-bit Windows PowerShell.';
+ hint.textContent=t(hint.dataset.i18n);
+ $('install-command').textContent=installCommands[os];
+}
 const LOCALE_KEY='ai-commander.dashboard.locale';
 function initialLocale(){
  try{const saved=localStorage.getItem(LOCALE_KEY);if(saved==='zh-CN'||saved==='en')return saved}catch{}
@@ -108,6 +130,10 @@ async function initAuth(){
     if(mode==='oidc'){const notice=$('oidc-auth').querySelector('.notice');notice.dataset.i18n=session.mock?'Sign in with the verified owner account. This is a local development preview.':'Sign in with the verified owner account.';notice.textContent=t(notice.dataset.i18n);$('oidc-link').dataset.i18n=session.mock?'Sign in with test identity provider':'Sign in with Google';$('oidc-link').textContent=t($('oidc-link').dataset.i18n);if(session.authenticated){csrf=session.csrf;await enterDashboard()}}
  }catch(e){resetSession();showError(e)}
 }
+$('install-linux').onclick=()=>selectInstallOS('linux');
+$('install-windows').onclick=()=>selectInstallOS('windows');
+$('copy-install').onclick=async()=>{try{await navigator.clipboard.writeText(installCommands[installOS]);message('Copied')}catch{message('Copy the command from the field',true)}};
+selectInstallOS('linux');
 $('lang-en').onclick=()=>setLocale('en');$('lang-zh').onclick=()=>setLocale('zh-CN');applyLocale();initAuth();
 $('reload').onclick=()=>refresh().catch(e=>showError(e));$('copy-endpoint').onclick=()=>navigator.clipboard.writeText($('endpoint').value).then(()=>message('Copied'),()=>message('Copy the URL from the field',true));
 $('pair-form').onsubmit=async e=>{e.preventDefault();try{const code=$('pair-code').value.trim().toUpperCase();verified=await request('/device/verify','POST',{user_code:code});$('pair-name').textContent=`${verified.device_name} · ${verified.user_code}`;$('pair-confirm').hidden=false}catch(err){verified=null;$('pair-confirm').hidden=true;showError(err)}};

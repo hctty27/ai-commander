@@ -52,8 +52,19 @@
     <div class="grid">
       <article class="card">
         <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4m-3-13 3 3-3 3m4 0h3"/></svg></div>
-        <h2 data-i18n="Pair a device">Pair a device</h2><p data-i18n="Start the device agent. Enter the code displayed on your computer.">Start the device agent. Enter the code displayed on your computer.</p>
-        <code>agent &lt;relay-url&gt; &lt;test-directory&gt; &lt;device-name&gt; --state-dir &lt;private-dir&gt;</code>
+        <h2 data-i18n="Pair a device">Pair a device</h2>
+        <h3 class="pair-step" data-i18n="1. Install the client">1. Install the client</h3>
+        <p data-i18n="Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.">Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.</p>
+        <div class="install-tabs" role="group" data-aria="Operating system" aria-label="Operating system">
+          <button type="button" id="install-linux" class="ghost" aria-pressed="true">Linux x86_64</button>
+          <button type="button" id="install-windows" class="ghost" aria-pressed="false">Windows x64</button>
+        </div>
+        <p id="install-hint" class="subtle" data-i18n="Paste into a Linux terminal.">Paste into a Linux terminal.</p>
+        <code id="install-command" tabindex="0" data-aria="Installation command" aria-label="Installation command"></code>
+        <button type="button" id="copy-install" class="ghost install-copy" data-i18n="Copy command">Copy command</button>
+        <p class="notice" data-i18n="Preview: read-only access to the dedicated aic-allowed directory. No background service is installed. Keep the terminal open until the device is paired.">Preview: read-only access to the dedicated aic-allowed directory. No background service is installed. Keep the terminal open until the device is paired.</p>
+        <h3 class="pair-step" data-i18n="2. Verify the device">2. Verify the device</h3>
+        <p data-i18n="Enter the code displayed on your computer and confirm the device.">Enter the code displayed on your computer and confirm the device.</p>
         <form id="pair-form">
           <label for="pair-code" data-i18n="Verification code">Verification code</label>
           <div class="inline"><input id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="Device code" data-placeholder="Device code"><button class="primary" type="submit" data-i18n="Verify">Verify</button></div>
