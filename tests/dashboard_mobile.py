@@ -119,6 +119,7 @@ def mobile_matrix(browser, engine, device):
                 state,requests = fixture(page)
                 errors=[]
                 page.on("pageerror",lambda e:errors.append(str(e)))
+                page.on("requestfailed",lambda request:print("synthetic request failed",request.method,request.url,request.failure,flush=True))
                 page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {configurable:true,value:{writeText:async text=>{window.__installerCopied=text;}}});""")
                 page.goto(ORIGIN+"/")
                 page.locator("#app").wait_for(state="visible")
@@ -177,6 +178,18 @@ def mobile_matrix(browser, engine, device):
                 if evidence["pointers"]:
                     assert all(t=="touch" for t in evidence["pointers"]),(engine,w,h,capabilities,evidence)
                 assert_layout(page,(engine,w,h,alternate))
+                # Let the real periodic same-origin device refresh finish before
+                # navigation. WebKit can otherwise abort an in-flight old-document
+                # route at reload with an access-control-check error. Do not mock,
+                # disable, or ignore failed requests; prove the next real poll.
+                with page.expect_response(lambda response: response.url==ORIGIN+"/devices"
+                        and response.request.method=="GET",timeout=10000) as polling:
+                    pass
+                response=polling.value
+                assert response.status==200
+                response.finished()
+                assert response.json()[0]["id"]=="fixture-1"
+                assert not errors,errors
                 page.reload()
                 page.locator("#app").wait_for(state="visible")
                 assert page.locator("html").get_attribute("lang")==alternate
