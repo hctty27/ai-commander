@@ -411,7 +411,9 @@ impl Relay {
         let mut online = i
             .devices
             .iter()
-            .filter(|(_, d)| !d.revoked && d.wire_ready() && d.conn.is_some() && d.allows(client_id))
+            .filter(|(_, d)| {
+                !d.revoked && d.wire_ready() && d.conn.is_some() && d.allows(client_id)
+            })
             .map(|(id, _)| *id);
         let one = online.next()?;
         if online.next().is_some() {
@@ -528,11 +530,9 @@ impl Relay {
         // These are retained journal records for devices the owner can still
         // access, not monthly, all-time, per-user billing or token usage.
         for call in i.calls.values().filter(|call| {
-            i.devices
-                .get(&call.device)
-                .is_some_and(|d| {
-                    !d.revoked && d.wire_ready() && d.allows(client_id) && d.call_binding_matches(call)
-                })
+            i.devices.get(&call.device).is_some_and(|d| {
+                !d.revoked && d.wire_ready() && d.allows(client_id) && d.call_binding_matches(call)
+            })
         }) {
             counts[match call.status.as_str() {
                 "pending" => 0,
@@ -691,7 +691,10 @@ impl Relay {
             .filter(|r| {
                 r.deferred
                     && i.devices.get(&r.device).is_some_and(|d| {
-                        !d.revoked && d.wire_ready() && d.allows(client_id) && d.call_binding_matches(r)
+                        !d.revoked
+                            && d.wire_ready()
+                            && d.allows(client_id)
+                            && d.call_binding_matches(r)
                     })
             })
             .collect::<Vec<_>>();
@@ -3198,6 +3201,9 @@ mod stale_wire_pending_tests {
                 .await["isError"],
             true
         );
-        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 }
