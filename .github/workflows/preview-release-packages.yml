@@ -1,0 +1,141 @@
+name: AI Commander preview.1 verified package draft only
+on:
+  push:
+    branches: [test/preview-release-v0.1.0-preview.1-draft-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: preview-release-v0.1.0-preview.1
+  cancel-in-progress: false
+env:
+  SOURCE: 8cb9acc6be7aabbec2d2e071ab0af112ac02741c
+  RUN_ID: "52029701320"
+  TAG: v0.1.0-preview.1
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact package run and recover digest-pinned packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/preview-release-v0.1.0-preview.1-draft-once
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = fea4fe46c5cb968af1b967ef9758820775874587
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/preview-release-packages.yml docs/preview-release-notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52034046312" > package-run.json
+          jq -e '.head_sha=="506c43586beec06a02817d1cf5c75eb1f1931813" and .head_branch=="test/preview-release-v0.1.0-preview.1-retry-once" and .status=="completed" and .conclusion=="failure"' package-run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52034046312/jobs?filter=latest&per_page=100" > jobs.json
+          jq -e '([.jobs[] | select(.id==160887099984 or .id==160887156866 or .id==160887156885)] | length==3 and all(.[]; .status=="completed" and .conclusion=="success") and ([.[].name]|sort)==["gate","linux","windows"]) and any(.jobs[]; .id==160888971504 and .name=="draft" and .status=="completed" and .conclusion=="failure")' jobs.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52034046312/artifacts?per_page=100" > artifacts.json
+          jq -e '[.artifacts[]|select(.id==17944904127 or .id==17946165992)] | length==2 and all(.[]; .expired==false and .workflow_run.head_sha=="506c43586beec06a02817d1cf5c75eb1f1931813" and .workflow_run.id==52034046312) and any(.[]; .id==17944904127 and .name=="preview-linux-packages" and .digest=="sha256:3628c3bbc0e90f339583dca9777df1f0b97d1b663f93ac9c0c3f5060287c2127") and any(.[]; .id==17946165992 and .name=="preview-windows-package" and .digest=="sha256:ab0ae72bcd6090dc1284fb8b8ddd8f677c071b0c3be969eba90cc886efa7da02")' artifacts.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17944904127/zip" > "$RUNNER_TEMP/linux.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17946165992/zip" > "$RUNNER_TEMP/windows.zip"
+          echo "3628c3bbc0e90f339583dca9777df1f0b97d1b663f93ac9c0c3f5060287c2127  $RUNNER_TEMP/linux.zip" | sha256sum -c -
+          echo "ab0ae72bcd6090dc1284fb8b8ddd8f677c071b0c3be969eba90cc886efa7da02  $RUNNER_TEMP/windows.zip" | sha256sum -c -
+          mkdir deliver
+          python3 - <<'PY'
+          import os, pathlib, zipfile
+          tag=os.environ["TAG"]
+          specs={"linux":{f"ai-commander-{tag}-linux-x86_64-agent.tar.gz",f"ai-commander-{tag}-linux-x86_64-server.tar.gz"},"windows":{f"ai-commander-{tag}-windows-x64-agent.zip"}}
+          for kind,names in specs.items():
+              with zipfile.ZipFile(pathlib.Path(os.environ["RUNNER_TEMP"])/(kind+".zip")) as z:
+                  assert len(z.namelist())==len(names) and set(z.namelist())==names
+                  for name in names:
+                      pathlib.Path("deliver",name).write_bytes(z.read(name))
+          PY
+      - name: Validate all final package members and checksums before drafting
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, tarfile, zipfile
+          p=pathlib.Path("deliver")
+          source=os.environ["SOURCE"]; ci=os.environ["RUN_ID"]; tag=os.environ["TAG"]
+          specs={
+              f"ai-commander-{tag}-linux-x86_64-agent.tar.gz": {"agent","install-linux.sh","device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+              f"ai-commander-{tag}-linux-x86_64-server.tar.gz": {"server","README.md","oauth-design.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+              f"ai-commander-{tag}-windows-x64-agent.zip": {"agent.exe","windows-boot-task.ps1","windows-device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+          }
+          assert {x.name for x in p.iterdir()}==set(specs)
+          sha=lambda b: hashlib.sha256(b).hexdigest()
+          manifest={"version":tag,"source_commit":source,"validated_ci_run":int(ci),"windows_unattended_reboot_verified":False,"packages":[]}
+          for name, expected in sorted(specs.items()):
+              path=p/name
+              if name.endswith(".zip"):
+                  with zipfile.ZipFile(path) as z:
+                      assert len(z.namelist())==len(expected) and set(z.namelist())==expected
+                      data={n:z.read(n) for n in expected}
+              else:
+                  with tarfile.open(path,"r:gz") as t:
+                      members=t.getmembers()
+                      assert len(members)==len(expected) and {m.name for m in members}==expected and all(m.isfile() for m in members)
+                      data={m.name:t.extractfile(m).read() for m in members}
+              lines=data["SHA256SUMS"].decode().splitlines()
+              hashes={}
+              for line in lines:
+                  # GNU sha256sum permits text (space) or binary (*) mode markers.
+                  # Preserve strict text marker on Linux; the digest-pinned Windows package uses binary mode.
+                  regex=r"([0-9a-f]{64}) \*([A-Za-z0-9._-]+)" if name.endswith(".zip") else r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)"
+                  m=re.fullmatch(regex,line)
+                  assert m and m[2] not in hashes,(name,repr(line))
+                  print("Verified manifest marker",name,repr(line[65]),m[2])
+                  hashes[m[2]]=m[1]
+              assert set(hashes)==expected-{"SHA256SUMS"}
+              assert all(sha(data[n])==h for n,h in hashes.items())
+              info=data["BUILD-INFO.txt"].decode().splitlines()
+              assert f"source_commit={source}" in info and f"validated_ci_run={ci}" in info and "windows_unattended_reboot_verified=false" in info
+              assert b"unattended Windows reboot has NOT been verified" in data["PREVIEW-NOTES.md"]
+              manifest["packages"].append({"name":name,"size":path.stat().st_size,"sha256":sha(path.read_bytes()),"members":hashes})
+          (p/"release-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          (p/"SHA256SUMS").write_text("".join(f"{sha(x.read_bytes())}  {x.name}\n" for x in sorted(p.iterdir()) if x.is_file()))
+          PY
+          (cd deliver && sha256sum -c SHA256SUMS)
+      - name: Create only a draft prerelease after integrity checks, no overwrite
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" > refs.json
+          jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)' refs.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > releases.json
+          jq -e --arg tag "$TAG" 'all(.[]; .tag_name!=$tag)' releases.json
+          cp docs/preview-release-notes.md notes.md
+          printf '\n## SHA-256 checksums\n\n' >> notes.md
+          sed 's/^/    /' deliver/SHA256SUMS >> notes.md
+          gh release create "$TAG" deliver/* --target "$SOURCE" --draft --prerelease --title "AI Commander $TAG (Windows reboot unverified)" --notes-file notes.md
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > releases-after.json
+          jq -e --arg tag "$TAG" --arg sha "$SOURCE" '[.[]|select(.tag_name==$tag)] | length==1 and .[0].draft==true and .[0].prerelease==true and .[0].target_commitish==$sha' releases-after.json
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          release=next(x for x in json.loads(pathlib.Path("releases-after.json").read_text()) if x["tag_name"]==os.environ["TAG"])
+          local={x.name:x for x in pathlib.Path("deliver").iterdir() if x.is_file()}
+          assets=release["assets"]
+          assert len(assets)==len(local) and {a["name"] for a in assets}==set(local)
+          for a in assets:
+              f=local[a["name"]]
+              assert a["state"]=="uploaded" and a["size"]==f.stat().st_size
+              assert a["digest"]=="sha256:"+hashlib.sha256(f.read_bytes()).hexdigest()
+          print("PASS draft release verified; still private draft, no publication:",release["id"],release["html_url"])
+          pathlib.Path("draft-evidence.json").write_text(json.dumps({"release_id":release["id"],"tag":release["tag_name"],"source":release["target_commitish"],"draft":release["draft"],"prerelease":release["prerelease"],"assets":[{k:a[k] for k in ("id","name","size","digest")} for a in assets]},indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-draft-evidence
+          path: |
+            draft-evidence.json
+            deliver/SHA256SUMS
+            deliver/release-manifest.json
+          if-no-files-found: error
+          retention-days: 7
