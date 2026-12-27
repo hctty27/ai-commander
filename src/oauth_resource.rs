@@ -29,10 +29,12 @@ pub struct OAuthResource {
     client_id: String,
     client_secret: String,
     owner_subject: String,
+    tenant_db: Option<std::sync::Arc<std::sync::Mutex<crate::oauth_db::AuthDb>>>,
 }
 
 enum Decision {
     Allow(Option<String>),
+    Tenant(crate::tenant_scope::McpPrincipal),
     Invalid,
     Scope,
     Unavailable,
@@ -44,6 +46,7 @@ struct Introspection {
     client_id: Option<String>,
     iss: Option<String>,
     sub: Option<String>,
+    account_id: Option<String>,
     aud: Option<Value>,
     scope: Option<String>,
     exp: Option<u64>,
@@ -76,6 +79,25 @@ fn checked_url(raw: &str, test: bool) -> Result<Url> {
 }
 
 impl OAuthResource {
+    pub(crate) fn tenant_enabled(&self) -> bool {
+        self.tenant_db.is_some()
+    }
+
+    pub(crate) fn with_tenant_db(
+        mut self,
+        db: std::sync::Arc<std::sync::Mutex<crate::oauth_db::AuthDb>>,
+    ) -> Result<Self> {
+        ensure!(
+            db.lock()
+                .map_err(|_| anyhow::anyhow!("tenant authorization store unavailable"))?
+                .tenant_ready()
+                .is_some(),
+            "tenant authorization store is not ready"
+        );
+        self.tenant_db = Some(db);
+        Ok(self)
+    }
+
     // The URL validator permits plaintext only in the explicit loopback mock mode.
     pub(crate) fn is_loopback_mock(&self) -> bool {
         self.introspection_url.scheme() == "http"
@@ -222,6 +244,7 @@ impl OAuthResource {
             client_id,
             client_secret,
             owner_subject,
+            tenant_db: None,
         }))
     }
 
@@ -269,6 +292,32 @@ impl OAuthResource {
         &self,
         token: Option<&str>,
     ) -> std::result::Result<Option<String>, Response> {
+        if self.tenant_enabled() {
+            return Err(self.invalid());
+        }
+        match self.authorize_decision(token).await? {
+            Decision::Allow(client_id) => Ok(client_id),
+            _ => Err(self.invalid()),
+        }
+    }
+
+    pub(crate) async fn authorize_tenant(
+        &self,
+        token: Option<&str>,
+    ) -> std::result::Result<crate::tenant_scope::McpPrincipal, Response> {
+        if !self.tenant_enabled() {
+            return Err(self.invalid());
+        }
+        match self.authorize_decision(token).await? {
+            Decision::Tenant(principal) => Ok(principal),
+            _ => Err(self.invalid()),
+        }
+    }
+
+    async fn authorize_decision(
+        &self,
+        token: Option<&str>,
+    ) -> std::result::Result<Decision, Response> {
         let Some(token) = token else {
             return Err(self.challenge(StatusCode::UNAUTHORIZED, None));
         };
@@ -281,7 +330,7 @@ impl OAuthResource {
             return Err(self.invalid());
         }
         match self.inspect(token).await {
-            Decision::Allow(client_id) => Ok(client_id),
+            decision @ (Decision::Allow(_) | Decision::Tenant(_)) => Ok(decision),
             Decision::Invalid => Err(self.invalid()),
             Decision::Scope => {
                 Err(self.challenge(StatusCode::FORBIDDEN, Some("insufficient_scope")))
@@ -337,7 +386,8 @@ impl OAuthResource {
         if !data.active
             || !aud_matches
             || data.iss.as_deref() != Some(self.issuer.as_str())
-            || data.sub.as_deref() != Some(self.owner_subject.as_str())
+            || (!self.tenant_enabled()
+                && data.sub.as_deref() != Some(self.owner_subject.as_str()))
             || !data.exp.is_some_and(|exp| exp > now)
             || data.nbf.is_some_and(|nbf| nbf > now)
             || !data
@@ -353,6 +403,34 @@ impl OAuthResource {
             .is_some_and(|s| s.split_ascii_whitespace().any(|scope| scope == SCOPE))
         {
             return Decision::Scope;
+        }
+        if let Some(db) = &self.tenant_db {
+            // Introspection is fresh and authenticated against the configured
+            // issuer. The claimed durable account must agree with the exact
+            // stored subject alias, and the OAuth client must be present.
+            if data.scope.as_deref() != Some(SCOPE) {
+                return Decision::Scope;
+            }
+            let (Some(subject), Some(account), Some(client)) = (
+                data.sub.as_deref(),
+                data.account_id.as_deref(),
+                data.client_id.as_deref(),
+            ) else {
+                return Decision::Invalid;
+            };
+            let Ok(account) = crate::account_auth::AccountId::from_db(account) else {
+                return Decision::Invalid;
+            };
+            let Ok(db) = db.lock() else {
+                return Decision::Unavailable;
+            };
+            return match db.verified_mcp_principal(subject, client) {
+                Ok(Some(principal)) if principal.account_id() == account => {
+                    Decision::Tenant(principal)
+                }
+                Ok(_) => Decision::Invalid,
+                Err(_) => Decision::Unavailable,
+            };
         }
         Decision::Allow(
             data.client_id

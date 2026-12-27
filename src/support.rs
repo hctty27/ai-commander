@@ -71,6 +71,7 @@ impl Support {
             cases: cases.into_iter().map(|c| (c.id, c)).collect(),
         }
     }
+    pub(crate) fn case_count(&self)->usize{self.cases.len()}
     pub fn case(&self, id: Uuid) -> Option<&Case> {
         self.cases.get(&id)
     }

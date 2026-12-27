@@ -1,0 +1,216 @@
+"""Actual named HTTPS multi-account migration, email/Google and shared DCR proof.
+All mail, OIDC signing credentials and files are synthetic and private."""
+import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
+from tls_fixture import ca,leaf
+
+BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
+def port():
+    with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
+def b64(x):return base64.urlsafe_b64encode(x).decode().rstrip('=')
+def pkce(s):return b64(hashlib.sha256(s.encode()).digest())
+def check(label,cond):
+    assert cond,label
+    print('PASS',label,flush=True)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
+    td=pathlib.Path(td);td.chmod(0o700)
+    key=td/'id-signing.pem'
+    subprocess.run(['openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:2048','-out',str(key)],check=True,capture_output=True)
+    key.chmod(0o600)
+    modulus=bytes.fromhex(subprocess.check_output(['openssl','rsa','-in',str(key),'-noout','-modulus'],stderr=subprocess.DEVNULL).decode().strip().split('=')[1])
+    ca_cert,ca_key=ca(td)
+    cert,tls_key=leaf(td,ca_cert,ca_key,'named-tenant','DNS:localhost')
+    addr=f'127.0.0.1:{port()}';issuer='https://localhost:'+addr.split(':')[1];resource=issuer+'/mcp'
+    redirect=f'http://127.0.0.1:{port()}/callback'
+    authdb=td/'oauth.sqlite';relaydb=td/'relay.sqlite';maildir=td/'synthetic-mail';maildir.mkdir(mode=0o700)
+    old_subject='verified-legacy-google-A';linked_subject='verified-linked-google-B'
+    email='synthetic-account@example.invalid';password='synthetic long password A1';new_password='synthetic replacement password B2'
+    oidc_client='synthetic-oidc-tenant';oidc_secret=secrets.token_urlsafe(32);introspection=secrets.token_urlsafe(32)
+    static_client='tenant-static-client';introspector='tenant-introspector'
+    codes={}
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def send_json(self,value,status=200):
+            body=json.dumps(value).encode()
+            self.send_response(status);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(body)
+        def do_GET(self):
+            if self.path=='/.well-known/openid-configuration':
+                self.send_json({'issuer':provider,'authorization_endpoint':provider+'/auth','token_endpoint':provider+'/token','jwks_uri':provider+'/jwks','response_types_supported':['code'],'subject_types_supported':['public'],'id_token_signing_alg_values_supported':['RS256'],'token_endpoint_auth_methods_supported':['client_secret_basic'],'scopes_supported':['openid'],'code_challenge_methods_supported':['S256']})
+            elif self.path=='/jwks':
+                self.send_json({'keys':[{'kty':'RSA','kid':'fixture','use':'sig','alg':'RS256','n':b64(modulus),'e':'AQAB'}]})
+            else:self.send_error(404)
+        def do_POST(self):
+            if self.path!='/token':self.send_error(404);return
+            auth='Basic '+base64.b64encode((oidc_client+':'+oidc_secret).encode()).decode()
+            if self.headers.get('Authorization')!=auth:self.send_json({'error':'invalid_client'},401);return
+            p=urllib.parse.parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())
+            record=codes.pop(p.get('code',[''])[0],None)
+            if not record or p.get('grant_type')!=['authorization_code'] or p.get('redirect_uri')!=[issuer+'/signin/callback'] or pkce(p.get('code_verifier',[''])[0])!=record[0]['code_challenge']:
+                self.send_json({'error':'invalid_grant'},400);return
+            params,subject=record
+            now=int(time.time());access=secrets.token_urlsafe(32)
+            # Both signed subjects intentionally claim identical verified email.
+            # The application must never join them by email.
+            claims={'iss':provider,'sub':subject,'aud':oidc_client,'iat':now,'exp':now+300,'nonce':params['nonce'],'at_hash':b64(hashlib.sha256(access.encode()).digest()[:16]),'email':email,'email_verified':True}
+            jwt=b64(json.dumps({'alg':'RS256','typ':'JWT','kid':'fixture'}).encode())+'.'+b64(json.dumps(claims).encode())
+            sig=subprocess.check_output(['openssl','dgst','-sha256','-sign',str(key)],input=jwt.encode())
+            self.send_json({'access_token':access,'token_type':'Bearer','expires_in':300,'id_token':jwt+'.'+b64(sig)})
+    httpd=http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider);provider=f'http://127.0.0.1:{httpd.server_port}'
+    threading.Thread(target=httpd.serve_forever,daemon=True).start()
+    context=ssl.create_default_context(cafile=str(ca_cert))
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),NoRedirect())
+    def req(path,*,obj=None,form=None,headers=None):
+        h=dict(headers or {})
+        if form is not None:h['Content-Type']='application/x-www-form-urlencoded';data=urllib.parse.urlencode(form).encode()
+        elif obj is not None:h['Content-Type']='application/json';data=json.dumps(obj).encode()
+        else:data=None
+        try:r=opener.open(urllib.request.Request(issuer+path,data=data,headers=h),timeout=15)
+        except urllib.error.HTTPError as e:r=e
+        with r:
+            raw=r.read().decode()
+            try:body=json.loads(raw) if raw else {}
+            except ValueError:body={'raw':raw}
+            return r.status,body,r.headers
+    base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
+    tenant={**base,'AIC_TENANT_MODE':'1','AIC_ACCOUNT_REGISTRATION':'1','AIC_ACCOUNT_TEST_MAIL_DIR':str(maildir)}
+    proc=None
+    def launch(env):
+        p=subprocess.Popen([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        marker=p.stdout.readline()
+        assert 'named HTTPS loopback candidate' in marker,'named tenant startup failed'
+        return p
+    def stop(p):
+        p.terminate();p.wait(timeout=8)
+    def cookie(h,name):
+        return next(v.split(';')[0] for v in h.get_all('Set-Cookie') if v.startswith(name+'='))
+    def flow_finish(url,flow,subject,session=None):
+        target=urllib.parse.urlparse(url)
+        assert target.scheme+'://'+target.netloc+target.path==provider+'/auth'
+        params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+        nonce=secrets.token_urlsafe(32);codes[nonce]=(params,subject)
+        path='/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':nonce})
+        return req(path,headers={'Cookie':flow+('; '+session if session else '')})
+    def google(subject):
+        st,_,h=req('/signin/dashboard');assert st==303
+        return flow_finish(h['Location'],cookie(h,'__Secure-aic_oidc_flow'),subject)
+    def session(cs):
+        st,b,_=req('/admin/session',headers={'Cookie':cs});assert st==200
+        return b
+    def consent(cs,client):
+        verifier=secrets.token_urlsafe(32)
+        params={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(verifier)}
+        st,b,_=req('/authorize?'+urllib.parse.urlencode(params),headers={'Cookie':cs,'Accept':'text/html'})
+        assert st==200 and 'name="consent_id"' in b['raw']
+        ident=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+        csrf=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
+        return ident,csrf,params,verifier
+    def decide(cs,ident,csrf):
+        return req('/authorize/browser-decision',form={'consent_id':ident,'csrf':csrf,'decision':'allow'},headers={'Cookie':cs,'Origin':issuer})
+    def exchange(cs,client,pre=None):
+        ident,csrf,params,v=pre or consent(cs,client)
+        st,_,h=decide(cs,ident,csrf);assert st in (302,303)
+        q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+        assert q['state']==[params['state']]
+        st,b,_=req('/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
+        assert st==200
+        return b['access_token'],b['refresh_token']
+    def introspect(token):
+        basic=base64.b64encode((introspector+':'+introspection).encode()).decode()
+        st,b,_=req('/introspect',form={'token':token,'token_type_hint':'access_token'},headers={'Authorization':'Basic '+basic})
+        assert st==200
+        return b
+    def refresh(token,client):
+        return req('/token',form={'grant_type':'refresh_token','client_id':client,'resource':resource,'refresh_token':token})
+    def account(path,payload,cs=None,csrf=None,origin=issuer):
+        headers={'Origin':origin}
+        if cs:headers['Cookie']=cs
+        if csrf:headers['X-AIC-CSRF']=csrf
+        return req(path,obj=payload,headers=headers)
+    def wait_mail(purpose,known):
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            for path in maildir.glob('*.json'):
+                if path in known:continue
+                try:record=json.loads(path.read_text())
+                except (OSError,ValueError):continue
+                if record.get('purpose')==purpose:
+                    assert path.stat().st_mode&0o777==0o600 and record['email']==email
+                    known.add(path);path.unlink()
+                    return record['token']
+            time.sleep(.05)
+        raise AssertionError('synthetic transactional mail absent')
+    def login(pw):
+        st,b,h=account('/account/login',{'email':email,'password':pw});assert st==200 and b['authenticated']
+        raw=cookie(h,'__Host-aic_account_session')
+        header=next(v for v in h.get_all('Set-Cookie') if v.startswith('__Host-aic_account_session='))
+        assert all(x in header for x in ('Max-Age=604800','Secure','HttpOnly','SameSite=Lax','Path=/'))
+        return raw,b['csrf']
+    def logout(cs):
+        csrf=session(cs)['csrf']
+        return req('/signin/logout',form={'consent_id':'','csrf':csrf},headers={'Origin':issuer,'Cookie':cs})
+    try:
+        proc=launch(base)
+        st,_,h=google(old_subject);check('legacy signed Google owner creates existing browser session',st==303)
+        A=cookie(h,'__Host-aic_oidc_session')
+        st,b,_=req('/register',obj={'client_name':'shared synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+        check('legacy DCR registration succeeds',st==201)
+        shared=b['client_id']
+        oldA,oldRefresh=exchange(A,shared)
+        check('legacy introspection exact old subject',introspect(oldA)['sub']==old_subject)
+        stop(proc);proc=launch(tenant)
+        currentA=session(A)
+        check('migrated prior browser session and old OAuth token stay valid',currentA['authenticated'] and introspect(oldA)['active'] and introspect(oldA)['sub']==old_subject and introspect(oldA)['account_id'])
+        check('tenant account login/register readiness is explicit',currentA.get('email_login') is True and currentA.get('account_registration') is True)
+        known=set()
+        check('cross-origin registration denied',account('/account/register',{'email':email,'locale':'en'},origin='https://foreign.invalid')[0]==403)
+        check('registration generic accepted',account('/account/register',{'email':email,'locale':'en'})[:2]==(202,{'accepted':True}))
+        signup=wait_mail('signup',known)
+        check('GET email verify does not consume capability',req('/account/verify')[0]==200)
+        check('before explicit verification no local login',account('/account/login',{'email':email,'password':password})[0]==401)
+        check('explicit verification sets password',account('/account/verify',{'token':signup,'password':password})[:2]==(200,{'completed':True}))
+        check('signup link replay denied',account('/account/verify',{'token':signup,'password':password})[0]==400)
+        B,bcsrf=login(password)
+        check('email session is distinct from migrated Google owner',session(B)['authenticated'] and session(B).get('account_type')=='email')
+        check('signed OIDC subject with same verified email cannot auto-link',google(linked_subject)[0]==401)
+        check('simultaneous valid A and B cookies fail closed',not session(A+'; '+B)['authenticated'])
+        check('authenticated email user cannot silently replace live user session',account('/account/login',{'email':email,'password':password},cs=A)[0]==409)
+        pendingA=consent(A,shared)
+        check('other account cannot approve bound OAuth consent with own CSRF',decide(B,pendingA[0],bcsrf)[0]==403)
+        A2,A2refresh=exchange(A,shared,pendingA)
+        Btoken,Brefresh=exchange(B,shared)
+        ai,bi=introspect(A2),introspect(Btoken)
+        check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
+        # Optional separate relay isolation matrix owns actual WSS and tool
+        # actions; account HTTP fixture passes only synthetic credentials.
+        if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
+            from tenant_relay_matrix import execute
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check)
+        check('Google link requires exact Origin/CSRF and current password',account('/account/link/google',{'email':email,'password':password},cs=B,csrf='wrong')[0]==403 and account('/account/link/google',{'email':email,'password':'bad'},cs=B,csrf=bcsrf)[0]==401)
+        st,b,h=account('/account/link/google',{'email':email,'password':password},cs=B,csrf=bcsrf)
+        check('fresh verified local account can initiate explicit Google link',st==200)
+        st,_,h=flow_finish(b['url'],cookie(h,'__Secure-aic_oidc_flow'),linked_subject,B)
+        check('Google link succeeds without replacing browser account',st==303 and h['Location']=='/?linked=google' and session(B)['authenticated'])
+        check('explicit link never merges existing Google owner',session(A)['authenticated'] and introspect(oldA)['account_id']==ai['account_id'])
+        check('local signout invalidates only B browser credential',logout(B)[0]==204 and not session(B)['authenticated'] and session(A)['authenticated'])
+        st,_,h=google(linked_subject);check('linked Google subject signs in same email account',st==303)
+        linkedB=cookie(h,'__Host-aic_oidc_session')
+        linkedToken,linkedRefresh=exchange(linkedB,shared)
+        check('linked Google uses B account—not legacy owner',introspect(linkedToken)['account_id']==bi['account_id'])
+        localB,_=login(password)
+        check('password reset request generic accepted',account('/account/reset/request',{'email':email,'locale':'en'})[:2]==(202,{'accepted':True}))
+        reset=wait_mail('reset',known)
+        check('password reset GET is harmless',req('/account/reset')[0]==200 and session(localB)['authenticated'])
+        check('explicit password reset committed',account('/account/reset',{'token':reset,'password':new_password})[:2]==(200,{'completed':True}))
+        check('reset invalidates B local/Google sessions and same-account grants only',not session(localB)['authenticated'] and not session(linkedB)['authenticated'] and all(not introspect(t)['active'] for t in (Btoken,linkedToken)) and all(introspect(t)['active'] for t in (oldA,A2)) and session(A)['authenticated'])
+        check('B refresh rejected after reset; A grant family survives',refresh(Brefresh,shared)[0]==400 and refresh(linkedRefresh,shared)[0]==400 and refresh(A2refresh,shared)[0]==200)
+        check('reset old password denied and link replay denied',account('/account/login',{'email':email,'password':password})[0]==401 and account('/account/reset',{'token':reset,'password':new_password})[0]==400)
+        Bnew,_=login(new_password)
+        stop(proc);proc=launch(tenant)
+        check('restart preserves independent migrated and email sessions',session(A)['authenticated'] and session(Bnew)['authenticated'] and introspect(oldA)['active'])
+        stop(proc);proc=None
+        bad=subprocess.run([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|base,capture_output=True,timeout=12)
+        check('migrated stores cannot silently reopen in legacy mode',bad.returncode!=0)
+    finally:
+        if proc is not None and proc.poll() is None:stop(proc)
+        httpd.shutdown();httpd.server_close()
