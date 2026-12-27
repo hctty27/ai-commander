@@ -1,0 +1,110 @@
+name: Frozen original command policy verdict oracle
+on:
+  push:
+    branches: ['test/os-user-original-verdict-bd7cbaa']
+permissions:
+  contents: read
+concurrency:
+  group: original-verdict-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  original-parse-only:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            node: '22.12.0'
+          - os: windows-2022
+            node: '24'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify test-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = bd7cbaa12fc15f66cfd8369debf0e39e2b36c81a
+          test "$(git rev-parse 'HEAD~1^{tree}')" = 3ce51be428a73de3ae86d824b9c5121d7410932e
+          expected="$(printf '%s\n' .github/workflows/os-user-original-verdict-proof.yml tests/os_user_original_verdict_oracle.mjs)"
+          actual="$(git diff --name-only HEAD^ HEAD)"
+          printf 'Actual paths:\n%s\nExpected paths:\n%s\n' "$actual" "$expected"
+          test "$actual" = "$expected"
+          git rev-parse 'HEAD:tests/os_user_original_verdict_oracle.mjs'
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Verify exact original source and licensing
+        working-directory: frozen-upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git rev-parse 'HEAD:LICENSE')" = cc6ce4fa68f26cd5db3dc1ff83c8163094f28451
+          test "$(git rev-parse 'HEAD:package-lock.json')" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(git rev-parse 'HEAD:src/config-manager.ts')" = 4cb89f2d5fdc3fd0b81b1cd192fbdbcdcd5251fd
+          test "$(git rev-parse 'HEAD:src/command-manager.ts')" = 5480546c027b6cd1cbfb4bb6c0bc59201ea145c6
+          test "$(git rev-parse 'HEAD:src/utils/posix-commands.ts')" = 6ee586446a83cd123dad92ac43f910311d3a6072
+          test "$(git rev-parse 'HEAD:src/utils/powershell-commands.ts')" = b2784da3ac24874c58942e1f92957eefa470725f
+          test "$(git rev-parse 'HEAD:src/utils/cmd-commands.ts')" = bfb90455261af369a166a2918916d725cac63760
+          test "$(git rev-parse 'HEAD:src/utils/command-wrappers.ts')" = 4ee2b8cb3e9e218da9d68eae46645c41c32d9cca
+          test "$(git rev-parse 'HEAD:src/utils/inline-shells.ts')" = 9efa90f20d39c5b62d59cd0c4d720af8b76592ac
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          node --version
+          head -3 LICENSE
+      - name: Compile frozen original without running input commands
+        working-directory: frozen-upstream
+        shell: bash
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install tsc
+          test -f dist/command-manager.js
+          test "$(node -p "JSON.parse(require('fs').readFileSync('node_modules/unbash/package.json','utf8')).version")" = 6.0.5
+          node -p "JSON.parse(require('fs').readFileSync('node_modules/unbash/package.json','utf8')).license"
+      - run: node --check tests/os_user_original_verdict_oracle.mjs
+      - name: Actual POSIX parser only in no-egress namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ip >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 update
+            sudo apt-get install -y --no-install-recommends iproute2
+          fi
+          node="$(command -v node)"
+          sudo unshare --net -- bash -ceu '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 "$3" \
+              "$4/tests/os_user_original_verdict_oracle.mjs" "$4/frozen-upstream" "$5"
+          ' _ "$(id -un)" "$PATH" "$node" "$PWD" "$RUNNER_TEMP/original-verdicts.json"
+      - name: Actual Windows PowerShell AST and cmd reader only
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+          DC_FLAG_URL: 'http://127.0.0.1:1/flags'
+        run: |
+          $ErrorActionPreference='Stop'
+          (Get-Command powershell.exe).Source
+          (Get-Command cmd.exe).Source
+          node tests/os_user_original_verdict_oracle.mjs frozen-upstream "$env:RUNNER_TEMP/original-verdicts.json"
+          if($LASTEXITCODE -ne 0){ exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: original-verdict-${{ runner.os }}
+          path: ${{ runner.temp }}/original-verdicts.json
