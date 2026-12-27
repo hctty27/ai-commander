@@ -1,0 +1,58 @@
+name: Actual named graceful Windows tray stop proof
+on:
+  push:
+    branches: ['experiment/windows-tray-graceful-stop-1']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  actual-graceful-stop:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse 'HEAD~1^{tree}') -ne '3e57987badeedfa43b66ee590d1afc0556c70cfc') {throw 'wrong exact source tree'}
+          $tokens=$null;$errors=$null
+          $null=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath 'tests/windows_tray_graceful_stop_standard_account.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) {foreach($e in $errors){Write-Output ('PARSE '+$e.Extent.StartLineNumber+': '+$e.ErrorId+' '+$e.Message)};throw 'PowerShell fixture invalid'}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Build exact native installed agent and GUI tray plus actual test executable
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --bin agent-tray
+          if($LASTEXITCODE -ne 0){throw 'native build failed'}
+          $messages=@(cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent-tray --no-run --message-format json)
+          if($LASTEXITCODE -ne 0){throw 'native tray test build failed'}
+          $harness=@($messages|ForEach-Object {try{$_|ConvertFrom-Json}catch{}}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'agent-tray' -and $_.profile.test -eq $true -and $_.executable}|ForEach-Object {$_.executable})
+          if($harness.Count -ne 1 -or -not(Test-Path -LiteralPath $harness[0] -PathType Leaf)){throw 'exact native tray test executable missing'}
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'aic-tray-proof-path.txt'),$harness[0])
+      - name: Actual ordinary owner event and installed native worker graceful stop
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $harness=[IO.File]::ReadAllText((Join-Path $env:RUNNER_TEMP 'aic-tray-proof-path.txt'))
+          & tests/windows_tray_graceful_stop_standard_account.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -Harness $harness
+          if(-not $?){throw 'actual native graceful stop failed'}
+      - run: cargo +1.91.1 fmt --check
