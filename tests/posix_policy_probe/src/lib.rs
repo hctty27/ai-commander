@@ -45,6 +45,8 @@ mod tests {
         "nested-bash",
         "nested-sh",
         "nested-benign",
+        "xargs-wrapper",
+        "find-exec-wrapper",
     ];
     const BLOCKS: &[&str] = &[
         "mkfs", "format", "mount", "umount", "fdisk", "dd", "parted", "diskpart", "sudo", "su",
@@ -128,6 +130,13 @@ mod tests {
         for input in [
             "",
             "env -u",
+            "xargs -n 1 sudo printf sample",
+            "xargs bash -c 'printf sample'",
+            "find . -name sudo",
+            "find . -name sample -exec sudo printf sample",
+            "find . -name sample -execdir sudo printf sample \\;",
+            "find . -name sample -exec bash -c 'printf sample' \\;",
+            "find . -name sample -exec sudo printf sample \\; -print",
             "bash -c 'printf sample' extra",
             "bash --rcfile ./deploy.sh -i",
             "bash ./deploy.sh",
@@ -185,6 +194,18 @@ mod tests {
                 "env VALUE=sample command exec nice -n 1 timeout 1 bash -c 'sudo printf sample'",
                 BLOCKS
             ),
+            Verdict::Blocked("sudo".to_owned())
+        );
+        assert_eq!(
+            inspect_posix("printf sample | xargs printf sudo", BLOCKS),
+            Verdict::Allowed
+        );
+        assert_eq!(
+            inspect_posix("find . -name sudo -exec printf sample \\;", BLOCKS),
+            Verdict::Allowed
+        );
+        assert_eq!(
+            inspect_posix("find . -name sample -exec sudo printf sample \\;", BLOCKS),
             Verdict::Blocked("sudo".to_owned())
         );
         // Never classify an unrelated, qualified, earlier, or differently
