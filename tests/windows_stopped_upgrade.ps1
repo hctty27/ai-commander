@@ -243,8 +243,9 @@ try {
 } finally {
     if (Test-Path -LiteralPath $prefix) {
         try { Remove-Item -LiteralPath $prefix -Recurse -Force -ErrorAction Stop }
-        catch { Add-Content -LiteralPath $report -Value 'FAIL standard-owner fixture cleanup'; $failed=$true }
+        catch { Add-Content -LiteralPath $report -Value ('FAIL standard-owner fixture cleanup: ' + ($_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]')); $failed=$true }
     }
+    if(-not $failed) { Add-Content -LiteralPath $report -Value 'PASS standard-owner upgrade fixture cleanup complete' }
 }
 if ($failed) { exit 1 }
 exit 0
@@ -253,17 +254,19 @@ exit 0
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
     [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
     $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
+    # Keep the actual process handle and do not read the report while its sole writer runs.
+    $null=$standard.Handle
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
     while (-not $standard.WaitForExit(3000)) {
-        Show-Report
         if ([DateTime]::UtcNow -ge $deadline) { throw 'standard-user installer test timed out' }
     }
     Show-Report
-    if ($standard.ExitCode -ne 0) { throw 'standard-user actual installer assertions failed' }
+    $standard.WaitForExit()
+    if ($null -eq $standard.ExitCode -or $standard.ExitCode -ne 0) { throw ('standard-user actual upgrade assertions failed; exit code: ' + $standard.ExitCode) }
+    Assert ((Get-Content -LiteralPath (Join-Path $fixture 'standard-report.txt')) -ccontains 'PASS standard-owner upgrade fixture cleanup complete') 'standard worker confirmed successful owner cleanup before exit'
 } catch {
     $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'
     Write-Output ("FAIL primary: " + $primaryFailure)
-    Show-Report
 } finally {
     if ($sid) {
         $ownedIds = [Collections.Generic.List[int]]::new()
@@ -278,6 +281,7 @@ exit 0
             try { Wait-Process -Id $ownedPid -Timeout 10 -ErrorAction SilentlyContinue } catch {}
         }
         if ($standard -and -not $standard.HasExited -and -not $standard.WaitForExit(10000)) { $cleanupFailures.Add('standard wrapper still running') }
+        if ($standard -and $standard.HasExited) { Show-Report }
         if ((Test-Path -LiteralPath $fixture) -and $cred) {
             try {
                 $cleanupScript = Join-Path $fixture 'owner-cleanup.ps1'
@@ -288,16 +292,23 @@ foreach ($owned in @((Join-Path $base 'Installed'),(Join-Path $base 'BadDigest')
     if (Test-Path -LiteralPath $owned) { Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop }
     if (Test-Path -LiteralPath $owned) { throw 'synthetic private installer fixture retained' }
 }
+[IO.File]::WriteAllText((Join-Path $base 'owner-cleanup-complete.txt'),'synthetic owner cleanup complete')
 exit 0
 '@
                 [IO.File]::WriteAllText($cleanupScript,$cleanupBody.Replace('__FIXTURE__',$fixture),[Text.UTF8Encoding]::new($true))
                 $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $cleanupScript)) -PassThru
+                $null=$ownerCleanup.Handle
                 if (-not $ownerCleanup.WaitForExit(30000)) {
                     Stop-Process -Id $ownerCleanup.Id -Force -ErrorAction SilentlyContinue
                     [void]$ownerCleanup.WaitForExit(10000)
                     $cleanupFailures.Add('standard-owner cleanup timed out')
-                } elseif ($ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed') }
-                else { Write-Output 'PASS actual standard owner verified all protected installer state removed' }
+                } else {
+                    $ownerCleanup.WaitForExit()
+                    $marker=Join-Path $fixture 'owner-cleanup-complete.txt'
+                    if ($null -eq $ownerCleanup.ExitCode -or $ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed; exit code: ' + $ownerCleanup.ExitCode) }
+                    elseif (-not (Test-Path -LiteralPath $marker -PathType Leaf) -or [IO.File]::ReadAllText($marker) -cne 'synthetic owner cleanup complete') { $cleanupFailures.Add('standard-owner cleanup completion marker missing') }
+                    else { Write-Output 'PASS actual standard owner verified all protected installer state removed' }
+                }
             } catch { $cleanupFailures.Add('standard-owner cleanup logon failed') }
         }
         if (Test-Path -LiteralPath $fixture) {

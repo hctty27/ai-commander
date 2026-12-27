@@ -1,0 +1,355 @@
+name: AI Commander v0.1.0 package proof (no publication)
+on:
+  push:
+    branches: [test/release-v0.1.0-package-proof-handles-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: release-v0.1.0-package-proof
+  cancel-in-progress: false
+env:
+  SOURCE: f7c87d15f7a38c9751c14072fff0db469e11962e
+  SOURCE_TREE: c0e5e65bdd24efb2b30a018d57da90788713b531
+  TAG: v0.1.0
+  AIC_RELEASE_VERSION: v0.1.0
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact source and unused release name (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/release-v0.1.0-package-proof-handles-once
+          test "$(git rev-parse HEAD~1)" = "$SOURCE"
+          test "$(git rev-parse HEAD~1^{tree})" = "$SOURCE_TREE"
+          test "$(git diff --name-only HEAD~1 HEAD | sort | paste -sd ' ')" = ".github/workflows/release-v0.1.0-package-proof.yml tests/windows_stopped_installer.ps1 tests/windows_stopped_upgrade.ps1"
+          test "$(git rev-parse HEAD:tests/windows_stopped_installer.ps1)" = d071e5126de7e59445a5746f21712e3e0ce2b4d1
+          test "$(git rev-parse HEAD~1:tests/windows_stopped_installer.ps1)" = ca3281fe259da4d272bdc9694fefe7b442144c82
+          test "$(git rev-parse HEAD:tests/windows_stopped_upgrade.ps1)" = 3cf458858fe937952bb8034184754e57116045d3
+          test "$(git rev-parse HEAD~1:tests/windows_stopped_upgrade.ps1)" = 5143c764fd38184a574152a48b094283a0a9ecdf
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" > refs.json
+          jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)' refs.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > releases.json
+          jq -e --arg tag "$TAG" 'all(.[]; .tag_name!=$tag)' releases.json
+  linux:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f7c87d15f7a38c9751c14072fff0db469e11962e
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Exact native static release build (same combined invocation as legacy CI)
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          grep -Fx 'version = "0.1.0"' Cargo.toml
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+          git diff --exit-code
+          d=target/x86_64-unknown-linux-musl/release
+          for exe in agent server examples/legacy_smoke; do
+            file "$d/$exe"
+            readelf -h "$d/$exe" | grep 'Advanced Micro Devices X86-64'
+            readelf -l "$d/$exe" > "$RUNNER_TEMP/elf.txt"
+            ! grep -q INTERP "$RUNNER_TEMP/elf.txt"
+          done
+          (cd "$d/examples" && sha256sum legacy_smoke > LEGACY-SMOKE-SHA256SUMS)
+          strings "$d/agent" | grep -F "$TAG" > "$RUNNER_TEMP/stamp.txt"
+      - name: Pack exact release executables with unchanged seven-member archive schemas
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir agent-pkg server-pkg deliver
+          cp target/x86_64-unknown-linux-musl/release/agent agent-pkg/agent
+          cp target/x86_64-unknown-linux-musl/release/server server-pkg/server
+          cp scripts/install-linux.sh agent-pkg/install-linux.sh
+          cp docs/device-install.md agent-pkg/device-install.md
+          cp README.md server-pkg/README.md
+          cp docs/oauth-design.md server-pkg/oauth-design.md
+          for bin in agent server; do
+            cp LICENSE "$bin-pkg/LICENSE"
+            printf '%s\n' '# AI Commander v0.1.0' 'Independent Rust implementation; not the official Desktop Commander hosted product.' 'Open-source behavior alignment remains iterative. Real unattended Windows reboot has NOT been verified; actual Linux reboot and CentOS 7 systemd boot have not been verified. Current one-click routes and previously published preview.1 are not changed by these package artifacts. Reviewed Windows manual optional helper is included; demand-start and helper behavior are separate tests, not evidence of combined one-click UAC registration or unattended reboot. Optional boot configuration must be explicitly authorized locally.' > "$bin-pkg/PREVIEW-NOTES.md"
+            printf 'version=%s\nsource_commit=%s\nvalidated_ci_run=%s\nplatform=linux-x86_64-musl\ncomponent=%s\nwindows_unattended_reboot_verified=false\n' "$TAG" "$SOURCE" "$GITHUB_RUN_ID" "$bin" > "$bin-pkg/BUILD-INFO.txt"
+            (
+              cd "$bin-pkg"
+              chmod 0755 "$bin"
+              if test "$bin" = agent; then
+                chmod 0755 install-linux.sh
+                sha256sum agent install-linux.sh device-install.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt > SHA256SUMS
+                set -- agent install-linux.sh device-install.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt SHA256SUMS
+              else
+                sha256sum server README.md oauth-design.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt > SHA256SUMS
+                set -- server README.md oauth-design.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt SHA256SUMS
+              fi
+              sha256sum -c SHA256SUMS
+              tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$@" | gzip -n > "../deliver/ai-commander-$TAG-linux-x86_64-$bin.tar.gz"
+            )
+          done
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v010-linux-packages-proof
+          path: deliver/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v010-legacy-smoke-proof
+          path: |
+            target/x86_64-unknown-linux-musl/release/examples/legacy_smoke
+            target/x86_64-unknown-linux-musl/release/examples/LEGACY-SMOKE-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+  legacy:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f7c87d15f7a38c9751c14072fff0db469e11962e
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v010-linux-packages-proof
+          path: deliver
+      - uses: actions/download-artifact@v4
+        with:
+          name: v010-legacy-smoke-proof
+          path: exact-bin/examples
+      - name: Read exact package binaries, verify all regular members and inner checksums before execution
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, tarfile
+          p=pathlib.Path("deliver"); tag=os.environ["TAG"]; out=pathlib.Path("exact-bin")
+          for name, members in (("agent",{"agent","install-linux.sh","device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"}),("server",{"server","README.md","oauth-design.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"})):
+              with tarfile.open(p/f"ai-commander-{tag}-linux-x86_64-{name}.tar.gz","r:gz") as t:
+                  entries=t.getmembers()
+                  assert len(entries)==len(members) and {m.name for m in entries}==members and all(m.isfile() for m in entries)
+                  data={m.name:t.extractfile(m).read() for m in entries}
+              lines=data["SHA256SUMS"].decode().splitlines()
+              hashes={}
+              for line in lines:
+                  m=re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)",line)
+                  assert m and m[2] not in hashes
+                  hashes[m[2]]=m[1]
+              assert set(hashes)==members-{"SHA256SUMS"}
+              assert all(hashlib.sha256(data[n]).hexdigest()==h for n,h in hashes.items())
+              assert f"source_commit={os.environ['SOURCE']}" in data["BUILD-INFO.txt"].decode().splitlines()
+              (out/name).write_bytes(data[name]); (out/name).chmod(0o755)
+          PY
+          (cd exact-bin/examples && sha256sum -c LEGACY-SMOKE-SHA256SUMS && chmod 0755 legacy_smoke)
+      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static rpm rpm2cpio cpio fonts-noto-cjk
+        timeout-minutes: 25
+      - run: bash tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
+      - run: bash tests/legacy_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" exact-bin
+      - run: AIC_TEST_CJK=1 bash tests/legacy_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" exact-bin
+      - name: Actual packaged native v2 executable with synthetic TLS and held WSS
+        run: sudo python3 -u tests/online_install_linux_v2.py exact-bin/agent
+  windows:
+    needs: gate
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Retain exactly corrected disposable fixture, then build unchanged product source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD~1)" = "$SOURCE"
+          test "$(git rev-parse HEAD:tests/windows_stopped_installer.ps1)" = d071e5126de7e59445a5746f21712e3e0ce2b4d1
+          git cat-file blob d071e5126de7e59445a5746f21712e3e0ce2b4d1 > "$RUNNER_TEMP/windows_stopped_installer.ps1"
+          test "$(git hash-object "$RUNNER_TEMP/windows_stopped_installer.ps1")" = d071e5126de7e59445a5746f21712e3e0ce2b4d1
+          test "$(git rev-parse HEAD:tests/windows_stopped_upgrade.ps1)" = 3cf458858fe937952bb8034184754e57116045d3
+          git cat-file blob 3cf458858fe937952bb8034184754e57116045d3 > "$RUNNER_TEMP/windows_stopped_upgrade.ps1"
+          test "$(git hash-object "$RUNNER_TEMP/windows_stopped_upgrade.ps1")" = 3cf458858fe937952bb8034184754e57116045d3
+          git checkout --detach "$SOURCE"
+          test "$(git rev-parse HEAD:tests/windows_stopped_installer.ps1)" = ca3281fe259da4d272bdc9694fefe7b442144c82
+          test "$(git rev-parse HEAD:tests/windows_stopped_upgrade.ps1)" = 5143c764fd38184a574152a48b094283a0a9ecdf
+          git diff --exit-code
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build exact Windows native x64 release
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          grep -Fx 'version = "0.1.0"' Cargo.toml
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent
+          git diff --exit-code
+          file target/release/agent.exe | grep -E 'PE32\+.*(x86-64|x86_64)'
+          test "$(git rev-parse HEAD:scripts/windows-boot-task.ps1)" = 97704bb2920391996da3900d8667a73ae935cc61
+      - name: Package exact binary and reviewed helper, then re-open and verify
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir package deliver exact-bin
+          cp target/release/agent.exe package/agent.exe
+          cp scripts/windows-boot-task.ps1 package/windows-boot-task.ps1
+          cp docs/windows-device-install.md package/windows-device-install.md
+          cp LICENSE package/LICENSE
+          printf '%s\n' '# AI Commander v0.1.0' 'Independent Rust implementation; not the official Desktop Commander hosted product.' 'Open-source behavior alignment remains iterative. Real unattended Windows reboot has NOT been verified; actual Linux reboot and CentOS 7 systemd boot have not been verified. Current one-click routes and previously published preview.1 are not changed by these package artifacts. Reviewed Windows manual optional helper is included; demand-start and helper behavior are separate tests, not evidence of combined one-click UAC registration or unattended reboot. Optional boot configuration must be explicitly authorized locally.' > package/PREVIEW-NOTES.md
+          printf 'version=%s\nsource_commit=%s\nvalidated_ci_run=%s\nplatform=windows-x64\ncomponent=agent\nwindows_unattended_reboot_verified=false\n' "$TAG" "$SOURCE" "$GITHUB_RUN_ID" > package/BUILD-INFO.txt
+          (cd package && sha256sum -b agent.exe windows-boot-task.ps1 windows-device-install.md LICENSE PREVIEW-NOTES.md BUILD-INFO.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          python - <<'PY'
+          import hashlib, os, pathlib, re, stat, zipfile
+          p=pathlib.Path("package"); out=pathlib.Path("deliver")/("ai-commander-"+os.environ["TAG"]+"-windows-x64-agent.zip")
+          names=("agent.exe","windows-boot-task.ps1","windows-device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS")
+          with zipfile.ZipFile(out,"x",compression=zipfile.ZIP_DEFLATED) as z:
+              for n in names:
+                  info=zipfile.ZipInfo(n,date_time=(1980,1,1,0,0,0))
+                  info.create_system=3; info.external_attr=(stat.S_IFREG|0o644)<<16
+                  z.writestr(info,(p/n).read_bytes(),compress_type=zipfile.ZIP_DEFLATED)
+          with zipfile.ZipFile(out) as z:
+              assert z.namelist()==list(names)
+              data={n:z.read(n) for n in names}
+          hashes={}
+          for line in data["SHA256SUMS"].decode().splitlines():
+              m=re.fullmatch(r"([0-9a-f]{64}) \*([A-Za-z0-9._-]+)",line)
+              assert m and m[2] not in hashes
+              hashes[m[2]]=m[1]
+          assert set(hashes)==set(names)-{"SHA256SUMS"} and all(hashlib.sha256(data[n]).hexdigest()==h for n,h in hashes.items())
+          assert data["agent.exe"]==pathlib.Path("target/release/agent.exe").read_bytes()
+          assert data["windows-boot-task.ps1"]==pathlib.Path("scripts/windows-boot-task.ps1").read_bytes()
+          pathlib.Path("exact-bin/agent.exe").write_bytes(data["agent.exe"])
+          PY
+          sha256sum exact-bin/agent.exe deliver/*.zip > "$RUNNER_TEMP/agent-release.sha256"
+      # Preserve the exact precursor even if a subsequent disposable fixture fails.
+      # This is an internal Actions artifact only; the final manifest still needs all tests green.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v010-windows-package-proof
+          path: deliver/*.zip
+          if-no-files-found: error
+          retention-days: 7
+      - name: Actual packaged release executable ordinary account foreground
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_foreground_standard_account.ps1 -Agent exact-bin/agent.exe -SharedFormulaFixture tests/excel_shared_formula_fixture.json
+          if (-not $?) { exit 1 }
+      - name: Actual packaged stopped install/upgrade/installed remote
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:RUNNER_TEMP "windows_stopped_installer.ps1") -Agent exact-bin/agent.exe
+          if (-not $?) { exit 1 }
+          & (Join-Path $env:RUNNER_TEMP "windows_stopped_upgrade.ps1") -Agent exact-bin/agent.exe
+          if (-not $?) { exit 1 }
+          & tests/windows_installed_remote.ps1 -Agent exact-bin/agent.exe
+          if (-not $?) { exit 1 }
+      - name: Actual packaged native v2 executable with synthetic HTTPS and ordinary-account WSS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_oneclick_v2.ps1 -Agent exact-bin/agent.exe
+          if (-not $?) { exit 1 }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Packaged bytes unchanged after lifecycle proof
+        shell: bash
+        run: sha256sum -c "$RUNNER_TEMP/agent-release.sha256"
+  independent-manifest:
+    needs: [legacy, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f7c87d15f7a38c9751c14072fff0db469e11962e
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v010-linux-packages-proof
+          path: deliver
+      - uses: actions/download-artifact@v4
+        with:
+          name: v010-windows-package-proof
+          path: deliver
+      - name: Independent strict archive/member hashes and release manifest (no tag or release)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, stat, tarfile, zipfile
+          p=pathlib.Path("deliver"); tag=os.environ["TAG"]; source=os.environ["SOURCE"]; run=os.environ["GITHUB_RUN_ID"]
+          specs={
+              f"ai-commander-{tag}-linux-x86_64-agent.tar.gz": {"agent","install-linux.sh","device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+              f"ai-commander-{tag}-linux-x86_64-server.tar.gz": {"server","README.md","oauth-design.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+              f"ai-commander-{tag}-windows-x64-agent.zip": {"agent.exe","windows-boot-task.ps1","windows-device-install.md","LICENSE","PREVIEW-NOTES.md","BUILD-INFO.txt","SHA256SUMS"},
+          }
+          assert {x.name for x in p.iterdir()}==set(specs)
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          manifest={"version":tag,"source_commit":source,"validated_ci_run":int(run),"windows_unattended_reboot_verified":False,"linux_actual_reboot_verified":False,"windows_stopped_installer_fixture_blob":"d071e5126de7e59445a5746f21712e3e0ce2b4d1","windows_stopped_upgrade_fixture_blob":"3cf458858fe937952bb8034184754e57116045d3","packages":[]}
+          for name, expected in sorted(specs.items()):
+              path=p/name; windows=name.endswith(".zip")
+              if windows:
+                  with zipfile.ZipFile(path) as z:
+                      members=z.infolist()
+                      assert len(members)==len(expected) and {m.filename for m in members}==expected and all(stat.S_ISREG(m.external_attr>>16) for m in members)
+                      data={m.filename:z.read(m) for m in members}
+                  assert data["windows-boot-task.ps1"]==pathlib.Path("scripts/windows-boot-task.ps1").read_bytes()
+              else:
+                  with tarfile.open(path,"r:gz") as t:
+                      members=t.getmembers()
+                      assert len(members)==len(expected) and {m.name for m in members}==expected and all(m.isfile() for m in members)
+                      data={m.name:t.extractfile(m).read() for m in members}
+              hashes={}
+              for line in data["SHA256SUMS"].decode().splitlines():
+                  m=re.fullmatch(r"([0-9a-f]{64}) "+(r"\*" if windows else " ")+r"([A-Za-z0-9._-]+)",line)
+                  assert m and m[2] not in hashes
+                  hashes[m[2]]=m[1]
+              assert set(hashes)==expected-{"SHA256SUMS"} and all(sha(data[n])==h for n,h in hashes.items())
+              assert data["LICENSE"]==pathlib.Path("LICENSE").read_bytes()
+              info=data["BUILD-INFO.txt"].decode().splitlines()
+              assert f"version={tag}" in info and f"source_commit={source}" in info and f"validated_ci_run={run}" in info and "windows_unattended_reboot_verified=false" in info
+              assert b"unattended Windows reboot has NOT been verified" in data["PREVIEW-NOTES.md"]
+              manifest["packages"].append({"name":name,"size":path.stat().st_size,"sha256":sha(path.read_bytes()),"members":hashes,"member_sizes":{n:len(b) for n,b in data.items()}})
+          (p/"release-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          (p/"SHA256SUMS").write_text("".join(f"{sha(x.read_bytes())}  {x.name}\n" for x in sorted(p.iterdir()) if x.is_file()))
+          print(json.dumps(manifest,indent=2))
+          PY
+          (cd deliver && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v010-verified-release-package-proof
+          path: deliver/*
+          if-no-files-found: error
+          retention-days: 7
