@@ -1,0 +1,105 @@
+name: Windows case-only rename actual candidate
+on:
+  push:
+    branches:
+      - 'experiment/windows-case-rename-attributes-*'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  original-and-native:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact detached candidate and fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "a350a9d060a5e4876c8b480031ffefb22b430961"
+          test "$(git rev-parse HEAD^^)" = "c563fbe05fae120f6d3bd34202258c5971a6cd89"
+          test "$(git rev-parse HEAD^^^)" = "48c14ab414fef746f138285aa6707eada22ebec8"
+          test "$(git rev-parse 'HEAD:src/agent_state_windows_case_rename.rs')" = "ac32da8759c03f2978a7a1c46d100b71e66c26a0"
+          test "$(git rev-parse 'HEAD:src/agent_state_windows.rs')" = "685e574b3118e320cf2340f1f670346b19d41eb8"
+          test "$(git rev-parse 'HEAD:src/agent_state.rs')" = "ea44db11ff01cf42f541f3fe7a74bab769767d02"
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = "564d93eb87ae9f7cb9d2d2dc3a9784fc6fbfb3f5"
+          test "$(git rev-parse 'HEAD:tests/windows_case_rename_candidate.ps1')" = "8ba31db37c3fcecff5e7bb52052f257897297753"
+          test "$(git rev-parse 'HEAD:tests/windows_case_rename_primitive.ps1')" = "97b07475f608fd633ca650e7bfb5d2771585df31"
+          test "$(git rev-parse 'HEAD:tests/windows_case_rename_reference.mjs')" = "4012a09779eeabc398f974738fde001463024fb8"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/windows-case-rename-candidate.yml"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^)" = "src/agent_state_windows_case_rename.rs"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^^ | tr '\n' ' ')" = "src/agent_state.rs src/agent_state_windows.rs src/agent_state_windows_case_rename.rs src/tools.rs tests/windows_case_rename_candidate.ps1 tests/windows_case_rename_primitive.ps1 tests/windows_case_rename_reference.mjs "
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build exact frozen original handlers
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          node --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-
+      - name: Build exact native library test with no runtime additions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $json=@(cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json)
+          if($LASTEXITCODE -ne 0){$json|Write-Output;exit 1}
+          $artifacts=@($json|ForEach-Object{ConvertFrom-Json -InputObject $_}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.target.kind -contains 'lib' -and $_.profile.test -and $_.executable})
+          if($artifacts.Count -ne 1){throw 'expected one exact library test executable'}
+          "AIC_CASE_PRIMITIVE_EXE=$($artifacts[0].executable)"|Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build actual native public Executor reference
+        run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --example file_view_reference
+      - name: Verify parent harness syntax using Windows PowerShell 5
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($path in @('tests/windows_case_rename_primitive.ps1','tests/windows_case_rename_candidate.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path,[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+      - name: Check frozen oracle syntax without running
+        run: node --check tests/windows_case_rename_reference.mjs
+      - name: Actual disposable standard-account no-replace primitive regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_case_rename_primitive.ps1 -Candidate $env:AIC_CASE_PRIMITIVE_EXE
+          if (-not $?) { exit 1 }
+      - name: Original-first public differential and exact authorization controls
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_case_rename_candidate.ps1 -Candidate target/debug/examples/file_view_reference.exe
+          if (-not $?) { exit 1 }
+      - run: cargo +1.91.1 fmt --check
