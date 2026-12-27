@@ -55,7 +55,8 @@ def sample(browser,label,url):
         assert headers['cache-control']=='no-store'
         assert headers['x-content-type-options']=='nosniff'
         assert headers['content-security-policy']=="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-        assert hashlib.sha256(r.body()).digest()==hashlib.sha256(raw).digest(),path
+        actual_sha=hashlib.sha256(r.body()).hexdigest(); expected_sha=hashlib.sha256(raw).hexdigest()
+        assert actual_sha==expected_sha,(label,path,actual_sha,expected_sha)
         encoding=headers.get('content-encoding','identity');encodings[path]=encoding
         if label=='candidate' and path!='/':
             assert headers['vary']=='Accept-Encoding'
