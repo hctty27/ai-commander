@@ -7,8 +7,9 @@ use crate::{
     process::PROCESS_TOOLS,
     tools::ALL_LOCAL,
     wire::{
-        CLOSE_DUPLICATE, CLOSE_REVOKED, CLOSE_SHUTDOWN, Job, Reply, challenge, digest, fail, ok,
-        secret,
+        AccessGrant, CLOSE_DUPLICATE, CLOSE_REVOKED, CLOSE_SHUTDOWN, FULL_GRANT_HANDSHAKE_HEADER,
+        FULL_GRANT_HANDSHAKE_VERSION, FULL_GRANT_MAX_FRAME, FULL_GRANT_TIMEOUT_SECS,
+        FullGrantFrame, FullGrantStatus, Job, Reply, challenge, digest, fail, ok, secret,
     },
 };
 use anyhow::{Result, ensure};
@@ -58,6 +59,8 @@ pub struct Relay {
 struct Inner {
     pairs: HashMap<String, Pending>,
     devices: HashMap<Uuid, Device>,
+    // Dormant handshake slots are distinct from live agent Connections.
+    full_handshake_slots: HashMap<Uuid, Uuid>,
     audit: VecDeque<Audit>,
     calls: HashMap<Uuid, RecordedCall>,
     reviews: HashMap<Uuid, Review>,
@@ -225,6 +228,7 @@ impl Relay {
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
+                full_handshake_slots: HashMap::new(),
                 audit: VecDeque::new(),
                 calls: HashMap::new(),
                 reviews: HashMap::new(),
@@ -1663,12 +1667,216 @@ async fn audit_list(State(s): State<Relay>, h: HeaderMap) -> Response {
     }
     Json(json!(s.inner.lock().unwrap().audit)).into_response()
 }
+// A snapshot may be taken only for a pending full device with the exact
+// authenticated current bearer digest and no ordinary online connection.
+fn pending_full_snapshot(
+    i: &Inner,
+    id: Uuid,
+    token_hash: &[u8; 32],
+) -> Option<(String, AccessGrant)> {
+    if !i.healthy {
+        return None;
+    }
+    let device = i.devices.get(&id)?;
+    if device.revoked || device.conn.is_some() || !bool::from(device.token_hash.ct_eq(token_hash)) {
+        return None;
+    }
+    let binding = device.binding.as_ref().filter(|b| b.wire_pending())?;
+    Some((
+        binding.exact_client_id().to_owned(),
+        binding.access_grant()?,
+    ))
+}
+
+impl Relay {
+    fn with_current_pending_full<R>(
+        &self,
+        id: Uuid,
+        token_hash: &[u8; 32],
+        f: impl FnOnce(&mut Inner, &AccessGrant) -> Option<R>,
+    ) -> Option<R> {
+        // Relay snapshot first, release lock, then issuer -> relay ordering.
+        // No mutex crosses a WSS await. Revalidate exact binding and bearer
+        // under the same issuer lock used by pairing/revocation.
+        let (client, grant) = {
+            let i = self.inner.lock().unwrap();
+            pending_full_snapshot(&i, id, token_hash)?
+        };
+        self.pairing_issuer
+            .as_ref()?
+            .with_pairing_client(&client, |_| {
+                let mut i = self.inner.lock().unwrap();
+                let (current_client, current_grant) = pending_full_snapshot(&i, id, token_hash)?;
+                if current_client != client || current_grant != grant {
+                    return None;
+                }
+                f(&mut i, &grant)
+            })
+            .ok()
+            .flatten()
+            .flatten()
+    }
+}
+
+struct FullHandshakeSlot {
+    relay: Relay,
+    device: Uuid,
+    generation: Uuid,
+}
+impl Drop for FullHandshakeSlot {
+    fn drop(&mut self) {
+        let mut i = self.relay.inner.lock().unwrap();
+        if i.full_handshake_slots.get(&self.device) == Some(&self.generation) {
+            i.full_handshake_slots.remove(&self.device);
+        }
+    }
+}
+
+async fn full_frame_recv(
+    socket: &mut WebSocket,
+    deadline: tokio::time::Instant,
+) -> Option<FullGrantFrame> {
+    let message = tokio::time::timeout_at(deadline, socket.next())
+        .await
+        .ok()??
+        .ok()?;
+    let Message::Text(text) = message else {
+        return None;
+    };
+    if text.len() > FULL_GRANT_MAX_FRAME {
+        return None;
+    }
+    let frame: FullGrantFrame = serde_json::from_str(text.as_str()).ok()?;
+    frame.valid().then_some(frame)
+}
+async fn full_frame_send(
+    socket: &mut WebSocket,
+    deadline: tokio::time::Instant,
+    frame: FullGrantFrame,
+) -> bool {
+    let Ok(text) = serde_json::to_string(&frame) else {
+        return false;
+    };
+    if !frame.valid() || text.len() > FULL_GRANT_MAX_FRAME {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout_at(deadline, socket.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
+}
+async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut socket: WebSocket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(FULL_GRANT_TIMEOUT_SECS);
+    let generation = Uuid::new_v4();
+    let Some(grant) = s.with_current_pending_full(id, &token_hash, |i, grant| {
+        if i.full_handshake_slots.contains_key(&id) {
+            return None;
+        }
+        i.full_handshake_slots.insert(id, generation);
+        Some(grant.clone())
+    }) else {
+        send_agent_close(&mut socket, 1008, "full grant handshake unavailable").await;
+        return;
+    };
+    let _slot = FullHandshakeSlot {
+        relay: s.clone(),
+        device: id,
+        generation,
+    };
+    let Some(FullGrantFrame::Hello {
+        device_id,
+        access_grant,
+        client_nonce,
+    }) = full_frame_recv(&mut socket, deadline).await
+    else {
+        send_agent_close(&mut socket, 1008, "invalid full grant hello").await;
+        return;
+    };
+    if device_id != id || access_grant != grant {
+        send_agent_close(&mut socket, 1008, "full grant mismatch").await;
+        return;
+    }
+    // A revoke or selected OAuth grant change while waiting for Hello must
+    // not receive the challenge. Neither branch installs a Connection.
+    if s.with_current_pending_full(id, &token_hash, |i, current| {
+        (current == &grant && i.full_handshake_slots.get(&id) == Some(&generation)).then_some(())
+    })
+    .is_none()
+    {
+        send_agent_close(&mut socket, 1008, "full grant authorization changed").await;
+        return;
+    }
+    let mut server_nonce = secret();
+    while client_nonce == server_nonce {
+        server_nonce = secret();
+    }
+    if !full_frame_send(
+        &mut socket,
+        deadline,
+        FullGrantFrame::Challenge {
+            device_id: id,
+            access_grant: grant.clone(),
+            client_nonce: client_nonce.clone(),
+            server_nonce: server_nonce.clone(),
+        },
+    )
+    .await
+    {
+        return;
+    }
+    let expected = FullGrantFrame::Confirm {
+        device_id: id,
+        access_grant: grant.clone(),
+        client_nonce: client_nonce.clone(),
+        server_nonce: server_nonce.clone(),
+    };
+    if full_frame_recv(&mut socket, deadline).await.as_ref() != Some(&expected) {
+        send_agent_close(&mut socket, 1008, "invalid full grant confirmation").await;
+        return;
+    }
+    if s.with_current_pending_full(id, &token_hash, |i, current| {
+        if current != &grant || i.full_handshake_slots.get(&id) != Some(&generation) {
+            return None;
+        }
+        // Proof of exact grant negotiation only. No device record mutation,
+        // no wire_pending=false, no usable connection, queue or tool call.
+        audit(
+            i,
+            Some(id),
+            "full_grant_handshake",
+            None,
+            "verified_pending",
+        );
+        i.healthy.then_some(())
+    })
+    .is_none()
+    {
+        send_agent_close(&mut socket, 1008, "full grant authorization changed").await;
+        return;
+    }
+    if full_frame_send(
+        &mut socket,
+        deadline,
+        FullGrantFrame::Verified {
+            device_id: id,
+            access_grant: grant,
+            client_nonce,
+            server_nonce,
+            status: FullGrantStatus::PendingActivation,
+        },
+    )
+    .await
+    {
+        send_agent_close(&mut socket, 1000, "full grant remains pending activation").await;
+    }
+}
+
 async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
     let Some(token) = bearer(&h) else {
         return status(StatusCode::UNAUTHORIZED, "device token required");
     };
     let sha = digest(token);
-    let id = {
+    let (id, full_handshake) = {
         let i = s.inner.lock().unwrap();
         if !i.healthy {
             return status(
@@ -1685,17 +1893,47 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         };
         // Do not evict an authenticated live connection: the HTTP check is
         // repeated after upgrade to handle simultaneous duplicate handshakes.
-        if d.binding.as_ref().is_some_and(|b| b.wire_pending()) {
-            return status(
-                StatusCode::FORBIDDEN,
-                "full device grant awaits verified native wire handshake",
-            );
+        let mut requested = h.get_all(FULL_GRANT_HANDSHAKE_HEADER).iter();
+        let full = match requested.next() {
+            None => false,
+            Some(v)
+                if v.to_str().ok() == Some(FULL_GRANT_HANDSHAKE_VERSION)
+                    && requested.next().is_none() =>
+            {
+                true
+            }
+            _ => {
+                return status(
+                    StatusCode::BAD_REQUEST,
+                    "invalid full grant handshake protocol",
+                );
+            }
+        };
+        let pending = d.binding.as_ref().is_some_and(|b| b.wire_pending());
+        if pending != full {
+            return status(StatusCode::FORBIDDEN, "full grant handshake mode mismatch");
         }
-        if d.conn.is_some() {
+        if d.conn.is_some() || (full && i.full_handshake_slots.contains_key(id)) {
             return status(StatusCode::CONFLICT, "device already connected");
         }
-        *id
+        (*id, full)
     };
+    if full_handshake {
+        if s.with_current_pending_full(id, &sha, |i, _| {
+            (!i.full_handshake_slots.contains_key(&id)).then_some(())
+        })
+        .is_none()
+        {
+            return status(
+                StatusCode::FORBIDDEN,
+                "full grant authorization unavailable",
+            );
+        }
+        return ws
+            .max_message_size(FULL_GRANT_MAX_FRAME)
+            .max_frame_size(FULL_GRANT_MAX_FRAME)
+            .on_upgrade(move |socket| full_grant_handshake(s, id, sha, socket));
+    }
     // Read the optional claim only after validating the device credential;
     // duplicates and malformed values are simply unknown, never a policy input.
     let mut versions = h.get_all("x-aic-release-version").iter();

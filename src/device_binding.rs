@@ -60,6 +60,19 @@ impl DeviceBinding {
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
     }
+    pub(crate) fn access_grant(&self) -> Option<crate::wire::AccessGrant> {
+        let client_id_digest: String = crate::wire::digest(&self.client_id)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        crate::wire::AccessGrant::new(
+            crate::wire::AccessMode::FullCurrentAccountV1,
+            self.grant_id,
+            self.epoch,
+            client_id_digest,
+        )
+        .ok()
+    }
     pub(crate) fn allows(&self, client_id: Option<&str>) -> bool {
         client_id.is_some_and(|id| id == self.client_id)
     }

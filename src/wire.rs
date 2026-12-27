@@ -218,15 +218,34 @@ pub enum FullGrantFrame {
 impl FullGrantFrame {
     pub fn valid(&self) -> bool {
         match self {
-            Self::Hello { device_id, client_nonce, .. } =>
-                !device_id.is_nil() && canonical_device_secret(client_nonce),
-            Self::Challenge { device_id, client_nonce, server_nonce, .. }
-            | Self::Confirm { device_id, client_nonce, server_nonce, .. }
-            | Self::Verified { device_id, client_nonce, server_nonce, .. } =>
+            Self::Hello {
+                device_id,
+                client_nonce,
+                ..
+            } => !device_id.is_nil() && canonical_device_secret(client_nonce),
+            Self::Challenge {
+                device_id,
+                client_nonce,
+                server_nonce,
+                ..
+            }
+            | Self::Confirm {
+                device_id,
+                client_nonce,
+                server_nonce,
+                ..
+            }
+            | Self::Verified {
+                device_id,
+                client_nonce,
+                server_nonce,
+                ..
+            } => {
                 !device_id.is_nil()
                     && canonical_device_secret(client_nonce)
                     && canonical_device_secret(server_nonce)
-                    && client_nonce != server_nonce,
+                    && client_nonce != server_nonce
+            }
         }
     }
 }

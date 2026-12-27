@@ -642,13 +642,137 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('selected client cannot operate pending full device',st==200 and b['result']['isError'] is True)
         st,b,_=client_tool(access,'who_am_i')
         check('unbound client usage aggregate also excludes pending bound device',st==200 and b['result']['structuredContent']['usage']['paired_devices']==len(ids_for(access)))
+
+        # Dormant full grant negotiation on actual signed named HTTPS relay.
+        # The test socket is not an Executor; all frames are synthetic.
+        import struct
+        class RawFullWs:
+            def __init__(self, bearer, handshake_headers=('full_grant_handshake_v1',)):
+                origin=urllib.parse.urlparse(issuer)
+                context=ssl.create_default_context(cafile=str(ca_cert))
+                self.sock=context.wrap_socket(socket.create_connection((origin.hostname,origin.port),timeout=7),server_hostname=origin.hostname)
+                self.sock.settimeout(7)
+                self.file=self.sock.makefile('rb')
+                key=base64.b64encode(os.urandom(16)).decode()
+                lines=[f'GET /agent HTTP/1.1',f'Host: {origin.netloc}',f'Authorization: Bearer {bearer}','Connection: Upgrade','Upgrade: websocket','Sec-WebSocket-Version: 13',f'Sec-WebSocket-Key: {key}']
+                lines.extend('X-Aic-Handshake: '+v for v in handshake_headers)
+                self.sock.sendall(('\r\n'.join(lines)+'\r\n\r\n').encode())
+                response=self.file.readline().decode().split()
+                self.status=int(response[1])
+                headers={}
+                while True:
+                    line=self.file.readline()
+                    if line in (b'\r\n',b''):break
+                    name,value=line.decode().split(':',1)
+                    headers[name.lower()]=value.strip()
+                if self.status==101:
+                    expected=base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                    assert headers.get('sec-websocket-accept')==expected
+            def send(self,value,opcode=1):
+                payload=json.dumps(value,separators=(',',':')).encode() if not isinstance(value,bytes) else value
+                mask=os.urandom(4);n=len(payload)
+                head=bytes([0x80|opcode,0x80|n]) if n<126 else bytes([0x80|opcode,0x80|126])+struct.pack('!H',n)
+                self.sock.sendall(head+mask+bytes(x^mask[i%4] for i,x in enumerate(payload)))
+            def recv(self):
+                head=self.file.read(2)
+                assert len(head)==2 and head[0]&0x80 and not head[1]&0x80
+                opcode=head[0]&0x0f;n=head[1]&0x7f
+                if n==126:n=struct.unpack('!H',self.file.read(2))[0]
+                elif n==127:n=struct.unpack('!Q',self.file.read(8))[0]
+                assert n<=8192
+                data=self.file.read(n);assert len(data)==n
+                if opcode==8:return ('close',struct.unpack('!H',data[:2])[0] if n>=2 else None)
+                assert opcode==1
+                return json.loads(data)
+            def close(self):
+                self.file.close();self.sock.close();time.sleep(.06)
+            def __enter__(self):return self
+            def __exit__(self,*args):self.close()
+        def hello_for(device_id,access_grant,nonce=None):
+            return {'type':'full_grant_hello_v1','device_id':device_id,'access_grant':access_grant,'client_nonce':nonce or secrets.token_urlsafe(32)}
+        def challenge_for(w,hello):
+            assert w.status==101
+            w.send(hello);out=w.recv()
+            assert set(out)=={'type','device_id','access_grant','client_nonce','server_nonce'}
+            assert out['type']=='full_grant_challenge_v1' and out['device_id']==hello['device_id'] and out['access_grant']==hello['access_grant'] and out['client_nonce']==hello['client_nonce']
+            nonce=out['server_nonce']; assert len(nonce)==43 and base64.urlsafe_b64encode(base64.urlsafe_b64decode(nonce+'=')).decode().rstrip('=')==nonce and nonce!=hello['client_nonce']
+            return {**out,'type':'full_grant_confirm_v1'}
+        def verified(w,confirm,label):
+            w.send(confirm)
+            check(label,w.recv()=={**confirm,'type':'full_grant_verified_v1','status':'pending_activation'} and w.recv()==('close',1000))
+        legacy_token=json.loads((nstate/'credential.json').read_text())['device_token']
+        with RawFullWs(secrets.token_urlsafe(32)) as w:
+            check('full handshake requires authenticated current device bearer',w.status==401)
+        with RawFullWs(legacy_token) as w:
+            check('legacy restricted credential denied full handshake protocol',w.status==403)
+        with RawFullWs(full_token,('full_grant_handshake_v1','full_grant_handshake_v1')) as w:
+            check('duplicate full handshake headers refused',w.status==400)
+        with RawFullWs(full_token,('unknown-v2',)) as w:
+            check('unknown handshake version refused without fallback',w.status==400)
+        for altered in (
+            hello_for(str(__import__('uuid').uuid4()),grant),
+            hello_for(full_id,{**grant,'grant_id':str(__import__('uuid').uuid4())}),
+            hello_for(full_id,{**grant,'epoch':grant['epoch']+1}),
+            hello_for(full_id,{**grant,'client_id_digest':'0'*64}),
+            {**hello_for(full_id,grant),'client_nonce':'bad'},
+            {**hello_for(full_id,grant),'unknown_field':True},
+        ):
+            with RawFullWs(full_token) as w:
+                assert w.status==101;w.send(altered)
+                check('wrong device/grant/epoch/digest/nonce/extra hello refused',w.recv()==('close',1008))
+        with RawFullWs(full_token) as w:
+            confirm=challenge_for(w,hello_for(full_id,grant))
+            with RawFullWs(full_token) as dup:
+                check('one handshake slot per device denies concurrent authenticated WSS',dup.status==409)
+            st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
+            check('in-progress full handshake cannot route tools',st==200 and b['result']['isError'] is True)
+            verified(w,confirm,'exact grant and both fresh nonces verified; normal close, pending only')
+        with RawFullWs(full_token) as w:
+            fresh=challenge_for(w,hello_for(full_id,grant))
+            check('reconnect uses fresh server nonce',fresh['server_nonce']!=confirm['server_nonce'])
+            w.send(confirm)
+            check('prior handshake confirmation cannot replay into a new slot',w.recv()==('close',1008))
+        with RawFullWs(full_token) as w:
+            correct=challenge_for(w,hello_for(full_id,grant))
+            w.send({**correct,'server_nonce':secrets.token_urlsafe(32)})
+            check('wrong server nonce refused',w.recv()==('close',1008))
+        with RawFullWs(full_token) as w:
+            fresh=challenge_for(w,hello_for(full_id,grant))
+            verified(w,fresh,'same credential fresh exact dormant handshake succeeds after replay refusal')
+        with sqlite3.connect(named_db) as con:
+            flag=con.execute('SELECT wire_pending FROM device_bindings WHERE device_id=?',(full_id,)).fetchone()
+        rows=req(issuer+'/devices',headers={'Cookie':sess})[1]
+        check('verified handshake never marks online or clears pending',flag==(1,) and next(x for x in rows if x['id']==full_id)['status']=='offline')
+        st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
+        check('verified dormant handshake still refuses file tool dispatch',st==200 and b['result']['isError'] is True)
+        # A different dormant device is revoked after challenge, before confirm.
+        mid,mid_v=full_start('synthetic-full-revoke-mid-handshake')
+        assert req(issuer+'/device/approve',obj={'user_code':mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
+        st,mid_ack,_=req(issuer+'/device/poll',obj={'device_code':mid['device_code'],'code_verifier':mid_v,'requested_access':mode});assert st==200
+        with RawFullWs(mid_ack['device_token']) as w:
+            mid_confirm=challenge_for(w,hello_for(mid_ack['device_id'],mid_ack['access_grant']))
+            check('owner revokes dormant device while handshake is waiting',req(issuer+'/device/revoke',obj={'device_id':mid_ack['device_id']},headers=full_headers)[0]==200)
+            w.send(mid_confirm)
+            check('revocation between challenge and confirm prevents verified ack',w.recv()==('close',1008))
+        with RawFullWs(mid_ack['device_token']) as w:
+            check('revoked device token cannot reconnect',w.status==401)
         # Separate verified client revoked between approval and poll.
         temp_cb='http://localhost:'+str(port())+'/callback'
         st,b,_=register(temp_cb,application_type='native');assert st==201
         temp_client=b['client_id'];temp_access,temp_refresh=dynamic_issue(temp_client,temp_cb)
         pending,pend_v=full_start('synthetic-full-revoked-before-poll')
         check('temporary client selected with actual owner grant',req(issuer+'/device/approve',obj={'user_code':pending['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200)
-        check('actual issuer revokes selected client family',req(issuer+'/revoke',form={'client_id':temp_client,'token':temp_access})[0]==200)
+        temp_pair,temp_v=full_start('synthetic-full-client-revoke-mid-handshake')
+        assert req(issuer+'/device/approve',obj={'user_code':temp_pair['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200
+        st,temp_ack,_=req(issuer+'/device/poll',obj={'device_code':temp_pair['device_code'],'code_verifier':temp_v,'requested_access':mode});assert st==200
+        with RawFullWs(temp_ack['device_token']) as w:
+            temp_confirm=challenge_for(w,hello_for(temp_ack['device_id'],temp_ack['access_grant']))
+            check('actual issuer revokes selected client family',req(issuer+'/revoke',form={'client_id':temp_client,'token':temp_access})[0]==200)
+            w.send(temp_confirm)
+            check('selected OAuth grant revoked mid-handshake refuses verified ack',w.recv()==('close',1008))
+        with RawFullWs(temp_ack['device_token']) as w:
+            check('revoked selected OAuth grant blocks new dormant handshake',w.status==403)
+        assert req(issuer+'/device/revoke',obj={'device_id':temp_ack['device_id']},headers=full_headers)[0]==200
         check('poll revalidates selected client authorization and refuses revoked grant',req(issuer+'/device/poll',obj={'device_code':pending['device_code'],'code_verifier':pend_v,'requested_access':mode})[0]==403)
         cid=provider+'/client.json';count=len(cimd_hits)
         p,v=dynamic_params(provider+'/unlisted.json',redirect);st,b,h=prepare(p)
@@ -663,6 +787,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
         check('named DCR and CIMD grants survive restart with exact registration policies',mcp(dyn2)[0]==200 and mcp(ca_access)[0]==200)
         check('pending full selection and WSS refusal survive real relay restart',full_ws()==403 and full_id in ids_for(dyn2) and full_id not in ids_for(access))
+        with RawFullWs(full_token) as w:
+            restart_confirm=challenge_for(w,hello_for(full_id,grant))
+            verified(w,restart_confirm,'durable exact grant can verify fresh dormant handshake after restart')
         check('owner revoke works for pending full device',req(issuer+'/device/revoke',obj={'device_id':full_id},headers=full_headers)[0]==200 and full_id not in ids_for(dyn2))
         st,b,h=dynamic_refresh(dynamic,rt2);new_dyn=b['access_token']
         check('named DCR persisted client refresh succeeds',st==200 and mcp(new_dyn)[0]==200)
