@@ -462,6 +462,39 @@ async fn link_google(
         Err(_) => problem(StatusCode::FORBIDDEN, "identity_link_unavailable"),
     }
 }
+async fn authorized_clients(State(issuer): State<AuthorizationServer>, h: HeaderMap) -> Response {
+    if !issuer.account_auth_ready() {
+        return unavailable();
+    }
+    match issuer.account_authorized_clients(&h) {
+        Ok(Some(clients)) => response(StatusCode::OK, json!({"clients":clients})),
+        Ok(None) => problem(StatusCode::UNAUTHORIZED, "browser_session_required"),
+        Err(_) => unavailable(),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeClientForm {
+    client_id: String,
+}
+async fn revoke_client(
+    State(issuer): State<AuthorizationServer>,
+    h: HeaderMap,
+    Json(p): Json<RevokeClientForm>,
+) -> Response {
+    if let Err(r) = ready(&issuer, &h) {
+        return r;
+    }
+    if issuer.browser_principal(&h).is_none() {
+        return problem(StatusCode::UNAUTHORIZED, "browser_session_required");
+    }
+    match issuer.revoke_account_client(&h, &p.client_id) {
+        Ok(Some(true)) => response(StatusCode::OK, json!({"revoked":true})),
+        Ok(Some(false)) => problem(StatusCode::NOT_FOUND, "client_authorization_not_found"),
+        Ok(None) => problem(StatusCode::FORBIDDEN, "invalid_session"),
+        Err(_) => unavailable(),
+    }
+}
 pub(crate) fn routes() -> Router<AuthorizationServer> {
     Router::new()
         .route("/account/register", post(register))
@@ -470,4 +503,6 @@ pub(crate) fn routes() -> Router<AuthorizationServer> {
         .route("/account/verify", get(crate::relay::dashboard).post(verify))
         .route("/account/reset", get(crate::relay::dashboard).post(reset))
         .route("/account/link/google", post(link_google))
+        .route("/account/clients", get(authorized_clients))
+        .route("/account/clients/revoke", post(revoke_client))
 }

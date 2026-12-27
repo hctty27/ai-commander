@@ -158,10 +158,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         shared=b['client_id']
         oldA,oldRefresh=exchange(A,shared)
         check('legacy introspection exact old subject',introspect(oldA)['sub']==old_subject)
+        check('legacy account does not expose tenant client management routes',req('/account/clients',headers={'Cookie':A})[0]==404 and not session(A).get('authorized_clients',False))
         stop(proc);proc=launch(tenant)
         currentA=session(A)
         check('migrated prior browser session and old OAuth token stay valid',currentA['authenticated'] and introspect(oldA)['active'] and introspect(oldA)['sub']==old_subject and introspect(oldA)['account_id'])
-        check('tenant account login/register readiness is explicit',currentA.get('email_login') is True and currentA.get('account_registration') is True)
+        check('tenant account login/register readiness is explicit',currentA.get('email_login') is True and currentA.get('account_registration') is True and currentA.get('authorized_clients') is True)
         known=set()
         check('cross-origin registration denied',account('/account/register',{'email':email,'locale':'en'},origin='https://foreign.invalid')[0]==403)
         check('registration generic accepted',account('/account/register',{'email':email,'locale':'en'})[:2]==(202,{'accepted':True}))
@@ -186,6 +187,36 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
             execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check)
+        def clients(cs):
+            st,b,_=req('/account/clients',headers={'Cookie':cs})
+            assert st==200 and set(b)=={'clients'}
+            assert all(set(c)=={'client_id','client_name_unverified','active_redirect_uris','authorized_at'} and c['authorized_at'] is None for c in b['clients'])
+            return {c['client_id']:c for c in b['clients']}
+        def revoke_client(cs,csrf,client,origin=issuer):
+            return account('/account/clients/revoke',{'client_id':client},cs=cs,csrf=csrf,origin=origin)
+        st,b,_=req('/register',obj={'client_name':'B-only synthetic DCR','redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
+        assert st==201
+        onlyB=b['client_id']
+        onlyToken,onlyRefresh=exchange(B,onlyB)
+        ac,bc=clients(A),clients(B)
+        check('authorized client list is actual account grants only, unverified label and unknown time',set(ac)=={shared} and set(bc)=={shared,onlyB} and ac[shared]['client_name_unverified']=='shared synthetic DCR' and ac[shared]['active_redirect_uris']==[redirect])
+        check('client grant list requires verified browser, not OAuth bearer or ambiguous sessions',req('/account/clients')[0]==401 and req('/account/clients',headers={'Authorization':'Bearer '+A2})[0]==401 and req('/account/clients',headers={'Cookie':A+'; '+B})[0]==401)
+        check('client revocation requires exact current browser origin and CSRF',revoke_client(B,bcsrf,shared,'https://foreign.invalid')[0]==403 and revoke_client(B,'bad',shared)[0]==403 and introspect(Btoken)['active'])
+        foreign=revoke_client(A,currentA['csrf'],onlyB)
+        unknown=revoke_client(A,currentA['csrf'],'unknown-client-id')
+        check('foreign client grant revocation exact unknown and unaffected',foreign[:2]==unknown[:2]==(404,{'error':'client_authorization_not_found'}) and introspect(onlyToken)['active'])
+        pendingB=consent(B,shared)
+        issued=consent(B,shared)
+        st,_,h=decide(B,issued[0],issued[1]);assert st in (302,303)
+        code=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)['code'][0]
+        check('own exact OAuth client revocation durable success',revoke_client(B,bcsrf,shared)[:2]==(200,{'revoked':True}))
+        check('same shared DCR other account and other client unaffected',introspect(oldA)['active'] and introspect(A2)['active'] and introspect(onlyToken)['active'] and shared in clients(A) and set(clients(B))=={onlyB})
+        check('revoked access, refresh, pending consent and already issued code denied',not introspect(Btoken)['active'] and refresh(Brefresh,shared)[0]==400 and decide(B,pendingB[0],pendingB[1])[0] in (400,403) and req('/token',form={'grant_type':'authorization_code','client_id':shared,'redirect_uri':redirect,'resource':resource,'code':code,'code_verifier':issued[3]})[0]==400)
+        check('repeated revoke is generic absence',revoke_client(B,bcsrf,shared)[:2]==(404,{'error':'client_authorization_not_found'}))
+        stop(proc);proc=launch(tenant)
+        check('restart preserves own client revocation and independent grants',not introspect(Btoken)['active'] and set(clients(B))=={onlyB} and shared in clients(A) and introspect(A2)['active'])
+        Btoken,Brefresh=exchange(B,shared)
+        check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
         check('Google link requires exact Origin/CSRF and current password',account('/account/link/google',{'email':email,'password':password},cs=B,csrf='wrong')[0]==403 and account('/account/link/google',{'email':email,'password':'bad'},cs=B,csrf=bcsrf)[0]==401)
         st,b,h=account('/account/link/google',{'email':email,'password':password},cs=B,csrf=bcsrf)
         check('fresh verified local account can initiate explicit Google link',st==200)
@@ -202,8 +233,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         reset=wait_mail('reset',known)
         check('password reset GET is harmless',req('/account/reset')[0]==200 and session(localB)['authenticated'])
         check('explicit password reset committed',account('/account/reset',{'token':reset,'password':new_password})[:2]==(200,{'completed':True}))
-        check('reset invalidates B local/Google sessions and same-account grants only',not session(localB)['authenticated'] and not session(linkedB)['authenticated'] and all(not introspect(t)['active'] for t in (Btoken,linkedToken)) and all(introspect(t)['active'] for t in (oldA,A2)) and session(A)['authenticated'])
-        check('B refresh rejected after reset; A grant family survives',refresh(Brefresh,shared)[0]==400 and refresh(linkedRefresh,shared)[0]==400 and refresh(A2refresh,shared)[0]==200)
+        check('reset invalidates B local/Google sessions and same-account grants only',not session(localB)['authenticated'] and not session(linkedB)['authenticated'] and all(not introspect(t)['active'] for t in (Btoken,linkedToken,onlyToken)) and all(introspect(t)['active'] for t in (oldA,A2)) and session(A)['authenticated'])
+        check('B refresh rejected after reset; A grant family survives',refresh(Brefresh,shared)[0]==400 and refresh(linkedRefresh,shared)[0]==400 and refresh(onlyRefresh,onlyB)[0]==400 and refresh(A2refresh,shared)[0]==200)
         check('reset old password denied and link replay denied',account('/account/login',{'email':email,'password':password})[0]==401 and account('/account/reset',{'token':reset,'password':new_password})[0]==400)
         Bnew,_=login(new_password)
         stop(proc);proc=launch(tenant)

@@ -389,6 +389,7 @@ impl Issuer for TokenStore {
             .map(|v| v.grant.clone()))
     }
 }
+#[derive(Clone)]
 struct Pending {
     client_id: String,
     client_name: String,
@@ -1071,6 +1072,87 @@ impl AuthorizationServer {
         let i = self.inner.lock().unwrap();
         self.pairing_clients_locked(&i, None)
     }
+    // Browser-only active OAuth authorization list. There is no durable
+    // authorization issuance timestamp in the historical grant schema.
+    pub(crate) fn account_authorized_clients(
+        &self,
+        h: &HeaderMap,
+    ) -> Result<Option<Vec<serde_json::Value>>> {
+        let i = self.inner.lock().map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(self.tenant_mode && i.tokens.healthy, "tenant issuer unavailable");
+        let Some(auth) = self.browser_auth_locked(&i, h) else {
+            return Ok(None);
+        };
+        let clients = self.pairing_clients_locked(&i, Some(auth.principal.account_id()))?;
+        Ok(Some(
+            clients.into_iter().map(|c| json!({
+                "client_id": c.client_id,
+                "client_name_unverified": c.client_name_unverified,
+                "active_redirect_uris": c.active_redirect_uris,
+                "authorized_at": null
+            })).collect(),
+        ))
+    }
+
+    // Revalidate the browser identity and CSRF under the same issuer lock
+    // as all live grants and refresh/code operations. Durable persistence
+    // succeeds before reporting revocation; storage failure denies grants.
+    pub(crate) fn revoke_account_client(
+        &self,
+        h: &HeaderMap,
+        client: &str,
+    ) -> Result<Option<bool>> {
+        let mut i = self.inner.lock().map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(self.tenant_mode && i.tokens.healthy, "tenant issuer unavailable");
+        let Some(auth) = self.browser_auth_locked(&i, h) else {
+            return Ok(None);
+        };
+        let mut values = h.get_all("x-aic-csrf").iter();
+        let valid_csrf = values.next().and_then(|v| v.to_str().ok()).is_some_and(|v| {
+            bool::from(digest(v).ct_eq(&digest(auth.principal.csrf())))
+        }) && values.next().is_none();
+        if !same_origin(self, h) || !valid_csrf {
+            return Ok(None);
+        }
+        let account = auth.principal.account_id();
+        if !crate::device_binding::valid_client_id(client)
+            || !self.pairing_clients_locked(&i, Some(account))?.iter().any(|c| c.client_id == client)
+        {
+            return Ok(Some(false));
+        }
+        let db = i.tokens.db.clone().context("tenant store unavailable")?;
+        let subjects = (|| -> Result<std::collections::HashSet<String>> {
+            let db = db.lock().map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+            let mut subjects = std::collections::HashSet::new();
+            for grant in i.tokens.access.values().chain(i.tokens.refresh.values()).map(|v| &v.grant)
+                .chain(i.codes.entries.values()).filter(|g| g.client_id == client) {
+                let owner = db.resolve_oauth_subject(&grant.owner_id)?.context("unmapped OAuth grant")?;
+                if owner == account {
+                    subjects.insert(grant.owner_id.clone());
+                }
+            }
+            Ok(subjects)
+        })();
+        let subjects = match subjects {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                i.tokens.healthy = false;
+                anyhow::bail!("tenant grant authority unavailable");
+            }
+        };
+        let matches = |grant: &Grant| grant.client_id == client && subjects.contains(&grant.owner_id);
+        i.tokens.access.retain(|_, v| !matches(&v.grant));
+        i.tokens.refresh.retain(|_, v| !matches(&v.grant));
+        // Keep spent hashes for replay defense, but remove any approved
+        // unredeemed code and this account's outstanding consent for the client.
+        i.codes.entries.retain(|_, g| !matches(g));
+        i.pending.retain(|_, p| {
+            p.client_id != client || !p.tenant_consent.as_ref().is_some_and(|b| b.account == account)
+        });
+        i.tokens.persist().map_err(|_| anyhow::anyhow!("tenant grant revocation unavailable"))?;
+        Ok(Some(true))
+    }
+
     // Hold the issuer lock across the synchronous relay transaction. The
     // caller must never hold the relay lock before entry or await here.
     // Revocation/registry changes cannot race the exact grant selection.
@@ -1958,7 +2040,14 @@ async fn decide_inner(
         } else if tenant.is_some() {
             return error(StatusCode::FORBIDDEN, "invalid_session");
         }
-        i.pending.remove(&digest(&p.consent_id))
+        if s.tenant_mode {
+            // Keep the scoped consent record until the final locked decision.
+            // A same-account client revocation can cancel this record during
+            // asynchronous client metadata validation.
+            i.pending.get(&digest(&p.consent_id)).cloned()
+        } else {
+            i.pending.remove(&digest(&p.consent_id))
+        }
     };
     let Some(pending) = pending.filter(|p| p.deadline > Instant::now()) else {
         return error(StatusCode::BAD_REQUEST, "invalid_consent");
@@ -1980,6 +2069,12 @@ async fn decide_inner(
         let Some(current) = s.browser_auth_locked_for_decision(&i, &headers, &expected) else {
             return error(StatusCode::FORBIDDEN, "invalid_session");
         };
+        if !i.pending.get(&digest(&p.consent_id)).is_some_and(|record| {
+            record.tenant_consent.as_ref() == Some(&expected) && record.deadline > Instant::now()
+        }) {
+            return error(StatusCode::BAD_REQUEST, "invalid_consent");
+        }
+        i.pending.remove(&digest(&p.consent_id));
         let Some(db) = i.tokens.db.as_ref() else {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
