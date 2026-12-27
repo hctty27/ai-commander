@@ -605,6 +605,27 @@ mod tests {
     }
 
     #[test]
+    fn linux_root_runtime_contract_and_stamp_never_cross_modes() {
+        let ordinary = fixture();
+        let root: Vec<FullRuntimeFrame> = ordinary.iter().map(|frame| {
+            let mut v=serde_json::to_value(frame).unwrap();
+            v["access_grant"]["mode"]=json!("full_linux_root_v1");
+            let mismatch: FullRuntimeFrame=serde_json::from_value(v.clone()).unwrap();
+            assert!(!mismatch.valid());
+            v["execution_contract"]=json!("linux_root_native_v1");
+            let frame: FullRuntimeFrame=serde_json::from_value(v).unwrap();
+            assert!(frame.valid());
+            frame
+        }).collect();
+        let mut root_session = full_transcript(&root);
+        let ordinary_stamp = full_transcript(&ordinary).completed_stamp().unwrap();
+        assert_eq!(root_session.check_job(&job(&ordinary_stamp)), Err(FullRuntimeWireError::InvalidJob));
+        let mut ordinary_session = full_transcript(&ordinary);
+        let root_stamp = full_transcript(&root).completed_stamp().unwrap();
+        assert_eq!(ordinary_session.check_job(&job(&root_stamp)), Err(FullRuntimeWireError::InvalidJob));
+    }
+
+    #[test]
     fn transcript_requires_every_phase_and_exact_fresh_binding() {
         let frames = fixture();
         assert!(FullRuntimeTranscript::begin(&frames[1]).is_err());

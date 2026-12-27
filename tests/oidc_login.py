@@ -875,6 +875,54 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         with sqlite3.connect(named_db) as con:
             marker=con.execute('SELECT wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(rca['device_id'],)).fetchone()
         check('revoked pre-confirmation raw device never acquires runtime contract',marker==(1,None))
+        # Root-labelled protocol is tested with the actual signed owner and
+        # selected OAuth client. Raw fixtures never complete activation.
+        root_mode='full_linux_root_v1'
+        root_v=secrets.token_urlsafe(32)
+        st,root_pair,_=req(issuer+'/device/start',obj={'name':'synthetic-linux-root-binding','code_challenge':pkce(root_v),'requested_access':root_mode})
+        check('Linux root start exact explicit mode',st==200 and root_pair['requested_access']==root_mode)
+        root_code=root_pair['user_code']
+        root_poll={'device_code':root_pair['device_code'],'code_verifier':root_v,'requested_access':root_mode}
+        root_approval={'user_code':root_code,'selected_client_id':dynamic}
+        st,opts,_=req(issuer+'/device/verify',obj={'user_code':root_code},headers=full_headers)
+        check('owner verifies root scope and exact eligible clients',st==200 and opts['requested_access']==root_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
+        check('old approval UI or ordinary scope cannot approve root',req(issuer+'/device/approve',obj=root_approval,headers=full_headers)[0]==400 and req(issuer+'/device/approve',obj={**root_approval,'requested_access':mode},headers=full_headers)[0]==400)
+        check('root approval requires owner CSRF and an active registered client',req(issuer+'/device/approve',obj={**root_approval,'requested_access':root_mode},headers={**full_headers,'X-AIC-CSRF':'invalid'})[0]==401 and req(issuer+'/device/approve',obj={**root_approval,'selected_client_id':other,'requested_access':root_mode},headers=full_headers)[0]==403)
+        st,b,_=req(issuer+'/device/approve',obj={**root_approval,'requested_access':root_mode},headers=full_headers)
+        check('explicit owner root scope confirmation selects exact client',st==200 and b=={'approved':True,'requested_access':root_mode})
+        check('ordinary poll cannot consume root approval',req(issuer+'/device/poll',obj={**root_poll,'requested_access':mode})[0]==403)
+        st,root_ack,_=req(issuer+'/device/poll',obj=root_poll)
+        root_id=root_ack['device_id'];root_token=root_ack['device_token'];root_grant=root_ack['access_grant']
+        check('root grant retains exact selected client and distinct mode',st==200 and root_grant['mode']==root_mode and root_grant['client_id_digest']==hashlib.sha256(dynamic.encode()).hexdigest())
+        with sqlite3.connect(named_db) as con:
+            marker=con.execute('SELECT access_mode,wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(root_id,)).fetchone()
+        check('root pending marker rejects prior relay downgrade',marker==(root_mode,1,'linux_root_pending_v1'))
+        check('root bound device visible to selected client only',root_id in ids_for(dyn2) and root_id not in ids_for(access))
+        with RawFullWs(root_token,()) as w:
+            check('root token refuses legacy WSS',w.status==403)
+        with RawFullWs(root_token,runtime_header) as w:
+            assert w.status==101
+            w.send(runtime_hello(root_id,root_grant))
+            check('root grant with ordinary runtime contract refused',w.recv()==('close',1008))
+        with RawFullWs(root_token,runtime_header) as w:
+            assert w.status==101
+            w.send(runtime_hello(root_id,{**root_grant,'mode':mode}))
+            check('root credential with ordinary grant refused',w.recv()==('close',1008))
+        root_hello={**runtime_hello(root_id,root_grant),'execution_contract':'linux_root_native_v1'}
+        with RawFullWs(root_token,runtime_header) as w:
+            rready=runtime_ready(w,root_hello)
+            runtime_pending(w,rready,'root-labelled raw transcript wrong generation refuses activation')
+        with RawFullWs(root_token,runtime_header) as w:
+            ready=runtime_ready(w,{**root_hello,'client_nonce':secrets.token_urlsafe(32)})
+            check('root reconnect has fresh exact generation',ready['session_generation']!=rready['session_generation'])
+            check('owner revokes root-labelled pending runtime',req(issuer+'/device/revoke',obj={'device_id':root_id},headers=full_headers)[0]==200)
+            w.send(ready)
+            check('revoked root cannot reach activation',w.recv()==('close',1008))
+        with RawFullWs(root_token,runtime_header) as w:
+            check('revoked root device token cannot reconnect',w.status==401)
+        with sqlite3.connect(named_db) as con:
+            marker=con.execute('SELECT access_mode,wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(root_id,)).fetchone()
+        check('raw root proof never marks native active',marker==(root_mode,1,'linux_root_pending_v1'))
         # Actual ordinary-account installed native agent -> signed owner pair ->
         # actual TLS WSS dormant verification. This is not a native Executor.
         import select, stat

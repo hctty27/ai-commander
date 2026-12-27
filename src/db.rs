@@ -65,7 +65,7 @@ impl Db {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))")?;
         // A bound row is explicit and separate from legacy device records.
         // No public route creates or changes this row in this phase.
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT);")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT, access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1')));")?;
         // Existing dormant rows default to pending, never authenticated by a
         // legacy WSS handshake after migration.
         let mut columns = conn.prepare("PRAGMA table_info(device_bindings)")?;
@@ -78,6 +78,9 @@ impl Db {
         }
         if !names.iter().any(|name| name == "runtime_contract") {
             conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN runtime_contract TEXT;")?;
+        }
+        if !names.iter().any(|name| name == "access_mode") {
+            conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1'));")?;
         }
         let orphaned: i64 = conn.query_row("SELECT count(*) FROM device_bindings b LEFT JOIN devices d ON d.id=b.device_id WHERE d.id IS NULL", [], |row| row.get(0))?;
         ensure!(orphaned == 0, "orphaned durable device binding");
@@ -112,7 +115,7 @@ impl Db {
     pub fn devices(&self) -> Result<Vec<SavedDevice>> {
         let mut q = self
             .conn
-            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id")?;
+            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id")?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -124,14 +127,20 @@ impl Db {
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?;
         let mut out = vec![];
         for row in rows {
-            let (id, name, h, revoked, client, grant, epoch, pending, contract) = row?;
-            let binding = match (client, grant, epoch, pending, contract) {
-                (None, None, None, None, None) => None,
-                (Some(client), Some(grant), Some(epoch), Some(pending), contract) => {
+            let (id, name, h, revoked, client, grant, epoch, pending, contract, mode) = row?;
+            let binding = match (client, grant, epoch, pending, contract, mode) {
+                (None, None, None, None, None, None) => None,
+                (Some(client), Some(grant), Some(epoch), Some(pending), contract, Some(mode)) => {
+                    let mode = match mode.as_str() {
+                        "full_current_account_v1" => crate::wire::AccessMode::FullCurrentAccountV1,
+                        "full_linux_root_v1" => crate::wire::AccessMode::FullLinuxRootV1,
+                        _ => anyhow::bail!("invalid durable access mode"),
+                    };
                     let grant_id: Uuid = grant.parse()?;
                     ensure!(
                         grant == grant_id.to_string(),
@@ -141,11 +150,12 @@ impl Db {
                         matches!(pending, 0 | 1),
                         "invalid durable wire pending marker"
                     );
-                    Some(DeviceBinding::restored_runtime(
+                    Some(DeviceBinding::restored_mode(
                         client,
                         grant_id,
                         epoch.try_into()?,
                         pending == 1,
+                        mode,
                         contract.as_deref(),
                     )?)
                 }
@@ -187,7 +197,7 @@ impl Db {
             "INSERT INTO devices(id,name,token_hash,revoked) VALUES(?1,?2,?3,0)",
             params![id.to_string(), name, hash.as_slice()],
         )?;
-        tx.execute("INSERT INTO device_bindings(device_id,client_id,grant_id,epoch,wire_pending) VALUES(?1,?2,?3,?4,1)", params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?])?;
+        tx.execute("INSERT INTO device_bindings(device_id,client_id,grant_id,epoch,wire_pending,runtime_contract,access_mode) VALUES(?1,?2,?3,?4,1,?5,?6)", params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?,binding.pending_contract(),binding.access_mode().as_str()])?;
         tx.execute("INSERT INTO audit(event_json) VALUES(?1)", [audit])?;
         tx.commit()?;
         Ok(())
@@ -209,8 +219,8 @@ impl Db {
         );
         let tx = self.conn.unchecked_transaction()?;
         let changed = tx.execute(
-            "UPDATE device_bindings SET wire_pending=0, runtime_contract='os_user_native_v1' WHERE device_id=?1 AND client_id=?2 AND grant_id=?3 AND epoch=?4 AND ((wire_pending=1 AND runtime_contract IS NULL) OR (wire_pending=0 AND runtime_contract='os_user_native_v1')) AND EXISTS(SELECT 1 FROM devices d WHERE d.id=?1 AND d.token_hash=?5 AND d.revoked=0)",
-            params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?,token_hash.as_slice()],
+            "UPDATE device_bindings SET wire_pending=0, runtime_contract=?6 WHERE device_id=?1 AND client_id=?2 AND grant_id=?3 AND epoch=?4 AND access_mode=?7 AND ((wire_pending=1 AND runtime_contract IS ?8) OR (wire_pending=0 AND runtime_contract=?6)) AND EXISTS(SELECT 1 FROM devices d WHERE d.id=?1 AND d.token_hash=?5 AND d.revoked=0)",
+            params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?,token_hash.as_slice(),binding.runtime_contract(),binding.access_mode().as_str(),binding.pending_contract()],
         )?;
         ensure!(changed == 1, "durable full runtime authorization changed");
         tx.execute("INSERT INTO audit(event_json) VALUES(?1)", [event])?;
@@ -331,6 +341,56 @@ mod full_pending_transaction_tests {
         assert_eq!(rows[0].id, id);
         assert!(rows[0].binding.as_ref().unwrap().wire_pending());
         assert_eq!(db.recent_audit().unwrap().len(), 1);
+        drop(db);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn linux_root_binding_migration_mode_cas_and_old_marker_refusal() {
+        use crate::wire::AccessMode;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let temp = std::env::temp_dir().join(format!("aic-root-binding-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
+        let path = temp.join("relay.sqlite");
+        let ordinary_id = Uuid::new_v4();
+        let ordinary_grant = Uuid::new_v4();
+        let hash = [7_u8; 32];
+        {
+            let old = Connection::open(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            old.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL CHECK(length(token_hash)=32), revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id),client_id TEXT NOT NULL,grant_id TEXT NOT NULL UNIQUE,epoch INTEGER NOT NULL CHECK(epoch>0),wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)),runtime_contract TEXT);").unwrap();
+            old.execute("INSERT INTO devices VALUES(?1,'old',?2,0)",params![ordinary_id.to_string(),hash.as_slice()]).unwrap();
+            old.execute("INSERT INTO device_bindings VALUES(?1,'fixture-old-client',?2,1,0,'os_user_native_v1')",params![ordinary_id.to_string(),ordinary_grant.to_string()]).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let saved = db.devices().unwrap();
+        let ordinary = saved[0].binding.clone().unwrap();
+        assert_eq!(ordinary.access_mode(), AccessMode::FullCurrentAccountV1);
+        assert!(ordinary.runtime_activated());
+        assert_eq!(ordinary.grant_id(), ordinary_grant);
+        let id = Uuid::new_v4();
+        let grant = Uuid::new_v4();
+        let root = DeviceBinding::new_mode("fixture-client".into(),grant,1,AccessMode::FullLinuxRootV1).unwrap();
+        db.insert_full_pending(id,"root-labelled",&hash,&root,"{}").unwrap();
+        let restore = || db.devices().unwrap().into_iter().find(|r|r.id==id).unwrap().binding.unwrap();
+        assert!(restore().wire_pending());
+        assert_eq!(restore().access_grant(),root.access_grant());
+        assert!(DeviceBinding::restored_runtime("fixture-client".into(),grant,1,true,root.pending_contract()).is_err());
+        let wrong = DeviceBinding::new("fixture-client".into(),grant,1).unwrap();
+        assert!(db.activate_full_runtime(id,&hash,&wrong,"{}").is_err());
+        db.activate_full_runtime(id,&hash,&root,"{}").unwrap();
+        assert!(restore().runtime_activated());
+        assert_eq!(restore().runtime_contract(),"linux_root_native_v1");
+        assert!(DeviceBinding::restored_runtime("fixture-client".into(),grant,1,false,Some(root.runtime_contract())).is_err());
+        assert!(db.activate_full_runtime(id,&hash,&wrong,"{}").is_err());
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let restored = db.devices().unwrap().into_iter().find(|r|r.id==id).unwrap().binding.unwrap();
+        assert_eq!(restored.access_grant(), root.access_grant());
+        assert!(restored.runtime_activated());
+        db.upsert(id,"root-labelled",&hash,true).unwrap();
+        assert!(db.activate_full_runtime(id,&hash,&restored,"{}").is_err());
+        db.conn.execute("UPDATE device_bindings SET runtime_contract='os_user_native_v1' WHERE device_id=?1",[id.to_string()]).unwrap();
+        assert!(db.devices().is_err());
         drop(db);
         std::fs::remove_dir_all(temp).unwrap();
     }
