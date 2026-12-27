@@ -101,6 +101,7 @@ struct SyntheticGrant {
 }
 struct SyntheticApprovedJob {
     grant: uuid::Uuid,
+    tool: String,
     args: Value,
 }
 impl SyntheticGrant {
@@ -115,19 +116,24 @@ impl SyntheticGrant {
         })
     }
     fn approve_fixture_job(&self, a: &Value) -> SyntheticApprovedJob {
+        self.approve_fixture_tool("start_process", a)
+    }
+    fn approve_fixture_tool(&self, tool: &str, a: &Value) -> SyntheticApprovedJob {
         SyntheticApprovedJob {
             grant: self.nonce,
+            tool: tool.to_owned(),
             args: a.clone(),
         }
     }
     fn validate(
         &self,
         processes: &Processes,
+        tool: &str,
         a: &Value,
         approved: SyntheticApprovedJob,
     ) -> Result<()> {
         ensure!(
-            approved.grant == self.nonce && approved.args == *a,
+            approved.grant == self.nonce && approved.tool == tool && approved.args == *a,
             "synthetic authenticated job mismatch"
         );
         ensure!(
@@ -158,7 +164,7 @@ fn invoke_fixture_start(
     approved: SyntheticApprovedJob,
 ) -> Value {
     (||->Result<Value>{
-        grant.validate(processes,a,approved)?;
+        grant.validate(processes,"start_process",a,approved)?;
         // No per-command allowlist or review path is consulted in this
         // test-only local typed context; legacy start remains unchanged.
         ensure!(processes.allowed.is_empty()&&processes.review_commands.is_empty(),"legacy authority mixed into fixture");
@@ -208,19 +214,12 @@ fn complete_output(processes: &Processes, start: &Value) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(end) = session.refresh()? {
-            ensure!(
-                end.status.success(),
-                "actual fixture command exited nonzero: {:?}",
-                end.status
-            );
             let buffer = session.output.buffer.lock().unwrap();
             if buffer.readers == 0 {
-                return Ok(buffer
-                    .since(Snapshot {
-                        bytes: 0,
-                        streams: [0, 0],
-                    })
-                    .0);
+                let output = buffer.since(Snapshot { bytes: 0, streams: [0, 0] }).0;
+                println!("ACTUAL owned result id={id} status={:?} stdout={:?} stderr={:?}", end.status, buffer.streams[0].text, buffer.streams[1].text);
+                ensure!(end.status.success(), "actual fixture command exited nonzero: {:?}", end.status);
+                return Ok(output);
             }
             drop(buffer);
         }
@@ -316,6 +315,48 @@ fn actual_os_user_admission_existing_process_lifecycle() -> Result<()> {
         "ACTUAL_UNSEEN_WARNING {}",
         warned["structuredContent"]["unseenPrograms"]
     );
+    #[cfg(windows)]
+    {
+        // Exact fixture job includes tool, arguments and native current
+        // ordinary token. Owned lifecycle uses the production operations;
+        // shell-capable input is conservatively checked before any send.
+        let call = |name: &str, args: Value| -> Value {
+            (|| -> Result<Value> {
+                grant.validate(&processes,name,&args,grant.approve_fixture_tool(name,&args))?;
+                if name == "interact_with_process" {
+                    let _ = processes.owned(pid(&args)?)?;
+                    let input = args["input"].as_str().context("missing input")?;
+                    match classify(input) {
+                        parser::Verdict::Allowed => {}
+                        parser::Verdict::Unseen(_) => bail!("fixture interaction unexpected unseen"),
+                        _ => bail!("fixture input parser refused"),
+                    }
+                }
+                ensure!(matches!(name,"read_process_output"|"interact_with_process"|"list_sessions"|"force_terminate"|"kill_process"),"fixture lifecycle tool");
+                Ok(processes.handle(name,&args,1000)?)
+            })().unwrap_or_else(|e|fail(format!("{e:#}")))
+        };
+        let read_host = actual_start(&processes,&grant,"Read-Host")?;
+        let id = read_host["structuredContent"]["pid"].as_u64().context("missing Read-Host pid")?;
+        let listed = call("list_sessions",json!({}));
+        ensure!(listed["isError"] != true && listed["content"][0]["text"].as_str().unwrap_or("").contains(&id.to_string()),"owned list missing Read-Host");
+        let refused = call("interact_with_process",json!({"pid":id,"input":"net.exe help","wait_for_prompt":false}));
+        assert_eq!(refused["isError"],true);
+        let sent = call("interact_with_process",json!({"pid":id,"input":"hello fixture","wait_for_prompt":false}));
+        ensure!(sent["isError"] != true,"actual ordinary Read-Host input refused: {sent}");
+        let out = complete_output(&processes,&read_host)?;
+        assert!(out.contains("hello fixture")&&!out.contains("net.exe help"),"{out}");
+        let page = call("read_process_output",json!({"pid":id,"offset":0,"length":100}));
+        assert!(page["content"][0]["text"].as_str().unwrap_or("").contains("hello fixture"),"{page}");
+        let sleeper = actual_start(&processes,&grant,"Start-Sleep -Seconds 30")?;
+        let pid1=sleeper["structuredContent"]["pid"].as_u64().context("missing first sleeper")?;
+        ensure!(call("kill_process",json!({"pid":pid1}))["isError"] != true,"owned kill failed");
+        let sleeper2 = actual_start(&processes,&grant,"Start-Sleep -Seconds 30")?;
+        let pid2=sleeper2["structuredContent"]["pid"].as_u64().context("missing second sleeper")?;
+        ensure!(call("force_terminate",json!({"pid":pid2}))["isError"] != true,"owned force terminate failed");
+        assert_eq!(call("kill_process",json!({"pid":u32::MAX}))["isError"],true);
+        println!("ACTUAL_OWNED_INTERACT_READ_LIST_TERMINATE_OK");
+    }
     let before = processes.sessions.lock().unwrap().len();
     for command in [blocked, unsupported, malformed] {
         let a = json!({"command":command});

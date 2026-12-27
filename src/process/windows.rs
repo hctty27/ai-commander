@@ -261,6 +261,31 @@ pub(super) struct Spawned {
     pub(super) stdout: Arc<OwnedHandle>,
     pub(super) stderr: Arc<OwnedHandle>,
 }
+// Rust canonicalizes ordinary Windows paths to a verbatim DOS spelling.
+// Windows PowerShell 5.1's FileSystem provider cannot reliably read relative
+// names from that spelling, even though writing succeeds. Convert only a
+// short local DOS path that resolves back to the exact same canonical cwd.
+// Long, UNC, volume and other spellings retain the existing behavior.
+fn powershell_cwd(root: &Path) -> Result<PathBuf> {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = root.components().next() else {
+        return Ok(root.to_owned());
+    };
+    if !matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+        return Ok(root.to_owned());
+    }
+    let text = root.to_str().context("non-Unicode canonical shell cwd")?;
+    let dos = PathBuf::from(text.strip_prefix(r"\\?\").context("invalid verbatim DOS cwd")?);
+    if dos.as_os_str().encode_wide().count() >= 260 {
+        return Ok(root.to_owned());
+    }
+    ensure!(matches!(dos.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+        && dos.is_absolute(), "ordinary DOS shell cwd is invalid");
+    ensure!(std::fs::canonicalize(&dos)? == std::fs::canonicalize(root)?,
+        "ordinary DOS shell cwd canonical identity differs");
+    Ok(dos)
+}
+
 pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
     let (win, sys) = security::trusted_system()?;
     let exe = sys.join("WindowsPowerShell/v1.0/powershell.exe");
@@ -276,8 +301,9 @@ pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
         line.len() <= 32767,
         "Windows PowerShell command exceeds native command-line limit"
     );
-    let cwd = wide(root)?;
-    let env = environment(root, &win, &sys, &exe)?;
+    let shell_root = powershell_cwd(root)?;
+    let cwd = wide(&shell_root)?;
+    let env = environment(&shell_root, &win, &sys, &exe)?;
     let job = new_job()?;
     let acl = security::PipeAcl::new()?;
     let (child_in, stdin) = pipe::pair(&acl, true)?;
