@@ -39,6 +39,18 @@ const zh={
   "Verify": "验证",
   "Check this device": "确认此设备",
   "Authorize device": "授权设备",
+  "Current OS account access": "当前操作系统账户访问范围",
+  "The device has authorized access within its current operating-system account. Choose which authorized MCP client may use this device.": "设备已在本机确认当前操作系统账户的访问范围。请选择可使用该设备的已授权 MCP 客户端。",
+  "Authorized MCP client": "已授权的 MCP 客户端",
+  "Connect and authorize an MCP client first, then verify again.": "请先连接并授权 MCP 客户端，再重新验证。",
+  "The previously selected client is no longer eligible. Verify again or reconnect that client.": "此前选定的客户端已不再符合授权条件。请重新验证，或重新连接该客户端。",
+  "Previously selected client (locked)": "此前选定的客户端（不可更改）",
+  "Unnamed client": "未命名客户端",
+  "Unverified client name": "客户端名称未经验证",
+  "Selected": "已选定",
+  "Client identity and callbacks": "客户端身份与回调地址",
+  "Client ID": "客户端 ID",
+  "Active callbacks": "有效回调地址",
   "Cancel": "取消",
   "Connect an AI assistant": "连接 AI 助手",
   "Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.": "在 ChatGPT、Claude 或 Codex 中使用你的远程 MCP 地址。",
@@ -194,7 +206,7 @@ async function initAuth(){
 }
 const pairView=mountPairPanel(locale,t,installCommands,
  code=>request('/device/verify','POST',{user_code:code}),
- async code=>{await request('/device/approve','POST',{user_code:code});message('Authorized. Waiting for the device to connect.');await refresh()},
+ async (code,selectedClientId)=>{const full=selectedClientId!==undefined;const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};const result=await request('/device/approve','POST',body);if(full&&(result.approved!==true||result.requested_access!=='full_current_account_v1'))throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh()},
  async command=>{try{await navigator.clipboard.writeText(command);message('Copied')}catch{message('Copy the command from the field',true)}},
  showError);
 const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);message('Copied')}catch{message('Copy the URL from the field',true)}});
