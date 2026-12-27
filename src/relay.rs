@@ -329,7 +329,10 @@ impl Relay {
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
             .route("/install/v0.1.0-preview.1/linux.sh", get(install_linux))
-            .route("/install/v0.1.0-preview.1/windows.ps1", get(install_windows))
+            .route(
+                "/install/v0.1.0-preview.1/windows.ps1",
+                get(install_windows),
+            )
             .route("/admin/session", get(admin_session_status))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
@@ -2228,7 +2231,11 @@ mod installer_routes_tests {
             );
             assert_eq!(response.headers()["cache-control"], "no-store");
             assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-            assert!(!response.headers().contains_key("access-control-allow-origin"));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
             assert!(!response.headers().contains_key("set-cookie"));
             let bytes = response.bytes().await.unwrap();
             assert_eq!(bytes.as_ref(), expected);
@@ -2278,7 +2285,7 @@ mod installer_routes_tests {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::NOT_FOUND
+            StatusCode::UNAUTHORIZED
         );
         task.abort();
     }

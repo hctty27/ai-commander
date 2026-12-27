@@ -21,6 +21,14 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) 
     $identity.User.Value -in @('S-1-5-18','S-1-5-19','S-1-5-20')) {
     throw 'Use an existing dedicated ordinary non-administrator account. No elevation is needed.'
 }
+function FileSha256([string]$file) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    } finally { $algorithm.Dispose() }
+}
 function FixedLocalPath([string]$path) {
     if ($path -notmatch '^[A-Za-z]:\\[^\\]' -or $path -match '[%:][^\\]*:' -or $path.Contains('%')) {
         throw 'Use an absolute local drive path.'
@@ -69,7 +77,7 @@ try {
     } else {
         Invoke-WebRequest -Uri $packageUrl -UseBasicParsing -OutFile $zip -TimeoutSec 120 -MaximumRedirection 5
     }
-    if ((Get-Item -LiteralPath $zip).Length -ne 4072685 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $packageHash) {
+    if ((Get-Item -LiteralPath $zip).Length -ne 4072685 -or (FileSha256 $zip) -ine $packageHash) {
         throw 'Published package checksum mismatch; nothing installed.'
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -97,7 +105,7 @@ try {
         $hash = $Matches[1]; $file = $Matches[2]
         if ($file -cnotin $expected -or $file -ceq 'SHA256SUMS' -or $hashes.ContainsKey($file)) { throw 'Unexpected manifest entry.' }
         $hashes[$file] = $hash
-        if ((Get-FileHash -LiteralPath (Join-Path $stage $file) -Algorithm SHA256).Hash -ine $hash) { throw 'Package member checksum mismatch.' }
+        if ((FileSha256 (Join-Path $stage $file)) -ine $hash) { throw 'Package member checksum mismatch.' }
     }
     if ($hashes.Count -ne 6 -or -not $hashes.ContainsKey('agent.exe')) { throw 'Incomplete inner manifest.' }
     $info = Get-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt')
@@ -114,7 +122,7 @@ try {
     & $agent install --prefix $Prefix --sha256 $hashes['agent.exe'] --relay $relay --root $Root --name $Name --allow-remote-https
     if ($LASTEXITCODE -ne 0) { throw 'Native installation refused; inspect the message above.' }
     $installed = Join-Path $Prefix 'agent.exe'
-    if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ine $hashes['agent.exe']) { throw 'Installed executable checksum mismatch.' }
+    if ((FileSha256 $installed) -ine $hashes['agent.exe']) { throw 'Installed executable checksum mismatch.' }
     Write-Host "Installed verified agent: $installed"
 } finally {
     # Remove only this unique download directory; never delete install or authorized root.
