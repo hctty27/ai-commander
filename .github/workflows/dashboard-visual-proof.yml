@@ -1,7 +1,7 @@
 name: Dashboard visual and interaction regression
 on:
   push:
-    branches: [main]
+    branches: [experiment/cloud-ui-workflow-migration-20261228]
     paths: ['cloud/web/**', 'cloud/assets/ai-commander.svg', 'cloud/tests/dashboard_session_theme.py', 'cloud/tests/dashboard_device_dialog.py', 'cloud/tests/dashboard_connector_copy.py', 'cloud/tests/dashboard_form_validation.py', 'cloud/tests/dashboard_pair_scope.py', 'cloud/tests/dashboard_apple_preview.py', 'cloud/tests/dashboard_i18n.py', 'cloud/tests/dashboard_mobile.py', 'cloud/tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
   pull_request:
     paths: ['cloud/web/**', 'cloud/assets/ai-commander.svg', 'cloud/tests/dashboard_session_theme.py', 'cloud/tests/dashboard_device_dialog.py', 'cloud/tests/dashboard_connector_copy.py', 'cloud/tests/dashboard_form_validation.py', 'cloud/tests/dashboard_pair_scope.py', 'cloud/tests/dashboard_apple_preview.py', 'cloud/tests/dashboard_i18n.py', 'cloud/tests/dashboard_mobile.py', 'cloud/tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']

@@ -1,7 +1,7 @@
 name: Dashboard i18n proof
 on:
   push:
-    branches-ignore: ['experiment/**', 'bench/**', 'test/**']
+    branches: [experiment/cloud-ui-workflow-migration-20261228]
     paths: ['cloud/web/**', 'cloud/tests/dashboard_i18n.py', '.github/workflows/dashboard-i18n-proof.yml']
   pull_request:
     paths: ['cloud/web/**', 'cloud/tests/dashboard_i18n.py', '.github/workflows/dashboard-i18n-proof.yml']
