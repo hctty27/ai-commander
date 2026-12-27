@@ -2,42 +2,66 @@
 Invoked from tenant_account_browser's independent fresh email account contexts.
 No live provider, native device mutation, or real network beyond disposable named TLS.
 """
-import base64, hashlib, re, secrets, socket, urllib.parse
+import base64, hashlib, http.server, re, secrets, threading, urllib.parse
+from contextlib import contextmanager
 from playwright.sync_api import expect
 
 def b64(x):return base64.urlsafe_b64encode(x).decode().rstrip('=')
-def port():
-    with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-def register(req,name):
-    redirect=f'http://127.0.0.1:{port()}/callback'
+@contextmanager
+def callback_listener():
+    """Real ephemeral loopback HTTP endpoint. Browser redirects may bypass route mocks."""
+    received={}
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def do_GET(self):
+            parsed=urllib.parse.urlparse(self.path)
+            values=urllib.parse.parse_qs(parsed.query)
+            states=values.get('state',[]);codes=values.get('code',[])
+            valid=parsed.path=='/callback' and len(states)==1 and len(codes)==1 and states[0]==received.get('expected') and bool(codes[0])
+            if valid:received['code']=codes[0]
+            body=b'<p id="synthetic-callback">Synthetic callback complete</p>' if valid else b'<p>Synthetic callback rejected</p>'
+            self.send_response(200 if valid else 400)
+            self.send_header('Content-Type','text/html')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers();self.wfile.write(body)
+    with http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler) as server:
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:yield 'http://127.0.0.1:'+str(server.server_port)+'/callback',received
+        finally:server.shutdown();thread.join(timeout=5)
+def register(req,name,listener):
+    redirect,received=listener
     status,body,_=req('/register',obj={'client_name':name,'redirect_uris':[redirect],'application_type':'native','token_endpoint_auth_method':'none','grant_types':['authorization_code','refresh_token'],'response_types':['code']})
     assert status==201 and isinstance(body.get('client_id'),str) and body['client_id'],'synthetic DCR registration failed'
-    return body['client_id'],redirect
+    return body['client_id'],redirect,received
 def authorize(page,req,issuer,resource,client):
-    ident,redirect=client
+    ident,redirect,received=client
     verifier=secrets.token_urlsafe(32);state=secrets.token_urlsafe(24)
     params={'response_type':'code','client_id':ident,'redirect_uri':redirect,'scope':'mcp:access','state':state,'resource':resource,'code_challenge_method':'S256','code_challenge':b64(hashlib.sha256(verifier.encode()).digest())}
-    received={}
+    received.clear();received['expected']=state
     pattern=re.compile(re.escape(redirect)+r'\?.*')
     def callback(route):
-        # Exact synthetic loopback callback: do not connect to any external host.
+        # Permit only exact disposable loopback listener, not arbitrary external hosts.
         u=urllib.parse.urlparse(route.request.url)
         assert u.scheme+'://'+u.netloc+u.path==redirect
-        value=urllib.parse.parse_qs(u.query)
-        assert value.get('state')==[state] and len(value.get('code',[]))==1
-        received['code']=value['code'][0]
-        route.fulfill(content_type='text/html',body='<p id="synthetic-callback">Synthetic callback complete</p>')
+        route.continue_()
     page.route(pattern,callback)
     try:
         page.goto(issuer+'/authorize?'+urllib.parse.urlencode(params))
         allow=page.locator('form[action="/authorize/browser-decision"] button[value="allow"]')
         expect(allow).to_be_visible()
-        # This explicitly approves a synthetic test grant, not a real MCP client.
-        (allow.tap() if page.viewport_size['width']<400 else allow.click())
-        expect(page.locator('#synthetic-callback')).to_be_visible()
+        with page.expect_response(lambda r:r.url==issuer+'/authorize/browser-decision' and r.request.method=='POST') as decision:
+            (allow.tap() if page.viewport_size['width']<400 else allow.click())
+        assert decision.value.status in (302,303),'actual consent approval did not redirect'
+        location=decision.value.headers.get('location','')
+        u=urllib.parse.urlparse(location)
+        assert u.scheme+'://'+u.netloc+u.path==redirect,'actual consent redirected to unexpected callback'
+        assert urllib.parse.parse_qs(u.query).get('state')==[state],'actual consent callback state mismatch'
+        expect(page.locator('#synthetic-callback')).to_be_visible(timeout=15000)
         assert received.get('code'),'synthetic OAuth code missing'
     finally:page.unroute(pattern,callback)
     status,body,_=req('/token',form={'grant_type':'authorization_code','client_id':ident,'redirect_uri':redirect,'resource':resource,'code':received['code'],'code_verifier':verifier})
+    received.clear()
     assert status==200 and isinstance(body.get('access_token'),str) and isinstance(body.get('refresh_token'),str),'synthetic OAuth exchange failed'
     page.goto(issuer+'/')
     expect(page.locator('#app')).to_be_visible()
@@ -53,10 +77,11 @@ def execute(req,issuer,resource,pa,pb,locale_a,locale_b,check):
     """A/B below are fresh synthetic email contexts, not the native matrix owners."""
     shared_name='Synthetic shared client'
     own_name='Synthetic first-account-only client'
-    shared=register(req,shared_name);own=register(req,own_name)
-    first_shared=authorize(pa,req,issuer,resource,shared)
-    first_own=authorize(pa,req,issuer,resource,own)
-    second_shared=authorize(pb,req,issuer,resource,shared)
+    with callback_listener() as shared_listener, callback_listener() as own_listener:
+        shared=register(req,shared_name,shared_listener);own=register(req,own_name,own_listener)
+        first_shared=authorize(pa,req,issuer,resource,shared)
+        first_own=authorize(pa,req,issuer,resource,own)
+        second_shared=authorize(pb,req,issuer,resource,shared)
     ca=expected_names(pa,[shared_name,own_name]);cb=expected_names(pb,[shared_name])
     assert own_name not in cb.inner_text()
     row=ca.locator('.client-row').filter(has_text=shared_name)
