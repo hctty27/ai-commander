@@ -560,31 +560,51 @@ impl Executor {
     }
     /// Called by the installed launch path after reading owner-controlled
     /// local launch configuration under its existing state lock.
-    pub fn with_installed_local_policy(self, policy: LocalPolicy, store: Arc<Store>) -> Result<Self> {
+    pub fn with_installed_local_policy(
+        self,
+        policy: LocalPolicy,
+        store: Arc<Store>,
+    ) -> Result<Self> {
         self.with_policy(policy, store, true)
     }
     /// Validate a stopped installation's locally selected policy without
     /// starting the device or touching its credential. The destination
     /// prefix, not the standalone source artifact's location, is protected.
     pub fn validate_installed_local_policy(
-        policy: &LocalPolicy, store: &Store, installed_prefix: &Path,
+        policy: &LocalPolicy,
+        store: &Store,
+        installed_prefix: &Path,
     ) -> Result<()> {
-        let root = policy.roots().first().context("missing primary policy root")?.path();
+        let root = policy
+            .roots()
+            .first()
+            .context("missing primary policy root")?
+            .path();
         let dir = Dir::open_ambient_dir(root, ambient_authority())?;
         Self::open_policy_caps(root, &dir, policy, store, installed_prefix)?;
         Ok(())
     }
     fn open_policy_caps(
-        root: &Path, dir: &Dir, policy: &LocalPolicy, store: &Store, executable_parent: &Path,
+        root: &Path,
+        dir: &Dir,
+        policy: &LocalPolicy,
+        store: &Store,
+        executable_parent: &Path,
     ) -> Result<Vec<RootCapability>> {
         let actual_state = store.history_file();
         let protected = [
-            actual_state.parent().context("missing protected state")?.to_owned(),
+            actual_state
+                .parent()
+                .context("missing protected state")?
+                .to_owned(),
             executable_parent.to_owned(),
         ];
         policy.encode(&protected)?;
         ensure!(
-            policy.roots().first().is_some_and(|grant| grant.path() == root),
+            policy
+                .roots()
+                .first()
+                .is_some_and(|grant| grant.path() == root),
             "local policy primary root must match startup root"
         );
         store.validate_root(root)?;
@@ -600,18 +620,31 @@ impl Executor {
             });
         }
         let mut caps = vec![(root, dir)];
-        caps.extend(additional.iter().map(|entry| (entry.root.as_path(), &entry.dir)));
+        caps.extend(
+            additional
+                .iter()
+                .map(|entry| (entry.root.as_path(), &entry.dir)),
+        );
         store.validate_policy_caps(&caps, executable_parent)?;
         Ok(additional)
     }
-    fn with_policy(mut self, policy: LocalPolicy, store: Arc<Store>, persistent: bool) -> Result<Self> {
+    fn with_policy(
+        mut self,
+        policy: LocalPolicy,
+        store: Arc<Store>,
+        persistent: bool,
+    ) -> Result<Self> {
         let exe = std::env::current_exe()?;
         let additional = Self::open_policy_caps(
-            &self.root, &self.dir, &policy, &store,
+            &self.root,
+            &self.dir,
+            &policy,
+            &store,
             exe.parent().context("missing executable parent")?,
         )?;
         self.allow_write = policy.roots()[0].writable();
-        self = self.with_commands(policy.allowed_commands().to_vec())
+        self = self
+            .with_commands(policy.allowed_commands().to_vec())
             .with_review_commands(policy.review_commands().to_vec());
         self.additional_roots = additional;
         self.policy = Some(policy);

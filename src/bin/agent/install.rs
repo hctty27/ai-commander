@@ -1,7 +1,10 @@
 // User-local installer for an already-obtained, independently verified static
 // agent artifact. No downloads, sudo, daemon spawning, or server mutations.
-use super::{LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
-    validate_installed_scope, validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay};
+use super::{
+    LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
+    validate_installed_scope, validate_intended_launch_scope, validate_launch_version,
+    validate_name, validate_relay,
+};
 use ai_commander::agent_state::Store;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -229,8 +232,15 @@ fn lock_primary_state(prefix: &Path, config: &Launch, create: bool) -> Result<Ar
 }
 fn lock_state(prefix: &Path, config: &Launch, create: bool) -> Result<Arc<Store>> {
     let store = lock_primary_state(prefix, config, create)?;
-    validate_installed_scope(prefix, &config.root, config.allow_write, &config.additional_roots,
-        &config.commands, &config.review_commands, &store)?;
+    validate_installed_scope(
+        prefix,
+        &config.root,
+        config.allow_write,
+        &config.additional_roots,
+        &config.commands,
+        &config.review_commands,
+        &store,
+    )?;
     Ok(store)
 }
 fn verify_binary(prefix: &Path, cfg: &Launch) -> Result<File> {
@@ -292,7 +302,11 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
             }
             "--allow-root-read" | "--allow-root-write" => {
                 local.push(flag.clone());
-                local.push(iter.next().context("missing absolute additional root")?.clone());
+                local.push(
+                    iter.next()
+                        .context("missing absolute additional root")?
+                        .clone(),
+                );
             }
             "--reinstall" => {
                 ensure!(!reinstall, "duplicate --reinstall");
@@ -639,7 +653,11 @@ pub fn remote(args: &[String], logout: bool) -> Result<Remote> {
     let prefix = selected_prefix(args)?;
     let cfg = get_config(&prefix)?;
     // Hold state lock through verification AND the entire running device.
-    let store = if logout { lock_primary_state(&prefix, &cfg, false)? } else { lock_state(&prefix, &cfg, false)? };
+    let store = if logout {
+        lock_primary_state(&prefix, &cfg, false)?
+    } else {
+        lock_state(&prefix, &cfg, false)?
+    };
     ensure_idle_upgrade(&prefix)?;
     ensure!(
         get_config(&prefix)? == cfg,
@@ -733,9 +751,14 @@ pub fn service(args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
-    let _scope_lock = if cfg.additional_roots.is_empty() { None } else {
+    let _scope_lock = if cfg.additional_roots.is_empty() {
+        None
+    } else {
         let store = lock_state(&prefix, &cfg, false)?;
-        ensure!(get_config(&prefix)? == cfg, "launch configuration changed before lock");
+        ensure!(
+            get_config(&prefix)? == cfg,
+            "launch configuration changed before lock"
+        );
         Some(store)
     };
     let binary = unit_arg(text_path(&prefix.join(BINARY))?)?;
@@ -771,7 +794,10 @@ mod tests {
         validate_launch_version(legacy.version, &legacy.additional_roots)?;
         let absolute = std::env::temp_dir().canonicalize()?;
         let mut selected = legacy.clone();
-        selected.additional_roots = vec![LaunchRoot { path: absolute, writable: true }];
+        selected.additional_roots = vec![LaunchRoot {
+            path: absolute,
+            writable: true,
+        }];
         assert!(validate_launch_version(selected.version, &selected.additional_roots).is_err());
         selected.version = 2;
         validate_launch_version(selected.version, &selected.additional_roots)?;
@@ -779,7 +805,7 @@ mod tests {
         let decoded: Launch = serde_json::from_slice(&bytes)?;
         assert_eq!(decoded, selected);
         let flags = selected.local_flags(Path::new("prefix"))?;
-        assert_eq!(flags[flags.len()-2], "--allow-root-write");
+        assert_eq!(flags[flags.len() - 2], "--allow-root-write");
         assert_eq!(selected.commands, legacy.commands);
         assert!(validate_launch_version(2, &[]).is_err());
         Ok(())

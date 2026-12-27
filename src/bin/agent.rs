@@ -35,11 +35,17 @@ struct LaunchRoot {
 }
 
 fn canonical_launch_roots(roots: Vec<(PathBuf, bool)>) -> Result<Vec<LaunchRoot>> {
-    roots.into_iter().map(|(path, writable)| {
-        let path = path.canonicalize()?;
-        ensure!(path.is_dir() && path.parent().is_some(), "additional root must be an existing non-filesystem-root directory");
-        Ok(LaunchRoot { path, writable })
-    }).collect()
+    roots
+        .into_iter()
+        .map(|(path, writable)| {
+            let path = path.canonicalize()?;
+            ensure!(
+                path.is_dir() && path.parent().is_some(),
+                "additional root must be an existing non-filesystem-root directory"
+            );
+            Ok(LaunchRoot { path, writable })
+        })
+        .collect()
 }
 
 fn launch_version(roots: &[LaunchRoot]) -> u32 {
@@ -47,20 +53,37 @@ fn launch_version(roots: &[LaunchRoot]) -> u32 {
 }
 
 fn validate_launch_version(version: u32, roots: &[LaunchRoot]) -> Result<()> {
-    ensure!(version == launch_version(roots) && roots.len() <= 31,
-        "unsupported launch configuration version");
+    ensure!(
+        version == launch_version(roots) && roots.len() <= 31,
+        "unsupported launch configuration version"
+    );
     for root in roots {
-        ensure!(root.path.is_absolute() && root.path.parent().is_some(),
-            "invalid stored additional root");
+        ensure!(
+            root.path.is_absolute() && root.path.parent().is_some(),
+            "invalid stored additional root"
+        );
     }
     Ok(())
 }
 
 fn launch_root_flags(roots: &[LaunchRoot], flags: &mut Vec<String>) -> Result<()> {
     for root in roots {
-        let path = root.path.to_str().context("additional root requires UTF-8 path")?;
-        ensure!(!path.chars().any(char::is_control), "control characters in additional root path");
-        flags.push(if root.writable { "--allow-root-write" } else { "--allow-root-read" }.into());
+        let path = root
+            .path
+            .to_str()
+            .context("additional root requires UTF-8 path")?;
+        ensure!(
+            !path.chars().any(char::is_control),
+            "control characters in additional root path"
+        );
+        flags.push(
+            if root.writable {
+                "--allow-root-write"
+            } else {
+                "--allow-root-read"
+            }
+            .into(),
+        );
         flags.push(path.into());
     }
     Ok(())
@@ -68,53 +91,101 @@ fn launch_root_flags(roots: &[LaunchRoot], flags: &mut Vec<String>) -> Result<()
 
 // Before creating a new prefix, reject obvious invalid/overlapping selections
 // without touching it. The later locked native capability check is authoritative.
-fn validate_intended_launch_scope(prefix: &Path, primary: &Path, roots: &[LaunchRoot]) -> Result<()> {
-    if roots.is_empty() { return Ok(()); }
+fn validate_intended_launch_scope(
+    prefix: &Path,
+    primary: &Path,
+    roots: &[LaunchRoot],
+) -> Result<()> {
+    if roots.is_empty() {
+        return Ok(());
+    }
     let intended = if prefix.exists() {
         prefix.canonicalize()?
     } else {
-        prefix.parent().context("installation prefix requires a parent")?.canonicalize()?
-            .join(prefix.file_name().context("installation prefix requires a name")?)
+        prefix
+            .parent()
+            .context("installation prefix requires a parent")?
+            .canonicalize()?
+            .join(
+                prefix
+                    .file_name()
+                    .context("installation prefix requires a name")?,
+            )
     };
     fn contains(a: &Path, b: &Path) -> bool {
         #[cfg(windows)]
         {
             let mut components = b.components();
-            a.components().all(|part| components.next().is_some_and(|next|
-                part.as_os_str().to_string_lossy().to_lowercase() ==
-                next.as_os_str().to_string_lossy().to_lowercase()))
+            a.components().all(|part| {
+                components.next().is_some_and(|next| {
+                    part.as_os_str().to_string_lossy().to_lowercase()
+                        == next.as_os_str().to_string_lossy().to_lowercase()
+                })
+            })
         }
         #[cfg(not(windows))]
         b.starts_with(a)
     }
-    fn overlap(a: &Path, b: &Path) -> bool { contains(a,b) || contains(b,a) }
+    fn overlap(a: &Path, b: &Path) -> bool {
+        contains(a, b) || contains(b, a)
+    }
     let mut selected = vec![primary.canonicalize()?];
-    ensure!(selected[0].parent().is_some(), "filesystem root cannot be part of additional-root policy");
-    ensure!(!overlap(&selected[0], &intended), "installation directory and authorized root must not overlap");
+    ensure!(
+        selected[0].parent().is_some(),
+        "filesystem root cannot be part of additional-root policy"
+    );
+    ensure!(
+        !overlap(&selected[0], &intended),
+        "installation directory and authorized root must not overlap"
+    );
     for root in roots {
-        ensure!(root.path.canonicalize()? == root.path && root.path.is_dir(),
-            "stored additional root path changed");
-        ensure!(!overlap(&root.path,&intended) && !selected.iter().any(|p| overlap(p,&root.path)),
-            "additional root overlaps installation or another authorized directory");
+        ensure!(
+            root.path.canonicalize()? == root.path && root.path.is_dir(),
+            "stored additional root path changed"
+        );
+        ensure!(
+            !overlap(&root.path, &intended) && !selected.iter().any(|p| overlap(p, &root.path)),
+            "additional root overlaps installation or another authorized directory"
+        );
         selected.push(root.path.clone());
     }
     Ok(())
 }
 
 fn validate_installed_scope(
-    prefix: &Path, primary: &Path, writable: bool, roots: &[LaunchRoot],
-    commands: &[String], review_commands: &[String], store: &Store,
+    prefix: &Path,
+    primary: &Path,
+    writable: bool,
+    roots: &[LaunchRoot],
+    commands: &[String],
+    review_commands: &[String],
+    store: &Store,
 ) -> Result<()> {
     if roots.is_empty() {
         return Ok(());
     }
     let mut selected = vec![(primary.to_owned(), writable)];
     for root in roots {
-        ensure!(root.path.canonicalize()? == root.path, "stored additional root path changed");
+        ensure!(
+            root.path.canonicalize()? == root.path,
+            "stored additional root path changed"
+        );
         selected.push((root.path.clone(), root.writable));
     }
-    let policy = LocalPolicy::selected(selected.clone(), commands.to_vec(), review_commands.to_vec(), &[prefix.to_owned()])?;
-    ensure!(policy.roots().iter().zip(&selected).all(|(grant, (path, _))| grant.path() == path), "stored authorized root path changed");
+    let policy = LocalPolicy::selected(
+        selected.clone(),
+        commands.to_vec(),
+        review_commands.to_vec(),
+        &[prefix.to_owned()],
+    )?;
+    ensure!(
+        policy
+            .roots()
+            .iter()
+            .zip(&selected)
+            .all(|(grant, (path, _))| grant.path() == path),
+        "stored authorized root path changed"
+    );
     Executor::validate_installed_local_policy(&policy, store, prefix)
 }
 
@@ -498,12 +569,22 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>, resume_only: bool
                 .context("missing executable parent")?
                 .to_owned(),
         ];
-        let policy =
-            LocalPolicy::selected(roots.clone(), options.commands, options.review_commands, &protected)?;
+        let policy = LocalPolicy::selected(
+            roots.clone(),
+            options.commands,
+            options.review_commands,
+            &protected,
+        )?;
         if installed {
-            ensure!(Path::new(&args[2]) == root.root_path()
-                && policy.roots().iter().zip(&roots).all(|(grant, (path, _))| grant.path() == path),
-                "stored authorized root path changed");
+            ensure!(
+                Path::new(&args[2]) == root.root_path()
+                    && policy
+                        .roots()
+                        .iter()
+                        .zip(&roots)
+                        .all(|(grant, (path, _))| grant.path() == path),
+                "stored authorized root path changed"
+            );
             root.with_installed_local_policy(policy, Arc::clone(store))?
         } else {
             root.with_local_policy(policy, Arc::clone(store))?

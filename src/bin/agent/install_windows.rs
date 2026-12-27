@@ -1,7 +1,10 @@
 //! Windows stopped-artifact local installation. No downloads, privilege
 //! elevation, background service, or remote relay mutation.
-use super::{LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
-    require_unprivileged, validate_installed_scope, validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay};
+use super::{
+    LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
+    require_unprivileged, validate_installed_scope, validate_intended_launch_scope,
+    validate_launch_version, validate_name, validate_relay,
+};
 use ai_commander::agent_state::{
     BoundInstalledExecutable, MappedArtifact, Store, WindowsInstallPrefix,
 };
@@ -111,8 +114,15 @@ fn validate_config(config: &Launch, prefix: &WindowsInstallPrefix) -> Result<()>
 
 fn lock_scope(prefix: &WindowsInstallPrefix, config: &Launch, create: bool) -> Result<Arc<Store>> {
     let store = prefix.lock_state(create)?;
-    validate_installed_scope(prefix.path(), &config.root, config.allow_write, &config.additional_roots,
-        &config.commands, &config.review_commands, &store)?;
+    validate_installed_scope(
+        prefix.path(),
+        &config.root,
+        config.allow_write,
+        &config.additional_roots,
+        &config.commands,
+        &config.review_commands,
+        &store,
+    )?;
     Ok(store)
 }
 
@@ -137,7 +147,11 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
             }
             "--allow-root-read" | "--allow-root-write" => {
                 flags.push(flag.clone());
-                flags.push(iter.next().context("missing absolute additional root")?.clone());
+                flags.push(
+                    iter.next()
+                        .context("missing absolute additional root")?
+                        .clone(),
+                );
             }
             "--reinstall" => {
                 ensure!(!reinstall, "duplicate --reinstall");
@@ -464,7 +478,11 @@ pub fn remote(args: &[String], logout: bool) -> Result<Remote> {
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
-    let store = if logout { prefix.lock_state(false)? } else { lock_scope(&prefix, &initial, false)? };
+    let store = if logout {
+        prefix.lock_state(false)?
+    } else {
+        lock_scope(&prefix, &initial, false)?
+    };
     prefix.ensure_idle()?;
     ensure!(
         get_config(&prefix)? == initial,
@@ -644,7 +662,10 @@ mod tests {
         validate_launch_version(legacy.version, &legacy.additional_roots)?;
         let absolute = std::env::temp_dir().canonicalize()?;
         let mut selected = legacy.clone();
-        selected.additional_roots = vec![LaunchRoot { path: absolute, writable: true }];
+        selected.additional_roots = vec![LaunchRoot {
+            path: absolute,
+            writable: true,
+        }];
         assert!(validate_launch_version(selected.version, &selected.additional_roots).is_err());
         selected.version = 2;
         validate_launch_version(selected.version, &selected.additional_roots)?;
@@ -652,10 +673,9 @@ mod tests {
         let decoded: Launch = serde_json::from_slice(&bytes)?;
         assert_eq!(decoded, selected);
         let flags = selected.local_flags(Path::new("prefix"))?;
-        assert_eq!(flags[flags.len()-2], "--allow-root-write");
+        assert_eq!(flags[flags.len() - 2], "--allow-root-write");
         assert_eq!(selected.commands, legacy.commands);
         assert!(validate_launch_version(2, &[]).is_err());
         Ok(())
     }
-
 }
