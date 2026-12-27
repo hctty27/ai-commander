@@ -189,6 +189,8 @@ function VerifyTray {
 }
 function ObserveTray {
  if(-not(Test-Path -LiteralPath $trayExe)){return 'absent'}
+ $item=Get-Item -LiteralPath $trayExe -Force
+ if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -notin @($old.TrayLength,$approved.TrayLength)){throw 'Existing tray is not a bounded approved ordinary file.'}
  $digest=Digest $trayExe
  if($digest -ceq $old.TraySha){VerifyImage $trayExe $old.TraySha $old.TrayLength}
  elseif($digest -ceq $approved.TraySha){VerifyImage $trayExe $approved.TraySha $approved.TrayLength}
