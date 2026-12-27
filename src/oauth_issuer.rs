@@ -83,7 +83,7 @@ struct TokenStore {
     access: HashMap<Hash, Stored>,
     refresh: HashMap<Hash, Stored>,
     spent: HashMap<Hash, Stored>,
-    db: Option<AuthDb>,
+    db: Option<Arc<Mutex<AuthDb>>>,
     healthy: bool,
 }
 impl Default for TokenStore {
@@ -154,7 +154,7 @@ impl TokenStore {
                 _ => anyhow::bail!("invalid OAuth token type"),
             }
         }
-        s.db = Some(db);
+        s.db = Some(Arc::new(Mutex::new(db)));
         s.prune();
         Ok(s)
     }
@@ -188,7 +188,15 @@ impl TokenStore {
                 redirect: Some(stored.grant.redirect_uri.to_string()),
             });
         }
-        if self.db.as_mut().unwrap().save(&rows).is_err() {
+        if self
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .save(&rows)
+            .is_err()
+        {
             self.healthy = false;
             eprintln!(
                 "OAuth durable grant state write failed; denying all access tokens until operator checks storage"
@@ -636,7 +644,8 @@ impl AuthorizationServer {
         })
     }
     pub async fn configure_oidc(mut self) -> Result<Self> {
-        self.oidc = crate::oidc_login::OidcLogin::from_env(&self.issuer).await?;
+        let db = self.inner.lock().unwrap().tokens.db.clone();
+        self.oidc = crate::oidc_login::OidcLogin::from_env(&self.issuer, db).await?;
         Ok(self)
     }
     pub(crate) fn combined_named_router(
@@ -901,7 +910,7 @@ async fn register_client(
         );
     }
     if let Some(db) = &i.tokens.db {
-        if db.save_client(&client).is_err() {
+        if db.lock().unwrap().save_client(&client).is_err() {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "authorization_storage_unavailable",
@@ -991,7 +1000,7 @@ async fn ensure_cimd_client(
     let client = registered(&record, &s.https_redirects, Some(policy))
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_client"))?;
     if let Some(db) = &i.tokens.db {
-        db.save_client(&record).map_err(|_| {
+        db.lock().unwrap().save_client(&record).map_err(|_| {
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "authorization_storage_unavailable",

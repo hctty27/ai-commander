@@ -140,6 +140,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('wrong browser cookie rejected',callback(cb,'aic_oidc_flow='+secrets.token_urlsafe(32))[0]==401 and exchanges==count)
         st,b,h=callback(cb,flow)
         check('real signed provider ID token yields browser session',st==303 and 'aic_oidc_session=' in ''.join(h.get_all('Set-Cookie')))
+        check('nonpersistent preview cookie retains thirty-minute lifetime',any('Max-Age=1800' in v for v in h.get_all('Set-Cookie') if v.startswith('aic_oidc_session=')))
         sess=session_cookie(h);location=h['Location']
         check('callback replay cannot create another session',callback(cb,flow)[0]==401)
         st,b,h=resume(location,sess);csrf=csrf_for(b['raw'])
@@ -372,6 +373,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         code=secrets.token_urlsafe(32);requests[code]=params
         cb=issuer+'/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':code})
         st,b,h=callback(cb,flow);assert st==303,(st,b);sess=session_cookie(h)
+        session_header=next(v for v in h.get_all('Set-Cookie') if v.startswith('__Host-aic_oidc_session='))
+        check('persistent browser cookie fixed seven-day lifetime and security flags', 'Max-Age=604800' in session_header and 'HttpOnly' in session_header and 'SameSite=Lax' in session_header and '; Secure' in session_header and 'Path=/' in session_header and 'Domain=' not in session_header)
         check('named signed owner session securely authenticates management',req(issuer+'/admin/session',headers={'Cookie':sess})[1]['authenticated'] and sess.startswith('__Host-'))
         csrf=req(issuer+'/admin/session',headers={'Cookie':sess})[1]['csrf']
         named_files=pathlib.Path(td)/'named-files';named_files.mkdir();(named_files/'proof.txt').write_text('named secure fixture')
@@ -408,7 +411,23 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('named who_am_i denies '+label,st==401 and 'account_role' not in json.dumps(b))
         check('private named databases have owner-only mode',all(p.stat().st_mode&0o777==0o600 for p in [named_db,named_auth]))
         check('concurrent named authority cannot open same private state',rejected(named_env,part=b'already used'))
+        # Issue independent session for expiry test, without replacing original.
+        st,b,h=req(issuer+'/signin/dashboard')
+        target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+        flow=h['Set-Cookie'].split(';')[0];code=secrets.token_urlsafe(32);requests[code]=params
+        st,b,h=callback(issuer+'/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':code}),flow);assert st==303
+        expired_sess=session_cookie(h)
+        check('second independent browser session issued',expired_sess!=sess)
         device.terminate();device.wait(timeout=5);named_proc.terminate();named_proc.wait(timeout=5)
+        import sqlite3
+        with sqlite3.connect(named_auth) as con:
+            digest0=hashlib.sha256(sess.split('=',1)[1].encode()).digest()
+            digest1=hashlib.sha256(expired_sess.split('=',1)[1].encode()).digest()
+            rows=con.execute('SELECT hash,binding,csrf,expires FROM browser_sessions').fetchall()
+            check('only browser digest, binding, csrf and absolute expiry stored',len(rows)==2 and {r[0] for r in rows}=={digest0,digest1} and all(len(r[1])==32 and len(r[2])==43 and int(time.time())+604770<=r[3]<=int(time.time())+604800 for r in rows))
+            con.execute('UPDATE browser_sessions SET expires=? WHERE hash=?',(int(time.time())-1,digest1))
+        file_bytes=named_auth.read_bytes()
+        check('SQLite excludes raw browser bearer and Google credentials',all(x.encode() not in file_bytes for x in [sess.split('=',1)[1],expired_sess.split('=',1)[1],oidc_secret]))
         check('legacy test-owner server cannot reuse bound named relay database',rejected({'AIC_TEST_OWNER_TOKEN':admin},db=named_db,part=b'named relay database'))
         alternate_auth=pathlib.Path(td)/'alternate-auth.db'
         alternate_owner={**named_env,'AIC_AUTH_DB':str(alternate_auth),'AIC_AUTH_OWNER_SUBJECT':'another-owner','AIC_OAUTH_OWNER_SUBJECT':'another-owner','AIC_OIDC_OWNER_SUBJECT':'another-owner'}
@@ -428,7 +447,15 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
 
         named_proc=launch('server',[named_addr,str(named_db)],named_env,'named HTTPS loopback candidate')
         check('named issued OAuth grant survives authority restart',mcp(access)[0]==200)
-        check('named browser session invalidated on restart',req(issuer+'/devices',headers={'Cookie':sess})[0]==401)
+        st,b,h=req(issuer+'/admin/session',headers={'Cookie':sess})
+        check('named browser session and csrf persist across actual authority restart',st==200 and b['authenticated'] and b['csrf']==csrf and req(issuer+'/devices',headers={'Cookie':sess})[0]==200)
+        check('expired browser session rejected across restart',not req(issuer+'/admin/session',headers={'Cookie':expired_sess})[1]['authenticated'] and req(issuer+'/devices',headers={'Cookie':expired_sess})[0]==401)
+        raw=sess.split('=',1)[1];tampered=sess.split('=',1)[0]+'='+('A' if raw[0]!='A' else 'B')+raw[1:]
+        check('tampered browser session rejected across restart',req(issuer+'/devices',headers={'Cookie':tampered})[0]==401)
+        check('persistent browser token remains invalid MCP bearer',mcp(raw)[0]==401 and mcp(access)[0]==200)
+        check('persistent logout rejects wrong csrf',req(issuer+'/signin/logout',form={'csrf':'wrong','consent_id':''},headers={'Cookie':sess,'Origin':issuer})[0]==403 and req(issuer+'/devices',headers={'Cookie':sess})[0]==200)
+        st,b,h=req(issuer+'/signin/logout',form={'csrf':csrf,'consent_id':''},headers={'Cookie':sess,'Origin':issuer})
+        check('persistent logout durably invalidates cookie',st==204 and 'Max-Age=0' in h['Set-Cookie'] and req(issuer+'/devices',headers={'Cookie':sess})[0]==401)
         device=launch('agent',[issuer,str(named_files),'named-secure-agent','--state-dir',str(nstate),'--allow-remote-https'],{'AIC_TLS_CA':str(ca_cert)},'Device ready')
         req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=6),lambda cid:call('get_tool_result',{'call_id':cid},id=7))
@@ -471,6 +498,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         meta=req(issuer+'/.well-known/oauth-authorization-server')[1]
         check('named registration and metadata advertised only by explicit opt-in',meta['registration_endpoint']==issuer+'/register' and meta['client_id_metadata_document_supported'] is True and meta['token_endpoint_auth_methods_supported']==['none'])
         check('existing scoped named grant survives enabling registration',mcp(access)[0]==200)
+        check('logout remains invalid across a second actual restart',req(issuer+'/devices',headers={'Cookie':sess})[0]==401 and not req(issuer+'/admin/session',headers={'Cookie':sess})[1]['authenticated'])
         st,b,h=req(issuer+'/signin/dashboard')
         target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
         flow=h['Set-Cookie'].split(';')[0];code=secrets.token_urlsafe(32);requests[code]=params
@@ -612,6 +640,17 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('named proxy actual confirmed device logout clears local credential',r.returncode==0 and not (nstate/'credential.json').exists())
             st,b,h=completed(call('read_file',{'deviceId':d['id'],'path':'proof.txt'},id=10),lambda cid:call('get_tool_result',{'call_id':cid},id=11))
             check('named MCP authorization stays valid but revoked device cannot be used',mcp(access)[0]==200 and st==200 and b['result'].get('isError') is True)
+            # Synthetic fixture only: force an actual SQLite schema failure
+            # after all ordinary protocol assertions. No product fallback.
+            with sqlite3.connect(named_auth) as con:
+                con.execute('DROP TABLE browser_sessions')
+            check('storage failure denies an existing browser cookie',req(issuer+'/devices',headers={'Cookie':sess})[0]==401 and not req(issuer+'/admin/session',headers={'Cookie':sess})[1]['authenticated'])
+            check('storage failure cannot claim logout succeeded',req(issuer+'/signin/logout',form={'csrf':csrf,'consent_id':''},headers={'Cookie':sess,'Origin':issuer})[0]==403)
+            st,b,h=req(issuer+'/signin/dashboard')
+            target=urllib.parse.urlparse(h['Location']);params={k:v[0] for k,v in urllib.parse.parse_qs(target.query).items()}
+            flow=h['Set-Cookie'].split(';')[0];code=secrets.token_urlsafe(32);requests[code]=params
+            st,b,h=callback(issuer+'/signin/callback?'+urllib.parse.urlencode({'state':params['state'],'code':code}),flow)
+            check('storage failure denies signed login without issuing session cookie',st!=303 and not any(v.startswith('__Host-aic_oidc_session=') for v in (h.get_all('Set-Cookie') or [])))
         finally:
             proxy.shutdown();proxy.server_close()
             if proxy.failures: print('Named proxy socket failure types:',proxy.failures,flush=True)

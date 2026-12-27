@@ -15,13 +15,18 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use url::Url;
 
 const MAX: usize = 128;
+const PERSISTENT_SESSION_SECONDS: i64 = 7 * 24 * 60 * 60;
+const MEMORY_SESSION_SECONDS: u64 = 1800;
 const FLOW_COOKIE: &str = "aic_oidc_flow";
 const SESSION_COOKIE: &str = "aic_oidc_session";
 type Client = CoreClient<
@@ -124,6 +129,9 @@ pub struct OidcLogin {
     inner: Arc<Mutex<Inner>>,
     mock: bool,
     secure_cookies: bool,
+    session_db: Option<Arc<Mutex<crate::oauth_db::AuthDb>>>,
+    session_binding: Hash,
+    session_storage_failed: Arc<AtomicBool>,
 }
 fn getenv(name: &str) -> Result<String> {
     let v = std::env::var(name).with_context(|| format!("missing {name}"))?;
@@ -159,7 +167,10 @@ fn new_cookie(name: &str, value: &str, path: &str, seconds: u32, secure: bool) -
 }
 
 impl OidcLogin {
-    pub async fn from_env(local_issuer: &str) -> Result<Option<Self>> {
+    pub(crate) async fn from_env(
+        local_issuer: &str,
+        session_db: Option<Arc<Mutex<crate::oauth_db::AuthDb>>>,
+    ) -> Result<Option<Self>> {
         let issuer = match std::env::var("AIC_OIDC_ISSUER") {
             Ok(v) => v,
             Err(std::env::VarError::NotPresent) => {
@@ -244,6 +255,16 @@ impl OidcLogin {
                 "unexpected Google authorization endpoints"
             )
         }
+        // Bind durable sessions to the complete configured OIDC identity and local issuer.
+        // The client secret is never stored; the only persisted value is a binding digest.
+        let session_binding = digest(&serde_json::to_string(&[
+            local_issuer,
+            &issuer,
+            &client_id,
+            &owner_subject,
+            &client_secret,
+            if mock { "mock" } else { "google" },
+        ])?);
         let client = CoreClient::from_provider_metadata(
             meta,
             ClientId::new(client_id.clone()),
@@ -255,6 +276,11 @@ impl OidcLogin {
         } else {
             client.set_auth_type(openidconnect::AuthType::RequestBody)
         };
+        if let Some(db) = &session_db {
+            db.lock()
+                .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?
+                .prune_browser_sessions(&session_binding, chrono::Utc::now().timestamp(), MAX)?;
+        }
         Ok(Some(Self {
             client,
             transport,
@@ -263,6 +289,9 @@ impl OidcLogin {
             inner: Default::default(),
             mock,
             secure_cookies: local_issuer.starts_with("https://"),
+            session_db,
+            session_binding,
+            session_storage_failed: Default::default(),
         }))
     }
     fn flow_cookie(&self) -> &'static str {
@@ -373,31 +402,81 @@ impl OidcLogin {
         }
         let session = secret();
         let csrf = secret();
-        let mut i = self.inner.lock().unwrap();
-        i.sessions.retain(|_, s| s.deadline > Instant::now());
-        if let Some(old) = cookie(h, self.session_cookie()) {
-            i.sessions.remove(&digest(&old));
-        }
-        ensure!(i.sessions.len() < MAX, "too many sessions");
-        i.sessions.insert(
-            digest(&session),
-            Session {
-                csrf,
-                deadline: Instant::now() + Duration::from_secs(1800),
-            },
-        );
+        let max_age = if let Some(db) = &self.session_db {
+            ensure!(
+                !self.session_storage_failed.load(Ordering::Acquire),
+                "browser session storage unavailable"
+            );
+            let now = chrono::Utc::now().timestamp();
+            let old = cookie(h, self.session_cookie()).map(|old| digest(&old));
+            let inserted = self.session_result(
+                db.lock()
+                    .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                    .and_then(|mut db| {
+                        db.insert_browser_session(
+                            &digest(&session),
+                            &self.session_binding,
+                            &csrf,
+                            old,
+                            now,
+                            now + PERSISTENT_SESSION_SECONDS,
+                            MAX,
+                        )
+                    }),
+            )?;
+            ensure!(inserted, "too many sessions");
+            PERSISTENT_SESSION_SECONDS as u32
+        } else {
+            let mut i = self.inner.lock().unwrap();
+            i.sessions.retain(|_, s| s.deadline > Instant::now());
+            if let Some(old) = cookie(h, self.session_cookie()) {
+                i.sessions.remove(&digest(&old));
+            }
+            ensure!(i.sessions.len() < MAX, "too many sessions");
+            i.sessions.insert(
+                digest(&session),
+                Session {
+                    csrf,
+                    deadline: Instant::now() + Duration::from_secs(MEMORY_SESSION_SECONDS),
+                },
+            );
+            MEMORY_SESSION_SECONDS as u32
+        };
         Ok((
             flow.consent,
             new_cookie(
                 self.session_cookie(),
                 &session,
                 "/",
-                1800,
+                max_age,
                 self.secure_cookies,
             ),
         ))
     }
+    // Storage errors fail closed; an unsuccessful logout is never reported as
+    // success. No memory-only fallback after a persistent storage failure.
+    fn session_result<T>(&self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.session_storage_failed.store(true, Ordering::Release);
+            eprintln!(
+                "browser session storage failed; denying browser sessions until operator checks storage"
+            );
+        }
+        result
+    }
     pub(crate) fn is_browser_token(&self, token: &str) -> bool {
+        if let Some(db) = &self.session_db {
+            if self.session_storage_failed.load(Ordering::Acquire) {
+                return true;
+            }
+            return self
+                .session_result(
+                    db.lock()
+                        .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                        .and_then(|db| db.has_browser_session(&digest(token))),
+                )
+                .unwrap_or(true);
+        }
         self.inner
             .lock()
             .unwrap()
@@ -406,6 +485,25 @@ impl OidcLogin {
     }
     pub fn csrf(&self, h: &HeaderMap) -> Option<String> {
         let token = cookie(h, self.session_cookie())?;
+        if let Some(db) = &self.session_db {
+            if self.session_storage_failed.load(Ordering::Acquire) {
+                return None;
+            }
+            return self
+                .session_result(
+                    db.lock()
+                        .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                        .and_then(|db| {
+                            db.browser_session_csrf(
+                                &digest(&token),
+                                &self.session_binding,
+                                chrono::Utc::now().timestamp(),
+                            )
+                        }),
+                )
+                .ok()
+                .flatten();
+        }
         let i = self.inner.lock().unwrap();
         i.sessions
             .get(&digest(&token))
@@ -417,12 +515,36 @@ impl OidcLogin {
             .is_some_and(|expected| bool::from(digest(&expected).ct_eq(&digest(value))))
     }
     pub fn logout(&self, h: &HeaderMap, csrf: &str) -> bool {
-        if !self.valid_csrf(h, csrf) {
+        let Some(token) = cookie(h, self.session_cookie()) else {
+            return false;
+        };
+        if let Some(db) = &self.session_db {
+            if self.session_storage_failed.load(Ordering::Acquire) {
+                return false;
+            }
+            return self
+                .session_result(
+                    db.lock()
+                        .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                        .and_then(|mut db| {
+                            db.revoke_browser_session(
+                                &digest(&token),
+                                &self.session_binding,
+                                csrf,
+                                chrono::Utc::now().timestamp(),
+                            )
+                        }),
+                )
+                .unwrap_or(false);
+        }
+        let mut i = self.inner.lock().unwrap();
+        let key = digest(&token);
+        if !i.sessions.get(&key).is_some_and(|s| {
+            s.deadline > Instant::now() && bool::from(digest(&s.csrf).ct_eq(&digest(csrf)))
+        }) {
             return false;
         }
-        if let Some(s) = cookie(h, self.session_cookie()) {
-            self.inner.lock().unwrap().sessions.remove(&digest(&s));
-        }
+        i.sessions.remove(&key);
         true
     }
     pub fn clear_flow_cookie(&self) -> String {

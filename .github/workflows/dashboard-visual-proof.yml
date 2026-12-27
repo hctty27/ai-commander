@@ -1,0 +1,64 @@
+name: Dashboard visual and interaction regression
+on:
+  push:
+    branches: [main]
+    paths: ['web/**', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+  pull_request:
+    paths: ['web/**', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dashboard-visual-proof-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Actual dashboard screenshots, 1440/390/320, both languages and system themes
+        run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-dashboard-${{ matrix.engine }}-simulated-preview
+          path: apple-dashboard-preview/*.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.engine == 'chromium'
+        with:
+          name: apple-dashboard-review-simulated
+          path: |
+            apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
+            apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
+            apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
+            apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
+            apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
+            apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
+          if-no-files-found: warn
+      - name: Existing desktop locale and session/copy behavior
+        if: matrix.engine == 'chromium'
+        run: python3 -u tests/dashboard_i18n.py
+      - name: Existing full mobile matrix and interactions
+        if: always()
+        run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-dashboard-${{ matrix.engine }}-regression-screenshots
+          path: |
+            dashboard-mobile-screenshots/*.png
+            aic-dashboard-*.png
+          if-no-files-found: warn

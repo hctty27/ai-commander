@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Run as root on a disposable Linux CI runner; tests use real release archives."""
 import hashlib
+import http.server
+import ssl
+import threading
+import json
 import os
 import pathlib
 import pty
@@ -16,7 +20,10 @@ import termios
 import fcntl
 import time
 
-SOURCE = pathlib.Path(__file__).resolve().parents[1] / "scripts/install-remote-linux.sh"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "scripts/install-remote-linux.sh"
+JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
+SHORT_COMMAND = json.loads(re.search(r'const installCommands=Object\.freeze\(\{linux:("(?:\\.|[^"\\])*"),windows:', JS).group(1))
 SERVER_URL = "https://github.com/hctty27/ai-commander/releases/download/v0.1.0-preview.1/ai-commander-v0.1.0-preview.1-linux-x86_64-server.tar.gz"
 SERVER_SHA = "6ae2a92b977a74100d2360b1ca0a64c02b49ae8e1d485f761f7c3fbf1bfde114"
 account = pwd.getpwnam("nobody")
@@ -39,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
         os.chown(p, account.pw_uid, account.pw_gid)
         return p
 
-    def invoke(h, args=(), answer=None, want=None, extra=None):
+    def invoke(h, args=(), answer=None, want=None, extra=None, command=None):
         master, slave = pty.openpty()
         def preexec():
             os.setsid()
@@ -49,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
             os.setuid(account.pw_uid)
         env = {"HOME": str(h), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
         env.update(extra or {})
-        proc = subprocess.Popen(["sh", str(script), *args], env=env, stdin=slave,
+        proc = subprocess.Popen(["sh", "-c", command] if command is not None else ["sh", str(script), *args], env=env, stdin=slave,
                                 stdout=slave, stderr=slave, preexec_fn=preexec)
         os.close(slave)
         out = bytearray()
@@ -123,6 +130,76 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
     rc, out = invoke(h, ["--install-only"], answer="install")
     assert rc and "Installation exists" in out and marker.read_text() == "do not alter", out
 
+    # Execute the exact copied command with a synthetic outer transport only.
+    # The actual versioned HTTP endpoint's unmodified bytes are independently
+    # checked by the relay test. Package fetches still use system curl.
+    short_bin = base / "short-bin"
+    short_bin.mkdir()
+    short_curl = short_bin / "curl"
+    cert=base/"fixture-cert.pem"
+    key=base/"fixture-key.pem"
+    subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                    "-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1",
+                    "-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
+    cert.chmod(0o644)
+    seen=[]
+    class OuterFixture(http.server.BaseHTTPRequestHandler):
+        protocol_version="HTTP/1.1"
+        def log_message(self,*_): pass
+        def do_GET(self):
+            seen.append(self.path)
+            status=200
+            if self.path=="/exact":
+                body=script.read_bytes()
+            elif self.path=="/isolated":
+                # Supply fixture-only local relay options before the unchanged
+                # real installer body, still executed directly from pipe stdin.
+                body=b'set -- --relay "$AIC_BOOTSTRAP_RELAY" --name synthetic-short-wrapper\n'+script.read_bytes()
+            elif self.path=="/bad-inner":
+                body=b'set -- --install-only\n'+script.read_bytes()
+            else:
+                status=404
+                body=b""
+            self.send_response(status)
+            self.send_header("Content-Type","text/plain")
+            self.send_header("Content-Length",str(len(body)))
+            self.send_header("Connection","close")
+            self.end_headers()
+            if body:self.wfile.write(body)
+            self.close_connection=True
+    outer=http.server.ThreadingHTTPServer(("127.0.0.1",0),OuterFixture)
+    tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert,key)
+    outer.socket=tls.wrap_socket(outer.socket,server_side=True)
+    threading.Thread(target=outer.serve_forever,daemon=True).start()
+    fixture_origin=f"https://127.0.0.1:{outer.server_port}"
+    # Rewrite only the fixed outer URL on this disposable runner, retaining
+    # actual copied curl/pipe syntax and fixture certificate validation.
+    # Package requests are real system curl except the deliberate bad-package
+    # fixture, which writes a corrupt archive to exercise the actual inner gate.
+    short_curl.write_text("""#!/usr/bin/python3
+import os,sys
+args=sys.argv[1:]
+if args and args[-1]=='https://ai-commander.hcsi.cc/install/linux.sh':
+    args[-1]=os.environ['AIC_OUTER_FIXTURE']+'/'+os.environ['AIC_SHORT_MODE']
+    args.extend(['--cacert',os.environ['AIC_OUTER_CA']])
+elif os.environ.get('AIC_SHORT_MODE')=='bad-inner' and args and 'releases/download/' in args[-1]:
+    with open(args[args.index('-o')+1],'wb') as output: output.write(b'corrupt')
+    sys.exit(0)
+os.execv('/usr/bin/curl',['curl',*args])
+""")
+    short_curl.chmod(0o755)
+    short_env={"PATH":str(short_bin)+":/usr/bin:/bin","AIC_BOOTSTRAP_SOURCE":str(script),
+               "AIC_OUTER_FIXTURE":fixture_origin,"AIC_OUTER_CA":str(cert)}
+    h=home("short-bad-inner")
+    rc,out=invoke(h,command=SHORT_COMMAND,answer="install",extra={**short_env,"AIC_SHORT_MODE":"bad-inner"})
+    assert rc and "checksum mismatch" in out and not (h/".local").exists() and not (h/"aic-allowed").exists(),out
+    print("PASS exact direct pipe refuses corrupt released package before installation")
+    h=home("short-cancel")
+    rc,out=invoke(h,command=SHORT_COMMAND,answer="cancel",extra={**short_env,"AIC_SHORT_MODE":"exact"})
+    assert rc and "Cancelled" in out and not (h/".local").exists() and not (h/"aic-allowed").exists(),out
+    print("PASS exact direct curl pipe retains ordinary-user TTY cancellation")
+
     server_archive = base / "server.tar.gz"
     subprocess.run(["curl", "-fLSs", "--proto", "=https", "--proto-redir", "=https",
                     "--max-time", "180", "-o", str(server_archive), SERVER_URL], check=True)
@@ -159,6 +236,15 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
         assert (prefix / "agent").is_file() and (h / "aic-allowed").is_dir()
         assert (prefix / "agent").stat().st_uid == account.pw_uid
         assert (prefix / "agent").stat().st_mode & 0o111
+        h=home("short-pair")
+        rc,out=invoke(h,command=SHORT_COMMAND,answer="install",want="Pairing code:",
+                      extra={**short_env,"AIC_SHORT_MODE":"isolated","AIC_BOOTSTRAP_RELAY":f"http://127.0.0.1:{port}"})
+        assert "Installed verified agent" in out,out
+        short_prefix=h/".local/share/ai-commander"
+        assert (short_prefix/"agent").is_file() and (h/"aic-allowed").is_dir()
+        assert digest(short_prefix/"agent")==digest(prefix/"agent")
+        assert (short_prefix/"agent").stat().st_uid==account.pw_uid
+        print("PASS exact short command wrapper, actual published package install, isolated foreground pairing")
         print("PASS actual public release download, nonroot install and isolated foreground pairing; checksum/root/existing/cancel failures")
     finally:
         relay.terminate()
@@ -167,3 +253,5 @@ with tempfile.TemporaryDirectory(prefix="aic-linux-bootstrap-test-") as d:
         except subprocess.TimeoutExpired:
             relay.kill()
             relay.wait()
+        outer.shutdown()
+        outer.server_close()

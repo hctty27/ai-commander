@@ -144,7 +144,9 @@ def mobile_matrix(browser, engine, device):
                     page.locator("#install-"+platform).tap()
                     assert page.locator("#install-"+platform).get_attribute("aria-pressed")=="true"
                     command=page.locator("#install-command").inner_text()
-                    assert "https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/" in command
+                    expected_command="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh" if platform=="linux" else "irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
+                    assert command==expected_command,(platform,command)
+                    assert "https://ai-commander.hcsi.cc/install/" in command
                     page.locator("#copy-install").tap()
                     assert page.evaluate("window.__installerCopied")==command
                     assert_layout(page,(engine,w,h,expected,platform))

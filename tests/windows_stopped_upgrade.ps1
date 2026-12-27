@@ -142,6 +142,8 @@ try {
     $initialState=State-Fingerprint
     Require-Acl (Join-Path $state 'credential.json') 0x13019f
     Require-Acl (Join-Path $state 'tool-history.jsonl') 0x13019f
+    $result=Upgrade $newSource $newDigest @('--from-sha256',('0'*64))
+    Check ($result.Code -ne 0 -and $result.Text.Contains('changed since upgrade confirmation') -and -not (Test-Path -LiteralPath $journal) -and (Digest $config) -eq $oldConfigDigest -and (Digest $binary) -eq $oldDigest -and (State-Fingerprint) -eq $initialState) 'stale expected executable digest refuses before journal under lock'
     $result=Upgrade $newSource ('0'*64)
     Check ($result.Code -ne 0 -and $result.Text.Contains('artifact checksum mismatch') -and -not (Test-Path -LiteralPath $journal) -and (Digest $binary) -eq $oldDigest) 'wrong new artifact checksum rejected before any journal or mutation'
     $result=Upgrade $newSource $newDigest @('--allow-write')
@@ -175,7 +177,7 @@ try {
     Check ($result.Code -ne 0 -and $result.Text.Contains('interrupted upgrade') -and (Digest $journal) -eq $forwardReceiptDigest) 'pending actual journal blocks stopped uninstall'
     $result=Upgrade $source $oldDigest
     Check ($result.Code -ne 0 -and $result.Text.Contains('same verified artifact') -and (Digest $journal) -eq $forwardReceiptDigest -and (Digest $binary) -eq $oldDigest) 'retry with different independently hashed artifact refused'
-    $result=Upgrade $newSource $newDigest
+    $result=Upgrade $newSource $newDigest @('--from-sha256',$oldDigest)
     Check ($result.Code -eq 0 -and (Digest $binary) -eq $newDigest -and -not (Test-Path -LiteralPath $journal) -and (State-Fingerprint) -eq $initialState) 'real journal-only interrupted state resumes same verified artifact and retains all state'
     $newConfig=[IO.File]::ReadAllBytes($config)
     $newConfigDigest=Digest $config
@@ -195,7 +197,10 @@ try {
     } finally { $block.Dispose() }
     $backwardJournal=[IO.File]::ReadAllBytes($journal)
     Require-Acl $journal 0x13019f
-    $result=Upgrade $source $oldDigest
+    $backwardReceiptDigest=Digest $journal
+    $result=Upgrade $source $oldDigest @('--from-sha256',$newDigest)
+    Check ($result.Code -ne 0 -and $result.Text.Contains('changed since upgrade confirmation') -and (Digest $journal) -eq $backwardReceiptDigest -and (State-Fingerprint) -eq $initialState) 'recovery stale expected binary leaves exact receipt and state untouched'
+    $result=Upgrade $source $oldDigest @('--from-sha256',$oldDigest)
     Check ($result.Code -eq 0 -and (Digest $binary) -eq $oldDigest -and (Digest $config) -eq $oldConfigDigest -and -not (Test-Path -LiteralPath $journal) -and (State-Fingerprint) -eq $initialState) 'real binary-replaced interrupted state resumes launch replacement and exact journal removal'
 
     # As in the Linux regression, materialize the last ordered state using
