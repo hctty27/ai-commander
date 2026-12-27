@@ -37,6 +37,14 @@ mod tests {
         "malformed-pipeline",
         "malformed-group",
         "no-execution-canary",
+        "environment-wrapper",
+        "command-wrapper",
+        "exec-wrapper",
+        "nice-wrapper",
+        "timeout-wrapper",
+        "nested-bash",
+        "nested-sh",
+        "nested-benign",
     ];
     const BLOCKS: &[&str] = &[
         "mkfs", "format", "mount", "umount", "fdisk", "dd", "parted", "diskpart", "sudo", "su",
@@ -120,7 +128,18 @@ mod tests {
         for input in [
             "",
             "env -u",
-            "bash -c 'printf sample'",
+            "bash -c 'printf sample' extra",
+            "bash --rcfile ./deploy.sh -i",
+            "bash ./deploy.sh",
+            "bash -s",
+            "env -S 'sudo printf sample'",
+            "env -u sudo printf sample",
+            "env $OPTS sudo printf sample",
+            "command -v sudo",
+            "exec -a sample sudo",
+            "nice -n sudo printf sample",
+            "timeout sudo printf sample",
+            "timeout -X 1 sudo printf sample",
             "$TOOL",
             "eval \"$TOOL\"",
             "{sudo,printf} sample",
@@ -147,6 +166,27 @@ mod tests {
             Verdict::Blocked("sudo".to_owned())
         );
         assert_eq!(inspect_posix("printf '%s' sudo", BLOCKS), Verdict::Allowed);
+        // Native-only supplementary boundary tests. These are not counted
+        // as additional upstream parity rows without an actual oracle.
+        assert_eq!(
+            inspect_posix("bash -c 'printf sample'", BLOCKS),
+            Verdict::Allowed
+        );
+        assert_eq!(
+            inspect_posix("env VALUE=sudo printf sample", BLOCKS),
+            Verdict::Allowed
+        );
+        assert_eq!(
+            inspect_posix("command printf sudo", BLOCKS),
+            Verdict::Allowed
+        );
+        assert_eq!(
+            inspect_posix(
+                "env VALUE=sample command exec nice -n 1 timeout 1 bash -c 'sudo printf sample'",
+                BLOCKS
+            ),
+            Verdict::Blocked("sudo".to_owned())
+        );
         // Never classify an unrelated, qualified, earlier, or differently
         // scoped known blocked executable as a shadowed function call.
         for input in [

@@ -102,13 +102,35 @@ impl Inspection<'_> {
                 if let Some(prefix) = &simple.prefix {
                     self.items(&prefix.0, depth + 1);
                 }
-                if let Some(command) = &simple.word_or_name {
-                    if let Some(literal) = self.word(command, depth + 1, true) {
+                let executable = simple
+                    .word_or_name
+                    .as_ref()
+                    .and_then(|command| self.word(command, depth + 1, true));
+                let wrapper = executable.as_deref().filter(|name| {
+                    is_supported_wrapper(name)
+                        && !self.possible_functions.contains(*name)
+                        && !self
+                            .blocked
+                            .iter()
+                            .any(|blocked| blocked.eq_ignore_ascii_case(name))
+                });
+                if let Some(name) = wrapper {
+                    let args = simple
+                        .suffix
+                        .as_ref()
+                        .map(|s| self.wrapper_args(&s.0, depth + 1));
+                    if let Some(Some(args)) = args {
+                        self.wrapper(name, &args, depth + 1);
+                    } else {
+                        self.unsupported = true;
+                    }
+                } else {
+                    if let Some(literal) = executable {
                         self.literal_program(&literal);
                     }
-                }
-                if let Some(suffix) = &simple.suffix {
-                    self.items(&suffix.0, depth + 1);
+                    if let Some(suffix) = &simple.suffix {
+                        self.items(&suffix.0, depth + 1);
+                    }
                 }
             }
             ast::Command::Compound(compound, redirects) => {
@@ -139,7 +161,7 @@ impl Inspection<'_> {
                     self.possible_functions.insert(name.clone());
                 }
             }
-            // Extended test grammar, control flow and wrappers remain outside
+            // Extended test grammar and control flow remain outside
             // the proven subset.
             _ => self.unsupported = true,
         }
@@ -172,6 +194,103 @@ impl Inspection<'_> {
                 }
                 _ => self.unsupported = true,
             }
+        }
+    }
+
+    // Preserve actual AST word boundaries, quoting, and substitutions. A
+    // wrapper may only choose from an entirely static argv in this segment.
+    fn wrapper_args(
+        &mut self,
+        items: &[ast::CommandPrefixOrSuffixItem],
+        depth: usize,
+    ) -> Option<Vec<String>> {
+        let mut args = Vec::new();
+        let mut complete = true;
+        for item in items {
+            if !self.charge(depth) {
+                return None;
+            }
+            let value = match item {
+                ast::CommandPrefixOrSuffixItem::Word(word) => self.word(word, depth + 1, true),
+                ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, word)
+                    if matches!(&assignment.name, ast::AssignmentName::VariableName(_))
+                        && !assignment.append
+                        && matches!(&assignment.value, ast::AssignmentValue::Scalar(_)) =>
+                {
+                    self.word(word, depth + 1, true)
+                }
+                ast::CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
+                    self.redirect(redirect, depth + 1);
+                    continue;
+                }
+                _ => None,
+            };
+            if let Some(value) = value {
+                args.push(value);
+            } else {
+                complete = false;
+                self.unsupported = true;
+            }
+        }
+        complete.then_some(args)
+    }
+
+    fn wrapper(&mut self, name: &str, args: &[String], depth: usize) {
+        if !self.charge(depth) {
+            return;
+        }
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        // Source oracle uses wrapper argv, not command-string splitting.
+        // Deliberately exclude unknown/clustered options, env -S, script
+        // files, and shell startup/stdin options until separately proved.
+        let operand = match (name, args.as_slice()) {
+            ("env", _) => {
+                let n = args.iter().take_while(|arg| is_env_assignment(arg)).count();
+                Some(n)
+            }
+            ("command" | "exec", _) => Some(0),
+            ("nice", ["-n", adjustment, ..]) if is_signed_decimal(adjustment) => Some(2),
+            ("nice", _) => Some(0),
+            ("timeout", [duration, ..]) if is_unsigned_decimal(duration) => Some(1),
+            ("bash" | "sh", ["-c", script]) if !script.trim().is_empty() => {
+                let outer = self.possible_functions.clone();
+                self.program(script, depth + 1);
+                self.possible_functions = outer;
+                return;
+            }
+            _ => None,
+        };
+        let Some(index) = operand else {
+            self.unsupported = true;
+            return;
+        };
+        let Some(program) = args.get(index) else {
+            self.unsupported = true;
+            return;
+        };
+        if program.is_empty() || program.starts_with('-') || program.contains('=') {
+            self.unsupported = true;
+            return;
+        }
+        if self.possible_functions.contains(*program)
+            || self
+                .blocked
+                .iter()
+                .any(|blocked| blocked.eq_ignore_ascii_case(program))
+            || !is_supported_wrapper(program)
+        {
+            self.literal_program(program);
+        } else {
+            // Suffix words already decoded once: do not reinterpret them as
+            // shell syntax except when an explicitly nested shell consumes -c.
+            self.wrapper(
+                program,
+                &args[index + 1..]
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>(),
+                depth + 1,
+            );
         }
     }
 
@@ -296,9 +415,8 @@ impl Inspection<'_> {
             return;
         }
         // This is a coverage restriction for a parser experiment, NOT an
-        // executable allowlist. Until wrapper/inline-shell and dynamic
-        // command semantics are ported, only the proven non-wrapper
-        // ordinary commands contribute positive verdicts.
+        // executable allowlist. Only proven ordinary commands and the narrow
+        // wrapper grammar contribute positive verdicts.
         if !matches!(
             normalized.as_str(),
             "printf" | "echo" | "true" | "false" | ":"
@@ -306,6 +424,35 @@ impl Inspection<'_> {
             self.unsupported = true;
         }
     }
+}
+
+fn is_supported_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "env" | "command" | "exec" | "nice" | "timeout" | "bash" | "sh"
+    )
+}
+
+fn is_env_assignment(value: &str) -> bool {
+    let Some((name, _)) = value.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_unsigned_decimal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_signed_decimal(value: &str) -> bool {
+    is_unsigned_decimal(
+        value
+            .strip_prefix('-')
+            .or_else(|| value.strip_prefix('+'))
+            .unwrap_or(value),
+    )
 }
 
 /// Inspect bounded input. Never spawns, evaluates, resolves PATH, runs
