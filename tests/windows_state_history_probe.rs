@@ -6,10 +6,16 @@ mod agent_state;
 mod device_config;
 #[path = "../src/history.rs"]
 mod history;
-#[path = "../src/wire.rs"]
-mod wire;
 
 use agent_state::{Credential, Store};
+// Compile the exact production private helper, not a second wire type universe.
+#[path = "../src/wire_secret.rs"]
+mod wire_secret;
+mod wire {
+    pub(crate) use super::wire_secret::canonical_device_secret;
+    pub use ai_commander::wire::*;
+}
+
 use ai_commander::{local_policy, process};
 use history::History;
 use serde_json::{Value, json};
