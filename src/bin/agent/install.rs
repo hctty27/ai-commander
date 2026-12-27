@@ -760,6 +760,13 @@ mod tests {
         });
         let legacy: Launch = serde_json::from_value(original.clone())?;
         assert_eq!(serde_json::to_value(&legacy)?, original);
+        // Exact historic v1 struct field order and pretty JSON bytes; the
+        // omitted empty optional root field must not change the old format.
+        let v1_bytes = format!(
+            "{{\n  \"version\": 1,\n  \"relay\": \"http://127.0.0.1:9/\",\n  \"root\": \"primary\",\n  \"name\": \"synthetic\",\n  \"sha256\": \"{}\",\n  \"allow_write\": false,\n  \"allow_remote_https\": false,\n  \"commands\": [\n    \"echo exact\"\n  ]\n}}",
+            "a".repeat(64)
+        );
+        assert_eq!(serde_json::to_vec_pretty(&legacy)?, v1_bytes.as_bytes());
         assert!(legacy.additional_roots.is_empty());
         validate_launch_version(legacy.version, &legacy.additional_roots)?;
         let absolute = std::env::temp_dir().canonicalize()?;
