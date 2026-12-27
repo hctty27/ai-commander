@@ -1,0 +1,109 @@
+name: Independent native path probe compatibility
+on:
+  push:
+    branches: ['experiment/path-probe-compatibility']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      DO_NOT_TRACK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          test "$(git rev-parse HEAD^)" = "a17c458f6140d2eac5c5635421e659dd88249e6b"
+          test "$(git rev-parse 'HEAD^{tree}')" != "2525cbe786d7db5c5e743786502c1d123c1d4a63"
+          git checkout --detach "a17c458f6140d2eac5c5635421e659dd88249e6b"
+          test "$(git rev-parse 'HEAD^{tree}')" = "2525cbe786d7db5c5e743786502c1d123c1d4a63"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 test --locked --examples --no-run
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --example os_user_path_linux_probe
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Frozen original
+        working-directory: frozen-upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+      - name: Existing actual ordinary-account native path probe
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d /tmp/aic-os-user-baseline-XXXXXXXX)"
+          trap 'sudo rm -rf -- "$stage"' EXIT
+          chmod 0755 "$stage"
+          mkdir "$stage/original" "$stage/tests"
+          cp -a frozen-upstream/dist frozen-upstream/node_modules frozen-upstream/package.json "$stage/original/"
+          cp tests/os_user_path_linux_probe.py tests/upstream_os_user_file_baseline.mjs "$stage/tests/"
+          cp target/debug/examples/os_user_path_linux_probe "$stage/native-probe"
+          cp "$(command -v node)" "$stage/node"
+          chmod -R a+rX "$stage/original" "$stage/tests"
+          chmod 0755 "$stage/native-probe" "$stage/node"
+          cmp tests/os_user_path_linux_probe.py "$stage/tests/os_user_path_linux_probe.py"
+          cmp tests/upstream_os_user_file_baseline.mjs "$stage/tests/upstream_os_user_file_baseline.mjs"
+          cmp target/debug/examples/os_user_path_linux_probe "$stage/native-probe"
+          sudo unshare --net -- python3 -u "$stage/tests/os_user_path_linux_probe.py" "$stage/original" "$stage/native-probe" "$stage/node"
+  windows-path-probe:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact test-only product
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "a17c458f6140d2eac5c5635421e659dd88249e6b"
+          test "$(git rev-parse 'HEAD^{tree}')" != "2525cbe786d7db5c5e743786502c1d123c1d4a63"
+          git checkout --detach "a17c458f6140d2eac5c5635421e659dd88249e6b"
+          test "$(git rev-parse 'HEAD^{tree}')" = "2525cbe786d7db5c5e743786502c1d123c1d4a63"
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --example windows_os_user_resolver_probe
+      - name: Existing actual ordinary standard account native resolver proof
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_os_user_native_probe.ps1 -Candidate target/debug/examples/windows_os_user_resolver_probe.exe
+          if(-not $?){exit 1}
