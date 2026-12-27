@@ -9,6 +9,9 @@ $nonce=[Guid]::NewGuid().ToString('N')
 $base=Join-Path "$env:SystemDrive\" ("aic-online-$nonce")
 $userName="aic"+$nonce.Substring(0,12)
 $sid=$null; $standard=$null; $cred=$null; $failure=$null
+$parentProfile=[Environment]::GetFolderPath('UserProfile')
+if([string]::IsNullOrWhiteSpace($parentProfile) -or -not(Test-Path -LiteralPath $parentProfile -PathType Container)){throw 'actual runner parent profile unavailable'}
+$parentProfileEncoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($parentProfile))
 function Check([bool]$ok,[string]$label) { if(-not $ok){throw $label}; Write-Host "PASS $label" }
 try {
     New-Item -ItemType Directory -Path $base | Out-Null
@@ -36,6 +39,7 @@ try {
 $ErrorActionPreference='Stop'
 $base='__BASE__'
 $expectedSid='__SID__'
+$parentProfile=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PARENT_PROFILE__'))
 $installer=Join-Path $base 'installer.ps1'
 $report=Join-Path $base 'report.txt'
 function FileSha256([string]$file) {
@@ -92,14 +96,14 @@ try {
     Add-Content -LiteralPath $report -Value ('PROFILE env='+$env:USERPROFILE+' known='+[Environment]::GetFolderPath('UserProfile'))
     Add-Content -LiteralPath $report -Value ('LOCALAPPDATA env='+$env:LOCALAPPDATA+' known='+[Environment]::GetFolderPath('LocalApplicationData'))
     Add-Content -LiteralPath $report -Value ('PLATFORM os='+$env:OS+' arch='+$env:PROCESSOR_ARCHITECTURE+' x64='+[Environment]::Is64BitProcess+' adminSID='+@($id.Groups | Where-Object {$_.Value -eq 'S-1-5-32-544'}).Count)
-    # Start-Process with alternate credentials inherits the runner environment.
-    # Bind this synthetic process to the profile belonging to its actual token;
-    # never use the parent administrator's directory as the installation target.
+    # Alternate-credential process environment may be inherited or correctly
+    # initialized by the host. Bind to the actual standard token's known
+    # profile and compare to the independently recorded parent profile.
     $ownProfile=[Environment]::GetFolderPath('UserProfile')
     $accountName=$id.Name.Split('\')[-1]
     Check (-not [string]::IsNullOrWhiteSpace($ownProfile) -and
         (Split-Path -Path $ownProfile -Leaf) -ieq $accountName -and
-        $ownProfile -ine $env:USERPROFILE -and
+        $ownProfile -ine $parentProfile -and
         (Test-Path -LiteralPath $ownProfile -PathType Container)) 'actual standard-account personal profile'
     $ownLocal=Join-Path $ownProfile 'AppData\Local'
     $knownLocal=[Environment]::GetFolderPath('LocalApplicationData')
@@ -288,11 +292,13 @@ try {
 exit $exit
 '@
     $worker=Join-Path $base 'worker.ps1'
-    [IO.File]::WriteAllText($worker,$body.Replace('__BASE__',$base).Replace('__SID__',$sid),[Text.UTF8Encoding]::new($true))
+    [IO.File]::WriteAllText($worker,$body.Replace('__BASE__',$base).Replace('__SID__',$sid).Replace('__PARENT_PROFILE__',$parentProfileEncoded),[Text.UTF8Encoding]::new($true))
     $standard=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $worker)) -PassThru
+    $null=$standard.Handle
     if(-not $standard.WaitForExit(360000)){throw 'standard fixture deadline expired'}
+    $standard.WaitForExit()
     Get-Content -LiteralPath (Join-Path $base 'report.txt')
-    Check ($standard.ExitCode -eq 0) 'standard account online installer regression'
+    Check ($null -ne $standard.ExitCode -and $standard.ExitCode -eq 0) 'standard account online installer regression'
 } catch {$failure=$_.Exception.Message}
 finally {
     if($standard -and -not $standard.HasExited){Stop-Process -Id $standard.Id -Force;[void]$standard.WaitForExit(10000)}
