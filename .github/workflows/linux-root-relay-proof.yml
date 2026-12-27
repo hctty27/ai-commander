@@ -1,0 +1,41 @@
+name: Linux root typed relay contract proof
+on:
+  push:
+    branches: ['test/linux-root-relay-once']
+permissions:
+  contents: read
+jobs:
+  exact-root-binding:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Actual typed wire, storage migration and CAS units
+        run: |
+          cargo +1.91.1 test --locked --lib linux_root_
+          cargo +1.91.1 test --locked --lib full_pending_transaction_tests
+          cargo +1.91.1 test --locked --lib device_binding::tests
+          cargo +1.91.1 test --locked --lib wire::full_runtime::tests
+      - name: Build actual relay and ordinary agent
+        run: cargo +1.91.1 build --locked --bin server --bin auth_server --bin agent
+      - name: Actual signed owner HTTPS and TLS WSS root-labelled controls and unchanged ordinary runtime
+        run: python3 tests/oidc_login.py
+      - name: Exact formatter evidence
+        if: always()
+        run: cargo +1.91.1 fmt --check
