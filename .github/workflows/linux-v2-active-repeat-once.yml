@@ -1,0 +1,49 @@
+name: Isolated active Linux v2 installer repeat proof
+on:
+  push:
+    branches: ['test/linux-v2-active-repeat-once']
+permissions:
+  contents: read
+concurrency:
+  group: linux-v2-active-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-v2-active:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact native product, candidate, and fixture provenance
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = 65c96a31622eb8b85dca89afc35df2b995665a93
+          test "$(git rev-parse HEAD^^)" = 162aa7f47a63d2484faa95fa896cf46dae091d41
+          test "$(git rev-parse HEAD~2^{tree})" = 69fcee1095756b8bed7bd53bebc98f1ac535c092
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-current-v2.candidate.sh)" = 62b700eaaef7cdd8d858712d88cc02995120ff5b
+          test "$(git rev-parse HEAD:docs/online-install-linux-v2-candidate.md)" = ab1bdd6304acd272ec7c0e641546d361605b8ee4
+          test "$(git rev-parse HEAD:tests/online_install_linux_v2.py)" = 87ef31019ec4da264e36bec3167ed9f1f4832f7f
+          sh -n scripts/install-remote-linux-current-v2.candidate.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_v2.py").read_text())'
+          sha256sum scripts/install-remote-linux-current-v2.candidate.sh
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Compile actual native v2 artifact
+        run: cargo +1.91.1 build --locked --bin agent --color never
+      - name: Synthetic static package pins and actual nonroot TLS/WSS installer behavior
+        run: sudo python3 -u tests/online_install_linux_v2.py target/debug/agent
