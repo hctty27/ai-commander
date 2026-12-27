@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { FULL_ACCOUNT, readVerification, type Verified } from './pairing-contract'
 type OS = 'linux' | 'windows'
 const props = defineProps<{
@@ -12,6 +12,8 @@ const props = defineProps<{
 }>()
 const os=ref<OS>('linux'), code=ref(''), verified=ref<Verified|null>(null)
 const pending=ref(false), selectedClientId=ref<string|null>(null)
+const confirmation=ref<HTMLElement|null>(null)
+const codeInput=ref<HTMLInputElement|null>(null)
 let generation=0
 const full=computed(()=>verified.value?.requested_access===FULL_ACCOUNT?verified.value:null)
 const locked=computed(()=>full.value?.selected_client_id!==null&&full.value?.selected_client_id!==undefined)
@@ -32,6 +34,12 @@ async function verify() {
   } catch(error) {
     if(revision===generation){verified.value=null;selectedClientId.value=null;props.onError(error)}
   } finally {if(revision===generation)pending.value=false}
+  await nextTick()
+  if(revision!==generation)return
+  if(verified.value){
+    confirmation.value?.focus({preventScroll:true})
+    confirmation.value?.scrollIntoView({block:'nearest'})
+  }else codeInput.value?.focus()
 }
 function cancel(){generation++; verified.value=null;selectedClientId.value=null;pending.value=false}
 async function approve(){
@@ -46,32 +54,45 @@ async function approve(){
 </script>
 <template>
   <div class="step-block">
-    <h3 class="pair-step">{{ text('1. Install the client') }}</h3>
+    <h3 class="pair-step"><span>1</span>{{ text('Install the client') }}</h3>
     <p>{{ text('Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.') }}</p>
-    <div class="install-tabs" role="group" :aria-label="text('Operating system')">
-      <button type="button" id="install-linux" class="ghost" :aria-pressed="os==='linux'" @click="os='linux'">Linux x86_64</button>
-      <button type="button" id="install-windows" class="ghost" :aria-pressed="os==='windows'" @click="os='windows'">Windows x64</button>
+    <div class="terminal">
+      <div class="terminal-bar">
+        <div class="install-tabs" role="group" :aria-label="text('Operating system')">
+          <button type="button" id="install-linux" :aria-pressed="os==='linux'" @click="os='linux'">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m9 0h7"/></svg>
+            Linux x86_64
+          </button>
+          <button type="button" id="install-windows" :aria-pressed="os==='windows'" @click="os='windows'">
+            <svg width="15" height="15" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><path d="M0 0h8v8H0zm10 0h8v8h-8zM0 10h8v8H0zm10 0h8v8h-8z"/></svg>
+            Windows x64
+          </button>
+        </div>
+        <button type="button" id="copy-install" @click="copy(commands[os])">
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
+          {{ text('Copy command') }}
+        </button>
+      </div>
+      <div class="command-box">
+        <span aria-hidden="true">{{ os==='linux' ? '$' : 'PS>' }}</span>
+        <code id="install-command" tabindex="0" :aria-label="text('Installation command')">{{ commands[os] }}</code>
+      </div>
     </div>
-    <p id="install-hint" class="subtle">{{ hint }}</p>
-    <div class="command-box">
-      <code id="install-command" tabindex="0" :aria-label="text('Installation command')">{{ commands[os] }}</code>
-      <button type="button" id="copy-install" class="ghost install-copy" @click="copy(commands[os])">{{ text('Copy command') }}</button>
-    </div>
+    <p id="install-hint">{{ hint }}</p>
     <p class="subtle">{{ text('The command downloads and directly executes the installer over HTTPS. The installer verifies the package checksum before installation; the command does not separately verify the downloaded script.') }}</p>
     <p class="notice">{{ text('Confirm access for your current OS account on the device, then select the MCP client during pairing. Action approvals remain separate. Background startup requires local system authorization.') }}</p>
   </div>
   <div class="step-block verify-block">
-    <h3 class="pair-step">{{ text('2. Verify the device') }}</h3>
+    <h3 class="pair-step"><span>2</span>{{ text('Verify the device') }}</h3>
     <p>{{ text('Enter the code displayed on your computer and confirm the device.') }}</p>
     <form id="pair-form" @submit.prevent="verify">
-      <label for="pair-code">{{ text('Verification code') }}</label>
       <div class="inline">
-        <input id="pair-code" v-model="code" autocomplete="off" autocapitalize="characters" spellcheck="false" required :placeholder="text('Device code')">
+        <input id="pair-code" ref="codeInput" v-model="code" @input="verified && cancel()" :disabled="pending" :aria-label="text('Verification code')" autocomplete="off" autocapitalize="characters" spellcheck="false" required :placeholder="text('Device code')">
         <button class="primary" type="submit" :disabled="pending">{{ text('Verify') }}</button>
       </div>
     </form>
-    <div id="pair-confirm" class="confirm" :hidden="!verified">
-      <strong>{{ text('Check this device') }}</strong><p id="pair-name">{{ verified ? verified.device_name + ' · ' + verified.user_code : '' }}</p>
+    <div id="pair-confirm" ref="confirmation" class="confirm" :hidden="!verified" tabindex="-1" role="group" aria-labelledby="check-title pair-name">
+      <strong id="check-title">{{ text('Check this device') }}</strong><p id="pair-name">{{ verified ? verified.device_name + ' · ' + verified.user_code : '' }}</p>
       <div v-if="full" id="pair-full-scope" class="full-scope">
         <div class="scope-note">
           <strong>{{ text('Current OS account access') }}</strong>
@@ -100,7 +121,7 @@ async function approve(){
           </div>
         </fieldset>
       </div>
-      <div class="inline"><button type="button" id="pair-approve" class="primary" :disabled="!canApprove" @click="approve">{{ text('Authorize device') }}</button><button type="button" id="pair-cancel" class="ghost" @click="cancel">{{ text('Cancel') }}</button></div>
+      <div class="inline"><button type="button" id="pair-approve" class="primary" :disabled="!canApprove" @click="approve">{{ text('Authorize device') }}</button><button type="button" id="pair-cancel" class="ghost" @click="cancel(); codeInput?.focus()">{{ text('Cancel') }}</button></div>
     </div>
   </div>
 </template>

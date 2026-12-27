@@ -93,6 +93,7 @@ with sync_playwright() as p:
  page.locator('#pair-code').fill('abc-123');page.locator('#pair-form button').click()
  page.locator('#pair-confirm').wait_for(state='visible')
  assert page.locator('#pair-name').inner_text()=='Test computer · ABC-123'
+ expect(page.locator('#pair-confirm')).to_be_focused()
  page.locator('#language-trigger').click()
  page.locator('#lang-en').click();assert page.locator('#pair-name').inner_text()=='Test computer · ABC-123'
  page.locator('#pair-cancel').click();assert page.locator('#pair-confirm').is_hidden()
@@ -125,7 +126,11 @@ with sync_playwright() as p:
  page.locator('#local-auth').wait_for(state='visible')
  assert page.locator('html').get_attribute('lang')=='zh-CN'
  page.locator('#credential').fill('fixture-owner')
- page.locator('#signin-form button').click()
+ assert page.locator('#credential').get_attribute('type')=='password'
+ page.locator('#reveal').click()
+ assert page.locator('#credential').get_attribute('type')=='text'
+ page.locator('#signin-form button[type=submit]').click()
+ assert page.locator('#credential').get_attribute('type')=='password'
  page.locator('#app').wait_for(state='visible')
  assert page.locator('#credential').input_value()==''
  assert page.evaluate('Object.keys(localStorage)')==['ai-commander.dashboard.locale']

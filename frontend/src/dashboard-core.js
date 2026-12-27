@@ -5,7 +5,14 @@ import { mountConnector } from './connector.ts';
 const zh={
   "Language": "语言",
   "Sign out": "退出登录",
-  "Connect to use AI Commander Remote MCP": "连接你的设备，开启远程 MCP",
+  "Checking sign-in status…": "正在检查登录状态…",
+  "Try again": "重试",
+  "Show credential": "显示凭据",
+  "Enter your credential": "请输入凭据",
+  "Device": "设备",
+  "Status": "状态",
+  "Client version": "客户端版本",
+  "Actions": "操作",
   "Local development preview. Google and email OAuth are not enabled.": "本地开发预览，暂未启用 Google 或邮箱 OAuth。",
   "Local test owner credential": "本地测试凭据",
   "Continue": "继续",
@@ -14,15 +21,13 @@ const zh={
   "Sign in": "登录",
   "Sign in with test identity provider": "使用测试身份提供方登录",
   "Sign in with Google": "使用 Google 账号登录",
-  "Workspace": "工作空间",
   "Your devices": "我的设备",
   "Connect your computers and use them with AI assistants.": "连接电脑，让 AI 助手直接协助你工作。",
   "Refresh": "刷新",
+  "Refreshed": "已刷新",
   "Registered devices": "已注册设备",
-  "Manage the computers linked to your account.": "管理与你的账号关联的电脑。",
   "Pair a device": "配对设备",
-  "Start the device agent. Enter the code displayed on your computer.": "启动设备客户端，输入电脑上显示的验证码。",
-  "1. Install the client": "1. 安装客户端",
+  "Install the client": "安装客户端",
   "Run the command on the computer you want to connect, in an ordinary account without administrator or root privileges.": "在需要连接的电脑上，用普通账号运行命令，无需管理员或 root 权限。",
   "Operating system": "操作系统",
   "Paste into a Linux terminal.": "复制到 Linux 终端运行。",
@@ -32,7 +37,7 @@ const zh={
   "The command downloads and directly executes the installer over HTTPS. The installer verifies the package checksum before installation; the command does not separately verify the downloaded script.": "命令通过 HTTPS 下载并直接执行安装脚本。脚本会在安装前验证发布包的校验值；命令本身不独立验证下载的脚本。",
   "Copy the command from the field": "复制失败，请手动复制命令",
   "Confirm access for your current OS account on the device, then select the MCP client during pairing. Action approvals remain separate. Background startup requires local system authorization.": "在设备上确认当前系统账号的访问权限，配对时选择 MCP 客户端。操作审批仍独立进行。后台运行需在本机授权。",
-  "2. Verify the device": "2. 验证设备",
+  "Verify the device": "验证设备",
   "Enter the code displayed on your computer and confirm the device.": "输入电脑上显示的验证码并确认设备。",
   "Verification code": "验证码",
   "Device code": "设备验证码",
@@ -53,7 +58,7 @@ const zh={
   "Active callbacks": "有效回调地址",
   "Cancel": "取消",
   "Connect an AI assistant": "连接 AI 助手",
-  "Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.": "在 ChatGPT、Claude 或 Codex 中使用你的远程 MCP 地址。",
+  "Use your own Remote MCP endpoint with ChatGPT, Claude or Codex.": "在 ChatGPT、Claude 或 Codex 中添加下方地址。",
   "MCP server URL": "MCP 服务器地址",
   "Copy": "复制",
   "This preview uses a loopback address. Public deployment is not enabled.": "当前预览使用本地回环地址，未启用公网部署。",
@@ -194,16 +199,49 @@ function renderDevices(){const d=devices;$('device-count').textContent=t(d.lengt
 async function refresh(){if(!loggedIn())return;const d=await request('/devices');if(!loggedIn())return;devices=d;renderDevices()}
 function resetSession(){owner='';csrf='';devices=[];clearInterval(refreshTimer);$('app').hidden=true;$('signin').hidden=false;$('signout').hidden=true;deviceView.update([],locale);pairView.reset();}
 async function enterDashboard(){await refresh();$('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden)refresh().catch(e=>showError(e))},5000)}
-$('signin-form').onsubmit=async e=>{e.preventDefault();if(mode!=='local')return;owner=$('credential').value;$('credential').value='';try{await enterDashboard()}catch(err){resetSession();showError(err)}};
+function revealCredential(visible){
+ $('credential').type=visible?'text':'password';
+ $('reveal').setAttribute('aria-pressed',String(visible));
+}
+$('reveal').onclick=()=>revealCredential($('credential').type==='password');
+$('signin-form').onsubmit=async e=>{
+ e.preventDefault();
+ if(mode!=='local')return;
+ const submit=e.currentTarget.querySelector('[type="submit"]');
+ submit.disabled=true;
+ owner=$('credential').value;
+ $('credential').value='';
+ revealCredential(false);
+ try{await enterDashboard()}
+ catch(err){resetSession();showError(err)}
+ finally{submit.disabled=false}
+};
 $('signout').onclick=async()=>{try{if(mode==='oidc'){const response=await fetch('/signin/logout',{method:'POST',credentials:'same-origin',cache:'no-store',body:new URLSearchParams({csrf,consent_id:''})});if(!response.ok)throw new UiError('Sign-out failed')}resetSession();message('Signed out')}catch(e){showError(e)}};
 async function initAuth(){
+ $('session-loading').hidden=false;
+ $('retry').hidden=true;
  try{
-    const response=await fetch('/admin/session',{cache:'no-store',credentials:'same-origin'});if(!response.ok)throw new UiError('Could not check sign-in status');
-    const session=await response.json();mode=session.mode;
-    $('local-auth').hidden=mode!=='local';$('oidc-auth').hidden=mode!=='oidc';
-    if(mode==='oidc'){const notice=$('oidc-auth').querySelector('.notice');notice.dataset.i18n=session.mock?'Sign in with the verified owner account. This is a local development preview.':'Sign in with the verified owner account.';notice.textContent=t(notice.dataset.i18n);$('oidc-link').dataset.i18n=session.mock?'Sign in with test identity provider':'Sign in with Google';$('oidc-link').textContent=t($('oidc-link').dataset.i18n);if(session.authenticated){csrf=session.csrf;await enterDashboard()}}
- }catch(e){resetSession();showError(e)}
+   const response=await fetch('/admin/session',{cache:'no-store',credentials:'same-origin'});
+   if(!response.ok)throw new UiError('Could not check sign-in status');
+   const session=await response.json();
+   mode=session.mode;
+   if(mode==='oidc'){
+     const notice=$('oidc-auth').querySelector('.notice');
+     notice.dataset.i18n=session.mock?'Sign in with the verified owner account. This is a local development preview.':'Sign in with the verified owner account.';
+     notice.textContent=t(notice.dataset.i18n);
+     const link=$('oidc-link');
+     link.classList.toggle('google',!session.mock);
+     const label=link.querySelector('span');
+     label.dataset.i18n=session.mock?'Sign in with test identity provider':'Sign in with Google';
+     label.textContent=t(label.dataset.i18n);
+     if(session.authenticated){csrf=session.csrf;await enterDashboard()}
+   }else if(mode!=='local')throw new UiError('Unexpected response');
+   $('local-auth').hidden=mode!=='local';
+   $('oidc-auth').hidden=mode!=='oidc';
+ }catch(e){resetSession();showError(e);$('retry').hidden=false}
+ finally{$('session-loading').hidden=true}
 }
+$('retry').onclick=initAuth;
 const pairView=mountPairPanel(locale,t,installCommands,
  code=>request('/device/verify','POST',{user_code:code}),
  async (code,selectedClientId)=>{const full=selectedClientId!==undefined;const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};const result=await request('/device/approve','POST',body);if(full&&(result.approved!==true||result.requested_access!=='full_current_account_v1'))throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh()},
@@ -211,4 +249,10 @@ const pairView=mountPairPanel(locale,t,installCommands,
  showError);
 const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);message('Copied')}catch{message('Copy the URL from the field',true)}});
 const languageControl=mountLanguage(locale,setLocale);applyLocale();initAuth();
-$('reload').onclick=()=>refresh().catch(e=>showError(e));
+$('reload').onclick=async()=>{
+ const button=$('reload');
+ button.disabled=true;
+ try{await refresh();message('Refreshed')}
+ catch(e){showError(e)}
+ finally{button.disabled=false}
+};

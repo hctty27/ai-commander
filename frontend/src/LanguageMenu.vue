@@ -10,7 +10,7 @@ function choose(value: string) {
 
 <template>
   <DropdownMenuRoot :modal="false">
-    <DropdownMenuTrigger id="language-trigger" class="locale-trigger inline-flex items-center" :aria-label="props.locale === 'zh-CN' ? '语言' : 'Language'">
+    <DropdownMenuTrigger id="language-trigger" class="locale-trigger quiet inline-flex items-center" :aria-label="props.locale === 'zh-CN' ? '语言' : 'Language'">
       <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 4 6 4 9s-1 6-4 9c-3-3-4-6-4-9s1-6 4-9Z"/></svg>
       <span>{{ props.locale === 'zh-CN' ? '中文' : 'EN' }}</span>
       <svg class="locale-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
