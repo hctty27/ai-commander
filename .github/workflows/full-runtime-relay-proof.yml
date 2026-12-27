@@ -1,0 +1,63 @@
+name: Typed full runtime negotiation remains pending native kernel
+on:
+  push:
+    branches: [test/full-runtime-relay-proof-once]
+permissions:
+  contents: read
+concurrency:
+  group: full-runtime-relay-proof
+  cancel-in-progress: true
+jobs:
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact source and test-only overlay
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/full-runtime-relay-proof-once
+          test "$(git rev-parse HEAD^)" = f62b664525b46bfbdf69c15a6ccfbcff5221bb84
+          test "$(git rev-parse HEAD~1^{tree})" = e1a803443c98ae25ca42f95e406da231e673b9d3
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/full-runtime-relay-proof.yml
+          test "$(git rev-parse HEAD~2)" = c9b6d7aba2eb384fc3868206e3987544b2da1d01
+          test "$(git rev-parse HEAD~3)" = 9aff0af12d3db7a986377e63b06ef808cf860e89
+          test "$(git rev-parse HEAD:src/relay.rs)" = 6113dc764dac9b5fc830d44aa2002fda41290397
+          test "$(git rev-parse HEAD:tests/oidc_login.py)" = 87a7206a4233b7450feb8c03375f069e12a2af5d
+          test "$(git rev-parse HEAD:tests/oauth_durable_binding_proof.py)" = b47fe183743b3256af26ed036ff9c97e5cf10c14
+          test "$(git rev-parse HEAD:src/wire.rs)" = 5c8dc0722aabec535b57951aeedd8337b5b78f7d
+          test "$(git rev-parse HEAD:src/wire_full_runtime.rs)" = 39baeaf39665db50854966be56817e5d6244adff
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-
+      - run: cargo +1.91.1 test --locked --lib wire::full_runtime::tests
+      - run: cargo +1.91.1 test --locked --lib stale_wire_pending_tests
+      - run: cargo +1.91.1 build --locked --bin server --bin auth_server --bin agent
+      - name: Actual nonroot signed TLS runtime scaffold and installed dormant native regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- python3 -u "$2"' bash "$(id -un)" "$PWD/tests/oidc_login.py"
+      - name: Actual unbound legacy and bound false-marker downgrade refusal across restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c 'set -euo pipefail; ip link set lo up; runuser -u "$1" -- python3 -u "$2"' bash "$(id -un)" "$PWD/tests/oauth_durable_binding_proof.py"
+      - name: Check Rust formatting separately
+        if: always()
+        run: cargo +1.91.1 fmt --check
