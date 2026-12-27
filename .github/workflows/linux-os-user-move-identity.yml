@@ -1,0 +1,91 @@
+name: Linux held move identity postcondition (no dispatch)
+on:
+  push:
+    branches: [test/linux-os-user-move-identity-once]
+permissions:
+  contents: read
+concurrency:
+  group: linux-os-user-move-identity
+  cancel-in-progress: true
+jobs:
+  original-first:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      DO_NOT_TRACK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact unchanged source and two fixture blobs
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD~1)" = 3cb12341deb4f26662850c0371adecd030fe5ad5
+          test "$(git rev-parse HEAD~1^{tree})" = 4fdf445d3963876c7f967b7a4f9d7dc3ec617323
+          test "$(git rev-parse HEAD:tests/os_user_path_linux_probe.py)" = 2a2d51931698c3624cd595fb3f96922c0529b2d6
+          test "$(git rev-parse HEAD:src/os_user_path_unix.rs)" = fdb740f943b3bb517099d40471e8c8445406f6e0
+          test "$(git rev-parse HEAD:examples/os_user_path_linux_probe.rs)" = e8dbe7322697a41b2921ba77135db00538ca2839
+          test "$(git rev-parse HEAD:tests/upstream_os_user_file_baseline.mjs)" = c599eaccda9db38a88b8f8da0df3873f0a8eb3bf
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/os_user_path_linux_probe.py").read_text())'
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Compile only frozen original
+        working-directory: frozen-upstream
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/tsc
+      - run: node --check tests/upstream_os_user_file_baseline.mjs
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --example os_user_path_linux_probe
+      - name: Actual nonroot original and test-only Rust ordinary file primitives
+        shell: bash
+        run: |
+          set -euxo pipefail
+          stage="$(mktemp -d /tmp/aic-os-user-baseline-XXXXXXXX)"
+          trap 'sudo rm -rf -- "$stage"' EXIT
+          # Only exact compiled original JS, node dependencies and known
+          # fixtures are copied. Never change runner-home or source permissions.
+          chmod 0755 "$stage"
+          mkdir "$stage/original" "$stage/tests"
+          cp -a frozen-upstream/dist frozen-upstream/node_modules frozen-upstream/package.json "$stage/original/"
+          cp tests/os_user_path_linux_probe.py tests/upstream_os_user_file_baseline.mjs "$stage/tests/"
+          cp target/debug/examples/os_user_path_linux_probe "$stage/native-probe"
+          cp "$(command -v node)" "$stage/node"
+          chmod -R a+rX "$stage/original" "$stage/tests"
+          chmod 0755 "$stage/native-probe" "$stage/node"
+          cmp tests/os_user_path_linux_probe.py "$stage/tests/os_user_path_linux_probe.py"
+          cmp tests/upstream_os_user_file_baseline.mjs "$stage/tests/upstream_os_user_file_baseline.mjs"
+          cmp frozen-upstream/dist/tools/filesystem.js "$stage/original/dist/tools/filesystem.js"
+          cmp target/debug/examples/os_user_path_linux_probe "$stage/native-probe"
+          cmp "$(command -v node)" "$stage/node"
+          sudo -u nobody test -r "$stage/original/dist/tools/filesystem.js"
+          sudo -u nobody test -r "$stage/tests/upstream_os_user_file_baseline.mjs"
+          sudo -u nobody test -x "$stage/node"
+          sudo -u nobody "$stage/node" --version
+          # The fixture needs no egress or live services. Run both actual
+          # implementations inside an isolated network namespace.
+          sudo unshare --net -- true
+          sudo unshare --net -- python3 -u "$stage/tests/os_user_path_linux_probe.py" "$stage/original" "$stage/native-probe" "$stage/node"
