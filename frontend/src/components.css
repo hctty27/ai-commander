@@ -1,6 +1,9 @@
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities) source(none);
 @source "./LanguageMenu.vue";
+@source "./DeviceList.vue";
+@source "./PairPanel.vue";
+@source "./ConnectorPanel.vue";
 .locale-trigger {
   display:inline-flex;align-items:center;justify-content:center;gap:6px;
   background:var(--paper);color:var(--ink);border:1px solid var(--surface-edge);
@@ -22,3 +25,21 @@
  .locale-trigger,.actions #signout{padding-inline:9px;font-size:12px}
  .locale-chevron{display:none}
 }
+.rows .row {
+  border:1px solid var(--rule);
+  background:var(--glass);
+  border-radius:17px;
+  margin-top:10px;
+  padding:14px 15px;
+}
+.rows .row:first-child{margin-top:0}
+.row .inline button {font-size:13px}
+.row .danger {border-color:transparent;background:transparent}
+.row .danger:hover {border-color:var(--danger-edge);background:var(--danger-bg)}
+@media(max-width:800px){
+ .rows .row{padding:13px 12px;gap:8px 12px}
+ .row .inline{padding-top:8px;border-top:1px solid var(--rule);justify-content:flex-end}
+}
+
+#connector-panel .inline input{flex:1;min-width:0}
+@media(max-width:480px){#connector-panel .inline{flex-wrap:nowrap}#connector-panel #copy-endpoint{flex:none}}

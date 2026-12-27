@@ -1,4 +1,7 @@
 import { mountLanguage } from './language.ts';
+import { mountDevices } from './devices.ts';
+import { mountPairPanel } from './pairing.ts';
+import { mountConnector } from './connector.ts';
 const zh={
   "Language": "语言",
   "Sign out": "退出登录",
@@ -83,16 +86,6 @@ const zh={
   "Copy this URL when adding a remote MCP connector.": "添加远程 MCP 连接器时，复制此地址。"
 };
 const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
-let installOS='linux';
-function selectInstallOS(os){
- installOS=os;
- $('install-linux').setAttribute('aria-pressed',String(os==='linux'));
- $('install-windows').setAttribute('aria-pressed',String(os==='windows'));
- const hint=$('install-hint');
- hint.dataset.i18n=os==='linux'?'Paste into a Linux terminal.':'Paste into ordinary 64-bit Windows PowerShell.';
- hint.textContent=t(hint.dataset.i18n);
- $('install-command').textContent=installCommands[os];
-}
 const LOCALE_KEY='ai-commander.dashboard.locale';
 function initialLocale(){
  try{const saved=localStorage.getItem(LOCALE_KEY);if(saved==='zh-CN'||saved==='en')return saved}catch{}
@@ -105,7 +98,7 @@ function applyLocale(){
  for(const n of document.querySelectorAll('[data-i18n]'))n.textContent=t(n.dataset.i18n);
  for(const n of document.querySelectorAll('[data-placeholder]'))n.placeholder=t(n.dataset.placeholder);
  for(const n of document.querySelectorAll('[data-aria]'))n.setAttribute('aria-label',t(n.dataset.aria));
- languageControl.setLocale(locale);
+ languageControl.setLocale(locale);pairView.setLocale(locale);connectorView.setLocale(locale);
  if(loggedIn())renderDevices();
  if(lastMessage)$('message').textContent=t(lastMessage.key,lastMessage.values);
 }
@@ -113,8 +106,7 @@ function setLocale(next){locale=next;try{localStorage.setItem(LOCALE_KEY,next)}c
 class UiError extends Error{constructor(key,values={}){super(key);this.key=key;this.values=values}}
 function showError(error){message(error instanceof UiError?error.key:'Request failed. Please try again.',true,error instanceof UiError?error.values:{})}
 
-const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',verified=null,noticeTimer=null,refreshTimer=null;
-const el=(tag,text,klass)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(klass)n.className=klass;return n};
+const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noticeTimer=null,refreshTimer=null;
 function message(key,error=false,values={}){const n=$('message');lastMessage={key,values};n.textContent=t(key,values);n.classList.toggle('error',error);clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{n.textContent='';lastMessage=null},3500)}
 function loggedIn(){return mode==='oidc'?Boolean(csrf):mode==='local'&&Boolean(owner)}
 async function request(path,method='GET',body){
@@ -126,7 +118,6 @@ async function request(path,method='GET',body){
  if(!res.ok){if(res.status===401&&mode==='oidc')resetSession();throw new UiError('Request failed: {status}',{status:res.status})}
  return data
 }
-function button(label,klass,action){let b=el('button',t(label),klass);b.onclick=async()=>{b.disabled=true;try{await action()}catch(e){showError(e)}finally{b.disabled=false}};return b}
 // Checked against the published GitHub release; updated only after a new
 // release is actually published. No external queries or automatic upgrades.
 const publishedReleases=Object.freeze({Preview:'v0.1.0-preview.1',Stable:'v0.1.0'});
@@ -154,33 +145,43 @@ function compareReleaseTags(a,b){
 Object.assign(globalThis,{parseReleaseTag,compareReleaseTags});
 function deviceRelease(d){
  const tag=d.status==='online'?parseReleaseTag(d.release_version):null;
- const box=el('div',undefined,'row-version');
- if(!tag){box.append(el('span',t('Version not reported'),'version-label'));return box}
- box.append(el('span',t('Device-reported {version} · {channel}',{version:d.release_version,channel:t(tag.channel)}),'version-label'));
- // Never recommend an upgrade across stable/preview channels or guess
- // the release order of other pre-release channels.
+ if(!tag)return {label:t('Version not reported')};
+ const info={label:t('Device-reported {version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
+ // Release notices remain advisory and compare only the same channel.
  const publishedRelease=publishedReleases[tag.channel];
  const published=parseReleaseTag(publishedRelease);
  if(tag.channel==='Stable'&&!published){
-  box.append(el('span',t('No stable release listed'),'version-status'));
+  info.status=t('No stable release listed');
  }else if(published?.channel===tag.channel){
   const order=compareReleaseTags(tag,published),preview=tag.channel==='Preview';
   if(order<0){
-   const link=el('a',t(preview?'Preview update available: {version}':'Stable update available: {version}',{version:publishedRelease}),'version-update');
-   link.href='https://github.com/hctty27/ai-commander/releases/tag/'+publishedRelease;
-   box.append(link,el('span',t('Manual upgrade only'),'version-status'));
+   info.link=t(preview?'Preview update available: {version}':'Stable update available: {version}',{version:publishedRelease});
+   info.href='https://github.com/hctty27/ai-commander/releases/tag/'+publishedRelease;
+   info.status=t('Manual upgrade only');
   }else{
-   const label=preview?(order===0?'Matches published preview':'Newer than the published preview'):(order===0?'Matches published stable version':'Newer than the published stable version');
-   box.append(el('span',t(label),'version-status'));
+   info.status=t(preview?(order===0?'Matches published preview':'Newer than the published preview'):(order===0?'Matches published stable version':'Newer than the published stable version'));
   }
  }
- return box;
+ return info;
 }
-function rowDevice(d){const row=el('div',undefined,'row'),info=el('div',undefined,'row-info');info.append(el('div',d.device_name,'row-name'),el('div',d.id,'row-id'),deviceRelease(d));const badge=el('span',t(d.status==='online'?'Online':'Offline'),`badge ${d.status==='online'?'online':''}`);const actions=el('div',undefined,'inline');if(d.status==='online'){actions.append(button('Disconnect','ghost',async()=>{if(!confirm(t('Stop remote access to {name}?',{name:d.device_name})))return;const result=await request('/device/disconnect','POST',{device_id:d.id});if(result.isError)throw new UiError('Device rejected disconnect');message('Disconnect requested');await refresh()}))}actions.append(button('Revoke','danger',async()=>{if(!confirm(t('Revoke access for {name}? A new pairing will be required.',{name:d.device_name})))return;await request('/device/revoke','POST',{device_id:d.id});message('Device revoked');await refresh()}));row.append(info,badge,actions);return row}
-function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});$('device-rows').replaceChildren(...(d.length?d.map(rowDevice):[el('p',t('No devices yet. Pair a device to get started.'),'empty')]))}
+async function deviceAction(kind,d){
+ try{
+  if(kind==='disconnect'){
+   if(!confirm(t('Stop remote access to {name}?',{name:d.device_name})))return;
+   const result=await request('/device/disconnect','POST',{device_id:d.id});
+   if(result.isError)throw new UiError('Device rejected disconnect');
+   message('Disconnect requested');await refresh();
+  }else if(kind==='revoke'){
+   if(!confirm(t('Revoke access for {name}? A new pairing will be required.',{name:d.device_name})))return;
+   await request('/device/revoke','POST',{device_id:d.id});message('Device revoked');await refresh();
+  }
+ }catch(e){showError(e)}
+}
+const deviceView=mountDevices(t,deviceRelease,deviceAction);
+function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale)}
 async function refresh(){if(!loggedIn())return;const d=await request('/devices');if(!loggedIn())return;devices=d;renderDevices()}
-function resetSession(){owner='';csrf='';verified=null;devices=[];clearInterval(refreshTimer);$('app').hidden=true;$('signin').hidden=false;$('signout').hidden=true;$('device-rows').replaceChildren();$('pair-confirm').hidden=true;$('pair-code').value='';}
-async function enterDashboard(){await refresh();$('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;$('endpoint').value=location.origin+'/mcp';const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);$('endpoint-notice').dataset.i18n=local?'This preview uses a loopback address. Public deployment is not enabled.':'Copy this URL when adding a remote MCP connector.';$('endpoint-notice').textContent=t($('endpoint-notice').dataset.i18n);clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden)refresh().catch(e=>showError(e))},5000)}
+function resetSession(){owner='';csrf='';devices=[];clearInterval(refreshTimer);$('app').hidden=true;$('signin').hidden=false;$('signout').hidden=true;deviceView.update([],locale);pairView.reset();}
+async function enterDashboard(){await refresh();$('signin').hidden=true;$('app').hidden=false;$('signout').hidden=false;const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);connectorView.show(location.origin+'/mcp',local);clearInterval(refreshTimer);refreshTimer=setInterval(()=>{if(!document.hidden)refresh().catch(e=>showError(e))},5000)}
 $('signin-form').onsubmit=async e=>{e.preventDefault();if(mode!=='local')return;owner=$('credential').value;$('credential').value='';try{await enterDashboard()}catch(err){resetSession();showError(err)}};
 $('signout').onclick=async()=>{try{if(mode==='oidc'){const response=await fetch('/signin/logout',{method:'POST',credentials:'same-origin',cache:'no-store',body:new URLSearchParams({csrf,consent_id:''})});if(!response.ok)throw new UiError('Sign-out failed')}resetSession();message('Signed out')}catch(e){showError(e)}};
 async function initAuth(){
@@ -191,11 +192,11 @@ async function initAuth(){
     if(mode==='oidc'){const notice=$('oidc-auth').querySelector('.notice');notice.dataset.i18n=session.mock?'Sign in with the verified owner account. This is a local development preview.':'Sign in with the verified owner account.';notice.textContent=t(notice.dataset.i18n);$('oidc-link').dataset.i18n=session.mock?'Sign in with test identity provider':'Sign in with Google';$('oidc-link').textContent=t($('oidc-link').dataset.i18n);if(session.authenticated){csrf=session.csrf;await enterDashboard()}}
  }catch(e){resetSession();showError(e)}
 }
-$('install-linux').onclick=()=>selectInstallOS('linux');
-$('install-windows').onclick=()=>selectInstallOS('windows');
-$('copy-install').onclick=async()=>{try{await navigator.clipboard.writeText(installCommands[installOS]);message('Copied')}catch{message('Copy the command from the field',true)}};
-selectInstallOS('linux');
+const pairView=mountPairPanel(locale,t,installCommands,
+ code=>request('/device/verify','POST',{user_code:code}),
+ async code=>{await request('/device/approve','POST',{user_code:code});message('Authorized. Waiting for the device to connect.');await refresh()},
+ async command=>{try{await navigator.clipboard.writeText(command);message('Copied')}catch{message('Copy the command from the field',true)}},
+ showError);
+const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);message('Copied')}catch{message('Copy the URL from the field',true)}});
 const languageControl=mountLanguage(locale,setLocale);applyLocale();initAuth();
-$('reload').onclick=()=>refresh().catch(e=>showError(e));$('copy-endpoint').onclick=()=>navigator.clipboard.writeText($('endpoint').value).then(()=>message('Copied'),()=>message('Copy the URL from the field',true));
-$('pair-form').onsubmit=async e=>{e.preventDefault();try{const code=$('pair-code').value.trim().toUpperCase();verified=await request('/device/verify','POST',{user_code:code});$('pair-name').textContent=`${verified.device_name} · ${verified.user_code}`;$('pair-confirm').hidden=false}catch(err){verified=null;$('pair-confirm').hidden=true;showError(err)}};
-$('pair-cancel').onclick=()=>{verified=null;$('pair-confirm').hidden=true};$('pair-approve').onclick=async()=>{if(!verified)return;const code=verified.user_code;verified=null;$('pair-confirm').hidden=true;try{await request('/device/approve','POST',{user_code:code});$('pair-code').value='';message('Authorized. Waiting for the device to connect.');await refresh()}catch(e){showError(e)}};
+$('reload').onclick=()=>refresh().catch(e=>showError(e));

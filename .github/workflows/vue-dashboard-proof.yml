@@ -14,12 +14,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [chromium]
+        engine: [chromium, webkit]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
@@ -38,6 +39,9 @@ jobs:
       - run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
       - run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
       - run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
+      - if: matrix.engine == 'chromium'
+        shell: bash
+        run: python3 -u tests/dashboard_mobile_transfer.py | tee dashboard-mobile-transfer.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -46,4 +50,5 @@ jobs:
             aic-dashboard-*.png
             dashboard-mobile-screenshots/*.png
             apple-dashboard-preview/*.png
+            dashboard-mobile-transfer.json
           if-no-files-found: warn
