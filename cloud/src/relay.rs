@@ -1913,13 +1913,27 @@ mod localized_install_tests {
             });
             for path in ["/install/unknown/linux.sh", "/install/zh/linux.sh/extra"] {
                 assert_eq!(
-                    client.get(format!("{origin}{path}")).send().await.unwrap().status(),
+                    client
+                        .get(format!("{origin}{path}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
                     StatusCode::UNAUTHORIZED
                 );
             }
             assert_eq!(
-                client.get(format!("{origin}/install/zh/linux.sh")).send().await.unwrap().status(),
-                if release.is_some() { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+                client
+                    .get(format!("{origin}/install/zh/linux.sh"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                if release.is_some() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
             );
             server.abort();
         }
@@ -4485,7 +4499,6 @@ fn legacy_remote_tool_schema() -> Vec<Tool> {
     ]
 }
 
-
 #[cfg(test)]
 #[test]
 fn shared_catalog_preserves_exact_remote_schema() {
@@ -5316,22 +5329,28 @@ mod installer_routes_tests {
                 response.json::<Value>().await.unwrap(),
                 json!({"version":"v0.2.3","installer_sha256":pin})
             );
-            let installer = client
-                .get(format!("{origin}{path}"))
-                .send()
-                .await
-                .unwrap();
+            let installer = client.get(format!("{origin}{path}")).send().await.unwrap();
             assert_eq!(installer.status(), StatusCode::OK);
             assert_eq!(
                 format!("{:x}", Sha256::digest(installer.bytes().await.unwrap())),
                 pin
             );
             assert_eq!(
-                client.head(format!("{origin}{channel}")).send().await.unwrap().status(),
+                client
+                    .head(format!("{origin}{channel}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
                 StatusCode::METHOD_NOT_ALLOWED
             );
             assert_eq!(
-                client.post(format!("{origin}{channel}")).send().await.unwrap().status(),
+                client
+                    .post(format!("{origin}{channel}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
                 StatusCode::METHOD_NOT_ALLOWED
             );
         }

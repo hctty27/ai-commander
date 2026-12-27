@@ -45,21 +45,46 @@ def authorize(page,req,issuer,resource,client):
         u=urllib.parse.urlparse(route.request.url)
         assert u.scheme+'://'+u.netloc+u.path==redirect
         route.continue_()
+    decision_url=issuer+'/authorize/browser-decision'
+    actual_posts=[]; responses=[]
+    def form_post(route):
+        q=route.request
+        headers=q.all_headers()
+        form=urllib.parse.parse_qs(q.post_data or '',keep_blank_values=True)
+        assert q.url==decision_url and q.method=='POST','actual consent form method/path'
+        assert headers.get('origin')==issuer,'actual consent form same origin'
+        assert headers.get('content-type','').startswith('application/x-www-form-urlencoded'),'actual consent encoding'
+        assert set(form)=={'consent_id','csrf','decision'} and all(len(v)==1 and bool(v[0]) for v in form.values()) and form['decision']==['allow'],'actual consent form exact fields'
+        actual_posts.append(True)
+        route.continue_()
+    def observe_response(response):
+        if response.url==decision_url and response.request.method=='POST':
+            # Some WebKit navigation redirects do not emit this intermediate event.
+            responses.append((response.status,response.headers.get('location','')))
     page.route(pattern,callback)
+    page.route(decision_url,form_post)
+    page.on('response',observe_response)
     try:
         page.goto(issuer+'/authorize?'+urllib.parse.urlencode(params))
         allow=page.locator('form[action="/authorize/browser-decision"] button[value="allow"]')
         expect(allow).to_be_visible()
-        with page.expect_response(lambda r:r.url==issuer+'/authorize/browser-decision' and r.request.method=='POST') as decision:
-            (allow.tap() if page.viewport_size['width']<400 else allow.click())
-        assert decision.value.status in (302,303),'actual consent approval did not redirect'
-        location=decision.value.headers.get('location','')
-        u=urllib.parse.urlparse(location)
-        assert u.scheme+'://'+u.netloc+u.path==redirect,'actual consent redirected to unexpected callback'
-        assert urllib.parse.parse_qs(u.query).get('state')==[state],'actual consent callback state mismatch'
-        expect(page.locator('#synthetic-callback')).to_be_visible(timeout=15000)
+        (allow.tap() if page.viewport_size['width']<400 else allow.click())
+        try:expect(page.locator('#synthetic-callback')).to_be_visible(timeout=15000)
+        except AssertionError:
+            # No tokens, states, cookies, query values or raw body in diagnostics.
+            print('CALLBACK DIAGNOSTIC',len(actual_posts),[status for status,_ in responses],urllib.parse.urlparse(page.url).path,flush=True)
+            raise
+        assert actual_posts==[True],'actual explicit consent HTTP POST must occur exactly once'
+        for status,location in responses:
+            assert status in (302,303),'actual consent approval did not redirect'
+            u=urllib.parse.urlparse(location)
+            assert u.scheme+'://'+u.netloc+u.path==redirect,'actual consent redirected to unexpected callback'
+            assert urllib.parse.parse_qs(u.query).get('state')==[state],'actual consent callback state mismatch'
         assert received.get('code'),'synthetic OAuth code missing'
-    finally:page.unroute(pattern,callback)
+    finally:
+        page.remove_listener('response',observe_response)
+        page.unroute(decision_url,form_post)
+        page.unroute(pattern,callback)
     status,body,_=req('/token',form={'grant_type':'authorization_code','client_id':ident,'redirect_uri':redirect,'resource':resource,'code':received['code'],'code_verifier':verifier})
     received.clear()
     assert status==200 and isinstance(body.get('access_token'),str) and isinstance(body.get('refresh_token'),str),'synthetic OAuth exchange failed'

@@ -144,7 +144,8 @@ def execute(req,issuer,resource,ca_cert,maildir,check):
     """Independent of WSS/native matrix, after actual account service is ready."""
     assert pathlib.Path(ca_cert).exists() and pathlib.Path(maildir).stat().st_mode&0o777==0o700
     with sync_playwright() as p:
-        for engine in ('chromium','webkit'):
+        engines=[os.environ['AIC_TENANT_BROWSER_ENGINE']] if os.environ.get('AIC_TENANT_BROWSER_ENGINE') in ('chromium','webkit') else ['chromium','webkit']
+        for engine in engines:
             browser=getattr(p,engine).launch()
             locale_a='zh-CN' if engine=='chromium' else 'en'
             locale_b='en' if engine=='chromium' else 'zh-CN'
