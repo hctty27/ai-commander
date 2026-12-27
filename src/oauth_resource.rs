@@ -32,7 +32,7 @@ pub struct OAuthResource {
 }
 
 enum Decision {
-    Allow,
+    Allow(Option<String>),
     Invalid,
     Scope,
     Unavailable,
@@ -41,6 +41,7 @@ enum Decision {
 #[derive(Deserialize)]
 struct Introspection {
     active: bool,
+    client_id: Option<String>,
     iss: Option<String>,
     sub: Option<String>,
     aud: Option<Value>,
@@ -264,7 +265,10 @@ impl OAuthResource {
         self.challenge(StatusCode::UNAUTHORIZED, Some("invalid_token"))
     }
 
-    pub async fn authorize(&self, token: Option<&str>) -> std::result::Result<(), Response> {
+    pub async fn authorize(
+        &self,
+        token: Option<&str>,
+    ) -> std::result::Result<Option<String>, Response> {
         let Some(token) = token else {
             return Err(self.challenge(StatusCode::UNAUTHORIZED, None));
         };
@@ -277,7 +281,7 @@ impl OAuthResource {
             return Err(self.invalid());
         }
         match self.inspect(token).await {
-            Decision::Allow => Ok(()),
+            Decision::Allow(client_id) => Ok(client_id),
             Decision::Invalid => Err(self.invalid()),
             Decision::Scope => {
                 Err(self.challenge(StatusCode::FORBIDDEN, Some("insufficient_scope")))
@@ -350,6 +354,9 @@ impl OAuthResource {
         {
             return Decision::Scope;
         }
-        Decision::Allow
+        Decision::Allow(
+            data.client_id
+                .filter(|id| crate::device_binding::valid_client_id(id)),
+        )
     }
 }

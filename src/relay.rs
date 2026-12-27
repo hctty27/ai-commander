@@ -94,6 +94,18 @@ struct Device {
     token_hash: [u8; 32],
     revoked: bool,
     conn: Option<Connection>,
+    binding: Option<crate::device_binding::DeviceBinding>,
+}
+impl Device {
+    fn allows(&self, client_id: Option<&str>) -> bool {
+        self.binding.as_ref().is_none_or(|b| b.allows(client_id))
+    }
+    fn binding_stamp(&self) -> Option<crate::device_binding::BindingStamp> {
+        self.binding.as_ref().map(|b| b.stamp())
+    }
+    fn call_binding_matches(&self, c: &RecordedCall) -> bool {
+        self.binding_stamp() == c.binding_stamp
+    }
 }
 #[derive(Clone)]
 struct Connection {
@@ -235,6 +247,7 @@ impl Relay {
                         token_hash: d.hash,
                         revoked: d.revoked,
                         conn: None,
+                        binding: d.binding,
                     },
                 );
             }
@@ -364,15 +377,18 @@ impl Relay {
             .with_state(self)
             .merge(mcp)
     }
-    fn select_device(&self, arg: Option<&Value>) -> Option<Uuid> {
-        if let Some(v) = arg {
-            return v.as_str().and_then(|p| p.parse().ok());
-        }
+    fn select_device(&self, arg: Option<&Value>, client_id: Option<&str>) -> Option<Uuid> {
         let i = self.inner.lock().unwrap();
+        if let Some(v) = arg {
+            let id: Uuid = v.as_str()?.parse().ok()?;
+            // Explicit IDs flow to the dispatch/review gate, which treats
+            // nonexistent and unauthorized IDs the same. Legacy behavior stays.
+            return Some(id);
+        }
         let mut online = i
             .devices
             .iter()
-            .filter(|(_, d)| !d.revoked && d.conn.is_some())
+            .filter(|(_, d)| !d.revoked && d.conn.is_some() && d.allows(client_id))
             .map(|(id, _)| *id);
         let one = online.next()?;
         if online.next().is_some() {
@@ -402,7 +418,7 @@ impl Relay {
                 .collect::<Vec<_>>()
         )
     }
-    fn list_mcp(&self) -> Value {
+    fn list_mcp_for(&self, client_id: Option<&str>) -> Value {
         let i = self.inner.lock().unwrap();
         // These are retained connection audit observations, not a heartbeat,
         // installation version or a promise that a device was last seen then.
@@ -419,7 +435,7 @@ impl Relay {
         json!(
             i.devices
                 .iter()
-                .filter(|(_, d)| !d.revoked)
+                .filter(|(_, d)| !d.revoked && d.allows(client_id))
                 .map(|(id, d)| {
                     let event = latest.get(id);
                     json!({
@@ -433,6 +449,10 @@ impl Relay {
                 })
                 .collect::<Vec<_>>()
         )
+    }
+    #[cfg(test)]
+    fn list_mcp(&self) -> Value {
+        self.list_mcp_for(None)
     }
     fn who_am_i(&self) -> Value {
         // Only the existing owner_gate can reach this authenticated MCP handler.
@@ -550,7 +570,7 @@ impl Relay {
         }
         result
     }
-    fn review(&self, a: &Value) -> Value {
+    fn review(&self, a: &Value, client_id: Option<&str>) -> Value {
         let Some(tool) = a["tool_name"].as_str() else {
             return fail("tool_name required");
         };
@@ -583,7 +603,7 @@ impl Relay {
         {
             return fail("review is only for blocked calls or a required confirmation");
         }
-        let Some(device) = self.select_device(raw.get("deviceId")) else {
+        let Some(device) = self.select_device(raw.get("deviceId"), client_id) else {
             return fail("select an online device");
         };
         // ChatGPT's native confirmation is a client action, not a trusted
@@ -591,7 +611,11 @@ impl Relay {
         // dashboard request or dispatch a blocked call on that basis.
         let mut i = self.inner.lock().unwrap();
         i.reviews.retain(|_, r| r.deadline > Instant::now());
-        let Some(d) = i.devices.get(&device).filter(|d| !d.revoked) else {
+        let Some(d) = i
+            .devices
+            .get(&device)
+            .filter(|d| !d.revoked && d.allows(client_id))
+        else {
             return fail("device unavailable");
         };
         if tool == "start_process" && d.conn.is_none() {
@@ -614,22 +638,33 @@ impl Relay {
         i.calls.insert(c.id, c);
         true
     }
-    fn call_result(&self, id: Uuid) -> Value {
+    fn call_result(&self, id: Uuid, client_id: Option<&str>) -> Value {
         let i = self.inner.lock().unwrap();
         let Some(c) = i.calls.get(&id) else {
             return fail("unknown or expired call_id");
         };
-        if i.devices.get(&c.device).is_none_or(|d| d.revoked) {
+        let Some(d) = i.devices.get(&c.device) else {
+            return fail("device has been revoked");
+        };
+        if !d.allows(client_id) || !d.call_binding_matches(c) {
+            return fail("unknown or expired call_id");
+        }
+        if d.revoked {
             return fail("device has been revoked");
         }
         c.as_tool_result()
     }
-    fn recent_deferred(&self, limit: usize) -> Value {
+    fn recent_deferred(&self, limit: usize, client_id: Option<&str>) -> Value {
         let i = self.inner.lock().unwrap();
         let mut rows = i
             .calls
             .values()
-            .filter(|r| r.deferred && i.devices.get(&r.device).is_some_and(|d| !d.revoked))
+            .filter(|r| {
+                r.deferred
+                    && i.devices.get(&r.device).is_some_and(|d| {
+                        !d.revoked && d.allows(client_id) && d.call_binding_matches(r)
+                    })
+            })
             .collect::<Vec<_>>();
         rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
         rows.truncate(limit.clamp(1, 50));
@@ -654,14 +689,29 @@ impl Relay {
         let Some(mut c) = i.calls.get(&id).cloned() else {
             return false;
         };
-        if c.status != "pending" {
+        if c.status != "pending"
+            || i.devices
+                .get(&device)
+                .is_none_or(|d| !d.call_binding_matches(&c))
+        {
             return false;
         }
         c.status = "executing".into();
         Self::remember(&mut i, c)
     }
     async fn dispatch(&self, device: Uuid, tool: String, args: Value) -> Value {
-        self.dispatch_inner(device, tool, args, None).await
+        self.dispatch_inner(device, tool, args, None, None, false)
+            .await
+    }
+    async fn dispatch_mcp(
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        client_id: Option<&str>,
+    ) -> Value {
+        self.dispatch_inner(device, tool, args, None, client_id, false)
+            .await
     }
     async fn dispatch_inner(
         &self,
@@ -669,6 +719,8 @@ impl Relay {
         tool: String,
         args: Value,
         approval: Option<ReviewAuthorization>,
+        client_id: Option<&str>,
+        owner_shutdown: bool,
     ) -> Value {
         if !ALL_LOCAL.contains(&tool.as_str())
             && !PROCESS_TOOLS.contains(&tool.as_str())
@@ -693,9 +745,11 @@ impl Relay {
             let conn = i
                 .devices
                 .get(&device)
-                .filter(|d| !d.revoked)
-                .and_then(|d| d.conn.clone());
-            let Some(c) = conn else {
+                .filter(|d| {
+                    !d.revoked && (d.allows(client_id) || (owner_shutdown && tool == "shutdown"))
+                })
+                .and_then(|d| d.conn.clone().map(|c| (c, d.binding_stamp())));
+            let Some((c, binding_stamp)) = conn else {
                 audit(
                     &mut i,
                     Some(device),
@@ -705,6 +759,14 @@ impl Relay {
                 );
                 return fail("device not paired, revoked or offline");
             };
+            // Native persistent tool history has no grant epoch yet. Do not
+            // expose pre-binding history until the native history contract is
+            // explicitly migrated; legacy devices are unaffected.
+            if binding_stamp.is_some() && HISTORY_TOOLS.contains(&tool.as_str()) {
+                return fail(
+                    "bound device history is unavailable pending grant-scoped native history",
+                );
+            }
             if approval
                 .as_ref()
                 .is_some_and(|r| r.generation != c.generation)
@@ -731,7 +793,9 @@ impl Relay {
                 }
                 i.calls.remove(&old);
             }
-            if !Self::remember(&mut i, RecordedCall::new(id, device, tool.clone())) {
+            let mut record = RecordedCall::new(id, device, tool.clone());
+            record.binding_stamp = binding_stamp;
+            if !Self::remember(&mut i, record) {
                 return fail("could not persist call; not dispatched");
             };
             c
@@ -752,6 +816,14 @@ impl Relay {
                 let Some(mut c) = i.calls.get(&id).cloned() else {
                     return fail("call record unavailable");
                 };
+                if i.devices
+                    .get(&device)
+                    .is_none_or(|d| d.revoked || !d.call_binding_matches(&c))
+                {
+                    return fail(
+                        "device revoked or authorization changed; execution may be uncertain; not retried",
+                    );
+                }
                 c.deferred = true;
                 let result = c.as_tool_result();
                 if !Self::remember(&mut i, c) {
@@ -781,7 +853,7 @@ impl Relay {
         let still = i
             .devices
             .get(&device)
-            .filter(|d| !d.revoked)
+            .filter(|d| !d.revoked && d.call_binding_matches(&record))
             .and_then(|d| d.conn.as_ref())
             .is_some_and(|q| q.generation == c.generation);
         let result = if still {
@@ -942,7 +1014,11 @@ async fn disconnect_device(
     if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
-    Json(s.dispatch(p.device_id, "shutdown".into(), json!({})).await).into_response()
+    Json(
+        s.dispatch_inner(p.device_id, "shutdown".into(), json!({}), None, None, true)
+            .await,
+    )
+    .into_response()
 }
 async fn oauth_metadata(State(s): State<Relay>) -> Response {
     match &s.oauth {
@@ -950,7 +1026,12 @@ async fn oauth_metadata(State(s): State<Relay>) -> Response {
         None => status(StatusCode::NOT_FOUND, "OAuth is not configured"),
     }
 }
-async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Response {
+// Authenticated metadata is inserted by the resource layer, never parsed
+// from caller-supplied MCP arguments, headers or client/session labels.
+#[derive(Clone)]
+struct AuthenticatedClient(Option<String>);
+
+async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Response {
     if let Some(oauth) = &s.oauth {
         if s.owner(req.headers())
             || s.known_device_token(req.headers())
@@ -961,7 +1042,10 @@ async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Respons
             return oauth.invalid();
         }
         return match oauth.authorize(bearer(req.headers())).await {
-            Ok(()) => next.run(req).await,
+            Ok(client_id) => {
+                req.extensions_mut().insert(AuthenticatedClient(client_id));
+                next.run(req).await
+            }
             Err(response) => response,
         };
     }
@@ -1053,6 +1137,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
             token_hash: digest(&tok),
             revoked: false,
             conn: None,
+            binding: None,
         },
     );
     audit(&mut i, Some(id), "pairing", None, "completed");
@@ -1230,8 +1315,15 @@ async fn review_decision(
             id: d.review_id,
             generation,
         };
-        s.dispatch_inner(review.device, review.tool, review.args, Some(approval))
-            .await
+        s.dispatch_inner(
+            review.device,
+            review.tool,
+            review.args,
+            Some(approval),
+            None,
+            false,
+        )
+        .await
     } else {
         s.dispatch(review.device, review.tool, review.args).await
     };
@@ -1929,22 +2021,27 @@ impl ServerHandler for Mcp {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let tool = request.name.to_string();
+        let client_id = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<AuthenticatedClient>())
+            .and_then(|principal| principal.0.as_deref());
         let mut a = Value::Object(request.arguments.unwrap_or_default());
         let value = match tool.as_str() {
-            "list_devices" => ok(self.0.list_mcp().to_string()),
+            "list_devices" => ok(self.0.list_mcp_for(client_id).to_string()),
             "who_am_i" => self.0.who_am_i(),
-            "review_device_call" => self.0.review(&a),
+            "review_device_call" => self.0.review(&a, client_id),
             name @ ("search_remote_support"
             | "read_remote_support_article"
             | "report_remote_support_outcome") => self.0.support_call(name, &a),
             "list_remote_tool_calls" => self
                 .0
-                .recent_deferred(a["limit"].as_u64().unwrap_or(20) as usize),
+                .recent_deferred(a["limit"].as_u64().unwrap_or(20) as usize, client_id),
             "get_tool_result" => match a["call_id"].as_str().and_then(|id| id.parse().ok()) {
-                Some(id) => self.0.call_result(id),
+                Some(id) => self.0.call_result(id, client_id),
                 None => fail("invalid call_id"),
             },
             name if ALL_LOCAL.contains(&name)
@@ -1953,11 +2050,11 @@ impl ServerHandler for Mcp {
                 || HISTORY_TOOLS.contains(&name)
                 || matches!(name, "ping" | "shutdown") =>
             {
-                let id = self.0.select_device(a.get("deviceId"));
+                let id = self.0.select_device(a.get("deviceId"), client_id);
                 if let Some(id) = id {
                     a.as_object_mut().unwrap().remove("deviceId");
                     let warning = read_argument_advisory(name, &a);
-                    let mut result = self.0.dispatch(id, tool.to_owned(), a).await;
+                    let mut result = self.0.dispatch_mcp(id, tool.to_owned(), a, client_id).await;
                     if let Some(warning) = warning {
                         present_read_advisory(name, &mut result, warning);
                     }
@@ -2445,6 +2542,7 @@ mod device_release_notice_tests {
                         token_hash: digest(token),
                         revoked: false,
                         conn: None,
+                        binding: None,
                     },
                 );
             }
@@ -2554,5 +2652,88 @@ mod device_release_notice_tests {
             }
         }
         task.abort();
+    }
+}
+
+#[cfg(test)]
+mod dormant_client_binding_tests {
+    use super::*;
+    use crate::device_binding::DeviceBinding;
+
+    #[test]
+    fn queue_and_retained_results_are_epoch_and_client_bound() {
+        let relay = Relay::new(&secret()).unwrap();
+        let device = Uuid::new_v4();
+        let grant = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let old = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        let (tx, _rx) = mpsc::channel(1);
+        let (stop, _stopped) = watch::channel(ConnectionStop::Running);
+        let a = DeviceBinding::new("client-A".into(), grant, 1).unwrap();
+        let b = DeviceBinding::new("client-A".into(), grant, 2).unwrap();
+        let mut stale = RecordedCall::new(old, device, "read_file".into());
+        stale.binding_stamp = Some(a.stamp());
+        stale.deferred = true;
+        let mut fresh = RecordedCall::new(current, device, "read_file".into());
+        fresh.binding_stamp = Some(b.stamp());
+        fresh.deferred = true;
+        {
+            let mut i = relay.inner.lock().unwrap();
+            i.devices.insert(
+                device,
+                Device {
+                    name: "synthetic".into(),
+                    token_hash: digest(&secret()),
+                    revoked: false,
+                    conn: Some(Connection {
+                        generation,
+                        release_version: None,
+                        queue: tx,
+                        stop,
+                    }),
+                    binding: Some(b),
+                },
+            );
+            i.calls.insert(old, stale);
+            i.calls.insert(current, fresh);
+        }
+        assert!(!relay.mark_executing(device, generation, old));
+        assert!(!relay.mark_executing(device, Uuid::new_v4(), current));
+        assert!(relay.mark_executing(device, generation, current));
+        assert_eq!(relay.call_result(old, Some("client-A"))["isError"], true);
+        assert_eq!(
+            relay.call_result(current, Some("client-B"))["isError"],
+            true
+        );
+        assert_eq!(relay.call_result(current, None)["isError"], true);
+        assert_eq!(
+            relay.call_result(current, Some("client-A"))["structuredContent"]["call_id"],
+            json!(current)
+        );
+        assert_eq!(
+            relay.recent_deferred(20, Some("client-B"))["content"][0]["text"],
+            "[]"
+        );
+        let rows: Value = serde_json::from_str(
+            relay.recent_deferred(20, Some("client-A"))["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["call_id"], json!(current));
+        relay
+            .inner
+            .lock()
+            .unwrap()
+            .devices
+            .get_mut(&device)
+            .unwrap()
+            .revoked = true;
+        assert_eq!(
+            relay.call_result(current, Some("client-A"))["isError"],
+            true
+        );
     }
 }
