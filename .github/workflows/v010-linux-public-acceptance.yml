@@ -1,0 +1,37 @@
+name: Published v0.1.0 Linux installer acceptance (isolated relay)
+on:
+  push:
+    branches: [test/v010-linux-public-acceptance-once]
+permissions:
+  contents: read
+concurrency:
+  group: v010-linux-public-acceptance
+  cancel-in-progress: false
+jobs:
+  actual-published-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact activated source and published release asset metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/v010-linux-public-acceptance-once
+          test "$(git rev-parse HEAD~1)" = 4e6a20ab25ff9f2eb93e2a16cc59fccbc26ae23c
+          test "$(git rev-parse HEAD~1^{tree})" = 2b365b76f98b2bfc3438a0818f322a55be5628fb
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-current.sh)" = 54729f83a48186e48f719abfb3ceab989fe528c2
+          test "$(git rev-parse HEAD:tests/online_install_linux_public_v010.py)" = 75a6426db6ae1f7d70a77e2485abcf6c5c59a277
+          test "$(git diff --name-only HEAD~1 HEAD | sort | paste -sd ' ')" = ".github/workflows/v010-linux-public-acceptance.yml tests/online_install_linux_public_v010.py"
+          sh -n scripts/install-remote-linux-current.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_public_v010.py").read_text())'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.1.0" > "$RUNNER_TEMP/release.json"
+          jq -e '.tag_name=="v0.1.0" and .draft==false and .prerelease==false and ([.assets[]|select(.name=="ai-commander-v0.1.0-linux-x86_64-agent.tar.gz")]|length==1) and any(.assets[];.name=="ai-commander-v0.1.0-linux-x86_64-agent.tar.gz" and .state=="uploaded" and .size==6380308 and .digest=="sha256:6e797ab122ad2ff617f61342bad4379e6e1d849d6034deddfd1d5ef30bc58b0c")' "$RUNNER_TEMP/release.json"
+      - name: Actual released asset, exact short command, isolated HTTPS pairing and active/stopped scope
+        run: sudo python3 -u tests/online_install_linux_public_v010.py
