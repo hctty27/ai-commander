@@ -302,7 +302,20 @@ esac
             if rc!=0:print("FRESH WRAPPER FAILURE",rc,re.sub(r"[A-Za-z0-9_-]{12,}","[redacted]",out)[-2500:],flush=True)
             local=json.loads((prefix/"launch.json").read_text())
             saved=json.loads((prefix/"os-user-pair.json").read_text());device_id=saved["device_id"]
-            check("actual one-click fresh y confirmation, signed pairing/ready and current-account launcher",rc==0 and PROBE in out and len(codes)==3 and local["os_user_grant"]["consent_subject"]==f"uid:{uid}" and local["sha256"]==inner and cli.is_symlink() and cli.lstat().st_uid==uid and cli.readlink()==prefix/"agent" and "安装 AI Commander" in out and "已配对、后台运行" in out and (prefix/"installer-locale").read_bytes()==b"zh\n" and online(device_id) and selected_read(device_id,str(marker)))
+            # Diagnose every originally required condition separately; do
+            # not short-circuit root signed selected-client/readiness checks.
+            fresh_checks={
+                "rc_zero":rc==0,"authenticated_probe":PROBE in out,"three_distinct_codes":len(codes)==3,
+                "installed_same_uid":local["os_user_grant"]["consent_subject"]==f"uid:{uid}",
+                "installed_exact_image":local["sha256"]==inner,
+                "owned_exact_launcher":cli.is_symlink() and cli.lstat().st_uid==uid and cli.readlink()==prefix/"agent",
+                "zh_prompt":"安装 AI Commander" in out,"zh_success":"已配对、后台运行" in out,
+                "private_zh_preference":(prefix/"installer-locale").is_file() and (prefix/"installer-locale").read_bytes()==b"zh\n",
+                "signed_owner_online":bool(online(device_id)),
+                "signed_selected_read":bool(selected_read(device_id,str(marker))),
+            }
+            check("fresh fixture diagnostic "+mode+" "+json.dumps(fresh_checks,sort_keys=True),True)
+            check("actual one-click fresh y confirmation, signed pairing/ready and current-account launcher",all(fresh_checks.values()))
             verified_pid();revoke(device_id);wait_offline(device_id)
             shutil.rmtree(prefix);cli.unlink();cli_dir.rmdir()
             check("fresh fixture exact installation/launcher cleaned",not prefix.exists() and not cli.exists())

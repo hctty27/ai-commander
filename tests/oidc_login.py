@@ -965,7 +965,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             linux_pair_repair_execute(issuer,ca_cert,old_linux_agent,BIN/'agent',approve_linux_repair,
                                       repair_online,lambda tool,args:client_tool(dyn2,tool,args),repair_revoke,check)
         if os.environ.get('AIC_TEST_LINUX_PAIR_REPAIR_WRAPPER')=='1':
-            from linux_pair_repair_wrapper import execute as wrapper_repair_execute,run_root as root_wrapper_repair_execute
+            import sys
+            sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'agent'/'tests'))
+            from linux_update_pair_wrapper import execute as wrapper_repair_execute,run_root as root_wrapper_repair_execute
             import socket
             expected_hostname=re.sub(r'[^A-Za-z0-9._-]','',socket.gethostname())[:63] or 'linux-device'
             old_linux_archive=pathlib.Path(os.environ['AIC_TEST_OLD_LINUX_ARCHIVE'])
@@ -986,7 +988,10 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 check('actual wrapper repair signed owner revokes exact device',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
             def wrapper_repair_read(device,path):
                 st,b,_=client_tool(dyn2,'read_file',{'deviceId':device,'path':path})
-                return st==200 and not b['result'].get('isError') and 'ACTUAL NATIVE WRAPPER SENTINEL' in json.dumps(b['result'])
+                result=b.get('result',{}) if isinstance(b,dict) else {}
+                ok=st==200 and not result.get('isError') and 'ACTUAL NATIVE WRAPPER SENTINEL' in json.dumps(result)
+                if not ok: print("WRAPPER READ DIAGNOSTIC",{"http_status":st,"has_result":bool(result),"is_error":bool(result.get("isError")),"has_expected_synthetic_sentinel":'ACTUAL NATIVE WRAPPER SENTINEL' in json.dumps(result)},flush=True)
+                return ok
             for wrapper in (wrapper_repair_execute,root_wrapper_repair_execute):
                 wrapper(issuer,ca_cert,BIN/'agent',approve_wrapper_repair,wrapper_repair_online,
                         wrapper_repair_revoke,wrapper_repair_read,check,old_linux_archive,package_linux_archive)
