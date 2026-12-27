@@ -2,9 +2,9 @@ name: Dashboard visual and interaction regression
 on:
   push:
     branches: [main]
-    paths: ['web/**', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
   pull_request:
-    paths: ['web/**', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,6 +28,8 @@ jobs:
           python-version: "3.12"
       - run: python3 -m pip install -r tests/requirements-sdk.txt
       - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Slow session, early theme and accessible theme controls
+        run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
       - name: Full and legacy owner pairing contract (synthetic API)
         run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
       - name: Actual dashboard screenshots, 1440/390/320, both languages and system themes

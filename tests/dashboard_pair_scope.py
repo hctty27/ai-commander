@@ -6,6 +6,7 @@ ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
 FULL='full_current_account_v1'
 CSS=(ROOT/'web/dashboard.css').read_text();JS=(ROOT/'web/dashboard.js').read_text();HTML=(ROOT/'web/index.html').read_text()
+THEME=(ROOT/'web/theme-init.js').read_text();ICON=(ROOT/'assets/ai-commander.svg').read_text()
 A={'client_id':'client-A-'+'a'*80,'client_name_unverified':'Synthetic MCP client A','active_redirect_uris':['https://example.invalid/callback/alpha']}
 B={'client_id':'client-B-'+'b'*80,'client_name_unverified':'Synthetic MCP client B','active_redirect_uris':['https://example.invalid/callback/beta','https://example.invalid/callback/second']}
 HOSTILE={'client_id':'client-hostile','client_name_unverified':'<img src=x onerror=alert(1)>','active_redirect_uris':['https://example.invalid/<script>alert(1)</script>']}
@@ -19,6 +20,8 @@ def fixture(page):
         p=r.request.url.removeprefix(ORIGIN);m=r.request.method
         if p=='/':return r.fulfill(content_type='text/html',body=HTML,headers={'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"})
         if p=='/assets/dashboard.js':return r.fulfill(content_type='text/javascript',body=JS)
+        if p=='/assets/theme-init.js':return r.fulfill(content_type='text/javascript',body=THEME)
+        if p=='/assets/commander-icon.svg':return r.fulfill(content_type='image/svg+xml',body=ICON)
         if p=='/assets/dashboard.css':return r.fulfill(content_type='text/css',body=CSS)
         if p=='/admin/session':data={'mode':'oidc','authenticated':True,'csrf':'synthetic-csrf','mock':False}
         elif p=='/devices':data=[]

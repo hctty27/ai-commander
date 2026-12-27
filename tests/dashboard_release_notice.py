@@ -9,6 +9,8 @@ ROOT=Path(__file__).resolve().parents[1]
 ORIGIN="https://dashboard.test"
 HTML=(ROOT/"web/index.html").read_text(encoding="utf-8")
 JS=(ROOT/"web/dashboard.js").read_text(encoding="utf-8")
+THEME=(ROOT/"web/theme-init.js").read_text(encoding="utf-8")
+ICON=(ROOT/"assets/ai-commander.svg").read_text(encoding="utf-8")
 CSS=(ROOT/"web/dashboard.css").read_text(encoding="utf-8")
 CASES=[
  ("older", "v0.1.0-preview.0", "online"),
@@ -37,6 +39,10 @@ def fixture(page):
                 "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'"})
         elif path=="/assets/dashboard.css":
             r.fulfill(content_type="text/css",body=CSS)
+        elif path=="/assets/theme-init.js":
+            r.fulfill(content_type="text/javascript",body=THEME)
+        elif path=="/assets/commander-icon.svg":
+            r.fulfill(content_type="image/svg+xml",body=ICON)
         elif path=="/assets/dashboard.js":
             r.fulfill(content_type="text/javascript",body=JS)
         elif path=="/admin/session":
@@ -65,6 +71,9 @@ def check(page, lang, width):
             assert text==("版本未上报" if zh else "Version not reported"),(name,text)
             assert version_box.locator(".version-label").count()==1
             assert not version_box.locator(".version-status,.version-update").count()
+        elif name.startswith("stable"):
+            assert text==version+(" · 稳定版" if zh else " · Stable"),(name,text)
+            assert not version_box.locator(".version-status,.version-update").count()
         else:
             assert version in text,(name,text)
             assert ("设备自报" if zh else "Device-reported") in text
@@ -78,7 +87,7 @@ def check(page, lang, width):
     for name in ["stable","stable-linux","stable-windows","stable-future"]:
         # Version alone cannot tell which platform issued it.
         box=row(name).locator(".row-version")
-        assert box.locator(".version-status").inner_text()==("系统未上报 · 请查看对应安装版本" if zh else "Platform not reported · check the installer version")
+        assert not box.locator(".version-status").count()
         assert not box.locator(".version-update").count()
         assert ("可升级稳定版" if zh else "Stable update available") not in box.inner_text()
         assert ("与当前已发布稳定版一致" if zh else "Matches published stable version") not in box.inner_text()
@@ -121,6 +130,6 @@ with sync_playwright() as p:
             page.locator("#lang-zh" if lang=="en" else "#lang-en").click()
             check(page,"zh-CN" if lang=="en" else "en",width)
             assert not errors,errors
-            assert all(path in ["/","/assets/dashboard.css","/assets/dashboard.js","/admin/session","/devices"] and method=="GET" for path,method in requests),requests
+            assert all(path in ["/","/assets/dashboard.css","/assets/dashboard.js","/assets/theme-init.js","/assets/commander-icon.svg","/admin/session","/devices"] and method=="GET" for path,method in requests),requests
             context.close()
     browser.close()

@@ -9,6 +9,8 @@ ORIGIN="https://dashboard.test"
 HTML=(ROOT/"web/index.html").read_text(encoding="utf-8")
 CSS=(ROOT/"web/dashboard.css").read_text(encoding="utf-8")
 JS=(ROOT/"web/dashboard.js").read_text(encoding="utf-8")
+THEME=(ROOT/"web/theme-init.js").read_text(encoding="utf-8")
+ICON=(ROOT/"assets/ai-commander.svg").read_text(encoding="utf-8")
 OUT=Path("apple-dashboard-preview")
 OUT.mkdir(exist_ok=True)
 
@@ -31,6 +33,10 @@ def visual_fixture(page,lang):
                "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'"})
         elif path=="/assets/dashboard.css":
             r.fulfill(content_type="text/css",body=CSS)
+        elif path=="/assets/theme-init.js":
+            r.fulfill(content_type="text/javascript",body=THEME)
+        elif path=="/assets/commander-icon.svg":
+            r.fulfill(content_type="image/svg+xml",body=ICON)
         elif path=="/assets/dashboard.js":
             r.fulfill(content_type="text/javascript",body=JS)
         elif path=="/admin/session":
@@ -96,15 +102,17 @@ with sync_playwright() as p:
                 assert page.locator(".row").count()==2 and page.locator(".badge.online").count()==1
                 visible=page.locator("body").inner_text()
                 assert not any(word in visible.lower() for word in ("beta","preview","测试版","预览版")),visible
-                assert ("在设备上确认当前系统账号的访问权限" if lang=="zh-CN" else "Confirm access for your current OS account on the device") in visible
-                assert ("后台运行需在本机授权" if lang=="zh-CN" else "Background startup requires local system authorization.") in visible
+                assert ("本机确认系统账号权限" if lang=="zh-CN" else "Confirm OS account access locally") in visible
+                assert ("后台运行需本机授权" if lang=="zh-CN" else "background startup needs local authorization.") in visible
+                assert not page.locator('a[href*="upstream-parity.md"]').count()
+                assert ("HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。" if lang=="zh-CN" else "HTTPS runs the installer directly; the package checksum is verified, not the script.") in visible
                 assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
-                assert page.locator("#install-hint").inner_text()==("v0.2.0 · 复制到 Linux 终端运行。" if lang=="zh-CN" else "v0.2.0 · Paste into a Linux terminal.")
+                assert page.locator("#install-hint").inner_text()==("v0.2.0 · 在非 root 的 Linux 终端运行。" if lang=="zh-CN" else "v0.2.0 · Run in a non-root Linux terminal.")
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
                 page.locator("#install-windows").click()
                 assert page.locator("#install-command").text_content()=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
-                assert page.locator("#install-hint").inner_text()==("v0.2.1 · 在普通权限的 64 位 PowerShell 中运行。管理员组账号登录后启动；标准本地账号使用开机任务。" if lang=="zh-CN" else "v0.2.1 · Run in non-elevated x64 PowerShell. Admin-group accounts start at sign-in; standard local accounts use a boot task.")
+                assert page.locator("#install-hint").inner_text()==("v0.2.1 · 普通权限的 64 位 PowerShell。管理员组登录后启动；标准本地账号使用开机任务。" if lang=="zh-CN" else "v0.2.1 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.")
                 check_layout(page,label+"-windows")
                 if w==390 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-windows.png",animations="disabled",full_page=True)
                 page.locator("#copy-install").focus()
@@ -116,7 +124,7 @@ with sync_playwright() as p:
                 check_layout(page,label+"-empty")
                 if w==1440 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-empty.png",animations="disabled",full_page=True)
                 assert not errors,errors
-                assert all(method=="GET" and path in ["/","/assets/dashboard.css","/assets/dashboard.js","/admin/session","/devices"] for method,path in requests),requests
+                assert all(method=="GET" and path in ["/","/assets/dashboard.css","/assets/dashboard.js","/assets/theme-init.js","/assets/commander-icon.svg","/admin/session","/devices"] for method,path in requests),requests
                 print("PASS",label,"actual simulated sign-in/dashboard/empty/windows command",flush=True)
                 context.close()
     browser.close()

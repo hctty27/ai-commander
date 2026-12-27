@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 HTML = (ROOT / "web/index.html").read_text(encoding="utf-8")
 CSS = (ROOT / "web/dashboard.css").read_text(encoding="utf-8")
 JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
+THEME = (ROOT / "web/theme-init.js").read_text(encoding="utf-8")
+ICON = (ROOT / "assets/ai-commander.svg").read_text(encoding="utf-8")
 ORIGIN = "https://dashboard.test"
 WIDTHS = [(320,568),(375,667),(390,844),(430,932),(768,1024)]
 OUT = Path("dashboard-mobile-screenshots")
@@ -28,6 +30,12 @@ def fixture(page):
         if path == "/":
             r.fulfill(content_type="text/html",body=HTML,headers={
                 "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'"})
+            return
+        if path == "/assets/theme-init.js":
+            r.fulfill(content_type="text/javascript",body=THEME)
+            return
+        if path == "/assets/commander-icon.svg":
+            r.fulfill(content_type="image/svg+xml",body=ICON)
             return
         if path == "/assets/dashboard.js":
             r.fulfill(content_type="text/javascript",body=JS)

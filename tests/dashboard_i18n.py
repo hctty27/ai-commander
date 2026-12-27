@@ -5,6 +5,8 @@ root=Path(__file__).resolve().parent.parent
 html=(root/'web/index.html').read_text(encoding='utf-8')
 css=(root/'web/dashboard.css').read_text(encoding='utf-8')
 js=(root/'web/dashboard.js').read_text(encoding='utf-8')
+theme_init=(root/'web/theme-init.js').read_text(encoding='utf-8')
+icon=(root/'assets/ai-commander.svg').read_text(encoding='utf-8')
 calls=[]
 devices=[{"device_name":"Studio laptop","id":"fixture-1","status":"online"},{"device_name":"Development server","id":"fixture-2","status":"offline"}]
 def handle(route):
@@ -13,6 +15,8 @@ def handle(route):
  calls.append((path, req.method, body, req.headers, req.post_data))
  if path=='/': route.fulfill(content_type='text/html',body=html,headers={'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'"});return
  if path=='/assets/dashboard.js': route.fulfill(content_type='text/javascript',body=js);return
+ if path=='/assets/theme-init.js': route.fulfill(content_type='text/javascript',body=theme_init);return
+ if path=='/assets/commander-icon.svg': route.fulfill(content_type='image/svg+xml',body=icon);return
  if path=='/assets/dashboard.css': route.fulfill(content_type='text/css',body=css);return
  if path=='/admin/session': data=state.copy()
  elif path=='/devices': data=devices
