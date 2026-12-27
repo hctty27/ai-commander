@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   linux-original-and-native:
+    if: github.ref_name == 'test/utf16-mutation-baseline'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -85,3 +86,14 @@ jobs:
         with:
           name: utf16-windows-evidence
           path: utf16-windows.log
+
+  linux-final-format:
+    if: github.ref_name == 'test/utf16-mutation-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - run: cargo +1.91.1 fmt --check

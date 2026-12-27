@@ -16,7 +16,7 @@ try{
     $password=[Convert]::ToBase64String($random)+'!aA1'
     $secret=ConvertTo-SecureString $password -AsPlainText -Force
     $password=$null
-    $local=New-LocalUser -Name $userName -Password $secret -Description 'Disposable AI Commander UTF16 mutation CI fixture' -AccountNeverExpires
+    $local=New-LocalUser -Name $userName -Password $secret -Description 'Disposable AIC UTF16 mutation fixture' -AccountNeverExpires
     $sid=$local.SID.Value
     $users=Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
     if(-not (Get-LocalGroupMember -Group $users.Name | Where-Object {$_.SID.Value -eq $sid})){Add-LocalGroupMember -Group $users.Name -Member $local}

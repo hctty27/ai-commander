@@ -74,7 +74,10 @@ impl MutationText {
             .checked_mul(2)
             .and_then(|n| n.checked_add(2))
             .context("UTF-16LE encoded size overflow")?;
-        ensure!(size <= MAX_BYTES as usize, "file exceeds 1 MiB preview limit");
+        ensure!(
+            size <= MAX_BYTES as usize,
+            "file exceeds 1 MiB preview limit"
+        );
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(&[0xff, 0xfe]);
         for unit in self.text.encode_utf16() {
