@@ -98,19 +98,34 @@ enum WindowsMutationOrigin<'a> {
 #[cfg(windows)]
 impl WindowsMutationOrigin<'_> {
     fn bytes(&self, limit: usize) -> Result<Vec<u8>> {
-        match self { Self::Legacy(o) => o.bytes(limit), Self::Held(o) => o.bytes(limit) }
+        match self {
+            Self::Legacy(o) => o.bytes(limit),
+            Self::Held(o) => o.bytes(limit),
+        }
     }
     fn text(&self, limit: usize) -> Result<String> {
-        match self { Self::Legacy(o) => o.text(limit), Self::Held(o) => o.text(limit) }
+        match self {
+            Self::Legacy(o) => o.text(limit),
+            Self::Held(o) => o.text(limit),
+        }
     }
     fn sample(&self, limit: usize) -> Result<Vec<u8>> {
-        match self { Self::Legacy(o) => o.sample(limit), Self::Held(o) => o.sample(limit) }
+        match self {
+            Self::Legacy(o) => o.sample(limit),
+            Self::Held(o) => o.sample(limit),
+        }
     }
     fn is_empty(&self) -> bool {
-        match self { Self::Legacy(o) => o.is_empty(), Self::Held(o) => o.is_empty() }
+        match self {
+            Self::Legacy(o) => o.is_empty(),
+            Self::Held(o) => o.is_empty(),
+        }
     }
     fn publish(self, bytes: &[u8], limit: usize) -> Result<()> {
-        match self { Self::Legacy(o) => o.publish(bytes, limit), Self::Held(o) => o.publish(bytes, limit) }
+        match self {
+            Self::Legacy(o) => o.publish(bytes, limit),
+            Self::Held(o) => o.publish(bytes, limit),
+        }
     }
 }
 #[cfg(windows)]
@@ -1488,13 +1503,19 @@ impl Executor {
     }
     fn write_tool(&self, name: &str, a: &Value) -> Result<String> {
         #[cfg(windows)]
-        { self.write_tool_inner(name, a, None) }
+        {
+            self.write_tool_inner(name, a, None)
+        }
         #[cfg(not(windows))]
-        { self.write_tool_inner(name, a) }
+        {
+            self.write_tool_inner(name, a)
+        }
     }
 
     fn write_tool_inner(
-        &self, name: &str, a: &Value,
+        &self,
+        name: &str,
+        a: &Value,
         #[cfg(windows)] mut held: Option<crate::os_user_path::WindowsOsUserTextOrigin<'_>>,
     ) -> Result<String> {
         ensure!(
@@ -1806,7 +1827,9 @@ impl Executor {
                 if original.is_some() {
                     let origin = match held.take() {
                         Some(origin) => WindowsMutationOrigin::Held(origin),
-                        None => WindowsMutationOrigin::Legacy(crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?),
+                        None => WindowsMutationOrigin::Legacy(
+                            crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?,
+                        ),
                     };
                     ensure!(
                         a.get("mode").is_some() || origin.is_empty(),
@@ -2011,7 +2034,9 @@ impl Executor {
                 {
                     let origin = match held.take() {
                         Some(origin) => WindowsMutationOrigin::Held(origin),
-                        None => WindowsMutationOrigin::Legacy(crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?),
+                        None => WindowsMutationOrigin::Legacy(
+                            crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?,
+                        ),
                     };
                     let mut text = windows_mutation_text(&origin)?;
                     let (updated, preview) =
@@ -2225,7 +2250,11 @@ impl Executor {
     fn read_multi_with(
         &self,
         a: &Value,
-        mut read_one: impl FnMut(&str, &Value, bool) -> Result<(
+        mut read_one: impl FnMut(
+            &str,
+            &Value,
+            bool,
+        ) -> Result<(
             Value,
             String,
             Option<Value>,
@@ -2531,7 +2560,9 @@ impl Executor {
                 a["content"].as_str().unwrap_or(""),
                 self.config.write_limit(),
             )
-        } else { result }
+        } else {
+            result
+        }
     }
     fn execute(&self, name: &str, a: &Value) -> Result<String> {
         if WRITE_TOOLS.contains(&name) {

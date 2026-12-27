@@ -87,7 +87,9 @@ impl Executor {
             "read_file" => {
                 let allow_shrink = known_excel_shrink_arguments(
                     args,
-                    &["path", "isUrl", "offset", "length", "sheet", "range", "options", "origin"],
+                    &[
+                        "path", "isUrl", "offset", "length", "sheet", "range", "options", "origin",
+                    ],
                 );
                 let (value, _, prior, example) =
                     held_read_local_typed(ctx, &resolved, &view, args, allow_shrink)?;
@@ -155,7 +157,9 @@ impl Executor {
                             ctx.revalidate(&resolved)?;
                             drop(opened);
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {
+                        }
                         Err(e) => return Err(e.into()),
                     }
                     ctx.revalidate(&resolved)?;
@@ -164,7 +168,10 @@ impl Executor {
                 #[cfg(windows)]
                 let answer = match view.dir.symlink_metadata(p) {
                     Ok(m) => {
-                        ensure!(m.is_file() && !m.file_type().is_symlink(), "not an ordinary file");
+                        ensure!(
+                            m.is_file() && !m.file_type().is_symlink(),
+                            "not an ordinary file"
+                        );
                         // Existing file must be writable by the actual OS
                         // token; preserve owner/group/DACL and inode rather
                         // than replacing another owner's file. Native held
@@ -295,7 +302,12 @@ fn held_read_local_typed(
     view: &Executor,
     args: &Value,
     allow_shrink: bool,
-) -> Result<(Value, String, Option<Value>, Option<crate::excel_read::SheetExample>)> {
+) -> Result<(
+    Value,
+    String,
+    Option<Value>,
+    Option<crate::excel_read::SheetExample>,
+)> {
     let p = &resolved.relative;
     if !resolved.parent.metadata(p)?.is_dir() {
         return view.read_local_typed(args, allow_shrink);
@@ -314,7 +326,9 @@ fn held_read_local_typed(
     let mut result = ok(if ui {
         listing
     } else {
-        format!("This is a directory, not a file. Use the list_directory tool instead of read_file for directories.\n\n{listing}")
+        format!(
+            "This is a directory, not a file. Use the list_directory tool instead of read_file for directories.\n\n{listing}"
+        )
     });
     if ui {
         result["structuredContent"] = view.ui_metadata(p, true, false);
@@ -639,28 +653,60 @@ mod tests {
         }
         println!("ACTUAL_HELD_DISJOINT_HOME_ALIAS_READ_OK");
         let ordinary = json!({"paths":["sentinel.txt","sentinel.txt"]});
-        assert_eq!(ok_result("read_multiple_files", ordinary.clone())?, executor.invoke("read_multiple_files", &ordinary));
-        let mixed = ok_result("read_multiple_files", json!({"paths":[
-            "sentinel.txt","../secondary/sentinel.txt","~/sentinel.txt","junction/sentinel.txt",
-            "../missing.txt","../denied/sentinel.txt","../protected/secret.txt","protected-hardlink.txt","../secondary"
-        ]}))?;
-        let mixed_text = mixed["content"].as_array().context("missing batch content")?.iter()
-            .filter_map(|item| item["text"].as_str()).collect::<Vec<_>>().join("\n");
-        for expected in ["PRIMARY","SECONDARY","SYNTHETIC HOME","Error -","This is a directory"] {
-            assert!(mixed_text.contains(expected), "missing {expected}: {mixed_text}");
+        assert_eq!(
+            ok_result("read_multiple_files", ordinary.clone())?,
+            executor.invoke("read_multiple_files", &ordinary)
+        );
+        let mixed = ok_result(
+            "read_multiple_files",
+            json!({"paths":[
+                "sentinel.txt","../secondary/sentinel.txt","~/sentinel.txt","junction/sentinel.txt",
+                "../missing.txt","../denied/sentinel.txt","../protected/secret.txt","protected-hardlink.txt","../secondary"
+            ]}),
+        )?;
+        let mixed_text = mixed["content"]
+            .as_array()
+            .context("missing batch content")?
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "PRIMARY",
+            "SECONDARY",
+            "SYNTHETIC HOME",
+            "Error -",
+            "This is a directory",
+        ] {
+            assert!(
+                mixed_text.contains(expected),
+                "missing {expected}: {mixed_text}"
+            );
         }
-        for secret in ["PRIVATE CONTROL CONTENT","DENIED SYNTHETIC SENTINEL"] {
-            assert!(!mixed_text.contains(secret), "protected/denied bytes in batch");
+        for secret in ["PRIVATE CONTROL CONTENT", "DENIED SYNTHETIC SENTINEL"] {
+            assert!(
+                !mixed_text.contains(secret),
+                "protected/denied bytes in batch"
+            );
         }
-        let count_cap = invoke("read_multiple_files", json!({"paths":vec!["sentinel.txt";11]}));
+        let count_cap = invoke(
+            "read_multiple_files",
+            json!({"paths":vec!["sentinel.txt";11]}),
+        );
         assert_eq!(count_cap["isError"], true);
         let long = "a".repeat(120_000);
         fs::write(cwd.join("long-batch.txt"), long)?;
         let cap_args = json!({"paths":vec!["long-batch.txt";7]});
         let legacy_cap = executor.invoke("read_multiple_files", &cap_args);
-        assert_eq!(legacy_cap["isError"], true, "fixture must reach aggregate cap");
+        assert_eq!(
+            legacy_cap["isError"], true,
+            "fixture must reach aggregate cap"
+        );
         let held_cap = invoke("read_multiple_files", cap_args);
-        assert_eq!(held_cap, legacy_cap, "exact aggregate cap error remains unchanged");
+        assert_eq!(
+            held_cap, legacy_cap,
+            "exact aggregate cap error remains unchanged"
+        );
         fs::remove_file(cwd.join("long-batch.txt"))?;
         println!("ACTUAL_HELD_BATCH_GUARD_LIMITS_OK");
         let written = ok_result(
@@ -689,21 +735,43 @@ mod tests {
             fs::read_to_string(base.join("secondary/sentinel.txt"))?,
             "UPDATED"
         );
-        ok_result("write_file", json!({"path":"junction/sentinel.txt","content":" tail","mode":"append"}))?;
-        ok_result("edit_block", json!({"file_path":"junction/sentinel.txt","old_string":"tail","new_string":"final","expected_replacements":1}))?;
-        assert_eq!(fs::read_to_string(base.join("secondary/sentinel.txt"))?, "UPDATED final");
+        ok_result(
+            "write_file",
+            json!({"path":"junction/sentinel.txt","content":" tail","mode":"append"}),
+        )?;
+        ok_result(
+            "edit_block",
+            json!({"file_path":"junction/sentinel.txt","old_string":"tail","new_string":"final","expected_replacements":1}),
+        )?;
+        assert_eq!(
+            fs::read_to_string(base.join("secondary/sentinel.txt"))?,
+            "UPDATED final"
+        );
         let utf16 = base.join("secondary/utf16.txt");
-        let mut encoded = vec![0xff,0xfe];
-        for u in "alpha\n".encode_utf16(){encoded.extend_from_slice(&u.to_le_bytes());}
+        let mut encoded = vec![0xff, 0xfe];
+        for u in "alpha\n".encode_utf16() {
+            encoded.extend_from_slice(&u.to_le_bytes());
+        }
         fs::write(&utf16, &encoded)?;
-        ok_result("write_file", json!({"path":utf16,"content":"beta","mode":"append"}))?;
-        ok_result("edit_block", json!({"file_path":utf16,"old_string":"beta","new_string":"gamma","expected_replacements":1}))?;
-        let mut expected=vec![0xff,0xfe];
-        for u in "alpha\ngamma".encode_utf16(){expected.extend_from_slice(&u.to_le_bytes());}
-        assert_eq!(fs::read(&utf16)?,expected);
-        let failed=invoke("edit_block",json!({"file_path":utf16,"old_string":"missing","new_string":"unexpected","expected_replacements":1}));
-        assert_eq!(failed["isError"],true);
-        assert_eq!(fs::read(&utf16)?,expected);
+        ok_result(
+            "write_file",
+            json!({"path":utf16,"content":"beta","mode":"append"}),
+        )?;
+        ok_result(
+            "edit_block",
+            json!({"file_path":utf16,"old_string":"beta","new_string":"gamma","expected_replacements":1}),
+        )?;
+        let mut expected = vec![0xff, 0xfe];
+        for u in "alpha\ngamma".encode_utf16() {
+            expected.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(fs::read(&utf16)?, expected);
+        let failed = invoke(
+            "edit_block",
+            json!({"file_path":utf16,"old_string":"missing","new_string":"unexpected","expected_replacements":1}),
+        );
+        assert_eq!(failed["isError"], true);
+        assert_eq!(fs::read(&utf16)?, expected);
         let ui = ok_result(
             "read_file",
             json!({"path":"junction/sentinel.txt","origin":"ui"}),
