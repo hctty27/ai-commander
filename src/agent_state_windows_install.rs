@@ -661,6 +661,98 @@ impl WindowsInstallPrefix {
         Ok(format!("{:x}", digest.finalize()))
     }
 
+    /// Read-only exact presence check; safe while an existing runtime holds
+    /// its launch range lock. Never grants access or creates a record.
+    pub fn dormant_pair_present(&self) -> anyhow::Result<bool> {
+        let present = !self.absent(OS_USER_PAIR)?;
+        self.ensure_dormant_pair_state(present)?;
+        Ok(present)
+    }
+
+    pub fn dormant_pair_logout_record(&self) -> anyhow::Result<InstallRecord> {
+        self.ensure_dormant_pair_state(true)?;
+        self.record(OS_USER_PAIR, 8192, true)?
+            .context("missing private dormant pairing record")
+    }
+
+    fn check_pair_operation_lock(&self, lock: &DormantPairLock) -> anyhow::Result<()> {
+        ensure!(
+            identity(self.parent())? == lock.prefix_id,
+            "dormant pairing lock mismatch"
+        );
+        let named = self.launch_record()?;
+        ensure!(
+            named.id == lock.launch.id && named.bytes == lock.launch.bytes,
+            "dormant locked launch changed"
+        );
+        Ok(())
+    }
+
+    /// The caller holds the exact stopped launch lock and a verified server
+    /// revocation receipt. Rename only the held private credential to a
+    /// unique same-prefix backup, without replacement or changing its ACL.
+    pub fn archive_revoked_dormant_pair(
+        &self,
+        lock: &DormantPairLock,
+        held: InstallRecord,
+    ) -> anyhow::Result<()> {
+        self.ensure_dormant_pair_state(true)?;
+        self.check_pair_operation_lock(lock)?;
+        ensure!(
+            held.name == OS_USER_PAIR && identity(&held.file)? == held.id,
+            "held revoked pairing identity changed"
+        );
+        let named = relative_file(self.parent(), OS_USER_PAIR, &self.sid, GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE, false)?;
+        ensure!(
+            identity(&named)? == held.id && read_bytes(&named, 8192)? == held.bytes,
+            "revoked pairing receipt changed before local archive"
+        );
+        drop(named);
+        let backup = format!(".revoked-pair-{}.bak", uuid::Uuid::new_v4());
+        rename_relative(&held.file, &backup, false)
+            .context("verified revoked credential could not be archived")?;
+        let moved = relative_file(self.parent(), &backup, &self.sid, GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE, false)?;
+        ensure!(
+            identity(&moved)? == held.id && read_bytes(&moved, 8192)? == held.bytes,
+            "revoked credential archive verification failed"
+        );
+        drop(moved);
+        drop(held);
+        self.ensure_fresh_dormant_pair()?;
+        Ok(())
+    }
+
+    /// Only called after exact remote revoked status and a new owner-approved
+    /// pairing. Old receipt remains unchanged if negotiation fails or is
+    /// cancelled. Native atomic replacement is limited to this fixed leaf.
+    pub fn replace_revoked_dormant_pair(
+        &self,
+        lock: &DormantPairLock,
+        held: InstallRecord,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        self.ensure_dormant_pair_state(true)?;
+        self.check_pair_operation_lock(lock)?;
+        self.recheck_dormant_pair(&held)?;
+        ensure!(
+            held.name == OS_USER_PAIR && identity(&held.file)? == held.id && bytes.len() <= 8192,
+            "invalid replacement pairing receipt"
+        );
+        let id = self.stage(OS_USER_PAIR, false, Some(held.file), |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(read_bytes(temp, 8192)? == bytes, "pairing receipt copy changed");
+            Ok(())
+        })?;
+        let final_record = self.dormant_pair_record()?;
+        ensure!(
+            final_record.id == id && final_record.bytes == bytes,
+            "replacement pairing receipt identity changed"
+        );
+        Ok(())
+    }
+
     pub fn dormant_pair_record(&self) -> anyhow::Result<InstallRecord> {
         self.ensure_dormant_pair_state(true)?;
         self.record(OS_USER_PAIR, 8192, false)?

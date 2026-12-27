@@ -1,8 +1,10 @@
 //! Windows stopped-artifact local installation. No downloads, privilege
 //! elevation, background service, or remote relay mutation.
 use super::{
-    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, create_os_user_receipt,
+    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, confirm_os_user_pair_logout,
+    create_os_user_receipt,
     deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
+    perform_os_user_pair_stdin, print_os_user_pair_status, query_os_user_pair_status,
     require_restricted_launch, require_unprivileged, run_os_user_runtime,
     validate_dormant_os_user_receipt, validate_installed_scope, validate_intended_launch_scope,
     validate_launch_version, validate_name, validate_relay, verify_os_user_pair,
@@ -298,7 +300,6 @@ fn install_dormant(path: &Path, config: &Launch, source: &MappedArtifact) -> Res
 }
 
 pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperation) -> Result<()> {
-    let verify = operation != OsUserOperation::Pair;
     require_unprivileged("pair as the dedicated non-admin device user")?;
     ensure!(raw_prefix.is_absolute(), "--prefix must be absolute");
     text_path(raw_prefix)?;
@@ -313,8 +314,88 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         .context("missing local OS-user receipt")?;
     prefix.bind_dormant_anchor(&config.root, receipt.relay_origin(), receipt)?;
     let _binary = prefix.bind_running_executable(&config.sha256)?;
-    let lock = prefix.lock_dormant_pair(verify, &launch)?;
     let base = validate_relay(&config.relay, config.allow_remote_https)?;
+    let recheck_launch = || -> Result<()> {
+        validate_dormant_config(&config)?;
+        ensure!(
+            prefix.read_launch()?.as_slice() == launch.bytes(),
+            "dormant launch changed during pairing operation"
+        );
+        prefix.recheck_bound_executable(&_binary)?;
+        Ok(())
+    };
+    if operation == OsUserOperation::PairStatus {
+        // Informational only, including while the actual runtime owns the
+        // launch range lock. Exact held private receipts are read, never changed.
+        if prefix.dormant_pair_present()? {
+            let held = prefix.dormant_pair_record()?;
+            let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
+                .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+            paired.validate_local_binding(receipt)?;
+            let revoked = query_os_user_pair_status(base, &paired)?;
+            recheck_launch()?;
+            prefix.recheck_dormant_pair(&held)?;
+            print_os_user_pair_status(Some(revoked));
+        } else {
+            recheck_launch()?;
+            ensure!(!prefix.dormant_pair_present()?, "local pairing changed during status check");
+            print_os_user_pair_status(None);
+        }
+        return Ok(());
+    }
+    let repairing = matches!(operation, OsUserOperation::RepairPair | OsUserOperation::RepairPairStdin);
+    let logging_out = operation == OsUserOperation::LogoutPair;
+    let verify = if repairing || logging_out {
+        prefix.dormant_pair_present()?
+    } else {
+        operation != OsUserOperation::Pair
+    };
+    let lock = prefix.lock_dormant_pair(verify, &launch)?;
+    if logging_out {
+        if !verify {
+            print_os_user_pair_status(None);
+            return Ok(());
+        }
+        let held = prefix.dormant_pair_logout_record()?;
+        let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
+            .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+        paired.validate_local_binding(receipt)?;
+        confirm_os_user_pair_logout(base, &paired)?;
+        recheck_launch()?;
+        prefix.archive_revoked_dormant_pair(&lock, held)?;
+        println!("Verified OS-user device revocation and local unpair. Existing local consent retained.");
+        return Ok(());
+    }
+    if repairing {
+        let old = if verify {
+            let held = prefix.dormant_pair_record()?;
+            let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
+                .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+            paired.validate_local_binding(receipt)?;
+            ensure!(query_os_user_pair_status(base.clone(), &paired)?,
+                "Existing device pairing remains valid; explicitly unpair before replacing it.");
+            recheck_launch()?;
+            prefix.recheck_dormant_pair(&held)?;
+            Some((held, paired.device_id()))
+        } else {
+            None
+        };
+        let paired = if operation == OsUserOperation::RepairPairStdin {
+            perform_os_user_pair_stdin(base, &config.name, receipt)?
+        } else {
+            perform_os_user_pair(base, &config.name, receipt)?
+        };
+        recheck_launch()?;
+        let bytes = paired.private_bytes(receipt)?;
+        if let Some((held, old_id)) = old {
+            ensure!(paired.device_id() != old_id, "new pairing reused revoked device identity");
+            prefix.replace_revoked_dormant_pair(&lock, held, &bytes)?;
+        } else {
+            prefix.publish_dormant_pair(&lock, &bytes)?;
+        }
+        println!("Verified OS-user pairing repaired. Existing local consent retained; native runtime remains stopped.");
+        return Ok(());
+    }
     if verify {
         let held = prefix.dormant_pair_record()?;
         let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
