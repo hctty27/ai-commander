@@ -12,14 +12,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 4
           persist-credentials: false
       - name: Exact nonactivating candidate
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "c35d82228a1379d1084931872189c7c07058f25a"
+          test "$(git rev-parse HEAD^)" = "8233afa81047a032fc4fbfed075601ad72f2ce14"
+          test "$(git rev-parse HEAD^^)" = "c35d82228a1379d1084931872189c7c07058f25a"
           git checkout --detach "c35d82228a1379d1084931872189c7c07058f25a"
           test "$(git rev-parse 'HEAD^{tree}')" = "a0397838773c0f0207ca48a503680bdf228dfba3"
+          test "$(git rev-parse HEAD^)" = 6709cba7bcffd1a530486aaa05697637d2ba505a
           git diff HEAD^ HEAD --name-only
       - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
       - uses: actions/cache@v4
