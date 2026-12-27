@@ -965,7 +965,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             linux_pair_repair_execute(issuer,ca_cert,old_linux_agent,BIN/'agent',approve_linux_repair,
                                       repair_online,lambda tool,args:client_tool(dyn2,tool,args),repair_revoke,check)
         if os.environ.get('AIC_TEST_LINUX_PAIR_REPAIR_WRAPPER')=='1':
-            from linux_pair_repair_wrapper import execute as wrapper_repair_execute,run_root as root_wrapper_repair_execute
+            import sys
+            sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'agent'/'tests'))
+            from linux_update_pair_wrapper import execute as wrapper_repair_execute,run_root as root_wrapper_repair_execute
             import socket
             expected_hostname=re.sub(r'[^A-Za-z0-9._-]','',socket.gethostname())[:63] or 'linux-device'
             old_linux_archive=pathlib.Path(os.environ['AIC_TEST_OLD_LINUX_ARCHIVE'])
