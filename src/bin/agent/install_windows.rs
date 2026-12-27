@@ -1,6 +1,10 @@
 //! Windows stopped-artifact local installation. No downloads, privilege
 //! elevation, background service, or remote relay mutation.
-use super::{LocalOptions, require_unprivileged, validate_name, validate_relay};
+use super::{
+    LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
+    require_unprivileged, validate_installed_scope, validate_intended_launch_scope,
+    validate_launch_version, validate_name, validate_relay,
+};
 use ai_commander::agent_state::{
     BoundInstalledExecutable, MappedArtifact, Store, WindowsInstallPrefix,
 };
@@ -14,7 +18,7 @@ use std::{
 const STATE: &str = "state";
 const BINARY: &str = "agent.exe";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX]  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX]  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +34,8 @@ struct Launch {
     commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     review_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_roots: Vec<LaunchRoot>,
 }
 
 fn text_path(path: &Path) -> Result<&str> {
@@ -69,6 +75,7 @@ impl Launch {
             flags.push("--review-command".into());
             flags.push(command.clone());
         }
+        launch_root_flags(&self.additional_roots, &mut flags)?;
         Ok(flags)
     }
 }
@@ -87,10 +94,7 @@ impl Launch {
 }
 
 fn validate_config(config: &Launch, prefix: &WindowsInstallPrefix) -> Result<()> {
-    ensure!(
-        config.version == 1,
-        "unsupported launch configuration version"
-    );
+    validate_launch_version(config.version, &config.additional_roots)?;
     ensure!(
         validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
         "relay must use canonical URL"
@@ -106,6 +110,20 @@ fn validate_config(config: &Launch, prefix: &WindowsInstallPrefix) -> Result<()>
     );
     LocalOptions::parse(&config.local_flags(prefix.path())?)?;
     Ok(())
+}
+
+fn lock_scope(prefix: &WindowsInstallPrefix, config: &Launch, create: bool) -> Result<Arc<Store>> {
+    let store = prefix.lock_state(create)?;
+    validate_installed_scope(
+        prefix.path(),
+        &config.root,
+        config.allow_write,
+        &config.additional_roots,
+        &config.commands,
+        &config.review_commands,
+        &store,
+    )?;
+    Ok(store)
 }
 
 fn get_config(prefix: &WindowsInstallPrefix) -> Result<Launch> {
@@ -126,6 +144,14 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
             "--allow-command" | "--review-command" => {
                 flags.push(flag.clone());
                 flags.push(iter.next().context("missing exact command")?.clone());
+            }
+            "--allow-root-read" | "--allow-root-write" => {
+                flags.push(flag.clone());
+                flags.push(
+                    iter.next()
+                        .context("missing absolute additional root")?
+                        .clone(),
+                );
             }
             "--reinstall" => {
                 ensure!(!reinstall, "duplicate --reinstall");
@@ -158,10 +184,12 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     text_path(&prefix)?;
     text_path(&root)?;
     let options = LocalOptions::parse(&flags)?;
+    let additional_roots = canonical_launch_roots(options.additional_roots)?;
+    validate_intended_launch_scope(&prefix, &root, &additional_roots)?;
     let name = name.context("missing --name")?;
     validate_name(&name)?;
     let config = Launch {
-        version: 1,
+        version: launch_version(&additional_roots),
         relay: validate_relay(
             &relay.context("missing --relay")?,
             options.allow_remote_https,
@@ -174,6 +202,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
         allow_remote_https: options.allow_remote_https,
         commands: options.commands,
         review_commands: options.review_commands,
+        additional_roots,
     };
     Ok((prefix, config, reinstall))
 }
@@ -208,7 +237,7 @@ pub fn install(args: &[String]) -> Result<()> {
             old == config,
             "reinstall requires exactly the same verified artifact and local authorization"
         );
-        let _lock = prefix.lock_state(false)?;
+        let _lock = lock_scope(&prefix, &old, false)?;
         prefix.ensure_idle()?;
         ensure!(
             get_config(&prefix)? == old,
@@ -220,7 +249,7 @@ pub fn install(args: &[String]) -> Result<()> {
         );
         prefix.publish_binary(&source, &config.sha256)?;
     } else {
-        let _lock = prefix.lock_state(true)?;
+        let _lock = lock_scope(&prefix, &config, true)?;
         prefix.publish_launch(&serialized)?;
         prefix.publish_binary(&source, &config.sha256)?;
     }
@@ -316,7 +345,7 @@ pub fn upgrade(args: &[String]) -> Result<()> {
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
-    let _lock = prefix.lock_state(false)?;
+    let _lock = lock_scope(&prefix, &initial, false)?;
     let current = get_config(&prefix)?;
     ensure!(
         current == initial,
@@ -431,7 +460,7 @@ pub struct Remote {
     _image: BoundInstalledExecutable,
 }
 
-pub fn remote(args: &[String]) -> Result<Remote> {
+pub fn remote(args: &[String], logout: bool) -> Result<Remote> {
     require_unprivileged("run installed remote as a dedicated non-admin device user")?;
     let path = match args {
         [] => std::env::current_exe()?
@@ -449,7 +478,11 @@ pub fn remote(args: &[String]) -> Result<Remote> {
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
-    let store = prefix.lock_state(false)?;
+    let store = if logout {
+        prefix.lock_state(false)?
+    } else {
+        lock_scope(&prefix, &initial, false)?
+    };
     prefix.ensure_idle()?;
     ensure!(
         get_config(&prefix)? == initial,
@@ -585,7 +618,7 @@ pub fn service(args: &[String]) -> Result<()> {
         serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
     prefix.bind_root(&initial.root)?;
     validate_config(&initial, &prefix)?;
-    let _lock = prefix.lock_state(false)?;
+    let _lock = lock_scope(&prefix, &initial, false)?;
     prefix.ensure_idle()?;
     ensure!(
         get_config(&prefix)? == initial,
@@ -604,4 +637,45 @@ pub fn service(args: &[String]) -> Result<()> {
     // stdout is XML only; no scheduler contact, file creation or startup.
     println!("{definition}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_policy_launch_v1_serialization_and_v2_consistency() -> Result<()> {
+        let original = serde_json::json!({
+            "version": 1, "relay": "http://127.0.0.1:9/", "root": "primary",
+            "name": "synthetic", "sha256": "a".repeat(64), "allow_write": false,
+            "allow_remote_https": false, "commands": ["echo exact"]
+        });
+        let legacy: Launch = serde_json::from_value(original.clone())?;
+        assert_eq!(serde_json::to_value(&legacy)?, original);
+        // Exact historic v1 struct field order and pretty JSON bytes; the
+        // omitted empty optional root field must not change the old format.
+        let v1_bytes = format!(
+            "{{\n  \"version\": 1,\n  \"relay\": \"http://127.0.0.1:9/\",\n  \"root\": \"primary\",\n  \"name\": \"synthetic\",\n  \"sha256\": \"{}\",\n  \"allow_write\": false,\n  \"allow_remote_https\": false,\n  \"commands\": [\n    \"echo exact\"\n  ]\n}}",
+            "a".repeat(64)
+        );
+        assert_eq!(serde_json::to_vec_pretty(&legacy)?, v1_bytes.as_bytes());
+        assert!(legacy.additional_roots.is_empty());
+        validate_launch_version(legacy.version, &legacy.additional_roots)?;
+        let absolute = std::env::temp_dir().canonicalize()?;
+        let mut selected = legacy.clone();
+        selected.additional_roots = vec![LaunchRoot {
+            path: absolute,
+            writable: true,
+        }];
+        assert!(validate_launch_version(selected.version, &selected.additional_roots).is_err());
+        selected.version = 2;
+        validate_launch_version(selected.version, &selected.additional_roots)?;
+        let bytes = serde_json::to_vec(&selected)?;
+        let decoded: Launch = serde_json::from_slice(&bytes)?;
+        assert_eq!(decoded, selected);
+        let flags = selected.local_flags(Path::new("prefix"))?;
+        assert_eq!(flags[flags.len() - 2], "--allow-root-write");
+        assert_eq!(selected.commands, legacy.commands);
+        assert!(validate_launch_version(2, &[]).is_err());
+        Ok(())
+    }
 }
