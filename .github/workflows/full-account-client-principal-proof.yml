@@ -1,0 +1,43 @@
+name: Synthetic trusted OAuth client principal through actual MCP transport
+on:
+  push:
+    branches: [test/full-account-client-principal-proof-retry-once]
+permissions:
+  contents: read
+concurrency:
+  group: full-account-client-principal-proof
+  cancel-in-progress: true
+jobs:
+  principal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact proof-only overlay parent, no publication
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/full-account-client-principal-proof-retry-once
+          test "$(git rev-parse HEAD^)" = bd7cbaa12fc15f66cfd8369debf0e39e2b36c81a
+          test "$(git rev-parse HEAD~1^{tree})" = 3ce51be428a73de3ae86d824b9c5121d7410932e
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/full-account-client-principal-proof.yml src/oauth_resource.rs src/relay.rs tests/oauth_client_principal_proof.py"
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-
+      - run: cargo +1.91.1 build --locked --bin server --bin agent
+      - name: Existing real OAuth resource and legacy clients
+        run: python3 -u tests/oauth_resource.py
+      - name: Proof actual selected client principal and synthetic restricted fixture
+        run: python3 -u tests/oauth_client_principal_proof.py

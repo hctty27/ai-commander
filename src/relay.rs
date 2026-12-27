@@ -950,7 +950,11 @@ async fn oauth_metadata(State(s): State<Relay>) -> Response {
         None => status(StatusCode::NOT_FOUND, "OAuth is not configured"),
     }
 }
-async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Response {
+// PROOF OVERLAY ONLY: typed principal from successfully validated introspection.
+#[derive(Clone)]
+struct ProofAuthenticatedClient(Option<String>);
+
+async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Response {
     if let Some(oauth) = &s.oauth {
         if s.owner(req.headers())
             || s.known_device_token(req.headers())
@@ -961,7 +965,10 @@ async fn owner_gate(State(s): State<Relay>, req: Request, next: Next) -> Respons
             return oauth.invalid();
         }
         return match oauth.authorize(bearer(req.headers())).await {
-            Ok(()) => next.run(req).await,
+            Ok(client_id) => {
+                req.extensions_mut().insert(ProofAuthenticatedClient(client_id));
+                next.run(req).await
+            },
             Err(response) => response,
         };
     }
@@ -1929,12 +1936,32 @@ impl ServerHandler for Mcp {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let tool = request.name.to_string();
+        // Synthetic loopback fixture only; no production release or full-mode policy.
+        let proof = std::env::var("AIC_OAUTH_MOCK_LOOPBACK").as_deref() == Ok("1")
+            && std::env::var("AIC_CLIENT_PRINCIPAL_PROOF").as_deref() == Ok("1");
+        let principal = ctx.extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<ProofAuthenticatedClient>())
+            .and_then(|principal| principal.0.as_deref());
+        let authorized_proof = principal == Some("proof-client-a");
         let mut a = Value::Object(request.arguments.unwrap_or_default());
         let value = match tool.as_str() {
+            "list_devices" if proof => {
+                let mut rows = self.0.list_mcp();
+                if !authorized_proof {
+                    rows.as_array_mut().expect("list devices array").retain(|row| row["device_name"] != "synthetic-proof-bound-a");
+                }
+                ok(rows.to_string())
+            },
             "list_devices" => ok(self.0.list_mcp().to_string()),
+            "who_am_i" if proof => ok(match principal {
+                Some("proof-client-a") => "proof-client-A",
+                Some("proof-client-b") => "proof-client-B",
+                _ => "proof-client-unbound",
+            }),
             "who_am_i" => self.0.who_am_i(),
             "review_device_call" => self.0.review(&a),
             name @ ("search_remote_support"
@@ -1954,6 +1981,11 @@ impl ServerHandler for Mcp {
                 || matches!(name, "ping" | "shutdown") =>
             {
                 let id = self.0.select_device(a.get("deviceId"));
+                // Synthetic name stands in for future durable binding. No new agent access.
+                let id = if proof && !authorized_proof {
+                    id.filter(|id| self.0.inner.lock().unwrap().devices.get(id)
+                        .is_some_and(|device| device.name != "synthetic-proof-bound-a"))
+                } else { id };
                 if let Some(id) = id {
                     a.as_object_mut().unwrap().remove("deviceId");
                     let warning = read_argument_advisory(name, &a);
