@@ -33,7 +33,7 @@ first, second, third, outside = (fixture / name for name in ("first", "second", 
 state = fixture / "install" / "state"
 root.mkdir(parents=True, exist_ok=True)
 trusted, ca_key = ca(root, "foreground-synthetic-ca")
-cert, key = leaf(root, trusted, ca_key, "foreground-synthetic-leaf")
+cert, cert_key = leaf(root, trusted, ca_key, "foreground-synthetic-leaf")
 token = secrets.token_urlsafe(32)
 device_id = str(uuid.uuid4())
 device_code = secrets.token_urlsafe(32)
@@ -86,6 +86,7 @@ for key, version, binary in [
         "path": package_path, "helper": digest(helper_bytes),
     }
 assert packages["first"]["agent"] != packages["next"]["agent"]
+print("MOCK STAGE exact synthetic archives and independent pins created", flush=True)
 
 def build_installer(key, origin, bad_helper=False, bad_archive=False):
     selected = packages[key]
@@ -307,7 +308,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain(cert, key)
+ctx.load_cert_chain(cert, cert_key)
+print("MOCK STAGE generated loopback TLS certificate and key loaded", flush=True)
 server.socket = ctx.wrap_socket(server.socket, server_side=True)
 origin = f"https://127.0.0.1:{server.server_address[1]}"
 for key, filename in [("first", "installer-first.ps1"), ("next", "installer-next.ps1")]:

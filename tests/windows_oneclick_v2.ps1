@@ -68,7 +68,7 @@ try {
     $mock = Start-Process -FilePath $python -ArgumentList $mockArgs -PassThru -RedirectStandardOutput (Join-Path $mockDir 'server.out') -RedirectStandardError (Join-Path $mockDir 'server.err')
     $readyPath = Join-Path $mockDir 'ready.json'
     for ($i=0; $i -lt 300 -and -not (Test-Path -LiteralPath $readyPath); $i++) {
-        if ($mock.HasExited) { throw 'loopback mock failed before ready' }
+        if ($mock.HasExited) { throw ('loopback mock failed before ready, exit code='+$mock.ExitCode) }
         Start-Sleep -Milliseconds 200
     }
     $ready = Get-Content -LiteralPath $readyPath -Raw | ConvertFrom-Json
@@ -321,8 +321,19 @@ exit 0
     $primaryFailure = $_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'
     Write-Output ("FAIL primary: " + $primaryFailure)
     Show-Evidence
-    $outPath = Join-Path $mockDir 'server.out'
-    if (Test-Path -LiteralPath $outPath) { Get-Content -LiteralPath $outPath | Select-Object -Last 20 }
+    # Emit only bounded sanitized fixture process diagnostics, never raw
+    # synthetic bearer/code/key contents or parent environment variables.
+    foreach($streamName in @('server.out','server.err')){
+        $outPath=Join-Path $mockDir $streamName
+        if(Test-Path -LiteralPath $outPath){
+            Write-Output ('MOCK PROCESS '+$streamName)
+            Get-Content -LiteralPath $outPath|Select-Object -Last 40|ForEach-Object {
+                $line=($_ -replace '[A-Za-z0-9_-]{40,}','[redacted]')
+                if($line.Length -gt 500){$line=$line.Substring(0,500)+'[truncated]'}
+                Write-Output $line
+            }
+        }
+    }
 } finally {
     if ($mock -and -not $mock.HasExited) {
         Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
