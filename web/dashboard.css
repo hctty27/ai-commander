@@ -156,3 +156,11 @@ html{scroll-padding-block:12px max(76px,env(safe-area-inset-bottom))}
  .intro>div,.section-head>div{flex:1 1 170px}
  .intro #reload,.section-head .count{flex:none;max-width:100%;white-space:nowrap;overflow-wrap:normal}
 }
+
+.pair-step{font-size:14px;margin:20px 0 6px;color:var(--ink);line-height:1.4}
+.install-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;min-width:0}
+.install-tabs button{flex:1 1 125px;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.install-tabs button[aria-pressed=true]{border-color:var(--blue);color:var(--blue);background:#f5f9ff}
+#install-command{font-size:12px;line-height:1.5;max-height:8rem;overflow:auto;user-select:text;overscroll-behavior:contain}
+#install-command:focus-visible{outline:3px solid #80adf7;outline-offset:3px}
+.install-copy{margin-top:8px;width:100%;white-space:normal}

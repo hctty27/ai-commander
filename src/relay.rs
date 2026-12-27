@@ -328,6 +328,11 @@ impl Relay {
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
+            .route("/install/v0.1.0-preview.1/linux.sh", get(install_linux))
+            .route(
+                "/install/v0.1.0-preview.1/windows.ps1",
+                get(install_windows),
+            )
             .route("/admin/session", get(admin_session_status))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
@@ -830,6 +835,18 @@ async fn dashboard_js() -> Response {
     web_asset(
         "text/javascript; charset=utf-8",
         include_str!("../web/dashboard.js"),
+    )
+}
+async fn install_linux() -> Response {
+    web_asset(
+        "text/plain; charset=utf-8",
+        include_str!("../scripts/install-remote-linux.sh"),
+    )
+}
+async fn install_windows() -> Response {
+    web_asset(
+        "text/plain; charset=utf-8",
+        include_str!("../scripts/install-remote-windows.ps1"),
     )
 }
 async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response {
@@ -2176,5 +2193,100 @@ mod read_advisory_tests {
             present_read_advisory(tool, &mut value, warning);
             assert_eq!(value, before);
         }
+    }
+}
+
+#[cfg(test)]
+mod installer_routes_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn versioned_bootstraps_are_exact_public_bytes_without_opening_owner_routes() {
+        let relay = Relay::new(&secret()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, relay.router()).await.unwrap();
+        });
+        let origin = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let js = include_str!("../web/dashboard.js");
+        for (path, expected) in [
+            (
+                "/install/v0.1.0-preview.1/linux.sh",
+                include_bytes!("../scripts/install-remote-linux.sh").as_slice(),
+            ),
+            (
+                "/install/v0.1.0-preview.1/windows.ps1",
+                include_bytes!("../scripts/install-remote-windows.ps1").as_slice(),
+            ),
+        ] {
+            let url = format!("{origin}{path}");
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["content-type"],
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
+            assert!(!response.headers().contains_key("set-cookie"));
+            let bytes = response.bytes().await.unwrap();
+            assert_eq!(bytes.as_ref(), expected);
+            let hash = format!("{:x}", Sha256::digest(expected));
+            assert!(js.contains(&hash));
+            assert!(js.contains(&format!("https://ai-commander.hcsi.cc{path}")));
+            assert_eq!(
+                client.post(&url).send().await.unwrap().status(),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+        }
+        for path in ["/devices", "/audit", "/review/pending"] {
+            assert_eq!(
+                client
+                    .get(format!("{origin}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            client
+                .post(format!("{origin}/device/approve"))
+                .json(&json!({"user_code":"TEST"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let session: Value = client
+            .get(format!("{origin}/admin/session"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(session["authenticated"], false);
+        assert!(session.get("csrf").is_none());
+        assert_eq!(
+            client
+                .get(format!("{origin}/install/unknown/linux.sh"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        task.abort();
     }
 }

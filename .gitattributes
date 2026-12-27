@@ -1,0 +1,2 @@
+/scripts/install-remote-linux.sh text eol=lf
+/scripts/install-remote-windows.ps1 text eol=lf

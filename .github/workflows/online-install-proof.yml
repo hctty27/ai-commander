@@ -1,0 +1,39 @@
+name: One-click online installer regression
+on:
+  push:
+    branches: [main]
+    paths: ['scripts/install-remote-*', 'tests/online_install_linux.py', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
+  pull_request:
+    paths: ['scripts/install-remote-*', 'tests/online_install_linux.py', 'tests/windows_online_install.ps1', '.github/workflows/online-install-proof.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh -n scripts/install-remote-linux.sh && python3 -m py_compile tests/online_install_linux.py && sha256sum scripts/install-remote-linux.sh
+      - run: sudo python3 tests/online_install_linux.py
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install-remote-windows.ps1).Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'installer syntax error' }
+          (Get-FileHash -Algorithm SHA256 scripts/install-remote-windows.ps1).Hash
+          & tests/windows_online_install.ps1
+          if (-not $?) { exit 1 }

@@ -1,5 +1,5 @@
 from playwright.sync_api import sync_playwright
-import json, os
+import json, os, hashlib
 from pathlib import Path
 root=Path(__file__).resolve().parent.parent
 html=(root/'web/index.html').read_text(encoding='utf-8')
@@ -49,6 +49,23 @@ with sync_playwright() as p:
  page.locator('#copy-endpoint').click()
  page.get_by_text('已复制',exact=True).wait_for()
  assert page.evaluate('navigator.clipboard.readText()')=='https://dashboard.test/mcp'
+ # Both pinned commands copy in full, remain localized, and do not fetch scripts.
+ for locale, width in [('zh-CN',320),('en',390),('en',1280)]:
+  page.locator('#lang-zh' if locale=='zh-CN' else '#lang-en').click()
+  page.set_viewport_size({'width':width,'height':900})
+  assert page.locator('#copy-install').inner_text()==('复制命令' if locale=='zh-CN' else 'Copy command')
+  for platform, script, endpoint in [('linux','install-remote-linux.sh','linux.sh'),('windows','install-remote-windows.ps1','windows.ps1')]:
+   page.locator('#install-'+platform).click()
+   assert page.locator('#install-'+platform).get_attribute('aria-pressed')=='true'
+   command=page.locator('#install-command').inner_text()
+   assert 'https://ai-commander.hcsi.cc/install/v0.1.0-preview.1/'+endpoint in command
+   assert hashlib.sha256((root/'scripts'/script).read_bytes()).hexdigest() in command
+   assert '<test-directory>' not in command
+   page.locator('#copy-install').click()
+   assert page.evaluate('navigator.clipboard.readText()')==command
+   assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+ assert not any(path.startswith('/install/') for path,*_ in calls)
+ page.locator('#lang-zh').click()
  page.locator('#pair-code').fill('bad');page.locator('#pair-form button').click()
  page.get_by_text('请求失败（HTTP 400）',exact=True).wait_for()
  assert not page.get_by_text('SECRET NOT FOR DISPLAY',exact=True).count()
