@@ -43,7 +43,7 @@ function Check([bool]$ok,[string]$label){if(-not $ok){throw $label};Say ('PASS '
 function Json($obj){return ConvertTo-Json -InputObject $obj -Depth 12 -Compress}
 # Identity probe is the proven read-only Win32 handle method from
 # windows_structured_acl_candidate.ps1, including volume and link count.
-Add-Type -TypeDefinition @"
+$identitySource=@"
 using System;
 using System.IO;
 using System.ComponentModel;
@@ -171,6 +171,9 @@ try{
     $localHome=Join-Path $base 'ProcessHome'
     New-Item -ItemType Directory -Path $localHome | Out-Null
     $env:USERPROFILE=$localHome;$env:HOME=$localHome;$env:APPDATA=$localHome;$env:LOCALAPPDATA=$localHome;$env:TEMP=$localHome;$env:TMP=$localHome
+    Say 'STAGE compiling read-only native identity probe under actual standard token and fixture temp'
+    Add-Type -TypeDefinition $identitySource -ErrorAction Stop
+    Say 'STAGE native identity probe compiled'
     $originalRoot=Seed 'Original'
     $nativeRoot=Seed 'Native'
     $beforeOriginal=FullSnapshot $originalRoot
@@ -271,20 +274,61 @@ try{
         }
     }
 }
+if($exit -eq 0){Say 'COMPLETE differential and actual standard-account cleanup finished'}
+Say ('REQUESTED EXIT CODE '+$exit)
 exit $exit
 '@
     $worker=Join-Path $base 'worker.ps1'
     $body=$body.Replace('__BASE__',$base).Replace('__SID__',$sid).Replace('__NODE__',$node).Replace('__UPSTREAM__',$upstream).Replace('__ORACLE__',$oracle)
     [IO.File]::WriteAllText($worker,$body,[Text.UTF8Encoding]::new($true))
-    $proc=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $worker)) -PassThru
+    $ps5="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    # Exact emitted worker source must parse under Windows PowerShell 5 before
+    # we attempt the actual standard-account fixture. Do not execute the parser target.
+    $parser=Join-Path $base 'parse-worker.ps1'
+    $parserCode=@'
+param([Parameter(Mandatory=$true)][string]$Target)
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+[System.Management.Automation.Language.Parser]::ParseFile($Target,[ref]$tokens,[ref]$errors)|Out-Null
+if($errors.Count){
+    foreach($error in $errors){Write-Output ("PARSE FAILURE line={0} column={1}: {2}" -f $error.Extent.StartLineNumber,$error.Extent.StartColumnNumber,$error.Message)}
+    exit 1
+}
+Write-Output 'PASS Windows PowerShell parsed actual emitted worker'
+exit 0
+'@
+    [IO.File]::WriteAllText($parser,$parserCode,[Text.UTF8Encoding]::new($true))
+    $parseOut=Join-Path $base 'parser-stdout.txt'
+    $parseErr=Join-Path $base 'parser-stderr.txt'
+    $parse=Start-Process -FilePath $ps5 -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $parser),('"{0}"' -f $worker)) -RedirectStandardOutput $parseOut -RedirectStandardError $parseErr -PassThru
+    $null=$parse.Handle
+    if(-not $parse.WaitForExit(30000)){$parse.Kill();[void]$parse.WaitForExit(10000);throw 'worker parser timeout'}
+    foreach($log in @($parseOut,$parseErr)){if(Test-Path -LiteralPath $log){Get-Content -LiteralPath $log}}
+    if($parse.ExitCode -ne 0){throw 'actual emitted worker failed Windows PowerShell parsing'}
+    $workerOut=Join-Path $base 'worker-stdout.txt'
+    $workerErr=Join-Path $base 'worker-stderr.txt'
+    $proc=Start-Process -FilePath $ps5 -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $worker)) -RedirectStandardOutput $workerOut -RedirectStandardError $workerErr -PassThru
     $null=$proc.Handle
     if(-not $proc.WaitForExit(240000)){throw 'disposable standard-account differential timeout'}
-    if($proc.ExitCode -ne 0){throw 'actual standard-account differential failed'}
+    $proc.WaitForExit()
+    Write-Output ("WORKER PID {0}; exited={1}; exit code={2}" -f $proc.Id,$proc.HasExited,$proc.ExitCode)
+    if($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0){throw 'actual standard-account differential failed'}
+    $reportPath=Join-Path $base 'report.txt'
+    if(-not(Test-Path -LiteralPath $reportPath)){throw 'actual standard-account report missing'}
+    $lines=@(Get-Content -LiteralPath $reportPath -Encoding UTF8)
+    if($lines -cnotcontains 'COMPLETE differential and actual standard-account cleanup finished' -or $lines -cnotcontains 'REQUESTED EXIT CODE 0'){throw 'actual worker completion evidence missing'}
 }catch{$failure=$_.Exception.Message}
 finally{
     if($proc -and -not $proc.HasExited){$proc.Kill();[void]$proc.WaitForExit(10000)}
     $report=Join-Path $base 'report.txt'
     if(Test-Path -LiteralPath $report){Get-Content -LiteralPath $report -Encoding UTF8}
+    foreach($stream in @('worker-stdout.txt','worker-stderr.txt')){
+        $path=Join-Path $base $stream
+        if(Test-Path -LiteralPath $path){
+            Write-Output ('WORKER STREAM '+$stream)
+            Get-Content -LiteralPath $path -TotalCount 200
+        }
+    }
     if($sid){
         Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" | Remove-CimInstance -ErrorAction Stop
         Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction Stop
