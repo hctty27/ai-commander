@@ -1,0 +1,48 @@
+name: One-click preview.1 install actual release proof
+on:
+  push:
+    branches: [test/online-install-preview1-windows-diagnostic-once]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact script blobs and syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse 'HEAD^') -ne '1bab8a03f1bb975d17e3acb672b42c7b141633bc') { throw 'wrong parent' }
+          if ((git rev-parse 'HEAD:scripts/install-remote-windows.ps1') -ne '3374d99a1c183de1600c344a3294f204e0a564db') { throw 'wrong script blob' }
+          if ((git rev-parse 'HEAD:tests/windows_online_install.ps1') -ne '7c91d0dfaba74459648d5f9bd3a3561f33438eb3') { throw 'wrong test blob' }
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install-remote-windows.ps1).Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'installer syntax error' }
+          (Get-FileHash -Algorithm SHA256 scripts/install-remote-windows.ps1).Hash
+      - name: Actual native standard-account download and verified install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $raw = Join-Path $env:RUNNER_TEMP 'installer-raw.ps1'
+          for ($i=1; $i -le 3; $i++) {
+            try {
+              Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/hctty27/ai-commander/$env:GITHUB_SHA/scripts/install-remote-windows.ps1" -OutFile $raw -TimeoutSec 30
+              break
+            } catch {
+              if ($i -eq 3) { throw }
+              Start-Sleep -Seconds 2
+            }
+          }
+          $hash=(Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash
+          Write-Host "RAW_BOOTSTRAP_SHA256=$hash"
+          if ($hash -ine '0c4da37b337ccdd002a4113decc26bd11d322e1fa0918acf2c45c2782b4debcb') { throw 'raw bootstrap checksum mismatch' }
+          & tests/windows_online_install.ps1 -Installer $raw
+          if (-not $?) { exit 1 }
