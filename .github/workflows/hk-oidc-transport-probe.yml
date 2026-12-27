@@ -1,0 +1,43 @@
+name: OIDC HK synthetic transport probe builds
+on:
+  push:
+    branches: [test/hk-oidc-transport-probe-once]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = "8cb9acc6be7aabbec2d2e071ab0af112ac02741c"
+          test "$(git rev-parse '8cb9acc6be7aabbec2d2e071ab0af112ac02741c^{tree}')" = "fea4fe46c5cb968af1b967ef9758820775874587"
+          test "$(git rev-parse HEAD:examples/oidc_public_probe.rs)" = "05878eb55da5c7b80f32b3d2eb33227281247c02"
+          test "$(git rev-parse HEAD:Cargo.lock)" = feb947417af52c1bc93537b5601804174adcfcd9
+          git worktree add --detach "$RUNNER_TEMP/old" 8362e3b194a80e94935f9a845ddef3bde37a4c61
+          test "$(git -C "$RUNNER_TEMP/old" rev-parse HEAD:Cargo.lock)" = c5425e1698e84688d13635002ebc8f1312b2a5b2
+          cp examples/oidc_public_probe.rs "$RUNNER_TEMP/old/examples/"
+      - run: rustup toolchain install 1.91.1 --profile minimal && rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          (cd "$RUNNER_TEMP/old" && CARGO_TARGET_DIR="$RUNNER_TEMP/old-target" cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example oidc_public_probe)
+          cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --example oidc_public_probe
+          cp "$RUNNER_TEMP/old-target/x86_64-unknown-linux-musl/release/examples/oidc_public_probe" evidence/old-probe
+          cp target/x86_64-unknown-linux-musl/release/examples/oidc_public_probe evidence/new-probe
+          (cd evidence && sha256sum old-probe new-probe > SHA256SUMS)
+          file evidence/old-probe evidence/new-probe
+          ! readelf -l evidence/old-probe | grep -q INTERP
+          ! readelf -l evidence/new-probe | grep -q INTERP
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hk-oidc-transport-probes
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
