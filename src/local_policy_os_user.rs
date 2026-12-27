@@ -46,6 +46,23 @@ impl OsUserSubject {
         Ok(Self(format!("uid:{uid}")))
     }
 
+    /// Explicit Linux-root consent is a distinct profile. This is not an
+    /// elevation operation and never manufactures a root subject on behalf
+    /// of an ordinary or set-ID process.
+    #[cfg(target_os = "linux")]
+    pub fn linux_root_current() -> Result<Self> {
+        ensure!(
+            unsafe {
+                libc::getuid() == 0
+                    && libc::geteuid() == 0
+                    && libc::getgid() == 0
+                    && libc::getegid() == 0
+            },
+            "Linux-root consent requires real and effective UID/GID 0"
+        );
+        Ok(Self("uid:0".to_owned()))
+    }
+
     pub fn windows_sid(sid: &str) -> Result<Self> {
         ensure!(sid.len() <= 192, "SID exceeds consent subject bound");
         let mut parts = sid.split('-');
@@ -128,11 +145,15 @@ fn canonical_cwd(cwd: &Path) -> Result<PathBuf> {
 enum AccessMode {
     #[serde(rename = "os-user")]
     OsUser,
+    #[cfg(target_os = "linux")]
+    #[serde(rename = "linux-root")]
+    LinuxRoot,
 }
 
-/// A nested launch.json v3 record of local consent ONLY. Deserialization is
-/// not validation. No client/device grant, privileged token or runtime
-/// authorization is embedded in this record.
+/// Local consent only: existing ordinary launch v3, or explicit Linux
+/// root launch v4. The original Rust name is retained for source compatibility;
+/// the strict serialized access_mode and enclosing schema disambiguate it.
+/// Deserialization is not validation; no client/device grant is embedded.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OsUserReceiptV3 {
@@ -161,6 +182,7 @@ impl OsUserReceiptV3 {
         cwd: &Path,
         relay_origin: &str,
     ) -> Result<Self> {
+        ensure!(subject.as_str() != "uid:0", "ordinary OS-user consent cannot bind root");
         canonical_relay_origin(relay_origin)?;
         Ok(Self {
             access_mode: AccessMode::OsUser,
@@ -169,6 +191,39 @@ impl OsUserReceiptV3 {
             cwd: canonical_cwd(cwd)?,
             relay_origin: relay_origin.to_owned(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn from_confirmed_linux_root_install(cwd: &Path, relay_origin: &str) -> Result<Self> {
+        let subject = OsUserSubject::linux_root_current()?;
+        canonical_relay_origin(relay_origin)?;
+        Ok(Self {
+            access_mode: AccessMode::LinuxRoot,
+            consent_version: 1,
+            consent_subject: subject.as_str().to_owned(),
+            cwd: canonical_cwd(cwd)?,
+            relay_origin: relay_origin.to_owned(),
+        })
+    }
+
+    pub fn is_linux_root(&self) -> bool {
+        match self.access_mode {
+            AccessMode::OsUser => false,
+            #[cfg(target_os = "linux")]
+            AccessMode::LinuxRoot => true,
+        }
+    }
+
+    pub fn launch_version(&self) -> u32 {
+        if self.is_linux_root() { 4 } else { 3 }
+    }
+
+    pub fn wire_access_mode(&self) -> crate::wire::AccessMode {
+        match self.access_mode {
+            AccessMode::OsUser => crate::wire::AccessMode::FullCurrentAccountV1,
+            #[cfg(target_os = "linux")]
+            AccessMode::LinuxRoot => crate::wire::AccessMode::FullLinuxRootV1,
+        }
     }
 
     /// Always validate persisted bytes against actual, freshly observed
@@ -183,9 +238,20 @@ impl OsUserReceiptV3 {
         legacy: LegacyScope,
     ) -> Result<()> {
         ensure!(
-            launch_version == 3,
-            "OS-user receipt requires launch schema v3"
+            launch_version == self.launch_version(),
+            "local access receipt requires its exact launch schema"
         );
+        match self.access_mode {
+            AccessMode::OsUser => ensure!(
+                subject.as_str() != "uid:0",
+                "ordinary OS-user consent cannot bind root"
+            ),
+            #[cfg(target_os = "linux")]
+            AccessMode::LinuxRoot => ensure!(
+                *subject == OsUserSubject::linux_root_current()?,
+                "Linux-root consent subject changed"
+            ),
+        };
         ensure!(
             legacy == LegacyScope::default(),
             "OS-user receipt must not mix legacy authority"
@@ -296,6 +362,52 @@ mod tests {
         ] {
             assert!(OsUserSubject::windows_sid(invalid).is_err(), "{invalid:?}");
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_root_profile_requires_actual_zero_identity() -> Result<()> {
+        // This simple classification test is safe under either actual identity.
+        let actual_root = unsafe {
+            libc::getuid() == 0 && libc::geteuid() == 0
+                && libc::getgid() == 0 && libc::getegid() == 0
+        };
+        let subject = OsUserSubject::linux_root_current();
+        assert_eq!(subject.is_ok(), actual_root);
+        assert!(OsUserSubject::linux_uid(0).is_err());
+        if !actual_root {
+            let fixture = Fixture::new()?;
+            assert!(OsUserReceiptV3::from_confirmed_linux_root_install(&fixture.0, "https://example.invalid").is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "disposable root fixture only; never run on a real user host"]
+    fn actual_linux_root_v4_receipt_disjointness() -> Result<()> {
+        ensure!(std::env::var_os("AIC_TEST_DISPOSABLE_ROOT").is_some(), "disposable root fixture required");
+        let fixture = Fixture::new()?;
+        let origin = "http://127.0.0.1:12345";
+        let root = OsUserSubject::linux_root_current()?;
+        let ordinary = OsUserSubject::linux_uid(1234)?;
+        let receipt = OsUserReceiptV3::from_confirmed_linux_root_install(&fixture.0, origin)?;
+        assert_eq!(serde_json::to_value(&receipt)?, json!({
+            "access_mode":"linux-root", "consent_version":1, "consent_subject":"uid:0",
+            "cwd":fixture.0, "relay_origin":origin
+        }));
+        assert_eq!(receipt.launch_version(), 4);
+        assert_eq!(receipt.wire_access_mode(), crate::wire::AccessMode::FullLinuxRootV1);
+        receipt.validate_launch(4, &root, &fixture.0, origin, LegacyScope::default())?;
+        for version in [1, 2, 3, 5] {
+            assert!(receipt.validate_launch(version, &root, &fixture.0, origin, LegacyScope::default()).is_err());
+        }
+        assert!(receipt.validate_launch(4, &ordinary, &fixture.0, origin, LegacyScope::default()).is_err());
+        assert!(receipt.validate_launch(4, &root, &fixture.0, origin, LegacyScope { allow_write:true, ..Default::default() }).is_err());
+        assert!(OsUserReceiptV3::from_confirmed_local_install(&root, &fixture.0, origin).is_err());
+        let normal = OsUserReceiptV3::from_confirmed_local_install(&ordinary, &fixture.0, origin)?;
+        assert!(normal.validate_launch(4, &root, &fixture.0, origin, LegacyScope::default()).is_err());
         Ok(())
     }
 

@@ -36,7 +36,7 @@ impl OsUserKernel {
         // JSON. Re-derive actual current ordinary token before readiness.
         local.validate_current()?;
         local.receipt().validate_launch(
-            3,
+            local.receipt().launch_version(),
             local.subject(),
             local.cwd(),
             local.relay_origin(),
@@ -46,10 +46,19 @@ impl OsUserKernel {
             !local.protected_paths().is_empty(),
             "OS-account private control paths missing"
         );
-        let context = Arc::new(
-            OsUserPathContext::new(local.cwd(), local.home(), local.protected_paths())
-                .context("initialize actual held OS-user filesystem context")?,
+        ensure!(
+            binding.stamp().access_grant().mode() == local.receipt().wire_access_mode(),
+            "local access profile and authenticated grant mismatch"
         );
+        #[cfg(target_os = "linux")]
+        let context = if local.receipt().is_linux_root() {
+            OsUserPathContext::new_linux_root(local.cwd(), local.home(), local.protected_paths())
+        } else {
+            OsUserPathContext::new(local.cwd(), local.home(), local.protected_paths())
+        };
+        #[cfg(windows)]
+        let context = OsUserPathContext::new(local.cwd(), local.home(), local.protected_paths());
+        let context = Arc::new(context.context("initialize actual held OS-user filesystem context")?);
         let cwd = context.resolve(local.cwd(), OsUserPathIntent::Target)?;
         context.revalidate(&cwd)?;
         ensure!(
