@@ -3,7 +3,7 @@
 param(
  [Parameter(Mandatory=$true)][string]$Definition,
  [Parameter(Mandatory=$true)][string]$Sha256,
- [ValidateSet('Install','Remove')][string]$Action='Install'
+ [ValidateSet('Install','InstallAndStart','Remove')][string]$Action='Install'
 )
 $ErrorActionPreference='Stop'
 $admin=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -77,7 +77,7 @@ if((Read-Host 'Type YES to authorize this exact local action') -cne 'YES'){throw
 if($Action -eq 'Remove'){
  if(!$existing){Write-Host 'Already absent';return}
  Confirm-Exact $existing
- if($existing.State -eq 4){throw 'Stop the exact task first; no forced termination'}
+ if($existing.State -in @(2,4)){throw 'Stop the exact running or queued task first; no forced termination'}
  $folder.DeleteTask($name,0)
  Write-Host 'Task removed. State and remote authorization retained. Review account batch logon right separately.'
  return
@@ -174,9 +174,40 @@ try{
  $plain=[Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
  $registered=$folder.RegisterTaskDefinition($name,$d,18,$principal,$plain,1,$sddl)
  Confirm-Exact $registered
- Write-Host 'Boot task registered but not started. Dedicated account must have Log on as a batch job; coordinate local policy with administrator. Actual boot not verified.'
+ if($Action -eq 'InstallAndStart'){
+   # The candidate image was independently verified while impersonating its
+   # exact ordinary owner. Release that read handle before demand-start.
+   $heldImage.Dispose();$heldImage=$null
+   $scheduler=[IO.Path]::Combine([Environment]::GetFolderPath('System'),'schtasks.exe')
+   & $scheduler /Run /TN ('\'+$name)
+   if($LASTEXITCODE -ne 0){throw 'Scheduler rejected the exact task demand-start.'}
+   $deadline=[DateTime]::UtcNow.AddSeconds(20)
+   do {
+     Start-Sleep -Milliseconds 200
+     $registered=$folder.GetTask($name)
+     if($registered.State -eq 4){break}
+   }while([DateTime]::UtcNow -lt $deadline)
+   Confirm-Exact $registered
+   if($registered.State -ne 4){throw 'Demand-start did not remain running; inspect the device and local task history.'}
+   Write-Host 'Exact ordinary-account boot task is running. Confirm the device is online in the authenticated dashboard. Actual unattended reboot is not verified.'
+ }else{
+   Write-Host 'Boot task registered but not started. Dedicated account must have Log on as a batch job; coordinate local policy with administrator. Actual boot not verified.'
+ }
 }catch{
- if($registered){$folder.DeleteTask($name,0)}
+ # Roll back only our newly registered, exact stopped task. Never force-stop
+ # a queued/running device or delete an unrelated/mismatched definition.
+ if($registered){
+   try{
+     $current=$folder.GetTask($name)
+     Confirm-Exact $current
+     if($current.State -in @(2,4)){
+       Write-Warning 'The exact new task is queued or running; it was not stopped or removed. Inspect it in Task Scheduler.'
+     }else{
+       $folder.DeleteTask($name,0)
+       Write-Warning 'Failed startup: exact newly registered stopped task removed; local installation and pairing retained.'
+     }
+   }catch{Write-Warning 'Automatic rollback could not verify the exact stopped task; inspect Task Scheduler. No force-stop was attempted.'}
+ }
  throw
 }finally{
  if($heldImage){$heldImage.Dispose()}
