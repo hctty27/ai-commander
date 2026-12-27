@@ -681,7 +681,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 elif n==127:n=struct.unpack('!Q',self.file.read(8))[0]
                 assert n<=8192
                 data=self.file.read(n);assert len(data)==n
-                if opcode==8:return ('close',struct.unpack('!H',data[:2])[0] if n>=2 else None)
+                if opcode==8:
+                    self.close_reason=data[2:].decode('utf-8') if n>=2 else ''
+                    return ('close',struct.unpack('!H',data[:2])[0] if n>=2 else None)
                 assert opcode==1
                 return json.loads(data)
             def close(self):
@@ -745,6 +747,83 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('verified handshake never marks online or clears pending',flag==(1,) and next(x for x in rows if x['id']==full_id)['status']=='offline')
         st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
         check('verified dormant handshake still refuses file tool dispatch',st==200 and b['result']['isError'] is True)
+        # Runtime wire negotiates exact authenticated scope only. No real
+        # native kernel is activated in this build, even on valid Ready.
+        runtime_header=('full_grant_runtime_v1',)
+        def runtime_hello(device_id,access_grant,nonce=None):
+            return {**hello_for(device_id,access_grant,nonce),'type':'full_runtime_hello_v1','execution_contract':'os_user_native_v1'}
+        def runtime_ready(w,hello):
+            assert w.status==101
+            w.send(hello);out=w.recv()
+            assert set(out)==set(hello)|{'server_nonce','session_generation'}
+            assert out['type']=='full_runtime_challenge_v1' and all(out[k]==hello[k] for k in hello if k!='type')
+            nonce=out['server_nonce'];assert len(nonce)==43 and base64.urlsafe_b64encode(base64.urlsafe_b64decode(nonce+'=')).decode().rstrip('=')==nonce and nonce!=hello['client_nonce']
+            generation=__import__('uuid').UUID(out['session_generation'])
+            assert generation.int!=0 and str(generation)==out['session_generation']
+            return {**out,'type':'full_runtime_ready_v1'}
+        def runtime_pending(w,ready,label):
+            w.send(ready)
+            check(label,w.recv()==('close',1008) and w.close_reason=='full runtime execution kernel not enabled')
+        with RawFullWs(secrets.token_urlsafe(32),runtime_header) as w:
+            check('runtime requires authentic current device credential',w.status==401)
+        with RawFullWs(legacy_token,runtime_header) as w:
+            check('legacy restricted token cannot request full runtime',w.status==403)
+        with RawFullWs(full_token,('full_grant_handshake_v1','full_grant_runtime_v1')) as w:
+            check('mixed protocol headers are rejected',w.status==400)
+        for malformed in (
+            runtime_hello(full_id,{**grant,'epoch':grant['epoch']+1}),
+            runtime_hello(full_id,{**grant,'client_id_digest':'0'*64}),
+            runtime_hello(str(__import__('uuid').uuid4()),grant),
+            {**runtime_hello(full_id,grant),'execution_contract':'fake-kernel'},
+            {**runtime_hello(full_id,grant),'client_nonce':'bad'},
+            {**runtime_hello(full_id,grant),'unknown_field':True},
+        ):
+            with RawFullWs(full_token,runtime_header) as w:
+                assert w.status==101;w.send(malformed)
+                check('runtime wrong device/grant/contract/nonce/extra hello refused',w.recv()==('close',1008))
+        with RawFullWs(full_token,runtime_header) as w:
+            prior_ready=runtime_ready(w,runtime_hello(full_id,grant))
+            with RawFullWs(full_token) as dup:
+                check('runtime and dormant verify share one device handshake slot',dup.status==409)
+            st,b,_=client_tool(dyn2,'start_process',{'deviceId':full_id,'command':'printf dormant-runtime-check'})
+            check('runtime readiness negotiation cannot route terminal before kernel',st==200 and b['result']['isError'] is True)
+            runtime_pending(w,prior_ready,'exact runtime Ready closes pending kernel without Activated or ReadyAck')
+        with RawFullWs(full_token,runtime_header) as w:
+            fresh=runtime_ready(w,runtime_hello(full_id,grant))
+            check('runtime reconnect uses fresh server nonce and session generation',fresh['server_nonce']!=prior_ready['server_nonce'] and fresh['session_generation']!=prior_ready['session_generation'])
+            w.send(prior_ready)
+            check('runtime replay from prior session refused',w.recv()==('close',1008) and 'readiness binding' in w.close_reason)
+        for field,value in (
+            ('session_generation',str(__import__('uuid').uuid4())),
+            ('server_nonce',secrets.token_urlsafe(32)),
+            ('type','full_runtime_confirm_active_v1'),
+            ('access_grant',{**grant,'epoch':grant['epoch']+1}),
+        ):
+            with RawFullWs(full_token,runtime_header) as w:
+                ready=runtime_ready(w,runtime_hello(full_id,grant));w.send({**ready,field:value})
+                check('runtime wrong readiness stamp/phase refused',w.recv()==('close',1008))
+        with RawFullWs(full_token,runtime_header) as w:
+            ready=runtime_ready(w,runtime_hello(full_id,grant))
+            runtime_pending(w,ready,'fresh exact runtime readiness remains inactive after refusals')
+        with sqlite3.connect(named_db) as con:
+            flag=con.execute('SELECT wire_pending FROM device_bindings WHERE device_id=?',(full_id,)).fetchone()
+            observations=[json.loads(row[0]) for row in con.execute("SELECT event_json FROM audit WHERE json_extract(event_json,'$.device')=?",(full_id,))]
+            runtime_count=con.execute("SELECT count(*) FROM remote_calls WHERE json_extract(record_json,'$.device')=?",(full_id,)).fetchone()[0]
+        check('runtime transcript observations persist only pending kernel, no calls or online state',flag==(1,) and runtime_count==0 and sum(row['event']=='full_runtime_handshake' and row['outcome']=='pending_execution_kernel' for row in observations)==2 and not any(row['event']=='agent_connection' and row['outcome']=='online' for row in observations))
+        rows=req(issuer+'/devices',headers={'Cookie':sess})[1]
+        check('runtime pending kernel remains offline for owner and invisible to unbound client',next(x for x in rows if x['id']==full_id)['status']=='offline' and full_id not in ids_for(access))
+        st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
+        check('runtime pending kernel refuses selected client file dispatch',st==200 and b['result']['isError'] is True)
+        runtime_mid,rv=full_start('synthetic-runtime-revoke-mid-handshake')
+        assert req(issuer+'/device/approve',obj={'user_code':runtime_mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
+        st,ra,_=req(issuer+'/device/poll',obj={'device_code':runtime_mid['device_code'],'code_verifier':rv,'requested_access':mode});assert st==200
+        with RawFullWs(ra['device_token'],runtime_header) as w:
+            ready=runtime_ready(w,runtime_hello(ra['device_id'],ra['access_grant']))
+            check('owner revokes full runtime negotiation before Ready',req(issuer+'/device/revoke',obj={'device_id':ra['device_id']},headers=full_headers)[0]==200)
+            w.send(ready)
+            check('runtime revoked mid-negotiation refuses Ready',w.recv()==('close',1008) and 'authorization changed' in w.close_reason)
+        with RawFullWs(ra['device_token'],runtime_header) as w:
+            check('revoked runtime token cannot reconnect',w.status==401)
         # Actual ordinary-account installed native agent -> signed owner pair ->
         # actual TLS WSS dormant verification. This is not a native Executor.
         import select, stat
@@ -906,11 +985,20 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         temp_pair,temp_v=full_start('synthetic-full-client-revoke-mid-handshake')
         assert req(issuer+'/device/approve',obj={'user_code':temp_pair['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200
         st,temp_ack,_=req(issuer+'/device/poll',obj={'device_code':temp_pair['device_code'],'code_verifier':temp_v,'requested_access':mode});assert st==200
-        with RawFullWs(temp_ack['device_token']) as w:
+        rt_pair,rt_v=full_start('synthetic-runtime-client-revoke-mid-handshake')
+        assert req(issuer+'/device/approve',obj={'user_code':rt_pair['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200
+        st,rt_ack,_=req(issuer+'/device/poll',obj={'device_code':rt_pair['device_code'],'code_verifier':rt_v,'requested_access':mode});assert st==200
+        with RawFullWs(temp_ack['device_token']) as w, RawFullWs(rt_ack['device_token'],runtime_header) as rw:
             temp_confirm=challenge_for(w,hello_for(temp_ack['device_id'],temp_ack['access_grant']))
+            rt_ready=runtime_ready(rw,runtime_hello(rt_ack['device_id'],rt_ack['access_grant']))
             check('actual issuer revokes selected client family',req(issuer+'/revoke',form={'client_id':temp_client,'token':temp_access})[0]==200)
             w.send(temp_confirm)
             check('selected OAuth grant revoked mid-handshake refuses verified ack',w.recv()==('close',1008))
+            rw.send(rt_ready)
+            check('selected OAuth grant revoked mid-runtime refuses readiness',rw.recv()==('close',1008) and 'authorization changed' in rw.close_reason)
+        with RawFullWs(rt_ack['device_token'],runtime_header) as w:
+            check('revoked selected OAuth grant blocks new runtime handshake',w.status==403)
+        assert req(issuer+'/device/revoke',obj={'device_id':rt_ack['device_id']},headers=full_headers)[0]==200
         with RawFullWs(temp_ack['device_token']) as w:
             check('revoked selected OAuth grant blocks new dormant handshake',w.status==403)
         assert req(issuer+'/device/revoke',obj={'device_id':temp_ack['device_id']},headers=full_headers)[0]==200
@@ -928,6 +1016,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
         check('named DCR and CIMD grants survive restart with exact registration policies',mcp(dyn2)[0]==200 and mcp(ca_access)[0]==200)
         check('pending full selection and WSS refusal survive real relay restart',full_ws()==403 and full_id in ids_for(dyn2) and full_id not in ids_for(access))
+        with RawFullWs(full_token,runtime_header) as w:
+            ready=runtime_ready(w,runtime_hello(full_id,grant))
+            runtime_pending(w,ready,'runtime readiness remains pending after actual persisted relay restart')
         with RawFullWs(full_token) as w:
             restart_confirm=challenge_for(w,hello_for(full_id,grant))
             verified(w,restart_confirm,'durable exact grant can verify fresh dormant handshake after restart')

@@ -172,11 +172,40 @@ with tempfile.TemporaryDirectory(prefix='aic-durable-binding-') as td:
         assert len(old)==1 and old[0].get('binding_stamp') is None
         old_id=old[0]['id']
         grant=str(uuid.uuid4())
-        # Sole binding creation is offline synthetic fixture setup; no product
-        # binding creation, policy migration, or full-account runtime route.
+        # This historical fixture previously used a seeded nonpending binding
+        # and a legacy restricted transport to test result stamps. Now a
+        # bound device must never use that legacy protocol, irrespective of
+        # the persisted marker. Retain the pre-binding real read and seed one
+        # explicitly synthetic stamped old record to exercise fail-closed
+        # history and epoch handling without claiming execution.
+        cred_path=lab/(roots[0]+'-state')/'credential.json'
+        cred_bytes=cred_path.read_bytes()
+        device_token=json.loads(cred_bytes)['device_token']
+        new=dict(old[0])
+        new_id=str(uuid.uuid4())
+        new.update(id=new_id,deferred=True,binding_stamp={'grant_id':grant,'epoch':1,
+                    'client_id_digest':list(hashlib.sha256(b'proof-client-a').digest())})
         with sqlite3.connect(db) as con:
             con.execute('INSERT INTO device_bindings(device_id,client_id,grant_id,epoch,wire_pending) VALUES(?,?,?,?,0)',(chosen,'proof-client-a',grant,1))
-        server_up();check('exact paired IDs and original credentials resume after binding DB restart',agents_up(roots)==ids)
+            con.execute('INSERT INTO remote_calls(id,created,status,record_json) VALUES(?,?,?,?)',
+                        (new_id,new['created'],new['status'],json.dumps(new)))
+        def bound_wire_status(runtime=False):
+            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+            h={'Authorization':'Bearer '+device_token,'Connection':'Upgrade','Upgrade':'websocket',
+               'Sec-WebSocket-Version':'13','Sec-WebSocket-Key':base64.b64encode(os.urandom(16)).decode()}
+            if runtime:h['X-Aic-Handshake']='full_grant_runtime_v1'
+            try:
+                conn.request('GET','/agent',headers=h)
+                return conn.getresponse().status
+            finally:conn.close()
+        def bound_offline():
+            return any(r['id']==chosen and r['status']=='offline' for r in req('/devices',owner)[1])
+        def legacy_only():
+            return agents_up((roots[1],))=={roots[1]:ordinary}
+        server_up()
+        check('original unbound credential resumes after binding DB restart',legacy_only())
+        check('stored false pending marker cannot enable bound legacy WSS or unsigned runtime',
+              bound_wire_status()==403 and bound_wire_status(True)==403 and bound_offline() and cred_path.read_bytes()==cred_bytes)
         sa,sb,sl=sessions()
         check('selected authenticated A sees both devices',visible(accepted,sa)=={chosen,ordinary})
         for token,sid in ((second,sb),(legacy,sl)):
@@ -186,34 +215,25 @@ with tempfile.TemporaryDirectory(prefix='aic-durable-binding-') as td:
             check('unbound caller cannot query pre-binding call result',denied(result(token,sid,old_id)))
         check('pre-binding retained result hidden even from selected client A',denied(result(accepted,sa,old_id)))
         check('trusted principal is not caller meta or header',denied(call(second,sb,'read_file',{'deviceId':chosen,'path':'proof.txt','client_id':'proof-client-a'},extra={'X-Aic-Client-Id':'proof-client-a'})))
-        check('selected A actual WSS read succeeds','synthetic-proof-bound-a' in rendered(read(accepted,sa,chosen)))
+        check('selected A cannot dispatch bound native read without activated runtime',denied(read(accepted,sa,chosen)))
         check('bound native history refused until grant-scoped migration',denied(call(accepted,sa,'get_recent_tool_calls',{'deviceId':chosen})))
-        rows=read_rows(db,chosen)
-        stamped=[x for x in rows if x.get('binding_stamp')]
-        assert len(stamped)==1
-        new=stamped[0];new_id=new['id'];assert new['binding_stamp']['grant_id']==grant and new['binding_stamp']['epoch']==1
-        check('selected A can retrieve exact current grant result',not denied(result(accepted,sa,new_id)))
-        for token,sid in ((second,sb),(legacy,sl)):
-            check('guessed current grant call ID is denied',denied(result(token,sid,new_id)))
+        check('no executable records added to bound device',len(read_rows(db,chosen))==2)
+        for token,sid in ((accepted,sa),(second,sb),(legacy,sl)):
+            check('synthetic same-epoch history hidden without native readiness',denied(result(token,sid,new_id)) and all(r['call_id']!=new_id for r in list_calls(token,sid)))
         stop_all()
-        # Mark the actual existing call deferred solely to exercise the
-        # historical deferred-list filter independently of scheduling speed.
-        new['deferred']=True
-        with sqlite3.connect(db) as con:
-            con.execute('UPDATE remote_calls SET record_json=? WHERE id=?',(json.dumps(new),new_id))
-        server_up();check('binding and same credentials survive second restart',agents_up(roots)==ids)
+        server_up()
+        check('binding and legacy credential survive second restart without activating bound transport',legacy_only() and bound_wire_status()==403 and bound_offline() and cred_path.read_bytes()==cred_bytes)
         sa,sb,sl=sessions()
-        check('current grant retained result survives restart',not denied(result(accepted,sa,new_id)))
-        check('selected A sees current grant deferred result',any(r['call_id']==new_id for r in list_calls(accepted,sa)))
-        for token,sid in ((second,sb),(legacy,sl)):
-            check('unbound deferred history and guessed ID hidden after restart',all(r['call_id']!=new_id for r in list_calls(token,sid)) and denied(result(token,sid,new_id)))
+        for token,sid in ((accepted,sa),(second,sb),(legacy,sl)):
+            check('bound retained history still denied after restart',all(r['call_id']!=new_id for r in list_calls(token,sid)) and denied(result(token,sid,new_id)))
         stop_all()
         with sqlite3.connect(db) as con:
             con.execute('UPDATE device_bindings SET epoch=2 WHERE device_id=?',(chosen,))
-        server_up();check('synthetic epoch rollover resumes restricted devices',agents_up(roots)==ids)
+        server_up()
+        check('synthetic epoch rollover does not unlock bound legacy WSS',legacy_only() and bound_wire_status()==403 and bound_offline())
         sa,sb,sl=sessions()
         check('old grant epoch result and deferred listing invalidated',denied(result(accepted,sa,new_id)) and all(r['call_id']!=new_id for r in list_calls(accepted,sa)))
-        check('new epoch allows selected client only','synthetic-proof-bound-a' in rendered(read(accepted,sa,chosen)) and denied(call(second,sb,'read_file',{'deviceId':chosen,'path':'proof.txt'})))
+        check('new epoch preserves selected visibility only and cannot dispatch',visible(accepted,sa)=={chosen,ordinary} and visible(second,sb)=={ordinary} and denied(read(accepted,sa,chosen)) and denied(call(second,sb,'read_file',{'deviceId':chosen,'path':'proof.txt'})))
         # MCP bearer is not an owner browser/admin credential.
         check('client cannot invoke owner revoke route',req('/device/revoke',accepted,{'device_id':chosen})[0]==401)
         check('owner revokes device',req('/device/revoke',owner,{'device_id':chosen})[0]==200)
@@ -232,4 +252,4 @@ with tempfile.TemporaryDirectory(prefix='aic-durable-binding-') as td:
     finally:
         stop_all()
         httpd.shutdown();httpd.server_close()
-print('PASS dormant durable binding, restricted real WSS and DB restart only; no full-mode activated',flush=True)
+print('PASS dormant durable binding, actual unbound WSS, bound legacy downgrade refused and DB restart; no full-mode activated',flush=True)

@@ -11,7 +11,9 @@ use crate::{
     wire::{
         AccessGrant, CLOSE_DUPLICATE, CLOSE_REVOKED, CLOSE_SHUTDOWN, FULL_GRANT_HANDSHAKE_HEADER,
         FULL_GRANT_HANDSHAKE_VERSION, FULL_GRANT_MAX_FRAME, FULL_GRANT_TIMEOUT_SECS,
-        FullGrantFrame, FullGrantStatus, Job, Reply, challenge, digest, fail, ok, secret,
+        FULL_RUNTIME_HANDSHAKE_MAX_FRAME, FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS,
+        FULL_RUNTIME_HANDSHAKE_VERSION, FullGrantFrame, FullGrantStatus, FullRuntimeContract,
+        FullRuntimeFrame, FullRuntimeTranscript, Job, Reply, challenge, digest, fail, ok, secret,
     },
 };
 use anyhow::{Result, ensure};
@@ -115,7 +117,10 @@ impl Device {
         self.binding_stamp() == c.binding_stamp
     }
     fn wire_ready(&self) -> bool {
-        self.binding.as_ref().is_none_or(|b| !b.wire_pending())
+        // A durable marker alone cannot authorize the legacy execution wire.
+        // No bound runtime session can be active until its native kernel and
+        // exact typed readiness exchange are integrated.
+        self.binding.is_none()
     }
 }
 #[derive(Clone)]
@@ -1663,12 +1668,14 @@ async fn audit_list(State(s): State<Relay>, h: HeaderMap) -> Response {
     }
     Json(json!(s.inner.lock().unwrap().audit)).into_response()
 }
-// A snapshot may be taken only for a pending full device with the exact
-// authenticated current bearer digest and no ordinary online connection.
-fn pending_full_snapshot(
+// A snapshot requires a bound full device, exact authenticated current
+// bearer, and no ordinary connection. Dormant verify additionally requires
+// the original pending marker; runtime never infers readiness from it.
+fn bound_full_snapshot(
     i: &Inner,
     id: Uuid,
     token_hash: &[u8; 32],
+    require_pending: bool,
 ) -> Option<(String, AccessGrant)> {
     if !i.healthy {
         return None;
@@ -1677,7 +1684,10 @@ fn pending_full_snapshot(
     if device.revoked || device.conn.is_some() || !bool::from(device.token_hash.ct_eq(token_hash)) {
         return None;
     }
-    let binding = device.binding.as_ref().filter(|b| b.wire_pending())?;
+    let binding = device
+        .binding
+        .as_ref()
+        .filter(|b| !require_pending || b.wire_pending())?;
     Some((
         binding.exact_client_id().to_owned(),
         binding.access_grant()?,
@@ -1691,18 +1701,29 @@ impl Relay {
         token_hash: &[u8; 32],
         f: impl FnOnce(&mut Inner, &AccessGrant) -> Option<R>,
     ) -> Option<R> {
+        self.with_current_bound_full(id, token_hash, true, f)
+    }
+
+    fn with_current_bound_full<R>(
+        &self,
+        id: Uuid,
+        token_hash: &[u8; 32],
+        require_pending: bool,
+        f: impl FnOnce(&mut Inner, &AccessGrant) -> Option<R>,
+    ) -> Option<R> {
         // Relay snapshot first, release lock, then issuer -> relay ordering.
         // No mutex crosses a WSS await. Revalidate exact binding and bearer
         // under the same issuer lock used by pairing/revocation.
         let (client, grant) = {
             let i = self.inner.lock().unwrap();
-            pending_full_snapshot(&i, id, token_hash)?
+            bound_full_snapshot(&i, id, token_hash, require_pending)?
         };
         self.pairing_issuer
             .as_ref()?
             .with_pairing_client(&client, |_| {
                 let mut i = self.inner.lock().unwrap();
-                let (current_client, current_grant) = pending_full_snapshot(&i, id, token_hash)?;
+                let (current_client, current_grant) =
+                    bound_full_snapshot(&i, id, token_hash, require_pending)?;
                 if current_client != client || current_grant != grant {
                     return None;
                 }
@@ -1867,12 +1888,166 @@ async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut sock
     }
 }
 
+// Runtime negotiation is a separate protocol. The exact authenticated
+// transcript is prepared for a future native kernel, but this build never
+// acknowledges readiness, installs a Connection, or sends an executable Job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentWire {
+    Legacy,
+    Verify,
+    Runtime,
+}
+
+async fn runtime_frame_recv(
+    socket: &mut WebSocket,
+    deadline: tokio::time::Instant,
+) -> Option<FullRuntimeFrame> {
+    let message = tokio::time::timeout_at(deadline, socket.next())
+        .await
+        .ok()??
+        .ok()?;
+    let Message::Text(text) = message else {
+        return None;
+    };
+    if text.len() > FULL_RUNTIME_HANDSHAKE_MAX_FRAME {
+        return None;
+    }
+    let frame: FullRuntimeFrame = serde_json::from_str(text.as_str()).ok()?;
+    frame.valid().then_some(frame)
+}
+
+async fn runtime_frame_send(
+    socket: &mut WebSocket,
+    deadline: tokio::time::Instant,
+    frame: &FullRuntimeFrame,
+) -> bool {
+    let Ok(text) = serde_json::to_string(frame) else {
+        return false;
+    };
+    if !frame.valid() || text.len() > FULL_RUNTIME_HANDSHAKE_MAX_FRAME {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout_at(deadline, socket.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn full_runtime_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut socket: WebSocket) {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
+    let generation = Uuid::new_v4();
+    let Some(grant) = s.with_current_bound_full(id, &token_hash, false, |i, grant| {
+        if i.full_handshake_slots.contains_key(&id) {
+            return None;
+        }
+        i.full_handshake_slots.insert(id, generation);
+        Some(grant.clone())
+    }) else {
+        send_agent_close(&mut socket, 1008, "full runtime handshake unavailable").await;
+        return;
+    };
+    let _slot = FullHandshakeSlot {
+        relay: s.clone(),
+        device: id,
+        generation,
+    };
+    let Some(hello @ FullRuntimeFrame::Hello { .. }) =
+        runtime_frame_recv(&mut socket, deadline).await
+    else {
+        send_agent_close(&mut socket, 1008, "invalid full runtime hello").await;
+        return;
+    };
+    let FullRuntimeFrame::Hello {
+        device_id,
+        access_grant,
+        client_nonce,
+        execution_contract,
+    } = &hello
+    else {
+        return;
+    };
+    if *device_id != id
+        || access_grant != &grant
+        || *execution_contract != FullRuntimeContract::OsUserNativeV1
+    {
+        send_agent_close(&mut socket, 1008, "full runtime grant mismatch").await;
+        return;
+    }
+    let Ok(mut transcript) = FullRuntimeTranscript::begin(&hello) else {
+        send_agent_close(&mut socket, 1008, "invalid full runtime transcript").await;
+        return;
+    };
+    if s.with_current_bound_full(id, &token_hash, false, |i, current| {
+        (current == &grant && i.full_handshake_slots.get(&id) == Some(&generation)).then_some(())
+    })
+    .is_none()
+    {
+        send_agent_close(&mut socket, 1008, "full runtime authorization changed").await;
+        return;
+    }
+    let mut server_nonce = secret();
+    while &server_nonce == client_nonce {
+        server_nonce = secret();
+    }
+    let challenge = FullRuntimeFrame::Challenge {
+        device_id: id,
+        access_grant: grant.clone(),
+        client_nonce: client_nonce.clone(),
+        execution_contract: *execution_contract,
+        server_nonce,
+        session_generation: generation,
+    };
+    if transcript.observe(&challenge).is_err()
+        || !runtime_frame_send(&mut socket, deadline, &challenge).await
+    {
+        return;
+    }
+    let Some(ready @ FullRuntimeFrame::Ready { .. }) =
+        runtime_frame_recv(&mut socket, deadline).await
+    else {
+        send_agent_close(&mut socket, 1008, "invalid full runtime readiness frame").await;
+        return;
+    };
+    if transcript.observe(&ready).is_err() {
+        send_agent_close(&mut socket, 1008, "invalid full runtime readiness binding").await;
+        return;
+    }
+    if s.with_current_bound_full(id, &token_hash, false, |i, current| {
+        if current != &grant || i.full_handshake_slots.get(&id) != Some(&generation) {
+            return None;
+        }
+        // Record negotiation only, never the unverified peer's actual kernel
+        // state. No persistence of readiness or active grant occurs here.
+        audit(
+            i,
+            Some(id),
+            "full_runtime_handshake",
+            None,
+            "pending_execution_kernel",
+        );
+        i.healthy.then_some(())
+    })
+    .is_none()
+    {
+        send_agent_close(&mut socket, 1008, "full runtime authorization changed").await;
+        return;
+    }
+    transcript.abort();
+    send_agent_close(
+        &mut socket,
+        1008,
+        "full runtime execution kernel not enabled",
+    )
+    .await;
+}
+
 async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
     let Some(token) = bearer(&h) else {
         return status(StatusCode::UNAUTHORIZED, "device token required");
     };
     let sha = digest(token);
-    let (id, full_handshake) = {
+    let (id, wire) = {
         let i = s.inner.lock().unwrap();
         if !i.healthy {
             return status(
@@ -1890,14 +2065,18 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         // Do not evict an authenticated live connection: the HTTP check is
         // repeated after upgrade to handle simultaneous duplicate handshakes.
         let mut requested = h.get_all(FULL_GRANT_HANDSHAKE_HEADER).iter();
-        let full = match requested.next() {
-            None => false,
-            Some(v)
-                if v.to_str().ok() == Some(FULL_GRANT_HANDSHAKE_VERSION)
-                    && requested.next().is_none() =>
-            {
-                true
-            }
+        let wire = match requested.next() {
+            None => AgentWire::Legacy,
+            Some(v) if requested.next().is_none() => match v.to_str().ok() {
+                Some(FULL_GRANT_HANDSHAKE_VERSION) => AgentWire::Verify,
+                Some(FULL_RUNTIME_HANDSHAKE_VERSION) => AgentWire::Runtime,
+                _ => {
+                    return status(
+                        StatusCode::BAD_REQUEST,
+                        "invalid full grant handshake protocol",
+                    );
+                }
+            },
             _ => {
                 return status(
                     StatusCode::BAD_REQUEST,
@@ -1905,16 +2084,38 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
                 );
             }
         };
-        let pending = d.binding.as_ref().is_some_and(|b| b.wire_pending());
-        if pending != full {
+        let permitted = match wire {
+            AgentWire::Legacy => d.binding.is_none(),
+            AgentWire::Verify => d.binding.as_ref().is_some_and(|b| b.wire_pending()),
+            AgentWire::Runtime => d.binding.is_some(),
+        };
+        if !permitted {
             return status(StatusCode::FORBIDDEN, "full grant handshake mode mismatch");
         }
-        if d.conn.is_some() || (full && i.full_handshake_slots.contains_key(id)) {
+        if d.conn.is_some()
+            || (wire != AgentWire::Legacy && i.full_handshake_slots.contains_key(id))
+        {
             return status(StatusCode::CONFLICT, "device already connected");
         }
-        (*id, full)
+        (*id, wire)
     };
-    if full_handshake {
+    if wire == AgentWire::Runtime {
+        if s.with_current_bound_full(id, &sha, false, |i, _| {
+            (!i.full_handshake_slots.contains_key(&id)).then_some(())
+        })
+        .is_none()
+        {
+            return status(
+                StatusCode::FORBIDDEN,
+                "full runtime authorization unavailable",
+            );
+        }
+        return ws
+            .max_message_size(FULL_RUNTIME_HANDSHAKE_MAX_FRAME)
+            .max_frame_size(FULL_RUNTIME_HANDSHAKE_MAX_FRAME)
+            .on_upgrade(move |socket| full_runtime_handshake(s, id, sha, socket));
+    }
+    if wire == AgentWire::Verify {
         if s.with_current_pending_full(id, &sha, |i, _| {
             (!i.full_handshake_slots.contains_key(&id)).then_some(())
         })
@@ -1962,10 +2163,9 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: 
         } else {
             match i.devices.get_mut(&id).filter(|d| !d.revoked) {
                 None => Some((CLOSE_REVOKED, "device revoked")),
-                Some(d) if d.binding.as_ref().is_some_and(|b| b.wire_pending()) => Some((
-                    1008,
-                    "full device grant awaits verified native wire handshake",
-                )),
+                Some(d) if d.binding.is_some() => {
+                    Some((1008, "full device grant requires typed native runtime"))
+                }
                 Some(d) if d.conn.is_some() => Some((CLOSE_DUPLICATE, "device already connected")),
                 Some(d) => {
                     d.conn = Some(Connection {
@@ -3374,70 +3574,73 @@ mod stale_wire_pending_tests {
     use crate::device_binding::DeviceBinding;
 
     #[tokio::test]
-    async fn pending_binding_refuses_even_artificial_stale_connection() {
-        let relay = Relay::new(&secret()).unwrap();
-        let id = Uuid::new_v4();
-        let generation = Uuid::new_v4();
-        let grant = DeviceBinding::new("fixture-A".into(), Uuid::new_v4(), 1).unwrap();
-        let call_id = Uuid::new_v4();
-        let mut record = RecordedCall::new(call_id, id, "read_file".into());
-        record.binding_stamp = Some(grant.stamp());
-        record.deferred = true;
-        let (queue, mut rx) = mpsc::channel(1);
-        let (stop, _stopped) = watch::channel(ConnectionStop::Running);
-        {
-            let mut i = relay.inner.lock().unwrap();
-            i.devices.insert(
-                id,
-                Device {
-                    name: "synthetic".into(),
-                    token_hash: digest(&secret()),
-                    revoked: false,
-                    conn: Some(Connection {
-                        generation,
-                        release_version: None,
-                        queue,
-                        stop,
-                    }),
-                    binding: Some(grant),
-                },
-            );
-            i.calls.insert(call_id, record);
-        }
-        assert_eq!(
-            relay.list_mcp_for(Some("fixture-A"))[0]["status"],
-            "offline"
-        );
-        assert!(relay.select_device(None, Some("fixture-A")).is_none());
-        assert!(!relay.mark_executing(id, generation, call_id));
-        assert_eq!(
-            relay.call_result(call_id, Some("fixture-A"))["isError"],
-            true
-        );
-        assert_eq!(
-            relay.recent_deferred(20, Some("fixture-A"))["content"][0]["text"],
-            "[]"
-        );
-        assert_eq!(
-            relay
-                .dispatch_mcp(
+    async fn bound_grant_refuses_even_artificial_stale_legacy_connection() {
+        for pending in [true, false] {
+            let relay = Relay::new(&secret()).unwrap();
+            let id = Uuid::new_v4();
+            let generation = Uuid::new_v4();
+            let grant =
+                DeviceBinding::restored("fixture-A".into(), Uuid::new_v4(), 1, pending).unwrap();
+            let call_id = Uuid::new_v4();
+            let mut record = RecordedCall::new(call_id, id, "read_file".into());
+            record.binding_stamp = Some(grant.stamp());
+            record.deferred = true;
+            let (queue, mut rx) = mpsc::channel(1);
+            let (stop, _stopped) = watch::channel(ConnectionStop::Running);
+            {
+                let mut i = relay.inner.lock().unwrap();
+                i.devices.insert(
                     id,
-                    "read_file".into(),
-                    json!({"path":"synthetic"}),
-                    Some("fixture-A"),
-                )
-                .await["isError"],
-            true
-        );
-        assert_eq!(
-            relay
-                .dispatch_inner(id, "shutdown".into(), json!({}), None, None, true)
-                .await["isError"],
-            true
-        );
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+                    Device {
+                        name: "synthetic".into(),
+                        token_hash: digest(&secret()),
+                        revoked: false,
+                        conn: Some(Connection {
+                            generation,
+                            release_version: None,
+                            queue,
+                            stop,
+                        }),
+                        binding: Some(grant),
+                    },
+                );
+                i.calls.insert(call_id, record);
+            }
+            assert_eq!(
+                relay.list_mcp_for(Some("fixture-A"))[0]["status"],
+                "offline"
+            );
+            assert!(relay.select_device(None, Some("fixture-A")).is_none());
+            assert!(!relay.mark_executing(id, generation, call_id));
+            assert_eq!(
+                relay.call_result(call_id, Some("fixture-A"))["isError"],
+                true
+            );
+            assert_eq!(
+                relay.recent_deferred(20, Some("fixture-A"))["content"][0]["text"],
+                "[]"
+            );
+            assert_eq!(
+                relay
+                    .dispatch_mcp(
+                        id,
+                        "read_file".into(),
+                        json!({"path":"synthetic"}),
+                        Some("fixture-A"),
+                    )
+                    .await["isError"],
+                true
+            );
+            assert_eq!(
+                relay
+                    .dispatch_inner(id, "shutdown".into(), json!({}), None, None, true)
+                    .await["isError"],
+                true
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
     }
 }

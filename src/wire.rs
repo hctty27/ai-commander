@@ -250,6 +250,10 @@ impl FullGrantFrame {
     }
 }
 
+#[path = "wire_full_runtime.rs"]
+mod full_runtime;
+pub use full_runtime::*;
+
 // Device self-revocation is separate from owner administration and MCP.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
