@@ -1,0 +1,47 @@
+name: Combined dashboard and release notice proof
+on:
+  push:
+    branches:
+      - 'experiment/combined-dashboard-*'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: combined-dashboard-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Combined actual browser release notice, version ordering and neutral theme
+        run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
+      - name: Approved visual layout and neutral UI, both themes and both languages
+        run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
+      - name: Existing locale and authentication/copy regression
+        if: matrix.engine == 'chromium'
+        run: python3 -u tests/dashboard_i18n.py
+      - name: Full combined mobile matrix and interaction regression
+        if: always()
+        run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: combined-dashboard-${{ matrix.engine }}-simulated
+          path: |
+            apple-dashboard-preview/*.png
+            dashboard-mobile-screenshots/*.png
+            aic-dashboard-*.png
+          if-no-files-found: warn
