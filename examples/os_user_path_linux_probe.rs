@@ -13,6 +13,8 @@ use std::{
 pub(crate) enum OsUserPathIntent {
     Target,
     Entry,
+    // Match the native module's read-only traversal intent.
+    TraversalEntry,
 }
 pub(crate) struct ResolvedOsUserPath {
     pub(crate) requested: PathBuf,

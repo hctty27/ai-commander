@@ -9,6 +9,8 @@ fn main() {
 pub(crate) enum OsUserPathIntent {
     Target,
     Entry,
+    // Match the native module's read-only traversal intent.
+    TraversalEntry,
 }
 #[cfg(windows)]
 #[path = "../src/os_user_path_windows.rs"]
