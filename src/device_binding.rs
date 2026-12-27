@@ -1,4 +1,5 @@
 //! Relay-side durable exact client binding and explicit typed runtime activation marker.
+use crate::wire::{AccessMode, FullRuntimeContract};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -14,6 +15,7 @@ pub(crate) struct DeviceBinding {
     epoch: u64,
     wire_pending: bool,
     runtime_activated: bool,
+    access_mode: AccessMode,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,9 +23,20 @@ pub(crate) struct BindingStamp {
     grant_id: Uuid,
     epoch: u64,
     client_id_digest: [u8; 32],
+    #[serde(default = "ordinary_mode", skip_serializing_if = "is_ordinary_mode")]
+    access_mode: AccessMode,
+}
+fn ordinary_mode() -> AccessMode {
+    AccessMode::FullCurrentAccountV1
+}
+fn is_ordinary_mode(mode: &AccessMode) -> bool {
+    *mode == ordinary_mode()
 }
 impl DeviceBinding {
     pub(crate) fn new(client_id: String, grant_id: Uuid, epoch: u64) -> Result<Self> {
+        Self::new_mode(client_id, grant_id, epoch, ordinary_mode())
+    }
+    pub(crate) fn new_mode(client_id: String, grant_id: Uuid, epoch: u64, access_mode: AccessMode) -> Result<Self> {
         ensure!(
             valid_client_id(&client_id),
             "invalid durable client identity"
@@ -38,6 +51,7 @@ impl DeviceBinding {
             epoch,
             wire_pending: true,
             runtime_activated: false,
+            access_mode,
         })
     }
     pub(crate) fn restored(
@@ -55,14 +69,39 @@ impl DeviceBinding {
         wire_pending: bool,
         contract: Option<&str>,
     ) -> Result<Self> {
-        let mut binding = Self::new(client_id, grant_id, epoch)?;
+        Self::restored_mode(client_id, grant_id, epoch, wire_pending, ordinary_mode(), contract)
+    }
+    pub(crate) fn restored_mode(
+        client_id: String,
+        grant_id: Uuid,
+        epoch: u64,
+        wire_pending: bool,
+        mode: AccessMode,
+        contract: Option<&str>,
+    ) -> Result<Self> {
+        let mut binding = Self::new_mode(client_id, grant_id, epoch, mode)?;
         binding.wire_pending = wire_pending;
-        binding.runtime_activated = match contract {
-            None => false,
-            Some("os_user_native_v1") if !wire_pending => true,
-            Some(_) => anyhow::bail!("invalid durable full runtime marker"),
+        binding.runtime_activated = match (mode, wire_pending, contract) {
+            (AccessMode::FullCurrentAccountV1, _, None) => false,
+            (AccessMode::FullLinuxRootV1, true, Some("linux_root_pending_v1")) => false,
+            (_, false, Some(value)) if value == binding.runtime_contract() => true,
+            _ => anyhow::bail!("invalid durable full runtime marker"),
         };
         Ok(binding)
+    }
+    pub(crate) fn access_mode(&self) -> AccessMode {
+        self.access_mode
+    }
+    // A distinct non-null pending marker makes older relays reject every
+    // root binding, including one not yet activated, instead of downgrading it.
+    pub(crate) fn pending_contract(&self) -> Option<&'static str> {
+        match self.access_mode {
+            AccessMode::FullCurrentAccountV1 => None,
+            AccessMode::FullLinuxRootV1 => Some("linux_root_pending_v1"),
+        }
+    }
+    pub(crate) fn runtime_contract(&self) -> &'static str {
+        FullRuntimeContract::for_access_mode(self.access_mode).as_str()
     }
     pub(crate) fn runtime_activated(&self) -> bool {
         self.runtime_activated && !self.wire_pending
@@ -90,7 +129,7 @@ impl DeviceBinding {
             .map(|b| format!("{b:02x}"))
             .collect();
         crate::wire::AccessGrant::new(
-            crate::wire::AccessMode::FullCurrentAccountV1,
+            self.access_mode,
             self.grant_id,
             self.epoch,
             client_id_digest,
@@ -105,6 +144,7 @@ impl DeviceBinding {
             grant_id: self.grant_id,
             epoch: self.epoch,
             client_id_digest: crate::wire::digest(&self.client_id),
+            access_mode: self.access_mode,
         }
     }
 }
@@ -117,6 +157,14 @@ mod tests {
         let grant = Uuid::new_v4();
         let a = DeviceBinding::new("client-A".into(), grant, 1).unwrap();
         assert!(a.allows(Some("client-A")));
+        let root = DeviceBinding::new_mode("client-A".into(), grant, 1, AccessMode::FullLinuxRootV1).unwrap();
+        assert_ne!(a.stamp(), root.stamp());
+        let old_stamp = serde_json::to_value(a.stamp()).unwrap();
+        assert!(old_stamp.get("access_mode").is_none());
+        assert_eq!(serde_json::from_value::<BindingStamp>(old_stamp).unwrap(), a.stamp());
+        assert_eq!(serde_json::to_value(root.stamp()).unwrap()["access_mode"], "full_linux_root_v1");
+        assert!(root.allows(Some("client-A")));
+        assert!(!root.allows(Some("client-B")));
         assert!(!a.allows(Some("client-a")));
         assert!(!a.allows(None));
         assert_ne!(

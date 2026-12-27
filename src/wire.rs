@@ -450,6 +450,23 @@ mod tests {
     }
 
     #[test]
+    fn linux_root_pair_replies_require_explicit_expected_mode() {
+        let start: FullPairStartResponse = serde_json::from_value(serde_json::json!({
+            "device_code":secret(), "user_code":"012345ABCDEF", "expires_in":300,
+            "interval":2, "requested_access":"full_linux_root_v1"
+        })).unwrap();
+        assert!(start.valid_for(AccessMode::FullLinuxRootV1));
+        assert!(!start.valid());
+        let poll: FullPairPollResponse = serde_json::from_value(serde_json::json!({
+            "device_id":Uuid::new_v4(), "device_token":secret(),
+            "access_grant":{"mode":"full_linux_root_v1","grant_id":Uuid::new_v4(),
+            "epoch":1,"client_id_digest":"a".repeat(64)}
+        })).unwrap();
+        assert!(poll.valid_for(AccessMode::FullLinuxRootV1));
+        assert!(!poll.valid());
+    }
+
+    #[test]
     fn dormant_full_account_grant_is_strict_but_not_authority() {
         let id = Uuid::new_v4();
         let value = serde_json::json!({

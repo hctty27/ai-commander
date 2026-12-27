@@ -3,8 +3,9 @@
 #[cfg(target_os = "linux")]
 use super::run_os_user_runtime;
 use super::{
-    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, create_os_user_receipt,
-    deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
+    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, create_linux_root_receipt,
+    create_os_user_receipt, deserialize_os_user_receipt, launch_root_flags, launch_version,
+    perform_os_user_pair,
     require_restricted_launch, validate_dormant_os_user_receipt, validate_installed_scope,
     validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay,
     verify_os_user_pair,
@@ -36,7 +37,7 @@ const STATE: &str = "state";
 const UPGRADE: &str = ".upgrade.json";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX] # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, same locally confirmed account):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX] # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +77,54 @@ fn nonroot() -> Result<()> {
     );
     Ok(())
 }
+// Root is admitted only by the distinct Linux-root receipt. Ordinary legacy
+// install, upgrade, uninstall, direct launch and service commands retain their
+// prior nonroot guard. An installed root profile may never run under another UID.
+fn local_root_identity() -> Result<()> {
+    ensure!(
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "this installer is for Linux x86_64"
+    );
+    ensure!(
+        unsafe {
+            libc::getuid() == 0
+                && libc::geteuid() == 0
+                && libc::getgid() == 0
+                && libc::getegid() == 0
+        },
+        "Linux-root installation requires the actual root account"
+    );
+    Ok(())
+}
+fn root_trusted_ancestors(path: &Path) -> Result<()> {
+    local_root_identity()?;
+    // Root service/executable state must never be reachable via an ancestor
+    // modifiable by an ordinary account. Canonical spelling checked separately.
+    ensure!(path.is_absolute(), "root installation path must be absolute");
+    for ancestor in path.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        ensure!(
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == 0
+                && metadata.permissions().mode() & 0o022 == 0,
+            "unsafe root installation path ancestor"
+        );
+    }
+    Ok(())
+}
+fn local_profile_guard(config: &Launch) -> Result<()> {
+    if config
+        .os_user_grant
+        .as_ref()
+        .is_some_and(OsUserReceiptV3::is_linux_root)
+    {
+        ensure!(config.version == 4, "root receipt requires Linux-root launch");
+        local_root_identity()
+    } else {
+        nonroot()
+    }
+}
 fn private(metadata: &fs::Metadata, dir: bool) -> Result<()> {
     ensure!(
         metadata.uid() == unsafe { libc::geteuid() }
@@ -111,6 +160,10 @@ fn prefix_path(raw: &Path) -> Result<PathBuf> {
     ensure!(parent.is_dir(), "prefix parent must be a directory");
     let p = parent.join(name);
     text_path(&p)?;
+    if unsafe { libc::geteuid() } == 0 {
+        ensure!(p == raw, "root installation path must be canonical");
+        root_trusted_ancestors(&parent)?;
+    }
     Ok(p)
 }
 fn canonical_root(raw: &Path) -> Result<PathBuf> {
@@ -317,7 +370,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
-            "--allow-write" | "--allow-remote-https" | "--confirm-os-user-access" => {
+            "--allow-write" | "--allow-remote-https" | "--confirm-os-user-access" | "--confirm-linux-root-access" => {
                 local.push(flag.clone())
             }
             "--access-mode" => {
@@ -361,7 +414,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     let prefix = prefix_path(Path::new(&prefix.context("missing --prefix")?))?;
     let opts = LocalOptions::parse(&local)?;
     ensure!(
-        !opts.os_user_access || !reinstall,
+        !(opts.os_user_access || opts.linux_root_access) || !reinstall,
         "OS-user consent requires a fresh installation; no reinstall or migration"
     );
     let additional_roots = canonical_launch_roots(opts.additional_roots)?;
@@ -370,15 +423,17 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     let root = canonical_root(Path::new(&root.context("missing --root")?))?;
     let os_user_grant = if opts.os_user_access {
         Some(create_os_user_receipt(&root, &relay)?)
+    } else if opts.linux_root_access {
+        local_root_identity()?;
+        Some(create_linux_root_receipt(&root, &relay)?)
     } else {
         None
     };
     let cfg = Launch {
-        version: if os_user_grant.is_some() {
-            3
-        } else {
-            launch_version(&additional_roots)
-        },
+        version: os_user_grant
+            .as_ref()
+            .map(|receipt| receipt.launch_version() as u32)
+            .unwrap_or_else(|| launch_version(&additional_roots)),
         relay,
         root,
         name: name.context("missing --name")?,
@@ -390,6 +445,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
         additional_roots,
         os_user_grant,
     };
+    local_profile_guard(&cfg)?;
     if cfg.os_user_grant.is_some() {
         validate_dormant_config(&cfg)?;
     } else {
@@ -399,6 +455,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     Ok((prefix, cfg, reinstall))
 }
 fn validate_dormant_config(config: &Launch) -> Result<()> {
+    local_profile_guard(config)?;
     let receipt = config
         .os_user_grant
         .as_ref()
@@ -546,6 +603,9 @@ fn install_dormant(prefix: &Path, config: &Launch, source: &mut File) -> Result<
         0,
     )?;
     let check_prefix = || -> Result<()> {
+        if config.version == 4 {
+            root_trusted_ancestors(prefix)?;
+        }
         let held = prefix_dir.metadata()?;
         let named = fs::symlink_metadata(prefix)?;
         private(&held, true)?;
@@ -607,13 +667,23 @@ fn dormant_absent_at(prefix: &File, name: &str) -> Result<bool> {
 
 pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperation) -> Result<()> {
     let verify = operation != OsUserOperation::Pair;
-    nonroot()?;
+    if unsafe { libc::geteuid() } == 0 {
+        local_root_identity()?;
+    } else {
+        nonroot()?;
+    }
     let prefix = prefix_path(raw_prefix)?;
+    if unsafe { libc::geteuid() } == 0 {
+        root_trusted_ancestors(&prefix)?;
+    }
     let prefix_dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&prefix)?;
     let check_named = || -> Result<()> {
+        if unsafe { libc::geteuid() } == 0 {
+            root_trusted_ancestors(&prefix)?;
+        }
         let held = prefix_dir.metadata()?;
         let named = fs::symlink_metadata(&prefix)?;
         private(&held, true)?;
@@ -821,7 +891,6 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
 }
 
 pub fn install(args: &[String]) -> Result<()> {
-    nonroot()?;
     let (prefix, cfg, reinstall) = installation_args(args)?;
     // Open the executable inode actually running, not a path that may have
     // been replaced since process start. Verify before making any changes.

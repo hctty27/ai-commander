@@ -1503,10 +1503,17 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
         else {
             return status(StatusCode::BAD_REQUEST, "select an authorized OAuth client");
         };
-        if !p.extra.is_empty() {
+        let scope_confirmed = match mode {
+            crate::wire::AccessMode::FullCurrentAccountV1 => p.extra.is_empty(),
+            crate::wire::AccessMode::FullLinuxRootV1 => {
+                p.extra.len() == 1
+                    && p.extra.get("requested_access").and_then(Value::as_str) == Some(mode.as_str())
+            }
+        };
+        if !scope_confirmed {
             return status(
                 StatusCode::BAD_REQUEST,
-                "invalid full pairing approval fields",
+                "invalid or unconfirmed full pairing approval scope",
             );
         }
         let Some(issuer) = &s.pairing_issuer else {
@@ -1648,10 +1655,11 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
                     "persistent authorization storage unavailable",
                 );
             }
-            let binding = match crate::device_binding::DeviceBinding::new(
+            let binding = match crate::device_binding::DeviceBinding::new_mode(
                 client.client_id.clone(),
                 Uuid::new_v4(),
                 1,
+                mode,
             ) {
                 Ok(binding) => binding,
                 Err(_) => {
@@ -2291,7 +2299,7 @@ async fn full_runtime_handshake(
     };
     if *device_id != id
         || access_grant != &grant
-        || *execution_contract != FullRuntimeContract::OsUserNativeV1
+        || *execution_contract != FullRuntimeContract::for_access_mode(grant.mode())
     {
         send_agent_close(&mut socket, 1008, "full runtime grant mismatch").await;
         return;
