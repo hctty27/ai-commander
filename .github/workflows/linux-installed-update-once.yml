@@ -1,0 +1,108 @@
+name: Linux installed updater and one-click proof (once)
+on:
+  push:
+    branches: [test/linux-installed-update-once]
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile standalone updater and validate exact lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object agent/src/linux_update.rs)" = 0da1d21eb70d389dd4ca63aacb977d1f776fb5a1
+          test "$(git hash-object agent/Cargo.lock)" = d59c78cea95b1da09ba700ebfe33b52a00af6fe3
+          test "$(git hash-object agent/scripts/install-remote-linux-update.candidate.sh)" = 5f3b354e8f9071a5982d38366562ee4cfdf5a0d9
+          sh -n agent/scripts/install-remote-linux-update.candidate.sh
+          python3 -c 'import ast,pathlib; [ast.parse(pathlib.Path(x).read_text()) for x in ("agent/tests/linux_update_cli.py","agent/tests/linux_update_pair_wrapper.py")]'
+          cargo metadata --manifest-path agent/Cargo.toml --locked --format-version 1 >/tmp/aic-update-metadata.json
+          cargo test --manifest-path agent/Cargo.toml --locked --lib linux_update -- --nocapture
+      - name: Compile test-only isolated HTTPS origin substitution
+        shell: bash
+        run: |
+          set -euo pipefail
+          export_dir="$(mktemp -d)"
+          printf 'AIC_UPDATE_EXPORT=%s\n' "$export_dir" >> "$GITHUB_ENV"
+          git archive --format=tar HEAD:agent | tar -xf - -C "$export_dir"
+          chmod 0755 "$export_dir"
+          cd "$export_dir"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/linux_update.rs")
+          raw=p.read_text()
+          old='const ORIGIN: &str = "https://ai-commander.hcsi.cc";'
+          assert raw.count(old)==1
+          p.write_text(raw.replace(old,'const ORIGIN: &str = "https://localhost:18443";'))
+          PY
+          AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --bin agent
+          sha256sum target/debug/agent
+      - name: Actual disposable current-user/root CLI TLS and launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof
+          DOCKER
+          docker build -t aic-update-cli-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$AIC_UPDATE_EXPORT,target=/proof,readonly" aic-update-cli-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/linux_update_cli.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/linux_update_cli.py
+            rm /run/aic-disposable-root-proof
+          '
+      - name: Format check actual product only
+        run: cargo fmt --manifest-path agent/Cargo.toml --all -- --check
+  signed-wrapper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile exact production candidate and legacy signed fixture service
+        run: |
+          AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
+          cargo build --locked --bin server --bin auth_server
+          cp agent/target/debug/agent target/debug/agent
+          sha256sum target/debug/agent
+      - name: Download exact previously released v0.2.3 Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 0755 update-proof-artifacts
+          curl -fLSs --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 -o update-proof-artifacts/old.tar.gz https://github.com/hctty27/ai-commander/releases/download/v0.2.3/ai-commander-v0.2.3-linux-x86_64-agent.tar.gz
+          test "$(stat -c %s update-proof-artifacts/old.tar.gz)" = 6856123
+          echo '146993bc1db0719d11614b1540bac28a10e1fd8549a2eba190f033a972803f25  update-proof-artifacts/old.tar.gz' | sha256sum -c -
+          chmod 0644 update-proof-artifacts/old.tar.gz
+      - name: Actual old-image signed upgrade, same-version, repair and fresh local confirmation
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates curl && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof && printf '%s\n' 'aic-proof ALL=(root) NOPASSWD: /usr/bin/python3 /proof/agent/tests/linux_update_pair_wrapper.py *' > /etc/sudoers.d/aic-proof && chmod 0440 /etc/sudoers.d/aic-proof && visudo -cf /etc/sudoers.d/aic-proof
+          DOCKER
+          docker build -t aic-update-signed-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$PWD,target=/proof,readonly" aic-update-signed-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            mkdir -m 0700 "/run/aic-root-proof-$nonce"
+            runuser -u aic-proof -- env HOME=/home/aic-proof AIC_TEST_LINUX_PAIR_REPAIR_WRAPPER=1 AIC_TEST_OLD_LINUX_ARCHIVE=/proof/update-proof-artifacts/old.tar.gz PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/oidc_login.py
+            test -z "$(ls -A "/run/aic-root-proof-$nonce")"
+            rmdir "/run/aic-root-proof-$nonce"
+            rm /run/aic-disposable-root-proof
+          '
