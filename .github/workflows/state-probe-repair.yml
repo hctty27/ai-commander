@@ -1,0 +1,41 @@
+name: Independent native Store and History regression repair
+on:
+  push:
+    branches: ['experiment/state-probe-repair']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-state-probes:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify test-only exact source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "a72e3022ea250864a608ec5b1dae8c53af07ac73"
+          git checkout --detach "a72e3022ea250864a608ec5b1dae8c53af07ac73"
+          test "$(git rev-parse 'HEAD^{tree}')" = "c521a86f8e6c3041fd0b9079c3348b90e6b6839f"
+          git diff --exit-code
+          git rev-parse HEAD
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 test --locked --no-default-features --features device-runtime --test windows_state_runtime_probe --test windows_state_history_probe --color never -- --nocapture
