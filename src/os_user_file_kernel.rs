@@ -135,29 +135,49 @@ impl Executor {
                 // Existing atomic replacement must not turn a writable parent
                 // into permission to overwrite a read-only file. Check actual
                 // OS file write access without altering bytes or truncation.
-                match view.dir.symlink_metadata(p) {
-                    Ok(m) => {
-                        ensure!(
-                            m.is_file() && !m.file_type().is_symlink(),
-                            "not an ordinary file"
-                        );
-                        let mut opts = OpenOptions::new();
-                        opts.write(true);
-                        #[cfg(unix)]
-                        {
-                            use cap_std::fs::OpenOptionsExt;
-                            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                #[cfg(not(windows))]
+                let answer = {
+                    match view.dir.symlink_metadata(p) {
+                        Ok(m) => {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not an ordinary file"
+                            );
+                            let mut opts = OpenOptions::new();
+                            opts.write(true);
+                            #[cfg(unix)]
+                            {
+                                use cap_std::fs::OpenOptionsExt;
+                                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                            }
+                            let opened = view.dir.open_with(p, &opts)?;
+                            ensure!(opened.metadata()?.is_file(), "write target changed");
+                            ctx.revalidate(&resolved)?;
+                            drop(opened);
                         }
-                        let opened = view.dir.open_with(p, &opts)?;
-                        ensure!(opened.metadata()?.is_file(), "write target changed");
-                        ctx.revalidate(&resolved)?;
-                        drop(opened);
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {}
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {}
+                    ctx.revalidate(&resolved)?;
+                    view.execute(name, args)?
+                };
+                #[cfg(windows)]
+                let answer = match view.dir.symlink_metadata(p) {
+                    Ok(m) => {
+                        ensure!(m.is_file() && !m.file_type().is_symlink(), "not an ordinary file");
+                        // Existing file must be writable by the actual OS
+                        // token; preserve owner/group/DACL and inode rather
+                        // than replacing another owner's file. Native held
+                        // origin validates identity, exact snapshot and ACL.
+                        let origin = ctx.open_existing_text(&resolved, MAX_BYTES as usize)?;
+                        let result = view.write_tool_inner(name, args, Some(origin))?;
+                        view.write_tool_response(name, args, result)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {
+                        view.execute(name, args)?
+                    }
                     Err(e) => return Err(e.into()),
-                }
-                ctx.revalidate(&resolved)?;
-                let answer = view.execute(name, args)?;
+                };
                 ctx.revalidate_parent(&resolved)?;
                 let after = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
                 ensure!(
@@ -669,6 +689,21 @@ mod tests {
             fs::read_to_string(base.join("secondary/sentinel.txt"))?,
             "UPDATED"
         );
+        ok_result("write_file", json!({"path":"junction/sentinel.txt","content":" tail","mode":"append"}))?;
+        ok_result("edit_block", json!({"file_path":"junction/sentinel.txt","old_string":"tail","new_string":"final","expected_replacements":1}))?;
+        assert_eq!(fs::read_to_string(base.join("secondary/sentinel.txt"))?, "UPDATED final");
+        let utf16 = base.join("secondary/utf16.txt");
+        let mut encoded = vec![0xff,0xfe];
+        for u in "alpha\n".encode_utf16(){encoded.extend_from_slice(&u.to_le_bytes());}
+        fs::write(&utf16, &encoded)?;
+        ok_result("write_file", json!({"path":utf16,"content":"beta","mode":"append"}))?;
+        ok_result("edit_block", json!({"file_path":utf16,"old_string":"beta","new_string":"gamma","expected_replacements":1}))?;
+        let mut expected=vec![0xff,0xfe];
+        for u in "alpha\ngamma".encode_utf16(){expected.extend_from_slice(&u.to_le_bytes());}
+        assert_eq!(fs::read(&utf16)?,expected);
+        let failed=invoke("edit_block",json!({"file_path":utf16,"old_string":"missing","new_string":"unexpected","expected_replacements":1}));
+        assert_eq!(failed["isError"],true);
+        assert_eq!(fs::read(&utf16)?,expected);
         let ui = ok_result(
             "read_file",
             json!({"path":"junction/sentinel.txt","origin":"ui"}),
