@@ -295,7 +295,13 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
-            "--allow-write" | "--allow-remote-https" => local.push(flag.clone()),
+            "--allow-write" | "--allow-remote-https" | "--confirm-os-user-access" => {
+                local.push(flag.clone())
+            }
+            "--access-mode" => {
+                local.push(flag.clone());
+                local.push(iter.next().context("missing access mode")?.clone());
+            }
             "--allow-command" | "--review-command" => {
                 local.push(flag.clone());
                 local.push(iter.next().context("missing exact command")?.clone());
@@ -332,6 +338,7 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     }
     let prefix = prefix_path(Path::new(&prefix.context("missing --prefix")?))?;
     let opts = LocalOptions::parse(&local)?;
+    opts.require_restricted()?;
     let additional_roots = canonical_launch_roots(opts.additional_roots)?;
     let cfg = Launch {
         version: launch_version(&additional_roots),
