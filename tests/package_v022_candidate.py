@@ -113,6 +113,7 @@ def manifest(out):
        "centos7_systemd_boot_verified":False,"build_platforms":["linux-x86_64-musl","windows-x64"],"packages":packages}
  if os.environ["GITHUB_RUN_ID"]!=run:data["additional_validation_ci_run"]=int(os.environ["GITHUB_RUN_ID"])
  if "AIC_PACKAGE_LINUX_VALIDATION_RUN" in os.environ:data["linux_native_validation_ci_run"]=int(os.environ["AIC_PACKAGE_LINUX_VALIDATION_RUN"])
+ if "AIC_PACKAGE_WINDOWS_VALIDATION_RUN" in os.environ:data["windows_native_validation_ci_run"]=int(os.environ["AIC_PACKAGE_WINDOWS_VALIDATION_RUN"])
  (out/"release-manifest.json").write_bytes((json.dumps(data,indent=2,sort_keys=True)+"\n").encode())
  (out/"SHA256SUMS").write_bytes("".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(out.iterdir()) if p.is_file()).encode("ascii"))
  print(json.dumps(data,indent=2,sort_keys=True),flush=True)
