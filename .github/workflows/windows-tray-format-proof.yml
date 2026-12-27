@@ -1,0 +1,35 @@
+name: Canonical rustfmt Windows tray and prefix source
+on:
+  push:
+    branches: ['experiment/windows-tray-format-*']
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Format exact current tray and merged prefix only; report canonical git blob digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:src/bin/agent_tray.rs)" = 17db5851e23b03d1f084881c4ce80a2c98f54526
+          test "$(git rev-parse HEAD:src/agent_state_windows_install.rs)" = c4d4d677eb2c759a811565398da2b4ce9a0e1eac
+          rustup run 1.91.1 rustfmt --edition 2024 --config skip_children=true src/bin/agent_tray.rs src/agent_state_windows_install.rs
+          test "$(git diff --name-only | sort | tr '\n' ' ')" = "src/agent_state_windows_install.rs src/bin/agent_tray.rs "
+          rustup run 1.91.1 rustfmt --check --edition 2024 --config skip_children=true src/bin/agent_tray.rs src/agent_state_windows_install.rs
+          git diff -- src/bin/agent_tray.rs src/agent_state_windows_install.rs
+          printf 'TRAY_FORMATTED_BLOB='; git hash-object src/bin/agent_tray.rs
+          printf 'PREFIX_FORMATTED_BLOB='; git hash-object src/agent_state_windows_install.rs
+          mkdir formatted
+          cp src/bin/agent_tray.rs formatted/agent_tray.rs
+          cp src/agent_state_windows_install.rs formatted/agent_state_windows_install.rs
+          sha256sum formatted/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-tray-prefix-formatted
+          path: formatted/
