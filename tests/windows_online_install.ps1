@@ -167,22 +167,51 @@ try {
     Check ((FileSha256 $agent) -eq $hash -and (FileSha256 $launch) -eq $conf) 'installed artifact and config preserved'
     Check (@(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Filter 'aic-download-*').Count -eq 0) 'temporary package removed'
 } catch {
-    Add-Content -LiteralPath $report -Value ('FAIL '+$_.Exception.Message);$exit=1
+    Add-Content -LiteralPath $report -Value ('FAIL '+$_.Exception.Message)
+    Add-Content -LiteralPath $report -Value ('DETAIL '+$_.InvocationInfo.PositionMessage)
+    $exit=1
 } finally {
-    Remove-Item Env:AIC_ONLINE_INSTALL_TEST_ANSWER -ErrorAction SilentlyContinue
-    Remove-Item Env:AIC_SHORT_MODE -ErrorAction SilentlyContinue
-    foreach($p in @($prefix,$root)){
-        if($p -and (Test-Path -LiteralPath $p)){Remove-Item -LiteralPath $p -Recurse -Force}
+    try {
+        Remove-Item Env:AIC_ONLINE_INSTALL_TEST_ANSWER -ErrorAction SilentlyContinue
+        Remove-Item Env:AIC_SHORT_MODE -ErrorAction SilentlyContinue
+        foreach($p in @($prefix,$root)){
+            if($p -and (Test-Path -LiteralPath $p)){Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop}
+            if($p -and (Test-Path -LiteralPath $p)){throw "Fixture path remained after cleanup: $p"}
+        }
+        Check $true 'ordinary account fixture files removed'
+    } catch {
+        Add-Content -LiteralPath $report -Value ('FAIL cleanup '+$_.Exception.Message)
+        Add-Content -LiteralPath $report -Value ('DETAIL '+$_.InvocationInfo.PositionMessage)
+        $exit=1
     }
 }
+if($exit -eq 0){Add-Content -LiteralPath $report -Value 'COMPLETE all ordinary-account checks and cleanup passed'}
+Add-Content -LiteralPath $report -Value ('REQUESTED EXIT CODE '+$exit)
 exit $exit
 '@
     $worker=Join-Path $base 'worker.ps1'
     [IO.File]::WriteAllText($worker,$body.Replace('__BASE__',$base).Replace('__SID__',$sid),[Text.UTF8Encoding]::new($true))
-    $standard=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $worker)) -PassThru
+    $stdoutPath=Join-Path $base 'worker-stdout.txt'
+    $stderrPath=Join-Path $base 'worker-stderr.txt'
+    $standard=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $worker)) -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -PassThru
+    # Hold the process handle while it is alive; a PID-only Process object
+    # cannot reliably reopen an already-exited child for its exit status.
+    $standardHandle=$standard.Handle
     if(-not $standard.WaitForExit(240000)){throw 'standard fixture deadline expired'}
-    Get-Content -LiteralPath (Join-Path $base 'report.txt')
-    Check ($standard.ExitCode -eq 0) 'standard account online installer regression'
+    $standard.WaitForExit()
+    $actualExitCode=$standard.ExitCode
+    $reportLines=@(Get-Content -LiteralPath (Join-Path $base 'report.txt'))
+    $reportLines | Write-Host
+    foreach($stream in @($stdoutPath,$stderrPath)){
+        if(Test-Path -LiteralPath $stream){
+            $lines=@(Get-Content -LiteralPath $stream)
+            if($lines.Count){Write-Host ('WORKER OUTPUT '+(Split-Path -Leaf $stream)); $lines | Write-Host}
+        }
+    }
+    Write-Host ("WORKER PID {0}; exited={1}; exit code={2}" -f $standard.Id,$standard.HasExited,$actualExitCode)
+    Check ($reportLines -ccontains 'COMPLETE all ordinary-account checks and cleanup passed') 'explicit successful child completion'
+    Check ($reportLines -ccontains 'REQUESTED EXIT CODE 0') 'child requested zero exit'
+    Check ($standard.HasExited -and $null -ne $actualExitCode -and $actualExitCode -eq 0) 'standard account online installer regression'
 } catch {$failure=$_.Exception.Message}
 finally {
     if($standard -and -not $standard.HasExited){Stop-Process -Id $standard.Id -Force;[void]$standard.WaitForExit(10000)}
