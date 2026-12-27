@@ -1,0 +1,78 @@
+name: AI Commander short bootstrap proof
+on:
+  push:
+    branches:
+      - 'experiment/short-bootstrap-*'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: short-bootstrap-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Record formatting without skipping actual HTTP proof
+        id: formatting
+        shell: bash
+        run: |
+          if cargo +1.91.1 fmt --check; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - run: cargo +1.91.1 test --locked --lib installer_routes_tests -- --nocapture
+      - name: Enforce recorded rustfmt
+        if: always()
+        run: test "${{ steps.formatting.outputs.passed }}" = true
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo python3 -u tests/online_install_linux.py
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native ordinary account exact wrapper, real package, failures and cleanup
+        shell: powershell
+        run: .\tests\windows_online_install.ps1
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Desktop Chromium locale/copy/owner regression
+        if: matrix.engine == 'chromium'
+        run: python3 -u tests/dashboard_i18n.py
+      - name: Existing mobile matrix and exact short command copy
+        if: always()
+        run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
