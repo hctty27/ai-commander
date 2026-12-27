@@ -1,0 +1,100 @@
+name: AI Commander v0.1.0 verified formal draft only
+on:
+  push:
+    branches: [test/release-v0.1.0-draft-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: release-v0.1.0-draft-once
+  cancel-in-progress: false
+env:
+  SOURCE: f7c87d15f7a38c9751c14072fff0db469e11962e
+  SOURCE_TREE: c0e5e65bdd24efb2b30a018d57da90788713b531
+  TAG: v0.1.0
+  PACKAGE_RUN: "52068519086"
+  PACKAGE_HEAD: 42bd880f6241d7790408b8f74b8142ae129ad4e8
+  GENERIC_RUN: "52065905834"
+  STAMP_HEAD: b0e05482448b4885dab902326ea7f0d80a841e6d
+  # All four remaining placeholders MUST be replaced with independently inspected exact proof values.
+  STAMP_RUN: "52069732806"
+  ARTIFACT_ID: "17960205800"
+  ARTIFACT_SHA: da166722f0bab925e442ae3de708f42ca68fc6e197caa9800263d2aa68ea485d
+  ARTIFACT_LENGTH: "17108118"
+  MANIFEST_SHA: 5ab6609db3b89eade0e95e2800efc882d8136609f7570dba59d6160d100b36c2
+jobs:
+  read-only-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source, completed proof runs, immutable artifact and every package member
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/release_v010_draft_gate.sh
+  private-draft:
+    needs: read-only-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Repeat all immutable-package and collision checks before draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/release_v010_draft_gate.sh
+      - name: Create only a private formal draft, explicit five assets, no prerelease or publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -se --arg tag "$TAG" 'add // [] | all(.[]; .tag_name!=$tag)'
+          cp docs/formal-v0.1.0-draft-notes.md notes.md
+          printf '\n## Verified source and package provenance\n\n- Source: %s\n- Package proof: %s\n- Release-header proof: %s\n- Independent release manifest SHA-256: %s\n\n## SHA-256 checksums\n\n' "$SOURCE" "$PACKAGE_RUN" "$STAMP_RUN" "$MANIFEST_SHA" >> notes.md
+          sed 's/^/    /' deliver/SHA256SUMS >> notes.md
+          gh release create "$TAG" \
+            deliver/ai-commander-v0.1.0-linux-x86_64-agent.tar.gz \
+            deliver/ai-commander-v0.1.0-linux-x86_64-server.tar.gz \
+            deliver/ai-commander-v0.1.0-windows-x64-agent.zip \
+            deliver/release-manifest.json \
+            deliver/SHA256SUMS \
+            --target "$SOURCE" --draft --title "AI Commander $TAG" --notes-file notes.md
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > releases-after.json
+          jq -e --arg tag "$TAG" --arg sha "$SOURCE" '[.[]|select(.tag_name==$tag)] | length==1 and .[0].draft==true and .[0].prerelease==false and .[0].target_commitish==$sha' releases-after.json
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)'
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          release=next(x for x in json.loads(pathlib.Path("releases-after.json").read_text()) if x["tag_name"]==os.environ["TAG"])
+          local={n:pathlib.Path("deliver",n) for n in (
+              "ai-commander-v0.1.0-linux-x86_64-agent.tar.gz",
+              "ai-commander-v0.1.0-linux-x86_64-server.tar.gz",
+              "ai-commander-v0.1.0-windows-x64-agent.zip",
+              "release-manifest.json","SHA256SUMS")}
+          assets=release["assets"]
+          assert len(assets)==len(local) and {a["name"] for a in assets}==set(local)
+          for a in assets:
+              f=local[a["name"]]
+              assert a["state"]=="uploaded" and a["size"]==f.stat().st_size
+              assert a["digest"]=="sha256:"+hashlib.sha256(f.read_bytes()).hexdigest()
+          print("PASS verified PRIVATE DRAFT, not published:",release["id"])
+          pathlib.Path("draft-evidence.json").write_text(json.dumps({"release_id":release["id"],"tag":release["tag_name"],"source":release["target_commitish"],"draft":release["draft"],"prerelease":release["prerelease"],"package_run":int(os.environ["PACKAGE_RUN"]),"stamp_run":int(os.environ["STAMP_RUN"]),"artifact_id":int(os.environ["ARTIFACT_ID"]),"manifest_sha256":os.environ["MANIFEST_SHA"],"assets":[{k:a[k] for k in ("id","name","size","digest")} for a in assets]},indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v010-private-draft-evidence
+          path: |
+            draft-evidence.json
+            deliver/SHA256SUMS
+            deliver/release-manifest.json
+          if-no-files-found: error
+          retention-days: 7
