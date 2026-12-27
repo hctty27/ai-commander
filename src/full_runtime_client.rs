@@ -868,17 +868,35 @@ mod lifecycle_tests {
         assert!(!probe_close_progress(Some(Ok(Message::Ping(vec![1].into())))).unwrap());
         assert!(!probe_close_progress(Some(Ok(Message::Pong(vec![1].into())))).unwrap());
         assert!(probe_close_progress(Some(Ok(Message::Close(None)))).unwrap());
-        assert!(probe_close_progress(Some(Ok(Message::Close(Some(CloseFrame {
-            code: CloseCode::Normal, reason: "".into(),
-        }))))).unwrap());
+        assert!(
+            probe_close_progress(Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            })))))
+            .unwrap()
+        );
         assert!(probe_close_progress(None).unwrap());
         assert!(probe_close_progress(Some(Err(Error::ConnectionClosed))).unwrap());
         assert!(probe_close_progress(Some(Err(Error::AlreadyClosed))).unwrap());
-        assert!(probe_close_progress(Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)))).is_err());
-        assert!(probe_close_progress(Some(Err(Error::Io(IoError::from(ErrorKind::UnexpectedEof))))).is_err());
-        assert!(probe_close_progress(Some(Ok(Message::Close(Some(CloseFrame {
-            code: CloseCode::Policy, reason: "".into(),
-        }))))).is_err());
+        assert!(
+            probe_close_progress(Some(Err(Error::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake
+            ))))
+            .is_err()
+        );
+        assert!(
+            probe_close_progress(Some(Err(Error::Io(IoError::from(
+                ErrorKind::UnexpectedEof
+            )))))
+            .is_err()
+        );
+        assert!(
+            probe_close_progress(Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "".into(),
+            })))))
+            .is_err()
+        );
         assert!(probe_close_progress(Some(Ok(Message::Text("synthetic job".into())))).is_err());
         assert!(probe_close_progress(Some(Ok(Message::Binary(vec![1].into())))).is_err());
     }
