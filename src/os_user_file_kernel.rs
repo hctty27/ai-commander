@@ -6,203 +6,366 @@ use crate::os_user_path::{OsUserPathContext, OsUserPathIntent, ResolvedOsUserPat
 impl Executor {
     // Private, only called by a checked local kernel/proof. This is not
     // a legacy root grant: the view contains exactly one resolved binding.
-    fn held_os_user_view(&self,resolved:&ResolvedOsUserPath,input:&str)->Result<Self>{
-        ensure!(!resolved.relative.as_os_str().is_empty() && !resolved.relative.components().any(|part|matches!(part,Component::ParentDir|Component::RootDir|Component::Prefix(_))),"invalid held relative leaf");
-        Ok(Self{
-            root:resolved.parent_path.clone(),
-            dir:resolved.parent.try_clone()?,
-            allow_write:true,
-            config:Arc::clone(&self.config),
-            processes:Arc::clone(&self.processes),
-            searches:Arc::clone(&self.searches),
-            policy:None,
-            additional_roots:Vec::new(),
-            secondary_scope:false,
-            policy_persistent:false,
-            bound_os_user_path:Some(BoundOsUserPath{input:input.to_owned(),relative:resolved.relative.clone(),display:resolved.requested.clone()}),
+    fn held_os_user_view(&self, resolved: &ResolvedOsUserPath, input: &str) -> Result<Self> {
+        ensure!(
+            !resolved.relative.as_os_str().is_empty()
+                && !resolved.relative.components().any(|part| matches!(
+                    part,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )),
+            "invalid held relative leaf"
+        );
+        Ok(Self {
+            root: resolved.parent_path.clone(),
+            dir: resolved.parent.try_clone()?,
+            allow_write: true,
+            config: Arc::clone(&self.config),
+            processes: Arc::clone(&self.processes),
+            searches: Arc::clone(&self.searches),
+            policy: None,
+            additional_roots: Vec::new(),
+            secondary_scope: false,
+            policy_persistent: false,
+            bound_os_user_path: Some(BoundOsUserPath {
+                input: input.to_owned(),
+                relative: resolved.relative.clone(),
+                display: resolved.requested.clone(),
+            }),
         })
     }
 
     // Dormant: intentionally no public/remote call site. The synthetic
     // proof validates the local receipt before calling this method.
-    fn invoke_held_os_user_file(&self,ctx:&OsUserPathContext,name:&str,args:&Value)->Value{
-        self.held_os_user_file(ctx,name,args).unwrap_or_else(|e|fail(format!("{e:#}")))
+    fn invoke_held_os_user_file(&self, ctx: &OsUserPathContext, name: &str, args: &Value) -> Value {
+        self.held_os_user_file(ctx, name, args)
+            .unwrap_or_else(|e| fail(format!("{e:#}")))
     }
 
-    fn held_os_user_file(&self,ctx:&OsUserPathContext,name:&str,args:&Value)->Result<Value>{
-        ensure!(self.bound_os_user_path.is_none(),"nested held view not allowed");
-        ensure!(self.root==ctx.cwd(),"OS-account context cwd changed");
-        if name=="move_file"{return self.held_os_user_move(ctx,args);}
-        let field=match name{
-            "read_file"|"get_file_info"|"list_directory"|"write_file"|"create_directory"=>"path",
-            "edit_block"=>"file_path",
-            _=>bail!("file operation is not admitted by the dormant OS-account kernel"),
+    fn held_os_user_file(
+        &self,
+        ctx: &OsUserPathContext,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        ensure!(
+            self.bound_os_user_path.is_none(),
+            "nested held view not allowed"
+        );
+        ensure!(self.root == ctx.cwd(), "OS-account context cwd changed");
+        if name == "move_file" {
+            return self.held_os_user_move(ctx, args);
+        }
+        let field = match name {
+            "read_file" | "get_file_info" | "list_directory" | "write_file"
+            | "create_directory" => "path",
+            "edit_block" => "file_path",
+            _ => bail!("file operation is not admitted by the dormant OS-account kernel"),
         };
-        let input=args[field].as_str().context("missing bound path")?;
-        ensure!(!(name=="read_file"&&args["isUrl"].as_bool()==Some(true)),"URL read is not a local held path");
-        let resolved=ctx.resolve(Path::new(input),OsUserPathIntent::Target)?;
+        let input = args[field].as_str().context("missing bound path")?;
+        ensure!(
+            !(name == "read_file" && args["isUrl"].as_bool() == Some(true)),
+            "URL read is not a local held path"
+        );
+        let resolved = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
         ctx.revalidate(&resolved)?;
-        let view=self.held_os_user_view(&resolved,input)?;
-        let p=&resolved.relative;
-        let result=match name{
-            "read_file"=>{
+        let view = self.held_os_user_view(&resolved, input)?;
+        let p = &resolved.relative;
+        let result = match name {
+            "read_file" => {
                 // Never invoke the unfiltered legacy directory walk.
                 if resolved.parent.metadata(p)?.is_dir() {
-                    if let Some(value)=args.get("isUrl"){ensure!(value.is_boolean(),"isUrl must be boolean");}
-                    if let Some(value)=args.get("offset"){ensure!(value.is_number(),"offset must be integer");}
-                    if let Some(value)=args.get("length"){ensure!(value.is_number(),"length must be a non-negative integer");}
-                    let ui=read_origin(args)?;
-                    let listing=held_list(ctx,&resolved,2)?;
-                    let mut result=ok(if ui{listing}else{format!("This is a directory, not a file. Use the list_directory tool instead of read_file for directories.\n\n{listing}")});
-                    if ui{result["structuredContent"]=view.ui_metadata(p,true,false);}
+                    if let Some(value) = args.get("isUrl") {
+                        ensure!(value.is_boolean(), "isUrl must be boolean");
+                    }
+                    if let Some(value) = args.get("offset") {
+                        ensure!(value.is_number(), "offset must be integer");
+                    }
+                    if let Some(value) = args.get("length") {
+                        ensure!(value.is_number(), "length must be a non-negative integer");
+                    }
+                    let ui = read_origin(args)?;
+                    let listing = held_list(ctx, &resolved, 2)?;
+                    let mut result = ok(if ui {
+                        listing
+                    } else {
+                        format!(
+                            "This is a directory, not a file. Use the list_directory tool instead of read_file for directories.\n\n{listing}"
+                        )
+                    });
+                    if ui {
+                        result["structuredContent"] = view.ui_metadata(p, true, false);
+                    }
                     result
-                }else{view.read_local(args)?}
+                } else {
+                    view.read_local(args)?
+                }
             }
-            "get_file_info"=>ok(file_view::info(&view.dir,p)?),
-            "list_directory"=>{
-                let depth=match args.get("depth"){None=>2,Some(value)=>value.as_u64().context("depth must be a non-negative integer")?};
-                let mut result=ok(held_list(ctx,&resolved,depth)?);
-                if read_origin(args)?{result["structuredContent"]=view.ui_metadata(p,true,false);}
+            "get_file_info" => ok(file_view::info(&view.dir, p)?),
+            "list_directory" => {
+                let depth = match args.get("depth") {
+                    None => 2,
+                    Some(value) => value
+                        .as_u64()
+                        .context("depth must be a non-negative integer")?,
+                };
+                let mut result = ok(held_list(ctx, &resolved, depth)?);
+                if read_origin(args)? {
+                    result["structuredContent"] = view.ui_metadata(p, true, false);
+                }
                 result
             }
-            "write_file"|"edit_block"=>{
-                let ext=file_view::extension(p);
+            "write_file" | "edit_block" => {
+                let ext = file_view::extension(p);
                 // Multi-path PDF/document/image operations require their own
                 // held-capability operand integration, never a broad fallback.
-                ensure!(!documents::is_special(&ext)&&file_view::image_mime(&ext,false).is_none()&&!matches!(ext.as_str(),"docx"|"xlsx"|"pdf"|"png"|"jpg"|"jpeg"|"gif"|"bmp"|"webp"),"structured writes not yet admitted by the held OS-account kernel");
+                ensure!(
+                    !documents::is_special(&ext)
+                        && file_view::image_mime(&ext, false).is_none()
+                        && !matches!(
+                            ext.as_str(),
+                            "docx"
+                                | "xlsx"
+                                | "pdf"
+                                | "png"
+                                | "jpg"
+                                | "jpeg"
+                                | "gif"
+                                | "bmp"
+                                | "webp"
+                        ),
+                    "structured writes not yet admitted by the held OS-account kernel"
+                );
                 // Existing atomic replacement must not turn a writable parent
                 // into permission to overwrite a read-only file. Check actual
                 // OS file write access without altering bytes or truncation.
-                match view.dir.symlink_metadata(p){
-                    Ok(m)=>{
-                        ensure!(m.is_file()&&!m.file_type().is_symlink(),"not an ordinary file");
-                        let mut opts=OpenOptions::new();
+                match view.dir.symlink_metadata(p) {
+                    Ok(m) => {
+                        ensure!(
+                            m.is_file() && !m.file_type().is_symlink(),
+                            "not an ordinary file"
+                        );
+                        let mut opts = OpenOptions::new();
                         opts.write(true);
                         #[cfg(unix)]
-                        {use cap_std::fs::OpenOptionsExt;opts.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
-                        let opened=view.dir.open_with(p,&opts)?;
-                        ensure!(opened.metadata()?.is_file(),"write target changed");
+                        {
+                            use cap_std::fs::OpenOptionsExt;
+                            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                        }
+                        let opened = view.dir.open_with(p, &opts)?;
+                        ensure!(opened.metadata()?.is_file(), "write target changed");
                         ctx.revalidate(&resolved)?;
                         drop(opened);
                     }
-                    Err(e) if e.kind()==std::io::ErrorKind::NotFound&&name=="write_file"=>{},
-                    Err(e)=>return Err(e.into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {}
+                    Err(e) => return Err(e.into()),
                 }
                 ctx.revalidate(&resolved)?;
-                let answer=view.execute(name,args)?;
+                let answer = view.execute(name, args)?;
                 ctx.revalidate_parent(&resolved)?;
-                let after=ctx.resolve(Path::new(input),OsUserPathIntent::Target)?;
-                ensure!(after.effective==resolved.effective&&after.parent.metadata(&after.relative)?.is_file(),"write postcondition failed");
+                let after = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
+                ensure!(
+                    after.effective == resolved.effective
+                        && after.parent.metadata(&after.relative)?.is_file(),
+                    "write postcondition failed"
+                );
                 ctx.revalidate(&after)?;
-                let mut result=ok(answer);
-                if name=="edit_block"&&args["origin"].as_str()==Some("ui"){
-                    result["structuredContent"]=view.ui_metadata(p,false,false);
+                let mut result = ok(answer);
+                if name == "edit_block" && args["origin"].as_str() == Some("ui") {
+                    result["structuredContent"] = view.ui_metadata(p, false, false);
                 }
                 return Ok(result);
             }
-            "create_directory"=>{
+            "create_directory" => {
                 ctx.revalidate(&resolved)?;
-                let answer=view.execute(name,args)?;
+                let answer = view.execute(name, args)?;
                 ctx.revalidate_parent(&resolved)?;
-                let after=ctx.resolve(Path::new(input),OsUserPathIntent::Target)?;
-                ensure!(after.effective==resolved.effective&&after.parent.metadata(&after.relative)?.is_dir(),"directory creation postcondition failed");
+                let after = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
+                ensure!(
+                    after.effective == resolved.effective
+                        && after.parent.metadata(&after.relative)?.is_dir(),
+                    "directory creation postcondition failed"
+                );
                 ctx.revalidate(&after)?;
                 return Ok(ok(answer));
             }
-            _=>unreachable!(),
+            _ => unreachable!(),
         };
         // Discard any read output if a held path/protected identity changed.
         ctx.revalidate(&resolved)?;
         Ok(result)
     }
-    fn held_os_user_move(&self,ctx:&OsUserPathContext,args:&Value)->Result<Value>{
-        let from=args["source"].as_str().context("missing source")?;
-        let to=args["destination"].as_str().context("missing destination")?;
-        let source=ctx.resolve(Path::new(from),OsUserPathIntent::Entry)?;
-        let target=ctx.resolve(Path::new(to),OsUserPathIntent::Entry)?;
-        ensure!(source.relative.components().count()==1&&target.relative.components().count()==1&&source.relative.file_name().is_some()&&target.relative.file_name().is_some(),"move requires two existing held parent directories and ordinary leaves");
+    fn held_os_user_move(&self, ctx: &OsUserPathContext, args: &Value) -> Result<Value> {
+        let from = args["source"].as_str().context("missing source")?;
+        let to = args["destination"]
+            .as_str()
+            .context("missing destination")?;
+        let source = ctx.resolve(Path::new(from), OsUserPathIntent::Entry)?;
+        let target = ctx.resolve(Path::new(to), OsUserPathIntent::Entry)?;
+        ensure!(
+            source.relative.components().count() == 1
+                && target.relative.components().count() == 1
+                && source.relative.file_name().is_some()
+                && target.relative.file_name().is_some(),
+            "move requires two existing held parent directories and ordinary leaves"
+        );
         ctx.revalidate(&source)?;
         ctx.revalidate(&target)?;
-        let metadata=source.parent.symlink_metadata(&source.relative)?;
-        ensure!(!metadata.file_type().is_symlink()&&(metadata.is_file()||metadata.is_dir()),"move requires ordinary file/directory entry");
-        match target.parent.symlink_metadata(&target.relative){
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Ok(_)=>bail!("destination exists; held move does not overwrite"),
-            Err(e)=>return Err(e.into()),
+        let metadata = source.parent.symlink_metadata(&source.relative)?;
+        ensure!(
+            !metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir()),
+            "move requires ordinary file/directory entry"
+        );
+        match target.parent.symlink_metadata(&target.relative) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => bail!("destination exists; held move does not overwrite"),
+            Err(e) => return Err(e.into()),
         }
         ctx.revalidate(&source)?;
         ctx.revalidate(&target)?;
-        #[cfg(target_os="linux")]
+        #[cfg(target_os = "linux")]
         {
-            use std::{ffi::CString,os::{fd::AsRawFd,unix::ffi::OsStrExt}};
-            let a=CString::new(source.relative.as_os_str().as_bytes())?;
-            let b=CString::new(target.relative.as_os_str().as_bytes())?;
+            use std::{
+                ffi::CString,
+                os::{fd::AsRawFd, unix::ffi::OsStrExt},
+            };
+            let a = CString::new(source.relative.as_os_str().as_bytes())?;
+            let b = CString::new(target.relative.as_os_str().as_bytes())?;
             // No check-then-overwrite fallback. A race that creates the
             // target must produce EEXIST, never silently replace it.
-            let rc=unsafe{libc::syscall(libc::SYS_renameat2,source.parent.as_raw_fd(),a.as_ptr(),target.parent.as_raw_fd(),b.as_ptr(),libc::RENAME_NOREPLACE)};
-            if rc!=0{return Err(std::io::Error::last_os_error().into());}
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    source.parent.as_raw_fd(),
+                    a.as_ptr(),
+                    target.parent.as_raw_fd(),
+                    b.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
         }
         #[cfg(windows)]
-        ctx.move_existing_entry(&source,&target)?;
+        ctx.move_existing_entry(&source, &target)?;
         ctx.revalidate_parent(&source)?;
         ctx.revalidate_parent(&target)?;
-        let old=ctx.resolve(Path::new(from),OsUserPathIntent::Entry)?;
-        ensure!(old.effective==source.effective&&old.parent.symlink_metadata(&old.relative).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"source still exists or changed after move");
-        let after=ctx.resolve(Path::new(to),OsUserPathIntent::Entry)?;
-        ensure!(after.effective==target.effective&&ctx.same_existing_entry(&source,&after)?,"moved entry identity changed");
+        let old = ctx.resolve(Path::new(from), OsUserPathIntent::Entry)?;
+        ensure!(
+            old.effective == source.effective
+                && old
+                    .parent
+                    .symlink_metadata(&old.relative)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "source still exists or changed after move"
+        );
+        let after = ctx.resolve(Path::new(to), OsUserPathIntent::Entry)?;
+        ensure!(
+            after.effective == target.effective && ctx.same_existing_entry(&source, &after)?,
+            "moved entry identity changed"
+        );
         ctx.revalidate(&after)?;
         Ok(ok(format!("Successfully moved {from} to {to}")))
     }
-
 }
 
 // Same caps and ordering as legacy file_view; each child is explicitly
 // resolved and guarded before inspecting metadata or descending. A refused
 // child (protected path, protected alias, inaccessible/unverifiable entry)
 // is omitted, not surfaced as a path to protected state.
-fn held_list(ctx:&OsUserPathContext,root:&ResolvedOsUserPath,depth:u64)->Result<String>{
-    if root.parent.metadata(&root.relative).is_ok_and(|m|m.is_file()){
+fn held_list(ctx: &OsUserPathContext, root: &ResolvedOsUserPath, depth: u64) -> Result<String> {
+    if root
+        .parent
+        .metadata(&root.relative)
+        .is_ok_and(|m| m.is_file())
+    {
         ctx.revalidate(root)?;
-        return file_view::list(&root.parent,&root.relative,depth);
+        return file_view::list(&root.parent, &root.relative, depth);
     }
-    let mut rows=Vec::new();
-    held_walk(ctx,root,Path::new(""),depth.min(5),true,&mut rows)?;
+    let mut rows = Vec::new();
+    held_walk(ctx, root, Path::new(""), depth.min(5), true, &mut rows)?;
     Ok(rows.join("\n"))
 }
-fn held_walk(ctx:&OsUserPathContext,current:&ResolvedOsUserPath,display:&Path,depth:u64,top:bool,rows:&mut Vec<String>)->Result<()>{
-    if depth==0{return Ok(());}
+fn held_walk(
+    ctx: &OsUserPathContext,
+    current: &ResolvedOsUserPath,
+    display: &Path,
+    depth: u64,
+    top: bool,
+    rows: &mut Vec<String>,
+) -> Result<()> {
+    if depth == 0 {
+        return Ok(());
+    }
     ctx.revalidate(current)?;
-    let label=if display.as_os_str().is_empty(){current.requested.file_name().unwrap_or_default().to_string_lossy().into_owned()}else{display.to_string_lossy().into_owned()};
-    let entries=match current.parent.read_dir(&current.relative){
-        Ok(entries)=>entries,
-        Err(e)=>{
+    let label = if display.as_os_str().is_empty() {
+        current
+            .requested
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        display.to_string_lossy().into_owned()
+    };
+    let entries = match current.parent.read_dir(&current.relative) {
+        Ok(entries) => entries,
+        Err(e) => {
             rows.push(if e.kind()==std::io::ErrorKind::NotFound{format!("[NOT_FOUND] {label} — path does not exist")}else{format!("[DENIED] {label} — not accessible (permission denied, cloud-only file, or Full Disk Access not granted)")});
             return Ok(());
         }
     };
-    let mut names=Vec::new();
-    for item in entries.take(file_view::MAX_COUNT+1){names.push(item?.file_name());}
-    let overflow=names.len()>file_view::MAX_COUNT;
+    let mut names = Vec::new();
+    for item in entries.take(file_view::MAX_COUNT + 1) {
+        names.push(item?.file_name());
+    }
+    let overflow = names.len() > file_view::MAX_COUNT;
     names.truncate(file_view::MAX_COUNT);
     names.sort();
-    let total=names.len();
-    let take=if top{total.min(file_view::MAX_ENTRIES)}else{total.min(100)};
-    for name in names.into_iter().take(take){
-        if rows.len()>=file_view::MAX_ENTRIES{rows.push("[WARNING] directory listing reached bounded result limit".into());return Ok(());}
-        let path=current.requested.join(&name);
-        let Ok(child)=ctx.resolve(&path,OsUserPathIntent::Target) else{continue;};
+    let total = names.len();
+    let take = if top {
+        total.min(file_view::MAX_ENTRIES)
+    } else {
+        total.min(100)
+    };
+    for name in names.into_iter().take(take) {
+        if rows.len() >= file_view::MAX_ENTRIES {
+            rows.push("[WARNING] directory listing reached bounded result limit".into());
+            return Ok(());
+        }
+        let path = current.requested.join(&name);
+        let Ok(child) = ctx.resolve(&path, OsUserPathIntent::Target) else {
+            continue;
+        };
         ctx.revalidate(&child)?;
-        let Ok(metadata)=child.parent.metadata(&child.relative) else{continue;};
-        let rel=display.join(name);
-        rows.push(format!("{} {}",if metadata.is_dir(){"[DIR]"}else{"[FILE]"},rel.display()));
-        if metadata.is_dir()&&depth>1{
-            held_walk(ctx,&child,&rel,depth-1,false,rows)?;
+        let Ok(metadata) = child.parent.metadata(&child.relative) else {
+            continue;
+        };
+        let rel = display.join(name);
+        rows.push(format!(
+            "{} {}",
+            if metadata.is_dir() { "[DIR]" } else { "[FILE]" },
+            rel.display()
+        ));
+        if metadata.is_dir() && depth > 1 {
+            held_walk(ctx, &child, &rel, depth - 1, false, rows)?;
         }
         ctx.revalidate(&child)?;
-        if rows.len()>file_view::MAX_ENTRIES{return Ok(());}
+        if rows.len() > file_view::MAX_ENTRIES {
+            return Ok(());
+        }
     }
-    if total>take{rows.push(format!("[WARNING] {label}: {} items hidden (showing first {take} of {total} total)",total-take));}
-    if overflow{rows.push(format!("[WARNING] {label}: directory count exceeded bounded scan limit"));}
+    if total > take {
+        rows.push(format!(
+            "[WARNING] {label}: {} items hidden (showing first {take} of {total} total)",
+            total - take
+        ));
+    }
+    if overflow {
+        rows.push(format!(
+            "[WARNING] {label}: directory count exceeded bounded scan limit"
+        ));
+    }
     ctx.revalidate(current)?;
     Ok(())
 }
@@ -210,131 +373,329 @@ fn held_walk(ctx:&OsUserPathContext,current:&ResolvedOsUserPath,display:&Path,de
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_policy::os_user::{OsUserReceiptV3,OsUserSubject,LegacyScope};
+    use crate::local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject};
     use std::fs;
 
-    struct Fixture{base:PathBuf,owned:bool}
+    struct Fixture {
+        base: PathBuf,
+        owned: bool,
+    }
     impl Drop for Fixture {
-        fn drop(&mut self){
-            if self.owned{
-                #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;let _=fs::set_permissions(self.base.join("denied"),fs::Permissions::from_mode(0o700));}
-                let _=fs::remove_dir_all(&self.base);
+        fn drop(&mut self) {
+            if self.owned {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(
+                        self.base.join("denied"),
+                        fs::Permissions::from_mode(0o700),
+                    );
+                }
+                let _ = fs::remove_dir_all(&self.base);
             }
         }
     }
-    fn fixture()->Result<Fixture>{
+    fn fixture() -> Result<Fixture> {
         #[cfg(windows)]
         {
-            let base=PathBuf::from(std::env::var_os("AIC_HELD_FIXTURE").context("actual disposable Windows standard-account fixture required")?).canonicalize()?;
-            Ok(Fixture{base,owned:false})
+            let base = PathBuf::from(
+                std::env::var_os("AIC_HELD_FIXTURE")
+                    .context("actual disposable Windows standard-account fixture required")?,
+            )
+            .canonicalize()?;
+            Ok(Fixture { base, owned: false })
         }
-        #[cfg(target_os="linux")]
+        #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::{PermissionsExt,symlink};
-            let base=std::env::temp_dir().join(format!("aic-held-file-{}",uuid::Uuid::new_v4()));
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let base = std::env::temp_dir().join(format!("aic-held-file-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&base)?;
-            let base=base.canonicalize()?;
-            let fixture=Fixture{base,owned:true};
-            for path in ["primary","secondary","home","denied","protected"]{fs::create_dir(fixture.base.join(path))?;}
-            for (path,value) in [("primary/sentinel.txt","PRIMARY"),("secondary/sentinel.txt","SECONDARY"),("home/sentinel.txt","SYNTHETIC HOME"),("primary/move.txt","MOVE SENTINEL"),("denied/sentinel.txt","DENIED SYNTHETIC SENTINEL"),("protected/secret.txt","PRIVATE CONTROL CONTENT")]{fs::write(fixture.base.join(path),value)?;}
-            symlink(fixture.base.join("secondary"),fixture.base.join("primary/junction"))?;
-            symlink(fixture.base.join("denied"),fixture.base.join("primary/denied-junction"))?;
-            symlink(fixture.base.join("protected"),fixture.base.join("primary/protected-junction"))?;
-            fs::hard_link(fixture.base.join("protected/secret.txt"),fixture.base.join("primary/protected-hardlink.txt"))?;
-            fs::set_permissions(fixture.base.join("denied"),fs::Permissions::from_mode(0o000))?;
+            let base = base.canonicalize()?;
+            let fixture = Fixture { base, owned: true };
+            for path in ["primary", "secondary", "home", "denied", "protected"] {
+                fs::create_dir(fixture.base.join(path))?;
+            }
+            for (path, value) in [
+                ("primary/sentinel.txt", "PRIMARY"),
+                ("secondary/sentinel.txt", "SECONDARY"),
+                ("home/sentinel.txt", "SYNTHETIC HOME"),
+                ("primary/move.txt", "MOVE SENTINEL"),
+                ("denied/sentinel.txt", "DENIED SYNTHETIC SENTINEL"),
+                ("protected/secret.txt", "PRIVATE CONTROL CONTENT"),
+            ] {
+                fs::write(fixture.base.join(path), value)?;
+            }
+            symlink(
+                fixture.base.join("secondary"),
+                fixture.base.join("primary/junction"),
+            )?;
+            symlink(
+                fixture.base.join("denied"),
+                fixture.base.join("primary/denied-junction"),
+            )?;
+            symlink(
+                fixture.base.join("protected"),
+                fixture.base.join("primary/protected-junction"),
+            )?;
+            fs::hard_link(
+                fixture.base.join("protected/secret.txt"),
+                fixture.base.join("primary/protected-hardlink.txt"),
+            )?;
+            fs::set_permissions(
+                fixture.base.join("denied"),
+                fs::Permissions::from_mode(0o000),
+            )?;
             Ok(fixture)
         }
     }
-    #[cfg(target_os="linux")]
-    fn subject()->Result<OsUserSubject>{
-        ensure!(unsafe{libc::getuid()}==unsafe{libc::geteuid()}&&unsafe{libc::getgid()}==unsafe{libc::getegid()},"ordinary effective token required");
-        OsUserSubject::linux_uid(unsafe{libc::geteuid()})
+    #[cfg(target_os = "linux")]
+    fn subject() -> Result<OsUserSubject> {
+        ensure!(
+            unsafe { libc::getuid() } == unsafe { libc::geteuid() }
+                && unsafe { libc::getgid() } == unsafe { libc::getegid() },
+            "ordinary effective token required"
+        );
+        OsUserSubject::linux_uid(unsafe { libc::geteuid() })
     }
     #[cfg(windows)]
-    fn subject()->Result<OsUserSubject>{
-        use std::{mem::size_of,os::windows::io::{AsRawHandle,FromRawHandle,OwnedHandle},ptr::null_mut};
-        use windows_sys::Win32::{Security::{GetTokenInformation,TOKEN_QUERY,TOKEN_ELEVATION,TokenElevation},System::Threading::{OpenProcessToken,GetCurrentProcess}};
-        let mut h=null_mut();
-        ensure!(unsafe{OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut h)}!=0,"open current token");
-        let h=unsafe{OwnedHandle::from_raw_handle(h)};
-        let mut e=TOKEN_ELEVATION::default();let mut size=0;
-        ensure!(unsafe{GetTokenInformation(h.as_raw_handle(),TokenElevation,(&mut e as *mut TOKEN_ELEVATION).cast(),size_of::<TOKEN_ELEVATION>() as u32,&mut size)}!=0&&e.TokenIsElevated==0,"ordinary non-elevated token required");
-        let out=std::process::Command::new(PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?).join("System32/whoami.exe")).args(["/user","/fo","csv","/nh"]).output()?;
-        ensure!(out.status.success(),"whoami failed");
-        let text=String::from_utf8_lossy(&out.stdout);
-        OsUserSubject::windows_sid(text.split('"').find(|x|x.starts_with("S-1-")).context("missing current SID")?)
+    fn subject() -> Result<OsUserSubject> {
+        use std::{
+            mem::size_of,
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            ptr::null_mut,
+        };
+        use windows_sys::Win32::{
+            Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        let mut h = null_mut();
+        ensure!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) } != 0,
+            "open current token"
+        );
+        let h = unsafe { OwnedHandle::from_raw_handle(h) };
+        let mut e = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        ensure!(
+            unsafe {
+                GetTokenInformation(
+                    h.as_raw_handle(),
+                    TokenElevation,
+                    (&mut e as *mut TOKEN_ELEVATION).cast(),
+                    size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut size,
+                )
+            } != 0
+                && e.TokenIsElevated == 0,
+            "ordinary non-elevated token required"
+        );
+        let out = std::process::Command::new(
+            PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
+                .join("System32/whoami.exe"),
+        )
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()?;
+        ensure!(out.status.success(), "whoami failed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        OsUserSubject::windows_sid(
+            text.split('"')
+                .find(|x| x.starts_with("S-1-"))
+                .context("missing current SID")?,
+        )
     }
     #[test]
-    fn actual_os_user_held_file_kernel()->Result<()>{
-        let fixture=fixture()?;
-        let base=&fixture.base;
-        let cwd=base.join("primary").canonicalize()?;
-        let home=base.join("home").canonicalize()?;
-        let protected=base.join("protected").canonicalize()?;
-        let actual_subject=subject()?;
-        println!("ACTUAL_OS_USER_FILE_SUBJECT {}",actual_subject.as_str());
-        let receipt=OsUserReceiptV3::from_confirmed_local_install(&actual_subject,&cwd,"https://synthetic.invalid")?;
-        receipt.validate_launch(3,&actual_subject,&cwd,"https://synthetic.invalid",LegacyScope::default())?;
-        let ctx=OsUserPathContext::new(&cwd,&home,&[protected])?;
-        let executor=Executor::new(&cwd)?;
+    fn actual_os_user_held_file_kernel() -> Result<()> {
+        let fixture = fixture()?;
+        let base = &fixture.base;
+        let cwd = base.join("primary").canonicalize()?;
+        let home = base.join("home").canonicalize()?;
+        let protected = base.join("protected").canonicalize()?;
+        let actual_subject = subject()?;
+        println!("ACTUAL_OS_USER_FILE_SUBJECT {}", actual_subject.as_str());
+        let receipt = OsUserReceiptV3::from_confirmed_local_install(
+            &actual_subject,
+            &cwd,
+            "https://synthetic.invalid",
+        )?;
+        receipt.validate_launch(
+            3,
+            &actual_subject,
+            &cwd,
+            "https://synthetic.invalid",
+            LegacyScope::default(),
+        )?;
+        let ctx = OsUserPathContext::new(&cwd, &home, &[protected])?;
+        let executor = Executor::new(&cwd)?;
         // Synthetic local one-use job binding only; no remote grant/dispatcher.
-        let fixture_grant=uuid::Uuid::new_v4();
-        struct ApprovedFixtureJob{grant:uuid::Uuid,tool:String,args:Value}
-        let invoke=|name:&str,args:Value|->Value{
-            let approved=ApprovedFixtureJob{grant:fixture_grant,tool:name.to_owned(),args:args.clone()};
-            let local=(||->Result<()>{
-                ensure!(approved.grant==fixture_grant&&approved.tool==name&&approved.args==args,"fixture grant/job binding mismatch");
-                receipt.validate_launch(3,&subject()?,&cwd,"https://synthetic.invalid",LegacyScope::default())?;
+        let fixture_grant = uuid::Uuid::new_v4();
+        struct ApprovedFixtureJob {
+            grant: uuid::Uuid,
+            tool: String,
+            args: Value,
+        }
+        let invoke = |name: &str, args: Value| -> Value {
+            let approved = ApprovedFixtureJob {
+                grant: fixture_grant,
+                tool: name.to_owned(),
+                args: args.clone(),
+            };
+            let local = (|| -> Result<()> {
+                ensure!(
+                    approved.grant == fixture_grant
+                        && approved.tool == name
+                        && approved.args == args,
+                    "fixture grant/job binding mismatch"
+                );
+                receipt.validate_launch(
+                    3,
+                    &subject()?,
+                    &cwd,
+                    "https://synthetic.invalid",
+                    LegacyScope::default(),
+                )?;
                 Ok(())
             })();
-            match local{Ok(())=>executor.invoke_held_os_user_file(&ctx,name,&args),Err(e)=>fail(format!("{e:#}"))}
+            match local {
+                Ok(()) => executor.invoke_held_os_user_file(&ctx, name, &args),
+                Err(e) => fail(format!("{e:#}")),
+            }
         };
-        let ok_result=|name:&str,args:Value|->Result<Value>{
-            let result=invoke(name,args);ensure!(result["isError"]!=true,"{name} refused: {result}");Ok(result)
+        let ok_result = |name: &str, args: Value| -> Result<Value> {
+            let result = invoke(name, args);
+            ensure!(result["isError"] != true, "{name} refused: {result}");
+            Ok(result)
         };
-        let output=|v:&Value|v["content"][0]["text"].as_str().unwrap_or("").to_owned();
-        let sibling=base.join("secondary/sentinel.txt");
-        let args=json!({"path":sibling});
-        assert_eq!(executor.invoke("read_file",&args)["isError"],true,"old legacy scope still denies disjoint sibling");
-        for (path,expected) in [(sibling.to_string_lossy().into_owned(),"SECONDARY"),("../secondary/sentinel.txt".to_owned(),"SECONDARY"),("~/sentinel.txt".to_owned(),"SYNTHETIC HOME"),("junction/sentinel.txt".to_owned(),"SECONDARY")]{
-            assert!(output(&ok_result("read_file",json!({"path":path}))?).contains(expected),"{path}");
+        let output = |v: &Value| v["content"][0]["text"].as_str().unwrap_or("").to_owned();
+        let sibling = base.join("secondary/sentinel.txt");
+        let args = json!({"path":sibling});
+        assert_eq!(
+            executor.invoke("read_file", &args)["isError"],
+            true,
+            "old legacy scope still denies disjoint sibling"
+        );
+        for (path, expected) in [
+            (sibling.to_string_lossy().into_owned(), "SECONDARY"),
+            ("../secondary/sentinel.txt".to_owned(), "SECONDARY"),
+            ("~/sentinel.txt".to_owned(), "SYNTHETIC HOME"),
+            ("junction/sentinel.txt".to_owned(), "SECONDARY"),
+        ] {
+            assert!(
+                output(&ok_result("read_file", json!({"path":path}))?).contains(expected),
+                "{path}"
+            );
         }
         println!("ACTUAL_HELD_DISJOINT_HOME_ALIAS_READ_OK");
-        let written=ok_result("write_file",json!({"path":"../secondary/created.txt","content":"alpha","mode":"rewrite"}))?;
+        let written = ok_result(
+            "write_file",
+            json!({"path":"../secondary/created.txt","content":"alpha","mode":"rewrite"}),
+        )?;
         assert!(output(&written).contains("../secondary/created.txt"));
-        ok_result("write_file",json!({"path":"../secondary/created.txt","content":" beta","mode":"append"}))?;
-        ok_result("edit_block",json!({"file_path":"../secondary/created.txt","old_string":"beta","new_string":"gamma","expected_replacements":1}))?;
-        assert_eq!(fs::read_to_string(base.join("secondary/created.txt"))?,"alpha gamma");
-        let alias_write=ok_result("write_file",json!({"path":"junction/sentinel.txt","content":"UPDATED","mode":"rewrite"}))?;
+        ok_result(
+            "write_file",
+            json!({"path":"../secondary/created.txt","content":" beta","mode":"append"}),
+        )?;
+        ok_result(
+            "edit_block",
+            json!({"file_path":"../secondary/created.txt","old_string":"beta","new_string":"gamma","expected_replacements":1}),
+        )?;
+        assert_eq!(
+            fs::read_to_string(base.join("secondary/created.txt"))?,
+            "alpha gamma"
+        );
+        let alias_write = ok_result(
+            "write_file",
+            json!({"path":"junction/sentinel.txt","content":"UPDATED","mode":"rewrite"}),
+        )?;
         assert!(output(&alias_write).contains("junction/sentinel.txt"));
-        assert_eq!(fs::read_to_string(base.join("secondary/sentinel.txt"))?,"UPDATED");
-        let ui=ok_result("read_file",json!({"path":"junction/sentinel.txt","origin":"ui"}))?;
-        assert!(ui["structuredContent"]["filePath"].as_str().unwrap_or("").contains("junction"));
+        assert_eq!(
+            fs::read_to_string(base.join("secondary/sentinel.txt"))?,
+            "UPDATED"
+        );
+        let ui = ok_result(
+            "read_file",
+            json!({"path":"junction/sentinel.txt","origin":"ui"}),
+        )?;
+        assert!(
+            ui["structuredContent"]["filePath"]
+                .as_str()
+                .unwrap_or("")
+                .contains("junction")
+        );
         println!("ACTUAL_HELD_DISJOINT_WRITE_APPEND_EDIT_UI_ALIAS_OK");
-        ok_result("create_directory",json!({"path":"../secondary/new/deep"}))?;
+        ok_result("create_directory", json!({"path":"../secondary/new/deep"}))?;
         assert!(base.join("secondary/new/deep").is_dir());
-        let moved=ok_result("move_file",json!({"source":"move.txt","destination":"../secondary/moved.txt"}))?;
+        let moved = ok_result(
+            "move_file",
+            json!({"source":"move.txt","destination":"../secondary/moved.txt"}),
+        )?;
         assert!(output(&moved).contains("Successfully moved"));
         assert!(!cwd.join("move.txt").exists());
-        assert_eq!(fs::read_to_string(base.join("secondary/moved.txt"))?,"MOVE SENTINEL");
-        let collision=invoke("move_file",json!({"source":"sentinel.txt","destination":"../secondary/moved.txt"}));
-        assert_eq!(collision["isError"],true);
-        assert_eq!(fs::read_to_string(cwd.join("sentinel.txt"))?,"PRIMARY");
-        assert_eq!(fs::read_to_string(base.join("secondary/moved.txt"))?,"MOVE SENTINEL");
+        assert_eq!(
+            fs::read_to_string(base.join("secondary/moved.txt"))?,
+            "MOVE SENTINEL"
+        );
+        let collision = invoke(
+            "move_file",
+            json!({"source":"sentinel.txt","destination":"../secondary/moved.txt"}),
+        );
+        assert_eq!(collision["isError"], true);
+        assert_eq!(fs::read_to_string(cwd.join("sentinel.txt"))?, "PRIMARY");
+        assert_eq!(
+            fs::read_to_string(base.join("secondary/moved.txt"))?,
+            "MOVE SENTINEL"
+        );
         println!("ACTUAL_HELD_MKDIR_MOVE_NO_CLOBBER_OK");
-        let listed=ok_result("list_directory",json!({"path":base,"depth":3}))?;
-        let text=output(&listed);
-        assert!(text.contains("secondary")&&text.contains("created.txt"),"{text}");
-        for hidden in ["protected","secret.txt","PRIVATE CONTROL CONTENT"]{assert!(!text.contains(hidden),"{hidden} leaked in {text}");}
-        let directory_read=ok_result("read_file",json!({"path":base}))?;
-        assert!(!output(&directory_read).contains("protected"));
-        assert!(output(&ok_result("get_file_info",json!({"path":base.join("secondary/created.txt")}))?).contains("size:"));
-        for p in [base.join("denied/sentinel.txt"),cwd.join("denied-junction/sentinel.txt"),base.join("protected/secret.txt"),cwd.join("protected-junction/secret.txt"),cwd.join("protected-hardlink.txt")]{
-            assert_eq!(invoke("read_file",json!({"path":p}))["isError"],true,"{p:?}");
-            assert_eq!(invoke("write_file",json!({"path":p,"content":"unexpected","mode":"rewrite"}))["isError"],true,"{p:?}");
+        let listed = ok_result("list_directory", json!({"path":base,"depth":3}))?;
+        let text = output(&listed);
+        assert!(
+            text.contains("secondary") && text.contains("created.txt"),
+            "{text}"
+        );
+        for hidden in ["protected", "secret.txt", "PRIVATE CONTROL CONTENT"] {
+            assert!(!text.contains(hidden), "{hidden} leaked in {text}");
         }
-        assert_eq!(invoke("move_file",json!({"source":base,"destination":base.join("unexpected")}))["isError"],true,"ancestor containing protected state");
-        assert_eq!(fs::read_to_string(base.join("protected/secret.txt"))?,"PRIVATE CONTROL CONTENT");
+        let directory_read = ok_result("read_file", json!({"path":base}))?;
+        assert!(!output(&directory_read).contains("protected"));
+        assert!(
+            output(&ok_result(
+                "get_file_info",
+                json!({"path":base.join("secondary/created.txt")})
+            )?)
+            .contains("size:")
+        );
+        for p in [
+            base.join("denied/sentinel.txt"),
+            cwd.join("denied-junction/sentinel.txt"),
+            base.join("protected/secret.txt"),
+            cwd.join("protected-junction/secret.txt"),
+            cwd.join("protected-hardlink.txt"),
+        ] {
+            assert_eq!(
+                invoke("read_file", json!({"path":p}))["isError"],
+                true,
+                "{p:?}"
+            );
+            assert_eq!(
+                invoke(
+                    "write_file",
+                    json!({"path":p,"content":"unexpected","mode":"rewrite"})
+                )["isError"],
+                true,
+                "{p:?}"
+            );
+        }
+        assert_eq!(
+            invoke(
+                "move_file",
+                json!({"source":base,"destination":base.join("unexpected")})
+            )["isError"],
+            true,
+            "ancestor containing protected state"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("protected/secret.txt"))?,
+            "PRIVATE CONTROL CONTENT"
+        );
         println!("ACTUAL_HELD_RECURSIVE_FILTER_OS_DENIED_PROTECTED_OK");
         Ok(())
     }

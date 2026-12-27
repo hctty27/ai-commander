@@ -71,7 +71,13 @@ struct ByHandleInfo {
 }
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtSetInformationFile(handle: RawHandle, status: *mut IoStatusBlock, info: *const c_void, length: u32, class: u32) -> i32;
+    fn NtSetInformationFile(
+        handle: RawHandle,
+        status: *mut IoStatusBlock,
+        info: *const c_void,
+        length: u32,
+        class: u32,
+    ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
 }
 #[link(name = "kernel32")]
@@ -206,7 +212,9 @@ fn fixed(path: &Path) -> Result<()> {
 }
 
 fn dos(path: &Path) -> Result<PathBuf> {
-    let text = path.to_str().context("OS-user path requires UTF-8 spelling")?;
+    let text = path
+        .to_str()
+        .context("OS-user path requires UTF-8 spelling")?;
     let out = PathBuf::from(text.strip_prefix("\\\\?\\").unwrap_or(text));
     ensure!(out.is_absolute(), "absolute ordinary DOS path required");
     drive(&out)?;
@@ -222,15 +230,27 @@ fn normal_component(component: &str) -> Result<()> {
             }),
         "ambiguous DOS path component refused"
     );
-    let base = component.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
     ensure!(
-        !matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"),
+        !matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ),
         "DOS device alias refused"
     );
     let numbered = base
         .strip_prefix("COM")
         .or_else(|| base.strip_prefix("LPT"))
-        .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
     ensure!(!numbered, "DOS device alias refused");
     Ok(())
 }
@@ -242,7 +262,9 @@ fn validate_components(path: &Path) -> Result<()> {
     );
     for component in path.components() {
         match component {
-            Component::Normal(name) => normal_component(name.to_str().context("non-UTF8 DOS name")?)?,
+            Component::Normal(name) => {
+                normal_component(name.to_str().context("non-UTF8 DOS name")?)?
+            }
             Component::Prefix(prefix) => ensure!(
                 matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
                 "UNC/device path refused"
@@ -255,13 +277,19 @@ fn validate_components(path: &Path) -> Result<()> {
 
 fn requested(cwd: &Path, home: &Path, input: &Path) -> Result<PathBuf> {
     let raw = input.to_str().context("OS-user request requires UTF-8")?;
-    ensure!(!raw.is_empty() && !raw.contains('\0') && raw.len() <= 32_767, "invalid OS-user request");
+    ensure!(
+        !raw.is_empty() && !raw.contains('\0') && raw.len() <= 32_767,
+        "invalid OS-user request"
+    );
     let expanded = if raw == "~" {
         dos(home)?
     } else if let Some(tail) = raw.strip_prefix("~/") {
         // Original expands tilde slash only; tilde backslash stays literal.
         let tail = Path::new(tail);
-        ensure!(!tail.has_root() && !matches!(tail.components().next(), Some(Component::Prefix(_))), "ambiguous tilde expansion refused");
+        ensure!(
+            !tail.has_root() && !matches!(tail.components().next(), Some(Component::Prefix(_))),
+            "ambiguous tilde expansion refused"
+        );
         dos(home)?.join(tail)
     } else {
         PathBuf::from(raw)
@@ -272,7 +300,10 @@ fn requested(cwd: &Path, home: &Path, input: &Path) -> Result<PathBuf> {
     let absolute = match components.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
             Prefix::Disk(d) if !expanded.is_absolute() => {
-                ensure!(d.to_ascii_uppercase() == drive(&anchor)?, "other-drive relative path not verified");
+                ensure!(
+                    d.to_ascii_uppercase() == drive(&anchor)?,
+                    "other-drive relative path not verified"
+                );
                 anchor.join(components.as_path())
             }
             Prefix::Disk(_) | Prefix::VerbatimDisk(_) => dos(&expanded)?,
@@ -284,7 +315,10 @@ fn requested(cwd: &Path, home: &Path, input: &Path) -> Result<PathBuf> {
         }
         _ => anchor.join(expanded),
     };
-    ensure!(absolute.is_absolute(), "OS-user resolution must not use process cwd");
+    ensure!(
+        absolute.is_absolute(),
+        "OS-user resolution must not use process cwd"
+    );
     let absolute = std::path::absolute(absolute)?;
     validate_components(&absolute)?;
     fixed(&absolute)?;
@@ -294,7 +328,10 @@ fn requested(cwd: &Path, home: &Path, input: &Path) -> Result<PathBuf> {
 // Follow normal existing junction/symlink targets, and recurse only through
 // missing names. A non-ENOENT OS error is not a missing path.
 fn target_path(path: &Path, depth: usize, links: usize) -> Result<PathBuf> {
-    ensure!(depth <= MAX_PATH_COMPONENTS && links <= MAX_LINKS, "OS-user path/link resolution bound exceeded");
+    ensure!(
+        depth <= MAX_PATH_COMPONENTS && links <= MAX_LINKS,
+        "OS-user path/link resolution bound exceeded"
+    );
     match fs::canonicalize(path) {
         Ok(found) => {
             fixed(&found)?;
@@ -312,10 +349,16 @@ fn target_path(path: &Path, depth: usize, links: usize) -> Result<PathBuf> {
                     let link = if link.is_absolute() {
                         dos(&link)?
                     } else {
-                        ensure!(!matches!(link.components().next(), Some(Component::Prefix(_))), "drive-relative reparse target not verified");
+                        ensure!(
+                            !matches!(link.components().next(), Some(Component::Prefix(_))),
+                            "drive-relative reparse target not verified"
+                        );
                         dos(&resolved_parent)?.join(link)
                     };
-                    ensure!(link.is_absolute(), "reparse resolution cannot use process cwd");
+                    ensure!(
+                        link.is_absolute(),
+                        "reparse resolution cannot use process cwd"
+                    );
                     validate_components(&link)?;
                     target_path(&std::path::absolute(link)?, depth + 1, links + 1)
                 }
@@ -338,33 +381,59 @@ fn pin_chain(directory: &Path) -> Result<Vec<Pin>> {
         }
         pins.push(Pin::directory(ancestor)?);
     }
-    ensure!(pins.last().is_some_and(|pin| pin.path == directory), "missing held OS-user parent");
+    ensure!(
+        pins.last().is_some_and(|pin| pin.path == directory),
+        "missing held OS-user parent"
+    );
     Ok(pins)
 }
-
 
 // No path-based rename, no replacement/copy/POSIX/force fallback. The
 // source is the already checked held DELETE handle; the target is one
 // ordinary relative leaf under the held directory capability.
 fn rename_no_replace(source: &Pin, target_parent: &Dir, leaf: &Path) -> Result<()> {
-    let mut components=leaf.components();
-    let Some(Component::Normal(name))=components.next() else { bail!("ordinary move leaf required"); };
-    ensure!(components.next().is_none(),"ordinary move requires one leaf");
+    let mut components = leaf.components();
+    let Some(Component::Normal(name)) = components.next() else {
+        bail!("ordinary move leaf required");
+    };
+    ensure!(
+        components.next().is_none(),
+        "ordinary move requires one leaf"
+    );
     normal_component(name.to_str().context("move leaf UTF-8")?)?;
-    let wide: Vec<u16>=name.encode_wide().collect();
-    let offset=std::mem::offset_of!(RenameInfo,file_name);
-    let len=std::mem::size_of::<RenameInfo>()+wide.len()*2;
-    let mut buf=vec![0usize;len.div_ceil(std::mem::size_of::<usize>())];
-    let p=buf.as_mut_ptr().cast::<RenameInfo>();
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let offset = std::mem::offset_of!(RenameInfo, file_name);
+    let len = std::mem::size_of::<RenameInfo>() + wide.len() * 2;
+    let mut buf = vec![0usize; len.div_ceil(std::mem::size_of::<usize>())];
+    let p = buf.as_mut_ptr().cast::<RenameInfo>();
     unsafe {
         std::ptr::addr_of_mut!((*p).replace_or_flags).write(0);
         std::ptr::addr_of_mut!((*p).root_directory).write(target_parent.as_raw_handle());
-        std::ptr::addr_of_mut!((*p).file_name_length).write((wide.len()*2) as u32);
-        std::ptr::copy_nonoverlapping(wide.as_ptr(),buf.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),wide.len());
+        std::ptr::addr_of_mut!((*p).file_name_length).write((wide.len() * 2) as u32);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr(),
+            buf.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+            wide.len(),
+        );
     }
-    let mut status=IoStatusBlock{status_or_pointer:0,information:0};
-    let rc=unsafe{NtSetInformationFile(source.file.as_raw_handle(),&mut status,buf.as_ptr().cast(),len as u32,FILE_RENAME_INFORMATION_CLASS)};
-    if rc < 0 { return Err(io::Error::from_raw_os_error(unsafe{RtlNtStatusToDosError(rc)} as i32).into()); }
+    let mut status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let rc = unsafe {
+        NtSetInformationFile(
+            source.file.as_raw_handle(),
+            &mut status,
+            buf.as_ptr().cast(),
+            len as u32,
+            FILE_RENAME_INFORMATION_CLASS,
+        )
+    };
+    if rc < 0 {
+        return Err(
+            io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(rc) } as i32).into(),
+        );
+    }
     Ok(())
 }
 
@@ -397,11 +466,24 @@ fn existing_id(path: &Path) -> Result<Option<FileId>> {
     }
 }
 
-fn snapshot_tree(path: &Path, ids: &mut HashSet<FileId>, visits: &mut usize, depth: usize) -> Result<()> {
+fn snapshot_tree(
+    path: &Path,
+    ids: &mut HashSet<FileId>,
+    visits: &mut usize,
+    depth: usize,
+) -> Result<()> {
     *visits += 1;
-    ensure!(depth <= MAX_PATH_COMPONENTS && *visits <= MAX_PROTECTED_IDS && ids.len() < MAX_PROTECTED_IDS, "protected identity snapshot exceeds bound");
+    ensure!(
+        depth <= MAX_PATH_COMPONENTS
+            && *visits <= MAX_PROTECTED_IDS
+            && ids.len() < MAX_PROTECTED_IDS,
+        "protected identity snapshot exceeds bound"
+    );
     let pin = Pin::open(path, false)?;
-    ensure!(pin.attributes & REPARSE == 0, "unexpected reparse object in protected control tree");
+    ensure!(
+        pin.attributes & REPARSE == 0,
+        "unexpected reparse object in protected control tree"
+    );
     ids.insert(pin.id);
     if pin.attributes & DIRECTORY != 0 {
         for entry in fs::read_dir(path)? {
@@ -420,7 +502,10 @@ impl OsUserPathContext {
         fixed(&home)?;
         let cwd_pins = pin_chain(&cwd)?;
         let home_pins = pin_chain(&home)?;
-        ensure!(!protected.is_empty(), "OS-user private control paths are required");
+        ensure!(
+            !protected.is_empty(),
+            "OS-user private control paths are required"
+        );
         let mut controls = Vec::new();
         let mut ids = HashSet::new();
         let mut visits = 0;
@@ -428,12 +513,23 @@ impl OsUserPathContext {
             let path = fs::canonicalize(path)?;
             fixed(&path)?;
             let pin = Pin::open(&path, false)?;
-            ensure!(pin.attributes & REPARSE == 0, "protected path must be ordinary");
+            ensure!(
+                pin.attributes & REPARSE == 0,
+                "protected path must be ordinary"
+            );
             let directory = pin.attributes & DIRECTORY != 0;
-            let parent = if directory { path.as_path() } else { path.parent().context("protected path parent")? };
+            let parent = if directory {
+                path.as_path()
+            } else {
+                path.parent().context("protected path parent")?
+            };
             let pins = pin_chain(parent)?;
             snapshot_tree(&path, &mut ids, &mut visits, 0)?;
-            controls.push(Protected { path, pins, directory });
+            controls.push(Protected {
+                path,
+                pins,
+                directory,
+            });
         }
         Ok(Self {
             cwd,
@@ -454,7 +550,10 @@ impl OsUserPathContext {
     }
 
     fn protected_ids(&self) -> Result<HashSet<FileId>> {
-        let mut seen = self.seen_protected_ids.lock().map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
+        let mut seen = self
+            .seen_protected_ids
+            .lock()
+            .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
         let mut now = HashSet::new();
         let mut visits = 0;
         for control in &self.protected {
@@ -470,43 +569,60 @@ impl OsUserPathContext {
             snapshot_tree(&control.path, &mut now, &mut visits, 0)?;
         }
         seen.extend(now);
-        ensure!(seen.len() <= MAX_PROTECTED_IDS, "protected identity history exceeds bound");
+        ensure!(
+            seen.len() <= MAX_PROTECTED_IDS,
+            "protected identity history exceeds bound"
+        );
         Ok(seen.clone())
     }
 
-    pub(crate) fn resolve(&self, path: &Path, intent: OsUserPathIntent) -> Result<ResolvedOsUserPath> {
+    pub(crate) fn resolve(
+        &self,
+        path: &Path,
+        intent: OsUserPathIntent,
+    ) -> Result<ResolvedOsUserPath> {
         for pin in self.cwd_pins.iter().chain(&self.home_pins) {
             pin.recheck()?;
         }
         let requested = requested(&self.cwd, &self.home, path)?;
         let effective = match intent {
             OsUserPathIntent::Target => target_path(&requested, 0, 0)?,
-            OsUserPathIntent::Entry => {
-                match (requested.parent(), requested.file_name()) {
-                    (Some(parent), Some(leaf)) => target_path(parent, 0, 0)?.join(leaf),
-                    _ => bail!("OS-user entry operation cannot target a drive root"),
-                }
-            }
+            OsUserPathIntent::Entry => match (requested.parent(), requested.file_name()) {
+                (Some(parent), Some(leaf)) => target_path(parent, 0, 0)?.join(leaf),
+                _ => bail!("OS-user entry operation cannot target a drive root"),
+            },
         };
         fixed(&effective)?;
         validate_components(&effective)?;
         let protected_ids = self.protected_ids()?;
         for control in &self.protected {
-            ensure!(!contains(&control.path, &effective), "protected OS-user control path refused");
+            ensure!(
+                !contains(&control.path, &effective),
+                "protected OS-user control path refused"
+            );
             if matches!(intent, OsUserPathIntent::Entry) {
-                ensure!(!contains(&effective, &control.path), "entry ancestor contains protected control state");
+                ensure!(
+                    !contains(&effective, &control.path),
+                    "entry ancestor contains protected control state"
+                );
             }
         }
         if matches!(intent, OsUserPathIntent::Target) {
             match fs::symlink_metadata(&effective) {
-                Ok(meta) => ensure!(meta.file_attributes() & REPARSE == 0, "canonical target became a reparse point"),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                Ok(meta) => ensure!(
+                    meta.file_attributes() & REPARSE == 0,
+                    "canonical target became a reparse point"
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         }
         let expected_leaf = existing_id(&effective)?;
         if let Some(id) = expected_leaf {
-            ensure!(!protected_ids.contains(&id), "protected control identity refused");
+            ensure!(
+                !protected_ids.contains(&id),
+                "protected control identity refused"
+            );
         }
         // For a final reparse entry the parent is canonical, but a link to a
         // protected control must still be denied even if moving the link
@@ -516,15 +632,25 @@ impl OsUserPathContext {
                 if meta.file_attributes() & REPARSE != 0 {
                     let target = target_path(&effective, 0, 0)?;
                     for control in &self.protected {
-                        ensure!(!contains(&control.path, &target) && !contains(&target, &control.path), "protected control alias refused");
+                        ensure!(
+                            !contains(&control.path, &target) && !contains(&target, &control.path),
+                            "protected control alias refused"
+                        );
                     }
                     if let Some(id) = existing_id(&target)? {
-                        ensure!(!protected_ids.contains(&id), "protected alias identity refused");
+                        ensure!(
+                            !protected_ids.contains(&id),
+                            "protected alias identity refused"
+                        );
                     }
                 }
             }
         }
-        let mut parent = if effective.file_name().is_none() { effective.as_path() } else { effective.parent().context("missing effective parent")? };
+        let mut parent = if effective.file_name().is_none() {
+            effective.as_path()
+        } else {
+            effective.parent().context("missing effective parent")?
+        };
         while !parent.is_dir() {
             match fs::symlink_metadata(parent) {
                 Ok(_) => bail!("OS-user parent is not an ordinary directory"),
@@ -536,25 +662,49 @@ impl OsUserPathContext {
         }
         let parent_path = parent.to_owned();
         let suffix = effective.strip_prefix(&parent_path)?;
-        let relative = if suffix.as_os_str().is_empty() { PathBuf::from(".") } else { suffix.to_owned() };
-        ensure!(!relative.components().any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_))), "unsafe parent-relative path");
+        let relative = if suffix.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            suffix.to_owned()
+        };
+        ensure!(
+            !relative.components().any(|part| matches!(
+                part,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )),
+            "unsafe parent-relative path"
+        );
         let parent_pins = pin_chain(&parent_path)?;
         for pin in &parent_pins {
-            ensure!(!protected_ids.contains(&pin.id), "protected ancestor identity refused");
+            ensure!(
+                !protected_ids.contains(&pin.id),
+                "protected ancestor identity refused"
+            );
         }
         let parent = Dir::open_ambient_dir(&parent_path, ambient_authority())?;
-        ensure!(file_id(parent.as_raw_handle())? == parent_pins.last().context("missing parent pin")?.id, "OS-user parent capability identity changed");
+        ensure!(
+            file_id(parent.as_raw_handle())?
+                == parent_pins.last().context("missing parent pin")?.id,
+            "OS-user parent capability identity changed"
+        );
         for pin in &parent_pins {
             pin.recheck()?;
         }
-        ensure!(existing_id(&effective)? == expected_leaf, "OS-user leaf changed during resolution");
+        ensure!(
+            existing_id(&effective)? == expected_leaf,
+            "OS-user leaf changed during resolution"
+        );
         Ok(ResolvedOsUserPath {
             requested,
             effective,
             parent_path,
             parent,
             relative,
-            guard: PathGuard { parent_pins, expected_leaf, intent },
+            guard: PathGuard {
+                parent_pins,
+                expected_leaf,
+                intent,
+            },
         })
     }
 
@@ -567,32 +717,64 @@ impl OsUserPathContext {
         source: &ResolvedOsUserPath,
         target: &ResolvedOsUserPath,
     ) -> Result<()> {
-        ensure!(matches!(source.guard.intent,OsUserPathIntent::Entry) && matches!(target.guard.intent,OsUserPathIntent::Entry),"move requires entry-mode paths");
+        ensure!(
+            matches!(source.guard.intent, OsUserPathIntent::Entry)
+                && matches!(target.guard.intent, OsUserPathIntent::Entry),
+            "move requires entry-mode paths"
+        );
         self.revalidate(source)?;
         self.revalidate(target)?;
-        let expected=source.guard.expected_leaf.context("move source missing")?;
-        ensure!(target.guard.expected_leaf.is_none(),"move destination exists; no overwrite");
-        ensure!(source.relative.components().count()==1 && target.relative.components().count()==1,"move requires existing ordinary parent and a single leaf");
-        let source_parent=file_id(source.parent.as_raw_handle())?;
-        let target_parent=file_id(target.parent.as_raw_handle())?;
-        ensure!(source_parent.volume==target_parent.volume && expected.volume==target_parent.volume,"cross-volume move not verified");
-        let pin=Pin::open_access(&source.effective,true,DELETE_ACCESS|FILE_READ_ATTRIBUTES)?;
-        ensure!(pin.id==expected && pin.attributes&(DIRECTORY|REPARSE|READONLY)==0,"move requires exact ordinary writable file");
-        let mut info=ByHandleInfo::default();
-        if unsafe { GetFileInformationByHandle(pin.file.as_raw_handle(), &mut info) }==0 {
+        let expected = source.guard.expected_leaf.context("move source missing")?;
+        ensure!(
+            target.guard.expected_leaf.is_none(),
+            "move destination exists; no overwrite"
+        );
+        ensure!(
+            source.relative.components().count() == 1 && target.relative.components().count() == 1,
+            "move requires existing ordinary parent and a single leaf"
+        );
+        let source_parent = file_id(source.parent.as_raw_handle())?;
+        let target_parent = file_id(target.parent.as_raw_handle())?;
+        ensure!(
+            source_parent.volume == target_parent.volume && expected.volume == target_parent.volume,
+            "cross-volume move not verified"
+        );
+        let pin = Pin::open_access(
+            &source.effective,
+            true,
+            DELETE_ACCESS | FILE_READ_ATTRIBUTES,
+        )?;
+        ensure!(
+            pin.id == expected && pin.attributes & (DIRECTORY | REPARSE | READONLY) == 0,
+            "move requires exact ordinary writable file"
+        );
+        let mut info = ByHandleInfo::default();
+        if unsafe { GetFileInformationByHandle(pin.file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        ensure!(info.links==1,"move source hardlink identity ambiguous");
+        ensure!(info.links == 1, "move source hardlink identity ambiguous");
         self.revalidate(source)?;
         self.revalidate(target)?;
-        ensure!(file_id(pin.file.as_raw_handle())?==expected,"held move source identity changed");
-        rename_no_replace(&pin,&target.parent,&target.relative)?;
-        ensure!(file_id(pin.file.as_raw_handle())?==expected,"held moved identity changed");
+        ensure!(
+            file_id(pin.file.as_raw_handle())? == expected,
+            "held move source identity changed"
+        );
+        rename_no_replace(&pin, &target.parent, &target.relative)?;
+        ensure!(
+            file_id(pin.file.as_raw_handle())? == expected,
+            "held moved identity changed"
+        );
         self.revalidate_parent(source)?;
         self.revalidate_parent(target)?;
-        let post=self.resolve(&target.requested,OsUserPathIntent::Entry)?;
-        ensure!(self.same_existing_entry(source,&post)?,"moved target identity differs");
-        ensure!(existing_id(&source.effective)?.is_none(),"move source name unexpectedly retained");
+        let post = self.resolve(&target.requested, OsUserPathIntent::Entry)?;
+        ensure!(
+            self.same_existing_entry(source, &post)?,
+            "moved target identity differs"
+        );
+        ensure!(
+            existing_id(&source.effective)?.is_none(),
+            "move source name unexpectedly retained"
+        );
         Ok(())
     }
 
@@ -617,9 +799,21 @@ impl OsUserPathContext {
         let protected = self.protected_ids()?;
         for pin in &resolved.guard.parent_pins {
             pin.recheck()?;
-            ensure!(!protected.contains(&pin.id), "protected parent identity refused");
+            ensure!(
+                !protected.contains(&pin.id),
+                "protected parent identity refused"
+            );
         }
-        ensure!(file_id(resolved.parent.as_raw_handle())? == resolved.guard.parent_pins.last().context("missing held parent")?.id, "OS-user parent handle changed");
+        ensure!(
+            file_id(resolved.parent.as_raw_handle())?
+                == resolved
+                    .guard
+                    .parent_pins
+                    .last()
+                    .context("missing held parent")?
+                    .id,
+            "OS-user parent handle changed"
+        );
         Ok(())
     }
 
@@ -634,7 +828,8 @@ impl OsUserPathContext {
                 && current.parent_path == resolved.parent_path
                 && current.relative == resolved.relative
                 && current.guard.expected_leaf == resolved.guard.expected_leaf
-                && file_id(current.parent.as_raw_handle())? == file_id(resolved.parent.as_raw_handle())?,
+                && file_id(current.parent.as_raw_handle())?
+                    == file_id(resolved.parent.as_raw_handle())?,
             "OS-user target identity changed"
         );
         Ok(())

@@ -490,7 +490,7 @@ struct RootCapability {
 }
 // A single resolved OS-account operation view. Never a reusable directory
 // grant or a remote-configurable capability.
-#[cfg(any(target_os="linux", windows))]
+#[cfg(any(target_os = "linux", windows))]
 struct BoundOsUserPath {
     input: String,
     relative: PathBuf,
@@ -507,7 +507,7 @@ pub struct Executor {
     additional_roots: Vec<RootCapability>,
     secondary_scope: bool,
     policy_persistent: bool,
-    #[cfg(any(target_os="linux", windows))]
+    #[cfg(any(target_os = "linux", windows))]
     bound_os_user_path: Option<BoundOsUserPath>,
 }
 impl Executor {
@@ -529,7 +529,7 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: false,
             policy_persistent: false,
-            #[cfg(any(target_os="linux", windows))]
+            #[cfg(any(target_os = "linux", windows))]
             bound_os_user_path: None,
         })
     }
@@ -685,7 +685,7 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: true,
             policy_persistent: false,
-            #[cfg(any(target_os="linux", windows))]
+            #[cfg(any(target_os = "linux", windows))]
             bound_os_user_path: None,
         }))
     }
@@ -742,9 +742,12 @@ impl Executor {
         self
     }
     fn relative(&self, p: &str) -> Result<PathBuf> {
-        #[cfg(any(target_os="linux", windows))]
-        if let Some(bound)=&self.bound_os_user_path {
-            ensure!(bound.input==p,"OS-account view permits only its exact resolved operation path");
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(bound) = &self.bound_os_user_path {
+            ensure!(
+                bound.input == p,
+                "OS-account view permits only its exact resolved operation path"
+            );
             return Ok(bound.relative.clone());
         }
         let p = Path::new(p);
@@ -1996,9 +1999,9 @@ impl Executor {
         }
     }
     fn ui_metadata(&self, p: &Path, directory: bool, image: bool) -> Value {
-        #[cfg(any(target_os="linux", windows))]
-        if let Some(bound)=&self.bound_os_user_path {
-            if p==bound.relative {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(bound) = &self.bound_os_user_path {
+            if p == bound.relative {
                 return json!({"fileName":bound.display.file_name().unwrap_or_default().to_string_lossy(),"filePath":bound.display.to_string_lossy(),"fileType":file_view::preview_type(&bound.display,directory,image)});
             }
         }
