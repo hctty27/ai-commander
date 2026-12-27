@@ -16,6 +16,7 @@ const props = defineProps<{
 const os=ref<OS>('linux'), code=ref(''), verified=ref<Verified|null>(null)
 const {copied,copyValue,resetCopy}=useCopyFeedback(value=>props.copy(value))
 watch(os,resetCopy)
+watch(()=>props.commands[os.value],resetCopy)
 const pending=ref(false), selectedClientId=ref<string|null>(null), codeError=ref('')
 const confirmation=ref<HTMLElement|null>(null)
 const codeInput=ref<HTMLInputElement|null>(null)

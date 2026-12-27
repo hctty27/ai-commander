@@ -120,7 +120,8 @@ const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi
 const LOCALE_KEY='ai-commander.dashboard.locale';
 function initialLocale(){
  try{const saved=localStorage.getItem(LOCALE_KEY);if(saved==='zh-CN'||saved==='en')return saved}catch{}
- return /^zh(?:-|$)/i.test(navigator.language||'')?'zh-CN':'en';
+ const preferred=Array.from(navigator.languages||[]).find(value=>typeof value==='string'&&value.trim())||navigator.language||'';
+ return /^zh(?:-|$)/i.test(preferred)?'zh-CN':'en';
 }
 let locale=initialLocale(),devices=[],lastMessage=null;
 function t(key,values={}){const phrase=locale==='zh-CN'?(zh[key]||emailAuthText(locale,key)):key;return phrase.replace(/\{(\w+)\}/g,(_,name)=>String(values[name]??''))}
@@ -281,7 +282,7 @@ function invalidateSession(){
  authorizedClientRows=[];++authorizedClientRevision;$('authorized-clients').hidden=true;authorizedClientView.update([],'loading',sessionEpoch);
  signoutPending=false;$('signout').disabled=false;
  $('app').hidden=true;$('signout').hidden=true;$('account-root').hidden=true;
- accountViews.setIdentity(null);deviceView.update([],locale);pairView.reset();
+ accountViews.setIdentity(null);deviceView.update([],locale);pairView.setLocalizedInstallers(false);pairView.reset();
  $('reload').disabled=false;$('reload').setAttribute('aria-busy','false');
 }
 function syncSignIn(view=accountFlow.entry){
@@ -374,6 +375,7 @@ async function initAuth(){
    if(mode==='oidc'){
      if(typeof session.authenticated!=='boolean')throw new UiError('Unexpected response');
      accountCapabilities=readAccountCapabilities(session);
+     pairView.setLocalizedInstallers(session.authenticated===true&&session.localized_installers===true);
      const notice=$('oidc-auth').querySelector('.notice');
      notice.dataset.i18n=session.mock?'Sign in with the verified owner account. This is a local development preview.':'Sign in with the verified owner account.';
      notice.textContent=t(notice.dataset.i18n);
