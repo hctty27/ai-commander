@@ -1,0 +1,82 @@
+name: Exact guarded tenant Store integration
+on:
+  push:
+    branches: ['experiment/tenant-store-runtime-proof']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  actual-tenant-store:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "30aba7ec5fa159eb3d1c772ebffb501651000300"
+          git checkout --detach "30aba7ec5fa159eb3d1c772ebffb501651000300"
+          test "$(git rev-parse 'HEAD^{tree}')" = "99e7fecabb0904da1c6bb2e8e71baf8ea264101e"
+          test "$(git rev-parse HEAD^)" = "61fc7e03571e15c94c39364dd582fce61c729e2e"
+          git diff --name-only HEAD^ HEAD
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            tests/account-auth-proof/target
+          key: aic-tenant-proof-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/account-auth-proof/Cargo.lock') }}
+      - name: Record exact formatted Store source and lock
+        run: |
+          set -euo pipefail
+          rustfmt +1.91.1 --edition 2024 --config skip_children=true src/account_auth.rs src/tenant_scope.rs src/db.rs src/oauth_db.rs tests/account-auth-proof/src/tenant_tests.rs
+          echo TENANT_V03_FMT_BEGIN
+          git diff -- src/account_auth.rs src/tenant_scope.rs src/db.rs src/oauth_db.rs tests/account-auth-proof/src/tenant_tests.rs
+          echo TENANT_V03_FMT_END
+          git hash-object src/account_auth.rs src/tenant_scope.rs src/db.rs src/oauth_db.rs tests/account-auth-proof/src/tenant_tests.rs
+          cargo +1.91.1 metadata --locked --manifest-path Cargo.toml --format-version 1 --no-deps > "$RUNNER_TEMP/tenant-product-metadata.json"
+          test -z "$(git diff --name-only -- Cargo.lock Cargo.toml tests/account-auth-proof/Cargo.lock)"
+      - name: Compile exact guarded Store and old legacy fixtures
+        run: |
+          set -euo pipefail
+          if ! cargo +1.91.1 test --manifest-path tests/account-auth-proof/Cargo.toml --locked --no-run --message-format=json > "$RUNNER_TEMP/tenant-test-build.jsonl"; then
+            python3 - "$RUNNER_TEMP/tenant-test-build.jsonl" <<'PY'
+          import json,pathlib,sys
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              row=json.loads(line)
+              if row.get("reason")=="compiler-message":
+                  msg=row["message"]
+                  if msg.get("level") in ("error","warning"):
+                      print(msg.get("rendered") or msg.get("message") or "",end="\n")
+          PY
+            exit 1
+          fi
+          python3 - "$RUNNER_TEMP/tenant-test-build.jsonl" "$RUNNER_TEMP/tenant-test-exe" <<'PY'
+          import json,pathlib,sys
+          records=[json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+          executables=[x['executable'] for x in records if x.get('reason')=='compiler-artifact' and x.get('profile',{}).get('test') and x.get('executable')]
+          assert len(executables)==1,executables
+          pathlib.Path(sys.argv[2]).write_text(executables[0])
+          PY
+      - name: Actual crash/resume and two-tenant storage, credentials and legacy controls
+        run: |
+          set -euo pipefail
+          bin="$(cat "$RUNNER_TEMP/tenant-test-exe")"
+          sudo unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$bin" --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tenant-v03-exact-store-source
+          path: |
+            src/account_auth.rs
+            src/tenant_scope.rs
+            src/db.rs
+            src/oauth_db.rs
+            tests/account-auth-proof/src/tenant_tests.rs
+            ${{ runner.temp }}/tenant-test-build.jsonl
+          if-no-files-found: error
