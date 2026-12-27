@@ -100,7 +100,6 @@ const zh={
   "Request failed: {status}": "请求失败（HTTP {status}）",
   "Request failed. Please try again.": "操作失败，请重试。",
   "Sign in with the verified owner account.": "请使用已验证的所有者账号登录。",
-  "Copy this URL when adding a remote MCP connector.": "添加远程 MCP 连接器时，复制此地址。"
 };
 const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
 const LOCALE_KEY='ai-commander.dashboard.locale';
