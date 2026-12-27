@@ -11,12 +11,14 @@ fn main() {
 mod agent_platform;
 
 #[cfg(windows)]
+#[path = "agent_tray/update.rs"]
+mod agent_tray_update;
+
+#[cfg(windows)]
 mod gui {
-    use crate::agent_platform::require_unprivileged;
+    use crate::{agent_platform::require_unprivileged, agent_tray_update::{PanelUpdate, View as UpdateView}};
     use ai_commander::{
-        agent_state::{
-            MappedArtifact, OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject,
-        },
+        agent_state::{MappedArtifact, OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject},
         local_policy::os_user::{LegacyScope, OsUserReceiptV3},
     };
     use anyhow::{Context, Result, ensure};
@@ -86,6 +88,7 @@ mod gui {
     const UNPAIR: usize = 3;
     const REPAIR: usize = 4;
     const CHECK_PAIR: usize = 5;
+    const CHECK_UPDATE: usize = 6;
     const PAIR_ACTION: usize = 106;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CONNECTING: u8 = 0;
@@ -210,8 +213,11 @@ mod gui {
             length: u32,
             class: i32,
         ) -> i32;
-        fn GetAce(acl: *mut core::ffi::c_void, index: u32, ace: *mut *mut core::ffi::c_void)
-        -> i32;
+        fn GetAce(
+            acl: *mut core::ffi::c_void,
+            index: u32,
+            ace: *mut *mut core::ffi::c_void,
+        ) -> i32;
         fn IsValidSid(sid: *mut core::ffi::c_void) -> i32;
         fn GetLengthSid(sid: *mut core::ffi::c_void) -> u32;
         fn EqualSid(left: *mut core::ffi::c_void, right: *mut core::ffi::c_void) -> i32;
@@ -301,12 +307,8 @@ mod gui {
                 &mut descriptor.0,
             )
         };
-        if result != 0
-            || owner.is_null()
-            || dacl.is_null()
-            || descriptor.0.is_null()
-            || !sid_matches(owner, sid)
-        {
+        if result != 0 || owner.is_null() || dacl.is_null() || descriptor.0.is_null()
+            || !sid_matches(owner, sid) {
             return false;
         }
         let mut control = 0u16;
@@ -343,10 +345,7 @@ mod gui {
 
     fn stop_event_name(identity: &str) -> Vec<u16> {
         let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
-        wide(&format!(
-            "Local\\AI-Commander-Tray-{}-GracefulStop",
-            &digest[..24]
-        ))
+        wide(&format!("Local\\AI-Commander-Tray-{}-GracefulStop", &digest[..24]))
     }
 
     fn request_named_stop(sid: &str, identity: &str) -> Result<()> {
@@ -358,10 +357,7 @@ mod gui {
             !event.0.is_null() && exact_stop_acl(event.0, sid),
             "Exact owner-bound graceful stop endpoint unavailable."
         );
-        ensure!(
-            unsafe { SetEvent(event.0) } != 0,
-            "Could not submit graceful stop request."
-        );
+        ensure!(unsafe { SetEvent(event.0) } != 0, "Could not submit graceful stop request.");
         Ok(())
     }
 
@@ -445,41 +441,26 @@ mod gui {
         require_unprivileged("Graceful tray stop requires the current ordinary Windows token")?;
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         ensure!(
-            args.len() == 5
-                && args[0] == "--request-stop"
-                && args[1] == "--prefix"
-                && args[3] == "--sha256",
+            args.len() == 5 && args[0] == "--request-stop" && args[1] == "--prefix" && args[3] == "--sha256",
             "Expected --request-stop --prefix ABS --sha256 HEX."
         );
         let input = PathBuf::from(&args[2]);
-        ensure!(
-            input.is_absolute(),
-            "Expected an absolute installed prefix."
-        );
+        ensure!(input.is_absolute(), "Expected an absolute installed prefix.");
         let expected = args[4].to_str().context("Invalid exact tray SHA-256.")?;
-        ensure!(
-            expected.len() == 64
-                && expected
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "Invalid exact tray SHA-256."
-        );
+        ensure!(expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "Invalid exact tray SHA-256.");
         let prefix = WindowsInstallPrefix::open_existing(&input)?;
         let current = std::env::current_exe()?.canonicalize()?;
         let leaf = prefix.path().join("agent-tray.exe");
         use std::os::windows::fs::MetadataExt;
         let metadata = std::fs::symlink_metadata(&leaf)?;
         ensure!(
-            metadata.is_file()
-                && metadata.file_attributes() & 0x400 == 0
+            metadata.is_file() && metadata.file_attributes() & 0x400 == 0
                 && current == leaf.canonicalize()?,
             "Run the exact installed AI Commander tray."
         );
         let mapped = MappedArtifact::open()?;
-        ensure!(
-            mapped.digest()? == expected,
-            "Exact tray image checksum mismatch."
-        );
+        ensure!(mapped.digest()? == expected, "Exact tray image checksum mismatch.");
         let identity = format!("{}|{}", prefix.owner_sid(), prefix.path().display());
         request_named_stop(prefix.owner_sid(), &identity)
     }
@@ -1024,12 +1005,8 @@ mod gui {
                 // Do not interrupt an in-flight explicit pairing mutation
                 // or confirmation. The installer waits and falls back to
                 // visible manual Exit on refusal/timeout; no delayed request.
-                if self.confirm.is_none()
-                    && self.pending.is_none()
-                    && self
-                        .control
-                        .as_ref()
-                        .is_none_or(|c| c.action == PairAction::Status)
+                if self.confirm.is_none() && self.pending.is_none()
+                    && self.control.as_ref().is_none_or(|c| c.action == PairAction::Status)
                 {
                     self.request_exit();
                 }
@@ -1100,6 +1077,8 @@ mod gui {
 
     thread_local! {
         static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
+        static UPDATE: RefCell<PanelUpdate> = RefCell::new(PanelUpdate::default());
+        static PREFERRED_ZH: Cell<Option<bool>> = const { Cell::new(None) };
     }
     fn status_label(status: u8) -> &'static str {
         match status {
@@ -1271,7 +1250,8 @@ mod gui {
         }
     }
     fn chinese() -> bool {
-        (unsafe { GetUserDefaultUILanguage() } & 0x03ff) == 0x0004
+        PREFERRED_ZH.with(|locale| locale.get())
+            .unwrap_or_else(|| (unsafe { GetUserDefaultUILanguage() } & 0x03ff) == 0x0004)
     }
     fn choose(zh: bool, en: &'static str, cn: &'static str) -> &'static str {
         if zh { cn } else { en }
@@ -1697,7 +1677,70 @@ mod gui {
             ShowWindow(action, if button.is_empty() { 0 } else { SW_SHOWNORMAL });
         }
     }
+    fn update_visible() -> bool {
+        UPDATE.with(|slot| slot.borrow().visible)
+    }
+    fn render_update_view(view: &UpdateView) {
+        let handles = PANEL.with(|slot| slot.borrow().as_ref().map(|p| (p.state, p.detail, p.help, p.action, p.zh)));
+        let Some((state, detail, help, action, zh)) = handles else { return; };
+        let label: &str;
+        let description: String;
+        let mut button = "";
+        match view {
+            UpdateView::Idle => return,
+            UpdateView::Unavailable => {
+                label = choose(zh, "Update unavailable", "无法检查更新");
+                description = choose(zh, "This build or relay has no trusted official release channel.", "当前客户端或连接不是已确认的官方发行渠道。").into();
+            }
+            UpdateView::Checking(current) => {
+                label = choose(zh, "Checking for updates…", "正在检查更新…");
+                description = if zh { format!("当前版本：{current}\n正在查询已正式发布的版本。") } else { format!("Current: {current}\nChecking the published stable release.") };
+            }
+            UpdateView::Latest(current) => {
+                label = choose(zh, "You’re up to date", "已是最新版本");
+                description = if zh { format!("当前版本：{current}\n最新版本：{current}") } else { format!("Current: {current}\nLatest: {current}") };
+            }
+            UpdateView::Available { current, release } => {
+                label = choose(zh, "New version available", "发现新版本");
+                description = if zh { format!("当前版本：{current}\n最新版本：{}", release.version) } else { format!("Current: {current}\nLatest: {}",release.version) };
+                button = choose(zh, "Update now", "立即更新");
+            }
+            UpdateView::Older { current, latest } => {
+                label = choose(zh, "No newer release", "暂无更新");
+                description = if zh { format!("当前版本：{current}\n发布版本：{latest}（不会降级）") } else { format!("Current: {current}\nPublished: {latest} (no downgrade)") };
+            }
+            UpdateView::Failed(current) => {
+                label = choose(zh, "Could not check update", "更新检查失败");
+                description = if zh { format!("当前版本：{current}\n无法验证发行信息，请稍后重试。") } else { format!("Current: {current}\nRelease could not be verified. Try again later.") };
+            }
+            UpdateView::Installer(current) => {
+                label = choose(zh, "Installer opened", "已打开更新程序");
+                description = if zh { format!("当前版本：{current}\n请在可见的安装窗口确认升级，取消不会退出托盘。") } else { format!("Current: {current}\nConfirm the upgrade in the visible installer. Cancel keeps the tray running.") };
+            }
+            UpdateView::InstallerClosed(current) => {
+                label = choose(zh, "Installer closed", "更新程序已关闭");
+                description = if zh { format!("当前版本：{current}\n可重新检查更新。") } else { format!("Current: {current}\nYou can check for updates again.") };
+            }
+        }
+        unsafe {
+            SetWindowTextW(state, wide(label).as_ptr());
+            SetWindowTextW(detail, wide(&description).as_ptr());
+            SetWindowTextW(help, wide(choose(zh, "Updates require local confirmation; pairing is retained.", "升级需要本机确认，原配对将保留。")).as_ptr());
+            SetWindowTextW(action, wide(button).as_ptr());
+            ShowWindow(action, if button.is_empty() { 0 } else { SW_SHOWNORMAL });
+        }
+    }
+    fn refresh_update_view() {
+        UPDATE.with(|slot| {
+            let state = slot.borrow();
+            if state.visible { render_update_view(&state.view); }
+        });
+    }
     fn pair_panel_dismiss() {
+        if update_visible() {
+            UPDATE.with(|slot| slot.borrow_mut().visible = false);
+            return;
+        }
         CONTROLLER.with(|slot| {
             if let Some(controller) = slot.borrow_mut().as_mut() {
                 controller.dismiss_pair_panel();
@@ -1705,6 +1748,12 @@ mod gui {
         });
     }
     fn pair_panel_action() {
+        if update_visible() {
+            let allowed = CONTROLLER.with(|slot| slot.borrow().as_ref().is_some_and(|c| c.can_pair_action(PairAction::Status)));
+            if allowed { UPDATE.with(|slot| slot.borrow_mut().activate(if chinese() { "zh" } else { "en" })); }
+            refresh_update_view();
+            return;
+        }
         CONTROLLER.with(|slot| {
             if let Some(controller) = slot.borrow_mut().as_mut() {
                 controller.accept_or_cancel_pair();
@@ -2049,7 +2098,21 @@ mod gui {
         }
         Ok(hwnd)
     }
+    fn show_update(hwnd: HWND) {
+        let current = CONTROLLER.with(|slot| {
+            slot.borrow().as_ref().filter(|c| c.can_pair_action(PairAction::Status))
+                .map(|c| (c.launch.os_user_grant.relay_origin().to_owned(), c.launch.allow_remote_https, c.status.load(Ordering::Acquire)))
+        });
+        let Some((relay, consent, status)) = current else { show_status(hwnd); return; };
+        UPDATE.with(|slot| slot.borrow_mut().begin(&relay, consent));
+        if show_panel(hwnd, status).is_ok() {
+            refresh_update_view();
+        } else {
+            UPDATE.with(|slot| slot.borrow_mut().visible = false);
+        }
+    }
     fn show_status(hwnd: HWND) {
+        UPDATE.with(|slot| slot.borrow_mut().visible = false);
         let status = CONTROLLER.with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -2067,6 +2130,10 @@ mod gui {
         }
     }
     fn ask_pair(hwnd: HWND, action: PairAction) {
+        if UPDATE.with(|slot| slot.borrow().installer_open()) {
+            show_update(hwnd);
+            return;
+        }
         CONTROLLER.with(|slot| {
             if let Some(c) = slot.borrow_mut().as_mut() {
                 c.ask_pair_action(action);
@@ -2162,6 +2229,7 @@ mod gui {
             ensure!(!menu.is_null(), "Could not create tray menu.");
             let status = wide(choose(zh, "Status", "查看状态"));
             let exit = wide(choose(zh, "Exit AI Commander", "退出 AI Commander"));
+            let update = wide(choose(zh, "Check for updates", "检查更新"));
             let (pair_id, label) = match pair {
                 PairState::Paired => (UNPAIR, choose(zh, "Unpair device", "解除配对")),
                 PairState::Revoked | PairState::Unpaired => {
@@ -2176,6 +2244,7 @@ mod gui {
             let disabled = if busy { 0x0001 } else { 0 }; // MF_GRAYED
             if AppendMenuW(menu, MF_STRING, STATUS, status.as_ptr()) == 0
                 || AppendMenuW(menu, MF_STRING | disabled, pair_id, pair_label.as_ptr()) == 0
+                || AppendMenuW(menu, MF_STRING | disabled, CHECK_UPDATE, update.as_ptr()) == 0
                 || AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0
                 || AppendMenuW(menu, MF_STRING, EXIT, exit.as_ptr()) == 0
             {
@@ -2225,6 +2294,7 @@ mod gui {
                     UNPAIR => ask_pair(hwnd, PairAction::Logout),
                     REPAIR => ask_pair(hwnd, PairAction::Repair),
                     CHECK_PAIR => ask_pair(hwnd, PairAction::Status),
+                    CHECK_UPDATE => show_update(hwnd),
                     _ => {}
                 }
             },
@@ -2273,6 +2343,7 @@ mod gui {
                     UNPAIR => ask_pair(hwnd, PairAction::Logout),
                     REPAIR => ask_pair(hwnd, PairAction::Repair),
                     CHECK_PAIR => ask_pair(hwnd, PairAction::Status),
+                    CHECK_UPDATE => show_update(hwnd),
                     _ => {}
                 }
                 0
@@ -2303,7 +2374,10 @@ mod gui {
                         focus,
                     )
                 });
-                if let Some(view) = view {
+                let update_changed = UPDATE.with(|slot| slot.borrow_mut().poll());
+                if update_visible() {
+                    if update_changed { refresh_update_view(); }
+                } else if let Some(view) = view {
                     update_panel(status);
                     update_pair_panel(&view);
                 }
@@ -2367,6 +2441,16 @@ mod gui {
         let Some((prefix, launch, instance_guard, paired)) = verify_prefix(&input)? else {
             return Ok(());
         };
+        let preferred = match prefix.read_installer_locale() {
+            Ok(Some("zh")) => Some(true),
+            Ok(Some("en")) => Some(false),
+            Ok(_) => None,
+            Err(_) => {
+                eprintln!("AIC_TRAY_LOCALE_PREF_REFUSED");
+                None
+            }
+        };
+        PREFERRED_ZH.with(|locale| locale.set(preferred));
         let prefix = Rc::new(prefix);
         if take_stop_request(&instance_guard) {
             record_status(&prefix, 14, STOPPED);
@@ -2424,9 +2508,7 @@ mod gui {
             loop {
                 if take_stop_request(&instance_guard) {
                     record_status(&prefix, 16, STOPPED);
-                    unsafe {
-                        DestroyWindow(hwnd);
-                    }
+                    unsafe { DestroyWindow(hwnd); }
                     return Ok(());
                 }
                 if notify(hwnd, NIM_ADD, CONNECTING) {
@@ -2459,9 +2541,7 @@ mod gui {
         }
         if take_stop_request(&instance_guard) {
             record_status(&prefix, 17, STOPPED);
-            unsafe {
-                DestroyWindow(hwnd);
-            }
+            unsafe { DestroyWindow(hwnd); }
             return Ok(());
         }
         let controller =
@@ -2652,7 +2732,32 @@ mod gui {
                     assert_eq!(code, "F0123456789B");
                     update_pair_panel(&PairView::Cancelling);
                     assert_eq!(panel_hwnd(), Some(first));
+                    UPDATE.with(|slot| {
+                        let mut u = slot.borrow_mut();
+                        u.visible = true;
+                        u.view = UpdateView::Available {
+                            current: "v0.3.0".into(),
+                            release: crate::agent_tray_update::PublishedRelease {
+                                version: "v0.3.1".into(), installer_sha256: "a".repeat(64),
+                            },
+                        };
+                    });
+                    refresh_update_view();
+                    assert_eq!(show_panel(owner, READY).unwrap(), first);
+                    refresh_update_view();
+                    assert_eq!(panel_hwnd(), Some(first));
+                    let (label, action) = PANEL.with(|slot| {
+                        let slot=slot.borrow();let p=slot.as_ref().unwrap();
+                        (window_text(p.state),window_text(p.action))
+                    });
+                    assert_eq!(label, choose(zh, "New version available", "发现新版本"));
+                    assert_eq!(action, choose(zh, "Update now", "立即更新"));
+                    render_update_view(&UpdateView::Latest("v0.3.0".into()));
+                    render_update_view(&UpdateView::Failed("v0.3.0".into()));
+                    assert_eq!(panel_hwnd(), Some(first));
+                    println!("PASS native single-window localized current/latest/update/error views without another popup");
                     SendMessageW(first, WM_CLOSE, 0, 0);
+                    assert!(!update_visible());
                     assert_eq!(IsWindow(first), 0);
                     assert!(panel_hwnd().is_none());
                     assert_eq!(IsWindow(owner), 1);
@@ -2663,11 +2768,12 @@ mod gui {
                     assert!(panel_hwnd().is_none());
                     assert_eq!(IsWindow(owner), 1);
                     let (menu, bitmap) = create_tray_menu(zh, PairState::Paired, false).unwrap();
-                    assert_eq!(GetMenuItemCount(menu), 4);
+                    assert_eq!(GetMenuItemCount(menu), 5);
                     for (position, expected) in [
                         (0, choose(zh, "Status", "查看状态")),
                         (1, choose(zh, "Unpair device", "解除配对")),
-                        (3, choose(zh, "Exit AI Commander", "退出 AI Commander")),
+                        (2, choose(zh, "Check for updates", "检查更新")),
+                        (4, choose(zh, "Exit AI Commander", "退出 AI Commander")),
                     ] {
                         let mut label = [0u16; 128];
                         let len = GetMenuStringW(
@@ -2682,7 +2788,7 @@ mod gui {
                             expected
                         );
                     }
-                    assert_ne!(GetMenuState(menu, 2, MF_BYPOSITION) & MF_SEPARATOR, 0);
+                    assert_ne!(GetMenuState(menu, 3, MF_BYPOSITION) & MF_SEPARATOR, 0);
                     DestroyMenu(menu);
                     if !bitmap.is_null() {
                         DeleteObject(bitmap as _);
@@ -2795,20 +2901,9 @@ mod gui {
             let name = stop_event_name(&hostile_identity);
             let sddl = wide(&format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GR;;;WD)"));
             let mut descriptor = LocalMemory(null_mut());
-            assert_ne!(
-                unsafe {
-                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                        sddl.as_ptr(),
-                        1,
-                        &mut descriptor.0,
-                        null_mut(),
-                    )
-                },
-                0
-            );
+            assert_ne!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor.0, null_mut()) }, 0);
             let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
-                    as u32,
+                nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: descriptor.0,
                 bInheritHandle: 0,
             };
@@ -2818,9 +2913,7 @@ mod gui {
             assert_eq!(unsafe { WaitForSingleObject(hostile.0, 0) }, 258);
             assert!(reserve_instance(sid, &hostile_identity).is_err());
             assert!(!take_stop_request(&instance));
-            println!(
-                "PASS actual owner-bound named stop event; wrong identity, owner and overbroad DACL refused"
-            );
+            println!("PASS actual owner-bound named stop event; wrong identity, owner and overbroad DACL refused");
         }
 
         #[test]
@@ -2928,6 +3021,15 @@ mod gui {
             prefix
                 .bind_dormant_anchor(&launch.root, &origin, &launch.os_user_grant)
                 .unwrap();
+            if std::env::var("AIC_TRAY_GRACEFUL_STOP_FIXTURE").as_deref() == Ok("disposable-ci") {
+                assert_eq!(prefix.read_installer_locale().unwrap(), Some("en"));
+                PREFERRED_ZH.with(|locale| locale.set(Some(false)));
+                assert!(!chinese());
+                PREFERRED_ZH.with(|locale| locale.set(Some(true)));
+                assert!(chinese());
+                PREFERRED_ZH.with(|locale| locale.set(None));
+                println!("PASS exact installed language preference independent of system UI culture");
+            }
             let prefix = Rc::new(prefix);
             let paired = prefix.dormant_pair_record().unwrap();
             let before = paired.bytes().to_vec();
@@ -3045,12 +3147,9 @@ mod gui {
                         .args(["--request-stop", "--prefix"])
                         .arg(candidate)
                         .args(["--sha256", expected])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                         .creation_flags(CREATE_NO_WINDOW)
-                        .spawn()
-                        .unwrap();
+                        .spawn().unwrap();
                     let until = Instant::now() + Duration::from_secs(5);
                     loop {
                         if let Some(status) = p.try_wait().unwrap() {
@@ -3065,32 +3164,22 @@ mod gui {
                 assert!(CONTROLLER.with(|slot| !slot.borrow().as_ref().unwrap().exiting));
                 check_preserved();
                 let pid: u32 = std::fs::read_to_string(mock.join("owned-process.pid"))
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
+                    .unwrap().trim().parse().unwrap();
                 let process = NamedHandle(unsafe {
                     windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, pid)
                 });
                 assert!(!process.0.is_null());
                 assert_eq!(unsafe { WaitForSingleObject(process.0, 0) }, 258);
                 assert_eq!(invoke(&prefix_path, &digest), Some(0));
-                drive(
-                    "exact installed owner-bound stop helper gracefully stops actual native runtime",
-                    &|c| c.exiting && c.idle(),
-                );
+                drive("exact installed owner-bound stop helper gracefully stops actual native runtime", &|c| c.exiting && c.idle());
                 assert_eq!(unsafe { WaitForSingleObject(process.0, 5000) }, 0);
                 check_preserved();
                 assert_eq!(invoke(&prefix_path, &digest), Some(0)); // endpoint still held until controller exits
                 CONTROLLER.with(|slot| *slot.borrow_mut() = None);
                 assert_eq!(invoke(&prefix_path, &digest), Some(125));
                 close_panel();
-                unsafe {
-                    DestroyWindow(owner);
-                }
-                println!(
-                    "PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused"
-                );
+                unsafe { DestroyWindow(owner); }
+                println!("PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused");
                 return;
             }
             std::fs::write(mock.join("status-fault"), "403").unwrap();

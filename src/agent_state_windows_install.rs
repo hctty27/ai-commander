@@ -1122,6 +1122,41 @@ impl WindowsInstallPrefix {
         Ok(())
     }
 
+    /// Local UI preference only, independent of launch and credential.
+    /// The same private held-file validation used for installation records
+    /// rejects links, wrong ownership/ACL and unknown/malformed values.
+    pub fn read_installer_locale(&self) -> anyhow::Result<Option<&'static str>> {
+        let Some(record) = self.record("tray-locale.txt", 3, true)? else {
+            return Ok(None);
+        };
+        Ok(Some(match record.bytes() {
+            b"zh\n" => "zh",
+            b"en\n" => "en",
+            _ => anyhow::bail!("invalid local installer locale"),
+        }))
+    }
+
+    pub fn write_installer_locale(&self, locale: &str) -> anyhow::Result<()> {
+        let bytes: &[u8] = match locale {
+            "zh" => b"zh\n",
+            "en" => b"en\n",
+            _ => anyhow::bail!("unsupported local installer locale"),
+        };
+        let old = self.record("tray-locale.txt", 3, true)?;
+        if let Some(record) = &old {
+            ensure!(matches!(record.bytes(), b"zh\n" | b"en\n"), "invalid existing local installer locale");
+            if record.bytes() == bytes {
+                return Ok(());
+            }
+        }
+        self.stage("tray-locale.txt", false, old.map(|record| record.file), |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(read_bytes(temp, 3)? == bytes, "local installer locale copy changed");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     fn tray_record(&self) -> anyhow::Result<Option<OwnedHandle>> {
         match relative_raw(
             self.parent(),
