@@ -11,7 +11,8 @@ SIBLING = LAB.parent / "Sibling"
 PREFIX = ROOT / "good"
 MODE = "full_current_account_v1"
 SCENARIOS = ["old", "new"]
-TRAY_CONTROLLER = len(sys.argv)==3 and sys.argv[2]=="--tray-controller"
+GRACEFUL_STOP = len(sys.argv)==3 and sys.argv[2]=="--tray-graceful-stop"
+TRAY_CONTROLLER = GRACEFUL_STOP or (len(sys.argv)==3 and sys.argv[2]=="--tray-controller")
 assert len(sys.argv)==2 or TRAY_CONTROLLER
 def secret(label): return base64.urlsafe_b64encode(hashlib.sha256(label.encode()).digest()).decode().rstrip("=")
 def uid(label): return str(uuid.uuid5(uuid.NAMESPACE_URL,"synthetic-win-runtime:"+label))
@@ -164,8 +165,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return result,identifier
             result,_=job("read_file",{"path":"sentinel.txt"})
             assert "UPGRADE-SENTINEL" in "\n".join(x.get("text","") for x in result.get("content",[]))
+            if GRACEFUL_STOP:
+                assert name=="old","no extra runtime generation permitted"
+                owned,_=job("start_process",{"command":"Start-Sleep -Seconds 60","timeout_ms":1000})
+                pid=owned["structuredContent"]["pid"]
+                assert isinstance(pid,int) and pid>0
+                (LAB/"owned-process.pid").write_text(str(pid))
             (LAB/(name+"-active.marker")).write_text("authenticated native read succeeded")
-            if TRAY_CONTROLLER:
+            if GRACEFUL_STOP:
+                assert recv() is None
+                phase["local_stop"]=True;save()
+                check(True,"actual exact named-stop helper closed the native runtime")
+            elif TRAY_CONTROLLER:
                 if name=="old":
                     until=time.monotonic()+20
                     while not (LAB/("owner-revoke-"+DEVICE)).is_file():
