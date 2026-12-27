@@ -1,0 +1,39 @@
+name: Dormant email account UI synthetic proof
+on:
+  push:
+    branches: ['experiment/email-account-ui-fixture-20261228']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: email-account-ui-fixture-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+      - name: Production dashboard remains byte-identical
+        run: git diff --exit-code -- web
+      - working-directory: frontend
+        run: npx vite build --config tests/email-auth-fixture.config.ts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - run: python3 -u tests/dashboard_email_auth_fixture.py ${{ matrix.engine }}
