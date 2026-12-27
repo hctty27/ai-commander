@@ -911,16 +911,16 @@ impl Processes {
             _ => bail!("unsupported process tool"),
         }
     }
-    // Only the authenticated native runtime can construct this job type.
-    // The checked kernel has already matched its exact grant/generation
-    // against the local receipt. Legacy exact-command policy stays separate.
+    // Only the checked shared native kernel can construct this call after
+    // the distinct remote grant or explicit local authority is verified.
+    // Legacy exact-command policy stays separate.
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn invoke_os_user_verified(
+    pub(crate) fn invoke_os_user_core(
         &self,
-        job: &crate::full_runtime_client::VerifiedFullJob,
+        call: &crate::tools::CheckedNativeCall<'_>,
         default_limit: u64,
     ) -> Value {
-        self.invoke_os_user_checked(job.tool(), job.arguments(), default_limit)
+        self.invoke_os_user_checked(call.tool(), call.arguments(), default_limit)
     }
 
     #[cfg(any(target_os = "linux", windows))]

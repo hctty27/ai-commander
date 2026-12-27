@@ -2,9 +2,10 @@
 //! accepts only an explicitly locally consented, owner-paired grant and a
 //! real native kernel. No legacy ready/Job fallback or review override.
 use crate::{
-    agent_platform::{LocalStop, require_unprivileged},
+    agent_platform::LocalStop,
     agent_state::OsUserPairRecord,
     local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject},
+    os_user_identity::{actual_home, actual_subject},
     tools::OsUserKernel,
     wire::{
         CLOSE_REVOKED, CLOSE_SHUTDOWN, FULL_GRANT_HANDSHAKE_HEADER, FULL_RUNTIME_CAPABILITIES_V1,
@@ -38,122 +39,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-fn actual_subject(receipt: &OsUserReceiptV3) -> Result<OsUserSubject> {
-    #[cfg(target_os = "linux")]
-    if receipt.is_linux_root() {
-        return OsUserSubject::linux_root_current();
-    }
-    #[cfg(not(target_os = "linux"))]
-    ensure!(
-        !receipt.is_linux_root(),
-        "Linux-root receipt unsupported on this platform"
-    );
-    require_unprivileged("full runtime requires an ordinary local account")?;
-    #[cfg(target_os = "linux")]
-    {
-        OsUserSubject::linux_uid(unsafe { libc::geteuid() })
-    }
-    #[cfg(windows)]
-    {
-        crate::agent_state::current_os_user_subject()
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn actual_home(receipt: &OsUserReceiptV3) -> Result<PathBuf> {
-    use std::{
-        ffi::{CStr, OsString},
-        os::unix::ffi::OsStringExt,
-        ptr,
-    };
-    let uid = unsafe { libc::geteuid() };
-    if receipt.is_linux_root() {
-        OsUserSubject::linux_root_current()?;
-    } else {
-        ensure!(
-            uid != 0 && unsafe { libc::getegid() } != 0,
-            "ordinary OS account required"
-        );
-    }
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found = ptr::null_mut();
-    let mut bytes = vec![0u8; 65536];
-    let status = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut entry,
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            &mut found,
-        )
-    };
-    ensure!(
-        status == 0 && !found.is_null() && !entry.pw_dir.is_null(),
-        "current account home unavailable"
-    );
-    let home = PathBuf::from(OsString::from_vec(unsafe {
-        CStr::from_ptr(entry.pw_dir).to_bytes().to_vec()
-    }));
-    canonical_home(&home)
-}
-
-#[cfg(windows)]
-fn actual_home(_receipt: &OsUserReceiptV3) -> Result<PathBuf> {
-    use std::{
-        ffi::OsString,
-        os::windows::{
-            ffi::OsStringExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
-        ptr,
-    };
-    use windows_sys::Win32::{
-        Foundation::HANDLE,
-        Security::TOKEN_QUERY,
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    #[link(name = "userenv")]
-    unsafe extern "system" {
-        fn GetUserProfileDirectoryW(token: HANDLE, path: *mut u16, size: *mut u32) -> i32;
-    }
-    let mut handle = ptr::null_mut();
-    ensure!(
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } != 0
-            && !handle.is_null(),
-        "current account profile token unavailable"
-    );
-    let token = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut size = 0u32;
-    unsafe {
-        GetUserProfileDirectoryW(token.as_raw_handle(), ptr::null_mut(), &mut size);
-    }
-    ensure!(
-        (2..=32768).contains(&size),
-        "current account profile path unavailable"
-    );
-    let mut wide = vec![0u16; size as usize];
-    ensure!(
-        unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), wide.as_mut_ptr(), &mut size) }
-            != 0,
-        "current account profile path unavailable"
-    );
-    let end = wide
-        .iter()
-        .position(|c| *c == 0)
-        .context("invalid current profile path")?;
-    ensure!(end > 0, "empty current account profile");
-    canonical_home(&PathBuf::from(OsString::from_wide(&wide[..end])))
-}
-
-fn canonical_home(path: &Path) -> Result<PathBuf> {
-    ensure!(path.is_absolute(), "current account home must be absolute");
-    let home = path.canonicalize()?;
-    ensure!(
-        home.is_dir() && home.parent().is_some(),
-        "invalid current account home"
-    );
-    Ok(home)
-}
 
 #[derive(Clone)]
 pub struct ValidatedOsUserLaunch {
@@ -177,7 +62,7 @@ impl ValidatedOsUserLaunch {
         legacy: LegacyScope,
         private_prefix: &Path,
     ) -> Result<Self> {
-        let subject = actual_subject(receipt)?;
+        let subject = actual_subject(receipt.is_linux_root())?;
         receipt.validate_launch(version, &subject, cwd, relay_origin, legacy)?;
         ensure!(
             private_prefix.is_absolute(),
@@ -188,7 +73,7 @@ impl ValidatedOsUserLaunch {
             protected.is_dir() && protected.parent().is_some(),
             "invalid private installation prefix"
         );
-        let home = actual_home(receipt)?;
+        let home = actual_home(receipt.is_linux_root())?;
         let value = Self {
             subject,
             cwd: cwd.canonicalize()?,
@@ -201,9 +86,9 @@ impl ValidatedOsUserLaunch {
     }
 
     pub(crate) fn validate_current(&self) -> Result<()> {
-        let subject = actual_subject(&self.receipt)?;
+        let subject = actual_subject(self.receipt.is_linux_root())?;
         ensure!(
-            subject == self.subject && actual_home(&self.receipt)? == self.home,
+            subject == self.subject && actual_home(self.receipt.is_linux_root())? == self.home,
             "current local account or home changed"
         );
         self.receipt.validate_launch(
