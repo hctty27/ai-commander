@@ -923,6 +923,27 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         with sqlite3.connect(named_db) as con:
             marker=con.execute('SELECT access_mode,wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(root_id,)).fetchone()
         check('raw root proof never marks native active',marker==(root_mode,1,'linux_root_pending_v1'))
+        if os.environ.get('AIC_TEST_LINUX_ROOT_RUNTIME')=='1':
+            from linux_root_native_runtime import execute as root_native_execute
+            def approve_native_root(code,requested_mode):
+                assert requested_mode=='full_linux_root_v1'
+                st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
+                check('actual native root pair requests distinct mode and selected client',st==200 and opts['device_name']=='synthetic-root-native' and opts['requested_access']==requested_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
+                check('actual native root cannot be approved with legacy scope',req(issuer+'/device/approve',obj={'user_code':code,'selected_client_id':dynamic},headers=full_headers)[0]==400)
+                st,response,_=req(issuer+'/device/approve',obj={'user_code':code,'selected_client_id':dynamic,'requested_access':requested_mode},headers=full_headers)
+                check('actual signed owner explicitly approves native root scope',st==200 and response=={'approved':True,'requested_access':requested_mode})
+            def root_native_online(device):
+                st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+                assert st==200
+                return any(row['id']==device and row['status']=='online' for row in rows)
+            def revoke_native_root(device):
+                with sqlite3.connect(named_db) as con:
+                    marker=con.execute('SELECT access_mode,wire_pending,runtime_contract,client_id FROM device_bindings WHERE device_id=?',(device,)).fetchone()
+                check('actual native root durable exact contract and selected client',marker==('full_linux_root_v1',0,'linux_root_native_v1',dynamic) and device in ids_for(dyn2) and device not in ids_for(access))
+                check('actual root owner revocation',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
+            root_native_execute(issuer,ca_cert,BIN/'agent',approve_native_root,root_native_online,
+                                lambda tool,args:client_tool(dyn2,tool,args),
+                                lambda tool,args:client_tool(access,tool,args),revoke_native_root,check)
         # Actual ordinary-account installed native agent -> signed owner pair ->
         # actual TLS WSS dormant verification. This is not a native Executor.
         import select, stat
