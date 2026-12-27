@@ -485,7 +485,6 @@ fn decode_journal(bytes: &[u8], prefix: &WindowsInstallPrefix) -> Result<Upgrade
     Ok(journal)
 }
 
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OsUserUpgradeJournal {
@@ -510,13 +509,21 @@ fn upgrade_os_user(
     digest: &str,
     from_digest: Option<&str>,
 ) -> Result<()> {
-    let expected = from_digest.context("OS-user upgrade requires --from-sha256 for the observed installed executable")?;
+    let expected = from_digest
+        .context("OS-user upgrade requires --from-sha256 for the observed installed executable")?;
     validate_dormant_config(&initial)?;
-    let receipt = initial.os_user_grant.as_ref().context("missing local OS-user receipt")?;
+    let receipt = initial
+        .os_user_grant
+        .as_ref()
+        .context("missing local OS-user receipt")?;
     prefix.bind_dormant_anchor(&initial.root, receipt.relay_origin(), receipt)?;
     let launch = prefix.launch_record()?;
-    let current: Launch = serde_json::from_slice(launch.bytes()).context("invalid launch configuration")?;
-    ensure!(current == initial, "launch configuration changed before upgrade lock");
+    let current: Launch =
+        serde_json::from_slice(launch.bytes()).context("invalid launch configuration")?;
+    ensure!(
+        current == initial,
+        "launch configuration changed before upgrade lock"
+    );
     validate_dormant_config(&current)?;
     let lock = prefix.lock_dormant_upgrade(&launch)?;
     let observed_launch = launch.bytes().to_vec();
@@ -530,25 +537,35 @@ fn upgrade_os_user(
     paired.validate_local_binding(receipt)?;
     let pair_fingerprint = prefix.dormant_upgrade_pair_fingerprint(&held_pair)?;
     let installed = prefix.installed_executable()?;
-    ensure!(installed.digest() == expected, "installed executable changed since OS-user upgrade confirmation");
+    ensure!(
+        installed.digest() == expected,
+        "installed executable changed since OS-user upgrade confirmation"
+    );
 
     let (journal, journal_handle) = if let Some(handle) = prefix.journal_record()? {
-        let journal: OsUserUpgradeJournal = serde_json::from_slice(handle.bytes())
-            .context("invalid OS-user upgrade journal")?;
+        let journal: OsUserUpgradeJournal =
+            serde_json::from_slice(handle.bytes()).context("invalid OS-user upgrade journal")?;
         validate_dormant_config(&journal.old)?;
         ensure!(
             validate_digest(&journal.new_sha256)? == journal.new_sha256
                 && journal.new_sha256 == digest
                 && journal.new_sha256 != journal.old.sha256
                 && validate_digest(&journal.old_launch_sha256)? == journal.old_launch_sha256
-                && bytes_digest(&serde_json::to_vec_pretty(&journal.old)?) == journal.old_launch_sha256
+                && bytes_digest(&serde_json::to_vec_pretty(&journal.old)?)
+                    == journal.old_launch_sha256
                 && validate_digest(&journal.pair_fingerprint)? == journal.pair_fingerprint,
             "interrupted OS-user upgrade requires the same verified artifact and valid journal"
         );
-        ensure!(journal.pair_fingerprint == pair_fingerprint, "OS-user upgrade journal pairing receipt changed");
+        ensure!(
+            journal.pair_fingerprint == pair_fingerprint,
+            "OS-user upgrade journal pairing receipt changed"
+        );
         (journal, handle)
     } else {
-        ensure!(installed.digest() == current.sha256, "installed executable checksum mismatch");
+        ensure!(
+            installed.digest() == current.sha256,
+            "installed executable checksum mismatch"
+        );
         if current.sha256 == digest {
             println!("Verified Windows OS-user agent already at requested checksum; no changes.");
             return Ok(());
@@ -560,10 +577,16 @@ fn upgrade_os_user(
             pair_fingerprint: pair_fingerprint.clone(),
         };
         let bytes = serde_json::to_vec(&journal)?;
-        ensure!(bytes.len() <= MAX_CONFIG + 1024, "upgrade journal exceeds size bound");
+        ensure!(
+            bytes.len() <= MAX_CONFIG + 1024,
+            "upgrade journal exceeds size bound"
+        );
         let mut next = current.clone();
         next.sha256 = digest.to_owned();
-        ensure!(serde_json::to_vec_pretty(&next)?.len() <= MAX_CONFIG, "launch configuration too large");
+        ensure!(
+            serde_json::to_vec_pretty(&next)?.len() <= MAX_CONFIG,
+            "launch configuration too large"
+        );
         ensure!(
             prefix.dormant_upgrade_pair_fingerprint(&held_pair)? == pair_fingerprint,
             "OS-user pairing receipt changed before journal publication"
@@ -575,7 +598,10 @@ fn upgrade_os_user(
     next.sha256 = digest.to_owned();
     validate_dormant_config(&next)?;
     let next_bytes = serde_json::to_vec_pretty(&next)?;
-    ensure!(next_bytes.len() <= MAX_CONFIG, "launch configuration too large");
+    ensure!(
+        next_bytes.len() <= MAX_CONFIG,
+        "launch configuration too large"
+    );
     ensure!(
         (current == journal.old && bytes_digest(&observed_launch) == journal.old_launch_sha256)
             || (current == next && observed_launch == next_bytes),
@@ -586,7 +612,11 @@ fn upgrade_os_user(
             || installed.digest() == next.sha256,
         "unexpected installed checksum during OS-user upgrade"
     );
-    paired.validate_local_binding(next.os_user_grant.as_ref().context("missing local OS-user receipt")?)?;
+    paired.validate_local_binding(
+        next.os_user_grant
+            .as_ref()
+            .context("missing local OS-user receipt")?,
+    )?;
 
     // Held DELETE-access journal with SHARE_READ excludes another upgrader;
     // both old/new runtime check the journal is absent before and after their
@@ -612,11 +642,21 @@ fn upgrade_os_user(
         prefix.replace_launch(old, &next_bytes)?;
     }
     let final_launch = prefix.launch_record()?;
-    ensure!(final_launch.bytes() == next_bytes.as_slice(), "final OS-user launch mismatch");
+    ensure!(
+        final_launch.bytes() == next_bytes.as_slice(),
+        "final OS-user launch mismatch"
+    );
     validate_dormant_config(&next)?;
-    paired.validate_local_binding(next.os_user_grant.as_ref().context("missing local OS-user receipt")?)?;
+    paired.validate_local_binding(
+        next.os_user_grant
+            .as_ref()
+            .context("missing local OS-user receipt")?,
+    )?;
     let verified = prefix.installed_executable()?;
-    ensure!(verified.digest() == digest, "final upgraded OS-user executable checksum mismatch");
+    ensure!(
+        verified.digest() == digest,
+        "final upgraded OS-user executable checksum mismatch"
+    );
     ensure!(
         prefix.dormant_upgrade_pair_fingerprint(&held_pair)? == pair_fingerprint,
         "final OS-user pairing receipt changed"
@@ -626,7 +666,9 @@ fn upgrade_os_user(
     prefix.finish_journal(journal_handle)?;
     drop(verified);
     drop(final_launch);
-    println!("Verified Windows OS-user agent upgraded. Existing local consent and paired credential retained; no device was started.");
+    println!(
+        "Verified Windows OS-user agent upgraded. Existing local consent and paired credential retained; no device was started."
+    );
     Ok(())
 }
 

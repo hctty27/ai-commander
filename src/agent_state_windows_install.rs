@@ -560,18 +560,21 @@ impl WindowsInstallPrefix {
         Ok(())
     }
 
-
     fn ensure_dormant_upgrade_state(&self) -> anyhow::Result<()> {
         ensure!(
             self._working_anchor.is_some() && self.root.is_none() && self.authorized.is_none(),
             "OS-user upgrade requires a verified local working anchor"
         );
         ensure!(
-            self.absent(OS_USER_PAIR_LOCK).context("old dormant pairing lock cannot be verified absent")?,
+            self.absent(OS_USER_PAIR_LOCK)
+                .context("old dormant pairing lock cannot be verified absent")?,
             "old dormant pairing lock exists; operation refused"
         );
         ensure!(self.absent(STATE)?, "OS-user upgrade refuses legacy state");
-        ensure!(!self.absent(OS_USER_PAIR)?, "OS-user upgrade requires an existing paired receipt");
+        ensure!(
+            !self.absent(OS_USER_PAIR)?,
+            "OS-user upgrade requires an existing paired receipt"
+        );
         Ok(())
     }
 
@@ -587,9 +590,15 @@ impl WindowsInstallPrefix {
     /// a recovery journal. No bearer bytes or file ID are printed.
     pub fn dormant_upgrade_pair_fingerprint(&self, held: &InstallRecord) -> anyhow::Result<String> {
         self.ensure_dormant_upgrade_state()?;
-        ensure!(held.name == OS_USER_PAIR, "upgrade requires the exact held pairing receipt");
+        ensure!(
+            held.name == OS_USER_PAIR,
+            "upgrade requires the exact held pairing receipt"
+        );
         private(&held.file, &self.sid, false, true)?;
-        ensure!(identity(&held.file)? == held.id, "held pairing receipt identity changed");
+        ensure!(
+            identity(&held.file)? == held.id,
+            "held pairing receipt identity changed"
+        );
         let named = self.dormant_upgrade_pair_record()?;
         ensure!(
             named.id == held.id && named.bytes == held.bytes,

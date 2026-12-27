@@ -52,6 +52,7 @@ $pair=Join-Path $prefix 'os-user-pair.json'
 $journal=Join-Path $prefix '.upgrade.json'
 $report=Join-Path $lab 'report.txt'
 $runtime=$null
+Add-Content -LiteralPath $report -Value 'PASS actual ordinary SID worker entered'
 New-Item -ItemType Directory -Path $root | Out-Null
 $sentinel=Join-Path $root 'sentinel.txt'
 [IO.File]::WriteAllText($sentinel,'UPGRADE-SENTINEL')
@@ -105,6 +106,7 @@ public static class AicPairFileId {
  }
 }
 "@
+Add-Content -LiteralPath $report -Value 'PASS native NTFS file identity helper compiled'
 function Pair-Fingerprint {
     return ((Digest $pair)+':'+[AicPairFileId]::Of($pair)+':'+[IO.File]::GetAccessControl($pair).Sddl+':'+[IO.File]::GetLastWriteTimeUtc($pair).Ticks)
 }
@@ -223,6 +225,9 @@ try {
     Stop-Runtime $runtime 'new';$runtime=$null
     Preserved 'actual upgraded native runtime reconnects same credential and cleans up'
     Check (@([IO.Directory]::GetFileSystemEntries($prefix)).Count -eq 3) 'no journal state or auxiliary files remain'
+} catch {
+    Add-Content -LiteralPath $report -Value ('FAIL worker: '+($_.Exception.Message -replace '[A-Za-z0-9_-]{40,}','[redacted]'))
+    throw
 } finally {
     if ($runtime -and -not $runtime.HasExited) {$runtime.Kill();$runtime.WaitForExit(5000)|Out-Null}
     if (Test-Path -LiteralPath $prefix) {Remove-Item -LiteralPath $prefix -Recurse -Force}
@@ -230,14 +235,36 @@ try {
 }
 '@
     $body=$body.Replace('__SID__',$sid).Replace('__FIXTURE__',$fixture)
+    $parseTokens=$null; $parseErrors=$null
+    $null=[System.Management.Automation.Language.Parser]::ParseInput($body,[ref]$parseTokens,[ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        foreach ($e in $parseErrors) { Write-Output ('FAIL worker parse line '+$e.Extent.StartLineNumber+': '+$e.ErrorId) }
+        throw 'generated standard-account worker parse failed'
+    }
+    Write-Output 'PASS generated worker syntax parsed before standard-account launch'
     $script=Join-Path $fixture 'proof.ps1'
     [IO.File]::WriteAllText($script,$body,[Text.UTF8Encoding]::new($true))
-    $child=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $script)) -PassThru
+    $workerOut=Join-Path $fixture 'worker.stdout';$workerErr=Join-Path $fixture 'worker.stderr'
+    $child=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $script)) -RedirectStandardOutput $workerOut -RedirectStandardError $workerErr -PassThru
     $null=$child.Handle
     if (-not $child.WaitForExit(220000)) { $child.Kill(); throw 'standard-account upgrade proof timed out' }
     $child.WaitForExit()
     if (Test-Path -LiteralPath (Join-Path $fixture 'report.txt')) { Get-Content -LiteralPath (Join-Path $fixture 'report.txt') }
-    if ($child.ExitCode -ne 0) { throw "standard-account upgrade proof failed: $($child.ExitCode)" }
+    if ($child.ExitCode -ne 0) {
+        foreach ($path in @($workerOut,$workerErr)) {
+            if (Test-Path -LiteralPath $path) {
+                Get-Content -LiteralPath $path -TotalCount 40 | ForEach-Object {
+                    $line=$_.ToString() -replace '[A-Za-z0-9_-]{40,}','[redacted]'
+                    Write-Output ('WORKER '+$line.Substring(0,[Math]::Min($line.Length,300)))
+                }
+            }
+        }
+        if (Test-Path -LiteralPath (Join-Path $mockDir 'stats.json')) {
+            $diag=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
+            Write-Output ('MOCK counts start='+$diag.start+' poll='+$diag.poll+' unexpected='+$diag.unexpected+' sessions='+@($diag.scenarios).Count)
+        }
+        throw "standard-account upgrade proof failed: $($child.ExitCode)"
+    }
     $stats=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
     if ($stats.unexpected -ne 0 -or $stats.start -ne 1 -or $stats.poll -ne 2 -or @($stats.scenarios).Count -ne 2) { throw 'unexpected pairing or native runtime activity' }
     foreach ($i in 0..1) {
