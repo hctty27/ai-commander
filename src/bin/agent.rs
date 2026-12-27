@@ -475,30 +475,39 @@ fn installed_remote_args(args: &[String]) -> Result<(Vec<String>, RemoteMode)> {
 const LOCAL_MCP_USAGE: &str = "Local stdio MCP (no cloud account or pairing):\n  agent mcp --confirm-local-os-user-access [--cwd ABS]\n  agent mcp --confirm-local-linux-root-access [--cwd ABS] (actual Linux root only; machine-wide OS privileges)\nThe explicit flag authorizes the current local OS account for this subprocess. No privilege elevation, user switching or cloud credentials. Stdout is reserved for MCP JSON-RPC.";
 
 #[cfg(any(target_os = "linux", windows))]
-fn run_local_mcp_cli(args:&[String])->Result<()> {
-    use ai_commander::local_mcp_runtime::{LocalAccessMode,run_local_mcp};
-    let mut mode=None;
-    let mut cwd=None;
-    let mut it=args.iter();
-    while let Some(arg)=it.next(){
-        match arg.as_str(){
-            "--confirm-local-os-user-access"|"--confirm-local-linux-root-access"=>{
-                ensure!(mode.is_none(),"exactly one explicit local MCP consent flag required");
-                if arg=="--confirm-local-linux-root-access"{
-                    ensure!(cfg!(target_os="linux"),"Linux-root local MCP mode is unsupported on this platform");
-                    mode=Some(LocalAccessMode::LinuxRoot);
-                }else{mode=Some(LocalAccessMode::OrdinaryAccount);}
+fn run_local_mcp_cli(args: &[String]) -> Result<()> {
+    use ai_commander::local_mcp_runtime::{LocalAccessMode, run_local_mcp};
+    let mut mode = None;
+    let mut cwd = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--confirm-local-os-user-access" | "--confirm-local-linux-root-access" => {
+                ensure!(
+                    mode.is_none(),
+                    "exactly one explicit local MCP consent flag required"
+                );
+                if arg == "--confirm-local-linux-root-access" {
+                    ensure!(
+                        cfg!(target_os = "linux"),
+                        "Linux-root local MCP mode is unsupported on this platform"
+                    );
+                    mode = Some(LocalAccessMode::LinuxRoot);
+                } else {
+                    mode = Some(LocalAccessMode::OrdinaryAccount);
+                }
             }
-            "--cwd"=>{
-                ensure!(cwd.is_none(),"duplicate --cwd");
-                let path=PathBuf::from(it.next().context("--cwd requires an absolute directory")?);
-                ensure!(path.is_absolute(),"local MCP cwd must be absolute");
-                cwd=Some(path);
+            "--cwd" => {
+                ensure!(cwd.is_none(), "duplicate --cwd");
+                let path =
+                    PathBuf::from(it.next().context("--cwd requires an absolute directory")?);
+                ensure!(path.is_absolute(), "local MCP cwd must be absolute");
+                cwd = Some(path);
             }
-            _=>anyhow::bail!("unknown local MCP option; {LOCAL_MCP_USAGE}"),
+            _ => anyhow::bail!("unknown local MCP option; {LOCAL_MCP_USAGE}"),
         }
     }
-    run_local_mcp(mode.context(LOCAL_MCP_USAGE)?,cwd.as_deref())
+    run_local_mcp(mode.context(LOCAL_MCP_USAGE)?, cwd.as_deref())
 }
 
 fn main() -> Result<()> {

@@ -47,7 +47,10 @@ impl NativeExecutionCore {
         protected: &[PathBuf],
         linux_root: bool,
     ) -> Result<Self> {
-        ensure!(!protected.is_empty(), "OS-account private control paths missing");
+        ensure!(
+            !protected.is_empty(),
+            "OS-account private control paths missing"
+        );
         #[cfg(target_os = "linux")]
         let context = if linux_root {
             OsUserPathContext::new_linux_root(cwd, home, protected)
@@ -64,7 +67,8 @@ impl NativeExecutionCore {
         let current = context.resolve(cwd, OsUserPathIntent::Target)?;
         context.revalidate(&current)?;
         ensure!(
-            current.effective == context.cwd() && current.parent.metadata(&current.relative)?.is_dir(),
+            current.effective == context.cwd()
+                && current.parent.metadata(&current.relative)?.is_dir(),
             "OS-account cwd identity not ready"
         );
         let executor = Executor::new(context.cwd())?;
@@ -81,7 +85,9 @@ impl NativeExecutionCore {
                 self.capabilities().contains(&call.tool()),
                 "OS-account tool not yet supported by the verified native kernel"
             );
-            let cwd = self.context.resolve(self.context.cwd(), OsUserPathIntent::Target)?;
+            let cwd = self
+                .context
+                .resolve(self.context.cwd(), OsUserPathIntent::Target)?;
             self.context.revalidate(&cwd)?;
             Ok(())
         })();
@@ -89,15 +95,21 @@ impl NativeExecutionCore {
             Ok(()) => {
                 if FILE_CAPABILITIES.contains(&call.tool()) {
                     return self.executor.invoke_held_os_user_file(
-                        &self.context, call.tool(), call.arguments(),
+                        &self.context,
+                        call.tool(),
+                        call.arguments(),
                     );
                 }
                 if SEARCH_TOOLS.contains(&call.tool()) {
                     return self.executor.invoke_held_os_user_search(
-                        Arc::clone(&self.context), call.tool(), call.arguments(),
+                        Arc::clone(&self.context),
+                        call.tool(),
+                        call.arguments(),
                     );
                 }
-                self.executor.processes.invoke_os_user_core(call, self.executor.config.read_limit())
+                self.executor
+                    .processes
+                    .invoke_os_user_core(call, self.executor.config.read_limit())
             }
             Err(error) => fail(format!("{error:#}")),
         }
@@ -132,10 +144,17 @@ impl OsUserKernel {
             binding.stamp().access_grant().mode() == local.receipt().wire_access_mode(),
             "local access profile and authenticated grant mismatch"
         );
-        let core=NativeExecutionCore::initialize(
-            local.cwd(),local.home(),local.protected_paths(),local.receipt().is_linux_root(),
+        let core = NativeExecutionCore::initialize(
+            local.cwd(),
+            local.home(),
+            local.protected_paths(),
+            local.receipt().is_linux_root(),
         )?;
-        Ok(Self { local:local.clone(),stamp:binding.stamp().clone(),core })
+        Ok(Self {
+            local: local.clone(),
+            stamp: binding.stamp().clone(),
+            core,
+        })
     }
 
     pub(crate) fn capabilities(&self) -> &'static [&'static str] {
@@ -144,12 +163,18 @@ impl OsUserKernel {
 
     pub(crate) fn invoke(&self, job: &VerifiedFullJob) -> Value {
         let checked = (|| -> Result<()> {
-            ensure!(job.stamp() == &self.stamp, "OS-account job generation or grant mismatch");
+            ensure!(
+                job.stamp() == &self.stamp,
+                "OS-account job generation or grant mismatch"
+            );
             self.local.validate_current()?;
             Ok(())
         })();
         match checked {
-            Ok(()) => self.core.invoke(&CheckedNativeCall {tool:job.tool(),arguments:job.arguments()}),
+            Ok(()) => self.core.invoke(&CheckedNativeCall {
+                tool: job.tool(),
+                arguments: job.arguments(),
+            }),
             Err(error) => fail(format!("{error:#}")),
         }
     }
@@ -166,28 +191,48 @@ pub(crate) struct LocalOsUserKernel {
     core: NativeExecutionCore,
 }
 impl LocalOsUserKernel {
-    pub(crate) fn initialize(local:LocalExecutionAuthority)->Result<Self>{
+    pub(crate) fn initialize(local: LocalExecutionAuthority) -> Result<Self> {
         local.validate_current()?;
-        let core=NativeExecutionCore::initialize(
-            local.cwd(),local.home(),local.protected_paths(),local.linux_root(),
+        let core = NativeExecutionCore::initialize(
+            local.cwd(),
+            local.home(),
+            local.protected_paths(),
+            local.linux_root(),
         )?;
-        Ok(Self{local,core})
+        Ok(Self { local, core })
     }
-    pub(crate) fn capabilities(&self)->&'static [&'static str]{self.core.capabilities()}
-    pub(crate) fn invoke(&self,tool:&str,args:&Value)->Value{
-        let checked=(||->Result<()>{
+    pub(crate) fn capabilities(&self) -> &'static [&'static str] {
+        self.core.capabilities()
+    }
+    pub(crate) fn invoke(&self, tool: &str, args: &Value) -> Value {
+        let checked = (|| -> Result<()> {
             self.local.validate_current()?;
-            ensure!(args.is_object() && args.get("deviceId").is_none(),"no cloud device routing in local stdio");
-            ensure!(tool!="read_file" || args.get("isUrl").is_none_or(|v|v==&json!(false)),
-                "local stdio does not fetch network URLs");
-            ensure!(tool!="edit_block" || ["range","content","options"].iter().all(|k|args.get(*k).is_none()),
-                "structured document editing not available in this local profile");
+            ensure!(
+                args.is_object() && args.get("deviceId").is_none(),
+                "no cloud device routing in local stdio"
+            );
+            ensure!(
+                tool != "read_file" || args.get("isUrl").is_none_or(|v| v == &json!(false)),
+                "local stdio does not fetch network URLs"
+            );
+            ensure!(
+                tool != "edit_block"
+                    || ["range", "content", "options"]
+                        .iter()
+                        .all(|k| args.get(*k).is_none()),
+                "structured document editing not available in this local profile"
+            );
             Ok(())
         })();
-        match checked{
-            Ok(())=>self.core.invoke(&CheckedNativeCall{tool,arguments:args}),
-            Err(error)=>fail(format!("{error:#}")),
+        match checked {
+            Ok(()) => self.core.invoke(&CheckedNativeCall {
+                tool,
+                arguments: args,
+            }),
+            Err(error) => fail(format!("{error:#}")),
         }
     }
-    pub(crate) fn disconnect(&self)->Result<()>{self.core.disconnect()}
+    pub(crate) fn disconnect(&self) -> Result<()> {
+        self.core.disconnect()
+    }
 }

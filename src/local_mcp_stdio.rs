@@ -4,15 +4,18 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap,HashSet,VecDeque},
-    io::{BufRead,Write},
-    sync::{Arc,Mutex,atomic::{AtomicU8,Ordering}},
+    collections::{HashMap, HashSet, VecDeque},
+    io::{BufRead, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use crate::local_tool_catalog::native_tool_catalog;
 
 const MAX_FRAME: usize = 2 * 1024 * 1024;
-const MAX_RECENT_IDS:usize=8192;
+const MAX_RECENT_IDS: usize = 8192;
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Only the locally constructed native execution authority will implement
@@ -35,12 +38,13 @@ struct Session<'a, E> {
     phase: Phase,
     version: &'static str,
     tools: Vec<Value>,
-    recent_ids:HashSet<String>,
-    order:VecDeque<String>,
+    recent_ids: HashSet<String>,
+    order: VecDeque<String>,
 }
 
-fn request_id_key(id:&Value)->Option<String> {
-    (id.as_str().is_some_and(|s|s.len()<=1024) || id.is_i64() || id.is_u64()).then(||id.to_string())
+fn request_id_key(id: &Value) -> Option<String> {
+    (id.as_str().is_some_and(|s| s.len() <= 1024) || id.is_i64() || id.is_u64())
+        .then(|| id.to_string())
 }
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -70,16 +74,20 @@ impl<'a, E: LocalEngine> Session<'a, E> {
             phase: Phase::New,
             version: VERSIONS[0],
             tools,
-            recent_ids:HashSet::new(),
-            order:VecDeque::new(),
+            recent_ids: HashSet::new(),
+            order: VecDeque::new(),
         })
     }
 
-    fn remember_id(&mut self,key:String)->bool {
-        if !self.recent_ids.insert(key.clone()){return false;}
+    fn remember_id(&mut self, key: String) -> bool {
+        if !self.recent_ids.insert(key.clone()) {
+            return false;
+        }
         self.order.push_back(key);
-        if self.order.len()>MAX_RECENT_IDS{
-            if let Some(old)=self.order.pop_front(){self.recent_ids.remove(&old);}
+        if self.order.len() > MAX_RECENT_IDS {
+            if let Some(old) = self.order.pop_front() {
+                self.recent_ids.remove(&old);
+            }
         }
         true
     }
@@ -110,7 +118,11 @@ impl<'a, E: LocalEngine> Session<'a, E> {
         }
         let id = id.unwrap().clone();
         if !self.remember_id(request_id_key(&id).expect("validated ID")) {
-            return Some(rpc_error(id,-32600,"Duplicate local request ID; not executed again"));
+            return Some(rpc_error(
+                id,
+                -32600,
+                "Duplicate local request ID; not executed again",
+            ));
         }
         if !args.is_object() {
             return Some(rpc_error(id, -32602, "Expected an object for params"));
@@ -315,40 +327,54 @@ pub fn serve<R: BufRead, W: Write, E: LocalEngine>(
     handled.and(cleanup)
 }
 
-
 // At most one queued request plus one reader-owned frame and one executing
 // request can use this map. Cancellation may discard a queued tool request
 // before native execution; once a call starts, it cannot promise to undo
 // side effects. The existing bounded native execution then completes normally.
-type PendingCalls=Arc<Mutex<HashMap<String,Arc<AtomicU8>>>>;
+type PendingCalls = Arc<Mutex<HashMap<String, Arc<AtomicU8>>>>;
 struct QueuedInput {
-    frame:std::io::Result<Frame>,
-    call:Option<(String,Arc<AtomicU8>)>,
+    frame: std::io::Result<Frame>,
+    call: Option<(String, Arc<AtomicU8>)>,
 }
-fn queue_tracking(frame:&std::io::Result<Frame>,pending:&PendingCalls)
-    ->Option<(String,Arc<AtomicU8>)> {
-    let Ok(Frame::Data(bytes))=frame else{return None;};
-    let value:Value=serde_json::from_slice(bytes).ok()?;
-    if value["jsonrpc"]!="2.0"{return None;}
-    let mut calls=pending.lock().ok()?;
-    if value["method"]=="notifications/cancelled" && value.get("id").is_none(){
-        if let Some(key)=request_id_key(&value["params"]["requestId"]){
-            if let Some(state)=calls.get(&key){
-                let _=state.compare_exchange(0,2,Ordering::SeqCst,Ordering::SeqCst);
+fn queue_tracking(
+    frame: &std::io::Result<Frame>,
+    pending: &PendingCalls,
+) -> Option<(String, Arc<AtomicU8>)> {
+    let Ok(Frame::Data(bytes)) = frame else {
+        return None;
+    };
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if value["jsonrpc"] != "2.0" {
+        return None;
+    }
+    let mut calls = pending.lock().ok()?;
+    if value["method"] == "notifications/cancelled" && value.get("id").is_none() {
+        if let Some(key) = request_id_key(&value["params"]["requestId"]) {
+            if let Some(state) = calls.get(&key) {
+                let _ = state.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst);
             }
         }
         return None;
     }
-    if value["method"]!="tools/call"{return None;}
-    let key=request_id_key(value.get("id")?)?;
-    if calls.contains_key(&key){return None;}
-    let state=Arc::new(AtomicU8::new(0));
-    calls.insert(key.clone(),Arc::clone(&state));
-    Some((key,state))
+    if value["method"] != "tools/call" {
+        return None;
+    }
+    let key = request_id_key(value.get("id")?)?;
+    if calls.contains_key(&key) {
+        return None;
+    }
+    let state = Arc::new(AtomicU8::new(0));
+    calls.insert(key.clone(), Arc::clone(&state));
+    Some((key, state))
 }
-fn finish_queued(pending:&PendingCalls,key:&str,state:&Arc<AtomicU8>)->Result<()>{
-    let mut calls=pending.lock().map_err(|_|anyhow::anyhow!("local request tracking unavailable"))?;
-    if calls.get(key).is_some_and(|current|Arc::ptr_eq(current,state)){
+fn finish_queued(pending: &PendingCalls, key: &str, state: &Arc<AtomicU8>) -> Result<()> {
+    let mut calls = pending
+        .lock()
+        .map_err(|_| anyhow::anyhow!("local request tracking unavailable"))?;
+    if calls
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, state))
+    {
         calls.remove(key);
     }
     Ok(())
@@ -359,67 +385,89 @@ fn finish_queued(pending:&PendingCalls,key:&str,state:&Arc<AtomicU8>)->Result<()
 /// reaching owned cleanup. Native calls remain serialized like remote
 /// runtime; in-flight side effects are not represented as safely cancelled.
 /// No cloud/network listener or cloud credential is involved.
-pub async fn serve_local_stdio<E,S>(engine:&mut E, stop:S)->Result<()>
-where E:LocalEngine, S:std::future::Future<Output=()> {
-    let outcome=async {
-        let mut session=Session::new(engine)?;
-        let (tx,mut rx)=tokio::sync::mpsc::channel::<QueuedInput>(1);
-        let pending:PendingCalls=Arc::new(Mutex::new(HashMap::new()));
-        let reader_pending=Arc::clone(&pending);
+pub async fn serve_local_stdio<E, S>(engine: &mut E, stop: S) -> Result<()>
+where
+    E: LocalEngine,
+    S: std::future::Future<Output = ()>,
+{
+    let outcome = async {
+        let mut session = Session::new(engine)?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<QueuedInput>(1);
+        let pending: PendingCalls = Arc::new(Mutex::new(HashMap::new()));
+        let reader_pending = Arc::clone(&pending);
         // This is a detached standard reader, not Tokio's uninterruptible
         // blocking pool. Process termination does not wait for an idle pipe.
-        std::thread::Builder::new().name("aic-stdio-reader".into()).spawn(move ||{
-            let stdin=std::io::stdin();
-            let mut input=stdin.lock();
-            loop {
-                let frame=read_frame(&mut input);
-                let done=!matches!(&frame,Ok(Frame::Data(_)));
-                let call=queue_tracking(&frame,&reader_pending);
-                if tx.blocking_send(QueuedInput{frame,call}).is_err() || done {break;}
-            }
-        }).context("start local MCP stdin reader")?;
-        let stdout=std::io::stdout();
-        let mut output=stdout.lock();
+        std::thread::Builder::new()
+            .name("aic-stdio-reader".into())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                let mut input = stdin.lock();
+                loop {
+                    let frame = read_frame(&mut input);
+                    let done = !matches!(&frame, Ok(Frame::Data(_)));
+                    let call = queue_tracking(&frame, &reader_pending);
+                    if tx.blocking_send(QueuedInput { frame, call }).is_err() || done {
+                        break;
+                    }
+                }
+            })
+            .context("start local MCP stdin reader")?;
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
         tokio::pin!(stop);
         loop {
-            let queued=tokio::select!{
+            let queued = tokio::select! {
                 biased;
                 _=&mut stop=>return Ok(()),
                 frame=rx.recv()=>frame.context("local MCP input reader stopped unexpectedly")?,
             };
-            if let Some((key,state))=&queued.call{
-                if state.compare_exchange(0,1,Ordering::SeqCst,Ordering::SeqCst).is_err(){
+            if let Some((key, state)) = &queued.call {
+                if state
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
                     // Cancellation was observed while queued, before tool
                     // dispatch. No side effect or response is generated.
                     session.remember_id(key.clone());
-                    finish_queued(&pending,key,state)?;
+                    finish_queued(&pending, key, state)?;
                     continue;
                 }
             }
             match queued.frame? {
-                Frame::Eof=>return Ok(()),
-                Frame::Truncated=>{
-                    write_frame(&mut output,&rpc_error(Value::Null,-32700,"Truncated MCP frame"))?;
+                Frame::Eof => return Ok(()),
+                Frame::Truncated => {
+                    write_frame(
+                        &mut output,
+                        &rpc_error(Value::Null, -32700, "Truncated MCP frame"),
+                    )?;
                     return Ok(());
                 }
-                Frame::Oversize=>{
-                    write_frame(&mut output,&rpc_error(Value::Null,-32600,"MCP frame exceeds local limit"))?;
+                Frame::Oversize => {
+                    write_frame(
+                        &mut output,
+                        &rpc_error(Value::Null, -32600, "MCP frame exceeds local limit"),
+                    )?;
                     return Ok(());
                 }
-                Frame::Data(bytes)=>{
-                    let response=match serde_json::from_slice::<Value>(&bytes) {
-                        Ok(value)=>session.handle(value),
-                        Err(_)=>Some(rpc_error(Value::Null,-32700,"Invalid JSON frame")),
+                Frame::Data(bytes) => {
+                    let response = match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(value) => session.handle(value),
+                        Err(_) => Some(rpc_error(Value::Null, -32700, "Invalid JSON frame")),
                     };
-                    if let Some(response)=response {write_frame(&mut output,&response)?;}
+                    if let Some(response) = response {
+                        write_frame(&mut output, &response)?;
+                    }
                 }
             }
-            if let Some((key,state))=queued.call{
-                finish_queued(&pending,&key,&state)?;
+            if let Some((key, state)) = queued.call {
+                finish_queued(&pending, &key, &state)?;
             }
         }
-    }.await;
-    let cleanup=engine.disconnect().context("local native owned cleanup failed");
+    }
+    .await;
+    let cleanup = engine
+        .disconnect()
+        .context("local native owned cleanup failed");
     outcome.and(cleanup)
 }
 

@@ -39,7 +39,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-
 #[derive(Clone)]
 pub struct ValidatedOsUserLaunch {
     subject: OsUserSubject,
