@@ -19,9 +19,11 @@ versioned preview installer is separate and retains its original behavior.
 
 For a new normal installation, choose an existing absolute directory, then
 read-only or read-write access, and optionally enter individually reviewed exact
-shell commands. Current native file authorization supports one canonical directory
-that cannot overlap private installation/credential state or the filesystem root;
-it is not unrestricted account-wide or multiple-directory authorization. Shell
+shell commands. Additional directories can be explicitly selected with separate
+read-only or writable file grants; additional directories have the supported
+secondary file-tool scope, and other path-bearing operations remain limited to
+the primary directory. The roots must be disjoint and cannot overlap private
+installation/credential state or the filesystem root. Shell
 commands execute as the ordinary OS account and are not a filesystem sandbox,
 so authorize only exact commands you understand. No implicit wildcard or
 administrator command permission is granted by this installer. The advanced
@@ -49,8 +51,8 @@ separately approved exact release, explicit local consent and a stopped device;
 see the stopped-device upgrade section. Existing installs do not silently gain
 boot registration or wider permissions.
 
-Verified scope: isolated lifecycle tests exercised the exact current pipeline with
-real published package bytes and a local synthetic relay. A separate disposable
+Verified scope: earlier isolated lifecycle tests exercised the prior hosted pipeline
+with real preview.1 package bytes and a local synthetic relay. A separate disposable
 Ubuntu 24.04 VM with real systemd PID 1 verified root-owned unit registration,
 enable, start, the ordinary UID/GID and exact executable, same paired identity,
 ready journal without another pairing, stop/disable, and exact fixture
@@ -61,6 +63,10 @@ exercised the registration/rollback helper logic and failure paths. This is
 actual service startup and boot enablement proof, **not an actual machine reboot
 or no-login boot test**. The existing CentOS 7 kernel compatibility proof is
 separate; actual CentOS 7 systemd boot activation and reboot remain unverified.
+
+## Release provenance
+
+The v0.1.0 archives were built from source commit `f7c87d15f7a38c9751c14072fff0db469e11962e`, with exact package hashes in the published release manifest. Its self-hosted server archive embeds the prior approved preview.1 installer pins: the hosted service's current installer aliases are activated from a later source revision after the stable archives are published and verified. The release server archive and hosted activated server are therefore not identical builds. Never infer a newer installer from the server binary version alone.
 
 ## Obtain and verify the artifact
 
@@ -258,7 +264,7 @@ connections do not retain a version claim. The MCP app_version field is unchange
 The dashboard only compares against explicitly recorded published release tags
 for the same release channel; it does not query a service or automatically
 download or execute updates. The current published preview is
-`v0.1.0-preview.1`; no stable release is listed.
+`v0.1.0-preview.1`; the first published stable release is `v0.1.0`.
 
 For a future actual release build, supply the exact intended published tag at
 compile time with `AIC_RELEASE_VERSION=vX.Y.Z[-preview.N]` when building the

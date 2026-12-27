@@ -54,7 +54,7 @@ jobs:
           key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
-      - run: cargo +1.91.1 build --locked --bin agent
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
       - name: Native standard-account repeat and conditional guarded upgrade
         shell: powershell
         run: .\tests\windows_online_upgrade.ps1 -CasAgent target/debug/agent.exe

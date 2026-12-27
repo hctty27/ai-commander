@@ -5,6 +5,7 @@ on:
     paths:
       - 'scripts/install-remote-linux.sh'
       - 'scripts/install-remote-linux-current.sh'
+      - 'scripts/install-remote-linux-preview1-current.sh'
       - 'tests/online_install_linux.py'
       - 'tests/online_install_linux_boot.py'
       - 'tests/online_install_linux_systemd.py'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'scripts/install-remote-linux.sh'
       - 'scripts/install-remote-linux-current.sh'
+      - 'scripts/install-remote-linux-preview1-current.sh'
       - 'tests/online_install_linux.py'
       - 'tests/online_install_linux_boot.py'
       - 'tests/online_install_linux_systemd.py'

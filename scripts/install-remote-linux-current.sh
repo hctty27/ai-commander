@@ -1,6 +1,6 @@
 #!/bin/sh
-# Online bootstrap for the operator-approved current Linux x86_64 release.
-# Use only the authenticated service or independently verify this exact script.
+# Approved current Linux multi-root bootstrap. Exact published v0.1.0 pins.
+# Fail closed if operator-pinned package verification fails.
 # The subshell is parsed in full before the direct curl | sh entry point runs.
 (
 set -eu
@@ -9,21 +9,18 @@ umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" != 0 ] && [ "$(id -g)" != 0 ] || fail 'Use a dedicated non-root account (not sudo).'
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail 'This installer supports Linux x86_64 only.'
-for cmd in curl tar sha256sum mktemp sort awk cmp stat; do command -v "$cmd" >/dev/null 2>&1 || fail "Missing required command: $cmd"; done
+for cmd in curl tar sha256sum mktemp sort awk cmp stat grep; do command -v "$cmd" >/dev/null 2>&1 || fail "Missing required command: $cmd"; done
 
-# This current-route script is a separate artifact. The versioned preview.1
-# bootstrap is immutable. The operator changes these pins only after an
-# actual release is approved and its exact public archive is verified.
-version=v0.1.0-preview.1
-archive_sha=76538f53e72d2ae8605c1aaf14ff34b7e9daed02bca2e90c88e636479397adc9
-agent_sha=aa7c1f9b8a454b6f2ce2855116dc0deb18bad4abd9e8eaa450aa33a9adb2d74a
-# preview.1 predates the native locked expected-hash guard. No changed
-# installed binary can be upgraded until a verified CAS-capable release exists.
-cas=0
-# Other approved release tags and exact installed agent SHA-256s. One pair
-# per line; retain historical pins when approving a new target. No discovery
-# through GitHub latest, environment variables, CLI or local version claims.
-history=''
+# Release-operator pins. These static assignments are replaced
+# together only by a release operator after verifying the actual published
+# archive, inner executable, v2 installed-policy behavior and native CAS.
+# No environment/CLI/latest lookup can supply these trust decisions.
+version=v0.1.0
+archive_sha=6e797ab122ad2ff617f61342bad4379e6e1d849d6034deddfd1d5ef30bc58b0c
+agent_sha=4e079da791f67e8a22c5bceb3625c694221cdb052fdf061835fe09dd32ea33ba
+cas=1
+native_scope=2
+history='v0.1.0-preview.1 aa7c1f9b8a454b6f2ce2855116dc0deb18bad4abd9e8eaa450aa33a9adb2d74a'
 # Exact semver subset this project publishes: vMAJOR.MINOR.PATCH[-preview.N].
 # Decimal strings are compared without integer-size or floating-point overflow.
 release_cmp() {
@@ -45,9 +42,28 @@ release_cmp() {
       else print dec(x[5],y[5])
     }'
 }
-[ "$(release_cmp "$version" "$version")" = 0 ] || fail 'Invalid approved release tag.'
+# Nothing is downloaded or modified unless all release pins are approved.
+[ "$native_scope" = 2 ] && [ "$cas" = 1 ] || fail 'Future multi-root release is not approved; use the currently published installer.'
+[ "$(release_cmp "$version" v0.1.0-preview.1)" = 1 ] || fail 'A newer explicitly approved native-v2 release is required.'
+case "$archive_sha" in *[!0-9a-f]*) fail 'Future release package checksum is not approved.';; esac
+case "$agent_sha" in *[!0-9a-f]*) fail 'Future agent checksum is not approved.';; esac
+[ "${#archive_sha}" = 64 ] && [ "${#agent_sha}" = 64 ] || fail 'Future package checksum pins are missing.'
+[ "$archive_sha" != 76538f53e72d2ae8605c1aaf14ff34b7e9daed02bca2e90c88e636479397adc9 ] &&
+[ "$agent_sha" != aa7c1f9b8a454b6f2ce2855116dc0deb18bad4abd9e8eaa450aa33a9adb2d74a ] || fail 'Preview.1 cannot enable the future multi-root installer.'
+# Keep the canonical path's exact bytes through command substitution. The
+# sentinel prevents loss of trailing newlines before rejecting all control
+# characters, including in a symlink's resolved destination.
+canonical_directory() {
+    raw=$(CDPATH= cd -- "$1" && pwd -P && printf '.') || return 1
+    raw=${raw%.}
+    nl='
+'
+    case "$raw" in *"$nl") raw=${raw%"$nl"};; *) return 1;; esac
+    if printf '%s' "$raw" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
+    printf '%s\n' "$raw"
+}
 case "${HOME-}" in /*) ;; *) fail 'HOME must be an absolute directory.';; esac
-home=$(CDPATH= cd -- "$HOME" && pwd -P) || fail 'Invalid HOME directory.'
+home=$(canonical_directory "$HOME") || fail 'Invalid HOME directory.'
 [ "$home" != / ] || fail 'Invalid HOME directory.'
 prefix="$home/.local/share/ai-commander"
 root="$home/aic-allowed"
@@ -83,13 +99,14 @@ if [ ! -e "$prefix" ] && [ ! -L "$prefix" ]; then
         *) fail 'Use the published HTTPS relay or an explicitly selected literal IPv4 loopback test relay.';;
     esac
     if [ "$install_only" = 0 ] && [ "$custom_root" = 0 ]; then
-        printf '\nChoose an existing absolute directory the device may access.\nThe current native policy supports one directory; it cannot include the private installation/state or the filesystem root.\nAuthorized directory: ' >/dev/tty || fail 'A local terminal is required.'
+        printf '\nChoose a primary existing absolute directory the device may access.\nEach selected directory must be separate from private installation/state and other selected directories; the filesystem root is not allowed.\nPrimary authorized directory: ' >/dev/tty || fail 'A local terminal is required.'
         IFS= read -r root </dev/tty || fail 'No authorized directory selected.'
         custom_root=1
     fi
     case "$root" in /*) ;; *) fail 'The authorized root must be absolute.';; esac
+    if printf '%s' "$root" | LC_ALL=C grep -q '[[:cntrl:]]'; then fail 'Control characters in authorized root.'; fi
     if [ "$custom_root" = 1 ]; then
-        root=$(CDPATH= cd -- "$root" && pwd -P) || fail 'Custom root must exist.'
+        root=$(canonical_directory "$root") || fail 'Custom root must exist with a valid canonical path.'
     elif [ -e "$root" ] || [ -L "$root" ]; then
         [ -d "$root" ] && [ ! -L "$root" ] || fail 'Unsafe default authorized root.'
         [ "$(CDPATH= cd -- "$root" && pwd -P)" = "$root" ] || fail 'Unsafe default root path.'
@@ -180,9 +197,218 @@ installed_hash() {
       fail 'Installation exists but has unsafe ownership, link count or size.'
     sha256sum -- "$prefix/agent" | awk '{print $1}'
 }
+# A same approved v2 artifact can be identified without taking the live
+# device state lock. Accept only the exact protected, bounded native launch
+# receipt shape; this does NOT validate current live capability authority.
+# Unknown or noncanonical same-release receipts fail closed; no native
+# service is called on that uncertain receipt.
+verified_same_receipt() {
+    receipt="$prefix/launch.json"
+    [ -d "$prefix" ] && [ ! -L "$prefix" ] &&
+    [ -d "$prefix/state" ] && [ ! -L "$prefix/state" ] &&
+    [ -f "$prefix/agent" ] && [ ! -L "$prefix/agent" ] &&
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+    uid=$(id -u) || return 1
+    [ "$(stat -c '%u:%a' -- "$prefix")" = "$uid:700" ] &&
+    [ "$(stat -c '%u:%a' -- "$prefix/state")" = "$uid:700" ] &&
+    [ "$(stat -c '%u:%a:%h' -- "$prefix/agent")" = "$uid:700:1" ] &&
+    [ "$(stat -c '%u:%a:%h' -- "$receipt")" = "$uid:600:1" ] || return 1
+    [ ! -e "$prefix/.upgrade.json" ] && [ ! -L "$prefix/.upgrade.json" ] || return 1
+    size=$(stat -c '%s' -- "$receipt") || return 1
+    [ "$size" -gt 0 ] && [ "$size" -le 2097152 ] || return 1
+    metadata=$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' -- "$receipt") || return 1
+    binary_identity=$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' -- "$prefix/agent") || return 1
+    # No credential, history, preferences or state lock is opened. A bounded
+    # private copy prevents parsing a file that grows beyond native limits.
+    head -c 2097153 -- "$receipt" >"$tmp/launch.receipt" || return 1
+    bytes=$(wc -c <"$tmp/launch.receipt" | awk '{print $1}') || return 1
+    [ "$bytes" = "$size" ] || return 1
+    command -v iconv >/dev/null 2>&1 || return 1
+    iconv -f UTF-8 -t UTF-8 "$tmp/launch.receipt" >/dev/null 2>&1 || return 1
+    clean=$(tr -d '\000' <"$tmp/launch.receipt" | wc -c | awk '{print $1}') || return 1
+    [ "$clean" = "$size" ] || return 1
+    receipt_version=$(LC_ALL=C AIC_RECEIPT_PREFIX="$prefix" AIC_RECEIPT_HASH="$digest" awk '
+        function bad() { failed=1; exit 1 }
+        # Parse a JSON string lexically and decode its canonical escapes.
+        # Non-command values may not contain encoded or literal controls.
+        function jstring(s,kind,    i,n,c,e,h,k,v) {
+            decoded=""
+            n=length(s)
+            if(n<2 || substr(s,1,1)!="\"" || substr(s,n,1)!="\"") return 0
+            for(i=2;i<n;i++) {
+                c=substr(s,i,1)
+                if(c=="\"" || c ~ /[[:cntrl:]]/) return 0
+                if(c=="\\") {
+                    if(++i>=n) return 0
+                    e=substr(s,i,1)
+                    if(e=="\"" || e=="\\") c=e
+                    else {
+                        if(kind!="command") return 0
+                        if(e=="b") c=sprintf("%c",8)
+                        else if(e=="f") c=sprintf("%c",12)
+                        else if(e=="n") c="\n"
+                        else if(e=="r") c="\r"
+                        else if(e=="t") c="\t"
+                        else if(e=="u") {
+                            if(i+4>=n) return 0
+                            h=substr(s,i+1,4)
+                            if(h !~ /^00[01][0-9a-f]$/) return 0
+                            v=0
+                            for(k=1;k<=4;k++) v=16*v+index("0123456789abcdef",substr(h,k,1))-1
+                            if(v==0 || v>31) return 0
+                            c=sprintf("%c",v); i+=4
+                        } else return 0
+                    }
+                }
+                decoded=decoded c
+            }
+            # LC_ALL=C gives byte-stable matching but classifies only ASCII
+            # controls. Native path/name validation also rejects Unicode C1
+            # U+0080..U+009F; in valid UTF-8 these are C2 80..9F.
+            if(kind!="command" && decoded ~ /\302[\200-\237]/) return 0
+            return length(decoded)>0
+        }
+        function val(indent,key,comma,    p,s) {
+            p=indent "\"" key "\": "
+            if(index($0,p)!=1) bad()
+            s=substr($0,length(p)+1)
+            if(comma) {
+                if(substr(s,length(s),1)!=",") bad()
+                s=substr(s,1,length(s)-1)
+            }
+            return s
+        }
+        function overlap(a,b) {
+            return a==b || index(a,b"/")==1 || index(b,a"/")==1
+        }
+        function record_root(path,    i) {
+            if(substr(path,1,1)!="/" || path=="/" || substr(path,length(path),1)=="/" ||
+               path ~ /\/\/|\/\.\.?($|\/)/ || overlap(path,ENVIRON["AIC_RECEIPT_PREFIX"])) bad()
+            for(i=1;i<=root_count;i++) if(overlap(path,roots[i])) bad()
+            roots[++root_count]=path
+            if(root_count>32) bad()
+        }
+        function command_line(kind,    s,last) {
+            if(substr($0,1,4)!="    ") bad()
+            s=substr($0,5)
+            last=substr(s,length(s),1)!=","
+            if(!last) s=substr(s,1,length(s)-1)
+            if(!jstring(s,"command") || length(decoded)>8192 || ++command_count>128) bad()
+            if(kind=="direct") direct[decoded]=1
+            else {
+                if((decoded in direct) || (decoded in reviewed)) bad()
+                reviewed[decoded]=1
+            }
+            return last
+        }
+        BEGIN { phase="opening" }
+        {
+            if(phase=="opening") {
+                if($0!="{") bad()
+                phase="version"
+            } else if(phase=="version") {
+                if($0=="  \"version\": 1,") version=1
+                else if($0=="  \"version\": 2,") version=2
+                else bad()
+                phase="relay"
+            } else if(phase=="relay") {
+                if(!jstring(val("  ","relay",1),"relay")) bad()
+                relay=decoded
+                if(relay !~ /^https:\/\/[a-z0-9.-]+(:[0-9]+)?\/$/ &&
+                   relay !~ /^http:\/\/127\.0\.0\.1(:[0-9]+)?\/$/) bad()
+                phase="root"
+            } else if(phase=="root") {
+                if(!jstring(val("  ","root",1),"path")) bad()
+                record_root(decoded)
+                phase="name"
+            } else if(phase=="name") {
+                if(!jstring(val("  ","name",1),"name") || length(decoded)>128 || decoded ~ /^[[:space:]]+$/) bad()
+                phase="hash"
+            } else if(phase=="hash") {
+                if($0!="  \"sha256\": \"" ENVIRON["AIC_RECEIPT_HASH"] "\",") bad()
+                phase="write"
+            } else if(phase=="write") {
+                if($0!="  \"allow_write\": true," && $0!="  \"allow_write\": false,") bad()
+                phase="https"
+            } else if(phase=="https") {
+                if($0!="  \"allow_remote_https\": true," && $0!="  \"allow_remote_https\": false,") bad()
+                if($0=="  \"allow_remote_https\": false," && relay !~ /^https?:\/\/127\.0\.0\.1(:[0-9]+)?\/$/) bad()
+                phase="commands"
+            } else if(phase=="commands") {
+                if($0=="  \"commands\": [],") phase="review_or_roots"
+                else if($0=="  \"commands\": []" && version==1) phase="closing"
+                else if($0=="  \"commands\": [") phase="command_item"
+                else bad()
+            } else if(phase=="command_item") {
+                if(command_line("direct")) phase="command_end"
+            } else if(phase=="command_end") {
+                if($0=="  ],") phase="review_or_roots"
+                else if($0=="  ]" && version==1) phase="closing"
+                else bad()
+            } else if(phase=="review_or_roots") {
+                if($0=="  \"review_commands\": [") phase="review_item"
+                else if($0=="  \"additional_roots\": [" && version==2) phase="root_open"
+                else bad()
+            } else if(phase=="review_item") {
+                if(command_line("review")) phase="review_end"
+            } else if(phase=="review_end") {
+                if($0=="  ]," && version==2) phase="extra"
+                else if($0=="  ]" && version==1) phase="closing"
+                else bad()
+            } else if(phase=="extra") {
+                if($0!="  \"additional_roots\": [") bad()
+                phase="root_open"
+            } else if(phase=="root_open") {
+                if($0!="    {") bad()
+                phase="extra_path"
+            } else if(phase=="extra_path") {
+                if(!jstring(val("      ","path",1),"path")) bad()
+                record_root(decoded)
+                phase="extra_write"
+            } else if(phase=="extra_write") {
+                if($0!="      \"writable\": true" && $0!="      \"writable\": false") bad()
+                phase="root_close"
+            } else if(phase=="root_close") {
+                if($0=="    },") phase="root_open"
+                else if($0=="    }") phase="roots_end"
+                else bad()
+            } else if(phase=="roots_end") {
+                if($0!="  ]") bad()
+                phase="closing"
+            } else if(phase=="closing") {
+                if($0!="}") bad()
+                phase="done"
+            } else bad()
+        }
+        END {
+            if(failed || phase!="done" || (version==1 && root_count!=1) || (version==2 && (root_count<2 || root_count>32))) exit 1
+            print version
+        }
+    ' "$tmp/launch.receipt") || return 1
+    # Detect changes observed during validation without mutating local files.
+    # Live capability/state authority still belongs to the native locked path.
+    [ ! -L "$receipt" ] &&
+    [ "$(stat -c '%u:%a' -- "$prefix")" = "$uid:700" ] &&
+    [ "$(stat -c '%u:%a' -- "$prefix/state")" = "$uid:700" ] &&
+    [ "$(stat -c '%u:%a:%h' -- "$prefix/agent")" = "$uid:700:1" ] &&
+    [ "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' -- "$receipt")" = "$metadata" ] &&
+    cmp -s "$receipt" "$tmp/launch.receipt" &&
+    [ "$(installed_hash)" = "$digest" ] &&
+    [ ! -L "$receipt" ] && [ ! -L "$prefix/agent" ] &&
+    [ "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' -- "$receipt")" = "$metadata" ] &&
+    [ "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' -- "$prefix/agent")" = "$binary_identity" ] &&
+    [ ! -e "$prefix/.upgrade.json" ] && [ ! -L "$prefix/.upgrade.json" ] || return 1
+    printf '%s\n' "$receipt_version"
+}
 target="$tmp/target"
 digest=$(fetch_release "$version" "$archive_sha" "$target") || fail 'Approved package could not be verified.'
 [ "$digest" = "$agent_sha" ] || fail 'Approved executable pin does not match the verified package manifest.'
+# The exact trusted package must also expose the reviewed native v2 and CAS
+# interfaces. Help text is a sanity check, not the publisher/trust decision.
+capabilities=$("$target/agent" --help) || fail 'Approved executable could not report its supported options.'
+case "$capabilities" in *--allow-root-read*) ;; *) fail 'Approved executable lacks native additional read roots.';; esac
+case "$capabilities" in *--allow-root-write*) ;; *) fail 'Approved executable lacks native additional write roots.';; esac
+case "$capabilities" in *--from-sha256*) ;; *) fail 'Approved executable lacks guarded stopped upgrade.';; esac
 if [ -e "$prefix" ] || [ -L "$prefix" ]; then
     [ "$custom_root" = 0 ] && [ "$custom_name" = 0 ] && [ "$custom_relay" = 0 ] || fail 'An existing install retains its own root, name and relay; rerun without those flags.'
     old_digest=$(installed_hash) || fail 'Cannot confirm installed version.'
@@ -212,6 +438,14 @@ EOF
     if [ -e "$prefix/.upgrade.json" ] || [ -L "$prefix/.upgrade.json" ]; then
         recovery=1
     else
+        if [ "$relation" = 0 ]; then
+            receipt_kind=$(verified_same_receipt) || fail 'Approved executable matches, but private launch receipt could not be independently verified. No changes made; live authorization not revalidated.'
+            if [ "$receipt_kind" = 2 ]; then
+                printf '%s\n' "Approved executable already matches: $version. No changes made. Live authorization not revalidated."
+                exit 0
+            fi
+            [ "$receipt_kind" = 1 ] || fail 'Unknown same-release receipt version; no changes.'
+        fi
         "$target/agent" service --prefix "$prefix" >/dev/null || fail 'Installation exists but its private launch configuration could not be verified; no upgrade.'
         if [ "$relation" = 0 ]; then
             printf '%s\n' "Already up to date: $version. Local state unchanged."
@@ -240,10 +474,48 @@ set -- install --prefix "$prefix" --sha256 "$digest" --relay "$relay" --root "$r
 [ "$remote_https" = 0 ] || set -- "$@" --allow-remote-https
 access=read-only
 commands=0
+secondary_count=0
+# The temporary ledger stores canonical paths one per line. Control characters
+# are rejected, so no delimiter is ambiguous; every CLI argument is appended
+# separately and quoted without eval or shell re-parsing.
+selected_roots="$tmp/selected-roots"
+secondary_summary="$tmp/secondary-roots-summary"
+printf '%s\n' "$root" >"$selected_roots"
+: >"$secondary_summary"
+paths_overlap() {
+    case "$1/" in "$2/"*) return 0;; esac
+    case "$2/" in "$1/"*) return 0;; esac
+    return 1
+}
 if [ "$install_only" = 0 ]; then
     printf '\nRead-only or read-write access inside your selected directory? Type read-only or read-write: ' >/dev/tty
     IFS= read -r access </dev/tty || fail 'No access mode selected.'
     case "$access" in read-only) ;; read-write) set -- "$@" --allow-write;; *) fail 'Invalid access mode.';; esac
+    printf '\nOptional additional directories, each with its own read/write permission.\nThey must be existing, separate (not nested or duplicated), non-filesystem-root paths.\nPress Enter on an empty path to finish.\n' >/dev/tty
+    while [ "$secondary_count" -lt 31 ]; do
+        printf 'Additional authorized directory (empty to finish): ' >/dev/tty
+        IFS= read -r secondary </dev/tty || fail 'No additional-root confirmation received; nothing installed.'
+        [ -n "$secondary" ] || break
+        case "$secondary" in /*) ;; *) fail 'Additional root must be an absolute directory.';; esac
+        if printf '%s' "$secondary" | LC_ALL=C grep -q '[[:cntrl:]]'; then fail 'Control characters in additional root.'; fi
+        secondary=$(canonical_directory "$secondary") || fail 'Additional root must exist with a valid canonical path.'
+        [ "$secondary" != / ] && [ -d "$secondary" ] || fail 'Additional root must be an existing non-filesystem-root directory.'
+        if paths_overlap "$secondary" "$prefix"; then fail 'Additional root overlaps private installation/state.'; fi
+        while IFS= read -r already; do
+            if paths_overlap "$secondary" "$already"; then fail 'Additional root overlaps another authorized directory.'; fi
+        done <"$selected_roots"
+        printf 'Canonical additional directory: %s\nType read-only or read-write: ' "$secondary" >/dev/tty
+        IFS= read -r secondary_access </dev/tty || fail 'No additional-root access mode selected.'
+        case "$secondary_access" in
+            read-only) set -- "$@" --allow-root-read "$secondary";;
+            read-write) set -- "$@" --allow-root-write "$secondary";;
+            *) fail 'Invalid additional-root access mode.';;
+        esac
+        printf '%s\n' "$secondary" >>"$selected_roots"
+        printf '  %s: %s\n' "$secondary_access" "$secondary" >>"$secondary_summary"
+        secondary_count=$((secondary_count+1))
+    done
+    [ "$secondary_count" -lt 31 ] || printf '%s\n' 'Additional directory limit reached (31; 32 including primary).' >/dev/tty
     printf '\nOptional exact shell commands. Commands run with your ordinary OS account, not root and are not constrained to the selected file directory.\nEnter only commands you reviewed and intend to authorize. No wildcard permission. Press Enter on an empty line to finish.\n' >/dev/tty
     while :; do
         printf 'Exact allowed command (empty to finish): ' >/dev/tty
@@ -255,12 +527,24 @@ if [ "$install_only" = 0 ]; then
         commands=$((commands+1))
     done
 fi
-printf '\nAI Commander %s\nRelay: %s\nDevice: %s\nInstall: %s\nAuthorized directory (%s): %s\nExact locally allowed shell commands: %s\n' "$version" "$relay" "$name" "$prefix" "$access" "$root" "$commands" >/dev/tty
+printf '\nAI Commander %s\nRelay: %s\nDevice: %s\nInstall: %s\nPrimary authorized directory (%s): %s\nAdditional authorized directories: %s\n' "$version" "$relay" "$name" "$prefix" "$access" "$root" "$secondary_count" >/dev/tty
+cat "$secondary_summary" >/dev/tty
+printf 'Exact locally allowed shell commands: %s\n' "$commands" >/dev/tty
 # Print only entries the local operator just entered, never credentials.
 show_next=0
+skip_next=0
 for arg in "$@"; do
-    if [ "$show_next" = 1 ]; then printf '  %s\n' "$arg" >/dev/tty; show_next=0
-    elif [ "$arg" = --allow-command ]; then show_next=1; fi
+    if [ "$show_next" = 1 ]; then
+        printf '  %s\n' "$arg" >/dev/tty
+        show_next=0
+    elif [ "$skip_next" = 1 ]; then
+        skip_next=0
+    else
+        case "$arg" in
+            --allow-command) show_next=1;;
+            --prefix|--sha256|--relay|--root|--name|--allow-root-read|--allow-root-write) skip_next=1;;
+        esac
+    fi
 done
 if [ "$install_only" = 0 ]; then
     for command_name in systemctl sudo journalctl grep sed wc date sleep; do

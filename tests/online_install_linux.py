@@ -22,7 +22,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scripts/install-remote-linux.sh"
-CURRENT = ROOT / "scripts/install-remote-linux-current.sh"
+CURRENT = ROOT / "scripts/install-remote-linux-preview1-current.sh"
 JS = (ROOT / "web/dashboard.js").read_text(encoding="utf-8")
 SHORT_COMMAND = json.loads(re.search(r'const installCommands=Object\.freeze\(\{linux:("(?:\\.|[^"\\])*"),windows:', JS).group(1))
 SERVER_URL = "https://github.com/hctty27/ai-commander/releases/download/v0.1.0-preview.1/ai-commander-v0.1.0-preview.1-linux-x86_64-server.tar.gz"

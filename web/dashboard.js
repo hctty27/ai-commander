@@ -28,7 +28,7 @@ const zh={
   "Copy command": "复制命令",
   "The command downloads and directly executes the installer over HTTPS. The installer verifies the package checksum before installation; the command does not separately verify the downloaded script.": "命令通过 HTTPS 下载并直接执行安装脚本。脚本会在安装前验证发布包的校验值；命令本身不独立验证下载的脚本。",
   "Copy the command from the field": "复制失败，请手动复制命令",
-  "Default: read-only access to the dedicated aic-allowed directory. Closing the terminal takes the device offline. Automatic startup requires separate setup.": "默认仅可读取专用 aic-allowed 目录。关闭终端后设备离线，开机自启需另外设置。",
+  "Select the directories and permissions on this device. After pairing, confirm background startup locally.": "在设备上选择授权目录及权限。配对后，在本机确认后台启动。",
   "2. Verify the device": "2. 验证设备",
   "Enter the code displayed on your computer and confirm the device.": "输入电脑上显示的验证码并确认设备。",
   "Verification code": "验证码",
@@ -130,7 +130,7 @@ async function request(path,method='GET',body){
 function button(label,klass,action){let b=el('button',t(label),klass);b.onclick=async()=>{b.disabled=true;try{await action()}catch(e){showError(e)}finally{b.disabled=false}};return b}
 // Checked against the published GitHub release; updated only after a new
 // release is actually published. No external queries or automatic upgrades.
-const publishedReleases=Object.freeze({Preview:'v0.1.0-preview.1',Stable:null});
+const publishedReleases=Object.freeze({Preview:'v0.1.0-preview.1',Stable:'v0.1.0'});
 function parseReleaseTag(raw){
  if(typeof raw!=='string'||raw.length>64)return null;
  const m=/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(raw);

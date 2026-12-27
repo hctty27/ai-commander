@@ -2290,14 +2290,14 @@ mod installer_routes_tests {
             (
                 "/install/linux.sh",
                 include_bytes!("../scripts/install-remote-linux-current.sh").as_slice(),
-                "e800d9335765f7a7b1aa038df000d1b37e4b383e78fa521d61653fee8f1190d3",
+                "d549f467e80b5adc271e751f22e70da3e48a93aea352e06460e624ead8d7f4c8",
                 true,
                 false,
             ),
             (
                 "/install/windows.ps1",
                 WINDOWS_PIPE_SCRIPT.as_bytes(),
-                "dfbd24f25bbd2c6c891d6b22915d022edb20c314a313ba08f055418fd619f1e1",
+                "b98d9d5d4f6756d36ee38d1041c9b791b79a8ea304a5b1d82256237e644c18cd",
                 true,
                 true,
             ),

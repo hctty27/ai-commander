@@ -9,7 +9,7 @@ import socket, socketserver, stat, struct, subprocess, tarfile, tempfile
 import termios, fcntl, threading, time, urllib.request
 
 REPO=pathlib.Path(__file__).resolve().parents[1]
-SOURCE=REPO/"scripts/install-remote-linux-current.sh"
+SOURCE=REPO/"scripts/install-remote-linux-preview1-current.sh"
 TAG="v0.1.0-preview.1"
 OUTER="76538f53e72d2ae8605c1aaf14ff34b7e9daed02bca2e90c88e636479397adc9"
 INNER="aa7c1f9b8a454b6f2ce2855116dc0deb18bad4abd9e8eaa450aa33a9adb2d74a"

@@ -1,5 +1,5 @@
 # Native Windows CI, actual published package, no production pairing.
-param([string]$Installer = 'scripts/install-remote-windows-current.ps1',[string]$CasAgent)
+param([string]$Installer = 'scripts/install-remote-windows-preview1-current.ps1',[string]$CasAgent)
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'Disposable CI runner required.' }
 $installerPath=(Resolve-Path -LiteralPath $Installer).Path

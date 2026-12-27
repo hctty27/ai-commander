@@ -4,6 +4,16 @@ AI Commander uses a native Rust agent; the target does not require Node.js, npm,
 Python or a Rust toolchain. These instructions are for the independent
 AI Commander service, not the vendor's hosted Desktop Commander service.
 
+## Hosted one-command setup
+
+Run the following command in ordinary Windows PowerShell as an existing local standard account, not as administrator:
+
+```powershell
+irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex
+```
+
+The v0.1.0 current installer verifies its exact published archive, executable and boot-helper checksums. Select existing authorized directories, per-directory file permissions and any exact shell commands; review the choices locally. The default normal setup requests explicit consent for persistent startup. After first pairing, it stops its own initial console process before preparing the verified password-based BootTrigger task. Registering requires a separate local administrator/UAC confirmation and the ordinary account's password entered in the local prompt. It does not grant additional rights, use SYSTEM, or transmit the password. Real unattended Windows reboot remains unverified; task registration and demand start are distinct from a machine reboot. An explicit foreground-only installation remains available. Repeating an existing installation never silently widens local grants or installs a new task.
+
 ## Install as the dedicated ordinary account
 
 Obtain the intended verified Windows x64 `agent.exe` and independently

@@ -6,7 +6,7 @@ import hashlib, io, json, os, pathlib, pty, pwd, re, select, signal, subprocess
 import sys, tarfile, tempfile, termios, fcntl, time, urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-SOURCE = REPO / "scripts/install-remote-linux-current.sh"
+SOURCE = REPO / "scripts/install-remote-linux-preview1-current.sh"
 PREVIEW = "v0.1.0-preview.1"
 FUTURE = "v0.1.0-preview.2"  # fixture only: not a published tag
 OUTER = "76538f53e72d2ae8605c1aaf14ff34b7e9daed02bca2e90c88e636479397adc9"

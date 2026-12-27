@@ -88,8 +88,8 @@ with sync_playwright() as p:
                 assert page.locator(".row").count()==2 and page.locator(".badge.online").count()==1
                 visible=page.locator("body").inner_text()
                 assert not any(word in visible.lower() for word in ("beta","preview","测试版","预览版")),visible
-                assert ("默认仅可读取专用 aic-allowed 目录" if lang=="zh-CN" else "Default: read-only access to the dedicated aic-allowed directory.") in visible
-                assert ("关闭终端后设备离线" if lang=="zh-CN" else "Closing the terminal takes the device offline.") in visible
+                assert ("在设备上选择授权目录及权限" if lang=="zh-CN" else "Select the directories and permissions on this device.") in visible
+                assert ("配对后，在本机确认后台启动" if lang=="zh-CN" else "After pairing, confirm background startup locally.") in visible
                 assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
