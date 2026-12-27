@@ -615,6 +615,15 @@ async fn once(
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", credential.device_token))?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
+    // A release build may opt in to a self-reported, read-only dashboard label.
+    // Never infer a published tag from Cargo metadata or local configuration.
+    if let Some(version) = option_env!("AIC_RELEASE_VERSION")
+        .filter(|version| ai_commander::wire::valid_release_version(version))
+    {
+        request
+            .headers_mut()
+            .insert("x-aic-release-version", HeaderValue::from_static(version));
+    }
     let config = WebSocketConfig::default()
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));

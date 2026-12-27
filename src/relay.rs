@@ -98,6 +98,8 @@ struct Device {
 #[derive(Clone)]
 struct Connection {
     generation: Uuid,
+    // Optional authenticated-connection claim, never an authorization input.
+    release_version: Option<String>,
     queue: mpsc::Sender<Dispatch>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -373,7 +375,23 @@ impl Relay {
     }
     fn list(&self) -> Value {
         let i = self.inner.lock().unwrap();
-        json!(i.devices.iter().filter(|(_,d)|!d.revoked).map(|(id,d)|json!({"id":id,"device_name":d.name,"status":if d.conn.is_some(){"online"}else{"offline"}})).collect::<Vec<_>>())
+        json!(
+            i.devices
+                .iter()
+                .filter(|(_, d)| !d.revoked)
+                .map(|(id, d)| {
+                    let mut row = json!({
+                        "id": id,
+                        "device_name": d.name,
+                        "status": if d.conn.is_some() {"online"} else {"offline"}
+                    });
+                    if let Some(version) = d.conn.as_ref().and_then(|c| c.release_version.as_ref()) {
+                        row["release_version"] = json!(version);
+                    }
+                    row
+                })
+                .collect::<Vec<_>>()
+        )
     }
     fn list_mcp(&self) -> Value {
         let i = self.inner.lock().unwrap();
@@ -1229,8 +1247,16 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         }
         *id
     };
+    // Read the optional claim only after validating the device credential;
+    // duplicates and malformed values are simply unknown, never a policy input.
+    let mut versions = h.get_all("x-aic-release-version").iter();
+    let release_version = versions
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| versions.next().is_none() && crate::wire::valid_release_version(value))
+        .map(str::to_owned);
     ws.max_message_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| agent_conn(s, id, socket))
+        .on_upgrade(move |socket| agent_conn(s, id, socket, release_version))
 }
 async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = tokio::time::timeout(
@@ -1242,7 +1268,12 @@ async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static st
     )
     .await;
 }
-async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket) {
+async fn agent_conn(
+    s: Relay,
+    id: Uuid,
+    mut socket: WebSocket,
+    release_version: Option<String>,
+) {
     let generation = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, mut stop_rx) = watch::channel(ConnectionStop::Running);
@@ -1257,6 +1288,7 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket) {
                 Some(d) => {
                     d.conn = Some(Connection {
                         generation,
+                        release_version,
                         queue: tx,
                         stop: stop_tx,
                     });
@@ -2287,6 +2319,143 @@ mod installer_routes_tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+        task.abort();
+    }
+}
+
+#[cfg(test)]
+mod device_release_notice_tests {
+    use super::*;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message as ClientMessage, client::IntoClientRequest},
+    };
+
+    #[tokio::test]
+    async fn authenticated_release_claim_is_connection_local_and_advisory() {
+        let owner = secret();
+        let relay = Relay::new(&owner).unwrap();
+        let token = secret();
+        let other_token = secret();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        {
+            let mut inner = relay.inner.lock().unwrap();
+            for (id, token) in [(id, &token), (other, &other_token)] {
+                inner.devices.insert(
+                    id,
+                    Device {
+                        name: format!("fixture-{id}"),
+                        token_hash: digest(token),
+                        revoked: false,
+                        conn: None,
+                    },
+                );
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = relay.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, serving.router()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/devices");
+        let read = || async {
+            client
+                .get(&url)
+                .bearer_auth(&owner)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let request = |credential: &str, versions: &[&str]| {
+            let mut request = format!("ws://{addr}/agent").into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {credential}").parse().unwrap());
+            for version in versions {
+                request
+                    .headers_mut()
+                    .append("x-aic-release-version", version.parse().unwrap());
+            }
+            request
+        };
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let unauthorized = connect_async(request(&secret(), &["v9.0.0"])).await;
+        assert!(matches!(
+            unauthorized,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if response.status() == StatusCode::UNAUTHORIZED
+        ));
+        let row = |rows: &Value, id: Uuid| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(id))
+                .unwrap()
+                .clone()
+        };
+        for (versions, expected) in [
+            (vec!["v0.1.0-preview.0"], Some("v0.1.0-preview.0")),
+            (vec!["v0.1.0-preview.1"], Some("v0.1.0-preview.1")),
+            (vec!["v0.1.0-preview.10"], Some("v0.1.0-preview.10")),
+            (vec!["v0.1.0"], Some("v0.1.0")),
+            (vec!["v0.1.0-preview.01"], None),
+            (vec!["0.1.0"], None),
+            (vec!["v0.1.0", "v9.0.0"], None),
+            (vec![], None),
+        ] {
+            let (mut socket, _) = connect_async(request(&token, &versions)).await.unwrap();
+            assert!(matches!(
+                socket.next().await.unwrap().unwrap(),
+                ClientMessage::Text(text)
+                if serde_json::from_str::<Value>(&text).unwrap()["device_id"] == json!(id)
+            ));
+            let rows = read().await;
+            let current = row(&rows, id);
+            assert_eq!(current["status"], "online");
+            assert_eq!(
+                current.get("release_version").and_then(Value::as_str),
+                expected
+            );
+            assert!(row(&rows, other).get("release_version").is_none());
+            assert!(
+                relay
+                    .list_mcp()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["app_version"].is_null())
+            );
+            socket.close(None).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let current = row(&read().await, id);
+                if current["status"] == "offline" {
+                    assert!(current.get("release_version").is_none());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "connection not cleaned up");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         task.abort();
     }
 }
