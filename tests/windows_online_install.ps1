@@ -3,7 +3,7 @@ param([string]$Installer = 'scripts/install-remote-windows.ps1')
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'Disposable CI runner required.' }
 $installerPath=(Resolve-Path -LiteralPath $Installer).Path
-$dashboardPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'web\dashboard.js'
+$dashboardPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'frontend\src\dashboard-core.js'
 $dashboard=[IO.File]::ReadAllText($dashboardPath)
 $commandMatch=[regex]::Match($dashboard,'const installCommands=Object\.freeze\(\{linux:"(?:\\.|[^"\\])*",windows:("(?:\\.|[^"\\])*")\}\);')
 if(-not $commandMatch.Success){throw 'Could not extract exact dashboard copy command'}
