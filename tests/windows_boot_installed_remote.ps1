@@ -499,6 +499,10 @@ exit 0
                 $ownerBody = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
+$expectedSid='__SID__'
+$owner=[Security.Principal.WindowsIdentity]::GetCurrent()
+$principal=[Security.Principal.WindowsPrincipal]::new($owner)
+if($owner.User.Value -ne $expectedSid -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'cleanup requires exact fresh ordinary owner token'}
 $name='AIC-Published-XML-'+([IO.Path]::GetFileName($base).Split('-')[-1])
 $svc=New-Object -ComObject 'Schedule.Service';$svc.Connect();$folder=$svc.GetFolder('\')
 $task=$null
@@ -515,8 +519,10 @@ foreach ($owned in @((Join-Path $base 'Installed & space\state'),(Join-Path $bas
 }
 exit 0
 '@
-                [IO.File]::WriteAllText($ownerScript,$ownerBody.Replace('__FIXTURE__',$fixture),[Text.UTF8Encoding]::new($true))
-                $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
+                [IO.File]::WriteAllText($ownerScript,$ownerBody.Replace('__FIXTURE__',$fixture).Replace('__SID__',$sid),[Text.UTF8Encoding]::new($true))
+                # Filesystem and exact task cleanup need the owner token, not a second
+                # loaded profile after task completion.
+                $ownerCleanup = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $ownerScript)) -PassThru
                 $null=$ownerCleanup.Handle
                 if (-not $ownerCleanup.WaitForExit(30000)) {
                     Stop-Process -Id $ownerCleanup.Id -Force -ErrorAction SilentlyContinue
@@ -543,26 +549,76 @@ exit 0
             [SyntheticLogonRights]::ChangeBatchRight($userName,$sid,$false)
             Assert (@([SyntheticLogonRights]::Rights($userName,$sid)) -notcontains 'SeBatchLogonRight') 'only synthetic batch right removed'
         }
-        # Release only our completed standard process handle and wait for
-        # Windows Profile Service to unload this exact synthetic SID normally.
+        # Release only owned task COM references and completed process handles;
+        # no ambient service or user session is stopped.
         if($standard -and $standard.HasExited){$standard.Dispose();$standard=$null}
+        foreach($obj in @($bootTask,$bootFolder,$bootSvc)){
+            if($obj -and [Runtime.InteropServices.Marshal]::IsComObject($obj)){
+                try{[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj)}catch{}
+            }
+        }
+        $bootTask=$null;$bootFolder=$null;$bootSvc=$null
+        [GC]::Collect();[GC]::WaitForPendingFinalizers();[GC]::Collect()
         $actualAccount=Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid))
-        Assert ($actualAccount.Name -eq $userName -and $actualAccount.SID.Value -eq $sid) 'profile cleanup bound to original synthetic account'
+        Assert ($userName -cmatch '^aic[0-9a-f]{12}$' -and $sid -cmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$' -and $actualAccount.Name -eq $userName -and $actualAccount.SID.Value -eq $sid) 'profile cleanup bound to original synthetic account'
+        $profilesKey='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+        $profileRoot=[Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $profilesKey -Name ProfilesDirectory).ProfilesDirectory)
+        $expectedProfile=[IO.Path]::GetFullPath((Join-Path $profileRoot $userName))
         $deadline=[DateTime]::UtcNow.AddSeconds(90)
+        $normalDeadline=[DateTime]::UtcNow.AddSeconds(15)
         $previousStatus=''
+        $hivePath='Registry::HKEY_USERS\'+$sid
+        $classesPath=$hivePath+'_Classes'
+        $reg=[IO.Path]::Combine([Environment]::GetFolderPath('System'),'reg.exe')
         while([DateTime]::UtcNow -lt $deadline){
             $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
-            if(!$profile){break}
-            if($profile.SID -ne $sid -or $profile.Special){throw 'Refusing nonfixture or special profile'}
-            $hivePresent=Test-Path -LiteralPath ("Registry::HKEY_USERS\"+$sid)
-            $status="loaded=$($profile.Loaded) refCount=$($profile.RefCount) hivePresent=$hivePresent"
+            if(!$profile -and -not(Test-Path -LiteralPath $hivePath) -and -not(Test-Path -LiteralPath $classesPath)){break}
+            if($profile){
+                if($profile.SID -ne $sid -or $profile.Special -or [IO.Path]::GetFullPath($profile.LocalPath) -ine $expectedProfile){throw 'Refusing nonfixture, noncanonical or special profile'}
+                if((Test-Path -LiteralPath $expectedProfile) -and ((Get-Item -LiteralPath $expectedProfile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing reparse fixture profile'}
+            }
+            $hivePresent=Test-Path -LiteralPath $hivePath
+            $classesPresent=Test-Path -LiteralPath $classesPath
+            $status="loaded=$($profile.Loaded) refCount=$($profile.RefCount) hivePresent=$hivePresent classesPresent=$classesPresent"
             if($status -ne $previousStatus){Write-Output "Owned profile cleanup: $status";$previousStatus=$status}
-            if($profile.Loaded -or $hivePresent){Start-Sleep -Seconds 1;continue}
-            try{$profile|Remove-CimInstance -ErrorAction Stop}
-            catch{
-                $sharing=(($_.Exception.HResult -band 0xffffffffL) -eq 0x80070020L -or $_.Exception.Message -match '0x80070020|being used by another process')
-                if(!$sharing){throw}
-                Write-Output 'Owned profile still sharing-locked; waiting for normal unload'
+            if(($hivePresent -or $classesPresent -or $profile.Loaded) -and [DateTime]::UtcNow -lt $normalDeadline){Start-Sleep -Seconds 1;continue}
+            if($hivePresent -or $classesPresent){
+                # A fresh disposable SID is the only possible target. Do not
+                # unload while any process owned by that exact SID survives.
+                # We neither inspect command lines nor terminate processes.
+                $ownedPids=@()
+                foreach($process in Get-CimInstance Win32_Process){
+                    try{
+                        $ownerResult=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop
+                        if($ownerResult.ReturnValue -eq 0 -and $ownerResult.Sid -ceq $sid){$ownedPids+= $process.ProcessId}
+                    }catch{}
+                }
+                if($ownedPids.Count){
+                    Write-Output "Owned profile still has $($ownedPids.Count) synthetic process(es); waiting without termination."
+                    Start-Sleep -Seconds 1;continue
+                }
+                # Ordinary reg unload (never force). Only verified synthetic
+                # SID and optional Classes hive; Windows refuses open handles.
+                foreach($suffix in @('_Classes','')){
+                    if(Test-Path -LiteralPath ($hivePath+$suffix)){
+                        $oldError=$ErrorActionPreference;$ErrorActionPreference='Continue'
+                        try{$ignored=& $reg unload ('HKU\'+$sid+$suffix) 2>&1;$unloadCode=$LASTEXITCODE}
+                        finally{$ErrorActionPreference=$oldError}
+                        Write-Output "Owned exact synthetic hive unload suffix='$suffix' exit=$unloadCode"
+                    }
+                }
+                if((Test-Path -LiteralPath $hivePath) -or (Test-Path -LiteralPath $classesPath)){Start-Sleep -Seconds 1;continue}
+            }
+            if($profile){
+                # Once exact hives are absent, ask Windows Profile Service
+                # to remove the exact synthetic profile, never delete registry
+                # keys or arbitrary user directories manually.
+                try{$profile|Remove-CimInstance -ErrorAction Stop}
+                catch{
+                    $sharing=(($_.Exception.HResult -band 0xffffffffL) -eq 0x80070020L -or $_.Exception.Message -match '0x80070020|being used by another process')
+                    if(!$sharing){throw}
+                    Write-Output 'Owned profile still sharing-locked; waiting for service deletion'
+                }
             }
             Start-Sleep -Seconds 1
         }
@@ -570,9 +626,9 @@ exit 0
         if (Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue) {
             $cleanupFailures.Add('synthetic account retained')
         } else { Write-Output 'PASS disposable synthetic account removed' }
-        if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") {
-            $cleanupFailures.Add('synthetic profile retained')
-        } else { Write-Output 'PASS disposable synthetic profile removed' }
+        if ((Get-CimInstance Win32_UserProfile -Filter "SID='$sid'") -or (Test-Path -LiteralPath $hivePath) -or (Test-Path -LiteralPath $classesPath) -or (Test-Path -LiteralPath (Join-Path $profilesKey $sid)) -or (Test-Path -LiteralPath $expectedProfile)) {
+            $cleanupFailures.Add('synthetic profile, exact hive or profile path retained')
+        } else { Write-Output 'PASS disposable synthetic profile, exact hives and profile path removed' }
     } elseif (Test-Path -LiteralPath $fixture) {
         Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
     }
