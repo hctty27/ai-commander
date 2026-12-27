@@ -1,0 +1,20 @@
+name: AI Commander short bootstrap Windows retry
+on:
+  push:
+    branches:
+      - 'experiment/short-bootstrap-win-retry-*'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: short-bootstrap-win-retry-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native ordinary account exact wrapper, real package, failures and cleanup
+        shell: powershell
+        run: .\tests\windows_online_install.ps1
