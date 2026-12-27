@@ -163,7 +163,7 @@ pub const ALL_LOCAL: &[&str] = &[
 // lexically, never resolve an outside path or grant any additional capability.
 // Keep the existing verbatim and relative paths, plus all downstream checks.
 #[cfg(windows)]
-fn ordinary_dos_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+pub(crate) fn ordinary_dos_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
     use std::path::Prefix;
 
     let raw = path.to_str()?;

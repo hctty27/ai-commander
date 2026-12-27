@@ -9,6 +9,8 @@ pub mod db;
 #[cfg(feature = "device-runtime")]
 mod device_config;
 #[cfg(feature = "device-runtime")]
+pub mod local_policy;
+#[cfg(feature = "device-runtime")]
 pub mod documents;
 #[cfg(feature = "device-runtime")]
 mod docx_edit;
