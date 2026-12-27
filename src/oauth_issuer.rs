@@ -188,7 +188,15 @@ impl TokenStore {
                 redirect: Some(stored.grant.redirect_uri.to_string()),
             });
         }
-        if self.db.as_ref().unwrap().lock().unwrap().save(&rows).is_err() {
+        if self
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .save(&rows)
+            .is_err()
+        {
             self.healthy = false;
             eprintln!(
                 "OAuth durable grant state write failed; denying all access tokens until operator checks storage"

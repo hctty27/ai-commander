@@ -15,7 +15,10 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -164,7 +167,10 @@ fn new_cookie(name: &str, value: &str, path: &str, seconds: u32, secure: bool) -
 }
 
 impl OidcLogin {
-    pub(crate) async fn from_env(local_issuer: &str, session_db: Option<Arc<Mutex<crate::oauth_db::AuthDb>>>) -> Result<Option<Self>> {
+    pub(crate) async fn from_env(
+        local_issuer: &str,
+        session_db: Option<Arc<Mutex<crate::oauth_db::AuthDb>>>,
+    ) -> Result<Option<Self>> {
         let issuer = match std::env::var("AIC_OIDC_ISSUER") {
             Ok(v) => v,
             Err(std::env::VarError::NotPresent) => {
@@ -251,7 +257,14 @@ impl OidcLogin {
         }
         // Bind durable sessions to the complete configured OIDC identity and local issuer.
         // The client secret is never stored; the only persisted value is a binding digest.
-        let session_binding = digest(&serde_json::to_string(&[local_issuer, &issuer, &client_id, &owner_subject, &client_secret, if mock { "mock" } else { "google" }])?);
+        let session_binding = digest(&serde_json::to_string(&[
+            local_issuer,
+            &issuer,
+            &client_id,
+            &owner_subject,
+            &client_secret,
+            if mock { "mock" } else { "google" },
+        ])?);
         let client = CoreClient::from_provider_metadata(
             meta,
             ClientId::new(client_id.clone()),
@@ -264,7 +277,9 @@ impl OidcLogin {
             client.set_auth_type(openidconnect::AuthType::RequestBody)
         };
         if let Some(db) = &session_db {
-            db.lock().map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?.prune_browser_sessions(&session_binding, chrono::Utc::now().timestamp(), MAX)?;
+            db.lock()
+                .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?
+                .prune_browser_sessions(&session_binding, chrono::Utc::now().timestamp(), MAX)?;
         }
         Ok(Some(Self {
             client,
@@ -388,15 +403,26 @@ impl OidcLogin {
         let session = secret();
         let csrf = secret();
         let max_age = if let Some(db) = &self.session_db {
-            ensure!(!self.session_storage_failed.load(Ordering::Acquire), "browser session storage unavailable");
+            ensure!(
+                !self.session_storage_failed.load(Ordering::Acquire),
+                "browser session storage unavailable"
+            );
             let now = chrono::Utc::now().timestamp();
             let old = cookie(h, self.session_cookie()).map(|old| digest(&old));
             let inserted = self.session_result(
-                db.lock().map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
-                    .and_then(|mut db| db.insert_browser_session(
-                        &digest(&session), &self.session_binding, &csrf, old,
-                        now, now + PERSISTENT_SESSION_SECONDS, MAX,
-                    )),
+                db.lock()
+                    .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                    .and_then(|mut db| {
+                        db.insert_browser_session(
+                            &digest(&session),
+                            &self.session_binding,
+                            &csrf,
+                            old,
+                            now,
+                            now + PERSISTENT_SESSION_SECONDS,
+                            MAX,
+                        )
+                    }),
             )?;
             ensure!(inserted, "too many sessions");
             PERSISTENT_SESSION_SECONDS as u32
@@ -432,7 +458,9 @@ impl OidcLogin {
     fn session_result<T>(&self, result: Result<T>) -> Result<T> {
         if result.is_err() {
             self.session_storage_failed.store(true, Ordering::Release);
-            eprintln!("browser session storage failed; denying browser sessions until operator checks storage");
+            eprintln!(
+                "browser session storage failed; denying browser sessions until operator checks storage"
+            );
         }
         result
     }
@@ -441,10 +469,13 @@ impl OidcLogin {
             if self.session_storage_failed.load(Ordering::Acquire) {
                 return true;
             }
-            return self.session_result(
-                db.lock().map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
-                    .and_then(|db| db.has_browser_session(&digest(token))),
-            ).unwrap_or(true);
+            return self
+                .session_result(
+                    db.lock()
+                        .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                        .and_then(|db| db.has_browser_session(&digest(token))),
+                )
+                .unwrap_or(true);
         }
         self.inner
             .lock()
@@ -458,10 +489,20 @@ impl OidcLogin {
             if self.session_storage_failed.load(Ordering::Acquire) {
                 return None;
             }
-            return self.session_result(
-                db.lock().map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
-                    .and_then(|db| db.browser_session_csrf(&digest(&token), &self.session_binding, chrono::Utc::now().timestamp())),
-            ).ok().flatten();
+            return self
+                .session_result(
+                    db.lock()
+                        .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                        .and_then(|db| {
+                            db.browser_session_csrf(
+                                &digest(&token),
+                                &self.session_binding,
+                                chrono::Utc::now().timestamp(),
+                            )
+                        }),
+                )
+                .ok()
+                .flatten();
         }
         let i = self.inner.lock().unwrap();
         i.sessions
@@ -474,19 +515,33 @@ impl OidcLogin {
             .is_some_and(|expected| bool::from(digest(&expected).ct_eq(&digest(value))))
     }
     pub fn logout(&self, h: &HeaderMap, csrf: &str) -> bool {
-        let Some(token) = cookie(h, self.session_cookie()) else { return false; };
+        let Some(token) = cookie(h, self.session_cookie()) else {
+            return false;
+        };
         if let Some(db) = &self.session_db {
             if self.session_storage_failed.load(Ordering::Acquire) {
                 return false;
             }
-            return self.session_result(
-                db.lock().map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
-                    .and_then(|mut db| db.revoke_browser_session(&digest(&token), &self.session_binding, csrf, chrono::Utc::now().timestamp())),
-            ).unwrap_or(false);
+            return self
+                .session_result(
+                    db.lock()
+                        .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
+                        .and_then(|mut db| {
+                            db.revoke_browser_session(
+                                &digest(&token),
+                                &self.session_binding,
+                                csrf,
+                                chrono::Utc::now().timestamp(),
+                            )
+                        }),
+                )
+                .unwrap_or(false);
         }
         let mut i = self.inner.lock().unwrap();
         let key = digest(&token);
-        if !i.sessions.get(&key).is_some_and(|s| s.deadline > Instant::now() && bool::from(digest(&s.csrf).ct_eq(&digest(csrf)))) {
+        if !i.sessions.get(&key).is_some_and(|s| {
+            s.deadline > Instant::now() && bool::from(digest(&s.csrf).ct_eq(&digest(csrf)))
+        }) {
             return false;
         }
         i.sessions.remove(&key);

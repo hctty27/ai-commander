@@ -194,10 +194,19 @@ impl AuthDb {
     }
     // Browser sessions are deliberately separate from OAuth grants and codes.
     // Only the bearer digest, identity binding, CSRF and fixed expiry persist.
-    pub(crate) fn prune_browser_sessions(&mut self, binding: &[u8;32], now: i64, max: usize) -> Result<()> {
+    pub(crate) fn prune_browser_sessions(
+        &mut self,
+        binding: &[u8; 32],
+        now: i64,
+        max: usize,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM browser_sessions WHERE expires<=?1 OR binding!=?2", params![now, binding.as_slice()])?;
-        let count: usize = tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
+        tx.execute(
+            "DELETE FROM browser_sessions WHERE expires<=?1 OR binding!=?2",
+            params![now, binding.as_slice()],
+        )?;
+        let count: usize =
+            tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
         ensure!(count <= max, "browser session capacity exceeded");
         tx.commit()?;
         Ok(())
@@ -213,12 +222,21 @@ impl AuthDb {
         max: usize,
     ) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM browser_sessions WHERE expires<=?1 OR binding!=?2", params![now, binding.as_slice()])?;
+        tx.execute(
+            "DELETE FROM browser_sessions WHERE expires<=?1 OR binding!=?2",
+            params![now, binding.as_slice()],
+        )?;
         if let Some(old) = old {
-            tx.execute("DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2", params![old.as_slice(), binding.as_slice()])?;
+            tx.execute(
+                "DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2",
+                params![old.as_slice(), binding.as_slice()],
+            )?;
         }
-        let count: usize = tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
-        if count >= max { return Ok(false); }
+        let count: usize =
+            tx.query_row("SELECT count(*) FROM browser_sessions", [], |r| r.get(0))?;
+        if count >= max {
+            return Ok(false);
+        }
         tx.execute(
             "INSERT INTO browser_sessions(hash,binding,csrf,expires) VALUES(?1,?2,?3,?4)",
             params![hash.as_slice(), binding.as_slice(), csrf, expires],
@@ -232,18 +250,25 @@ impl AuthDb {
         binding: &[u8; 32],
         now: i64,
     ) -> Result<Option<String>> {
-        Ok(self.conn.query_row(
-            "SELECT csrf FROM browser_sessions WHERE hash=?1 AND binding=?2 AND expires>?3",
-            params![hash.as_slice(), binding.as_slice(), now],
-            |r| r.get(0),
-        ).optional()?)
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT csrf FROM browser_sessions WHERE hash=?1 AND binding=?2 AND expires>?3",
+                params![hash.as_slice(), binding.as_slice(), now],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
     pub(crate) fn has_browser_session(&self, hash: &[u8; 32]) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT 1 FROM browser_sessions WHERE hash=?1",
-            [hash.as_slice()],
-            |_| Ok(()),
-        ).optional()?.is_some())
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM browser_sessions WHERE hash=?1",
+                [hash.as_slice()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
     pub(crate) fn revoke_browser_session(
         &mut self,
@@ -254,19 +279,28 @@ impl AuthDb {
     ) -> Result<bool> {
         use subtle::ConstantTimeEq;
         let tx = self.conn.transaction()?;
-        let stored: Option<String> = tx.query_row(
-            "SELECT csrf FROM browser_sessions WHERE hash=?1 AND binding=?2 AND expires>?3",
-            params![hash.as_slice(), binding.as_slice(), now],
-            |r| r.get(0),
-        ).optional()?;
-        if !stored.is_some_and(|stored| bool::from(crate::wire::digest(&stored).ct_eq(&crate::wire::digest(csrf)))) {
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT csrf FROM browser_sessions WHERE hash=?1 AND binding=?2 AND expires>?3",
+                params![hash.as_slice(), binding.as_slice(), now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !stored.is_some_and(|stored| {
+            bool::from(crate::wire::digest(&stored).ct_eq(&crate::wire::digest(csrf)))
+        }) {
             return Ok(false);
         }
-        ensure!(tx.execute("DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2", params![hash.as_slice(), binding.as_slice()])? == 1, "browser session deletion mismatch");
+        ensure!(
+            tx.execute(
+                "DELETE FROM browser_sessions WHERE hash=?1 AND binding=?2",
+                params![hash.as_slice(), binding.as_slice()]
+            )? == 1,
+            "browser session deletion mismatch"
+        );
         tx.commit()?;
         Ok(true)
     }
-
 }
 
 #[cfg(test)]
@@ -275,7 +309,8 @@ mod browser_session_tests {
 
     #[test]
     fn browser_sessions_legacy_schema_expiry_rotation_and_fail_closed() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!("aic-browser-session-{}", Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("aic-browser-session-{}", Uuid::new_v4()));
         fs::create_dir(&directory)?;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         let path = directory.join("legacy.db");
@@ -292,44 +327,89 @@ mod browser_session_tests {
             let conn = Connection::open(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             conn.execute_batch("CREATE TABLE auth_identity(id INTEGER PRIMARY KEY CHECK(id=1),identity BLOB NOT NULL); CREATE TABLE auth_tokens(kind INTEGER NOT NULL,hash BLOB PRIMARY KEY,family TEXT NOT NULL,expires INTEGER NOT NULL);")?;
-            conn.execute("INSERT INTO auth_identity VALUES(1,?1)", [identity.as_slice()])?;
-            conn.execute("INSERT INTO auth_tokens VALUES(0,?1,?2,?3)", params![[6u8;32].as_slice(),Uuid::new_v4().to_string(),expires])?;
+            conn.execute(
+                "INSERT INTO auth_identity VALUES(1,?1)",
+                [identity.as_slice()],
+            )?;
+            conn.execute(
+                "INSERT INTO auth_tokens VALUES(0,?1,?2,?3)",
+                params![[6u8; 32].as_slice(), Uuid::new_v4().to_string(), expires],
+            )?;
         }
         {
             let mut db = AuthDb::open(&path, &identity)?;
             assert_eq!(db.load(10)?.len(), 1);
-            assert!(db.insert_browser_session(&first,&binding,&csrf,None,now,expires,1)?);
-            assert!(!db.insert_browser_session(&second,&binding,&csrf,None,now,expires,1)?);
-            assert_eq!(db.browser_session_csrf(&first,&binding,now)?,Some(csrf.clone()));
-            assert!(db.browser_session_csrf(&first,&other,now)?.is_none());
-            assert!(db.browser_session_csrf(&first,&binding,expires)?.is_none());
-            assert!(!db.revoke_browser_session(&first,&binding,"bad",now)?);
-            assert!(db.insert_browser_session(&second,&binding,&csrf,Some(first),now,expires,1)?);
+            assert!(db.insert_browser_session(&first, &binding, &csrf, None, now, expires, 1)?);
+            assert!(!db.insert_browser_session(&second, &binding, &csrf, None, now, expires, 1)?);
+            assert_eq!(
+                db.browser_session_csrf(&first, &binding, now)?,
+                Some(csrf.clone())
+            );
+            assert!(db.browser_session_csrf(&first, &other, now)?.is_none());
+            assert!(
+                db.browser_session_csrf(&first, &binding, expires)?
+                    .is_none()
+            );
+            assert!(!db.revoke_browser_session(&first, &binding, "bad", now)?);
+            assert!(db.insert_browser_session(
+                &second,
+                &binding,
+                &csrf,
+                Some(first),
+                now,
+                expires,
+                1
+            )?);
             assert!(!db.has_browser_session(&first)?);
             assert!(db.has_browser_session(&second)?);
         }
         assert!(AuthDb::open(&path, &other).is_err());
         {
             let mut db = AuthDb::open(&path, &identity)?;
-            assert_eq!(db.browser_session_csrf(&second,&binding,now)?,Some(csrf.clone()));
-            assert!(db.revoke_browser_session(&second,&binding,&csrf,now)?);
+            assert_eq!(
+                db.browser_session_csrf(&second, &binding, now)?,
+                Some(csrf.clone())
+            );
+            assert!(db.revoke_browser_session(&second, &binding, &csrf, now)?);
         }
         {
             let mut db = AuthDb::open(&path, &identity)?;
             assert!(!db.has_browser_session(&second)?);
-            assert!(db.insert_browser_session(&first,&binding,&csrf,None,now,expires,1)?);
-            assert!(db.insert_browser_session(&third,&binding,&csrf,None,expires,expires+604800,1)?);
+            assert!(db.insert_browser_session(&first, &binding, &csrf, None, now, expires, 1)?);
+            assert!(db.insert_browser_session(
+                &third,
+                &binding,
+                &csrf,
+                None,
+                expires,
+                expires + 604800,
+                1
+            )?);
             assert!(!db.has_browser_session(&first)?);
-            assert_eq!(db.load(10)?.len(),1);
+            assert_eq!(db.load(10)?.len(), 1);
             db.prune_browser_sessions(&other, expires, 1)?;
             assert!(!db.has_browser_session(&third)?);
-            assert!(db.insert_browser_session(&third,&binding,&csrf,None,expires,expires+604800,1)?);
+            assert!(db.insert_browser_session(
+                &third,
+                &binding,
+                &csrf,
+                None,
+                expires,
+                expires + 604800,
+                1
+            )?);
             // A real storage error (not a fabricated success) for each operation.
             db.conn.execute_batch("DROP TABLE browser_sessions;")?;
-            assert!(db.browser_session_csrf(&third,&binding,now).is_err());
+            assert!(db.browser_session_csrf(&third, &binding, now).is_err());
             assert!(db.has_browser_session(&third).is_err());
-            assert!(db.revoke_browser_session(&third,&binding,&csrf,now).is_err());
-            assert!(db.insert_browser_session(&first,&binding,&csrf,None,now,expires,1).is_err());
+            assert!(
+                db.revoke_browser_session(&third, &binding, &csrf, now)
+                    .is_err()
+            );
+            assert!(
+                db.insert_browser_session(&first, &binding, &csrf, None, now, expires, 1)
+                    .is_err()
+            );
         }
         fs::remove_dir_all(directory)?;
         Ok(())
