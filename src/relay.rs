@@ -330,7 +330,7 @@ impl Relay {
             .route("/assets/dashboard.js", get(dashboard_js))
             .route(
                 "/install/linux.sh",
-                get(install_linux).head(reject_install_head),
+                get(install_linux_current).head(reject_install_head),
             )
             .route(
                 "/install/windows.ps1",
@@ -854,6 +854,12 @@ async fn install_linux() -> Response {
         include_str!("../scripts/install-remote-linux.sh"),
     )
 }
+async fn install_linux_current() -> Response {
+    web_asset(
+        "text/plain; charset=utf-8",
+        include_str!("../scripts/install-remote-linux-current.sh"),
+    )
+}
 async fn install_windows() -> Response {
     web_asset(
         "text/plain; charset=utf-8",
@@ -865,7 +871,7 @@ async fn install_windows() -> Response {
 // The versioned raw script remains byte-for-byte unchanged.
 const WINDOWS_PIPE_SCRIPT: &str = concat!(
     "& {\n",
-    include_str!("../scripts/install-remote-windows.ps1"),
+    include_str!("../scripts/install-remote-windows-current.ps1"),
     "\n}\n"
 );
 async fn install_windows_pipe() -> Response {
@@ -2255,15 +2261,15 @@ mod installer_routes_tests {
             ),
             (
                 "/install/linux.sh",
-                include_bytes!("../scripts/install-remote-linux.sh").as_slice(),
-                "cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360",
+                include_bytes!("../scripts/install-remote-linux-current.sh").as_slice(),
+                "068715849bf5541d52340d20d40e336a65d461aa593d7386c13574836ef26691",
                 true,
                 false,
             ),
             (
                 "/install/windows.ps1",
                 WINDOWS_PIPE_SCRIPT.as_bytes(),
-                "dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367",
+                "dfbd24f25bbd2c6c891d6b22915d022edb20c314a313ba08f055418fd619f1e1",
                 true,
                 true,
             ),
@@ -2301,7 +2307,11 @@ mod installer_routes_tests {
             if wrapped {
                 assert_eq!(
                     script,
-                    include_bytes!("../scripts/install-remote-windows.ps1").as_slice()
+                    include_bytes!("../scripts/install-remote-windows-current.ps1").as_slice()
+                );
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    "8e6caf4e6791ee045df10862db9d176011adbae5f9899743609db6dfa7b1aeaa"
                 );
             }
             assert!(!js.contains(&hash));

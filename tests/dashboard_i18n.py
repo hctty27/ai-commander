@@ -63,7 +63,7 @@ with sync_playwright() as p:
    assert hashlib.sha256((root/'scripts'/script).read_bytes()).hexdigest()==expected_hash
    assert expected_hash not in command
    assert command=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh" if platform=='linux' else command=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
-   assert ('命令通过 HTTPS 下载并直接执行预览版安装脚本' if locale=='zh-CN' else 'downloads and directly executes the preview installer over HTTPS') in page.locator('#app').inner_text()
+   assert ('命令通过 HTTPS 下载并直接执行安装脚本' if locale=='zh-CN' else 'downloads and directly executes the installer over HTTPS') in page.locator('#app').inner_text()
    assert '<test-directory>' not in command
    page.locator('#copy-install').click()
    assert page.evaluate('navigator.clipboard.readText()')==command
