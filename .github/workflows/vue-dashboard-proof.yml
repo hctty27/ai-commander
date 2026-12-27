@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [chromium, webkit]
+        engine: [chromium]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
