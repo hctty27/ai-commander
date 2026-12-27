@@ -31,6 +31,24 @@ function Assert([bool]$Condition,[string]$Label) {
     if (-not $Condition) { throw $Label }
     Write-Output "PASS $Label"
 }
+# Read-only observations of the exact random synthetic SID only.
+function Show-ProfileState([string]$Phase,[switch]$RequireAbsent) {
+    if($userName -cnotmatch '^aic[0-9a-f]{12}$' -or $sid -cnotmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$'){throw 'invalid synthetic profile observation target'}
+    $profilesKey='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $profileRoot=[Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $profilesKey -Name ProfilesDirectory).ProfilesDirectory)
+    $expectedProfile=[IO.Path]::GetFullPath((Join-Path $profileRoot $userName))
+    $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
+    if($profile){
+        if($profile.SID -ne $sid -or $profile.Special -or [IO.Path]::GetFullPath($profile.LocalPath) -ine $expectedProfile){throw 'Refusing nonfixture, noncanonical or special profile'}
+    }
+    $pathPresent=Test-Path -LiteralPath $expectedProfile
+    if($pathPresent -and ((Get-Item -LiteralPath $expectedProfile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing reparse fixture profile'}
+    $hivePresent=Test-Path -LiteralPath ('Registry::HKEY_USERS\'+$sid)
+    $classesPresent=Test-Path -LiteralPath ('Registry::HKEY_USERS\'+$sid+'_Classes')
+    $keyPresent=Test-Path -LiteralPath (Join-Path $profilesKey $sid)
+    Write-Output "PROFILE STAGE '$Phase': cim=$([bool]$profile) loaded=$([bool]$profile.Loaded) refCount=$($profile.RefCount) hive=$hivePresent classes=$classesPresent key=$keyPresent path=$pathPresent"
+    if($RequireAbsent){Assert (-not $profile -and -not $hivePresent -and -not $classesPresent -and -not $keyPresent -and -not $pathPresent) 'exact fresh synthetic profile absent before initial logon'}
+}
 function Native([string]$Executable,[string[]]$Arguments) {
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try { $output = & $Executable @Arguments 2>&1 | Out-String; return @{Code=$LASTEXITCODE;Text=$output} }
@@ -88,6 +106,13 @@ try {
     $body = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
+# Alternate-credential processes may inherit the administrator environment.
+# All transient/profile-like paths for these test wrappers point only to the
+# actual synthetic account's disposable fixture, not the runner admin home.
+$localHome=Join-Path $base 'ProcessHome'
+if(-not [IO.Directory]::Exists($localHome)){[IO.Directory]::CreateDirectory($localHome)|Out-Null}
+if((Get-Item -LiteralPath $localHome -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'synthetic process home reparse refused'}
+$env:USERPROFILE=$localHome;$env:HOME=$localHome;$env:APPDATA=$localHome;$env:LOCALAPPDATA=$localHome;$env:TEMP=$localHome;$env:TMP=$localHome
 $origin = '__ORIGIN__'
 $expectedSid = '__SID__'
 $digest = '__DIGEST__'
@@ -327,12 +352,14 @@ exit 0
     # -File invocation, not an oversized encoded command. No policy bypass.
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
     [IO.File]::WriteAllText($scriptPath,$body,[Text.UTF8Encoding]::new($true))
-    $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
+    Show-ProfileState 'before initial credential process' -RequireAbsent
+    $standard = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $scriptPath)) -PassThru
     $null=$standard.Handle
     Write-Output 'OBSERVATION normal standard-account logon process started'
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
     while (-not $standard.WaitForExit(1000)) {
         if(!$bootDone -and (Test-Path -LiteralPath (Join-Path $fixture 'boot.ready'))){
+           Show-ProfileState 'before synthetic batch logon check'
            Add-Type -Path (Resolve-Path 'tests/windows_boot_task_test_rights.cs')
            $prior=@([SyntheticLogonRights]::Rights($userName,$sid))
            $batch=[SyntheticLogonRights]::Logon($userName,$sid,$cred.Password,4)
@@ -342,6 +369,7 @@ exit 0
               $batch=[SyntheticLogonRights]::Logon($userName,$sid,$cred.Password,4)
            }
            Assert ($batch -eq 0) 'native batch logon permitted for synthetic account'
+           Show-ProfileState 'after batch logon check before task registration'
            $def=Join-Path $fixture 'boot.xml'
            $prefix=Join-Path $fixture 'Installed & space'
            $sha=[Security.Cryptography.SHA256]::Create();try{$id=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid+'|'+'\\?\'+$prefix))).Replace('-','').Substring(0,24)}finally{$sha.Dispose()}
@@ -444,6 +472,7 @@ exit 0
            $readyDeadline=[DateTime]::UtcNow.AddSeconds(15)
            while(-not(Test-Path -LiteralPath $bootReady) -and [DateTime]::UtcNow -lt $readyDeadline){Start-Sleep -Milliseconds 100}
            Assert (Test-Path -LiteralPath $bootReady) 'actual background task reached paired mock relay without a new pairing'
+           Show-ProfileState 'during running background batch task'
            $removeRefused=$false
            try{& { function Read-Host {param([string]$Prompt,[switch]$AsSecureString) return 'YES'}; & $registration -Definition $def -Sha256 $expected -Action Remove }}
            catch{$removeRefused=$_.Exception.Message.Contains('running or queued task')}
@@ -459,6 +488,7 @@ exit 0
            Assert ($bootTask.State -eq 3 -and $bootTask.LastTaskResult -eq 0 -and $counts.ws -eq 2 -and $counts.start -eq 1 -and $counts.shutdown -eq 2 -and $counts.errors -eq 0) 'actual paired remote task completed mock wire once without pairing'
            & { function Read-Host { param([string]$Prompt,[switch]$AsSecureString) return 'YES' }; & $registration -Definition $def -Sha256 $expected -Action Remove }
            $bootTask=$null
+           Show-ProfileState 'after task completed and exact task removed'
            [IO.File]::WriteAllText((Join-Path $fixture 'boot.done'),'done')
            $bootDone=$true
         }
@@ -467,6 +497,7 @@ exit 0
     }
     Show-Evidence
     if ($standard.ExitCode -ne 0) { throw 'standard-user actual foreground agent assertions failed' }
+    Show-ProfileState 'after initial ordinary wrapper exited'
     $counts = Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw | ConvertFrom-Json
     Assert ($counts.start -eq 1 -and $counts.poll -eq 1 -and $counts.ws -eq 2 -and $counts.read -eq 2 -and $counts.escape -eq 2 -and $counts.usage -eq 2 -and $counts.shutdown -eq 2 -and $counts.revoke -eq 2 -and $counts.errors -eq 0) 'loopback MOCK HTTP wire counts: one pair, two ready/read/escape/history/shutdown, two revoke receipts, no errors'
     Assert $bootDone 'native registered task actual agent lifecycle completed; no reboot proof'
@@ -499,6 +530,13 @@ exit 0
                 $ownerBody = @'
 $ErrorActionPreference = 'Stop'
 $base = '__FIXTURE__'
+# Alternate-credential processes may inherit the administrator environment.
+# All transient/profile-like paths for these test wrappers point only to the
+# actual synthetic account's disposable fixture, not the runner admin home.
+$localHome=Join-Path $base 'ProcessHome'
+if(-not [IO.Directory]::Exists($localHome)){[IO.Directory]::CreateDirectory($localHome)|Out-Null}
+if((Get-Item -LiteralPath $localHome -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'synthetic process home reparse refused'}
+$env:USERPROFILE=$localHome;$env:HOME=$localHome;$env:APPDATA=$localHome;$env:LOCALAPPDATA=$localHome;$env:TEMP=$localHome;$env:TMP=$localHome
 $expectedSid='__SID__'
 $owner=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=[Security.Principal.WindowsPrincipal]::new($owner)
@@ -531,6 +569,7 @@ exit 0
                 } elseif ($null -eq $ownerCleanup.ExitCode -or $ownerCleanup.ExitCode -ne 0) { $cleanupFailures.Add('standard-owner cleanup failed, exit code: ' + $ownerCleanup.ExitCode) }
                 else { Write-Output 'PASS actual standard owner verified all protected synthetic state removed' }
                 if($ownerCleanup.HasExited){$ownerCleanup.Dispose()}
+                Show-ProfileState 'after exact owner cleanup wrapper exited'
             } catch { $cleanupFailures.Add('standard-owner cleanup logon failed') }
         }
         # Normal owner cleanup precedes removing the exact synthetic directory.
@@ -564,64 +603,30 @@ exit 0
         $profilesKey='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
         $profileRoot=[Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $profilesKey -Name ProfilesDirectory).ProfilesDirectory)
         $expectedProfile=[IO.Path]::GetFullPath((Join-Path $profileRoot $userName))
-        $deadline=[DateTime]::UtcNow.AddSeconds(90)
-        $normalDeadline=[DateTime]::UtcNow.AddSeconds(15)
-        $previousStatus=''
         $hivePath='Registry::HKEY_USERS\'+$sid
         $classesPath=$hivePath+'_Classes'
-        $reg=[IO.Path]::Combine([Environment]::GetFolderPath('System'),'reg.exe')
-        while([DateTime]::UtcNow -lt $deadline){
+        # Allow a bounded normal unload, not manual registry unload or force.
+        # This is a single causal diagnostic; retention remains a test failure.
+        $deadline=[DateTime]::UtcNow.AddSeconds(45)
+        do {
             $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
-            if(!$profile -and -not(Test-Path -LiteralPath $hivePath) -and -not(Test-Path -LiteralPath $classesPath)){break}
             if($profile){
                 if($profile.SID -ne $sid -or $profile.Special -or [IO.Path]::GetFullPath($profile.LocalPath) -ine $expectedProfile){throw 'Refusing nonfixture, noncanonical or special profile'}
-                if((Test-Path -LiteralPath $expectedProfile) -and ((Get-Item -LiteralPath $expectedProfile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing reparse fixture profile'}
             }
             $hivePresent=Test-Path -LiteralPath $hivePath
             $classesPresent=Test-Path -LiteralPath $classesPath
-            $status="loaded=$($profile.Loaded) refCount=$($profile.RefCount) hivePresent=$hivePresent classesPresent=$classesPresent"
-            if($status -ne $previousStatus){Write-Output "Owned profile cleanup: $status";$previousStatus=$status}
-            if(($hivePresent -or $classesPresent -or $profile.Loaded) -and [DateTime]::UtcNow -lt $normalDeadline){Start-Sleep -Seconds 1;continue}
-            if($hivePresent -or $classesPresent){
-                # A fresh disposable SID is the only possible target. Do not
-                # unload while any process owned by that exact SID survives.
-                # We neither inspect command lines nor terminate processes.
-                $ownedPids=@()
-                foreach($process in Get-CimInstance Win32_Process){
-                    try{
-                        $ownerResult=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop
-                        if($ownerResult.ReturnValue -eq 0 -and $ownerResult.Sid -ceq $sid){$ownedPids+= $process.ProcessId}
-                    }catch{}
-                }
-                if($ownedPids.Count){
-                    Write-Output "Owned profile still has $($ownedPids.Count) synthetic process(es); waiting without termination."
-                    Start-Sleep -Seconds 1;continue
-                }
-                # Ordinary reg unload (never force). Only verified synthetic
-                # SID and optional Classes hive; Windows refuses open handles.
-                foreach($suffix in @('_Classes','')){
-                    if(Test-Path -LiteralPath ($hivePath+$suffix)){
-                        $oldError=$ErrorActionPreference;$ErrorActionPreference='Continue'
-                        try{$ignored=& $reg unload ('HKU\'+$sid+$suffix) 2>&1;$unloadCode=$LASTEXITCODE}
-                        finally{$ErrorActionPreference=$oldError}
-                        Write-Output "Owned exact synthetic hive unload suffix='$suffix' exit=$unloadCode"
-                    }
-                }
-                if((Test-Path -LiteralPath $hivePath) -or (Test-Path -LiteralPath $classesPath)){Start-Sleep -Seconds 1;continue}
-            }
-            if($profile){
-                # Once exact hives are absent, ask Windows Profile Service
-                # to remove the exact synthetic profile, never delete registry
-                # keys or arbitrary user directories manually.
-                try{$profile|Remove-CimInstance -ErrorAction Stop}
-                catch{
-                    $sharing=(($_.Exception.HResult -band 0xffffffffL) -eq 0x80070020L -or $_.Exception.Message -match '0x80070020|being used by another process')
-                    if(!$sharing){throw}
-                    Write-Output 'Owned profile still sharing-locked; waiting for service deletion'
-                }
-            }
+            if(-not $hivePresent -and -not $classesPresent -and -not $profile.Loaded){break}
             Start-Sleep -Seconds 1
+        }while([DateTime]::UtcNow -lt $deadline)
+        Show-ProfileState 'after normal bounded unload wait'
+        # Remove only exact validated unloaded CIM fixture. A sharing lock
+        # or any retained registry hive is not bypassed or forced.
+        if($profile -and -not $profile.Loaded -and -not $hivePresent -and -not $classesPresent){
+            if((Test-Path -LiteralPath $expectedProfile) -and ((Get-Item -LiteralPath $expectedProfile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing reparse fixture profile'}
+            try{$profile|Remove-CimInstance -ErrorAction Stop}
+            catch{$cleanupFailures.Add('normal exact synthetic CIM profile deletion failed')}
         }
+        Show-ProfileState 'after optional normal exact unloaded CIM removal'
         Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue
         if (Get-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction SilentlyContinue) {
             $cleanupFailures.Add('synthetic account retained')
