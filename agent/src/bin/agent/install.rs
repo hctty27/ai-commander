@@ -1220,7 +1220,13 @@ fn replace_verified(
 }
 const LINUX_V022_AGENT_SHA256: &str =
     "f3a635995410c4e1701c9764a8f921d485f6eef19e72da557909e7017ee49b52";
+const LINUX_V023_AGENT_SHA256: &str =
+    "aa66bb1028cc3cf4ee67c550f52f998422213fb68b84132ae64d9b2320b4bda9";
 const OS_PAIR_FILE: &str = "os-user-pair.json";
+
+fn known_os_user_upgrade_source(sha: &str) -> bool {
+    matches!(sha, LINUX_V022_AGENT_SHA256 | LINUX_V023_AGENT_SHA256)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1352,8 +1358,8 @@ fn upgrade_os_user(prefix: &Path, digest: &str, from: &str, source: &mut File) -
     }
     if !journal_present {
         ensure!(
-            current.sha256 == LINUX_V022_AGENT_SHA256 && installed_sha == current.sha256,
-            "OS-user upgrade requires the verified v0.2.2 installed Linux image"
+            known_os_user_upgrade_source(&current.sha256) && installed_sha == current.sha256,
+            "OS-user upgrade requires the verified v0.2.2 or v0.2.3 installed Linux image"
         );
         let journal = OsUserUpgradeJournal {
             old: current.clone(),
@@ -1377,7 +1383,7 @@ fn upgrade_os_user(prefix: &Path, digest: &str, from: &str, source: &mut File) -
     let journal: OsUserUpgradeJournal = serde_json::from_slice(&journal_raw)?;
     validate_dormant_config(&journal.old)?;
     ensure!(
-        journal.old.sha256 == LINUX_V022_AGENT_SHA256
+        known_os_user_upgrade_source(&journal.old.sha256)
             && journal.new_sha256 == digest
             && journal.old.sha256 != digest
             && journal.pair == wanted_pair,

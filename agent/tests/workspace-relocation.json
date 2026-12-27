@@ -1,0 +1,5896 @@
+{
+  "source": "d37f364b7ad4fe30a290e870323538392f69668b",
+  "agent_current": "0465a41b2b2366ff3844b54f592febbad8bac247",
+  "cloud_tree": "ededd1e29bb297ca8522f966b8a85dc9c634838e",
+  "counts": {
+    "assets": {
+      "agent": 1,
+      "cloud": 0,
+      "both": 1,
+      "missing": 0,
+      "diff": 0
+    },
+    "docs": {
+      "agent": 11,
+      "cloud": 8,
+      "both": 2,
+      "missing": 53,
+      "diff": 0
+    },
+    "examples": {
+      "agent": 9,
+      "cloud": 1,
+      "both": 0,
+      "missing": 0,
+      "diff": 1
+    },
+    "frontend": {
+      "agent": 0,
+      "cloud": 37,
+      "both": 0,
+      "missing": 0,
+      "diff": 3
+    },
+    "scripts": {
+      "agent": 18,
+      "cloud": 0,
+      "both": 11,
+      "missing": 0,
+      "diff": 0
+    },
+    "src": {
+      "agent": 59,
+      "cloud": 20,
+      "both": 1,
+      "missing": 0,
+      "diff": 18
+    },
+    "tests": {
+      "agent": 48,
+      "cloud": 38,
+      "both": 1,
+      "missing": 294,
+      "diff": 5
+    },
+    "web": {
+      "agent": 0,
+      "cloud": 11,
+      "both": 0,
+      "missing": 0,
+      "diff": 4
+    }
+  },
+  "rows": [
+    {
+      "root": "assets/ai-commander.ico",
+      "blob": "fff13cfaf5ec087b20e5e9550445cf759fc896d7",
+      "actual": [
+        [
+          "agent/assets/ai-commander.ico",
+          "fff13cfaf5ec087b20e5e9550445cf759fc896d7"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "assets/ai-commander.svg",
+      "blob": "73b764f3fcdb95b2b729a3d3064888d125f6d0ce",
+      "actual": [
+        [
+          "agent/assets/ai-commander.svg",
+          "73b764f3fcdb95b2b729a3d3064888d125f6d0ce"
+        ],
+        [
+          "cloud/assets/ai-commander.svg",
+          "73b764f3fcdb95b2b729a3d3064888d125f6d0ce"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "docs/apng-write-parity.md",
+      "blob": "f07fef7dcdd91e09b59bc50587f3742d1f4b71a8",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/apng-write-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/bmp-rgb565-parity.md",
+      "blob": "ca6460ac6a2aefbad8a5d4f9c93b397e1833bdd8",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/bmp-rgb565-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/bmp-rle4-parity.md",
+      "blob": "fe4fb6678f512dad7dae14c0f535eac1bde0abd5",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/bmp-rle4-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/bmp-rle8-parity.md",
+      "blob": "5342fc3fe6b775bec13c0c34bad0e5982fc20efc",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/bmp-rle8-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/bmp-standard-bitfields-parity.md",
+      "blob": "add3a709810ddfb513055124a86c5f029859abdf",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/bmp-standard-bitfields-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/client-core-port-phase1.md",
+      "blob": "7c2d8358ebe6f2f7bdfa235e3c3e7bfcd2e1a785",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/client-core-port-phase1.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/content-search-performance-20261224.md",
+      "blob": "04daaaf2328129eaca2e67e87efa5acb0ad8a4eb",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/content-search-performance-20261224.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/crlf-search-parity.md",
+      "blob": "461295eb1f39597ca640b118c3c5d28d12576adf",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/crlf-search-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/device-install.md",
+      "blob": "174c5213d47a9497e3dbc636a0b905b291092161",
+      "actual": [
+        [
+          "agent/docs/device-install.md",
+          "174c5213d47a9497e3dbc636a0b905b291092161"
+        ],
+        [
+          "cloud/docs/device-install.md",
+          "174c5213d47a9497e3dbc636a0b905b291092161"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/device-metadata-parity.md",
+      "blob": "c6db42d2a26ef3cfbc383125db8feb758bc8d53d",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/device-metadata-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/device-runtime-port-phase2.md",
+      "blob": "87eaed39b390e6e11b885e2500b1079155413ab2",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/device-runtime-port-phase2.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/docx-metadata-parity.md",
+      "blob": "c540ce79370b65d799abe077e481ccb21551b729",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/docx-metadata-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/docx-whitespace-parity.md",
+      "blob": "3f752e9a501fedbfd204dfd425c8d658578b2aa5",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/docx-whitespace-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/edit-intent-parity.md",
+      "blob": "282db9e239053d37062045b07d81a351afdaf714",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/edit-intent-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/excel-shared-formula-parity.md",
+      "blob": "bd38889e7cc1764055905b68cee91576469ce4eb",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/excel-shared-formula-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/help/call-result.md",
+      "blob": "58c3f53ea645547502636f5c597f59ec4006db73",
+      "actual": [
+        [
+          "cloud/docs/help/call-result.md",
+          "58c3f53ea645547502636f5c597f59ec4006db73"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/help/device-offline.md",
+      "blob": "19d4ff169b4ac7e417e98dbcbf7ed755f9672bbd",
+      "actual": [
+        [
+          "cloud/docs/help/device-offline.md",
+          "19d4ff169b4ac7e417e98dbcbf7ed755f9672bbd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/help/legacy-linux.md",
+      "blob": "b7d59300e285105724e4f9a99b73760e24cd71ef",
+      "actual": [
+        [
+          "cloud/docs/help/legacy-linux.md",
+          "b7d59300e285105724e4f9a99b73760e24cd71ef"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/help/pair-device.md",
+      "blob": "9d21b67788036cc06ea6bd6ef8ef0123d73d2c9d",
+      "actual": [
+        [
+          "cloud/docs/help/pair-device.md",
+          "9d21b67788036cc06ea6bd6ef8ef0123d73d2c9d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/help/permission-review.md",
+      "blob": "1877bcbb292dca7c3f4966a6dbbadc870fe59bd5",
+      "actual": [
+        [
+          "cloud/docs/help/permission-review.md",
+          "1877bcbb292dca7c3f4966a6dbbadc870fe59bd5"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/identity-help-parity.md",
+      "blob": "d783ab7436c380e36d31d74cabbcc2cbb0705a0b",
+      "actual": [
+        [
+          "cloud/docs/identity-help-parity.md",
+          "d783ab7436c380e36d31d74cabbcc2cbb0705a0b"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/local-policy-groundwork.md",
+      "blob": "592073af084943f65965fd994727b4f95fd93687",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/local-policy-groundwork.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/local-policy-runtime.md",
+      "blob": "e9ab88335013c357c096ce8160d34a1ccae6dd4c",
+      "actual": [
+        [
+          "agent/docs/local-policy-runtime.md",
+          "e9ab88335013c357c096ce8160d34a1ccae6dd4c"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/mixed-batch-read-performance-20261224.md",
+      "blob": "e0b4118d6b89bb179d631558583dbc1d626c234b",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/mixed-batch-read-performance-20261224.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/named-private-proxy.md",
+      "blob": "11b992e23a22d8ffbe05d22fb2db8a0ade0a4c89",
+      "actual": [
+        [
+          "cloud/docs/named-private-proxy.md",
+          "11b992e23a22d8ffbe05d22fb2db8a0ade0a4c89"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/native-platform-audit-20261224.md",
+      "blob": "0bcc5822634527a1d7f451e4a8a39834fdfe0554",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/native-platform-audit-20261224.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/next.md",
+      "blob": "93183c1656c4729aef3ea1bf28c2bbd8f2242e85",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/next.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/oauth-design.md",
+      "blob": "1c1ae7a6bad9f1cd7d57216ec5f46d553fb1663e",
+      "actual": [
+        [
+          "cloud/docs/oauth-design.md",
+          "1c1ae7a6bad9f1cd7d57216ec5f46d553fb1663e"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/online-install-linux-v2-candidate.md",
+      "blob": "ab1bdd6304acd272ec7c0e641546d361605b8ee4",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/online-install-linux-v2-candidate.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/online-install-windows-v2-candidate.md",
+      "blob": "9f95a859000b297a5e825ba4a7deb2ca17e5b3fa",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/online-install-windows-v2-candidate.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/pdf-fonts.md",
+      "blob": "9f51eb17efaa7e80a49c1d8b024aba01fa075311",
+      "actual": [
+        [
+          "agent/docs/pdf-fonts.md",
+          "9f51eb17efaa7e80a49c1d8b024aba01fa075311"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/pdf-indexed-palette-parity.md",
+      "blob": "d78232b6c20bf9124f1485d7adfa11e10fd28fb2",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/pdf-indexed-palette-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/pdf-link-parity.md",
+      "blob": "f896ffbff4e5c8573f8b2a28a44bcf665bbb6c29",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/pdf-link-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/pdf-packed-grayscale-parity.md",
+      "blob": "3274c3ea4baeab1e03eba48a4fd3acdb66715b39",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/pdf-packed-grayscale-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/performance-benchmark.md",
+      "blob": "2dc5010468cce76263deb7488422a57d72e0fe4a",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/performance-benchmark.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/read-advisory-parity.md",
+      "blob": "1fe5a6a4a9ff6a99510f111d6824d617200d2f74",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/read-advisory-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/read-argument-parity.md",
+      "blob": "2a1779785648ea505a43504a46fb2ed8847538f3",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/read-argument-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/search-session-retention.md",
+      "blob": "fbcea0dfa439caca9606851852d8e95b91367320",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/search-session-retention.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/terminal-graceful-cleanup.md",
+      "blob": "e0a5c95932b0ddb8d61c0f09b6bc1b160a85bdd6",
+      "actual": [
+        [
+          "agent/docs/terminal-graceful-cleanup.md",
+          "e0a5c95932b0ddb8d61c0f09b6bc1b160a85bdd6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/terminal-optional-timeout.md",
+      "blob": "07edffe630bf034f40e19a6c6c3707074c86a51c",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/terminal-optional-timeout.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/terminal-permission-review.md",
+      "blob": "4539e045a84eed0cd9d4d9bdee95a02c963bced0",
+      "actual": [
+        [
+          "agent/docs/terminal-permission-review.md",
+          "4539e045a84eed0cd9d4d9bdee95a02c963bced0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/terminal-prompt-parity.md",
+      "blob": "9e0cf0a95806a2596610308ec9cd08614e132171",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/terminal-prompt-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/terminal-start-timing-parity.md",
+      "blob": "ebbc8caabc70dde5b2b9a64a61aae0af3b744694",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/terminal-start-timing-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/text-write-performance-and-mode-20261224.md",
+      "blob": "69ccfd08282eeaac26fc8dd997f4cad3489b4836",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/text-write-performance-and-mode-20261224.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream-local-tools.txt",
+      "blob": "ee07c6c6178411b033a1c2fa525e5d9357ecfe4a",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/upstream-local-tools.txt",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream-parity.md",
+      "blob": "af170e930beadab56cd5e03d247c95a66dcceee2",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/upstream-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream-ui-resources.txt",
+      "blob": "4e4a7bf6eb6aa1530d5c7de52285c9bb01d56089",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/upstream-ui-resources.txt",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream/LICENSE-local",
+      "blob": "cc6ce4fa68f26cd5db3dc1ff83c8163094f28451",
+      "actual": [
+        [
+          "agent/docs/upstream/LICENSE-local",
+          "cc6ce4fa68f26cd5db3dc1ff83c8163094f28451"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream/LICENSE-remote",
+      "blob": "8696b9e286dbb58b4d729d555eae7f0fa0284386",
+      "actual": [
+        [
+          "agent/docs/upstream/LICENSE-remote",
+          "8696b9e286dbb58b4d729d555eae7f0fa0284386"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream/device-README.md",
+      "blob": "86465bd0390b519d613755c8062ae2a03f02a699",
+      "actual": [
+        [
+          "agent/docs/upstream/device-README.md",
+          "86465bd0390b519d613755c8062ae2a03f02a699"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream/remote-README.md",
+      "blob": "3fb8562cd98854f5acde42386e8649ec298d92a8",
+      "actual": [
+        [
+          "agent/docs/upstream/remote-README.md",
+          "3fb8562cd98854f5acde42386e8649ec298d92a8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/upstream/schemas.ts",
+      "blob": "bbdb466a2af295e1c20c2f88e09736fb207ead01",
+      "actual": [
+        [
+          "agent/docs/upstream/schemas.ts",
+          "bbdb466a2af295e1c20c2f88e09736fb207ead01"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/utf8-search-parity.md",
+      "blob": "8ec95b265847384ea39b671c0d34eb1431a6d785",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/utf8-search-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/v0.1.0-release-verification.md",
+      "blob": "e6acec4c21944994941c34a7cc883f784fa95b2b",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/v0.1.0-release-verification.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-case-rename-proof.md",
+      "blob": "47f8af9d8a1ecee428123ab4fee319a1635a6cb4",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-case-rename-proof.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-device-install.md",
+      "blob": "5af330ea4a049e998fc80e8fd98b75bddf3d56c3",
+      "actual": [
+        [
+          "agent/docs/windows-device-install.md",
+          "5af330ea4a049e998fc80e8fd98b75bddf3d56c3"
+        ],
+        [
+          "cloud/docs/windows-device-install.md",
+          "5af330ea4a049e998fc80e8fd98b75bddf3d56c3"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-directory-size-parity.md",
+      "blob": "db5487b6288ed80636baa4ac79de56ad7d97e12c",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-directory-size-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-foreground-gate.md",
+      "blob": "65b94e0f9d1fed66e728fbec89b4d24e212441f4",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-foreground-gate.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-foreground-integration.md",
+      "blob": "25360e918f1b5a38e6911bc21fdb08a5eac70eae",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-foreground-integration.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-installed-remote.md",
+      "blob": "95f54be55a78b84721c3ca5f56935a1e136b84f8",
+      "actual": [
+        [
+          "agent/docs/windows-installed-remote.md",
+          "95f54be55a78b84721c3ca5f56935a1e136b84f8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-os-user-final-lifecycle-candidate.md",
+      "blob": "9db5877537cc437d7080f76b00311ed42cc76673",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-os-user-final-lifecycle-candidate.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-portable-core-20261224.md",
+      "blob": "e8a214d01d2673d2d975083d308b06227a5877c6",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-portable-core-20261224.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-service-print.md",
+      "blob": "9047a8bfa11040b69df1aa059d1c102c4b348d75",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-service-print.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-state-history.md",
+      "blob": "0c2cc0143cee0bc9bbeaac3e35710c6d9713fb09",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-state-history.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-state-runtime.md",
+      "blob": "3d390e046acaf4e577e1a46d3ca8370305fd2921",
+      "actual": [
+        [
+          "agent/docs/windows-state-runtime.md",
+          "3d390e046acaf4e577e1a46d3ca8370305fd2921"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-stopped-installer.md",
+      "blob": "2755bf8aafc789120e0db9fdface82289255817e",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-stopped-installer.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-stopped-upgrade.md",
+      "blob": "a13ebe58e64fc307aefbe9d33720ee88f3e05cc9",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-stopped-upgrade.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-structured-acl-parity.md",
+      "blob": "f3a32883992080c59a6cb1aef6972f8dfeb49d2d",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-structured-acl-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/windows-text-acl-parity.md",
+      "blob": "893fe67a5ba63a068f88937f8eab07a3080935bf",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/windows-text-acl-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/xlsx-complex-values.md",
+      "blob": "6df0ca0674ab0d061a46bd14f27b3fec47cd14be",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/xlsx-complex-values.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/xlsx-date-parity.md",
+      "blob": "4e3b4dc547d7d544e690fb6ea6b627836d3ddc44",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/xlsx-date-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/xlsx-date-read-performance-20261224.md",
+      "blob": "13136dac4d9acd0c38faf1eb77e1ff9ee7c4a0d8",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/xlsx-date-read-performance-20261224.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/xlsx-hyperlink-values.md",
+      "blob": "a6c63605cdead851816cdf3b796907791d28ec6d",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/xlsx-hyperlink-values.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "docs/xlsx-merged-edit-parity.md",
+      "blob": "bb753b4b7361ee95f44fcdfb702dbfd6063cf05d",
+      "actual": [],
+      "proposed_if_missing": "agent/docs/xlsx-merged-edit-parity.md",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "examples/client_core_tls_probe.rs",
+      "blob": "f8ab15363025a67f3c8152cac40b67993db910fd",
+      "actual": [
+        [
+          "agent/examples/client_core_tls_probe.rs",
+          "f8ab15363025a67f3c8152cac40b67993db910fd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/file_view_reference.rs",
+      "blob": "2b185bbad34122eb7b3adb87e7e252632daa2ea6",
+      "actual": [
+        [
+          "agent/examples/file_view_reference.rs",
+          "2b185bbad34122eb7b3adb87e7e252632daa2ea6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/legacy_smoke.rs",
+      "blob": "8d95fb223bf270dd2855f6a3daa0d5677aabf080",
+      "actual": [
+        [
+          "cloud/examples/legacy_smoke.rs",
+          "fdbe2293a7d11acfd6d62e022efbb59e932625bc"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/os_user_path_linux_probe.rs",
+      "blob": "4eb2b7a65a86f1a208f3292e433a8f9c934594a1",
+      "actual": [
+        [
+          "agent/examples/os_user_path_linux_probe.rs",
+          "4eb2b7a65a86f1a208f3292e433a8f9c934594a1"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/performance_driver.rs",
+      "blob": "4904ca07e16e3f5f1c964d1580b15ab62d6e2571",
+      "actual": [
+        [
+          "agent/examples/performance_driver.rs",
+          "4904ca07e16e3f5f1c964d1580b15ab62d6e2571"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/process_reference.rs",
+      "blob": "8879422ac88fc7311c74988750c92ef00be74d4d",
+      "actual": [
+        [
+          "agent/examples/process_reference.rs",
+          "8879422ac88fc7311c74988750c92ef00be74d4d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/search_reference.rs",
+      "blob": "fd25d99c5b85c6bce106499826a083025c55ee80",
+      "actual": [
+        [
+          "agent/examples/search_reference.rs",
+          "fd25d99c5b85c6bce106499826a083025c55ee80"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/text_metadata_count_driver.rs",
+      "blob": "d7252cf956d5f7465f810bc8ba71c7e5fcafc74c",
+      "actual": [
+        [
+          "agent/examples/text_metadata_count_driver.rs",
+          "d7252cf956d5f7465f810bc8ba71c7e5fcafc74c"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/windows_os_user_path_probe.rs",
+      "blob": "617aa1440687c03f79ee9d3760858691c1e3fd91",
+      "actual": [
+        [
+          "agent/examples/windows_os_user_path_probe.rs",
+          "617aa1440687c03f79ee9d3760858691c1e3fd91"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "examples/windows_os_user_resolver_probe.rs",
+      "blob": "c011c34f381420ac71aa9d6f440e5790c827a833",
+      "actual": [
+        [
+          "agent/examples/windows_os_user_resolver_probe.rs",
+          "c011c34f381420ac71aa9d6f440e5790c827a833"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/.gitignore",
+      "blob": "c2658d7d1b31848c3b71960543cb0368e56cd4c7",
+      "actual": [
+        [
+          "cloud/frontend/.gitignore",
+          "c2658d7d1b31848c3b71960543cb0368e56cd4c7"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/README.md",
+      "blob": "81d36b05d39bdadbbd11865ca5c4631c109ddd02",
+      "actual": [
+        [
+          "cloud/frontend/README.md",
+          "81d36b05d39bdadbbd11865ca5c4631c109ddd02"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/package-lock.json",
+      "blob": "dc0a1d3945d13bb5926ae45ffed19ce786149cb6",
+      "actual": [
+        [
+          "cloud/frontend/package-lock.json",
+          "dc0a1d3945d13bb5926ae45ffed19ce786149cb6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/package.json",
+      "blob": "dd36846737e816c4d31f682950cd85a2ec4901b6",
+      "actual": [
+        [
+          "cloud/frontend/package.json",
+          "dd36846737e816c4d31f682950cd85a2ec4901b6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/scripts/precompress.mjs",
+      "blob": "badca409bcc9a5a8022943a7cb4ac6367d57efb8",
+      "actual": [
+        [
+          "cloud/frontend/scripts/precompress.mjs",
+          "badca409bcc9a5a8022943a7cb4ac6367d57efb8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/AccountPanel.vue",
+      "blob": "25d51696fdde3297c02a59295417bd381c1629dd",
+      "actual": [
+        [
+          "cloud/frontend/src/AccountPanel.vue",
+          "25d51696fdde3297c02a59295417bd381c1629dd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/AuthorizedClientsPanel.vue",
+      "blob": "678594672ea6b494363d9037e42e2f64e30ff1bb",
+      "actual": [
+        [
+          "cloud/frontend/src/AuthorizedClientsPanel.vue",
+          "678594672ea6b494363d9037e42e2f64e30ff1bb"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/ConnectorPanel.vue",
+      "blob": "595f81e365735d374667a8cb7f3f1e8022f6b2da",
+      "actual": [
+        [
+          "cloud/frontend/src/ConnectorPanel.vue",
+          "595f81e365735d374667a8cb7f3f1e8022f6b2da"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/DeviceList.vue",
+      "blob": "ef4a3fac84b7922f592eeb8494e6168705be31c6",
+      "actual": [
+        [
+          "cloud/frontend/src/DeviceList.vue",
+          "ef4a3fac84b7922f592eeb8494e6168705be31c6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/EmailAuthPanel.vue",
+      "blob": "27e2fb82ed64f02e6b2a1a32db09d74e7b891042",
+      "actual": [
+        [
+          "cloud/frontend/src/EmailAuthPanel.vue",
+          "27e2fb82ed64f02e6b2a1a32db09d74e7b891042"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/LanguageMenu.vue",
+      "blob": "6696f69f4bb4972ae2036f8cce93a05d5a0fd93a",
+      "actual": [
+        [
+          "cloud/frontend/src/LanguageMenu.vue",
+          "6696f69f4bb4972ae2036f8cce93a05d5a0fd93a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/Observatory.vue",
+      "blob": "e9218b892596a5587849f716d10c6b5c4fd35daf",
+      "actual": [
+        [
+          "cloud/frontend/src/Observatory.vue",
+          "e9218b892596a5587849f716d10c6b5c4fd35daf"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/PairPanel.vue",
+      "blob": "e9166eb747fb9880596e7beb33e7136745a50d2d",
+      "actual": [
+        [
+          "cloud/frontend/src/PairPanel.vue",
+          "d3c780b02f5dfa90d0d96d1dde5fe6ddd4c69516"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/PlatformIcon.vue",
+      "blob": "b111aff87bf2bbcc8bf2fdf061a376abac0e3aab",
+      "actual": [
+        [
+          "cloud/frontend/src/PlatformIcon.vue",
+          "b111aff87bf2bbcc8bf2fdf061a376abac0e3aab"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/ThemeMenu.vue",
+      "blob": "89dadd44ef20c5e3728886edbe76a6dda4339d40",
+      "actual": [
+        [
+          "cloud/frontend/src/ThemeMenu.vue",
+          "89dadd44ef20c5e3728886edbe76a6dda4339d40"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/account-http.ts",
+      "blob": "881eef09dbb68cdd56f4c2827f98f6f5a68647f6",
+      "actual": [
+        [
+          "cloud/frontend/src/account-http.ts",
+          "881eef09dbb68cdd56f4c2827f98f6f5a68647f6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/account-view.ts",
+      "blob": "d67f5c414b800af02690d7eb6248238670a5e8c2",
+      "actual": [
+        [
+          "cloud/frontend/src/account-view.ts",
+          "d67f5c414b800af02690d7eb6248238670a5e8c2"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/authorized-clients-contract.ts",
+      "blob": "75c9a53ed838576136d7939088713eccddb65ee4",
+      "actual": [
+        [
+          "cloud/frontend/src/authorized-clients-contract.ts",
+          "75c9a53ed838576136d7939088713eccddb65ee4"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/authorized-clients.css",
+      "blob": "d3529de0fded1485694663cfb86c9b0ea74b197f",
+      "actual": [
+        [
+          "cloud/frontend/src/authorized-clients.css",
+          "d3529de0fded1485694663cfb86c9b0ea74b197f"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/authorized-clients.ts",
+      "blob": "40f6dbe8686358fd5f2a18e68a6b977689ba821d",
+      "actual": [
+        [
+          "cloud/frontend/src/authorized-clients.ts",
+          "40f6dbe8686358fd5f2a18e68a6b977689ba821d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/components.css",
+      "blob": "fc69e71d1c841721193e7868a76a7f2fab7fd553",
+      "actual": [
+        [
+          "cloud/frontend/src/components.css",
+          "fc69e71d1c841721193e7868a76a7f2fab7fd553"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/connector.ts",
+      "blob": "4808a30ef746cedfa09534ad497122843107e566",
+      "actual": [
+        [
+          "cloud/frontend/src/connector.ts",
+          "4808a30ef746cedfa09534ad497122843107e566"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/copy-feedback.ts",
+      "blob": "21b201cad99742ddf04576614b88378ae41360df",
+      "actual": [
+        [
+          "cloud/frontend/src/copy-feedback.ts",
+          "21b201cad99742ddf04576614b88378ae41360df"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/dashboard-core.js",
+      "blob": "d368eae126fff2ae1377081bb13745022ef8d903",
+      "actual": [
+        [
+          "cloud/frontend/src/dashboard-core.js",
+          "b15f7e96ebb722792ad77dbc333238f1505ba37f"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/dashboard.css",
+      "blob": "09de8aa4a89cd1f2d8c8664fe0aad1e592b78010",
+      "actual": [
+        [
+          "cloud/frontend/src/dashboard.css",
+          "09de8aa4a89cd1f2d8c8664fe0aad1e592b78010"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/devices.ts",
+      "blob": "be1d25cb1467c95e85a101875922461ea9877b8c",
+      "actual": [
+        [
+          "cloud/frontend/src/devices.ts",
+          "be1d25cb1467c95e85a101875922461ea9877b8c"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/email-auth-contract.ts",
+      "blob": "e9e6ddd76ccd4bed6f6fe14c46d6a2d8d237c362",
+      "actual": [
+        [
+          "cloud/frontend/src/email-auth-contract.ts",
+          "e9e6ddd76ccd4bed6f6fe14c46d6a2d8d237c362"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/email-auth-copy.ts",
+      "blob": "cf608fee11952240fab476ea9d81acbe95ffc29a",
+      "actual": [
+        [
+          "cloud/frontend/src/email-auth-copy.ts",
+          "cf608fee11952240fab476ea9d81acbe95ffc29a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/email-auth.css",
+      "blob": "df00ea8d2196754d6c4941c1e9eb7dcd8c0f35b9",
+      "actual": [
+        [
+          "cloud/frontend/src/email-auth.css",
+          "df00ea8d2196754d6c4941c1e9eb7dcd8c0f35b9"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/language.ts",
+      "blob": "c9b8dee22f0db0990957935969cdd0bc85487fef",
+      "actual": [
+        [
+          "cloud/frontend/src/language.ts",
+          "c9b8dee22f0db0990957935969cdd0bc85487fef"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/main.ts",
+      "blob": "2cb1a6ec155ed449e4ccc52c968504d4f0c150ed",
+      "actual": [
+        [
+          "cloud/frontend/src/main.ts",
+          "2cb1a6ec155ed449e4ccc52c968504d4f0c150ed"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/pairing-contract.ts",
+      "blob": "e4f09442096978d94afd35def959e14336e8fabb",
+      "actual": [
+        [
+          "cloud/frontend/src/pairing-contract.ts",
+          "e4f09442096978d94afd35def959e14336e8fabb"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/pairing.ts",
+      "blob": "663d63d2da4a3b07f313023cc5d9149603b7cb27",
+      "actual": [
+        [
+          "cloud/frontend/src/pairing.ts",
+          "e6d00e720846abd103d0d0f0baaf5d5efb8b38b0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/src/theme.ts",
+      "blob": "dc96c3d2fb2b3c151e5f9253dd8cf8e07b92dcf1",
+      "actual": [
+        [
+          "cloud/frontend/src/theme.ts",
+          "dc96c3d2fb2b3c151e5f9253dd8cf8e07b92dcf1"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/tests/email-auth-fixture.config.ts",
+      "blob": "d2c672ba14148af0549b88b79ee9bca46a47457d",
+      "actual": [
+        [
+          "cloud/frontend/tests/email-auth-fixture.config.ts",
+          "d2c672ba14148af0549b88b79ee9bca46a47457d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/tests/email-auth-fixture.ts",
+      "blob": "112608a431b9d5e70e6d2d8c022d5e739f4699e4",
+      "actual": [
+        [
+          "cloud/frontend/tests/email-auth-fixture.ts",
+          "112608a431b9d5e70e6d2d8c022d5e739f4699e4"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "frontend/vite.config.ts",
+      "blob": "1d8d1a0ca54146f84e07bc8e4e96a9371dbd35da",
+      "actual": [
+        [
+          "cloud/frontend/vite.config.ts",
+          "1d8d1a0ca54146f84e07bc8e4e96a9371dbd35da"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-linux.sh",
+      "blob": "3a5c481183e7da74c92ea98bfab563579dd1edea",
+      "actual": [
+        [
+          "agent/scripts/install-linux.sh",
+          "3a5c481183e7da74c92ea98bfab563579dd1edea"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-current-v2.candidate.sh",
+      "blob": "7f3901975722af2770cde2c0203bfd567c8f15ca",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-current-v2.candidate.sh",
+          "7f3901975722af2770cde2c0203bfd567c8f15ca"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-current.sh",
+      "blob": "54729f83a48186e48f719abfb3ceab989fe528c2",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-current.sh",
+          "54729f83a48186e48f719abfb3ceab989fe528c2"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-os-user-native-final.candidate.sh",
+      "blob": "f94e765889e9a5afc12683a29bbe5b75c91a07e9",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-os-user-native-final.candidate.sh",
+          "f94e765889e9a5afc12683a29bbe5b75c91a07e9"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-os-user-v3.candidate.sh",
+      "blob": "65dd68e4968a7c10285ac5227656eb710bd008dd",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-os-user-v3.candidate.sh",
+          "65dd68e4968a7c10285ac5227656eb710bd008dd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-pair-repair.candidate.sh",
+      "blob": "4c2c02a6125a6b511fcfb7405b48a5cdebe6926d",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-pair-repair.candidate.sh",
+          "4c2c02a6125a6b511fcfb7405b48a5cdebe6926d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-preview1-current.sh",
+      "blob": "0ab70004d5f0cf58770e3c79e55b8e07cc582ccf",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-preview1-current.sh",
+          "0ab70004d5f0cf58770e3c79e55b8e07cc582ccf"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-root-profile.candidate.sh",
+      "blob": "860de915904f60537264bc4bca895236d9539697",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-root-profile.candidate.sh",
+          "860de915904f60537264bc4bca895236d9539697"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-v0.1.0.sh",
+      "blob": "54729f83a48186e48f719abfb3ceab989fe528c2",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-v0.1.0.sh",
+          "54729f83a48186e48f719abfb3ceab989fe528c2"
+        ],
+        [
+          "cloud/scripts/install-remote-linux-v0.1.0.sh",
+          "54729f83a48186e48f719abfb3ceab989fe528c2"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-v0.2.0.sh",
+      "blob": "bbe3758d388ba401656fa1d34f0625ff18d2821d",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-v0.2.0.sh",
+          "bbe3758d388ba401656fa1d34f0625ff18d2821d"
+        ],
+        [
+          "cloud/scripts/install-remote-linux-v0.2.0.sh",
+          "bbe3758d388ba401656fa1d34f0625ff18d2821d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-v0.2.2.sh",
+      "blob": "871997d881aafd0f6f423c94053e910d7690b246",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-v0.2.2.sh",
+          "871997d881aafd0f6f423c94053e910d7690b246"
+        ],
+        [
+          "cloud/scripts/install-remote-linux-v0.2.2.sh",
+          "871997d881aafd0f6f423c94053e910d7690b246"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux-v0.2.3.sh",
+      "blob": "443c8ecdf798d30795a27ea2043d531a13785cd5",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux-v0.2.3.sh",
+          "443c8ecdf798d30795a27ea2043d531a13785cd5"
+        ],
+        [
+          "cloud/scripts/install-remote-linux-v0.2.3.sh",
+          "443c8ecdf798d30795a27ea2043d531a13785cd5"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-linux.sh",
+      "blob": "45c44af3972d5c0aa3af9e2aa1a97a5142131b07",
+      "actual": [
+        [
+          "agent/scripts/install-remote-linux.sh",
+          "45c44af3972d5c0aa3af9e2aa1a97a5142131b07"
+        ],
+        [
+          "cloud/scripts/install-remote-linux.sh",
+          "45c44af3972d5c0aa3af9e2aa1a97a5142131b07"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-current.ps1",
+      "blob": "f0ef95fce930a6dce5e2629c49cc8a68d7a13432",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-current.ps1",
+          "f0ef95fce930a6dce5e2629c49cc8a68d7a13432"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-os-user-candidate.ps1",
+      "blob": "1350fcb8fbc2d2adc7809497789e25eff5773ed8",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-os-user-candidate.ps1",
+          "1350fcb8fbc2d2adc7809497789e25eff5773ed8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-os-user-final-candidate.ps1",
+      "blob": "9a1f370c18c86f36fc70db767fddd98075b150b6",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-os-user-final-candidate.ps1",
+          "9a1f370c18c86f36fc70db767fddd98075b150b6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-persistent-v2.ps1",
+      "blob": "2144332963dfa293712bf6dd1d64031bb7d95df6",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-persistent-v2.ps1",
+          "2144332963dfa293712bf6dd1d64031bb7d95df6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-preview1-current.ps1",
+      "blob": "cb13b7845cc622378699ebae9ad7bcc07c81c526",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-preview1-current.ps1",
+          "cb13b7845cc622378699ebae9ad7bcc07c81c526"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.1.0.ps1",
+      "blob": "f0ef95fce930a6dce5e2629c49cc8a68d7a13432",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.1.0.ps1",
+          "f0ef95fce930a6dce5e2629c49cc8a68d7a13432"
+        ],
+        [
+          "cloud/scripts/install-remote-windows-v0.1.0.ps1",
+          "f0ef95fce930a6dce5e2629c49cc8a68d7a13432"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.2.0.ps1",
+      "blob": "9dadc6f18d5301867b5b367f0c406d6bdf7f530a",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.2.0.ps1",
+          "9dadc6f18d5301867b5b367f0c406d6bdf7f530a"
+        ],
+        [
+          "cloud/scripts/install-remote-windows-v0.2.0.ps1",
+          "9dadc6f18d5301867b5b367f0c406d6bdf7f530a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.2.1-candidate.ps1",
+      "blob": "33552cde5cc7a8b00138963494e137de138a44e3",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.2.1-candidate.ps1",
+          "33552cde5cc7a8b00138963494e137de138a44e3"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.2.1.ps1",
+      "blob": "9485c0cac3bbe8956045d1ab14ef9ef83ca3df31",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.2.1.ps1",
+          "9485c0cac3bbe8956045d1ab14ef9ef83ca3df31"
+        ],
+        [
+          "cloud/scripts/install-remote-windows-v0.2.1.ps1",
+          "9485c0cac3bbe8956045d1ab14ef9ef83ca3df31"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.2.2-candidate.ps1",
+      "blob": "9c6a2b84bdd9198fffa8e78e0016fb14472a01a1",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.2.2-candidate.ps1",
+          "9c6a2b84bdd9198fffa8e78e0016fb14472a01a1"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.2.2.ps1",
+      "blob": "b4972907cc8b6dc1ac94d0da4f1fa3b68d6f8541",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.2.2.ps1",
+          "b4972907cc8b6dc1ac94d0da4f1fa3b68d6f8541"
+        ],
+        [
+          "cloud/scripts/install-remote-windows-v0.2.2.ps1",
+          "b4972907cc8b6dc1ac94d0da4f1fa3b68d6f8541"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.2.3-candidate.ps1",
+      "blob": "2e68063db406d4b470e08aa84c4e3c08c0d70838",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.2.3-candidate.ps1",
+          "2e68063db406d4b470e08aa84c4e3c08c0d70838"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows-v0.2.3.ps1",
+      "blob": "301ad68a34c67e3b07661fe430cb1fdb71f8f544",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows-v0.2.3.ps1",
+          "301ad68a34c67e3b07661fe430cb1fdb71f8f544"
+        ],
+        [
+          "cloud/scripts/install-remote-windows-v0.2.3.ps1",
+          "301ad68a34c67e3b07661fe430cb1fdb71f8f544"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/install-remote-windows.ps1",
+      "blob": "ce58345d72d795f61671948add19cb90f576e8f3",
+      "actual": [
+        [
+          "agent/scripts/install-remote-windows.ps1",
+          "ce58345d72d795f61671948add19cb90f576e8f3"
+        ],
+        [
+          "cloud/scripts/install-remote-windows.ps1",
+          "ce58345d72d795f61671948add19cb90f576e8f3"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/windows-boot-task.ps1",
+      "blob": "97704bb2920391996da3900d8667a73ae935cc61",
+      "actual": [
+        [
+          "agent/scripts/windows-boot-task.ps1",
+          "97704bb2920391996da3900d8667a73ae935cc61"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "scripts/windows-os-user-boot-task.ps1",
+      "blob": "0efec4c50f3980af10661b59963bedd1ccc8fbb0",
+      "actual": [
+        [
+          "agent/scripts/windows-os-user-boot-task.ps1",
+          "0efec4c50f3980af10661b59963bedd1ccc8fbb0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/account_auth.rs",
+      "blob": "9ee598defb0864cd6937ec1d2a475b30d98d4029",
+      "actual": [
+        [
+          "cloud/src/account_auth.rs",
+          "9ee598defb0864cd6937ec1d2a475b30d98d4029"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/account_http.rs",
+      "blob": "22d9fa22233d033a8268f2d2ca905b9bd5922952",
+      "actual": [
+        [
+          "cloud/src/account_http.rs",
+          "22d9fa22233d033a8268f2d2ca905b9bd5922952"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/account_mail.rs",
+      "blob": "2403d22e2b68a0c075a04d1ace1b11bcb57b4484",
+      "actual": [
+        [
+          "cloud/src/account_mail.rs",
+          "2403d22e2b68a0c075a04d1ace1b11bcb57b4484"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/agent_state.rs",
+      "blob": "4a36b8feaf31b5486a0d040ef1d6a4fb00c5c897",
+      "actual": [
+        [
+          "agent/src/agent_state.rs",
+          "4a36b8feaf31b5486a0d040ef1d6a4fb00c5c897"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/agent_state_unix.rs",
+      "blob": "adb28e8e9ed2097823658cc8685ce978c9e51b82",
+      "actual": [
+        [
+          "agent/src/agent_state_unix.rs",
+          "adb28e8e9ed2097823658cc8685ce978c9e51b82"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/agent_state_windows.rs",
+      "blob": "9b697cfe171b34887577bc86b3ef7e19800c4c11",
+      "actual": [
+        [
+          "agent/src/agent_state_windows.rs",
+          "9b697cfe171b34887577bc86b3ef7e19800c4c11"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/agent_state_windows_case_rename.rs",
+      "blob": "ac32da8759c03f2978a7a1c46d100b71e66c26a0",
+      "actual": [
+        [
+          "agent/src/agent_state_windows_case_rename.rs",
+          "ac32da8759c03f2978a7a1c46d100b71e66c26a0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/agent_state_windows_install.rs",
+      "blob": "e3aec729babfec84b14ac9595e26d00815f2a75c",
+      "actual": [
+        [
+          "agent/src/agent_state_windows_install.rs",
+          "be9de8faf61f133e8c25b3edc5e9bda1b1aa32e9"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/agent_state_windows_text.rs",
+      "blob": "1b394c93dc891c89768bd61ce361cd9e93bd0cd8",
+      "actual": [
+        [
+          "agent/src/agent_state_windows_text.rs",
+          "1b394c93dc891c89768bd61ce361cd9e93bd0cd8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/bin/agent.rs",
+      "blob": "f313b2d10ffd82b19f76b4855988ff4169de11fd",
+      "actual": [
+        [
+          "agent/src/bin/agent.rs",
+          "15c8f3ce7159cf1724721b8d897ab18a2f166976"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/bin/agent/install.rs",
+      "blob": "32aae355ddaef0e35fd970b3515a0307f2d8c4b2",
+      "actual": [
+        [
+          "agent/src/bin/agent/install.rs",
+          "f8bb1ebd5e9b2586c44da610e1bd1103d3c1e2b5"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/bin/agent/install_windows.rs",
+      "blob": "aaa744809741cf3a510e400bb41cc68ed0a90e23",
+      "actual": [
+        [
+          "agent/src/bin/agent/install_windows.rs",
+          "365c01eccb22f429154df55ce8b7400f32f3b582"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/bin/agent/platform.rs",
+      "blob": "69d445cf5bcf81f16ac71a21a997cd07c80f4c4d",
+      "actual": [
+        [
+          "agent/src/bin/agent/platform.rs",
+          "69d445cf5bcf81f16ac71a21a997cd07c80f4c4d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/bin/agent_tray.rs",
+      "blob": "4d9d261c1924ff34b82241fda0a252a64554f334",
+      "actual": [
+        [
+          "agent/src/bin/agent_tray.rs",
+          "71ccf1410f8014772706146245ec8e429119d3a8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/bin/auth_server.rs",
+      "blob": "77c1cfb0ef86f4423c0deddb2532cf4682e64a2b",
+      "actual": [
+        [
+          "cloud/src/bin/auth_server.rs",
+          "1338fe10e83030296d36d06a0ee9a9c9cebfa14e"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/bin/server.rs",
+      "blob": "1707edbdfe523ca575d4546a10201b4845b33059",
+      "actual": [
+        [
+          "cloud/src/bin/server.rs",
+          "f2db5772a968164cf896fbbff097bb22f9792b7d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/calls.rs",
+      "blob": "ca5f1dbd1f1f2fb6ba0574a7fb1ed13d75a9020a",
+      "actual": [
+        [
+          "cloud/src/calls.rs",
+          "ca5f1dbd1f1f2fb6ba0574a7fb1ed13d75a9020a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/cimd.rs",
+      "blob": "10c4d3ccd7a87525cfe0201fa6290e20348227c6",
+      "actual": [
+        [
+          "cloud/src/cimd.rs",
+          "10c4d3ccd7a87525cfe0201fa6290e20348227c6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/command_policy/posix.rs",
+      "blob": "71b066987abecfd118443018d2ad89523b239f3f",
+      "actual": [
+        [
+          "agent/src/command_policy/posix.rs",
+          "71b066987abecfd118443018d2ad89523b239f3f"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/command_policy/windows.rs",
+      "blob": "c0a9424fb1c5021f8ea9dc623412fba90161a85b",
+      "actual": [
+        [
+          "agent/src/command_policy/windows.rs",
+          "c0a9424fb1c5021f8ea9dc623412fba90161a85b"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/command_policy/windows_ast_worker.ps1",
+      "blob": "7dad51ba6ba4b5bc842f3c510bb428cbf2b60f5f",
+      "actual": [
+        [
+          "agent/src/command_policy/windows_ast_worker.ps1",
+          "7dad51ba6ba4b5bc842f3c510bb428cbf2b60f5f"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/dashboard_assets.rs",
+      "blob": "4025a97f9b545e1ad14aaa53ad773bbc78d3c9d1",
+      "actual": [
+        [
+          "cloud/src/dashboard_assets.rs",
+          "4025a97f9b545e1ad14aaa53ad773bbc78d3c9d1"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/db.rs",
+      "blob": "f8a32df719c9c62e63ea73b40e09f414f3857131",
+      "actual": [
+        [
+          "cloud/src/db.rs",
+          "f8a32df719c9c62e63ea73b40e09f414f3857131"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/device_binding.rs",
+      "blob": "75be19dbead30c88b506aa7e1c13db70ae5b580c",
+      "actual": [
+        [
+          "cloud/src/device_binding.rs",
+          "75be19dbead30c88b506aa7e1c13db70ae5b580c"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/device_config.rs",
+      "blob": "b16acb7af571e4f2f3d1cf6bace382a80323ceb7",
+      "actual": [
+        [
+          "agent/src/device_config.rs",
+          "b16acb7af571e4f2f3d1cf6bace382a80323ceb7"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/documents.rs",
+      "blob": "8cf334b12c050f33755cb68858d43dc2d58d4dc1",
+      "actual": [
+        [
+          "agent/src/documents.rs",
+          "8cf334b12c050f33755cb68858d43dc2d58d4dc1"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/docx_edit.rs",
+      "blob": "c396ba64204dbf132c92971d073ea79e2fcddd5b",
+      "actual": [
+        [
+          "agent/src/docx_edit.rs",
+          "c396ba64204dbf132c92971d073ea79e2fcddd5b"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/edit.rs",
+      "blob": "a54fef794c03627446988f9dfdb1139a861654a0",
+      "actual": [
+        [
+          "agent/src/edit.rs",
+          "a54fef794c03627446988f9dfdb1139a861654a0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/excel_date.rs",
+      "blob": "63ec83ff6da4fd0971a92795a63f197b24f7aafb",
+      "actual": [
+        [
+          "agent/src/excel_date.rs",
+          "63ec83ff6da4fd0971a92795a63f197b24f7aafb"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/excel_edit.rs",
+      "blob": "868dbfd2b4021271198b6b8934f4f04ce4e31443",
+      "actual": [
+        [
+          "agent/src/excel_edit.rs",
+          "868dbfd2b4021271198b6b8934f4f04ce4e31443"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/excel_hyperlinks.rs",
+      "blob": "1d9ca801635378c8796a2588fa70b538e84f5909",
+      "actual": [
+        [
+          "agent/src/excel_hyperlinks.rs",
+          "1d9ca801635378c8796a2588fa70b538e84f5909"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/excel_read.rs",
+      "blob": "71f93a83235ef4600ffc587f51d699f078aa9740",
+      "actual": [
+        [
+          "agent/src/excel_read.rs",
+          "71f93a83235ef4600ffc587f51d699f078aa9740"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/excel_text_escapes.rs",
+      "blob": "612eff9336b9735fb00d1c4e6f0903baf251e59a",
+      "actual": [
+        [
+          "agent/src/excel_text_escapes.rs",
+          "612eff9336b9735fb00d1c4e6f0903baf251e59a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/file_view.rs",
+      "blob": "b98a5e1e43a34e14e581519c551c80bbfa92b961",
+      "actual": [
+        [
+          "agent/src/file_view.rs",
+          "b98a5e1e43a34e14e581519c551c80bbfa92b961"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/full_runtime_client.rs",
+      "blob": "40def04a106520fdfa3073beec769f6ad5ec88fc",
+      "actual": [
+        [
+          "agent/src/full_runtime_client.rs",
+          "fa383383781ca8f151ce76f6e7a45e892bd2f01a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/history.rs",
+      "blob": "ece3040fc62f2461593a1f12c83e7fa26d8f4891",
+      "actual": [
+        [
+          "agent/src/history.rs",
+          "6b5705f53361bb9f564a6d2cf12bdf550c8b5a69"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/image_apng.rs",
+      "blob": "29c87133bd25eda11b128ac627e4993fb159a4bd",
+      "actual": [
+        [
+          "agent/src/image_apng.rs",
+          "29c87133bd25eda11b128ac627e4993fb159a4bd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/image_write.rs",
+      "blob": "e341b054fae6ef125050eb2ae3998936cbe14178",
+      "actual": [
+        [
+          "agent/src/image_write.rs",
+          "e341b054fae6ef125050eb2ae3998936cbe14178"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/lib.rs",
+      "blob": "ed042ec44dacb60ac3f6a52849b5220a9f2b4dcd",
+      "actual": [
+        [
+          "agent/src/lib.rs",
+          "f4bfbf8bf5f22379cc225ff631274a0c228e2525"
+        ],
+        [
+          "cloud/src/lib.rs",
+          "e065a603b94e122d824e9e9d780de50f52cafce0"
+        ],
+        [
+          "agent/protocol/src/lib.rs",
+          "8d356c81d2ebaeadb09d035a1db9e5ee4204e10e"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/local_policy.rs",
+      "blob": "602b8d1dc2629f9b065c4f0b8fcb3405dcbea192",
+      "actual": [
+        [
+          "agent/src/local_policy.rs",
+          "602b8d1dc2629f9b065c4f0b8fcb3405dcbea192"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/local_policy_os_user.rs",
+      "blob": "dff4a0a2bbbe81ad28bbac97e145452880ea2098",
+      "actual": [
+        [
+          "agent/src/local_policy_os_user.rs",
+          "dff4a0a2bbbe81ad28bbac97e145452880ea2098"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/named_server.rs",
+      "blob": "1b32af78ed39a373ef022ad4b371cd0ace9d2f2c",
+      "actual": [
+        [
+          "cloud/src/named_server.rs",
+          "1b32af78ed39a373ef022ad4b371cd0ace9d2f2c"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/oauth_db.rs",
+      "blob": "1e5e889a145d80dc7ab5bdf77a042da4213c8f91",
+      "actual": [
+        [
+          "cloud/src/oauth_db.rs",
+          "1e5e889a145d80dc7ab5bdf77a042da4213c8f91"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/oauth_issuer.rs",
+      "blob": "2535a7d330bbacec558f7be925c9abe8cf15615d",
+      "actual": [
+        [
+          "cloud/src/oauth_issuer.rs",
+          "2535a7d330bbacec558f7be925c9abe8cf15615d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/oauth_resource.rs",
+      "blob": "a6aea6941f838897f48a5503e3c28f5c6c9bfb20",
+      "actual": [
+        [
+          "cloud/src/oauth_resource.rs",
+          "a6aea6941f838897f48a5503e3c28f5c6c9bfb20"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/office_search.rs",
+      "blob": "fa39f1d77ace25f10faf4d834ef77dafd9f86cb7",
+      "actual": [
+        [
+          "agent/src/office_search.rs",
+          "fa39f1d77ace25f10faf4d834ef77dafd9f86cb7"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/oidc_login.rs",
+      "blob": "42a34ffa8b07a7958680fbfaf876a8eb9f148c6d",
+      "actual": [
+        [
+          "cloud/src/oidc_login.rs",
+          "42a34ffa8b07a7958680fbfaf876a8eb9f148c6d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/os_user_file_kernel.rs",
+      "blob": "cfcc0c33343c2362726b3138fb01e726fbdb86b2",
+      "actual": [
+        [
+          "agent/src/os_user_file_kernel.rs",
+          "196097a3de9319ef31c17ad0e682a9f300478005"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/os_user_kernel.rs",
+      "blob": "2586ec9145960979cee74ac9bf42e5f9c55d1306",
+      "actual": [
+        [
+          "agent/src/os_user_kernel.rs",
+          "209350eb82accf95b37d0a64c47e75425ba346ab"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/os_user_path.rs",
+      "blob": "e83f6bbb4a583d7f00a47f0fb4a946e8d780a4fe",
+      "actual": [
+        [
+          "agent/src/os_user_path.rs",
+          "e83f6bbb4a583d7f00a47f0fb4a946e8d780a4fe"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/os_user_path_unix.rs",
+      "blob": "805964498c36033e10d646a991adb9ab11aa322e",
+      "actual": [
+        [
+          "agent/src/os_user_path_unix.rs",
+          "805964498c36033e10d646a991adb9ab11aa322e"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/os_user_path_windows.rs",
+      "blob": "50f393d5332d6474e645e1a6270a88108831af23",
+      "actual": [
+        [
+          "agent/src/os_user_path_windows.rs",
+          "50f393d5332d6474e645e1a6270a88108831af23"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/os_user_windows_write.rs",
+      "blob": "81543d95fded5a9c9583f3f48daa4f4e27d4f9cd",
+      "actual": [
+        [
+          "agent/src/os_user_windows_write.rs",
+          "81543d95fded5a9c9583f3f48daa4f4e27d4f9cd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/pdf_font_metrics.rs",
+      "blob": "ac0f6073cd57672f8105eff1620ce36ac890d72a",
+      "actual": [
+        [
+          "agent/src/pdf_font_metrics.rs",
+          "ac0f6073cd57672f8105eff1620ce36ac890d72a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/pdf_images.rs",
+      "blob": "9a60dc14e521127f8bb626eda090da4a18e10ba9",
+      "actual": [
+        [
+          "agent/src/pdf_images.rs",
+          "9a60dc14e521127f8bb626eda090da4a18e10ba9"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/pdf_markdown.rs",
+      "blob": "fad2e538b2db479a5a267374a975e126e5767a9b",
+      "actual": [
+        [
+          "agent/src/pdf_markdown.rs",
+          "fad2e538b2db479a5a267374a975e126e5767a9b"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/pdf_markdown_images.rs",
+      "blob": "83241169607bfd5a8269798f1bebaac2b48185c4",
+      "actual": [
+        [
+          "agent/src/pdf_markdown_images.rs",
+          "83241169607bfd5a8269798f1bebaac2b48185c4"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/pdf_render_options.rs",
+      "blob": "10122a94809d53dfa93066eef4fddb050ca23044",
+      "actual": [
+        [
+          "agent/src/pdf_render_options.rs",
+          "10122a94809d53dfa93066eef4fddb050ca23044"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/pdf_unicode.rs",
+      "blob": "e985b8008d22887f9a1f27e79b979d1a5ecfa0fb",
+      "actual": [
+        [
+          "agent/src/pdf_unicode.rs",
+          "e985b8008d22887f9a1f27e79b979d1a5ecfa0fb"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/pdf_worker.rs",
+      "blob": "119b3ef0373728fe0899d84413d564bdef92f0da",
+      "actual": [
+        [
+          "agent/src/pdf_worker.rs",
+          "119b3ef0373728fe0899d84413d564bdef92f0da"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/process.rs",
+      "blob": "b9bfbb14424da67fdf6fdd0e5254c8b3ea2ceba7",
+      "actual": [
+        [
+          "agent/src/process.rs",
+          "b7d775413343ba4fe192426144ff9311cae5f253"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/process/os_user_terminal_tests.rs",
+      "blob": "ed569e8eeaebb0bbaad19c87cf81574799abb7a2",
+      "actual": [
+        [
+          "agent/src/process/os_user_terminal_tests.rs",
+          "ed569e8eeaebb0bbaad19c87cf81574799abb7a2"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/process/os_user_terminal_windows_tests.rs",
+      "blob": "7130b9fe097f7b38aab8751c2098f1e67bbd7c88",
+      "actual": [
+        [
+          "agent/src/process/os_user_terminal_windows_tests.rs",
+          "7130b9fe097f7b38aab8751c2098f1e67bbd7c88"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/process/unix.rs",
+      "blob": "f5a9309bb4c92ea7e659d6ac2fab1ef257a970aa",
+      "actual": [
+        [
+          "agent/src/process/unix.rs",
+          "f5a9309bb4c92ea7e659d6ac2fab1ef257a970aa"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/process/windows.rs",
+      "blob": "8196e6319a139298e994ae633e90ed439c258a81",
+      "actual": [
+        [
+          "agent/src/process/windows.rs",
+          "8196e6319a139298e994ae633e90ed439c258a81"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/process/windows/pipe.rs",
+      "blob": "b216d30f64cfb9ced5f479c7bc1420cade0b450d",
+      "actual": [
+        [
+          "agent/src/process/windows/pipe.rs",
+          "b216d30f64cfb9ced5f479c7bc1420cade0b450d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/process/windows/security.rs",
+      "blob": "5d3bb5112f326e79c51c838d4a3ded8015aa47a8",
+      "actual": [
+        [
+          "agent/src/process/windows/security.rs",
+          "5d3bb5112f326e79c51c838d4a3ded8015aa47a8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/public_net.rs",
+      "blob": "61e236d9a75d19a54f7496874f8890fb1c87ff23",
+      "actual": [
+        [
+          "agent/protocol/src/public_net.rs",
+          "61e236d9a75d19a54f7496874f8890fb1c87ff23"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/relay.rs",
+      "blob": "237fad8f115a65ea311b98795f8a318e962c8827",
+      "actual": [
+        [
+          "cloud/src/relay.rs",
+          "fd920af4c492614e57ec016a1b10eb02afa56069"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/search.rs",
+      "blob": "2d8c101140397a121fe7114008a9498bbdcf08ea",
+      "actual": [
+        [
+          "agent/src/search.rs",
+          "dcc983ce6988529bd08bc23ab21115c371a41787"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/support.rs",
+      "blob": "ed5b6812b7f7e346bfa371093029cc339478ff0d",
+      "actual": [
+        [
+          "cloud/src/support.rs",
+          "ed5b6812b7f7e346bfa371093029cc339478ff0d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/tenant_migration.rs",
+      "blob": "c8c588766a38ed04b85e8263f886c6d8c19edf18",
+      "actual": [
+        [
+          "cloud/src/tenant_migration.rs",
+          "c8c588766a38ed04b85e8263f886c6d8c19edf18"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/tenant_scope.rs",
+      "blob": "b73a1695cc10026c956bb71ab1716f63cfbd9d35",
+      "actual": [
+        [
+          "cloud/src/tenant_scope.rs",
+          "b73a1695cc10026c956bb71ab1716f63cfbd9d35"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/tls.rs",
+      "blob": "7932baad40165bf9772e9728794c9322c1e4d182",
+      "actual": [
+        [
+          "cloud/src/tls.rs",
+          "7932baad40165bf9772e9728794c9322c1e4d182"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/tls_client.rs",
+      "blob": "38516a7c58a4a16b7a4641687fbe837f6270f034",
+      "actual": [
+        [
+          "agent/src/tls_client.rs",
+          "38516a7c58a4a16b7a4641687fbe837f6270f034"
+        ],
+        [
+          "agent/protocol/src/tls_client.rs",
+          "38516a7c58a4a16b7a4641687fbe837f6270f034"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/tools.rs",
+      "blob": "35fe138e9c7773ce5fccaa244a94bc5576343f84",
+      "actual": [
+        [
+          "agent/src/tools.rs",
+          "3c4f0670e2a01561acc6c184034f3f99c95ff1da"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/url_read.rs",
+      "blob": "931a583d07589b104be4660ed28ac426bf3b2ffb",
+      "actual": [
+        [
+          "agent/src/url_read.rs",
+          "931a583d07589b104be4660ed28ac426bf3b2ffb"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/wire.rs",
+      "blob": "2c57adeac7005e7477c7b0c11d3cc58ace1e59ac",
+      "actual": [
+        [
+          "agent/protocol/src/wire.rs",
+          "d062cd559c8876b57a363ce9ca2b91bc8fd47676"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/wire_full_runtime.rs",
+      "blob": "96769d43a91355a406cd554bd561b9ef48d28c06",
+      "actual": [
+        [
+          "agent/protocol/src/wire_full_runtime.rs",
+          "96769d43a91355a406cd554bd561b9ef48d28c06"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "src/wire_secret.rs",
+      "blob": "3041689778848d4b84fc3dc41d2024de95f7bc27",
+      "actual": [
+        [
+          "agent/protocol/src/wire_secret.rs",
+          "c24b63b569e20ec74c14373f01903fdc9319b559"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "tests/account-auth-proof/Cargo.lock",
+      "blob": "fdb9bf23b19c7420866252c67c06ff42407921ed",
+      "actual": [],
+      "proposed_if_missing": "cloud/tests/account-auth-proof/Cargo.lock",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/account-auth-proof/Cargo.toml",
+      "blob": "5d80cb592cf26d2a6e49a96ebc851bdbe6e08f11",
+      "actual": [],
+      "proposed_if_missing": "cloud/tests/account-auth-proof/Cargo.toml",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/account-auth-proof/src/lib.rs",
+      "blob": "1e5d02bf1ad6c437bc8b44e5d5d856eb7e870a5f",
+      "actual": [],
+      "proposed_if_missing": "cloud/tests/account-auth-proof/src/lib.rs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/account-auth-proof/src/tenant_tests.rs",
+      "blob": "6e8572fa4a659bcc93bacbebd3d1be4bf6890f0f",
+      "actual": [],
+      "proposed_if_missing": "cloud/tests/account-auth-proof/src/tenant_tests.rs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/anchored_prefix_benchmark.py",
+      "blob": "b27b5918fc9cf056e870193f3abb7dcc321038d4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/anchored_prefix_benchmark.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/apng_write_parity.py",
+      "blob": "9378b2a3c20a510338d416234b36817ca1e04131",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/apng_write_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/binary_write_parity.py",
+      "blob": "484d18060e2371d689a05a60958658486ddea1da",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/binary_write_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_rgb565_fixture.json",
+      "blob": "9513069f41f35f0139ee0fa67d674c852df448f4",
+      "actual": [
+        [
+          "agent/tests/bmp_rgb565_fixture.json",
+          "9513069f41f35f0139ee0fa67d674c852df448f4"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_rgb565_parity.py",
+      "blob": "d15de2e9f645b609652e214e82dbb832f5468257",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/bmp_rgb565_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_rle4_fixture.json",
+      "blob": "6398a4e8af64040518e67362f4dee86ee649738c",
+      "actual": [
+        [
+          "agent/tests/bmp_rle4_fixture.json",
+          "6398a4e8af64040518e67362f4dee86ee649738c"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_rle4_parity.py",
+      "blob": "6d8d83df4860553f40743d567fb7e1eb9e650afe",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/bmp_rle4_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_rle8_fixture.json",
+      "blob": "d715d9e0c488df273f9af33a9f46738b0ec31fac",
+      "actual": [
+        [
+          "agent/tests/bmp_rle8_fixture.json",
+          "d715d9e0c488df273f9af33a9f46738b0ec31fac"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_rle8_parity.py",
+      "blob": "174f159ee3c690a0394d53d0dcd71b8811c0c683",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/bmp_rle8_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_standard_bitfields_fixture.json",
+      "blob": "c4bc4390913834c5c38081759f2abf42b9bee102",
+      "actual": [
+        [
+          "agent/tests/bmp_standard_bitfields_fixture.json",
+          "c4bc4390913834c5c38081759f2abf42b9bee102"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/bmp_standard_bitfields_parity.py",
+      "blob": "4f352e828c0a67605c2de2a44e45f8b3967f81d3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/bmp_standard_bitfields_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/cimd.py",
+      "blob": "ba59b86266a4d6350d2c5da371f2ee88ae963abc",
+      "actual": [
+        [
+          "cloud/tests/cimd.py",
+          "ba59b86266a4d6350d2c5da371f2ee88ae963abc"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/client_core_tls.py",
+      "blob": "d02f1b3acd54562d12f280745157447f039b317d",
+      "actual": [
+        [
+          "agent/tests/client_core_tls.py",
+          "d02f1b3acd54562d12f280745157447f039b317d"
+        ],
+        [
+          "cloud/tests/client_core_tls.py",
+          "d02f1b3acd54562d12f280745157447f039b317d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/complex_file_parity.py",
+      "blob": "07d22de7944d70c81f5790e546f18d80c38a0f4c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/complex_file_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/create_directory_wire_native.py",
+      "blob": "a5b65f4eb840d1bc307baf5126f93c47e1b2d0e1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/create_directory_wire_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/crlf_search_parity.py",
+      "blob": "238742e7b339c522020b3eba1ebb7c560418c60b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/crlf_search_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/cross_volume_move_parity.py",
+      "blob": "a358c842dce16888acf819e2f0af74923abd1ce1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/cross_volume_move_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_apple_preview.py",
+      "blob": "248d590b3a319bf0c7e9effa73709344cd9e8fa4",
+      "actual": [
+        [
+          "cloud/tests/dashboard_apple_preview.py",
+          "248d590b3a319bf0c7e9effa73709344cd9e8fa4"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_authorized_clients.py",
+      "blob": "aeb4081bb3708e48384f9019d0abab9af118000f",
+      "actual": [
+        [
+          "cloud/tests/dashboard_authorized_clients.py",
+          "aeb4081bb3708e48384f9019d0abab9af118000f"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_connector_copy.py",
+      "blob": "488d85f0c8d73c5218e4ed3802724cdaf0d21e13",
+      "actual": [
+        [
+          "cloud/tests/dashboard_connector_copy.py",
+          "488d85f0c8d73c5218e4ed3802724cdaf0d21e13"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_device_dialog.py",
+      "blob": "c9c18f4e02fa068980b3dd3048166eb720e6e1e5",
+      "actual": [
+        [
+          "cloud/tests/dashboard_device_dialog.py",
+          "c9c18f4e02fa068980b3dd3048166eb720e6e1e5"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_email_account.py",
+      "blob": "86aa8bca38098066306897a81381aee1db12e237",
+      "actual": [
+        [
+          "cloud/tests/dashboard_email_account.py",
+          "86aa8bca38098066306897a81381aee1db12e237"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_email_auth_fixture.py",
+      "blob": "927db25c7c3f09d54cfe6bbb45de1adcf66ad6fa",
+      "actual": [
+        [
+          "cloud/tests/dashboard_email_auth_fixture.py",
+          "927db25c7c3f09d54cfe6bbb45de1adcf66ad6fa"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_form_validation.py",
+      "blob": "378f90fcf2de23fbdd5dd8864be6b6b564c37b42",
+      "actual": [
+        [
+          "cloud/tests/dashboard_form_validation.py",
+          "378f90fcf2de23fbdd5dd8864be6b6b564c37b42"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_i18n.py",
+      "blob": "2f792cf5ee9e06b566be9aa1e234fe2d4947c992",
+      "actual": [
+        [
+          "cloud/tests/dashboard_i18n.py",
+          "2f792cf5ee9e06b566be9aa1e234fe2d4947c992"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_mobile.py",
+      "blob": "1b42a4009e3945f38a1abb206d6fb9c63f18ddd8",
+      "actual": [
+        [
+          "cloud/tests/dashboard_mobile.py",
+          "1b42a4009e3945f38a1abb206d6fb9c63f18ddd8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_pair_scope.py",
+      "blob": "98ea984a5c4a7d552089a9784c334d97b0bae797",
+      "actual": [
+        [
+          "cloud/tests/dashboard_pair_scope.py",
+          "98ea984a5c4a7d552089a9784c334d97b0bae797"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_release_notice.py",
+      "blob": "79517529f7bd888fa7be6ba38ce480fccb15ff71",
+      "actual": [
+        [
+          "cloud/tests/dashboard_release_notice.py",
+          "79517529f7bd888fa7be6ba38ce480fccb15ff71"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/dashboard_session_theme.py",
+      "blob": "5cfe5bbd28c6a96d15e52cf47a6e4091d7cf2c6f",
+      "actual": [
+        [
+          "cloud/tests/dashboard_session_theme.py",
+          "5cfe5bbd28c6a96d15e52cf47a6e4091d7cf2c6f"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/device_metadata_parity.py",
+      "blob": "0ecaaa976863935fb34d0ddee9354caedfb78fa3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/device_metadata_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/device_release_notice.py",
+      "blob": "f25d7e7138b352fa735e39a9517cac30a23906ae",
+      "actual": [
+        [
+          "cloud/tests/device_release_notice.py",
+          "f25d7e7138b352fa735e39a9517cac30a23906ae"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/direct_list_alias_native.py",
+      "blob": "ed406afea163a1e0adbffed06ac54924ec4d347d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/direct_list_alias_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/direct_list_alias_parity.py",
+      "blob": "c664af84d188ebd42926c0fb9b150b257f679ce9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/direct_list_alias_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/direct_list_alias_race.py",
+      "blob": "24c7aafecc1cc8bbad3c51b35b89067532add457",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/direct_list_alias_race.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/document_response_parity.py",
+      "blob": "20adaeed6bbc193502543c856b50051b77d9313a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/document_response_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_entity_search_native.py",
+      "blob": "90f41e7c1ce2a9dd76d3b59c39bc695c030d3d8c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/docx_entity_search_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_heading_parity.py",
+      "blob": "cdc772d03dec3841861fe7be4f30db5832632abd",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/docx_heading_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_kb_rounding_native.py",
+      "blob": "d7a4b7f6293718cd5ab6f11dade91464e934be3a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/docx_kb_rounding_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_kb_rounding_parity.py",
+      "blob": "18207ffb8949d676cdf1f6185a303170a7a1f257",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/docx_kb_rounding_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_metadata_fixture.json",
+      "blob": "140c96eab8f6f7a7b897f73cd40895d726f3d9a8",
+      "actual": [
+        [
+          "agent/tests/docx_metadata_fixture.json",
+          "140c96eab8f6f7a7b897f73cd40895d726f3d9a8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_metadata_parity.py",
+      "blob": "de5306b7bf11d18e04cf062321bebb53e5f37dd4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/docx_metadata_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_metadata_reference.json",
+      "blob": "34ced75e6ccefda74f4f095b6726ca01b0266da8",
+      "actual": [
+        [
+          "agent/tests/docx_metadata_reference.json",
+          "34ced75e6ccefda74f4f095b6726ca01b0266da8"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_outline_fixture.json",
+      "blob": "b68e93969f67759e5b6901277e22f145c52e1f38",
+      "actual": [
+        [
+          "agent/tests/docx_outline_fixture.json",
+          "b68e93969f67759e5b6901277e22f145c52e1f38"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_whitespace_parity.py",
+      "blob": "29499b7f9dd593c7422be8eb3f4223f8e90ad078",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/docx_whitespace_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/docx_whitespace_reference.json",
+      "blob": "b56c08b553a5f132e7de82f591304f419e75caac",
+      "actual": [
+        [
+          "agent/tests/docx_whitespace_reference.json",
+          "b56c08b553a5f132e7de82f591304f419e75caac"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/edit_intent_parity.py",
+      "blob": "eab6eff32ea1af4394ca0e3189bcac10e2fcbe43",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/edit_intent_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_borrowed_attributes_native.py",
+      "blob": "62409f517d3f1b18a045c95c657222c48b16a189",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_borrowed_attributes_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_complex_fixture.json",
+      "blob": "0590d33f319bbfe4340cc67d1ee8d21107193e67",
+      "actual": [
+        [
+          "agent/tests/excel_complex_fixture.json",
+          "0590d33f319bbfe4340cc67d1ee8d21107193e67"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_date_fixture.json",
+      "blob": "246cef60ba838f11191abe46cad7855a17574e8f",
+      "actual": [
+        [
+          "agent/tests/excel_date_fixture.json",
+          "246cef60ba838f11191abe46cad7855a17574e8f"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_escape_edges_fixture.py",
+      "blob": "05452d43a1dd1d4b07e6449811be8f8bfe4e9c09",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_escape_edges_fixture.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_escape_edges_parity.py",
+      "blob": "2bb7fea16b87e943b49e66ff15f64e9f565ba4ba",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_escape_edges_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_escape_edges_reference.json",
+      "blob": "083876638fec481aed59682940c745b097fc15b0",
+      "actual": [
+        [
+          "agent/tests/excel_escape_edges_reference.json",
+          "083876638fec481aed59682940c745b097fc15b0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_escape_fixture.py",
+      "blob": "16d9012cc38a1e3a16917be3ec0a5f321f91847d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_escape_fixture.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_escape_parity.py",
+      "blob": "978ff1cf17ff997750624bed1060540a25862d09",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_escape_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_escape_reference.cjs",
+      "blob": "811f5fd1cab8528589b032c679297dbe0a9d26a8",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_escape_reference.cjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_escape_reference.json",
+      "blob": "10638c264aaa0d6f9dd6c58e5ea75a5397e2cb59",
+      "actual": [
+        [
+          "agent/tests/excel_escape_reference.json",
+          "10638c264aaa0d6f9dd6c58e5ea75a5397e2cb59"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_inline_extent_native.py",
+      "blob": "eb5ffb684742cd5766aee03aa4d81263f416b23e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_inline_extent_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_inline_extent_parity.py",
+      "blob": "84c2bcb840a108c084f161d2c8383d13b5483bf1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_inline_extent_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_iso_date_cell_candidate.py",
+      "blob": "18676e3a44affff873b6d94b3dc482cbf7c58c8d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_iso_date_cell_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_iso_date_cell_native.py",
+      "blob": "2b533c48990e53320e723ab497f706e5db348fa9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_iso_date_cell_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_iso_date_cell_parity.py",
+      "blob": "040dae80eadf0a778602a87adfbcc9d127effa8d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_iso_date_cell_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_merged_fixture.json",
+      "blob": "2764cf9d65f661510be7e7bcbee83fd35415b339",
+      "actual": [
+        [
+          "agent/tests/excel_merged_fixture.json",
+          "2764cf9d65f661510be7e7bcbee83fd35415b339"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_merged_reference.json",
+      "blob": "347780f20a98f5254bf57d868e6a6ad5115afd20",
+      "actual": [
+        [
+          "agent/tests/excel_merged_reference.json",
+          "347780f20a98f5254bf57d868e6a6ad5115afd20"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_metadata_reuse_native.py",
+      "blob": "114d2188896f120574d41190a73f8d66ef77697f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_metadata_reuse_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_numeric_candidate_parity.py",
+      "blob": "f258758cf3c46f5f3b94d9a9a7af1f2aa8146314",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_numeric_candidate_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_numeric_native.py",
+      "blob": "660e8d0757e13c13046553082d38ad4ffcf4eb8b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_numeric_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_numeric_shrink_boundary_parity.py",
+      "blob": "b6c3b3c212ce9060d5339e42ce1debc414be32fa",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_numeric_shrink_boundary_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_numeric_shrink_candidate_parity.py",
+      "blob": "c39ba7d35603a1d66b3b1e6d8fdc6e6f1e1bf896",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_numeric_shrink_candidate_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_numeric_shrink_native.py",
+      "blob": "44326f6d3204b9d5b85215f1d09ee964375797a3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_numeric_shrink_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_range_fixture.json",
+      "blob": "3bf24c1cce35bf0f623417a9207a3ce6239d9522",
+      "actual": [
+        [
+          "agent/tests/excel_range_fixture.json",
+          "3bf24c1cce35bf0f623417a9207a3ce6239d9522"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_read_fixture.json",
+      "blob": "b8f9c6c8dcbab4996f6a956ef72db305dc300c67",
+      "actual": [
+        [
+          "agent/tests/excel_read_fixture.json",
+          "b8f9c6c8dcbab4996f6a956ef72db305dc300c67"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_shared_formula_fixture.json",
+      "blob": "0e2453d7db29886da17fe7038a6ce1972d95c1ca",
+      "actual": [
+        [
+          "agent/tests/excel_shared_formula_fixture.json",
+          "0e2453d7db29886da17fe7038a6ce1972d95c1ca"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_shared_formula_parity.py",
+      "blob": "06a5186cf25a2af8eca328a6c13ad71add972648",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_shared_formula_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_sheet_fixture.json",
+      "blob": "a9ba1aa6bc3ad7adcf89bc90b0f828bea1c6d7cd",
+      "actual": [
+        [
+          "agent/tests/excel_sheet_fixture.json",
+          "a9ba1aa6bc3ad7adcf89bc90b0f828bea1c6d7cd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_sheet_whitespace_candidate.py",
+      "blob": "827f2edacbe0c676f127c759626f36508d95a2f7",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_sheet_whitespace_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_sheet_whitespace_native.py",
+      "blob": "1fada9a6e62c9546af777660d466396a4bdba582",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_sheet_whitespace_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_sheet_whitespace_parity.py",
+      "blob": "54090d7fcc00718b2075b21735f9e77cac3cdfea",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_sheet_whitespace_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_surrogate_pair_escape_candidate.py",
+      "blob": "1068ea26ff4d789e4a157cac25043533eb0270ee",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_surrogate_pair_escape_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_surrogate_pair_escape_native.py",
+      "blob": "33dd8b5f9a2b2a19187c02aa469c99ce49e86848",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_surrogate_pair_escape_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_surrogate_pair_escape_parity.py",
+      "blob": "d5184e0e32b3851c7e13ec8e22c935868ff0e982",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_surrogate_pair_escape_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_text_read_benchmark.py",
+      "blob": "4bd9a482be74a8cf9e15f1203339bb9852e0698d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_text_read_benchmark.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_worksheet_span_index_native.py",
+      "blob": "807fc9477fa87ced4718a127335cecb0e48a97ce",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/excel_worksheet_span_index_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/excel_write_fixture.json",
+      "blob": "b6c527cbfff751788c9fb62e117c7cbf020208f0",
+      "actual": [
+        [
+          "agent/tests/excel_write_fixture.json",
+          "b6c527cbfff751788c9fb62e117c7cbf020208f0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fetch_legacy_kernel.sh",
+      "blob": "a10ae2a7109e7882bb75d6679b0e9aac3b10fff0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/fetch_legacy_kernel.sh",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/file_info_timestamp_native.py",
+      "blob": "13bb9839550d8dfcac0fcb0f6c9307755797115e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/file_info_timestamp_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/file_info_timestamp_parity_baseline.py",
+      "blob": "4e353c7bead687526f5bd5aab06244b3703796b6",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/file_info_timestamp_parity_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/file_info_timestamp_parity_candidate.py",
+      "blob": "a872693289755be755014e71de262c4cdff7dea3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/file_info_timestamp_parity_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/file_response_parity.py",
+      "blob": "31a0af49598a769772e62a140af1a16a0220544d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/file_response_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fixtures/terminal_graceful_cleanup.json",
+      "blob": "500aa58dde508b1ee16d3bc13bed309f680e4800",
+      "actual": [
+        [
+          "agent/tests/fixtures/terminal_graceful_cleanup.json",
+          "500aa58dde508b1ee16d3bc13bed309f680e4800"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fixtures/terminal_prompt_mcp_cases.json",
+      "blob": "20c924b08de06c644404dc7fa858537770160e87",
+      "actual": [
+        [
+          "agent/tests/fixtures/terminal_prompt_mcp_cases.json",
+          "20c924b08de06c644404dc7fa858537770160e87"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fixtures/terminal_remote_wait_cases.json",
+      "blob": "3848ca736caa6388325e2e0b3d0fef4dc5610ae6",
+      "actual": [
+        [
+          "agent/tests/fixtures/terminal_remote_wait_cases.json",
+          "3848ca736caa6388325e2e0b3d0fef4dc5610ae6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fixtures/terminal_start_timing_cases.json",
+      "blob": "cd9045467497bc1c01b60aeca053ad88178a3473",
+      "actual": [
+        [
+          "agent/tests/fixtures/terminal_start_timing_cases.json",
+          "cd9045467497bc1c01b60aeca053ad88178a3473"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fixtures/upstream_process_prompt_cleanup.json",
+      "blob": "98e4986b3f0bd58982cc9e8e4661197b5e32ee9d",
+      "actual": [
+        [
+          "agent/tests/fixtures/upstream_process_prompt_cleanup.json",
+          "98e4986b3f0bd58982cc9e8e4661197b5e32ee9d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fixtures/upstream_terminal_prompt_mcp_expected.json",
+      "blob": "0c4a0d0fb7d8177271eb1add2cc057a4c19d76fa",
+      "actual": [
+        [
+          "agent/tests/fixtures/upstream_terminal_prompt_mcp_expected.json",
+          "0c4a0d0fb7d8177271eb1add2cc057a4c19d76fa"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/fixtures/upstream_terminal_start_timing_expected.json",
+      "blob": "03a401f136a67070b1daca8d56a262f370a3be65",
+      "actual": [
+        [
+          "agent/tests/fixtures/upstream_terminal_start_timing_expected.json",
+          "03a401f136a67070b1daca8d56a262f370a3be65"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/hidden_document_type_native.py",
+      "blob": "b3e305f3b1a361170e3d710863cc780b035be959",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/hidden_document_type_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/hidden_document_type_parity.py",
+      "blob": "b22499b745eb2abd6150789cc3eb0677c62bc6a9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/hidden_document_type_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/hidden_image_type_native.py",
+      "blob": "2fbb726ed1c32690ff3a0703baac18a77d43541b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/hidden_image_type_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/hidden_image_type_parity.py",
+      "blob": "8549cdc59e4d28c84a63470de59704f98a9d6faa",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/hidden_image_type_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/history_filter_parity.py",
+      "blob": "2acf93a1d60ce597ebedb8a561ba7f206d203de4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/history_filter_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/identity_help.py",
+      "blob": "d3056e4ea4a24fec2178adb1c455d622223b14c0",
+      "actual": [
+        [
+          "cloud/tests/identity_help.py",
+          "d3056e4ea4a24fec2178adb1c455d622223b14c0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/image_write_fixture.json",
+      "blob": "5f918cee271196072ac29cbf8bbcf2dc56340909",
+      "actual": [
+        [
+          "agent/tests/image_write_fixture.json",
+          "5f918cee271196072ac29cbf8bbcf2dc56340909"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/image_write_parity.py",
+      "blob": "741c0351e28affaae855443c4ed84ac280f80b87",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/image_write_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/install.py",
+      "blob": "b3a548d474bd926d24829468237b3e18bab8c14e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/install.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/internal_symlink_type_native.py",
+      "blob": "e924dd9ca198709c9207e8e45f9bdaf2719c7bd8",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/internal_symlink_type_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/internal_symlink_type_parity.py",
+      "blob": "e10039bf4297434d8aa41cb3791c48fdc2da0783",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/internal_symlink_type_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/legacy_initramfs.py",
+      "blob": "ec87b7bd1b2df03ff9934af380d9d7e3cbddc673",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/legacy_initramfs.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/legacy_kernel.sh",
+      "blob": "b2ef46fcd702b698de6c7a1e112c871fcf0239c2",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/legacy_kernel.sh",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/linux_native_final_wrapper.py",
+      "blob": "c30d613b5b2425c7b3482001a3fb1f10b9d26efc",
+      "actual": [
+        [
+          "cloud/tests/linux_native_final_wrapper.py",
+          "c30d613b5b2425c7b3482001a3fb1f10b9d26efc"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/linux_native_systemd_fixture.py",
+      "blob": "7314f8318a5b5b74f8b60e9b2c2aa138cca94d2a",
+      "actual": [
+        [
+          "cloud/tests/linux_native_systemd_fixture.py",
+          "7314f8318a5b5b74f8b60e9b2c2aa138cca94d2a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/linux_pair_repair.py",
+      "blob": "8decdb8724de788be946e782fb2fdd3c823663ad",
+      "actual": [
+        [
+          "cloud/tests/linux_pair_repair.py",
+          "8decdb8724de788be946e782fb2fdd3c823663ad"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/linux_pair_repair_wrapper.py",
+      "blob": "b217bf8a629f4af81670779f671c766ba4d85fce",
+      "actual": [
+        [
+          "cloud/tests/linux_pair_repair_wrapper.py",
+          "b217bf8a629f4af81670779f671c766ba4d85fce"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/linux_root_native_runtime.py",
+      "blob": "7befb6bbe6126fee58c1f142e0504a4416f2d65e",
+      "actual": [
+        [
+          "cloud/tests/linux_root_native_runtime.py",
+          "7befb6bbe6126fee58c1f142e0504a4416f2d65e"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/linux_root_profile_wrapper.py",
+      "blob": "c163c515eb9d5a27ad9c4b59315565fc05b2e4c2",
+      "actual": [
+        [
+          "cloud/tests/linux_root_profile_wrapper.py",
+          "c163c515eb9d5a27ad9c4b59315565fc05b2e4c2"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/linux_root_systemd_fixture.py",
+      "blob": "e6ba2b11206d1b3eebc36fd5c4a4f83db6499bdb",
+      "actual": [
+        [
+          "cloud/tests/linux_root_systemd_fixture.py",
+          "e6ba2b11206d1b3eebc36fd5c4a4f83db6499bdb"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_persistence_linux_wire.py",
+      "blob": "6c6015183ab8f9f86564c50824d1ea95e94fc0dd",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/local_policy_persistence_linux_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_persistence_mock_wire.py",
+      "blob": "8757bc00110751f9c992f8475d6fa17a84157e45",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/local_policy_persistence_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_persistence_windows_wire.ps1",
+      "blob": "14da21bbe700c9d0897446497cdc41e84ba75671",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/local_policy_persistence_windows_wire.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_runtime.rs",
+      "blob": "ec7489d828a9e29438d8c1d2583a9bdd7d098a38",
+      "actual": [
+        [
+          "agent/tests/local_policy_runtime.rs",
+          "ec7489d828a9e29438d8c1d2583a9bdd7d098a38"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_runtime_linux_wire.py",
+      "blob": "8695bbbe31be7030f87f04bb7a5cdf30a8456380",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/local_policy_runtime_linux_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_runtime_mock_wire.py",
+      "blob": "4d66998ae47af6678dee91ab79a5cd616a1d64a9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/local_policy_runtime_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_runtime_windows_wire.ps1",
+      "blob": "f9806049df4ddda6fcdfcdcd93fd95a6eae52f17",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/local_policy_runtime_windows_wire.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/local_policy_selector_platform.rs",
+      "blob": "21705e1dc30b1d15c3a1acf935d9e5bb1927a4cd",
+      "actual": [
+        [
+          "agent/tests/local_policy_selector_platform.rs",
+          "21705e1dc30b1d15c3a1acf935d9e5bb1927a4cd"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/logout.py",
+      "blob": "3c724b7cc6aca736d154775decac89cb3ab3f09d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/logout.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/mcp_result.py",
+      "blob": "060739685b8e380a96781d796c9dc3db8b3816d4",
+      "actual": [
+        [
+          "cloud/tests/mcp_result.py",
+          "060739685b8e380a96781d796c9dc3db8b3816d4"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/oauth_durable_binding_proof.py",
+      "blob": "b47fe183743b3256af26ed036ff9c97e5cf10c14",
+      "actual": [
+        [
+          "cloud/tests/oauth_durable_binding_proof.py",
+          "b47fe183743b3256af26ed036ff9c97e5cf10c14"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/oauth_issuer.py",
+      "blob": "68456b225d3fa73601cbaf07b2071895378686ab",
+      "actual": [
+        [
+          "cloud/tests/oauth_issuer.py",
+          "68456b225d3fa73601cbaf07b2071895378686ab"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/oauth_registration.py",
+      "blob": "5139820ae39759db4023e51f80d1907501f7c773",
+      "actual": [
+        [
+          "cloud/tests/oauth_registration.py",
+          "5139820ae39759db4023e51f80d1907501f7c773"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/oauth_resource.py",
+      "blob": "ea3c186b2150cb48c7b8f29ddfc5f8c3ff400735",
+      "actual": [
+        [
+          "cloud/tests/oauth_resource.py",
+          "ea3c186b2150cb48c7b8f29ddfc5f8c3ff400735"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/office_numeric_search_native.py",
+      "blob": "f4e3dda912262e95773e927c05426fc6e13eca25",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/office_numeric_search_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/office_search_fixture.json",
+      "blob": "7b2678ad3a97f4d8b4e1f3bbdf49a3abb3789799",
+      "actual": [
+        [
+          "agent/tests/office_search_fixture.json",
+          "7b2678ad3a97f4d8b4e1f3bbdf49a3abb3789799"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/oidc_login.py",
+      "blob": "9f6dce78ce3d7adfd050ff54a32d254ef13318c6",
+      "actual": [
+        [
+          "cloud/tests/oidc_login.py",
+          "9f6dce78ce3d7adfd050ff54a32d254ef13318c6"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/online_install_linux.py",
+      "blob": "c20c8779f4a54c66966eb062b5c9ff6773082e9c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/online_install_linux.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/online_install_linux_boot.py",
+      "blob": "6d356ae539b9c998a9a63e6e56751e9a95fa841d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/online_install_linux_boot.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/online_install_linux_os_user_v3_mock.py",
+      "blob": "584bd2b4fe12d4ac7b5af18f4e39106fbfd2438f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/online_install_linux_os_user_v3_mock.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/online_install_linux_public_v010.py",
+      "blob": "75a6426db6ae1f7d70a77e2485abcf6c5c59a277",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/online_install_linux_public_v010.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/online_install_linux_repeat.py",
+      "blob": "a8c94c5192cbcedea1db4132fa3ba1b56fe64a36",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/online_install_linux_repeat.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/online_install_linux_systemd.py",
+      "blob": "e3fa5424be03c0865fef1253bc9024c6dfcbaa9c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/online_install_linux_systemd.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/online_install_linux_v2.py",
+      "blob": "47f108ab53f84bd3f6e6f7b79917a4763b0dd796",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/online_install_linux_v2.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/os_user_dormant_install.py",
+      "blob": "d4746ce870a621af3effe4408d4cabfa14cd96eb",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/os_user_dormant_install.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/os_user_dormant_install_standard_account.ps1",
+      "blob": "a0e362d34835d41041c798d9a77fa248c4385025",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/os_user_dormant_install_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/os_user_pair_agent.py",
+      "blob": "a2d5bf987d678c1a82232ff211183de1d4da8009",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/os_user_pair_agent.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/os_user_pair_mock.py",
+      "blob": "4e2881aabeadf00c1b3d6b42f22dfe17121e8ddd",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/os_user_pair_mock.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/os_user_pair_standard_account.ps1",
+      "blob": "ca81e631e6be0a8d1317dfac6689e584f077fa42",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/os_user_pair_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/os_user_path_linux_probe.py",
+      "blob": "be4413d349796a12809ff2598ae71307abf1ec3a",
+      "actual": [
+        [
+          "agent/tests/os_user_path_linux_probe.py",
+          "be4413d349796a12809ff2598ae71307abf1ec3a"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_blank_baseline.py",
+      "blob": "c803f9677c436f4b80f507ab41db8c8952176a2e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_blank_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_blank_budget_probe.mjs",
+      "blob": "116a7cb7d83a6ef0e586369995835ccf21d2a35f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_blank_budget_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_blank_candidate.py",
+      "blob": "640f5dd0e079fbac2629890d60f4da25a0c80e79",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_blank_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_blank_native.py",
+      "blob": "63a9deacca6d26c5dc7191a6975f7187db798e22",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_blank_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_blank_probe.mjs",
+      "blob": "a451253799dcf92f53858df04a92caa617319aa9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_blank_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_canonical_phrase_baseline.py",
+      "blob": "664e8d2fe66abf765628dd394125186f6c2ce3a2",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_canonical_phrase_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_canonical_phrase_candidate.py",
+      "blob": "64943e118805f70e33986bb56e13e23710e39c91",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_canonical_phrase_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_canonical_phrase_native.py",
+      "blob": "a0695f9e4a904e2f58d7642b865384669982c716",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_canonical_phrase_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_canonical_phrase_probe.mjs",
+      "blob": "fa617793e4c1686a5e9d4bd250fe228cb48a2735",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_canonical_phrase_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_color_key_fixture.json",
+      "blob": "4b1ab46314dec12371402edfe5f3a1cc23024314",
+      "actual": [
+        [
+          "agent/tests/pdf_color_key_fixture.json",
+          "4b1ab46314dec12371402edfe5f3a1cc23024314"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_color_key_parity.py",
+      "blob": "a1ba92fd9874f5222b41412248f0d970d2f17be7",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_color_key_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_color_key_stable_control.json",
+      "blob": "fde0f7398f052850da695e9fac926351505b5832",
+      "actual": [
+        [
+          "agent/tests/pdf_color_key_stable_control.json",
+          "fde0f7398f052850da695e9fac926351505b5832"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_color_key_stable_parity.py",
+      "blob": "4b342b3988233506a37ec1f58a378ab8384f5bd0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_color_key_stable_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_explicit_mask_parity.py",
+      "blob": "1b57459fd3a0f354deb0144a2a2fef6daeed0ec0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_explicit_mask_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_form_text_fixtures.py",
+      "blob": "212b8a4a53fa26f7ff8780ee665cf089127f9ea7",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_form_text_fixtures.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_form_text_native.py",
+      "blob": "b2cd0aacfd71b7e188527952b52c4f41cd6eec3d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_form_text_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_heading_list_native.py",
+      "blob": "eb6a02e7563e60841863e7eb4aca040e71a41f6c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_heading_list_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_images_fixture.json",
+      "blob": "9f762f2fbe2daa8c181bcfb2e11aebe3a1c77aaf",
+      "actual": [
+        [
+          "agent/tests/pdf_images_fixture.json",
+          "9f762f2fbe2daa8c181bcfb2e11aebe3a1c77aaf"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_link_fixture.json",
+      "blob": "ab87b8b7b25a122cf4b677e1aed6a170139645af",
+      "actual": [
+        [
+          "agent/tests/pdf_link_fixture.json",
+          "ab87b8b7b25a122cf4b677e1aed6a170139645af"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_link_parity.py",
+      "blob": "aaa3f28527558a767b72fbf3aaa50e3a7e7a8cd2",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_link_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_long_report_range_native.py",
+      "blob": "d24412e92076a6aa586bff25c6c5ae97578b1b75",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_long_report_range_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_markdown_assets.json",
+      "blob": "f68952ae918532edcb025aa364d6cf8983b1b737",
+      "actual": [
+        [
+          "agent/tests/pdf_markdown_assets.json",
+          "f68952ae918532edcb025aa364d6cf8983b1b737"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_mask_fixture.json",
+      "blob": "1cdbf3a2cf6d0af9f0adca0728eb68fad1b2937b",
+      "actual": [
+        [
+          "agent/tests/pdf_mask_fixture.json",
+          "1cdbf3a2cf6d0af9f0adca0728eb68fad1b2937b"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_multi_line_baseline.py",
+      "blob": "fd6dbd0f185ebc6143318ed6298353fc9af4139d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_multi_line_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_multi_line_candidate.py",
+      "blob": "fb6fbbc584c03190dd523b87f8a2f2b9f9e17880",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_multi_line_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_multi_line_native.py",
+      "blob": "aae291a9ae11918beb68ed486afef21b9c8517c6",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_multi_line_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_multi_line_probe.mjs",
+      "blob": "7f233c058b7584ac5dcdee4f35bb63db26f6c7e4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_multi_line_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_one_nonempty_multi_range_baseline.py",
+      "blob": "a2916ea95fd58f4a1e9e76376aabc3e4e7e29eb5",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_one_nonempty_multi_range_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_one_nonempty_multi_range_candidate.py",
+      "blob": "d85dec07986af1742b43e4fd042de2fba1ea3e50",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_one_nonempty_multi_range_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_packed_gray_fixture.json",
+      "blob": "df0d4281d53c47765af9fdc2fa1974580fedc890",
+      "actual": [
+        [
+          "agent/tests/pdf_packed_gray_fixture.json",
+          "df0d4281d53c47765af9fdc2fa1974580fedc890"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_packed_gray_parity.py",
+      "blob": "ad06203d1b56c024d8b88142546c11db0d90e41e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_packed_gray_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_page_fixture.json",
+      "blob": "8c89bdf0d5223998ea09f6f6bda43c2194d9393b",
+      "actual": [
+        [
+          "agent/tests/pdf_page_fixture.json",
+          "8c89bdf0d5223998ea09f6f6bda43c2194d9393b"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_palette_fixture.json",
+      "blob": "2b2621f3601efdcdcb8d4699008d3b1220867099",
+      "actual": [
+        [
+          "agent/tests/pdf_palette_fixture.json",
+          "2b2621f3601efdcdcb8d4699008d3b1220867099"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_palette_parity.py",
+      "blob": "f2eed82025a386e3d96fa968b228949e94cd20d5",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_palette_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_public_metadata_native.py",
+      "blob": "c6119f302288de9dca6dbf6844ce09dd484efcca",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_public_metadata_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_public_metadata_parity.py",
+      "blob": "e21000a51abc9f28a29c0aefb14008cca330c416",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_public_metadata_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_public_metadata_probe.mjs",
+      "blob": "a8bc25fa5994e84cb50b5765a6588a9cc162f0a9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_public_metadata_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_selected_range_baseline.py",
+      "blob": "2adeab3185503304d3490af06792f97c2dfd096b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_selected_range_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_selected_range_candidate.py",
+      "blob": "e1527ac39085a191b5e70c146bbe1919d7cdea54",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_selected_range_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_selected_range_native.py",
+      "blob": "3469b27b852b36429186c2ce4fa5f79409ce965d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_selected_range_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_selected_range_probe.mjs",
+      "blob": "2e5b5c6c9696051465f7a89958ad21bc56f80d01",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_selected_range_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_short_selected_range_baseline.py",
+      "blob": "19fa8e6441e1192e38b3a16b8318fe8c0699787c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_short_selected_range_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_short_selected_range_candidate.py",
+      "blob": "6a40e6e090416f0f0b5adf74065a06dc74db9f98",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_short_selected_range_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_short_selected_range_native.py",
+      "blob": "c4b0620ec1ee7a9aecfc22ab52536c3fea51179a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_short_selected_range_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_single_line_baseline.py",
+      "blob": "22aeb9ce964b407f8c0885a132d71df50455aa9e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_single_line_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_single_line_candidate.py",
+      "blob": "5aa0b10c2f414e1c27c3de0d67b6ba6e0569efb3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_single_line_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_single_line_native.py",
+      "blob": "b88e08c76ad6b9759ab4b9a8ab1a1484b9af7f28",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_single_line_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_single_line_probe.mjs",
+      "blob": "f3768dc38b9d6503a2255be51e17897dce7e5b8a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_single_line_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_split_paragraph_baseline.py",
+      "blob": "f7abd42f0a4ca4e9f6cb7f6e11efd744ab3021ab",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_split_paragraph_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_split_paragraph_candidate.py",
+      "blob": "33b5c528fdecdbe7c1888d8fe0097f94100c03d8",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_split_paragraph_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_split_paragraph_native.py",
+      "blob": "5150c30887d14ac9236b806227b91ee2747b5b9c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_split_paragraph_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_split_paragraph_probe.mjs",
+      "blob": "0925553fe55ad9c4e41ae0f7731f646586cd4e44",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_split_paragraph_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_two_line_baseline.py",
+      "blob": "848264bfe150a1d91b69b0f8768e7ccebd6753c7",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_two_line_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_two_line_candidate.py",
+      "blob": "50fe15ef450eb5ea69c59f5dd4e405f3d948e4d1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_two_line_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_two_line_native.py",
+      "blob": "31067181d45842c9df2688a605e2c1fb079cf345",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_two_line_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_two_line_probe.mjs",
+      "blob": "7f233c058b7584ac5dcdee4f35bb63db26f6c7e4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_two_line_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_unicode_reference.py",
+      "blob": "eae257277e13cdb5d9de0a6826eba9e6293ecbb7",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_unicode_reference.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_variable_leading_baseline.py",
+      "blob": "0d3e2a8be67b5983c07ae67719083da428fe94e1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_variable_leading_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_variable_leading_candidate.py",
+      "blob": "60a103eb488bcb0cb4509fdca7c619ebce095256",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_variable_leading_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_variable_leading_native.py",
+      "blob": "0ad2d767e10a2f2c1f4262cda97dbe0a8acec192",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_variable_leading_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/pdf_variable_leading_probe.mjs",
+      "blob": "7f233c058b7584ac5dcdee4f35bb63db26f6c7e4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/pdf_variable_leading_probe.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/performance_benchmark.py",
+      "blob": "5c6f2cf0238f510febf4acad23f89614024e714d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/performance_benchmark.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/performance_upstream.mjs",
+      "blob": "4e082b9dc66844741f2439bf0c063b0dc48bfa12",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/performance_upstream.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/read_advisory_parity.py",
+      "blob": "03405d936ebee29f529a3c497a0530797faa4e09",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/read_advisory_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/read_argument_parity.py",
+      "blob": "793654de98c612ba2c68f87e4ca9aa7e01d29084",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/read_argument_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/reconnect.py",
+      "blob": "09e514f63ba3326fa36b076d0ffd44d9529b934e",
+      "actual": [
+        [
+          "cloud/tests/reconnect.py",
+          "09e514f63ba3326fa36b076d0ffd44d9529b934e"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/requirements-sdk.txt",
+      "blob": "2e7207d9f6d5f529ba41f383a700d1f7a7c4deee",
+      "actual": [
+        [
+          "cloud/tests/requirements-sdk.txt",
+          "2e7207d9f6d5f529ba41f383a700d1f7a7c4deee"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/same_path_move_candidate.py",
+      "blob": "abc8eeb606f5a9536ec1fec6dd1b851864e36710",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/same_path_move_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/same_path_move_native.py",
+      "blob": "fb53b92fc706e7231792817f16a61ab373c8b2d4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/same_path_move_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/same_path_move_parity.py",
+      "blob": "c408235e6c4d7329739c535ad3f93be212a5d6e3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/same_path_move_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/sdk_oauth.py",
+      "blob": "5ac30f04f30ce2e7b017ba59f44a181cd53d6812",
+      "actual": [
+        [
+          "cloud/tests/sdk_oauth.py",
+          "5ac30f04f30ce2e7b017ba59f44a181cd53d6812"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_brace_directory_exclusion_candidate.py",
+      "blob": "9b7ae6a1b4159ec7999d264b1c8bb5263de6ac86",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_brace_directory_exclusion_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_brace_directory_exclusion_native.py",
+      "blob": "268bd8c70e1711b9e8b45314a6b270a41cd59b91",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_brace_directory_exclusion_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_brace_directory_exclusion_parity.py",
+      "blob": "d8d5bcb5cf020571af16bc36617a8c5d58a9be03",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_brace_directory_exclusion_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_directory_exclusion_native.py",
+      "blob": "d46102e90a439529f87e567b1c7419005535cd99",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_directory_exclusion_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_directory_exclusion_parity.py",
+      "blob": "11503a41f243336e528a38d9d2a95895ac3c113d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_directory_exclusion_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_ignore_bom_native.py",
+      "blob": "ddcb72f6120af029076ce21e9c5daf70bfd9bca1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_ignore_bom_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_ignore_bom_parity.py",
+      "blob": "f38cd02e5a3b7942ee99c579f3f3d0b3494c4a64",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_ignore_bom_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_nested_git_boundary_native.py",
+      "blob": "589cda96936b19911471f4adf3d85ad4f132149f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_nested_git_boundary_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_nested_git_boundary_parity.py",
+      "blob": "26866daed138d94b1a009c9383818d2a229b4ebb",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_nested_git_boundary_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_page_parity.py",
+      "blob": "804170014eced4af76e56498b483ececce46116c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_page_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_pagination_null_parity.py",
+      "blob": "39974aa133c96a34c95cda69c49c44e5b2bd2a5b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_pagination_null_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_question_directory_exclusion_native.py",
+      "blob": "55d756595a788466e79bd03253db968b56202a1f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_question_directory_exclusion_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_question_directory_exclusion_parity.py",
+      "blob": "c0d915f21827f687a95c8b952e55b1a9b1a5164b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_question_directory_exclusion_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_unicode_positive_filter_candidate.py",
+      "blob": "d5d0b484ca927fd40f439f2698ee65544741d0c6",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_unicode_positive_filter_candidate.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_unicode_positive_filter_native.py",
+      "blob": "545c2c2a6a188167480dfe9a144d040efd30d8a6",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_unicode_positive_filter_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_unicode_positive_filter_parity.py",
+      "blob": "0e579cfc4a7f83a98a59b2620bedcf5a88f51262",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_unicode_positive_filter_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_wildcard_directory_exclusion_native.py",
+      "blob": "da296c451923ea06c144ca12f3ac1350b4f2681f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_wildcard_directory_exclusion_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/search_wildcard_directory_exclusion_parity.py",
+      "blob": "522374773466bf21ce9de55841c7764c57659a1c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/search_wildcard_directory_exclusion_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/smoke.py",
+      "blob": "7feb52a9b93429043f33740b2f2e3a26be84e013",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/smoke.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/system_service_install.py",
+      "blob": "2372599a84bcb7205adbc94cf1c33888cbc6331d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/system_service_install.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/systemd_boot_guest.py",
+      "blob": "abaca31612182021e72d94b2710dc30c0dcea797",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/systemd_boot_guest.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/systemd_boot_vm.sh",
+      "blob": "6d7c8c1116e9d8cf8771e8ffbf3e431de8161f13",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/systemd_boot_vm.sh",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/tcp_forwarder.py",
+      "blob": "80fe59f97d526402a433a2b08a0c3f08d8a2a560",
+      "actual": [
+        [
+          "cloud/tests/tcp_forwarder.py",
+          "80fe59f97d526402a433a2b08a0c3f08d8a2a560"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/tenant_account_browser.py",
+      "blob": "e1f61e86f596ead8a6b3b5e5d97845201845853a",
+      "actual": [
+        [
+          "cloud/tests/tenant_account_browser.py",
+          "63d108620328d941380c50130f34a11ecfed0e33"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/tenant_account_http.py",
+      "blob": "7ce60d0df6e09ce8259444df756bf43a33bbe21d",
+      "actual": [
+        [
+          "cloud/tests/tenant_account_http.py",
+          "7ce60d0df6e09ce8259444df756bf43a33bbe21d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/tenant_authorized_clients_browser.py",
+      "blob": "cb99158734c2d78223b6b299f1a0da0f93f2a629",
+      "actual": [
+        [
+          "cloud/tests/tenant_authorized_clients_browser.py",
+          "949c246304f64e9a42822aab7c16687c7f4896ea"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/tenant_relay_matrix.py",
+      "blob": "26ddffc15dc3d6d3035e9dde45f813d963d78abc",
+      "actual": [
+        [
+          "cloud/tests/tenant_relay_matrix.py",
+          "26ddffc15dc3d6d3035e9dde45f813d963d78abc"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/terminal_graceful_cleanup.py",
+      "blob": "2b86a7ef3050de54622055db298bc8e29f29334a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/terminal_graceful_cleanup.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/terminal_optional_timeout.py",
+      "blob": "d581b0d35985f1c7800140cea273effd160a4478",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/terminal_optional_timeout.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/terminal_pagination_null_parity.py",
+      "blob": "654af43e2860aa48bd47d60ebd0553a99d3c7064",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/terminal_pagination_null_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/terminal_permission_parity.py",
+      "blob": "5c6e6538455004c7ad62045e73465b66803bd235",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/terminal_permission_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/terminal_prompt_parity.py",
+      "blob": "bfa0f85dd410b5f51e5724fb8459bf3f91a112bc",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/terminal_prompt_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/terminal_remote_wait.py",
+      "blob": "073c15b78562001ca9afa8d64ea91287f35c2794",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/terminal_remote_wait.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/terminal_start_timing.py",
+      "blob": "7b3735d3502eaca3918e99ff33ef3c159396803b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/terminal_start_timing.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/text_metadata_count_native.py",
+      "blob": "e38b41185db3a9a250c577732dbeb79cef0d3144",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/text_metadata_count_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/text_metadata_count_probe.py",
+      "blob": "00d385e06877273cb42e8e8b4ed6f3db34a75a06",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/text_metadata_count_probe.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/tls_fixture.py",
+      "blob": "89ceba31512d596ae676e0a893176a729dc14873",
+      "actual": [
+        [
+          "cloud/tests/tls_fixture.py",
+          "89ceba31512d596ae676e0a893176a729dc14873"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/tls_transport.py",
+      "blob": "8ed50d39f1c7a0146228e7b296c7b7e9a922f4db",
+      "actual": [
+        [
+          "cloud/tests/tls_transport.py",
+          "8ed50d39f1c7a0146228e7b296c7b7e9a922f4db"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upgrade_baseline.py",
+      "blob": "75813a67ee1a3980754b1410728ab79ae7950aaf",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upgrade_baseline.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_binary_write_parity.mjs",
+      "blob": "99e875397bfdc80b2439ab3b47b514902f807aa6",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_binary_write_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_bmp_rgb565_reference.mjs",
+      "blob": "a45d9cdd128f5597124295acfdfb55e10d603918",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_bmp_rgb565_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_bmp_rle4_reference.mjs",
+      "blob": "cfc62b6e1721148fe3ed62df44605db3839354d0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_bmp_rle4_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_bmp_rle8_reference.mjs",
+      "blob": "b739b3ff4effd80ff67ba0bd18fea4b32fbaa3d4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_bmp_rle8_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_bmp_standard_bitfields_reference.mjs",
+      "blob": "a24e777ff7b707c5bc32e6a363041429dd63e230",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_bmp_standard_bitfields_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_config_reference.mjs",
+      "blob": "78b742c3f444a4ed854da64e6fc0928a7ea1f1b7",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_config_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_crlf_search_parity.mjs",
+      "blob": "504b1ec36c8221082ca8698e55c26636589dc497",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_crlf_search_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_document_response_parity.mjs",
+      "blob": "7a26c4e94147e6d535dc95629fa82d8c32e2deb1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_document_response_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_docx_metadata_reference.mjs",
+      "blob": "48679365ed0bd83bf3b3812a9c176fa87600afd2",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_docx_metadata_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_docx_outline_reference.mjs",
+      "blob": "b6753fc17545241445d7bc2d803c89b239acfa86",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_docx_outline_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_docx_reference.mjs",
+      "blob": "132cacfdde7a1c3e046ec8cef8cd805494f835dc",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_docx_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_docx_whitespace_reference.mjs",
+      "blob": "07512bee85d2a380d2d7dd468fb707791ea210e8",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_docx_whitespace_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_edit_reference.mjs",
+      "blob": "c7266abaa4e95bba8919baef72a463c81fb7b9bb",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_edit_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_complex_reference.mjs",
+      "blob": "490a75e99c03b8a8ee3c2c15a2179213e9c80f0d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_complex_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_date_reference.mjs",
+      "blob": "6ef1bf0cb7d4954e52a7044290edd6f963a165ae",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_date_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_hyperlink_reference.mjs",
+      "blob": "979cfc95557d4618d608a36c71d98df7f47b4609",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_hyperlink_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_merged_reference.mjs",
+      "blob": "76294a1940da6dcac0d63ea73d6fc226ec9d3e5b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_merged_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_read_reference.mjs",
+      "blob": "666364d1269f287800a2f5ba838a4d2efbb910f0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_read_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_reference.mjs",
+      "blob": "deab926d28baa16021664290e6d04371fb4086c0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_shared_formula_reference.mjs",
+      "blob": "7e5c3c71b3f49ee67beacea4d50e7feb9dc98a5f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_shared_formula_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_sheet_reference.mjs",
+      "blob": "81d4781596988369a0ab5e718593427c53e7d2fb",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_sheet_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_excel_write_reference.mjs",
+      "blob": "881f1ce9f1d028d2ae4acad39aeefbe8a48c9932",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_excel_write_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_file_response_parity.mjs",
+      "blob": "41e29092e03d47538b68666b56432bd1300c0816",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_file_response_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_file_view_reference.mjs",
+      "blob": "ecbed6a39753e657ea24a6a106a579e82fe649af",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_file_view_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_image_write_parity.mjs",
+      "blob": "345c64e0b401c669fdb86a62e1dc54eda9e03e3f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_image_write_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_office_search_reference.mjs",
+      "blob": "0f940899b1ef72e70ffc5156ce5af8a686cf7d64",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_office_search_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_os_user_file_baseline.mjs",
+      "blob": "c599eaccda9db38a88b8f8da0df3873f0a8eb3bf",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_os_user_file_baseline.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_color_key_reference.mjs",
+      "blob": "b3cfd5ce100050cb6a7bb91de017eb6470dc11e9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_color_key_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_color_key_stable_reference.mjs",
+      "blob": "37994b2770127d7204ddad580030429ba1f33010",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_color_key_stable_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_explicit_mask_reference.mjs",
+      "blob": "359566a2ab32268cdebc7920b7e6449b78821553",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_explicit_mask_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_images_reference.mjs",
+      "blob": "1a58271ef146dea3c52f1dd03a4cacf9e1b5bd62",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_images_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_link_reference.mjs",
+      "blob": "d6aab166529617df7376f949501b6116226eb3b1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_link_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_markdown_images_reference.mjs",
+      "blob": "60a4bb4d4012c639b25885231e7f4a9500524b8c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_markdown_images_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_markdown_reference.mjs",
+      "blob": "0267cd6ea6db676de79a97bcdf6360247eefc7c1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_markdown_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_packed_gray_reference.mjs",
+      "blob": "69735179e16b473633658c18a420feefabfc84d4",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_packed_gray_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_palette_reference.mjs",
+      "blob": "00b95445d868dace806c9e23cfd0707e31aa341b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_palette_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_pdf_reference.mjs",
+      "blob": "a35db6c8bc9c4987331f573ce5b7341f9ea977b6",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_pdf_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_process_prompt_cleanup.mjs",
+      "blob": "f8dedfdd6ca87c4226f195172b4e896f8e411cc0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_process_prompt_cleanup.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_process_reference.mjs",
+      "blob": "5c9646632e7f519b8f540a4c4606ac6e6a75c8b0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_process_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_read_argument_parity.mjs",
+      "blob": "722bd9d4ce601eedf99eec1adeabc2bfc84e9043",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_read_argument_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_search_page_parity.mjs",
+      "blob": "c6bfccecc1ce5047d072e965e0e462b8f3586a3f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_search_page_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_search_reference.mjs",
+      "blob": "1ce723264281088f2bed4104d67164a1997254de",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_search_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_terminal_graceful_cleanup.mjs",
+      "blob": "887d36146208ff2a47d3f422f08c05822595536c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_terminal_graceful_cleanup.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_terminal_optional_timeout.mjs",
+      "blob": "dc77f96ffa660f81be0f6cc8af25f5cd696fcf7b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_terminal_optional_timeout.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_terminal_prompt_mcp_reference.mjs",
+      "blob": "67cfd5be13060210ea524b166f281858bdc11421",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_terminal_prompt_mcp_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_terminal_remote_wait.mjs",
+      "blob": "8e67b2c155c585c7ec4c73667c8c1b72c155c799",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_terminal_remote_wait.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_terminal_review_reference.mjs",
+      "blob": "f7b938e1859c3e885781d3689d880a4cb3afdb4d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_terminal_review_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_terminal_start_timing.mjs",
+      "blob": "dc97bc48e8547bd806ba24796b9a159b2b832574",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_terminal_start_timing.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_url_reference.mjs",
+      "blob": "eb961b5097cbe39f7bf47ece7a86f99c8b21d85c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_url_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_utf16_search_parity.mjs",
+      "blob": "9f1599d4e3d87d83ca8532633f3fada0293175d3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_utf16_search_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/upstream_utf8_search_parity.mjs",
+      "blob": "a61bb417cf9c772504e56a50d512f91c033926fa",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/upstream_utf8_search_parity.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/url_read_fixture.json",
+      "blob": "ebc8d186c41f7cc3bd662f2ecbe22ba8aed44672",
+      "actual": [
+        [
+          "agent/tests/url_read_fixture.json",
+          "ebc8d186c41f7cc3bd662f2ecbe22ba8aed44672"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/utf16_search_parity.py",
+      "blob": "e23a7b5aa4507073b8e4b603999e911276895775",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/utf16_search_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/utf16_write_baseline.json",
+      "blob": "12611fd708e4cc263a1399708cab0d90b25c0dde",
+      "actual": [
+        [
+          "agent/tests/utf16_write_baseline.json",
+          "12611fd708e4cc263a1399708cab0d90b25c0dde"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/utf16_write_cases.json",
+      "blob": "124ffede05aacae751597857b50db186bbbee092",
+      "actual": [
+        [
+          "agent/tests/utf16_write_cases.json",
+          "124ffede05aacae751597857b50db186bbbee092"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/utf16_write_native.py",
+      "blob": "c3db87bd15ca5fdff545adf4cd044a297ed6e16b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/utf16_write_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/utf16_write_original.mjs",
+      "blob": "1b67222107dafdc8d23f61db92f5b9809e6f9fa0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/utf16_write_original.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/utf8_search_parity.py",
+      "blob": "a966e39bdf209ae85d66ec6d068c012ac08d426f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/utf8_search_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_absolute_path_mock_wire.py",
+      "blob": "abc8823b4e7e4dd1571f08ce14eb6cf3b61be458",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_absolute_path_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_absolute_path_reference.mjs",
+      "blob": "04a57410c04a6d5befa256fc48459cdab85f72f3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_absolute_path_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_absolute_path_standard_account.ps1",
+      "blob": "52f934059634cb192b247b4441c7c2f6233f9eb1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_absolute_path_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_boot_task_test_rights.cs",
+      "blob": "64cc47442c071099218a00f7e16880fbf8234628",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_boot_task_test_rights.cs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_case_rename_candidate.ps1",
+      "blob": "8ba31db37c3fcecff5e7bb52052f257897297753",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_case_rename_candidate.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_case_rename_primitive.ps1",
+      "blob": "97b07475f608fd633ca650e7bfb5d2771585df31",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_case_rename_primitive.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_case_rename_reference.mjs",
+      "blob": "4012a09779eeabc398f974738fde001463024fb8",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_case_rename_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_config_shell_mock_wire.py",
+      "blob": "1655d3aca4e461e019407797362a0027197339ff",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_config_shell_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_config_shell_standard_account.ps1",
+      "blob": "6afa59a801e2b612cb5fa8c77a0793b23f776b82",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_config_shell_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_file_info_timestamp_fixtures.ps1",
+      "blob": "8f81291c734afd315488caa4d7156d28b1d97080",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_file_info_timestamp_fixtures.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_file_info_timestamp_native.py",
+      "blob": "86437a88ccaf84b9887c1e402435c6ac7e6cd36a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_file_info_timestamp_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_file_info_timestamp_native_account.ps1",
+      "blob": "5369a34acba56aa32e76f5e7a23bb624c1a37b19",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_file_info_timestamp_native_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_file_info_timestamp_reference.mjs",
+      "blob": "b0ede45de0522be07130991fb93504c805c2335a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_file_info_timestamp_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_file_info_timestamp_standard_account.ps1",
+      "blob": "fd5348440534f4b15e0c557a11e4a99c4755ca6d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_file_info_timestamp_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_foreground_mock_wire.py",
+      "blob": "387cd17dc230dd22ce486a003401602fa9995ecb",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_foreground_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_foreground_standard_account.ps1",
+      "blob": "8de1e2d2d6cc5ef26fd0f3b75b222963b6b32d8f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_foreground_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_gui_stop_mock.py",
+      "blob": "b02f5a0666c73334feed9d9d59ee11b9dafd2363",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_gui_stop_mock.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_gui_stop_standard_account.ps1",
+      "blob": "a22845cb4a3c1ad6b8bb41c59d6b7c2975a3c179",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_gui_stop_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_installed_remote.ps1",
+      "blob": "dad41789c3d581007a3634f6eff0e2c8d72a606f",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_installed_remote.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_oneclick_v2.ps1",
+      "blob": "9ca36952ea5fbecf5491f75a7a64d4cd30571416",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_oneclick_v2.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_oneclick_v2_https_fetch.py",
+      "blob": "b0c5575e7612ebc27075d2fc127a2ce2fa71c34d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_oneclick_v2_https_fetch.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_oneclick_v2_mock_wire.py",
+      "blob": "46471ae9a6c1c787681e91471722be1f795933e1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_oneclick_v2_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_online_install.ps1",
+      "blob": "86fcd6c4a7d4156049a9ddb2ff8f997e5397c16d",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_online_install.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_online_upgrade.ps1",
+      "blob": "398ae2a0cc9b3410887436563359a50587a73db9",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_online_upgrade.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_final_lifecycle_gates.ps1",
+      "blob": "61ea60cbc09791204e2bf9408a045fc09c39296b",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_final_lifecycle_gates.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_native_probe.ps1",
+      "blob": "d05faff950212a5393bf8d9505e16095a70aef78",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_native_probe.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_reference.mjs",
+      "blob": "f3da53deaa0cb4f4854d3d06d3355899486eadc6",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_reference.ps1",
+      "blob": "c3381184226fe1284f57f3be713ae3bbac45e433",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_reference.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_repair_installer_mock.py",
+      "blob": "950baeb547279e056256e3f275b667773f140302",
+      "actual": [
+        [
+          "agent/tests/windows_os_user_repair_installer_mock.py",
+          "950baeb547279e056256e3f275b667773f140302"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_repair_mock.py",
+      "blob": "2a2b8598b72c9607962fa5e2b1c638cd2fa80d80",
+      "actual": [
+        [
+          "agent/tests/windows_os_user_repair_mock.py",
+          "e13a6f3f932c91555170bc2eaacb66b1bc3597da"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_repair_standard_account.ps1",
+      "blob": "456a161b11e41c47aa784981453706da5b24b82e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_repair_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_scheduler_actual.ps1",
+      "blob": "5899ab56577069f32d632c02ae137e711d7260c3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_scheduler_actual.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_scheduler_mock.py",
+      "blob": "b5f81f522c6976218eb0557c8fcaf277677b8001",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_scheduler_mock.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_os_user_setup_candidate.ps1",
+      "blob": "8adbff0deca6f9d8c0c6491a9514b1e6a337c731",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_os_user_setup_candidate.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_published_v010.ps1",
+      "blob": "7c0a1298e9768a42bedd80209cf831bc76458e96",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_published_v010.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_state_history_probe.rs",
+      "blob": "328115876272e6fe082f888625b7040958b1dd93",
+      "actual": [
+        [
+          "agent/tests/windows_state_history_probe.rs",
+          "569e4e0a8f2e44b3fca21aabd9e1257805806900"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_state_runtime_probe.rs",
+      "blob": "dda7dfaf45ee7aca407466dc80bf7881f09c0134",
+      "actual": [
+        [
+          "agent/tests/windows_state_runtime_probe.rs",
+          "134276369f5a7100f27db9e99e57f5ad4138f7ba"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_stopped_installer.ps1",
+      "blob": "d071e5126de7e59445a5746f21712e3e0ce2b4d1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_stopped_installer.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_stopped_upgrade.ps1",
+      "blob": "3cf458858fe937952bb8034184754e57116045d3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_stopped_upgrade.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_structured_acl_candidate.ps1",
+      "blob": "0ef93f6ea77c2ef3ea29501d6fd836ccebf1162e",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_structured_acl_candidate.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_structured_acl_candidate_mock_wire.py",
+      "blob": "21c84efb6d5e79f3115fd74b05698ac265681a70",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_structured_acl_candidate_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_structured_acl_reference.mjs",
+      "blob": "259ee460ab4eee02e7257d2fb9f194af563f0075",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_structured_acl_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_text_acl_candidate.ps1",
+      "blob": "c01db3c952dce445933acde74598c587073cf6a1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_text_acl_candidate.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_text_acl_candidate_mock_wire.py",
+      "blob": "1f99208fd69052407cf37293b64f1c5ae163794a",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_text_acl_candidate_mock_wire.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_text_acl_handle_account.ps1",
+      "blob": "54d8cf5cf67ba29a4369df938f58a72b075a0091",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_text_acl_handle_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_text_acl_reference.mjs",
+      "blob": "773d1c4c096d70ef21d6db7759df75d17cc18f86",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_text_acl_reference.mjs",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_tray_pair_controller_standard_account.ps1",
+      "blob": "21dabfa6fd493b694d9de3a15e5b0fdfc8fdb3af",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_tray_pair_controller_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_tray_panel_standard_account.ps1",
+      "blob": "8503d3a97e68ccb413df731fe43224b260aa1169",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_tray_panel_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_unified_icon.py",
+      "blob": "fb427c1d62be4c5aa8134827a687ad8895183466",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_unified_icon.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_utf16_write_native.py",
+      "blob": "fd61823cceaa136be052f670a6923363c85a91c7",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_utf16_write_native.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_utf16_write_native_account.ps1",
+      "blob": "07a787496c017d66ab9eb83dcb0f4678db9ff5dd",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_utf16_write_native_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v021_fresh_standard_boot.ps1",
+      "blob": "281da3aa9997f2da1a2fa21c30251fffc26f6b14",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v021_fresh_standard_boot.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v021_tray_status_contention.ps1",
+      "blob": "2e3ec163d0e0f2e65d4e2efb7a87d8e3e4e65848",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v021_tray_status_contention.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v021_upgrade_installer.ps1",
+      "blob": "2e46d558e274906382c1cc3b91015785ddf95c52",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v021_upgrade_installer.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v022_tray_upgrade_standard_account.ps1",
+      "blob": "95024a12477ed66d4a93d2337a8dd9bdbf15abab",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v022_tray_upgrade_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v022_upgrade_installer.ps1",
+      "blob": "cb483580c3f44c3be92711d89b5c0e14565602eb",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v022_upgrade_installer.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v023_repair_installer.ps1",
+      "blob": "e4bc82d4d2edc2f2e1b4c92bf2e87008ca30d9d0",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v023_repair_installer.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v3_upgrade_mock.py",
+      "blob": "3d3f59af2fe71ec8e46413f00c395c32b07d44a1",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v3_upgrade_mock.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/windows_v3_upgrade_standard_account.ps1",
+      "blob": "4b4a0a45dcccbf8e18919afb18a086ea0f3d2807",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/windows_v3_upgrade_standard_account.ps1",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/write_origin_parity.py",
+      "blob": "3f0d984f50a501ed23ec1051783520ffc922ba9c",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/write_origin_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/xlsx_date_parity.py",
+      "blob": "b44fbf4a1a209fefe685457d2c2b0dbad6958e02",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/xlsx_date_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/xlsx_hyperlink_fixture.json",
+      "blob": "6005c974b87e6679373ced109ff01724cf8c2bb4",
+      "actual": [
+        [
+          "agent/tests/xlsx_hyperlink_fixture.json",
+          "6005c974b87e6679373ced109ff01724cf8c2bb4"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/xlsx_hyperlink_parity.py",
+      "blob": "0e5020a5193491bb7c736525fb3ac98f76d1eed5",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/xlsx_hyperlink_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "tests/xlsx_merged_parity.py",
+      "blob": "00f8ac8e70aa826275f294deed16946931a857d3",
+      "actual": [],
+      "proposed_if_missing": "agent/tests/xlsx_merged_parity.py",
+      "retain_root_until_verified": true
+    },
+    {
+      "root": "web/consent.css",
+      "blob": "c308299f4f58459b2876999cf12220fbaf5a07f0",
+      "actual": [
+        [
+          "cloud/web/consent.css",
+          "c308299f4f58459b2876999cf12220fbaf5a07f0"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/consent.html",
+      "blob": "793d0dc7cbaa46199c648350648aa7def1db691d",
+      "actual": [
+        [
+          "cloud/web/consent.html",
+          "793d0dc7cbaa46199c648350648aa7def1db691d"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/dashboard.css",
+      "blob": "914951ab386c70e479366a0522a303ccffdbc53c",
+      "actual": [
+        [
+          "cloud/web/dashboard.css",
+          "914951ab386c70e479366a0522a303ccffdbc53c"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/dashboard.css.br",
+      "blob": "47a2f7fd4c235ac0f5a894dfab0682b5412e5b78",
+      "actual": [
+        [
+          "cloud/web/dashboard.css.br",
+          "47a2f7fd4c235ac0f5a894dfab0682b5412e5b78"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/dashboard.css.gz",
+      "blob": "37e90437e4be4a14044ecce51b55946fbdad44c2",
+      "actual": [
+        [
+          "cloud/web/dashboard.css.gz",
+          "37e90437e4be4a14044ecce51b55946fbdad44c2"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/dashboard.js",
+      "blob": "8c20979ad9afb9d22155a1b85eff058878c63859",
+      "actual": [
+        [
+          "cloud/web/dashboard.js",
+          "e1c14a6d6c8dae9f10cf272c0495422cfa7acb34"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/dashboard.js.br",
+      "blob": "d048f48bf141654921e7416fd3cb3fdb1f65c6ab",
+      "actual": [
+        [
+          "cloud/web/dashboard.js.br",
+          "6aa21b64015ba28b505ec80c2fdea5ab810e204b"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/dashboard.js.gz",
+      "blob": "948d4f42c0bf7991ae555b54cfb72097884cf471",
+      "actual": [
+        [
+          "cloud/web/dashboard.js.gz",
+          "fe4449d9dff1f957c1a588a0346a4c96aeabb5d3"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/dashboard_etags.rs",
+      "blob": "888ba47396f645f1c419045b4d4a7a3b2c756496",
+      "actual": [
+        [
+          "cloud/web/dashboard_etags.rs",
+          "be204868113a83133c81f5b94c410962361adaa1"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/index.html",
+      "blob": "6d7f7c444c2dd5604b2d27fae36fcac6482ac712",
+      "actual": [
+        [
+          "cloud/web/index.html",
+          "6d7f7c444c2dd5604b2d27fae36fcac6482ac712"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    },
+    {
+      "root": "web/theme-init.js",
+      "blob": "53beb9d0376cd645ae039d612b13ed3d4db17c97",
+      "actual": [
+        [
+          "cloud/web/theme-init.js",
+          "53beb9d0376cd645ae039d612b13ed3d4db17c97"
+        ]
+      ],
+      "proposed_if_missing": null,
+      "retain_root_until_verified": false
+    }
+  ],
+  "notes": [
+    "Plans only. Do not delete root paths until exact copy and rewritten executable test harness verified.",
+    "Historical parity fixture locations preserve relative paths under agent/tests; cross-product fixtures must explicitly use separate-built Cloud server or test-only staging, never a Cloud native dependency.",
+    "Account-auth-proof has Cloud path dependencies; move only after explicit path review.",
+    "Every proposed_if_missing path was copied with exact Git blob and mode in this relocation candidate; original root paths remain until final integration."
+  ]
+}

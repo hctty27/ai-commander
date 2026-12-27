@@ -1,0 +1,11 @@
+18:export const FILE_PREVIEW_RESOURCE = {
+19:    uri: FILE_PREVIEW_RESOURCE_URI,
+20:    name: 'Desktop Commander File Preview',
+25:export const CONFIG_EDITOR_RESOURCE = {
+26:    uri: CONFIG_EDITOR_RESOURCE_URI,
+27:    name: 'Desktop Commander Config Editor',
+96:export async function getFilePreviewResourceText(): Promise<string> {
+100:export async function getConfigEditorResourceText(): Promise<string> {
+122:    uri: REVIEW_RESOURCE_URI, name: 'Desktop Commander Command Review',
+127:export function listUiResources() {
+132:export async function readUiResource(uri: string) {

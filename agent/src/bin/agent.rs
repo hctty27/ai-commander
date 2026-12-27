@@ -519,7 +519,10 @@ fn main() -> Result<()> {
         }
         Some("--help") => {
             #[cfg(unix)]
-            println!("{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}", install::HELP);
+            println!(
+                "{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}\n\nInstalled Linux update: ai-commander update",
+                install::HELP
+            );
             #[cfg(windows)]
             println!(
                 "{USAGE}\n\nWindows x64 foreground device mode: use direct run and logout with an explicit absolute private local NTFS state directory.\n\n{}\n\n{LOCAL_MCP_USAGE}",
@@ -529,6 +532,10 @@ fn main() -> Result<()> {
         }
         #[cfg(any(target_os = "linux", windows))]
         Some("mcp") => run_local_mcp_cli(&args[2..]),
+        #[cfg(target_os = "linux")]
+        Some("update") => ai_commander::linux_update::run_installed_update(&args[2..]),
+        #[cfg(not(target_os = "linux"))]
+        Some("update") => anyhow::bail!("use the supported platform installer to update"),
         #[cfg(not(any(target_os = "linux", windows)))]
         Some("mcp") => anyhow::bail!("local MCP unsupported on this platform"),
         #[cfg(unix)]
@@ -541,6 +548,8 @@ fn main() -> Result<()> {
         Some("upgrade") => install_windows::upgrade(&args[2..]),
         #[cfg(windows)]
         Some("upgrade-tray") => install_windows::upgrade_tray(&args[2..]),
+        #[cfg(windows)]
+        Some("--set-installer-locale") => install_windows::set_installer_locale(&args[2..]),
         Some("remote") => {
             if let Some(operation) = match args.get(2).map(String::as_str) {
                 Some("--pair-os-user") => Some(OsUserOperation::Pair),
