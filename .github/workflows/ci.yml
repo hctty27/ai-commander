@@ -85,6 +85,7 @@ jobs:
             python3 tests/hidden_document_type_native.py
             python3 tests/pdf_public_metadata_native.py
             python3 tests/pdf_blank_native.py
+            python3 tests/pdf_form_text_native.py
             python3 tests/pdf_single_line_native.py
             python3 tests/pdf_canonical_phrase_native.py
             python3 tests/pdf_two_line_native.py

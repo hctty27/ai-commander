@@ -2,6 +2,66 @@
 
 The independent Rust agent requires no Node.js, npm, Python, or Rust toolchain on the target. Static musl compatibility is tested separately with a real signed CentOS 7 3.10 kernel. AI Commander supports independently hosted named HTTPS relays with Google OIDC owner login and scoped OAuth; literal loopback with a test owner token remains a separate fixture mode. The agent accepts a canonical named HTTPS relay only when the installer explicitly elects it locally. This does not imply compatibility with the official Desktop Commander hosted service or certify every target host.
 
+## Hosted one-command installation and boot service
+
+From the authenticated owner dashboard, copy the Linux setup command and run it as the intended ordinary, non-root account:
+
+```sh
+curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh
+```
+
+The current-route bootstrap uses explicit fixed release package and inner executable
+checksums. The entire script is enclosed in a subshell so an incomplete piped
+script is not executed before parsing succeeds. The short command itself does not
+independently authenticate the bootstrap bytes beyond the HTTPS service. Review
+the installer from the trusted operator before running it. The immutable original
+versioned preview installer is separate and retains its original behavior.
+
+For a new normal installation, choose an existing absolute directory, then
+read-only or read-write access, and optionally enter individually reviewed exact
+shell commands. Current native file authorization supports one canonical directory
+that cannot overlap private installation/credential state or the filesystem root;
+it is not unrestricted account-wide or multiple-directory authorization. Shell
+commands execute as the ordinary OS account and are not a filesystem sandbox,
+so authorize only exact commands you understand. No implicit wildcard or
+administrator command permission is granted by this installer. The advanced
+`--install-only` staging mode remains read-only and does not pair or create a
+service.
+
+The installer shows the selected permissions and waits for local confirmation.
+After the new device's real pairing code is approved in the authenticated
+dashboard and its connection becomes ready, the installer stops only its own
+initial pairing process and shows the exact native-generated systemd unit.
+A separate local confirmation (and administrator authorization if required)
+registers the visible unit, enables boot startup, and starts the paired device.
+It runs with the ordinary account's nonzero UID/GID using `remote --resume-only`;
+the service does not retry pairing or replace credentials. `Restart=no` is
+intentional: this is boot startup, not automatic restart after a crash, manual
+stop or revocation. The installer verifies the installed unit, absence of
+unexpected overrides, active process identity, enablement and ready journal
+message. Failure is reported explicitly; registration rollback removes only
+the verified exact new unit when identity and effective-service checks still
+hold. It never adopts or overwrites another service.
+
+Repeat execution for an unchanged verified release does not change permissions,
+credentials, or service registration. A future guarded upgrade requires a
+separately approved exact release, explicit local consent and a stopped device;
+see the stopped-device upgrade section. Existing installs do not silently gain
+boot registration or wider permissions.
+
+Verified scope: isolated lifecycle tests exercised the exact current pipeline with
+real published package bytes and a local synthetic relay. A separate disposable
+Ubuntu 24.04 VM with real systemd PID 1 verified root-owned unit registration,
+enable, start, the ordinary UID/GID and exact executable, same paired identity,
+ready journal without another pairing, stop/disable, and exact fixture
+unit/account cleanup. Its controlled root test broker independently reconstructed
+the fixed unit and invoked only the authorized fixture service operations; it did
+not execute incoming shell text as root. The synthetic lifecycle fixture separately
+exercised the registration/rollback helper logic and failure paths. This is
+actual service startup and boot enablement proof, **not an actual machine reboot
+or no-login boot test**. The existing CentOS 7 kernel compatibility proof is
+separate; actual CentOS 7 systemd boot activation and reboot remain unverified.
+
 ## Obtain and verify the artifact
 
 Use the successful GitHub Actions run for the intended commit, and download its `agent-linux-x86_64-musl-preview` artifact containing the executable and `SHA256SUMS`. Check the intended commit/run and verify the checksum before executing any file. A checksum detects a different artifact; it is not an independent publisher signature.

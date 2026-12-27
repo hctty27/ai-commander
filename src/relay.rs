@@ -2290,7 +2290,7 @@ mod installer_routes_tests {
             (
                 "/install/linux.sh",
                 include_bytes!("../scripts/install-remote-linux-current.sh").as_slice(),
-                "068715849bf5541d52340d20d40e336a65d461aa593d7386c13574836ef26691",
+                "e800d9335765f7a7b1aa038df000d1b37e4b383e78fa521d61653fee8f1190d3",
                 true,
                 false,
             ),
