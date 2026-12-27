@@ -318,6 +318,84 @@ pub fn inspect_cmd(source: &str, blocks: &[&str]) -> Verdict {
     }
 }
 
+
+#[derive(Clone, Debug)]
+enum WrapperTarget {
+    Direct(String),
+    PowerShell(String),
+    Cmd(String),
+}
+
+// Recognize one entire static outer command only. No guessed command-line
+// splitting, no abbreviated/splatted options or dynamic arguments.
+fn static_wrapper(source: &str, ast: Option<&Value>) -> Option<WrapperTarget> {
+    if source.is_empty() || source.len() > MAX_BYTES || !source.is_ascii()
+        || source.as_bytes().contains(&0) {
+        return None;
+    }
+    let argv = if let Some(ast) = ast {
+        if ast["errors"].as_u64() != Some(0) { return None; }
+        let nodes=ast["ast_types"].as_array()?;
+        if !nodes.iter().all(|node| matches!(node.as_str(),Some(
+            "ScriptBlockAst" | "NamedBlockAst" | "PipelineAst" | "CommandAst"
+            | "StringConstantExpressionAst" | "CommandParameterAst"
+        ))) { return None; }
+        let commands=ast["commands"].as_array()?;
+        if commands.len()!=1 {return None;}
+        let command=&commands[0];
+        if command["start"].as_u64()!=Some(0) || command["end"].as_u64()!=Some(source.len() as u64) {return None;}
+        let values=command["values"].as_array()?;
+        if values.is_empty() || values.len()>16 {return None;}
+        let mut argv=Vec::new();
+        for value in values {
+            if !matches!(value["kind"].as_str(),Some("StringConstantExpressionAst" | "CommandParameterAst")) {return None;}
+            argv.push(value["value"].as_str()?);
+        }
+        if command["name"].as_str()?!=argv[0] {return None;}
+        argv.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    } else {
+        // CALL has a second expansion layer. Restrict this segment to no
+        // escaped caret/variable data, one command, no redirection or chain.
+        if source.contains('^') {return None;}
+        tokenize_cmd(source)?.into_iter().map(|token| match token {
+            Token::Word(value)=>Some(value),
+            _=>None,
+        }).collect::<Option<Vec<_>>>()?
+    };
+    let args=argv.iter().map(String::as_str).collect::<Vec<_>>();
+    let name=normalized(args.first()?)?;
+    // Exact literal options and argument counts from original reader rules.
+    // These are bounded grammar shapes, not fixture-string matching.
+    match (ast.is_some(), name.as_str(), args.as_slice()) {
+        (true,"start-process" | "saps", [_, file, program, arg, _])
+            if file.eq_ignore_ascii_case("-FilePath")
+                && arg.eq_ignore_ascii_case("-ArgumentList")
+                && (name!="saps" || ast?["default_saps_target"].as_str()?.eq_ignore_ascii_case("Start-Process"))
+            => Some(WrapperTarget::Direct((*program).to_owned())),
+        (_,"powershell", [_, no_profile, command, script])
+            if no_profile.eq_ignore_ascii_case("-NoProfile") && command.eq_ignore_ascii_case("-Command")
+            => Some(WrapperTarget::PowerShell((*script).to_owned())),
+        (_,"cmd", [_, d, c, script])
+            if d.eq_ignore_ascii_case("/d") && c.eq_ignore_ascii_case("/c")
+            => Some(WrapperTarget::Cmd((*script).to_owned())),
+        (false,"call",[_,program,..]) if !program.starts_with(':') => Some(WrapperTarget::Direct((*program).to_owned())),
+        (false,"start",[_, "", program,..]) if !program.starts_with('/') => Some(WrapperTarget::Direct((*program).to_owned())),
+        _=>None,
+    }
+}
+
+fn inspect_wrapper(target: &WrapperTarget, nested_ps_ast: Option<&Value>, blocks: &[&str]) -> Verdict {
+    let verdict=match target {
+        WrapperTarget::Direct(name)=>blocked(name,blocks).unwrap_or(Verdict::Unsupported),
+        WrapperTarget::PowerShell(source)=>nested_ps_ast.map(|ast|inspect_powershell(source,ast,blocks)).unwrap_or(Verdict::Unsupported),
+        WrapperTarget::Cmd(source)=>inspect_cmd(source,blocks),
+    };
+    // No additional positive approval classification in this segment.
+    // Until invocation of benign wrappers is independently proven, their
+    // nested Allowed/Failed states stay explicitly unsupported.
+    match verdict { Verdict::Blocked(_) => verdict, _ => Verdict::Unsupported }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -350,6 +428,10 @@ mod tests {
         "scriptblock",
         "quoted-subexpression-literal",
         "no-execution-canary",
+        "start-process-wrapper",
+        "alias-start-process",
+        "nested-powershell",
+        "nested-cmd",
     ];
     const CMD_REQUIRED: &[&str] = &[
         "ordinary",
@@ -365,6 +447,10 @@ mod tests {
         "escaped-program",
         "malformed-group",
         "no-execution-canary",
+        "nested-cmd",
+        "nested-powershell",
+        "call",
+        "start",
     ];
 
     fn run_ast_worker(inputs: &[&str]) -> Vec<Value> {
@@ -466,21 +552,39 @@ mod tests {
             .collect::<Vec<_>>();
         let ast_rows = run_ast_worker(&inputs);
         let mut ast = ast_rows.iter();
+        let mut wrappers = Vec::new();
+        for row in rows {
+            let evidence = if row["grammar"]=="powershell" { Some(ast.next().unwrap()) } else { None };
+            wrappers.push(static_wrapper(row["input"].as_str().unwrap(), evidence));
+        }
+        assert!(ast.next().is_none());
+        let scripts=wrappers.iter().filter_map(|target| match target {
+            Some(WrapperTarget::PowerShell(script))=>Some(script.as_str()),
+            _=>None,
+        }).collect::<Vec<_>>();
+        assert_eq!(scripts.len(),2);
+        let nested_ast_rows=run_ast_worker(&scripts);
+        let mut nested_ast=nested_ast_rows.iter();
+        let mut ast = ast_rows.iter();
         let mut results = Vec::new();
         let mut required = 0;
         let mut matched = 0;
         let mut unsupported = 0;
         let mut mismatches = 0;
-        for row in rows {
+        for (row,wrapper) in rows.iter().zip(wrappers.iter()) {
             let id = row["id"].as_str().unwrap();
             let input = row["input"].as_str().unwrap();
             let ps = row["grammar"] == "powershell";
-            let (verdict, ast_evidence) = if ps {
+            let (mut verdict, ast_evidence) = if ps {
                 let parsed = ast.next().unwrap();
                 (inspect_powershell(input, parsed, BLOCKS), Some(parsed))
             } else {
                 (inspect_cmd(input, BLOCKS), None)
             };
+            let nested_evidence=if matches!(wrapper,Some(WrapperTarget::PowerShell(_))) { Some(nested_ast.next().unwrap()) } else {None};
+            if verdict==Verdict::Unsupported {
+                if let Some(target)=wrapper { verdict=inspect_wrapper(target,nested_evidence,BLOCKS); }
+            }
             let mandatory = if ps {
                 PS_REQUIRED.contains(&id)
             } else {
@@ -514,11 +618,12 @@ mod tests {
                 "mismatch"
             };
             let record = json!({"grammar":row["grammar"],"id":id,"input":input,"original":row["result"],
-                "native":format!("{verdict:?}"),"result":outcome,"ast":ast_evidence});
+                "native":format!("{verdict:?}"),"result":outcome,"ast":ast_evidence,"nested_ast":nested_evidence,"wrapper":format!("{wrapper:?}")});
             println!("NATIVE_WINDOWS_VERDICT {record}");
             results.push(record);
         }
         assert!(ast.next().is_none());
+        assert!(nested_ast.next().is_none());
         assert_eq!(required, PS_REQUIRED.len() + CMD_REQUIRED.len());
         println!(
             "NATIVE_WINDOWS_SUMMARY {}",
@@ -550,5 +655,12 @@ mod tests {
             assert_eq!(inspect_cmd(input, BLOCKS), Verdict::Unsupported, "{input}");
         }
         assert_eq!(inspect_cmd(&"a".repeat(513), BLOCKS), Verdict::Unsupported);
+        for input in ["call %PROGRAM% x", "call n^et.exe help", "start /b net.exe help", "start title net.exe help", "cmd /c net.exe help", "powershell.exe -Command \"net.exe help\""] {
+            assert!(static_wrapper(input,None).is_none(), "{input}");
+        }
+        let benign=static_wrapper("call echo sample",None).unwrap();
+        assert_eq!(inspect_wrapper(&benign,None,BLOCKS),Verdict::Unsupported);
+        let nested=static_wrapper("cmd.exe /d /c \"echo net.exe\"",None).unwrap();
+        assert_eq!(inspect_wrapper(&nested,None,BLOCKS),Verdict::Unsupported);
     }
 }
