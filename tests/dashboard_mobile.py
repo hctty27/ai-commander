@@ -55,7 +55,7 @@ def fixture(page):
                 return
             data = {"device_name":"Fixture paired computer","user_code":body["user_code"]}
         elif path == "/device/approve":
-            data = {"ok":True}
+            data = {"approved":True}
         elif path == "/device/disconnect":
             devices[0]["status"] = "offline"
             data = {"isError":False}

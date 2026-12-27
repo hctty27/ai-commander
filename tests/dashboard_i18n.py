@@ -23,7 +23,7 @@ def handle(route):
  elif path=='/device/verify':
   if body['user_code']=='BADBADBADBAD': route.fulfill(status=400,content_type='application/json',body='{"error":"SECRET NOT FOR DISPLAY"}');return
   data={'device_name':'Test computer','user_code':body['user_code']}
- elif path=='/device/approve': data={'ok':True}
+ elif path=='/device/approve': data={'approved':True}
  elif path=='/device/disconnect': devices[0]['status']='offline';data={'isError':False}
  elif path=='/device/revoke': devices.pop(1);data={'ok':True}
  elif path=='/signin/logout':
