@@ -26,7 +26,7 @@ const visibleClients=computed(()=>full.value?(locked.value?full.value.eligible_c
 const canApprove=computed(()=>Boolean(verified.value&&!pending.value&&(!full.value||(selectedClientId.value!==null&&visibleClients.value.some(c=>c.client_id===selectedClientId.value)))))
 watch(()=>props.resetNonce,()=>{resetCopy();generation++;code.value='';codeError.value='';verified.value=null;selectedClientId.value=null;pending.value=false})
 const text=(key:string)=>{void props.locale;return props.translate(key)}
-const hint=computed(()=>text(os.value==='linux'?'v0.2.2 · Run in a Linux terminal as the current OS user.':'v0.2.2 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.'))
+const hint=computed(()=>text(os.value==='linux'?'v0.2.3 · Run in a Linux terminal as the current OS user.':'v0.2.3 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.'))
 function editingCode(){
   if(codeError.value)props.onValidationError(null)
   codeError.value=''
