@@ -1,0 +1,51 @@
+name: Retained bound calls authorization regression
+on:
+  push:
+    branches: ['experiment/retained-binding-test-repair']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  actual-relay-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact test-only source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "87c96379c1d65ff235fc22447705194ac221f9c0"
+          git checkout --detach "87c96379c1d65ff235fc22447705194ac221f9c0"
+          test "$(git rev-parse 'HEAD^{tree}')" = "8fdda545793c9306f61fee49d2acab1ed819ae8a"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Format and record exact tested blobs
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 fmt --all
+          echo BINDING_TEST_FMT_BEGIN
+          git diff -- src/relay.rs src/oauth_issuer.rs
+          echo BINDING_TEST_FMT_END
+          test -z "$(git diff --name-only -- . ':!src/relay.rs' ':!src/oauth_issuer.rs')"
+          git hash-object src/relay.rs src/oauth_issuer.rs
+          cargo +1.91.1 fmt --check
+      - name: Actual relay and OAuth authorization unit tests
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --lib relay:: -- --nocapture
+          cargo +1.91.1 test --locked --lib oauth_issuer:: -- --nocapture
