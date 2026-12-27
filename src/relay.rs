@@ -663,7 +663,7 @@ impl Relay {
             None => None,
         };
         let mcp = self.mcp_router(origin);
-        Router::new()
+        let router = Router::new()
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
@@ -753,9 +753,8 @@ impl Relay {
             .route("/agent", get(agent))
             .route("/devices", get(devices))
             .route("/audit", get(audit_list))
-            .with_state(self)
-            .merge(mcp)
-            .merge(localized_install_router(LOCALIZED_INSTALLERS))
+            .with_state(self);
+        merge_localized_install_routes(router, mcp, LOCALIZED_INSTALLERS)
     }
     fn select_device_scoped(&self, arg: Option<&Value>, access: &Access) -> Option<Uuid> {
         let i = self.inner.lock().unwrap();
@@ -1781,6 +1780,20 @@ fn localized_script(script: &'static str) -> axum::routing::MethodRouter {
     .head(reject_install_head)
 }
 
+fn merge_localized_install_routes(
+    router: Router,
+    mcp: Router,
+    release: Option<LocalizedInstallers>,
+) -> Router {
+    // The protected MCP fallback must remain the final merge. In
+    // particular an empty dormant router must not replace its status.
+    if release.is_some() {
+        router.merge(localized_install_router(release)).merge(mcp)
+    } else {
+        router.merge(mcp)
+    }
+}
+
 fn localized_install_router(release: Option<LocalizedInstallers>) -> Router {
     let Some(release) = release else {
         return Router::new();
@@ -1788,8 +1801,14 @@ fn localized_install_router(release: Option<LocalizedInstallers>) -> Router {
     Router::new()
         .route("/install/zh/linux.sh", localized_script(release.linux_zh))
         .route("/install/en/linux.sh", localized_script(release.linux_en))
-        .route("/install/zh/windows.ps1", localized_script(release.windows_zh))
-        .route("/install/en/windows.ps1", localized_script(release.windows_en))
+        .route(
+            "/install/zh/windows.ps1",
+            localized_script(release.windows_zh),
+        )
+        .route(
+            "/install/en/windows.ps1",
+            localized_script(release.windows_en),
+        )
 }
 
 #[cfg(test)]
@@ -1823,19 +1842,80 @@ mod localized_install_tests {
                 let response = client.get(&url).send().await.unwrap();
                 if release.is_some() {
                     assert_eq!(response.status(), StatusCode::OK);
-                    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+                    assert_eq!(
+                        response.headers()["content-type"],
+                        "text/plain; charset=utf-8"
+                    );
                     assert_eq!(response.headers()["cache-control"], "no-store");
                     assert_eq!(response.text().await.unwrap(), script);
-                    assert_eq!(client.head(&url).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
-                    assert_eq!(client.post(&url).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
-                    assert_eq!(client.get(format!("{url}?locale=other")).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+                    assert_eq!(
+                        client.head(&url).send().await.unwrap().status(),
+                        StatusCode::METHOD_NOT_ALLOWED
+                    );
+                    assert_eq!(
+                        client.post(&url).send().await.unwrap().status(),
+                        StatusCode::METHOD_NOT_ALLOWED
+                    );
+                    assert_eq!(
+                        client
+                            .get(format!("{url}?locale=other"))
+                            .send()
+                            .await
+                            .unwrap()
+                            .status(),
+                        StatusCode::BAD_REQUEST
+                    );
                 } else {
                     assert_eq!(response.status(), StatusCode::NOT_FOUND);
                 }
             }
-            for path in ["/install/other/linux.sh", "/install/zh/linux.sh/extra", "/install/zh/Windows.ps1", "/install/zh/windows-repair.ps1"] {
-                assert_eq!(client.get(format!("{origin}{path}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            for path in [
+                "/install/other/linux.sh",
+                "/install/zh/linux.sh/extra",
+                "/install/zh/Windows.ps1",
+                "/install/zh/windows-repair.ps1",
+            ] {
+                assert_eq!(
+                    client
+                        .get(format!("{origin}{path}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
             }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn localized_routes_preserve_existing_protected_fallback() {
+        let scripts = LocalizedInstallers {
+            linux_zh: "# zh\n",
+            linux_en: "# en\n",
+            windows_zh: "# zh win\n",
+            windows_en: "# en win\n",
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for release in [None, Some(scripts)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let protected = Router::new().fallback(|| async { StatusCode::UNAUTHORIZED });
+            let app = merge_localized_install_routes(Router::new(), protected, release);
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            for path in ["/install/unknown/linux.sh", "/install/zh/linux.sh/extra"] {
+                assert_eq!(
+                    client.get(format!("{origin}{path}")).send().await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+            assert_eq!(
+                client.get(format!("{origin}/install/zh/linux.sh")).send().await.unwrap().status(),
+                if release.is_some() { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+            );
             server.abort();
         }
     }
