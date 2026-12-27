@@ -243,6 +243,40 @@ impl Inspection<'_> {
         // Source oracle uses wrapper argv, not command-string splitting.
         // Deliberately exclude unknown/clustered options, env -S, script
         // files, and shell startup/stdin options until separately proved.
+        // The input-driven wrappers are narrower: xargs without switches
+        // names one direct program; find names an executable only inside
+        // a recognized -exec operand, never inside its -name criterion.
+        // No nested wrapper/script here: appended input or {} replacements
+        // would require a separate, verified model of the resulting argv.
+        if name == "xargs" || name == "find" {
+            let program = match (name, args.as_slice()) {
+                ("xargs", [program, ..]) => Some(*program),
+                ("find", [root, "-name", _pattern, "-exec", program, rest @ ..])
+                    if !root.is_empty()
+                        && !root.starts_with('-')
+                        && !matches!(*root, "!" | "(" | ")")
+                        && rest.last() == Some(&";")
+                        && !rest[..rest.len().saturating_sub(1)]
+                            .iter()
+                            .any(|arg| matches!(*arg, ";" | "+" | "{}")) =>
+                {
+                    Some(*program)
+                }
+                _ => None,
+            };
+            match program {
+                Some(program)
+                    if !program.is_empty()
+                        && !program.starts_with('-')
+                        && !program.contains('=')
+                        && !is_supported_wrapper(program) =>
+                {
+                    self.literal_program(program)
+                }
+                _ => self.unsupported = true,
+            }
+            return;
+        }
         let operand = match (name, args.as_slice()) {
             ("env", _) => {
                 let n = args.iter().take_while(|arg| is_env_assignment(arg)).count();
@@ -429,7 +463,7 @@ impl Inspection<'_> {
 fn is_supported_wrapper(name: &str) -> bool {
     matches!(
         name,
-        "env" | "command" | "exec" | "nice" | "timeout" | "bash" | "sh"
+        "env" | "command" | "exec" | "nice" | "timeout" | "bash" | "sh" | "xargs" | "find"
     )
 }
 
