@@ -755,6 +755,7 @@ impl Relay {
             .route("/audit", get(audit_list))
             .with_state(self)
             .merge(mcp)
+            .merge(localized_install_router(LOCALIZED_INSTALLERS))
     }
     fn select_device_scoped(&self, arg: Option<&Value>, access: &Access) -> Option<Uuid> {
         let i = self.inner.lock().unwrap();
@@ -1757,6 +1758,88 @@ async fn dashboard_theme_init() -> Response {
 async fn reject_install_head() -> StatusCode {
     StatusCode::METHOD_NOT_ALLOWED
 }
+
+// Release activation pins all four exact, independently verified script
+// bodies together. No environmental toggle, arbitrary locale/path parameter,
+// redirect, or partial release may enable these aliases.
+#[derive(Clone, Copy)]
+struct LocalizedInstallers {
+    linux_zh: &'static str,
+    linux_en: &'static str,
+    windows_zh: &'static str,
+    windows_en: &'static str,
+}
+const LOCALIZED_INSTALLERS: Option<LocalizedInstallers> = None;
+
+fn localized_script(script: &'static str) -> axum::routing::MethodRouter {
+    get(move |uri: axum::http::Uri| async move {
+        if uri.query().is_some() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        web_asset("text/plain; charset=utf-8", script)
+    })
+    .head(reject_install_head)
+}
+
+fn localized_install_router(release: Option<LocalizedInstallers>) -> Router {
+    let Some(release) = release else {
+        return Router::new();
+    };
+    Router::new()
+        .route("/install/zh/linux.sh", localized_script(release.linux_zh))
+        .route("/install/en/linux.sh", localized_script(release.linux_en))
+        .route("/install/zh/windows.ps1", localized_script(release.windows_zh))
+        .route("/install/en/windows.ps1", localized_script(release.windows_en))
+}
+
+#[cfg(test)]
+mod localized_install_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn localized_install_aliases_exact_and_fail_closed() {
+        let scripts = LocalizedInstallers {
+            linux_zh: "# synthetic fixed linux zh\n",
+            linux_en: "# synthetic fixed linux en\n",
+            windows_zh: "# synthetic fixed windows zh\n",
+            windows_en: "# synthetic fixed windows en\n",
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for release in [None, Some(scripts)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, localized_install_router(release))
+                    .await
+                    .unwrap();
+            });
+            for (path, script) in [
+                ("/install/zh/linux.sh", scripts.linux_zh),
+                ("/install/en/linux.sh", scripts.linux_en),
+                ("/install/zh/windows.ps1", scripts.windows_zh),
+                ("/install/en/windows.ps1", scripts.windows_en),
+            ] {
+                let url = format!("{origin}{path}");
+                let response = client.get(&url).send().await.unwrap();
+                if release.is_some() {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+                    assert_eq!(response.headers()["cache-control"], "no-store");
+                    assert_eq!(response.text().await.unwrap(), script);
+                    assert_eq!(client.head(&url).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+                    assert_eq!(client.post(&url).send().await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+                    assert_eq!(client.get(format!("{url}?locale=other")).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+                } else {
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                }
+            }
+            for path in ["/install/other/linux.sh", "/install/zh/linux.sh/extra", "/install/zh/Windows.ps1", "/install/zh/windows-repair.ps1"] {
+                assert_eq!(client.get(format!("{origin}{path}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            }
+            server.abort();
+        }
+    }
+}
 async fn install_linux() -> Response {
     web_asset(
         "text/plain; charset=utf-8",
@@ -1861,7 +1944,7 @@ async fn install_windows_v010() -> Response {
     web_asset("text/plain; charset=utf-8", WINDOWS_V010_PIPE_SCRIPT)
 }
 async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response {
-    let value = if s.tenant {
+    let mut value = if s.tenant {
         let mock = s
             .admin_session
             .as_ref()
@@ -1895,6 +1978,9 @@ async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response 
     } else {
         json!({"mode":"local","authenticated":false})
     };
+    if LOCALIZED_INSTALLERS.is_some() && value["authenticated"] == true {
+        value["localized_installers"] = json!(true);
+    }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(value),
