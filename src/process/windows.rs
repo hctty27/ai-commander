@@ -307,7 +307,10 @@ pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
 }
 
 fn spawn_fixed_mode(root: &Path, arg: &str, mode: &'static str) -> Result<Spawned> {
-    ensure!(matches!(mode, "-Command" | "-EncodedCommand"), "invalid fixed PowerShell mode");
+    ensure!(
+        matches!(mode, "-Command" | "-EncodedCommand"),
+        "invalid fixed PowerShell mode"
+    );
     let (win, sys) = security::trusted_system()?;
     let exe = sys.join("WindowsPowerShell/v1.0/powershell.exe");
     ensure!(
@@ -315,7 +318,11 @@ fn spawn_fixed_mode(root: &Path, arg: &str, mode: &'static str) -> Result<Spawne
         "trusted system Windows PowerShell is unavailable"
     );
     let exe_s = exe.to_str().context("non-Unicode trusted shell path")?;
-    let options = if mode == "-EncodedCommand" { "-NoLogo -NoProfile -NonInteractive" } else { "-NoProfile" };
+    let options = if mode == "-EncodedCommand" {
+        "-NoLogo -NoProfile -NonInteractive"
+    } else {
+        "-NoProfile"
+    };
     let line = format!("{} {} {} {}", quote(exe_s), options, mode, quote(arg));
     let executable = wide(&exe)?;
     let mut line = wide(&line)?;
@@ -406,11 +413,26 @@ fn spawn_fixed_mode(root: &Path, arg: &str, mode: &'static str) -> Result<Spawne
 pub(super) fn parse_os_user_command(root: &Path, source: &str) -> Result<serde_json::Value> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::json;
-    ensure!(!source.trim().is_empty() && source.len() <= 512 && source.is_ascii()
-        && !source.as_bytes().contains(&0), "command outside verified Windows parser bounds");
+    ensure!(
+        !source.trim().is_empty()
+            && source.len() <= 512
+            && source.is_ascii()
+            && !source.as_bytes().contains(&0),
+        "command outside verified Windows parser bounds"
+    );
     let script = include_str!("../command_policy/windows_ast_worker.ps1");
-    let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-    let Spawned { mut child, stdout, stderr, .. } = spawn_fixed_mode(root, &encoded, "-EncodedCommand")?;
+    let encoded = STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let Spawned {
+        mut child,
+        stdout,
+        stderr,
+        ..
+    } = spawn_fixed_mode(root, &encoded, "-EncodedCommand")?;
     let output = Arc::new(Output::new());
     spawn_reader(stdout, output.clone(), 0);
     spawn_reader(stderr, output.clone(), 1);
@@ -421,21 +443,39 @@ pub(super) fn parse_os_user_command(root: &Path, source: &str) -> Result<serde_j
         loop {
             let ended = child.poll_end()?;
             let buffer = output.buffer.lock().unwrap();
-            ensure!(buffer.streams[0].bytes <= 262144 && buffer.streams[1].bytes <= 262144,
-                "Windows command parser output exceeded bound");
+            ensure!(
+                buffer.streams[0].bytes <= 262144 && buffer.streams[1].bytes <= 262144,
+                "Windows command parser output exceeded bound"
+            );
             if let Some(status) = ended {
                 if buffer.readers == 0 {
-                    ensure!(status.success() && buffer.streams[1].bytes == 0 && !buffer.read_error
-                        && buffer.split_lines == 0 && buffer.evicted_lines == 0,
-                        "fixed Windows command parser failed or output was incomplete");
-                    let text = buffer.since(super::Snapshot { bytes:0, streams:[0,0] }).0;
+                    ensure!(
+                        status.success()
+                            && buffer.streams[1].bytes == 0
+                            && !buffer.read_error
+                            && buffer.split_lines == 0
+                            && buffer.evicted_lines == 0,
+                        "fixed Windows command parser failed or output was incomplete"
+                    );
+                    let text = buffer
+                        .since(super::Snapshot {
+                            bytes: 0,
+                            streams: [0, 0],
+                        })
+                        .0;
                     let value: serde_json::Value = serde_json::from_str(text.trim())?;
-                    ensure!(value.is_object(), "fixed Windows command parser returned invalid data");
+                    ensure!(
+                        value.is_object(),
+                        "fixed Windows command parser returned invalid data"
+                    );
                     return Ok(value);
                 }
             }
             drop(buffer);
-            ensure!(Instant::now() < deadline, "fixed Windows command parser timed out");
+            ensure!(
+                Instant::now() < deadline,
+                "fixed Windows command parser timed out"
+            );
             thread::sleep(Duration::from_millis(20));
         }
     })();

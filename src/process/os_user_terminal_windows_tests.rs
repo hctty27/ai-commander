@@ -1,9 +1,7 @@
 //! Synthetic local-only actual execution proof for the dormant OS-user kernel.
 //! This module is compiled only under cfg(test); never remotely reachable.
 use super::*;
-use crate::local_policy::os_user::{
-    LegacyScope, OsUserReceiptV3, OsUserSubject,
-};
+use crate::local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject};
 use std::path::Path;
 
 const ORIGIN: &str = "https://synthetic.invalid";
@@ -139,7 +137,10 @@ impl SyntheticGrant {
 }
 
 fn invoke_fixture_start(
-    processes: &Processes, grant: &SyntheticGrant, a: &Value, approved: SyntheticApprovedJob,
+    processes: &Processes,
+    grant: &SyntheticGrant,
+    a: &Value,
+    approved: SyntheticApprovedJob,
 ) -> Value {
     match grant.validate(processes, "start_process", a, approved) {
         Ok(()) => processes.invoke_os_user_checked("start_process", a, 1000),
@@ -306,8 +307,13 @@ fn actual_os_user_native_windows_terminal_lifecycle() -> Result<()> {
         // ordinary token. Owned lifecycle uses the production operations;
         // shell-capable input is conservatively checked before any send.
         let call = |name: &str, args: Value| -> Value {
-            match grant.validate(&processes,name,&args,grant.approve_fixture_tool(name,&args)) {
-                Ok(()) => processes.invoke_os_user_checked(name,&args,1000),
+            match grant.validate(
+                &processes,
+                name,
+                &args,
+                grant.approve_fixture_tool(name, &args),
+            ) {
+                Ok(()) => processes.invoke_os_user_checked(name, &args, 1000),
                 Err(error) => fail(format!("{error:#}")),
             }
         };
