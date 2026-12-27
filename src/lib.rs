@@ -1,5 +1,10 @@
 #[cfg(feature = "device-runtime")]
 pub mod agent_state;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+#[path = "bin/agent/platform.rs"]
+mod agent_platform;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+pub mod full_runtime_client;
 #[cfg(feature = "runtime")]
 pub mod calls;
 #[cfg(feature = "runtime")]

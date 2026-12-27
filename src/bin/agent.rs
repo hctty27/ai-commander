@@ -381,6 +381,12 @@ mod install;
 mod install_windows;
 use agent_platform::{LocalStop, require_unprivileged};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OsUserOperation {
+    Pair,
+    Verify,
+    Runtime,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RemoteMode {
     Foreground,
     ResumeOnly,
@@ -435,27 +441,27 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
         Some("remote") => {
-            if matches!(
-                args.get(2).map(String::as_str),
-                Some("--pair-os-user" | "--verify-os-user")
-            ) {
-                let verify = args[2] == "--verify-os-user";
-                let message = if verify {
-                    "expected remote --verify-os-user --prefix ABS"
-                } else {
-                    "expected remote --pair-os-user --prefix ABS"
+            if let Some(operation) = match args.get(2).map(String::as_str) {
+                Some("--pair-os-user") => Some(OsUserOperation::Pair),
+                Some("--verify-os-user") => Some(OsUserOperation::Verify),
+                Some("--run-os-user") => Some(OsUserOperation::Runtime),
+                _ => None,
+            } {
+                let message = match operation {
+                    OsUserOperation::Pair => "expected remote --pair-os-user --prefix ABS",
+                    OsUserOperation::Verify => "expected remote --verify-os-user --prefix ABS",
+                    OsUserOperation::Runtime => "expected remote --run-os-user --prefix ABS",
                 };
                 let [flag, prefix] = &args[3..] else {
                     anyhow::bail!("{message}");
                 };
-                ensure!(
-                    flag == "--prefix" && Path::new(prefix).is_absolute(),
-                    "{message}"
-                );
-                #[cfg(unix)]
-                return install::dormant_pair_operation(Path::new(prefix), verify);
+                ensure!(flag == "--prefix" && Path::new(prefix).is_absolute(), "{message}");
+                #[cfg(target_os = "linux")]
+                return install::dormant_pair_operation(Path::new(prefix), operation);
                 #[cfg(windows)]
-                return install_windows::dormant_pair_operation(Path::new(prefix), verify);
+                return install_windows::dormant_pair_operation(Path::new(prefix), operation);
+                #[cfg(not(any(target_os = "linux", windows)))]
+                anyhow::bail!("OS-user native runtime unsupported on this platform");
             }
             let (local, mode) = installed_remote_args(&args[2..])?;
             if mode == RemoteMode::Logout {
@@ -801,6 +807,17 @@ async fn verify_os_user_pair(
     .context("dormant grant negotiation timed out")??;
     // Drop the one-shot connection; no legacy frame is ever consumed.
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::main]
+async fn run_os_user_runtime(
+    base: Url,
+    local: ai_commander::full_runtime_client::ValidatedOsUserLaunch,
+    paired: &OsUserPairRecord,
+    recheck: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    ai_commander::full_runtime_client::run_once(base, local, paired, recheck).await
 }
 
 #[tokio::main]

@@ -20,6 +20,9 @@ use unix as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(target_os = "linux")]
+#[path = "command_policy/posix.rs"]
+mod os_user_posix;
 
 // Configuration advertises the canonical shell selected by the existing start path.
 pub const DEFAULT_SHELL: &str = platform::SHELL;
@@ -901,6 +904,92 @@ impl Processes {
             _ => bail!("unsupported process tool"),
         }
     }
+    // Only the authenticated native runtime can construct this job type.
+    // The checked kernel has already matched its exact grant/generation
+    // against the local receipt. Legacy exact-command policy stays separate.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn invoke_os_user_verified(
+        &self,
+        job: &crate::full_runtime_client::VerifiedFullJob,
+        default_limit: u64,
+    ) -> Value {
+        self.invoke_os_user_checked(job.tool(), job.arguments(), default_limit)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn invoke_os_user_checked(&self, name: &str, a: &Value, limit: u64) -> Value {
+        (|| -> Result<Value> {
+            ensure!(self.allowed.is_empty() && self.review_commands.is_empty(),
+                "legacy authority must not be mixed into the OS-account kernel");
+            self.cleanup()?;
+            match name {
+                "start_process" => {
+                    let begin = Instant::now();
+                    let command = a["command"].as_str().context("missing command")?;
+                    ensure!(command.trim() != "node:local", "node:local is not supported by this native kernel");
+                    let shell = a["shell"].as_str().unwrap_or(platform::SHELL);
+                    ensure!(platform::shell_supported(shell), platform::SHELL_ERROR);
+                    let timeout = integer(a, "timeout_ms", 1000, u64::MAX)?;
+                    let verbose = boolean(a, "verbose_timing", false)?;
+                    let unseen = self.os_user_command_check(command)?;
+                    let result = self.start_admitted(command, shell, timeout, verbose, limit, begin)?;
+                    Ok(Self::append_os_user_unseen(result, &unseen))
+                }
+                "interact_with_process" => {
+                    // Frozen original sends raw owned stdin without a second
+                    // grammar check. Unknown/shell-capable input is more
+                    // conservative in this bounded native stage, so it
+                    // cannot directly bypass a known blocked command.
+                    let _owned = self.owned(pid(a)?)?;
+                    let input = a["input"].as_str().context("missing input")?;
+                    ensure!(input.bytes().all(|b| b.is_ascii_graphic() || matches!(b,b' '|b'\t'|b'\r'|b'\n')),
+                        "interactive input outside verified native parser bounds");
+                    let unseen = if input.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        self.os_user_command_check(input)?
+                    };
+                    Ok(Self::append_os_user_unseen(self.interact(a, limit)?, &unseen))
+                }
+                "read_process_output" => self.read(a, limit),
+                "list_sessions" => self.list(),
+                "force_terminate" | "kill_process" => self.terminate(a, name),
+                _ => bail!("OS-account process tool not supported by verified native kernel"),
+            }
+        })().unwrap_or_else(|e| fail(format!("{e:#}")))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn os_user_command_check(&self, command: &str) -> Result<Vec<os_user_posix::UnseenProgram>> {
+        use crate::local_policy::os_user::FROZEN_DEFAULT_BLOCKED_COMMANDS;
+        use os_user_posix::Verdict;
+        match os_user_posix::inspect_posix(command, FROZEN_DEFAULT_BLOCKED_COMMANDS) {
+            Verdict::Allowed => Ok(Vec::new()),
+            Verdict::Unseen(programs) => Ok(programs),
+            Verdict::Blocked(rule) => bail!("Command not allowed: \"{rule}\" is in the blockedCommands setting."),
+            Verdict::Failed => bail!("Command not allowed: the check for blocked commands failed, so nothing was run."),
+            Verdict::Unsupported => bail!("Command syntax is not yet supported by the bounded native parser; nothing ran."),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_os_user_unseen(mut result: Value, unseen: &[os_user_posix::UnseenProgram]) -> Value {
+        if unseen.is_empty() { return result; }
+        let mut text = result["content"][0]["text"].as_str().unwrap_or("").to_owned();
+        text.push_str("\n\n");
+        for (index, item) in unseen.iter().enumerate() {
+            if index != 0 { text.push('\n'); }
+            if item.in_file {
+                text.push_str(&format!("Note: the blocklist could not check the commands in {}, because they are in that file, not in this command.",item.what));
+            } else {
+                text.push_str(&format!("Note: the blocklist could not check the program this command runs ({}), because it is only known when the command runs.",item.what));
+            }
+        }
+        result["content"][0]["text"] = json!(text);
+        result["structuredContent"]["unseenPrograms"] = json!(unseen.iter().map(|item|json!({"what":item.what,"inFile":item.in_file})).collect::<Vec<_>>());
+        result
+    }
+
     fn sessions_snapshot(&self) -> Vec<Arc<Session>> {
         self.sessions.lock().unwrap().values().cloned().collect()
     }
@@ -958,6 +1047,21 @@ impl Processes {
                 "structuredContent":{"blocked":true,"review_required":true,"command":cmd}
             }));
         }
+        self.start_admitted(cmd, shell, timeout, verbose, limit, begin)
+    }
+
+    // Private common lifecycle; callers must complete their own local
+    // authorization before entering. The existing legacy path above retains
+    // exactly its original gate and one-time review semantics.
+    fn start_admitted(
+        &self,
+        cmd: &str,
+        shell: &str,
+        timeout: u64,
+        verbose: bool,
+        limit: u64,
+        begin: Instant,
+    ) -> Result<Value> {
         let mut m = self.sessions.lock().unwrap();
         let active = m
             .values()
@@ -1532,3 +1636,7 @@ mod tests {
         assert!(is_prompt("bash-5.2$ "));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "process/os_user_terminal_tests.rs"]
+mod os_user_terminal_tests;

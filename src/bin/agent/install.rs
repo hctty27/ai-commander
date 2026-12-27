@@ -1,12 +1,14 @@
 // User-local installer for an already-obtained, independently verified static
 // agent artifact. No downloads, sudo, daemon spawning, or server mutations.
 use super::{
-    LaunchRoot, LocalOptions, canonical_launch_roots, create_os_user_receipt,
+    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, create_os_user_receipt,
     deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
     require_restricted_launch, validate_dormant_os_user_receipt, validate_installed_scope,
     validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay,
     verify_os_user_pair,
 };
+#[cfg(target_os = "linux")]
+use super::run_os_user_runtime;
 use ai_commander::{
     agent_state::{OsUserPairRecord, Store},
     local_policy::os_user::{LegacyScope, OsUserReceiptV3},
@@ -603,7 +605,8 @@ fn dormant_absent_at(prefix: &File, name: &str) -> Result<bool> {
     }
 }
 
-pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
+pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperation) -> Result<()> {
+    let verify = operation != OsUserOperation::Pair;
     nonroot()?;
     let prefix = prefix_path(raw_prefix)?;
     let prefix_dir = OpenOptions::new()
@@ -686,7 +689,7 @@ pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
     };
     let mut binary = open_named(BINARY)?;
     let binary_metadata = binary.metadata()?;
-    let check_binary = |file: &mut File| -> Result<()> {
+    let check_binary_identity = |file: &File| -> Result<()> {
         let named = open_named(BINARY)?.metadata()?;
         let actual = File::open("/proc/self/exe")?.metadata()?;
         let held = file.metadata()?;
@@ -702,6 +705,10 @@ pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
                 && held.ino() == actual.ino(),
             "pairing requires the actual installed executable"
         );
+        Ok(())
+    };
+    let check_binary = |file: &mut File| -> Result<()> {
+        check_binary_identity(file)?;
         ensure!(
             copy_hash(file, None)? == config.sha256,
             "installed executable checksum mismatch"
@@ -751,19 +758,38 @@ pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
         let paired: OsUserPairRecord = serde_json::from_slice(&original_pair)
             .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
         paired.validate_local_binding(receipt)?;
+        let recheck = || -> Result<()> {
+            check_named()?;
+            check_anchor()?;
+            check_binary_identity(&binary)?;
+            check_launch()?;
+            check_absent()?;
+            let (named_pair, current_pair) = read_pair()?;
+            let held = held_pair.metadata()?;
+            let named = named_pair.metadata()?;
+            ensure!(
+                held.dev() == named.dev() && held.ino() == named.ino() && original_pair == current_pair,
+                "dormant pair record changed during negotiation"
+            );
+            Ok(())
+        };
+        #[cfg(target_os = "linux")]
+        if operation == OsUserOperation::Runtime {
+            let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
+                config.version, receipt, &config.root, receipt.relay_origin(),
+                LegacyScope {
+                    allow_write: config.allow_write, commands: config.commands.len(),
+                    review_commands: config.review_commands.len(), additional_roots: config.additional_roots.len(),
+                },
+                &prefix,
+            )?;
+            run_os_user_runtime(base, local, &paired, recheck)?;
+            check_binary(&mut binary)?;
+            return Ok(());
+        }
         verify_os_user_pair(base, receipt, &paired)?;
-        check_named()?;
-        check_anchor()?;
+        recheck()?;
         check_binary(&mut binary)?;
-        check_launch()?;
-        check_absent()?;
-        let (named_pair, current_pair) = read_pair()?;
-        let held = held_pair.metadata()?;
-        let named = named_pair.metadata()?;
-        ensure!(
-            held.dev() == named.dev() && held.ino() == named.ino() && original_pair == current_pair,
-            "dormant pair record changed during negotiation"
-        );
         println!("Dormant grant verified. Device remains inactive; no tool access was enabled.");
         return Ok(());
     }

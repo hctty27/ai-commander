@@ -1,11 +1,11 @@
 //! Windows stopped-artifact local installation. No downloads, privilege
 //! elevation, background service, or remote relay mutation.
 use super::{
-    LaunchRoot, LocalOptions, canonical_launch_roots, create_os_user_receipt,
+    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, create_os_user_receipt,
     deserialize_os_user_receipt, launch_root_flags, launch_version, perform_os_user_pair,
     require_restricted_launch, require_unprivileged, validate_dormant_os_user_receipt,
     validate_installed_scope, validate_intended_launch_scope, validate_launch_version,
-    validate_name, validate_relay, verify_os_user_pair,
+    validate_name, validate_relay, verify_os_user_pair, run_os_user_runtime,
 };
 use ai_commander::agent_state::{
     BoundInstalledExecutable, MappedArtifact, OsUserPairRecord, Store, WindowsInstallPrefix,
@@ -296,7 +296,8 @@ fn install_dormant(path: &Path, config: &Launch, source: &MappedArtifact) -> Res
     Ok(())
 }
 
-pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
+pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperation) -> Result<()> {
+    let verify = operation != OsUserOperation::Pair;
     require_unprivileged("pair as the dedicated non-admin device user")?;
     ensure!(raw_prefix.is_absolute(), "--prefix must be absolute");
     text_path(raw_prefix)?;
@@ -318,14 +319,32 @@ pub fn dormant_pair_operation(raw_prefix: &Path, verify: bool) -> Result<()> {
         let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
             .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
         paired.validate_local_binding(receipt)?;
+        let recheck = || -> Result<()> {
+            validate_dormant_config(&config)?;
+            ensure!(
+                prefix.read_launch()?.as_slice() == launch.bytes(),
+                "dormant launch changed during negotiation"
+            );
+            prefix.recheck_bound_executable(&_binary)?;
+            prefix.recheck_dormant_pair(&held)?;
+            Ok(())
+        };
+        if operation == OsUserOperation::Runtime {
+            let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
+                config.version, receipt, &config.root, receipt.relay_origin(),
+                LegacyScope {
+                    allow_write: config.allow_write, commands: config.commands.len(),
+                    review_commands: config.review_commands.len(), additional_roots: config.additional_roots.len(),
+                },
+                prefix.path(),
+            )?;
+            run_os_user_runtime(base, local, &paired, recheck)?;
+            let _recheck = prefix.bind_running_executable(&config.sha256)?;
+            return Ok(());
+        }
         verify_os_user_pair(base, receipt, &paired)?;
-        validate_dormant_config(&config)?;
-        ensure!(
-            prefix.read_launch()?.as_slice() == launch.bytes(),
-            "dormant launch changed during negotiation"
-        );
+        recheck()?;
         let _recheck = prefix.bind_running_executable(&config.sha256)?;
-        prefix.recheck_dormant_pair(&held)?;
         println!("Dormant grant verified. Device remains inactive; no tool access was enabled.");
         return Ok(());
     }

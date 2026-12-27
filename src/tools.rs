@@ -3442,3 +3442,5 @@ mod tests {
 #[path = "os_user_file_kernel.rs"]
 #[allow(dead_code)] // Dormant, no remote dispatch.
 mod os_user_file_kernel;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use os_user_file_kernel::OsUserKernel;
