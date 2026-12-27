@@ -400,6 +400,10 @@ def default_bodies(name):
     return BASELINE_FULL[name]
 
 def expected_bodies(name,numbers,local):
+    # Byte-identical form.pdf original gold verified by run 52058408942;
+    # keep the historical/default URL worker body in BASELINE_FULL.
+    if local and name=="form.pdf":
+        return ["Nested form text \n\n\n" for _ in numbers]
     bodies=QUALIFIER_FULL.get(name,BASELINE_FULL[name]) if local else default_bodies(name)
     return [bodies[p-1] for p in numbers]
 

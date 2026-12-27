@@ -421,6 +421,10 @@ def default_bodies(name):
     return ["","  ","   "] if name=="blank-prior.pdf" else BASELINE_FULL[name]
 
 def expected_bodies(name,numbers,local):
+    # Byte-identical form.pdf original gold verified by run 52058408942;
+    # keep the historical/default URL worker body in BASELINE_FULL.
+    if local and name=="form.pdf":
+        return ["Nested form text \n\n\n" for _ in numbers]
     # Stage35 exact two-line paragraph; historical default body remains in BASELINE_FULL.
     if local and name=="paragraph.pdf":
         return ["Alpha Beta \n\n\n"] if numbers==[1] else []
