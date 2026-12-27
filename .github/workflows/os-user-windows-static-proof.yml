@@ -1,0 +1,85 @@
+name: Windows ordinary AST and CMD workload verdict proof
+on:
+  push:
+    branches: ['test/os-user-windows-ordinary-ed659f4']
+permissions:
+  contents: read
+concurrency:
+  group: native-windows-verdict-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-windows:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify detached probe and actual original gold
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = de00622f2d13eb39b21a0563a7da8be39b3ce5dc
+          test "$(git rev-parse HEAD^^)" = ed659f47be506baf71396f760b86a5fd9626a1ce
+          test "$(git rev-parse 'HEAD~2^{tree}')" = b02a825dfa2417518c0be6b2428ab4acca3c4897
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/os-user-windows-static-proof.yml'
+          actual="$(git diff --name-only HEAD^^ HEAD^)"
+          expected="$(printf '%s\n' tests/windows_policy_probe/original_ordinary_windows_gold.json tests/windows_policy_probe/src/lib.rs tests/windows_policy_probe/worker.ps1)"
+          printf '%s\n' "$actual"
+          test "$actual" = "$expected"
+          test "$(git rev-parse 'HEAD:tests/windows_policy_probe/src/lib.rs')" = 976abbfe42752ace4bc93d54a5a80403a1d5fa22
+          test "$(git rev-parse 'HEAD:tests/windows_policy_probe/worker.ps1')" = 7dad51ba6ba4b5bc842f3c510bb428cbf2b60f5f
+          test "$(git rev-parse 'HEAD:tests/windows_policy_probe/original_windows_gold.json')" = 3a08a86187dc647b284ea7b757dea3326ad176cf
+          test "$(git show 'HEAD:tests/windows_policy_probe/original_windows_gold.json' | sha256sum | cut -d ' ' -f1)" = 1c71c7658b80c8e80477bcc0c449b4feea199d0403c881d8deefe541a2bf2580
+          test "$(git rev-parse 'HEAD:tests/windows_policy_probe/original_ordinary_windows_gold.json')" = b2e6538b9f9a0342b5c05237fcfbac5e54b09c90
+          test "$(git show 'HEAD:tests/windows_policy_probe/original_ordinary_windows_gold.json' | sha256sum | cut -d ' ' -f1)" = ed2dceec56abad00e5b251608a77a2a30300836e5a76270fcbd0620c673a2925
+          git diff --exit-code HEAD^^ HEAD -- src/lib.rs Cargo.toml Cargo.lock src/process.rs src/tools.rs tests/posix_policy_probe
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - name: Format and resolve standalone locked probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/windows-static"
+          cargo +1.91.1 fmt --manifest-path tests/windows_policy_probe/Cargo.toml --all
+          cargo +1.91.1 fmt --manifest-path tests/windows_policy_probe/Cargo.toml --all --check
+          git diff --check
+          git diff --name-only | while read -r f; do
+            test "$f" = tests/windows_policy_probe/src/lib.rs
+          done
+          git hash-object tests/windows_policy_probe/src/lib.rs
+          git diff -- tests/windows_policy_probe/src/lib.rs > "$RUNNER_TEMP/windows-static/rustfmt.patch"
+          echo WINDOWS_RUSTFMT_PATCH_BEGIN
+          cat "$RUNNER_TEMP/windows-static/rustfmt.patch"
+          echo WINDOWS_RUSTFMT_PATCH_END
+          cp tests/windows_policy_probe/src/lib.rs "$RUNNER_TEMP/windows-static/lib-formatted.rs"
+          test "$(git rev-parse 'HEAD:tests/windows_policy_probe/Cargo.lock')" = 333a331040350ea854184d0a453241ecdd3a987a
+          test "$(git show 'HEAD:tests/windows_policy_probe/Cargo.lock' | sha256sum | cut -d ' ' -f1)" = ce9ccd0468373e886c85cf7eec7769e8147f475db50d183525709b5305baeef6
+          cp tests/windows_policy_probe/Cargo.lock "$RUNNER_TEMP/windows-static/Cargo.lock"
+          git hash-object tests/windows_policy_probe/Cargo.lock
+          sha256sum tests/windows_policy_probe/Cargo.lock
+          echo WINDOWS_LOCK_BEGIN
+          cat tests/windows_policy_probe/Cargo.lock
+          echo WINDOWS_LOCK_END
+          cargo +1.91.1 fetch --locked --manifest-path tests/windows_policy_probe/Cargo.toml
+          cargo +1.91.1 metadata --locked --offline --manifest-path tests/windows_policy_probe/Cargo.toml --format-version=1 > "$RUNNER_TEMP/windows-static/metadata.json"
+      - name: Run actual fixed PowerShell parser and Rust CMD lexical comparisons
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_NET_OFFLINE = 'true'
+          $env:AIC_WINDOWS_PROBE_REPORT = "$env:RUNNER_TEMP/windows-static/native-verdicts.json"
+          $env:AIC_ORDINARY_WINDOWS_REPORT = "$env:RUNNER_TEMP/windows-static/ordinary-verdicts.json"
+          cargo +1.91.1 test --manifest-path tests/windows_policy_probe/Cargo.toml --locked --offline -- --nocapture
+          if($LASTEXITCODE -ne 0){ exit $LASTEXITCODE }
+          if((Get-FileHash tests/windows_policy_probe/Cargo.lock).Hash -ne (Get-FileHash "$env:RUNNER_TEMP/windows-static/Cargo.lock").Hash){ throw 'isolated lock changed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-native-windows-static-proof
+          path: ${{ runner.temp }}/windows-static
