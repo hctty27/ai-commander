@@ -1,0 +1,68 @@
+name: Windows native case-only rename primitive
+on:
+  push:
+    branches:
+      - 'experiment/windows-case-rename-primitive-*'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-primitive:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact test-only candidate and unchanged runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "f00ac1c0da28e9a144909b1afcc2c450346a1503"
+          test "$(git rev-parse HEAD^^)" = "64a573e63136b03747790ab09696d31aa86e0016"
+          test "$(git rev-parse 'HEAD:src/agent_state_windows.rs')" = "7e9ed1d48f6881eee4b76b7cc620a14967069081"
+          test "$(git rev-parse 'HEAD:tests/windows_case_rename_primitive.ps1')" = "97b07475f608fd633ca650e7bfb5d2771585df31"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/windows-case-rename-primitive.yml"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ | tr '\n' ' ')" = "src/agent_state_windows.rs tests/windows_case_rename_primitive.ps1 "
+          git show HEAD^^:src/agent_state_windows.rs > "$RUNNER_TEMP/original-state.rs"
+          python -c "import pathlib,os; old=pathlib.Path(os.environ['RUNNER_TEMP'],'original-state.rs').read_bytes(); new=pathlib.Path('src/agent_state_windows.rs').read_bytes(); assert new.startswith(old+b'\\n#[cfg(test)]\\nmod case_rename_primitive_proof {')"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-
+      - name: Build exact native library test with no runtime additions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $json=@(cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json)
+          if($LASTEXITCODE -ne 0){$json|Write-Output;exit 1}
+          $artifacts=@($json|ForEach-Object{ConvertFrom-Json -InputObject $_}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.target.kind -contains 'lib' -and $_.profile.test -and $_.executable})
+          if($artifacts.Count -ne 1){throw 'expected one exact library test executable'}
+          "AIC_CASE_PRIMITIVE_EXE=$($artifacts[0].executable)"|Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Verify harness syntax using Windows PowerShell 5
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $tokens=$null;$errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path tests/windows_case_rename_primitive.ps1).Path,[ref]$tokens,[ref]$errors)|Out-Null
+          if($errors.Count){throw ($errors|Out-String)}
+      - name: Actual disposable standard-account native no-replace proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_case_rename_primitive.ps1 -Candidate $env:AIC_CASE_PRIMITIVE_EXE
+          if (-not $?) { exit 1 }
+      - run: cargo +1.91.1 fmt --check
