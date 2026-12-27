@@ -14,6 +14,7 @@ const STATE: &str = "state";
 const JOURNAL: &str = ".upgrade.json";
 const OS_USER_PAIR: &str = "os-user-pair.json";
 const OS_USER_PAIR_LOCK: &str = ".os-user-pair.lock";
+const TRAY_STATUS: &str = "tray-status.txt";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
 
@@ -902,6 +903,32 @@ impl WindowsInstallPrefix {
     pub fn launch_record(&self) -> anyhow::Result<InstallRecord> {
         self.record(CONFIG, MAX_CONFIG, false)?
             .context("missing private launch configuration")
+    }
+
+    /// Bounded local UI diagnostic only. Owner-private, held-prefix relative,
+    /// no credential, path, command, or raw error may be supplied.
+    pub fn write_tray_status(&self, stage: u8, state: u8) -> anyhow::Result<()> {
+        fn marker(stage: u8, state: u8) -> anyhow::Result<Vec<u8>> {
+            ensure!((10..=19).contains(&stage) && state <= 5, "invalid tray status phase");
+            Ok(format!("AIC_TRAY_STATUS_V1\nstage={stage:02}\nstate={state}\n").into_bytes())
+        }
+        let bytes = marker(stage, state)?;
+        let old = self.record(TRAY_STATUS, 64, true)?;
+        if let Some(old) = &old {
+            let text = std::str::from_utf8(&old.bytes).context("unrecognized existing tray status")?;
+            let mut lines = text.lines();
+            ensure!(lines.next() == Some("AIC_TRAY_STATUS_V1"), "unrecognized existing tray status");
+            let old_stage: u8 = lines.next().and_then(|v| v.strip_prefix("stage=")).context("invalid existing tray phase")?.parse()?;
+            let old_state: u8 = lines.next().and_then(|v| v.strip_prefix("state=")).context("invalid existing tray state")?.parse()?;
+            ensure!(marker(old_stage, old_state)? == old.bytes, "unrecognized existing tray status");
+            if old.bytes == bytes { return Ok(()); }
+        }
+        self.stage(TRAY_STATUS, false, old.map(|record| record.file), |temp| {
+            write_bytes(temp, &bytes)?;
+            ensure!(read_bytes(temp, 64)? == bytes, "tray status copy changed");
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn journal_record(&self) -> anyhow::Result<Option<InstallRecord>> {

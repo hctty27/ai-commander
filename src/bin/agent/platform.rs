@@ -228,25 +228,61 @@ pub(super) fn require_unprivileged(message: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) struct LocalStop {
-    int: tokio::signal::windows::CtrlC,
-    brk: tokio::signal::windows::CtrlBreak,
+pub(super) enum LocalStop {
+    Console {
+        int: tokio::signal::windows::CtrlC,
+        brk: tokio::signal::windows::CtrlBreak,
+    },
+    StdinPipe(tokio::sync::oneshot::Receiver<()>),
 }
 #[cfg(windows)]
 impl LocalStop {
     pub(super) fn new() -> Result<Self> {
         use tokio::signal::windows::{ctrl_break, ctrl_c};
-        Ok(Self {
+        Ok(Self::Console {
             int: ctrl_c()?,
             brk: ctrl_break()?,
         })
     }
+
+    // Opt-in only, after installed receipt/token/operation-lock validation.
+    // The launching GUI owns the inherited stdin writer; no listener, named
+    // endpoint or elevation is created here. A console/null/file is invalid.
+    pub(super) fn stdin_pipe() -> Result<Self> {
+        use std::{io::Read, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+        let stdin = std::io::stdin();
+        ensure!(
+            unsafe { GetFileType(stdin.as_raw_handle()) } == FILE_TYPE_PIPE,
+            "--stop-on-stdin requires an inherited stdin pipe"
+        );
+        let (send, recv) = tokio::sync::oneshot::channel();
+        // Do not use spawn_blocking: the runtime must not wait for a still-open
+        // GUI pipe when a relay revocation or shutdown stops the process.
+        std::thread::Builder::new()
+            .name("aic-local-stop".into())
+            .spawn(move || {
+                let mut command = [0u8; 5];
+                // STOP followed by LF is the single command. EOF, malformed
+                // input, or I/O error fail closed by requesting the same stop.
+                // No stdin bytes are logged, interpreted as shell, or relayed.
+                let _ = stdin.lock().read_exact(&mut command);
+                let _ = send.send(());
+            })?;
+        Ok(Self::StdinPipe(recv))
+    }
+
     pub(super) async fn wait(&mut self) {
-        // These are genuine console control handlers. The existing caller
-        // sends its WebSocket close and drains owned process/search sessions.
-        // Windows console close/logoff/shutdown can be OS-forced and is not
-        // claimed as a graceful guarantee.
-        tokio::select! {_=self.int.recv()=>{},_=self.brk.recv()=>{}}
+        // Console close/logoff/shutdown can be OS-forced and is not claimed as
+        // a graceful guarantee. Pipe mode needs no attached console.
+        match self {
+            Self::Console { int, brk } => {
+                tokio::select! {_=int.recv()=>{},_=brk.recv()=>{}}
+            }
+            Self::StdinPipe(stop) => {
+                let _ = stop.await;
+            }
+        }
     }
 }
 
