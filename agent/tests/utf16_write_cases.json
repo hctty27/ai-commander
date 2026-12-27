@@ -1,0 +1,181 @@
+[
+  {
+    "name": "utf8-append",
+    "enc": "utf8",
+    "initial": "你好\r\n世界",
+    "op": "append",
+    "content": "追加"
+  },
+  {
+    "name": "utf8-edit",
+    "enc": "utf8",
+    "initial": "你好\r\n世界",
+    "op": "edit",
+    "old": "世界",
+    "content": "🌍"
+  },
+  {
+    "name": "utf8-rewrite",
+    "enc": "utf8",
+    "initial": "你好\r\n世界",
+    "op": "rewrite",
+    "content": "新文本"
+  },
+  {
+    "name": "utf8-bom-append",
+    "enc": "utf8bom",
+    "initial": "你好\r\n世界",
+    "op": "append",
+    "content": "追加"
+  },
+  {
+    "name": "utf8-bom-edit",
+    "enc": "utf8bom",
+    "initial": "你好\r\n世界",
+    "op": "edit",
+    "old": "世界",
+    "content": "🌍"
+  },
+  {
+    "name": "utf16-append",
+    "enc": "utf16",
+    "initial": "测试\r\n中文",
+    "op": "append",
+    "content": "追加"
+  },
+  {
+    "name": "utf16-edit",
+    "enc": "utf16",
+    "initial": "测试\r\n中文",
+    "op": "edit",
+    "old": "中文",
+    "content": "世界🌍"
+  },
+  {
+    "name": "utf16-rewrite",
+    "enc": "utf16",
+    "initial": "测试\r\n中文",
+    "op": "rewrite",
+    "content": "新文本"
+  },
+  {
+    "name": "utf16-empty",
+    "enc": "utf16",
+    "initial": "",
+    "op": "append",
+    "content": "🌍"
+  },
+  {
+    "name": "utf16-odd",
+    "raw": "fffe410042",
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf16-invalid",
+    "raw": "fffe00d8",
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf16-invalid-edit",
+    "raw": "fffe00d84100",
+    "op": "edit",
+    "old": "A",
+    "content": "B"
+  },
+  {
+    "name": "binary",
+    "raw": "0001ff00",
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "invalid-utf8",
+    "raw": "ff414243",
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf8-output-over",
+    "enc": "utf8",
+    "repeat": 1048576,
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf16-output-exact",
+    "enc": "utf16",
+    "repeat": 524286,
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf16-output-over",
+    "enc": "utf16",
+    "repeat": 524286,
+    "op": "append",
+    "content": "xx"
+  },
+  {
+    "name": "utf16-source-over",
+    "enc": "utf16",
+    "repeat": 524288,
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf16-repeat-edit",
+    "enc": "utf16",
+    "initial": "one\r\none",
+    "op": "edit",
+    "old": "one",
+    "content": "two",
+    "expected": 2
+  },
+  {
+    "name": "utf16-ambiguous-edit",
+    "enc": "utf16",
+    "initial": "one\r\none",
+    "op": "edit",
+    "old": "one",
+    "content": "two"
+  },
+  {
+    "name": "utf16-utf32-bom",
+    "raw": "fffe000041000000",
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf16-nul",
+    "raw": "fffe410000004200",
+    "op": "edit",
+    "old": "B",
+    "content": "C"
+  },
+  {
+    "name": "utf16-new-nul-append",
+    "enc": "utf16",
+    "initial": "A",
+    "op": "append",
+    "content": "A\u0000B"
+  },
+  {
+    "name": "utf16-new-nul-edit",
+    "enc": "utf16",
+    "initial": "A",
+    "op": "edit",
+    "old": "A",
+    "content": "B\u0000C"
+  },
+  {
+    "name": "utf16-repeat-astral-edit",
+    "enc": "utf16",
+    "initial": "🌍\r\n🌍",
+    "op": "edit",
+    "old": "🌍",
+    "content": "🍀",
+    "expected": 2
+  }
+]

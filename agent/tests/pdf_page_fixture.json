@@ -1,0 +1,248 @@
+{
+  "main": "JVBERi0xLjcKJYGBgYEKCjEgMCBvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgMTEgMCBSIF0KL0NvdW50IDMKPj4KZW5kb2JqCgoyIDAgb2JqCjw8Ci9UeXBlIC9DYXRhbG9nCi9QYWdlcyAxIDAgUgo+PgplbmRvYmoKCjMgMCBvYmoKPDwKL1Byb2R1Y2VyIDxGRUZGMDA3MDAwNjQwMDY2MDAyRDAwNkMwMDY5MDA2MjAwMjAwMDI4MDA2ODAwNzQwMDc0MDA3MDAwNzMwMDNBMDAyRjAwMkYwMDY3MDA2OTAwNzQwMDY4MDA3NTAwNjIwMDJFMDA2MzAwNkYwMDZEMDAyRjAwNDgwMDZGMDA3MDAwNjQwMDY5MDA2RTAwNjcwMDJGMDA3MDAwNjQwMDY2MDAyRDAwNkMwMDY5MDA2MjAwMjk+Ci9Nb2REYXRlIChEOjIwMjYxMjIzMTUzODQyWikKL0NyZWF0b3IgPEZFRkYwMDcwMDA2NDAwNjYwMDJEMDA2QzAwNjkwMDYyMDAyMDAwMjgwMDY4MDA3NDAwNzQwMDcwMDA3MzAwM0EwMDJGMDAyRjAwNjcwMDY5MDA3NDAwNjgwMDc1MDA2MjAwMkUwMDYzMDA2RjAwNkQwMDJGMDA0ODAwNkYwMDcwMDA2NDAwNjkwMDZFMDA2NzAwMkYwMDcwMDA2NDAwNjYwMDJEMDA2QzAwNjkwMDYyMDAyOT4KL0NyZWF0aW9uRGF0ZSAoRDoyMDI2MTIyMzE1Mzg0MlopCi9UaXRsZSA8RkVGRjAwNDQwMDY1MDA3MzAwNzQwMDY5MDA2RTAwNjEwMDc0MDA2OTAwNkYwMDZFPgovQXV0aG9yIDxGRUZGMDA1NDAwNjUwMDczMDA3NDAwMjAwMDQxMDA3NTAwNzQwMDY4MDA2RjAwNzI+Cj4+CmVuZG9iagoKNCAwIG9iago8PAovVHlwZSAvRm9udAovU3VidHlwZSAvVHlwZTEKL0Jhc2VGb250IC9IZWx2ZXRpY2EKL0VuY29kaW5nIC9XaW5BbnNpRW5jb2RpbmcKPj4KZW5kb2JqCgo1IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9QYXJlbnQgMTEgMCBSCi9Bbm5vdHMgWyBdCi9Db250ZW50cyBbIDYgMCBSIF0KPj4KZW5kb2JqCgo2IDAgb2JqCjw8Ci9GaWx0ZXIgL0ZsYXRlRGVjb2RlCi9MZW5ndGggODkKPj4Kc3RyZWFtCnicK+RyCuEyUADBonQufY/UnLLUkszkRF1zA0sLEwsDcwtLBUMThZA0LiMg6cNlCFZqqGABJMwMFEJyuWxMDM2czQ3MLMwM7RRCsrhCtLhcQ7gCuQC4rxPjCmVuZHN0cmVhbQplbmRvYmoKCjcgMCBvYmoKPDwKL1R5cGUgL1BhZ2UKL1BhcmVudCAxMSAwIFIKL1Jlc291cmNlcyA8PAovRm9udCA8PAovSGVsdmV0aWNhLTk3NDI2ODI1NjggNCAwIFIKPj4KL1hPYmplY3QgPDwKPj4KL0V4dEdTdGF0ZSA8PAo+Pgo+PgovQW5ub3RzIFsgXQovQ29udGVudHMgWyA4IDAgUiBdCj4+CmVuZG9iagoKOCAwIG9iago8PAovRmlsdGVyIC9GbGF0ZURlY29kZQovTGVuZ3RoIDg2Cj4+CnN0cmVhbQp4nCvkcgrhMlAAwaJ0Ln2P1Jyy1JLM5ERdS3MTIzMLI1MzCwVDE4WQNC4jIOnDZQhWaqhgASTMDBRCcrlsgOpMzU3MDO0UQrK4QrS4XEO4ArkAj5gTaQplbmRzdHJlYW0KZW5kb2JqCgo5IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9QYXJlbnQgMTEgMCBSCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwKL0hlbHZldGljYS0yMDAwODA1OTg2IDQgMCBSCj4+Ci9YT2JqZWN0IDw8Cj4+Ci9FeHRHU3RhdGUgPDwKPj4KPj4KL0Fubm90cyBbIF0KL0NvbnRlbnRzIFsgMTAgMCBSIF0KPj4KZW5kb2JqCgoxMCAwIG9iago8PAovRmlsdGVyIC9GbGF0ZURlY29kZQovTGVuZ3RoIDg4Cj4+CnN0cmVhbQp4nCvkcgrhMlAAwaJ0Ln2P1Jyy1JLM5ERdIwMDAwsDU0sLMwVDE4WQNC4jIOnDZQhWaqhgASTMDBRCcrlsTMzNDM1cgNDQTiEkiytEi8s1hCuQCwC0exPgCmVuZHN0cmVhbQplbmRvYmoKCjExIDAgb2JqCjw8Ci9UeXBlIC9QYWdlcwovUGFyZW50IDEgMCBSCi9LaWRzIFsgNSAwIFIgNyAwIFIgOSAwIFIgXQovQ291bnQgMwovTWVkaWFCb3ggWyAwIDAgNTAwIDcwMCBdCi9Dcm9wQm94IFsgMTIgMTQgNDc1IDY3NSBdCi9Sb3RhdGUgOTAKL1Jlc291cmNlcyA8PAovRm9udCA8PAovSGVsdmV0aWNhLTcwOTg0ODA3ODkgNCAwIFIKPj4KL1hPYmplY3QgPDwKPj4KL0V4dEdTdGF0ZSA8PAo+Pgo+Pgo+PgplbmRvYmoKCnhyZWYKMCAxMgowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTYgMDAwMDAgbiAKMDAwMDAwMDA3NyAwMDAwMCBuIAowMDAwMDAwMTI3IDAwMDAwIG4gCjAwMDAwMDA3MTQgMDAwMDAgbiAKMDAwMDAwMDgxMiAwMDAwMCBuIAowMDAwMDAwODkzIDAwMDAwIG4gCjAwMDAwMDEwNTQgMDAwMDAgbiAKMDAwMDAwMTIyNCAwMDAwMCBuIAowMDAwMDAxMzgyIDAwMDAwIG4gCjAwMDAwMDE1NTMgMDAwMDAgbiAKMDAwMDAwMTcxNCAwMDAwMCBuIAoKdHJhaWxlcgo8PAovU2l6ZSAxMgovUm9vdCAyIDAgUgovSW5mbyAzIDAgUgo+PgoKc3RhcnR4cmVmCjE5NTQKJSVFT0Y=",
+  "source": "JVBERi0xLjcKJYGBgYEKCjEgMCBvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgOSAwIFIgXQovQ291bnQgMgo+PgplbmRvYmoKCjIgMCBvYmoKPDwKL1R5cGUgL0NhdGFsb2cKL1BhZ2VzIDEgMCBSCj4+CmVuZG9iagoKMyAwIG9iago8PAovUHJvZHVjZXIgPEZFRkYwMDcwMDA2NDAwNjYwMDJEMDA2QzAwNjkwMDYyMDAyMDAwMjgwMDY4MDA3NDAwNzQwMDcwMDA3MzAwM0EwMDJGMDAyRjAwNjcwMDY5MDA3NDAwNjgwMDc1MDA2MjAwMkUwMDYzMDA2RjAwNkQwMDJGMDA0ODAwNkYwMDcwMDA2NDAwNjkwMDZFMDA2NzAwMkYwMDcwMDA2NDAwNjYwMDJEMDA2QzAwNjkwMDYyMDAyOT4KL01vZERhdGUgKEQ6MjAyNjEyMjMxNTM4NDNaKQovQ3JlYXRvciA8RkVGRjAwNzAwMDY0MDA2NjAwMkQwMDZDMDA2OTAwNjIwMDIwMDAyODAwNjgwMDc0MDA3NDAwNzAwMDczMDAzQTAwMkYwMDJGMDA2NzAwNjkwMDc0MDA2ODAwNzUwMDYyMDAyRTAwNjMwMDZGMDA2RDAwMkYwMDQ4MDA2RjAwNzAwMDY0MDA2OTAwNkUwMDY3MDAyRjAwNzAwMDY0MDA2NjAwMkQwMDZDMDA2OTAwNjIwMDI5PgovQ3JlYXRpb25EYXRlIChEOjIwMjYxMjIzMTUzODQzWikKL1RpdGxlIDxGRUZGMDA1MzAwNkYwMDc1MDA3MjAwNjMwMDY1PgovQXV0aG9yIDxGRUZGMDA1NDAwNjUwMDczMDA3NDAwMjAwMDQxMDA3NTAwNzQwMDY4MDA2RjAwNzI+Cj4+CmVuZG9iagoKNCAwIG9iago8PAovVHlwZSAvRm9udAovU3VidHlwZSAvVHlwZTEKL0Jhc2VGb250IC9IZWx2ZXRpY2EKL0VuY29kaW5nIC9XaW5BbnNpRW5jb2RpbmcKPj4KZW5kb2JqCgo1IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9QYXJlbnQgOSAwIFIKL0Fubm90cyBbIF0KL0NvbnRlbnRzIFsgNiAwIFIgXQo+PgplbmRvYmoKCjYgMCBvYmoKPDwKL0ZpbHRlciAvRmxhdGVEZWNvZGUKL0xlbmd0aCA4OQo+PgpzdHJlYW0KeJwr5HIK4TJQAMGidC59j9ScstSSzOREXXMDSwsTCwNzC0sFQxOFkDQuIyDpw2UIVmqoYAEkzAwUQnK5bExMzEzNnM1NzAztFEKyuEK0uFxDuAK5ALjtE+cKZW5kc3RyZWFtCmVuZG9iagoKNyAwIG9iago8PAovVHlwZSAvUGFnZQovUGFyZW50IDkgMCBSCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwKL0hlbHZldGljYS05NzQyNjgyNTY4IDQgMCBSCj4+Ci9YT2JqZWN0IDw8Cj4+Ci9FeHRHU3RhdGUgPDwKPj4KPj4KL0Fubm90cyBbIF0KL0NvbnRlbnRzIFsgOCAwIFIgXQo+PgplbmRvYmoKCjggMCBvYmoKPDwKL0ZpbHRlciAvRmxhdGVEZWNvZGUKL0xlbmd0aCA5Mwo+PgpzdHJlYW0KeJwr5HIK4TJQAMGidC59j9ScstSSzOREXUtzEyMzCyNTMwsFQxOFkDQuIyDpw2UIVmqoYAEkzAwUQnK5bExMzQ3Mjc0szZzN3Mxc7RRCsrhCtLhcQ7gCuQAMLBTfCmVuZHN0cmVhbQplbmRvYmoKCjkgMCBvYmoKPDwKL1R5cGUgL1BhZ2VzCi9QYXJlbnQgMSAwIFIKL0tpZHMgWyA1IDAgUiA3IDAgUiBdCi9Db3VudCAyCi9NZWRpYUJveCBbIDAgMCAzMjAgNDQwIF0KL0Nyb3BCb3ggWyAwIDAgMzIwIDQ0MCBdCi9Sb3RhdGUgMAovUmVzb3VyY2VzIDw8Ci9Gb250IDw8Ci9IZWx2ZXRpY2EtNzA5ODQ4MDc4OSA0IDAgUgo+PgovWE9iamVjdCA8PAo+PgovRXh0R1N0YXRlIDw8Cj4+Cj4+Cj4+CmVuZG9iagoKeHJlZgowIDEwCjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNiAwMDAwMCBuIAowMDAwMDAwMDc2IDAwMDAwIG4gCjAwMDAwMDAxMjYgMDAwMDAgbiAKMDAwMDAwMDY5MyAwMDAwMCBuIAowMDAwMDAwNzkxIDAwMDAwIG4gCjAwMDAwMDA4NzEgMDAwMDAgbiAKMDAwMDAwMTAzMiAwMDAwMCBuIAowMDAwMDAxMjAxIDAwMDAwIG4gCjAwMDAwMDEzNjYgMDAwMDAgbiAKCnRyYWlsZXIKPDwKL1NpemUgMTAKL1Jvb3QgMiAwIFIKL0luZm8gMyAwIFIKPj4KCnN0YXJ0eHJlZgoxNTk2CiUlRU9G",
+  "original": {
+    "title": "Destination",
+    "author": "Test Author",
+    "pages": [
+      "Alpha",
+      "Beta",
+      "Gamma"
+    ],
+    "geometry": [
+      {
+        "size": {
+          "width": 500,
+          "height": 700
+        },
+        "crop": {
+          "x": 12,
+          "y": 14,
+          "width": 463,
+          "height": 661
+        },
+        "rotate": 90
+      },
+      {
+        "size": {
+          "width": 500,
+          "height": 700
+        },
+        "crop": {
+          "x": 12,
+          "y": 14,
+          "width": 463,
+          "height": 661
+        },
+        "rotate": 90
+      },
+      {
+        "size": {
+          "width": 500,
+          "height": 700
+        },
+        "crop": {
+          "x": 12,
+          "y": 14,
+          "width": 463,
+          "height": 661
+        },
+        "rotate": 90
+      }
+    ]
+  },
+  "cases": [
+    {
+      "ops": [
+        {
+          "type": "delete",
+          "pageIndexes": [
+            -1,
+            0,
+            0
+          ]
+        }
+      ],
+      "expected": {
+        "title": "Destination",
+        "author": "Test Author",
+        "pages": [
+          "Beta"
+        ],
+        "geometry": [
+          {
+            "size": {
+              "width": 500,
+              "height": 700
+            },
+            "crop": {
+              "x": 12,
+              "y": 14,
+              "width": 463,
+              "height": 661
+            },
+            "rotate": 90
+          }
+        ]
+      }
+    },
+    {
+      "ops": [
+        {
+          "type": "insert",
+          "pageIndex": -1,
+          "sourcePdfPath": "source.pdf"
+        }
+      ],
+      "expected": {
+        "title": "Destination",
+        "author": "Test Author",
+        "pages": [
+          "Alpha",
+          "Beta",
+          "Delta",
+          "Epsilon",
+          "Gamma"
+        ],
+        "geometry": [
+          {
+            "size": {
+              "width": 500,
+              "height": 700
+            },
+            "crop": {
+              "x": 12,
+              "y": 14,
+              "width": 463,
+              "height": 661
+            },
+            "rotate": 90
+          },
+          {
+            "size": {
+              "width": 500,
+              "height": 700
+            },
+            "crop": {
+              "x": 12,
+              "y": 14,
+              "width": 463,
+              "height": 661
+            },
+            "rotate": 90
+          },
+          {
+            "size": {
+              "width": 320,
+              "height": 440
+            },
+            "crop": {
+              "x": 0,
+              "y": 0,
+              "width": 320,
+              "height": 440
+            },
+            "rotate": 0
+          },
+          {
+            "size": {
+              "width": 320,
+              "height": 440
+            },
+            "crop": {
+              "x": 0,
+              "y": 0,
+              "width": 320,
+              "height": 440
+            },
+            "rotate": 0
+          },
+          {
+            "size": {
+              "width": 500,
+              "height": 700
+            },
+            "crop": {
+              "x": 12,
+              "y": 14,
+              "width": 463,
+              "height": 661
+            },
+            "rotate": 90
+          }
+        ]
+      }
+    },
+    {
+      "ops": [
+        {
+          "type": "delete",
+          "pageIndexes": [
+            1
+          ]
+        },
+        {
+          "type": "insert",
+          "pageIndex": 2,
+          "sourcePdfPath": "source.pdf"
+        },
+        {
+          "type": "delete",
+          "pageIndexes": [
+            -2
+          ]
+        }
+      ],
+      "expected": {
+        "title": "Destination",
+        "author": "Test Author",
+        "pages": [
+          "Alpha",
+          "Gamma",
+          "Epsilon"
+        ],
+        "geometry": [
+          {
+            "size": {
+              "width": 500,
+              "height": 700
+            },
+            "crop": {
+              "x": 12,
+              "y": 14,
+              "width": 463,
+              "height": 661
+            },
+            "rotate": 90
+          },
+          {
+            "size": {
+              "width": 500,
+              "height": 700
+            },
+            "crop": {
+              "x": 12,
+              "y": 14,
+              "width": 463,
+              "height": 661
+            },
+            "rotate": 90
+          },
+          {
+            "size": {
+              "width": 320,
+              "height": 440
+            },
+            "crop": {
+              "x": 0,
+              "y": 0,
+              "width": 320,
+              "height": 440
+            },
+            "rotate": 0
+          }
+        ]
+      }
+    }
+  ]
+}

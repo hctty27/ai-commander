@@ -1,0 +1,210 @@
+{
+  "cases": [
+    {
+      "name": "master",
+      "range": "Sheet1!A1:A1",
+      "content": [
+        [
+          "master change"
+        ]
+      ]
+    },
+    {
+      "name": "child",
+      "range": "Sheet1!B2:B2",
+      "content": [
+        [
+          "child change"
+        ]
+      ]
+    },
+    {
+      "name": "full",
+      "range": "Sheet1!A1:B2",
+      "content": [
+        [
+          "first",
+          "second"
+        ],
+        [
+          "third",
+          "last"
+        ]
+      ]
+    },
+    {
+      "name": "partial",
+      "range": "Sheet1!A1:B2",
+      "content": [
+        [
+          1,
+          2
+        ]
+      ]
+    },
+    {
+      "name": "mixed",
+      "range": "Sheet1!B1:C2",
+      "content": [
+        [
+          "child top",
+          "C1 changed"
+        ],
+        [
+          "child last",
+          "C2 changed"
+        ]
+      ]
+    },
+    {
+      "name": "formula",
+      "range": "Sheet1!B2",
+      "content": [
+        [
+          {
+            "formula": "21*2",
+            "result": 42
+          }
+        ]
+      ]
+    },
+    {
+      "name": "rich",
+      "range": "Sheet1!B2",
+      "content": [
+        [
+          {
+            "richText": [
+              {
+                "text": "bold",
+                "font": {
+                  "bold": true
+                }
+              },
+              {
+                "text": " text"
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "name": "link",
+      "range": "Sheet1!B1",
+      "content": [
+        [
+          {
+            "text": "doc link",
+            "hyperlink": "https://example.invalid/merged",
+            "tooltip": "Merged link"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "link_then_normal",
+      "before": [
+        {
+          "range": "Sheet1!B1",
+          "content": [
+            [
+              {
+                "text": "doc link",
+                "hyperlink": "https://example.invalid/merged",
+                "tooltip": "Merged link"
+              }
+            ]
+          ]
+        }
+      ],
+      "range": "Sheet1!B2",
+      "content": [
+        [
+          "plain after link"
+        ]
+      ]
+    },
+    {
+      "name": "clear",
+      "range": "Sheet1!B2",
+      "content": [
+        [
+          null
+        ]
+      ]
+    },
+    {
+      "name": "whole",
+      "range": "Sheet1",
+      "content": [
+        [
+          "whole first",
+          "whole last",
+          "third"
+        ],
+        [
+          "bottom first",
+          "bottom last"
+        ]
+      ]
+    },
+    {
+      "name": "whole_empty",
+      "range": "Sheet1",
+      "content": []
+    },
+    {
+      "name": "invalid_bound",
+      "range": "Sheet1!B2:B2",
+      "content": [
+        [
+          "too",
+          "many"
+        ]
+      ],
+      "error": true
+    },
+    {
+      "name": "append",
+      "append": [
+        [
+          "appended",
+          "next"
+        ]
+      ]
+    },
+    {
+      "name": "append_after_clear",
+      "before": [
+        {
+          "range": "Sheet1",
+          "content": []
+        }
+      ],
+      "append": [
+        [
+          "append first",
+          "append last"
+        ]
+      ]
+    }
+  ],
+  "readRange": "Sheet1!A1:E5",
+  "mergeRanges": [
+    "A1:B2",
+    "D4:E4"
+  ],
+  "master": "original merge",
+  "unrelated": [
+    "outside C1",
+    "outside C2"
+  ],
+  "second": "second merge",
+  "blankRanges": [
+    "D4:E4",
+    "A9:A9",
+    "B2:B4",
+    "C7:C7"
+  ]
+}

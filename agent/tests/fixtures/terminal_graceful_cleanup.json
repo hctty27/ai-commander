@@ -1,0 +1,6 @@
+{
+  "graceful": "sh -c 'trap \"sleep 0.35; printf cleaned > graceful.done; exit 0\" TERM; printf ready > graceful.ready; i=0; while [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done' & wait",
+  "stubborn": "sh -c 'trap \"\" TERM; printf ready > stubborn.ready; i=0; while [ \"$i\" -lt 100 ]; do printf tick >> stubborn.heartbeat; sleep 0.05; i=$((i+1)); done' & wait",
+  "escaped": "setsid sh -c 'printf \"$$\" > escaped.pid; i=0; while [ \"$i\" -lt 100 ]; do printf tick >> escaped.heartbeat; sleep 0.05; i=$((i+1)); done' & wait",
+  "simple": "cat"
+}

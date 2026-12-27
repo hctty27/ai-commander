@@ -1,0 +1,3231 @@
+pub use ai_commander_protocol::inventory::SEARCH_TOOLS;
+use crate::wire::{fail, ok};
+use anyhow::{Context, Result, bail, ensure};
+use cap_std::fs::{Dir, OpenOptions};
+use globset::{GlobBuilder, GlobMatcher};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use regex::{Regex, RegexBuilder};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+const MAX_FILE: usize = 1024 * 1024;
+const MAX_ROWS: usize = 25000;
+const MAX_VISITED: usize = 20000;
+const MAX_MATCHES: usize = 10000;
+const MAX_SESSION_AGE: Duration = Duration::from_secs(300);
+const MAX_SESSIONS: usize = 32;
+const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 128 * 1024;
+#[derive(Default)]
+struct State {
+    rows: Vec<String>,
+    matches: usize,
+    bytes: usize,
+    outcome: Option<&'static str>,
+    error: Option<String>,
+    ended: Option<Instant>,
+}
+struct Session {
+    pattern: String,
+    kind: String,
+    state: Mutex<State>,
+    changed: Condvar,
+    cancel: AtomicBool,
+    started: Instant,
+    last_read: Mutex<Instant>,
+    time_ms: u64,
+    max: usize,
+    requested_max: u64,
+}
+pub struct Searches {
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+}
+struct Rule {
+    matcher: GlobMatcher,
+    by_path: bool,
+    exclude: bool,
+    directory_exclusion: Option<(GlobMatcher, bool)>,
+    positive_file_question: Option<(String, bool)>,
+}
+impl Rule {
+    fn new(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
+        ensure!(!p.is_empty() && p.len() <= 4096, "invalid file glob");
+        let matcher = GlobBuilder::new(p.trim_start_matches('/'))
+            .literal_separator(true)
+            .case_insensitive(insensitive)
+            .build()?
+            .compile_matcher();
+        Ok(Self {
+            matcher,
+            by_path: p.contains('/'),
+            exclude,
+            directory_exclusion: None,
+            positive_file_question: None,
+        })
+    }
+    fn ordinary_filter(p: &str, insensitive: bool, exclude: bool) -> Result<Self> {
+        // Preserve the existing glob validation and file-selection matcher.
+        // Only negative directory globs with a single trailing slash use
+        // this matcher. Keep the independently verified literal names and
+        // ordinary star components, with whole ** only before a final name.
+        // A single question mark in the final ordinary name was separately
+        // verified against frozen ripgrep; do not expand mixed syntax.
+        let mut rule = Self::new(p, insensitive, exclude)?;
+        if let Some(directory) = p.strip_suffix('/').filter(|_| exclude) {
+            let components = directory.strip_prefix('/').unwrap_or(directory);
+            let last = components.rsplit('/').next().unwrap_or("");
+            // Only a whole final component with two ordinary literal alternatives.
+            // A single negative directory glob can then use the existing
+            // glob matcher, without changing file matching or traversal rules.
+            // Mixed syntax, anchored slash, empty or nested alternatives
+            // retain the historical path until separately verified.
+            let ordinary_name = |name: &str| {
+                !name.is_empty()
+                    && !matches!(name, "." | "..")
+                    && name
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
+            };
+            let final_brace = directory == components
+                && last
+                    .strip_prefix('{')
+                    .and_then(|value| value.strip_suffix('}'))
+                    .and_then(|value| value.split_once(','))
+                    .is_some_and(|(first, second)| ordinary_name(first) && ordinary_name(second))
+                && components
+                    .rsplit_once('/')
+                    .is_none_or(|(prefix, _)| prefix.split('/').all(ordinary_name));
+            if final_brace
+                || (last != "**"
+                    && (!components.contains('?')
+                        || (last != "?"
+                            && last.contains('?')
+                            && !last.contains('*')
+                            && components.bytes().filter(|&ch| ch == b'?').count() == 1))
+                    && components.split('/').all(|part| {
+                        part == "**"
+                            || (!part.is_empty()
+                                && !matches!(part, "." | ".." | "*")
+                                && part.bytes().filter(|&ch| ch == b'*').count() <= 1
+                                && part
+                                    .bytes()
+                                    .all(|ch| ch.is_ascii_alphanumeric() || b"_.-*?".contains(&ch)))
+                    }))
+            {
+                let matcher = Self::new(directory, insensitive, true)?;
+                rule.directory_exclusion = Some((matcher.matcher, matcher.by_path));
+            }
+        }
+        Ok(rule)
+    }
+    // Frozen file-mode positive filePattern is a postfilter using a JS
+    // regexp without the Unicode flag. Its '?' counts UTF-16 code units,
+    // unlike the byte-oriented ripgrep/globset glob used everywhere else.
+    // Retain original glob validation, and restrict adaptation to an ordinary
+    // ASCII final basename containing '?' with an optional literal prefix.
+    fn configure_positive_file_question(&mut self, pattern: &str, insensitive: bool) {
+        let ordinary_name = |name: &str| {
+            !name.is_empty()
+                && !matches!(name, "." | "..")
+                && name
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
+        };
+        let (prefix, name) = pattern
+            .rsplit_once('/')
+            .map_or((None, pattern), |(prefix, name)| (Some(prefix), name));
+        if !self.exclude
+            && name.contains('?')
+            && name
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b"_.-?".contains(&ch))
+            && prefix.is_none_or(|prefix| prefix.split('/').all(ordinary_name))
+        {
+            self.positive_file_question = Some((pattern.to_owned(), insensitive));
+        }
+    }
+    fn matches_positive_file(&self, path: &Path) -> bool {
+        let Some((pattern, insensitive)) = &self.positive_file_question else {
+            return self.matches(path);
+        };
+        // ASCII, invalid UTF-8, and JS line terminators keep the prior path.
+        // No directory traversal matcher, actual file read, or guard changes.
+        let Some(text) = path.to_str() else {
+            return self.matches(path);
+        };
+        if text.is_ascii() || text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            return self.matches(path);
+        }
+        let name_pattern = if let Some((prefix, name)) = pattern.rsplit_once('/') {
+            let mut parts = path.parent().unwrap_or(Path::new("")).iter();
+            if !prefix.split('/').all(|expected| {
+                parts
+                    .next()
+                    .and_then(|part| part.to_str())
+                    .is_some_and(|part| {
+                        if *insensitive {
+                            part.eq_ignore_ascii_case(expected)
+                        } else {
+                            part == expected
+                        }
+                    })
+            }) || parts.next().is_some()
+            {
+                return false;
+            }
+            name
+        } else {
+            pattern.as_str()
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return self.matches(path);
+        };
+        let mut units = name.encode_utf16();
+        for byte in name_pattern.bytes() {
+            let Some(unit) = units.next() else {
+                return false;
+            };
+            let matched = if byte == b'?' {
+                unit != u16::from(b'/')
+            } else if let Ok(unit) = u8::try_from(unit) {
+                unit.is_ascii()
+                    && if *insensitive {
+                        unit.eq_ignore_ascii_case(&byte)
+                    } else {
+                        unit == byte
+                    }
+            } else {
+                false
+            };
+            if !matched {
+                return false;
+            }
+        }
+        units.next().is_none()
+    }
+    fn matches_directory(&self, path: &Path) -> bool {
+        match &self.directory_exclusion {
+            Some((matcher, by_path)) => {
+                if *by_path {
+                    matcher.is_match(path)
+                } else {
+                    path.file_name()
+                        .is_some_and(|n| matcher.is_match(Path::new(n)))
+                }
+            }
+            None => self.matches(path),
+        }
+    }
+    fn matches(&self, path: &Path) -> bool {
+        if self.by_path {
+            self.matcher.is_match(path)
+        } else {
+            path.file_name()
+                .is_some_and(|n| self.matcher.is_match(Path::new(n)))
+        }
+    }
+}
+struct Query {
+    filename: Option<Rule>,
+    regex: Option<Regex>,
+    literal: bool,
+    single_line_literal: bool,
+    anchored_whole: Option<Regex>,
+    filters: Vec<Rule>,
+    office_filters: Vec<(Rule, bool)>,
+    office_patterns: Vec<String>,
+    insensitive: bool,
+    hidden: bool,
+    context: usize,
+    exact: bool,
+    early: bool,
+}
+fn integer(a: &Value, k: &str, default: u64, min: u64) -> Result<u64> {
+    if a[k].is_null() {
+        return Ok(default);
+    }
+    let n = a[k]
+        .as_u64()
+        .with_context(|| format!("{k} must be an integer"))?;
+    ensure!(n >= min, "{k} below minimum");
+    Ok(n)
+}
+fn boolean(a: &Value, k: &str, default: bool) -> Result<bool> {
+    if a[k].is_null() {
+        return Ok(default);
+    }
+    a[k].as_bool()
+        .with_context(|| format!("{k} must be boolean"))
+}
+fn is_exact(p: &str, literal: bool) -> bool {
+    p.rsplit_once('.')
+        .is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && (literal || !p.contains(['*', '?', '[', ']', '{', '}']))
+}
+fn literal_glob(p: &str) -> String {
+    // GlobBuilder understands escapes; a literal backslash is escaped too.
+    let mut out = String::new();
+    for c in p.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out
+}
+// Only nonempty whole-line literals with the exact optional CR suffix
+// can use a second multiline matcher. The original per-line regex remains
+// authoritative for dense scans/rendering. No other regex syntax participates.
+fn anchored_literal_whole_regex(pattern: &str, insensitive: bool) -> Option<Regex> {
+    let body = pattern.strip_prefix('^')?.strip_suffix('$')?;
+    let body = body.strip_suffix(r"\r?").unwrap_or(body);
+    if body.is_empty() || body.contains(['\r', '\n']) || regex::escape(body) != body {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(insensitive)
+        .multi_line(true)
+        .crlf(false)
+        .size_limit(1 << 20)
+        .build()
+        .ok()
+}
+impl Query {
+    fn parse(a: &Value, p: &str, kind: &str) -> Result<Self> {
+        let literal = boolean(a, "literalSearch", false)?;
+        let insensitive = boolean(a, "ignoreCase", true)?;
+        let exact = kind == "files" && is_exact(p, literal);
+        let filename = if kind == "files" {
+            let name = if literal {
+                literal_glob(p)
+            } else {
+                p.to_owned()
+            };
+            let glob = if exact || (!literal && p.contains(['*', '?', '[', ']', '{', '}'])) {
+                name
+            } else {
+                format!("*{name}*")
+            };
+            Some(Rule::new(&glob, insensitive, false)?)
+        } else {
+            None
+        };
+        let regex = if kind == "content" {
+            Some(
+                RegexBuilder::new(&if literal {
+                    regex::escape(p)
+                } else {
+                    p.to_owned()
+                })
+                .case_insensitive(insensitive)
+                .size_limit(1 << 20)
+                .build()?,
+            )
+        } else {
+            None
+        };
+        let mut filters = vec![];
+        let mut office_filters = vec![];
+        let mut office_patterns = vec![];
+        if !a["filePattern"].is_null() {
+            let f = a["filePattern"]
+                .as_str()
+                .context("filePattern must be string")?;
+            ensure!(f.len() <= 4096, "filePattern too long");
+            for g in f.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                ensure!(filters.len() < 64, "too many file globs");
+                let (exclude, glob) = g.strip_prefix('!').map_or((false, g), |g| (true, g));
+                let mut filter =
+                    Rule::ordinary_filter(glob, kind == "files" && insensitive, exclude)?;
+                if kind == "files" && !exclude {
+                    filter.configure_positive_file_question(glob, insensitive);
+                }
+                filters.push(filter);
+                if kind == "content" {
+                    let dir_only = glob.ends_with('/');
+                    let office_glob = glob.trim_end_matches('/');
+                    if !office_glob.is_empty() {
+                        office_filters.push((Rule::new(office_glob, true, exclude)?, dir_only));
+                        if !exclude {
+                            office_patterns.push(glob.to_lowercase())
+                        }
+                    }
+                }
+            }
+        }
+        let context = integer(a, "contextLines", 5, 0)?;
+        ensure!(
+            context <= 100,
+            "contextLines exceeds bounded search limit of 100"
+        );
+        // A regex with no metacharacters has exactly the same semantics as
+        // an escaped literal. Keep every other regex on the per-line path.
+        let plain_literal = literal || regex::escape(p) == p;
+        Ok(Self {
+            filename,
+            regex,
+            literal: plain_literal,
+            single_line_literal: plain_literal && !p.is_empty() && !p.contains(['\r', '\n']),
+            anchored_whole: if kind == "content" && !literal {
+                anchored_literal_whole_regex(p, insensitive)
+            } else {
+                None
+            },
+            filters,
+            office_filters,
+            office_patterns,
+            insensitive,
+            hidden: boolean(a, "includeHidden", false)?,
+            context: context as usize,
+            exact,
+            early: boolean(a, "earlyTermination", true)?,
+        })
+    }
+    fn literal_file_has_no_match(&self, text: &str) -> bool {
+        // The escaped literal has no anchors or line-sensitive operators.
+        // Every existing per-line match is also a match in the full string,
+        // including Unicode case folding. A whole-file positive is only a
+        // possibility, never an emitted result (it can span line boundaries).
+        let regex = if self.literal {
+            self.regex.as_ref()
+        } else {
+            self.anchored_whole.as_ref()
+        };
+        regex.is_some_and(|r| !r.is_match(text))
+    }
+    fn whole_line_regex(&self) -> Option<&Regex> {
+        if self.single_line_literal {
+            self.regex.as_ref()
+        } else {
+            self.anchored_whole.as_ref()
+        }
+    }
+    fn office_target(&self, root: &Path, extensions: &[&str]) -> bool {
+        if self.filename.is_some() {
+            return false;
+        }
+        let root = root.to_string_lossy().to_lowercase();
+        extensions.iter().any(|ext| {
+            root.ends_with(ext)
+                || self
+                    .office_patterns
+                    .iter()
+                    .any(|p| p.ends_with(ext) || p.contains(&format!("*{ext}")))
+        })
+    }
+    fn office_select(&self, relative: &Path) -> bool {
+        let has_positive = self.office_filters.iter().any(|(r, _)| !r.exclude);
+        if has_positive
+            && !self
+                .office_filters
+                .iter()
+                .any(|(r, dir_only)| !r.exclude && !*dir_only && r.matches(relative))
+        {
+            return false;
+        }
+        // Any matching exclusion on the file or an ancestor directory applies,
+        // even if a later positive alternative matches. This is upstream's
+        // Office-specific filtering, which is not rg's normal last-glob rule.
+        !self
+            .office_filters
+            .iter()
+            .filter(|(r, _)| r.exclude)
+            .any(|(r, dir_only)| {
+                relative.ancestors().enumerate().any(|(i, p)| {
+                    !p.as_os_str().is_empty() && (i > 0 || !*dir_only) && r.matches(p)
+                })
+            })
+    }
+    // Explicit positive rg globs override ignore and hidden decisions, while
+    // negative globs are evaluated in original order, last matching rule wins.
+    fn select(&self, path: &Path, ignored: bool, hidden: bool) -> bool {
+        if let Some(main) = &self.filename {
+            if !main.matches(path) {
+                return false;
+            }
+            if self.filters.iter().any(|r| r.exclude && r.matches(path)) {
+                return false;
+            }
+            let includes = self
+                .filters
+                .iter()
+                .filter(|r| !r.exclude)
+                .collect::<Vec<_>>();
+            return includes.is_empty() || includes.iter().any(|r| r.matches_positive_file(path));
+        }
+        let mut decision = None;
+        let mut positive = false;
+        for r in &self.filters {
+            positive |= !r.exclude;
+            if r.matches(path) {
+                decision = Some(!r.exclude)
+            }
+        }
+        decision.unwrap_or(!positive && !ignored && !hidden)
+    }
+    fn prune_dir(&self, path: &Path) -> bool {
+        if self.filename.is_some() {
+            return self
+                .filters
+                .iter()
+                .any(|r| r.exclude && r.matches_directory(path));
+        }
+        self.filters
+            .iter()
+            .rev()
+            .find(|r| r.matches_directory(path))
+            .is_some_and(|r| r.exclude)
+    }
+    fn overrides_dir(&self, path: &Path) -> bool {
+        if let Some(main) = &self.filename {
+            return main.matches(path);
+        }
+        self.filters
+            .iter()
+            .rev()
+            .find(|r| r.matches_directory(path))
+            .is_some_and(|r| !r.exclude)
+    }
+    fn explicit_file(&self, path: &Path) -> bool {
+        // ripgrep always searches an explicitly provided file. The original
+        // filename handler still applies its post-filter positive alternatives.
+        self.filename.is_none()
+            || !self.filters.iter().any(|r| !r.exclude)
+            || self
+                .filters
+                .iter()
+                .any(|r| !r.exclude && r.matches_positive_file(path))
+    }
+}
+// Existing bounded scan has one I/O source. OS-user workers own the
+// validated context and root guard across the asynchronous session;
+// individual operands get a separate native guard through metadata and
+// byte I/O. A legacy source preserves its exact old capability semantics.
+enum SearchStart<'a> {
+    Legacy {
+        dir: &'a Dir,
+        base: &'a Path,
+        root: Option<PathBuf>,
+    },
+    #[cfg(any(target_os = "linux", windows))]
+    Held {
+        context: Arc<crate::os_user_path::OsUserPathContext>,
+        resolved: Option<crate::os_user_path::ResolvedOsUserPath>,
+    },
+}
+enum WorkerScope {
+    Legacy {
+        dir: Dir,
+        base: PathBuf,
+        root: PathBuf,
+    },
+    #[cfg(any(target_os = "linux", windows))]
+    Held {
+        context: Arc<crate::os_user_path::OsUserPathContext>,
+        resolved: crate::os_user_path::ResolvedOsUserPath,
+        base: PathBuf,
+        root: PathBuf,
+    },
+}
+impl SearchStart<'_> {
+    fn ensure_root(&self) -> Result<()> {
+        match self {
+            Self::Legacy { root, .. } => ensure!(root.is_some(), "missing authorized search path"),
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Held { resolved, .. } => ensure!(resolved.is_some(), "missing held search path"),
+        }
+        Ok(())
+    }
+    fn prepare(self) -> Result<WorkerScope> {
+        match self {
+            Self::Legacy { dir, base, root } => {
+                let root = root.context("missing authorized search path")?;
+                let meta = dir
+                    .symlink_metadata(&root)
+                    .context("search root missing or inaccessible")?;
+                ensure!(
+                    meta.is_dir() || meta.is_file(),
+                    "search root must be regular file or directory"
+                );
+                let canonical = dir.canonicalize(&root)?;
+                let dc = dir.try_clone()?;
+                Ok(WorkerScope::Legacy {
+                    dir: dc,
+                    base: base.to_owned(),
+                    root: canonical,
+                })
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Held { context, resolved } => {
+                let resolved = resolved.context("missing held search path")?;
+                context.revalidate(&resolved)?;
+                let meta = resolved.parent.symlink_metadata(&resolved.relative)?;
+                ensure!(
+                    meta.is_dir() || meta.is_file(),
+                    "search root must be regular file or directory"
+                );
+                let (base, root) =
+                    match (resolved.requested.parent(), resolved.requested.file_name()) {
+                        (Some(parent), Some(leaf)) => (parent.to_owned(), PathBuf::from(leaf)),
+                        _ => (resolved.requested.clone(), PathBuf::from(".")),
+                    };
+                Ok(WorkerScope::Held {
+                    context,
+                    resolved,
+                    base,
+                    root,
+                })
+            }
+        }
+    }
+}
+impl WorkerScope {
+    fn scan(&self, session: &Session, query: &Query) -> Result<(&'static str, Option<String>)> {
+        match self {
+            Self::Legacy { dir, base, root } => scan(dir, base, root, session, query),
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Held {
+                context,
+                resolved,
+                base,
+                root,
+            } => {
+                let io = SearchIo {
+                    dir: &resolved.parent,
+                    base,
+                    held: Some(HeldSearchIo {
+                        context,
+                        resolved,
+                        root,
+                    }),
+                };
+                scan_io(&io, root, session, query)
+            }
+        }
+    }
+}
+struct SearchIo<'a> {
+    dir: &'a Dir,
+    base: &'a Path,
+    #[cfg(any(target_os = "linux", windows))]
+    held: Option<HeldSearchIo<'a>>,
+}
+#[cfg(any(target_os = "linux", windows))]
+struct HeldSearchIo<'a> {
+    context: &'a crate::os_user_path::OsUserPathContext,
+    resolved: &'a crate::os_user_path::ResolvedOsUserPath,
+    root: &'a Path,
+}
+#[cfg(any(target_os = "linux", windows))]
+enum HeldSearchOperand<'a> {
+    Root(&'a crate::os_user_path::ResolvedOsUserPath),
+    Child(crate::os_user_path::ResolvedOsUserPath),
+}
+#[cfg(any(target_os = "linux", windows))]
+impl HeldSearchOperand<'_> {
+    fn resolved(&self) -> &crate::os_user_path::ResolvedOsUserPath {
+        match self {
+            Self::Root(root) => root,
+            Self::Child(child) => child,
+        }
+    }
+}
+struct SearchOperand<'a> {
+    dir: &'a Dir,
+    path: &'a Path,
+    #[cfg(any(target_os = "linux", windows))]
+    held: Option<(
+        &'a crate::os_user_path::OsUserPathContext,
+        HeldSearchOperand<'a>,
+    )>,
+}
+impl<'a> SearchIo<'a> {
+    fn legacy(dir: &'a Dir, base: &'a Path) -> Self {
+        Self {
+            dir,
+            base,
+            #[cfg(any(target_os = "linux", windows))]
+            held: None,
+        }
+    }
+    fn operand<'b>(&'b self, path: &'b Path) -> Result<SearchOperand<'b>> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(held) = &self.held {
+            // Do not let an asynchronous traversal continue under an
+            // exchanged root or stale identity. No ambient root authority.
+            held.context
+                .revalidate(held.resolved)
+                .map_err(|_| anyhow::anyhow!("held search root changed or protected"))?;
+            let selected = if path == held.root {
+                HeldSearchOperand::Root(held.resolved)
+            } else {
+                let resolved = held
+                    .context
+                    .resolve(
+                        &self.base.join(path),
+                        crate::os_user_path::OsUserPathIntent::TraversalEntry,
+                    )
+                    .map_err(|_| anyhow::anyhow!("search operand inaccessible or protected"))?;
+                HeldSearchOperand::Child(resolved)
+            };
+            let result = SearchOperand {
+                dir: self.dir,
+                path,
+                held: Some((held.context, selected)),
+            };
+            result.verify()?;
+            return Ok(result);
+        }
+        Ok(SearchOperand {
+            dir: self.dir,
+            path,
+            #[cfg(any(target_os = "linux", windows))]
+            held: None,
+        })
+    }
+}
+impl SearchOperand<'_> {
+    fn io(&self) -> (&Dir, &Path) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some((_, guard)) = &self.held {
+            let resolved = guard.resolved();
+            return (&resolved.parent, &resolved.relative);
+        }
+        (self.dir, self.path)
+    }
+    fn verify(&self) -> Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some((context, guard)) = &self.held {
+            context
+                .revalidate(guard.resolved())
+                .map_err(|_| anyhow::anyhow!("search operand identity changed or protected"))?;
+        }
+        Ok(())
+    }
+    fn metadata(&self) -> Result<cap_std::fs::Metadata> {
+        self.verify()?;
+        let (dir, path) = self.io();
+        let metadata = dir.symlink_metadata(path)?;
+        self.verify()?;
+        Ok(metadata)
+    }
+    fn is_reparse(&self, metadata: &cap_std::fs::Metadata) -> Result<bool> {
+        #[cfg(windows)]
+        if let Some((context, guard)) = &self.held {
+            return context.is_reparse_entry(guard.resolved());
+        }
+        Ok(metadata.is_symlink())
+    }
+    fn read_dir(&self) -> Result<cap_std::fs::ReadDir> {
+        self.verify()?;
+        let (dir, path) = self.io();
+        Ok(dir.read_dir(path)?)
+    }
+    fn bounded_file(&self, max: usize) -> Result<Vec<u8>> {
+        self.verify()?;
+        let (dir, path) = self.io();
+        let result = bounded_file(dir, path, max)?;
+        self.verify()?;
+        Ok(result)
+    }
+}
+
+impl Searches {
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+    /// Bound both running searches and retained results without blocking new
+    /// sequential work during the normal retention window. Only a worker that
+    /// has published its final outcome is eligible for eviction; cancellation
+    /// requested but not yet confirmed is still active. Keep recently read
+    /// completed results as long as capacity allows.
+    fn admit(&self, id: String, session: Arc<Session>) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        ensure!(!sessions.contains_key(&id), "duplicate search session ID");
+        if sessions.len() >= MAX_SESSIONS {
+            let oldest = sessions
+                .iter()
+                .filter_map(|(candidate, existing)| {
+                    let state = existing.state.lock().unwrap();
+                    if state.outcome.is_none() {
+                        return None;
+                    }
+                    let last_read = *existing.last_read.lock().unwrap();
+                    Some((last_read, candidate.clone()))
+                })
+                .min();
+            let (_, expired) = oldest.context("search session limit reached")?;
+            sessions.remove(&expired);
+        }
+        sessions.insert(id, session);
+        Ok(())
+    }
+    /// Cancel every worker from the disconnected generation and wait for
+    /// bounded completion; no stale search IDs can cross a reconnect.
+    pub fn disconnect(&self) -> Result<()> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for s in &sessions {
+            s.cancel.store(true, Ordering::Release);
+            s.changed.notify_all();
+        }
+        let until = Instant::now() + Duration::from_secs(4);
+        for s in &sessions {
+            let state = s.state.lock().unwrap();
+            let remaining = until.saturating_duration_since(Instant::now());
+            let (state, _) = s
+                .changed
+                .wait_timeout_while(state, remaining, |v| v.outcome.is_none())
+                .unwrap();
+            ensure!(
+                state.outcome.is_some(),
+                "search worker termination unconfirmed; reconnect refused"
+            );
+        }
+        self.sessions.lock().unwrap().clear();
+        Ok(())
+    }
+    pub fn invoke(
+        &self,
+        name: &str,
+        a: &Value,
+        dir: &Dir,
+        base: &Path,
+        root: Option<PathBuf>,
+    ) -> Value {
+        self.handle(name, a, SearchStart::Legacy { dir, base, root })
+            .unwrap_or_else(|e| fail(format!("{e:#}")))
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn invoke_held(
+        &self,
+        name: &str,
+        a: &Value,
+        context: Arc<crate::os_user_path::OsUserPathContext>,
+        resolved: Option<crate::os_user_path::ResolvedOsUserPath>,
+    ) -> Value {
+        self.handle(name, a, SearchStart::Held { context, resolved })
+            .unwrap_or_else(|e| fail(format!("{e:#}")))
+    }
+    fn handle(&self, name: &str, a: &Value, start: SearchStart<'_>) -> Result<Value> {
+        self.sessions.lock().unwrap().retain(|_, s| {
+            s.state.lock().unwrap().outcome.is_none()
+                || s.last_read.lock().unwrap().elapsed() < MAX_SESSION_AGE
+        });
+        match name {
+            "start_search" => {
+                start.ensure_root()?;
+                let p = a["pattern"].as_str().context("missing search pattern")?;
+                ensure!(p.len() <= 4096, "invalid pattern");
+                let kind = if a["searchType"].is_null() {
+                    "files"
+                } else {
+                    a["searchType"]
+                        .as_str()
+                        .context("searchType must be string")?
+                };
+                ensure!(matches!(kind, "files" | "content"), "invalid searchType");
+                let query = Query::parse(a, p, kind)?;
+                let scope = start.prepare()?;
+                let requested_max = integer(a, "maxResults", 0, 0)?;
+                let max = if requested_max == 0 {
+                    MAX_MATCHES
+                } else {
+                    requested_max.min(MAX_MATCHES as u64) as usize
+                };
+                // Keep a finite internal resource limit even when caller requests unlimited.
+                let default_ms = if query.exact { 1500 } else { 30000 };
+                let requested_time = integer(a, "timeout_ms", default_ms, 0)?;
+                let time_ms = if requested_time == 0 {
+                    30000
+                } else {
+                    requested_time.min(30000)
+                };
+                let now = Instant::now();
+                let s = Arc::new(Session {
+                    pattern: p.into(),
+                    kind: kind.into(),
+                    state: Mutex::new(State::default()),
+                    changed: Condvar::new(),
+                    cancel: AtomicBool::new(false),
+                    started: now,
+                    last_read: Mutex::new(now),
+                    time_ms,
+                    max,
+                    requested_max,
+                });
+                let id = format!("search_{}", uuid::Uuid::new_v4());
+                self.admit(id.clone(), s.clone())?;
+                let worker = s.clone();
+                std::thread::spawn(move || {
+                    let result = scope.scan(&worker, &query);
+                    let mut state = worker.state.lock().unwrap();
+                    let (outcome, error) = match result {
+                        Ok((o, e)) => (o, e),
+                        Err(e) => ("failed", Some(e.to_string())),
+                    };
+                    state.outcome = Some(outcome);
+                    state.error = error;
+                    state.ended = Some(Instant::now());
+                    worker.changed.notify_all();
+                });
+                let state = s.state.lock().unwrap();
+                let (state, _) = s
+                    .changed
+                    .wait_timeout_while(state, Duration::from_millis(40), |v| {
+                        v.rows.is_empty() && v.outcome.is_none()
+                    })
+                    .unwrap();
+                Ok(answer(
+                    &id,
+                    &s,
+                    &state,
+                    None,
+                    a["path"].as_str().unwrap_or("."),
+                ))
+            }
+            "list_searches" => {
+                let sessions = self.sessions.lock().unwrap();
+                if sessions.is_empty() {
+                    return Ok(ok("No active searches."));
+                }
+                let mut out = format!("Active Searches ({}):\n\n", sessions.len());
+                for (id, s) in sessions.iter() {
+                    let v = s.state.lock().unwrap();
+                    let status = match v.outcome {
+                        None => "🔄 RUNNING",
+                        Some("failed") => "❌ ERROR",
+                        _ => "✅ COMPLETED",
+                    };
+                    out += &format!(
+                        "Session: {id}\n  Type: {}\n  Pattern: \"{}\"\n  Status: {status}\n  Runtime: {}s\n  Results: {}\n\n",
+                        s.kind,
+                        s.pattern,
+                        runtime(&s, &v).as_secs(),
+                        v.rows.len()
+                    );
+                }
+                Ok(ok(out))
+            }
+            "stop_search" => {
+                let id = a["sessionId"].as_str().context("missing sessionId")?;
+                let s = self.sessions.lock().unwrap().get(id).cloned();
+                if let Some(s) = s {
+                    if s.state.lock().unwrap().outcome.is_none() {
+                        s.cancel.store(true, Ordering::Release);
+                    }
+                    return Ok(ok(format!("Search session {id} terminated successfully.")));
+                }
+                Ok(ok(format!(
+                    "Search session {id} not found or already completed."
+                )))
+            }
+            "get_more_search_results" => {
+                let id = a["sessionId"].as_str().context("missing sessionId")?;
+                let s =
+                    self.sessions.lock().unwrap().get(id).cloned().context(
+                        "search session not found (expired or evicted; start a new search)",
+                    )?;
+                let off = match a.get("offset") {
+                    None => 0,
+                    Some(value) => value.as_i64().context("offset must be integer")?,
+                };
+                ensure!(
+                    !a.get("length").is_some_and(Value::is_null),
+                    "length must be an integer"
+                );
+                let len = integer(a, "length", 100, 1)?.min(MAX_ROWS as u64) as usize;
+                *s.last_read.lock().unwrap() = Instant::now();
+                let state = s.state.lock().unwrap();
+                Ok(answer(id, &s, &state, Some((off, len)), ""))
+            }
+            _ => bail!("unknown search tool"),
+        }
+    }
+}
+impl Drop for Searches {
+    fn drop(&mut self) {
+        if let Ok(m) = self.sessions.get_mut() {
+            for s in m.values() {
+                s.cancel.store(true, Ordering::Release)
+            }
+        }
+    }
+}
+fn runtime(s: &Session, v: &State) -> Duration {
+    v.ended
+        .unwrap_or_else(Instant::now)
+        .saturating_duration_since(s.started)
+}
+fn answer(id: &str, s: &Session, v: &State, page: Option<(i64, usize)>, path: &str) -> Value {
+    let outcome = v.outcome.unwrap_or("running");
+    let complete = v.outcome.is_some();
+    if outcome == "failed" {
+        return json!({"content":[{"type":"text","text":format!("Search session {id} encountered an error: {}",v.error.as_deref().unwrap_or("search failed"))}],"isError":true,"structuredContent":{"sessionId":id,"isComplete":true,"outcome":"failed"}});
+    }
+    let total = format!(
+        "{} match{}{}",
+        v.matches,
+        if v.matches == 1 { "" } else { "es" },
+        if v.rows.len() > v.matches {
+            format!(" ({} rows with context)", v.rows.len())
+        } else {
+            String::new()
+        }
+    );
+    let ended = match outcome {
+        "completed" => "✅ Search completed.".into(),
+        "timed_out" => format!(
+            "⏱️ Stopped after {} ms: results may be incomplete.",
+            s.time_ms
+        ),
+        "stopped" => "⏹️ Stopped on request: results may be incomplete.".into(),
+        "max_results" => format!(
+            "Stopped at maxResults ({}): there may be more.",
+            s.requested_max
+        ),
+        "partial" => format!(
+            "⚠️ Completed, but some files couldn't be searched: {}.",
+            v.error
+                .as_deref()
+                .unwrap_or("bounded resource or permission limit")
+        ),
+        _ => "🔄 Search in progress. Use get_more_search_results to get more results.".into(),
+    };
+    if let Some((off, len)) = page {
+        let mut start = if off < 0 {
+            v.rows
+                .len()
+                .saturating_sub(off.unsigned_abs().min(usize::MAX as u64) as usize)
+        } else {
+            (off as usize).min(v.rows.len())
+        };
+        let mut end = if off < 0 {
+            v.rows.len()
+        } else {
+            (start + len).min(v.rows.len())
+        };
+        let (requested_start, requested_end) = (start, end);
+        let mut bytes = 0;
+        if off < 0 {
+            start = end;
+            for i in (requested_start..end).rev() {
+                let n = v.rows[i].len() + 1;
+                if bytes + n > MAX_PAGE_BYTES {
+                    break;
+                }
+                bytes += n;
+                start = i;
+            }
+        } else {
+            end = start;
+            for i in start..requested_end {
+                let n = v.rows[i].len() + 1;
+                if bytes + n > MAX_PAGE_BYTES {
+                    break;
+                }
+                bytes += n;
+                end = i + 1;
+            }
+        }
+        let count = end - start;
+        let more = off >= 0 && (end < v.rows.len() || !complete);
+        let mut text = format!(
+            "Search session: {id}\nStatus: {}\nRuntime: {}s\nTotal results: {total}\n",
+            if complete { "COMPLETED" } else { "IN PROGRESS" },
+            runtime(s, v).as_secs()
+        );
+        if count > 0 {
+            text += &if off < 0 {
+                format!("Showing last {count} results\n\n")
+            } else {
+                format!("Showing results {off}-{}\n\n", off + count as i64 - 1)
+            };
+            text += "Results:\n";
+            text += &v.rows[start..end].join("\n");
+            text.push('\n');
+            if off >= 0 && end < v.rows.len() {
+                text += &format!(
+                    "\n📖 More results available. Use get_more_search_results with offset: {end}"
+                )
+            } else if !complete {
+                text += "\nStill running: more may come."
+            }
+        } else {
+            text += &if !complete {
+                format!(
+                    "\nStill running: {} results so far, none at offset {off} yet.",
+                    v.rows.len()
+                )
+            } else if v.rows.is_empty() {
+                "\nNo matches found.".into()
+            } else {
+                format!("\nNo results at offset {off} ({} in total).", v.rows.len())
+            }
+        }
+        if off < 0 && start > requested_start {
+            text += "\nTail narrowed to the last rows fitting the response-size limit; use a positive offset to page earlier rows."
+        }
+        if complete {
+            text += &format!("\n{ended}")
+        }
+        json!({"content":[{"type":"text","text":text}],"structuredContent":{"sessionId":id,"isComplete":complete,"outcome":outcome,"totalResults":v.rows.len(),"totalMatches":v.matches,"returnedCount":count,"hasMoreResults":more}})
+    } else {
+        let mut text = format!(
+            "Started {} search session: {id}\nPattern: \"{}\"\nPath: {path}\nStatus: {}\nRuntime: {}ms\nTotal results: {total}\n\n",
+            if s.kind == "files" { "file" } else { "content" },
+            s.pattern,
+            if complete { "COMPLETED" } else { "RUNNING" },
+            runtime(s, v).as_millis()
+        );
+        if !v.rows.is_empty() {
+            text += "Initial results:\n";
+            text += &v.rows[..v.rows.len().min(10)].join("\n");
+            if v.rows.len() > 10 {
+                text += &format!("\n... and {} more results", v.rows.len() - 10)
+            }
+        }
+        text += &format!("\n{ended}");
+        json!({"content":[{"type":"text","text":text}],"structuredContent":{"sessionId":id,"isComplete":complete,"outcome":outcome,"totalResults":v.matches}})
+    }
+}
+fn stop(s: &Session) -> Option<&'static str> {
+    if s.cancel.load(Ordering::Acquire) {
+        Some("stopped")
+    } else if s.started.elapsed() >= Duration::from_millis(s.time_ms) {
+        Some("timed_out")
+    } else {
+        None
+    }
+}
+fn push(s: &Session, row: String, is_match: bool) -> bool {
+    let mut v = s.state.lock().unwrap();
+    if v.rows.len() >= MAX_ROWS || v.bytes + row.len() > MAX_RESULT_BYTES {
+        return false;
+    }
+    v.bytes += row.len();
+    v.rows.push(row);
+    v.matches += usize::from(is_match);
+    s.changed.notify_all();
+    true
+}
+fn capped(s: &Session) -> bool {
+    s.state.lock().unwrap().matches >= s.max
+}
+fn max_outcome(s: &Session) -> (&'static str, Option<String>) {
+    if s.requested_max > 0 && s.requested_max <= MAX_MATCHES as u64 {
+        ("max_results", None)
+    } else {
+        ("partial", Some("internal match limit reached".into()))
+    }
+}
+fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let f = dir.open_with(p, &opts)?;
+    let m = f.metadata()?;
+    ensure!(
+        m.is_file() && m.len() <= max as u64,
+        "file exceeds search limit or is not regular"
+    );
+    // The already-validated size is a bounded allocation hint, not a read
+    // limit. Keep the extra-byte growth check and read-to-EOF semantics if
+    // the file changes after metadata was captured.
+    let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
+    let mut buf = Vec::with_capacity(capacity);
+    f.take(max as u64 + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() <= max, "file exceeds search limit");
+    Ok(buf)
+}
+// ripgrep's default auto encoding sniffs UTF-16 BOMs before binary
+// detection. Do not guess encodings for arbitrary byte streams. Both the
+// raw input and decoded text remain under the existing per-file byte limit.
+fn searchable_text(bytes: &[u8]) -> Result<Option<std::borrow::Cow<'_, str>>> {
+    use std::borrow::Cow;
+    let little_endian = if bytes.starts_with(&[0xff, 0xfe]) {
+        Some(true)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        Some(false)
+    } else {
+        None
+    };
+    if let Some(little_endian) = little_endian {
+        let body = &bytes[2..];
+        let units = body.chunks_exact(2).map(|b| {
+            let pair = [b[0], b[1]];
+            if little_endian {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        });
+        // Each two-byte UTF-16 unit produces at most three UTF-8 bytes;
+        // reserve no more than the established bound, including any odd byte.
+        let mut decoded = String::with_capacity(MAX_FILE.min(body.len().div_ceil(2) * 3));
+        for c in char::decode_utf16(units) {
+            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+            if c == '\0' {
+                return Ok(None);
+            }
+            ensure!(
+                decoded.len() + c.len_utf8() <= MAX_FILE,
+                "decoded text exceeds search limit"
+            );
+            decoded.push(c);
+        }
+        if body.len() % 2 != 0 {
+            ensure!(
+                decoded.len() + char::REPLACEMENT_CHARACTER.len_utf8() <= MAX_FILE,
+                "decoded text exceeds search limit"
+            );
+            decoded.push(char::REPLACEMENT_CHARACTER);
+        }
+        return Ok(Some(Cow::Owned(decoded)));
+    }
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    // ripgrep's automatic encoding consumes exactly one leading UTF-8
+    // BOM. Keep the original byte-size/NUL/UTF-8 checks and interior FEFF;
+    // this is only a borrowed search view, not a change to read_file.
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    Ok(std::str::from_utf8(bytes).ok().map(Cow::Borrowed))
+}
+// JavaScript String.trim used by the original context renderer includes
+// FEFF but not NEL (U+0085), unlike Rust's Unicode whitespace predicate.
+fn js_whitespace(c: char) -> bool {
+    let n = c as u32;
+    (0x09..=0x0d).contains(&n)
+        || (0x2000..=0x200a).contains(&n)
+        || [
+            0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+        ]
+        .contains(&n)
+}
+fn shown(text: &str) -> String {
+    // Upstream's JavaScript substring limit counts UTF-16 code units.
+    // Never split an astral character into an unpaired surrogate: Rust's
+    // UTF-8/JSON response stays valid, and the display bound is not raised.
+    let mut units = 0;
+    let mut end = text.len();
+    for (i, c) in text.char_indices() {
+        if units + c.len_utf16() > 100 {
+            end = i;
+            break;
+        }
+        units += c.len_utf16();
+    }
+    let mut result = text[..end].to_owned();
+    if end != text.len() {
+        result.push_str("...");
+    }
+    result
+}
+fn relative_to(root: &Path, p: &Path) -> PathBuf {
+    let rel = p.strip_prefix(root).unwrap_or(p);
+    if rel.as_os_str().is_empty() {
+        p.file_name().map(PathBuf::from).unwrap_or_default()
+    } else {
+        rel.to_owned()
+    }
+}
+#[cfg(test)]
+fn load_ignore(dir: &Dir, folder: &Path, filename: &str) -> Result<Option<Gitignore>> {
+    load_ignore_io(&SearchIo::legacy(dir, Path::new("")), folder, filename)
+}
+fn load_ignore_io(io: &SearchIo<'_>, folder: &Path, filename: &str) -> Result<Option<Gitignore>> {
+    let p = folder.join(filename);
+    let operand = io.operand(&p)?;
+    match operand.metadata() {
+        Ok(m) if m.is_file() && !operand.is_reparse(&m)? => {}
+        Ok(_) => return Ok(None),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    }
+    let bytes = operand.bounded_file(64 * 1024)?;
+    let text = std::str::from_utf8(&bytes)?;
+    let mut builder = GitignoreBuilder::new(folder);
+    ensure!(
+        text.lines().count() <= 512,
+        "ignore file pattern limit reached"
+    );
+    for (index, line) in text.lines().enumerate() {
+        // One UTF-8 encoding BOM at the start of the ignore file is not
+        // part of its first glob. Later U+FEFF remains literal pattern text.
+        let line = if index == 0 {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
+        builder.add_line(None, line)?;
+    }
+    Ok(Some(builder.build()?))
+}
+type IgnoreRules = Vec<(u8, Arc<Gitignore>)>;
+fn ignored(rules: &IgnoreRules, p: &Path, is_dir: bool) -> bool {
+    // rgignore has precedence over ignore, then gitignore; deepest file
+    // wins within a category. Do not read ambient/global ignore files.
+    for priority in (0..=2).rev() {
+        for (kind, r) in rules.iter().rev() {
+            if *kind != priority {
+                continue;
+            }
+            let m = r.matched(p, is_dir);
+            if !m.is_none() {
+                return m.is_ignore();
+            }
+        }
+    }
+    false
+}
+fn extend_rules(
+    io: &SearchIo<'_>,
+    p: &Path,
+    repository: bool,
+    rules: &mut IgnoreRules,
+    partial: &mut Option<String>,
+    count: &mut usize,
+) {
+    for (priority, name) in [(0, ".gitignore"), (1, ".ignore"), (2, ".rgignore")] {
+        if priority == 0 && !repository {
+            continue;
+        }
+        if *count >= 128 {
+            *partial = Some("internal ignore file limit reached".into());
+            return;
+        }
+        match load_ignore_io(io, p, name) {
+            Ok(Some(r)) => {
+                rules.push((priority, Arc::new(r)));
+                *count += 1
+            }
+            Ok(None) => {}
+            Err(e) => *partial = Some(format!("ignore file could not be read: {e}")),
+        }
+    }
+}
+fn repo_marker(io: &SearchIo<'_>, p: &Path, rules: &mut IgnoreRules) -> bool {
+    // The same capability-relative metadata lookup as before. Ordinary
+    // directory markers end inherited Git-only ignore rules. A gitdir
+    // pointer file retains its previous behavior; no pointer is followed.
+    let marker = p.join(".git");
+    io.operand(&marker)
+        .and_then(|operand| {
+            let m = operand.metadata()?;
+            if operand.is_reparse(&m)? {
+                return Ok(false);
+            }
+            Ok(if m.is_dir() {
+                rules.retain(|(kind, _)| *kind != 0);
+                true
+            } else {
+                m.is_file()
+            })
+        })
+        .unwrap_or(false)
+}
+fn scan_office(
+    io: &SearchIo<'_>,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+) -> Result<(&'static str, Option<String>)> {
+    const EXCEL: &[&str] = &[".xlsx", ".xlsm", ".xls", ".xlsb"];
+    let excel = q.office_target(root, EXCEL);
+    let docx = q.office_target(root, &[".docx"]);
+    if !excel && !docx {
+        return Ok(("completed", None));
+    }
+    let root_file = io.operand(root)?.metadata()?.is_file();
+    let mut todo = vec![(root.to_owned(), 0usize)];
+    let mut visited = 0usize;
+    let mut office_files = 0usize;
+    let mut partial = None;
+    while let Some((p, depth)) = todo.pop() {
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        visited += 1;
+        if visited > MAX_VISITED {
+            return Ok((
+                "partial",
+                Some("Office search traversal limit reached".into()),
+            ));
+        }
+        let operand = match io.operand(&p) {
+            Ok(value) => value,
+            Err(e) => {
+                partial = Some(format!("Office search could not access a file: {e}"));
+                continue;
+            }
+        };
+        let meta = match operand.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                partial = Some(format!("Office search could not access a file: {e}"));
+                continue;
+            }
+        };
+        if operand.is_reparse(&meta)? {
+            continue;
+        }
+        if meta.is_dir() {
+            if p != root
+                && p.file_name().is_some_and(|n| {
+                    n == "node_modules" || (!q.hidden && n.to_string_lossy().starts_with('.'))
+                })
+            {
+                continue;
+            }
+            if depth >= 64 {
+                partial = Some("Office search directory depth limit reached".into());
+                continue;
+            }
+            let entries = match operand.read_dir() {
+                Ok(v) => v,
+                Err(e) => {
+                    partial = Some(format!("Office search could not list a directory: {e}"));
+                    continue;
+                }
+            };
+            for entry in entries {
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                if todo.len() + visited >= MAX_VISITED {
+                    return Ok((
+                        "partial",
+                        Some("Office search traversal limit reached".into()),
+                    ));
+                }
+                match entry {
+                    Ok(e) => todo.push((p.join(e.file_name()), depth + 1)),
+                    Err(e) => partial = Some(format!("Office directory entry unavailable: {e}")),
+                }
+            }
+            operand.verify()?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let extension = p
+            .extension()
+            .map(|v| v.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !(excel
+            && EXCEL
+                .iter()
+                .any(|v| v.strip_prefix('.') == Some(extension.as_str()))
+            || docx && extension == "docx")
+        {
+            continue;
+        }
+        let relative = relative_to(root, &p);
+        if !root_file && !q.office_select(&relative) {
+            continue;
+        }
+        office_files += 1;
+        if office_files > 256 {
+            return Ok((
+                "partial",
+                Some("Office search file count limit reached".into()),
+            ));
+        }
+        let bytes = match operand.bounded_file(MAX_FILE) {
+            Ok(v) => v,
+            Err(e) => {
+                partial = Some(format!(
+                    "Office file {} could not be read: {e}",
+                    p.display()
+                ));
+                continue;
+            }
+        };
+        let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
+        if remaining == 0 {
+            return Ok(max_outcome(s));
+        }
+        let deadline = Duration::from_millis(s.time_ms).saturating_sub(s.started.elapsed());
+        let hits = crate::pdf_worker::office_search(
+            &extension,
+            &bytes,
+            &s.pattern,
+            q.insensitive,
+            remaining,
+            deadline,
+            &|| s.cancel.load(Ordering::Acquire),
+        );
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        let hits = match hits {
+            Ok(v) => v,
+            Err(e) => {
+                partial = Some(format!(
+                    "Office file {} could not be searched: {e}",
+                    p.display()
+                ));
+                continue;
+            }
+        };
+        let display = io.base.join(
+            p.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect::<PathBuf>(),
+        );
+        operand.verify()?;
+        for hit in hits.rows {
+            if let Some(o) = stop(s) {
+                return Ok((o, None));
+            }
+            if !push(
+                s,
+                format!(
+                    "📄 {}{}:{} - {}",
+                    display.display(),
+                    hit.suffix,
+                    hit.line,
+                    shown(&hit.text)
+                ),
+                true,
+            ) {
+                return Ok(("partial", Some("internal result size limit reached".into())));
+            }
+            if capped(s) {
+                return Ok(max_outcome(s));
+            }
+        }
+        if hits.limited {
+            partial = Some(format!(
+                "Office file {} exceeded match extraction limit",
+                p.display()
+            ))
+        }
+    }
+    Ok(if let Some(e) = partial {
+        ("partial", Some(e))
+    } else {
+        ("completed", None)
+    })
+}
+
+// A nonempty escaped literal with no CR/LF cannot cross a line boundary.
+// For a strictly anchored literal, LF-based multiline anchors (and an optional
+// explicit CR suffix) preserve the existing per-line regex's match boundaries.
+// Whole-string matching preserves Unicode case folding and first-match spans.
+// After a match, advance to its line end. Dense matches switch back to the
+// ordinary loop to avoid a per-match binary-search overhead.
+// All callers have already enforced the one-MiB file limit.
+fn collect_line_matches<'a>(
+    text: &'a str,
+    lines: &[&'a str],
+    regex: &Regex,
+    whole_regex: Option<&Regex>,
+    remaining: usize,
+    s: &Session,
+) -> std::result::Result<Vec<(usize, &'a str)>, &'static str> {
+    let mut matches = Vec::new();
+    let mut first = 0;
+    if let Some(whole_regex) = whole_regex.filter(|_| remaining > 0) {
+        let base = text.as_ptr() as usize;
+        let mut offset = 0;
+        while offset < text.len() {
+            if let Some(o) = stop(s) {
+                return Err(o);
+            }
+            let found = whole_regex.find_at(text, offset);
+            if let Some(o) = stop(s) {
+                return Err(o);
+            }
+            let Some(m) = found else {
+                return Ok(matches);
+            };
+            let address = base + m.start();
+            let n = lines.partition_point(|line| line.as_ptr() as usize <= address) - 1;
+            debug_assert!(n >= first);
+            matches.push((n, m.as_str()));
+            if matches.len() >= remaining {
+                return Ok(matches);
+            }
+            first = n + 1;
+            if first >= lines.len() {
+                return Ok(matches);
+            }
+            // Only compare pointer addresses from slices of the same string.
+            offset = lines[first].as_ptr() as usize - base;
+            // Dense queries use the original loop; sparse queries skip
+            // nonmatching lines without changing the reported line numbers.
+            if matches.len() == 16 && first <= matches.len() * 8 {
+                break;
+            }
+        }
+        if offset >= text.len() {
+            return Ok(matches);
+        }
+    }
+    for (n, line) in lines.iter().enumerate().skip(first) {
+        if let Some(o) = stop(s) {
+            return Err(o);
+        }
+        if let Some(m) = regex.find(line.strip_suffix('\n').unwrap_or(line)) {
+            matches.push((n, m.as_str()));
+            if matches.len() >= remaining {
+                break;
+            }
+        }
+    }
+    Ok(matches)
+}
+
+// Strictly anchored nonempty matches span a complete LF-delimited line.
+// Count only the skipped prefixes, avoiding the full line index when no
+// context or zero-width fallback is needed. The dense cutoff is unchanged.
+fn anchored_prefix_matches<'a>(
+    text: &'a str,
+    regex: &Regex,
+    whole: &Regex,
+    remaining: usize,
+    check_stop: impl Fn() -> Option<&'static str>,
+) -> std::result::Result<Vec<(usize, &'a str)>, &'static str> {
+    debug_assert!(remaining > 0);
+    let bytes = text.as_bytes();
+    let mut matches = Vec::new();
+    let mut offset = 0;
+    let mut first = 0;
+    while offset < text.len() {
+        if let Some(o) = check_stop() {
+            return Err(o);
+        }
+        let found = whole.find_at(text, offset);
+        if let Some(o) = check_stop() {
+            return Err(o);
+        }
+        let Some(m) = found else {
+            return Ok(matches);
+        };
+        debug_assert!(!m.as_str().is_empty());
+        let n = first
+            + bytes[offset..m.start()]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+        matches.push((n, m.as_str()));
+        if matches.len() >= remaining {
+            return Ok(matches);
+        }
+        first = n + 1;
+        offset = m.end();
+        if offset < text.len() {
+            debug_assert_eq!(bytes[offset], b'\n');
+            offset += 1;
+        }
+        if matches.len() == 16 && first <= matches.len() * 8 {
+            break;
+        }
+    }
+    for (i, line) in text[offset..].split_inclusive('\n').enumerate() {
+        if let Some(o) = check_stop() {
+            return Err(o);
+        }
+        if let Some(m) = regex.find(line.strip_suffix('\n').unwrap_or(line)) {
+            matches.push((first + i, m.as_str()));
+            if matches.len() >= remaining {
+                break;
+            }
+        }
+    }
+    Ok(matches)
+}
+
+fn scan(
+    dir: &Dir,
+    base: &Path,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+) -> Result<(&'static str, Option<String>)> {
+    scan_io(&SearchIo::legacy(dir, base), root, s, q)
+}
+fn scan_io(
+    io: &SearchIo<'_>,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+) -> Result<(&'static str, Option<String>)> {
+    let meta = io.operand(root)?.metadata()?;
+    let root_file = meta.is_file();
+    let mut visited = 0;
+    let mut partial = None;
+    let mut ignore_count = 0;
+    let mut parents = root
+        .ancestors()
+        .skip(1)
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    parents.reverse();
+    let mut repository = false;
+    let mut parent_rules = IgnoreRules::new();
+    if !root_file && root != Path::new(".") {
+        for p in parents {
+            repository |= repo_marker(io, &p, &mut parent_rules);
+            extend_rules(
+                io,
+                &p,
+                repository,
+                &mut parent_rules,
+                &mut partial,
+                &mut ignore_count,
+            );
+        }
+    }
+    let mut todo = vec![(root.to_owned(), false, parent_rules, 0usize, repository)];
+    while let Some((p, hidden_parent, mut rules, depth, mut repository)) = todo.pop() {
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        visited += 1;
+        if visited > MAX_VISITED {
+            return Ok(("partial", Some("internal traversal limit reached".into())));
+        }
+        let operand = match io.operand(&p) {
+            Ok(value) => value,
+            Err(e) => {
+                partial = Some(format!("inaccessible file: {e}"));
+                continue;
+            }
+        };
+        let meta = match operand.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                partial = Some(format!("inaccessible file: {e}"));
+                continue;
+            }
+        };
+        if operand.is_reparse(&meta)? {
+            continue;
+        }
+        let rel = relative_to(root, &p);
+        let hidden = hidden_parent
+            || p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        if meta.is_dir() {
+            // The explicit root itself is not hidden, even if its name is.
+            let is_root = p == root;
+            if !is_root
+                && (q.prune_dir(&rel)
+                    || (!q.overrides_dir(&rel)
+                        && (ignored(&rules, &p, true) || (hidden && !q.hidden))))
+            {
+                continue;
+            }
+            if depth >= 64 {
+                partial = Some("internal directory depth limit reached".into());
+                continue;
+            }
+            repository |= repo_marker(io, &p, &mut rules);
+            extend_rules(
+                io,
+                &p,
+                repository,
+                &mut rules,
+                &mut partial,
+                &mut ignore_count,
+            );
+            let entries = match operand.read_dir() {
+                Ok(v) => v,
+                Err(e) => {
+                    partial = Some(format!("inaccessible directory: {e}"));
+                    continue;
+                }
+            };
+            for entry in entries {
+                if todo.len() + visited >= MAX_VISITED {
+                    return Ok(("partial", Some("internal traversal limit reached".into())));
+                }
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                match entry {
+                    Ok(e) => todo.push((
+                        p.join(e.file_name()),
+                        !is_root && hidden,
+                        rules.clone(),
+                        depth + 1,
+                        repository,
+                    )),
+                    Err(e) => partial = Some(format!("inaccessible entry: {e}")),
+                }
+            }
+            operand.verify()?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        if !root_file && !q.select(&rel, ignored(&rules, &p, false), hidden && !q.hidden) {
+            continue;
+        }
+        if root_file && !q.explicit_file(&rel) {
+            continue;
+        }
+        let display = io.base.join(
+            p.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect::<PathBuf>(),
+        );
+        let file = display.to_string_lossy();
+        if q.filename.is_some() {
+            operand.verify()?;
+            if !push(s, format!("📁 {file}"), true) {
+                return Ok(("partial", Some("internal result size limit reached".into())));
+            }
+            if capped(s) {
+                return Ok(max_outcome(s));
+            }
+            if q.exact && q.early {
+                return Ok(("completed", None));
+            }
+            continue;
+        }
+        let bytes = match operand.bounded_file(MAX_FILE) {
+            Ok(b) => b,
+            Err(e) => {
+                partial = Some(format!("file could not be searched: {e}"));
+                continue;
+            }
+        };
+        let decoded = match searchable_text(&bytes) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(e) => {
+                partial = Some(format!("file could not be searched: {e}"));
+                continue;
+            }
+        };
+        let text = decoded.as_ref();
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        let no_literal_match = q.literal_file_has_no_match(text);
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        if no_literal_match {
+            continue;
+        }
+        let regex = q.regex.as_ref().unwrap();
+        let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
+        if let Some(whole) = q
+            .anchored_whole
+            .as_ref()
+            .filter(|_| q.context == 0 && remaining > 0)
+        {
+            let matches = match anchored_prefix_matches(text, regex, whole, remaining, || stop(s)) {
+                Ok(matches) => matches,
+                Err(o) => return Ok((o, None)),
+            };
+            operand.verify()?;
+            for (n, found) in matches {
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                if !push(s, format!("📄 {file}:{} - {}", n + 1, shown(found)), true) {
+                    return Ok(("partial", Some("internal result size limit reached".into())));
+                }
+            }
+            if capped(s) {
+                return Ok(max_outcome(s));
+            }
+            continue;
+        }
+        // ripgrep's default line terminator is LF, not CRLF. Keep
+        // borrowed raw lines for zero-width snippet fallback and strip
+        // only their LF in per-line matching. The literal fast path
+        // still sees exactly the same line start addresses.
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        let matches =
+            match collect_line_matches(text, &lines, regex, q.whole_line_regex(), remaining, s) {
+                Ok(matches) => matches,
+                Err(o) => return Ok((o, None)),
+            };
+        operand.verify()?;
+        let mut last = None;
+        for (i, (n, _)) in matches.iter().enumerate() {
+            let start = n
+                .saturating_sub(q.context)
+                .max(last.map_or(0, |x: usize| x + 1));
+            let end = (n + q.context + 1).min(lines.len());
+            for row in start..end {
+                if let Some(o) = stop(s) {
+                    return Ok((o, None));
+                }
+                let m = matches.binary_search_by_key(&row, |x| x.0).ok();
+                let is_match = m.is_some();
+                let text = if let Some(j) = m {
+                    let found = matches[j].1;
+                    if found.is_empty() { lines[row] } else { found }
+                } else if matches.len() == remaining && row > matches.last().unwrap().0 {
+                    regex
+                        .find(lines[row].strip_suffix('\n').unwrap_or(lines[row]))
+                        .map_or_else(
+                            || lines[row].trim_matches(js_whitespace),
+                            |m| {
+                                if m.as_str().is_empty() {
+                                    lines[row]
+                                } else {
+                                    m.as_str()
+                                }
+                            },
+                        )
+                } else {
+                    lines[row].trim_matches(js_whitespace)
+                };
+                let rendered = if is_match {
+                    format!("📄 {file}:{} - {}", row + 1, shown(text))
+                } else {
+                    format!("   {file}:{} · {}", row + 1, shown(text))
+                };
+                if !push(s, rendered, is_match) {
+                    return Ok(("partial", Some("internal result size limit reached".into())));
+                }
+            }
+            if end > 0 {
+                last = Some(last.map_or(end - 1, |x: usize| x.max(end - 1)))
+            }
+            if i + 1 == matches.len() {
+                break;
+            }
+        }
+        if capped(s) {
+            return Ok(max_outcome(s));
+        }
+    }
+    let (office_outcome, office_error) = scan_office(io, root, s, q)?;
+    if !matches!(office_outcome, "completed" | "partial") {
+        return Ok((office_outcome, office_error));
+    }
+    if let Some(e) = office_error {
+        partial = Some(if let Some(previous) = partial {
+            format!("{previous}; {e}")
+        } else {
+            e
+        })
+    }
+    Ok(if let Some(e) = partial {
+        ("partial", Some(e))
+    } else {
+        ("completed", None)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_bom_search_decoding_is_bounded_and_does_not_guess_binary() {
+        fn with_utf16(text: &str, le: bool) -> Vec<u8> {
+            let mut bytes = if le {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for u in text.encode_utf16() {
+                bytes.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            bytes
+        }
+        for le in [true, false] {
+            let b = with_utf16("你好😀\r\nneedle", le);
+            assert_eq!(searchable_text(&b).unwrap().unwrap(), "你好😀\r\nneedle");
+            let b = with_utf16("a\0needle", le);
+            assert!(searchable_text(&b).unwrap().is_none());
+        }
+        assert!(searchable_text(b"\0needle").unwrap().is_none());
+        assert!(searchable_text(&[0xff, 0x00, b'x']).unwrap().is_none());
+        assert_eq!(
+            searchable_text(&[0xff, 0xfe, 0x00, 0xd8, b'a', 0, 1])
+                .unwrap()
+                .unwrap(),
+            "�a�"
+        );
+        // A 1MiB source made of three-byte UTF8 BMP characters would decode
+        // beyond the existing bound. Fail explicitly instead of expanding it.
+        let mut large = vec![0xff, 0xfe];
+        large.extend([0x2d, 0x4e].repeat(MAX_FILE / 2 - 1));
+        assert_eq!(large.len(), MAX_FILE);
+        assert!(searchable_text(&large).is_err());
+    }
+
+    #[test]
+    fn utf8_search_bom_and_context_whitespace() {
+        let bytes = b"\xef\xbb\xbfneedle";
+        let text = searchable_text(bytes).unwrap().unwrap();
+        assert!(matches!(text, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(text, "needle");
+        for text in ["\u{feff}", "\u{feff}needle", "needle\u{feff}"] {
+            let prefixed = format!("\u{feff}{text}");
+            assert_eq!(searchable_text(prefixed.as_bytes()).unwrap().unwrap(), text);
+        }
+        assert_eq!(searchable_text(b"\xef\xbb\xbf").unwrap().unwrap(), "");
+        assert!(searchable_text(b"\xef\xbb\xbf\0needle").unwrap().is_none());
+        assert!(
+            searchable_text(b"\xef\xbb\xbf\xffneedle")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            " \u{feff}alpha\u{feff} ".trim_matches(js_whitespace),
+            "alpha"
+        );
+        assert_eq!(
+            "\u{0085}beta\u{0085}".trim_matches(js_whitespace),
+            "\u{0085}beta\u{0085}"
+        );
+    }
+    #[test]
+    fn shown_uses_utf16_display_limit_without_split_surrogate() {
+        let emoji = "😀";
+        assert_eq!(shown(&emoji.repeat(60)), format!("{}...", emoji.repeat(50)));
+        assert_eq!(shown(&emoji.repeat(50)), emoji.repeat(50));
+        let edge = format!("{}{}", "a".repeat(99), emoji);
+        assert_eq!(shown(&edge), format!("{}...", "a".repeat(99)));
+        assert_eq!(shown(&"中".repeat(101)), format!("{}...", "中".repeat(100)));
+    }
+
+    fn session(elapsed: Duration) -> Session {
+        let now = Instant::now();
+        Session {
+            pattern: "test".into(),
+            kind: "content".into(),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            cancel: AtomicBool::new(false),
+            started: now - elapsed,
+            last_read: Mutex::new(now),
+            time_ms: 10,
+            max: 10,
+            requested_max: 10,
+        }
+    }
+    #[test]
+    fn stop_and_deadline_are_separate() {
+        let s = session(Duration::from_secs(1));
+        assert_eq!(stop(&s), Some("timed_out"));
+        s.cancel.store(true, Ordering::Release);
+        assert_eq!(stop(&s), Some("stopped"));
+    }
+    #[test]
+    fn response_pages_fit_relay_even_with_control_characters() {
+        let s = session(Duration::ZERO);
+        for _ in 0..1000 {
+            assert!(push(&s, "\u{0001}".repeat(1000), true));
+        }
+        let v = s.state.lock().unwrap();
+        let a = answer("test", &s, &v, Some((0, 1000)), "");
+        assert!(a["structuredContent"]["returnedCount"].as_u64().unwrap() < 1000);
+        assert_eq!(a["structuredContent"]["hasMoreResults"], true);
+        assert!(serde_json::to_vec(&a).unwrap().len() < 1024 * 1024);
+        let b = answer("test", &s, &v, Some((-1000, 1)), "");
+        assert_eq!(b["structuredContent"]["hasMoreResults"], false);
+        assert!(
+            b["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Tail narrowed")
+        );
+        assert!(serde_json::to_vec(&b).unwrap().len() < 1024 * 1024);
+    }
+    struct SyntheticRoot(PathBuf);
+    impl Drop for SyntheticRoot {
+        fn drop(&mut self) {
+            // Only the unique synthetic test directory created below.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn page(searches: &Searches, dir: &Dir, root: &Path, id: &str) -> Value {
+        searches.invoke(
+            "get_more_search_results",
+            &json!({"sessionId":id,"offset":0,"length":100}),
+            dir,
+            root,
+            None,
+        )
+    }
+    fn completed_search(searches: &Searches, dir: &Dir, root: &Path) -> String {
+        let start = searches.invoke(
+            "start_search",
+            &json!({"path":".","pattern":"needle.txt","searchType":"files",
+                    "literalSearch":true,"earlyTermination":false}),
+            dir,
+            root,
+            Some(PathBuf::from(".")),
+        );
+        assert_ne!(start["isError"], true, "{start}");
+        let id = start["structuredContent"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = page(searches, dir, root, &id);
+            assert_ne!(result["isError"], true, "{result}");
+            if result["structuredContent"]["isComplete"] == true {
+                assert_eq!(result["structuredContent"]["outcome"], "completed");
+                assert_eq!(result["structuredContent"]["totalResults"], 1);
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let stop_args = json!({"sessionId":id});
+        let stopped = searches.invoke("stop_search", &stop_args, dir, root, None);
+        assert_ne!(stopped["isError"], true, "{stopped}");
+        assert!(
+            stopped["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("terminated successfully")
+        );
+        id
+    }
+    #[test]
+    fn pagination_null_is_invalid_without_refreshing_retention() {
+        let name = format!("aic-search-{}", uuid::Uuid::new_v4());
+        let root = SyntheticRoot(std::env::temp_dir().join(name));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("needle.txt"), "synthetic fixture").unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let searches = Searches::new();
+        let id = completed_search(&searches, &dir, &root.0);
+        let session = searches.sessions.lock().unwrap()[&id].clone();
+        let last_read = Instant::now() - Duration::from_secs(1);
+        *session.last_read.lock().unwrap() = last_read;
+        for (args, message) in [
+            (
+                json!({"sessionId":id,"offset":null}),
+                "offset must be integer",
+            ),
+            (
+                json!({"sessionId":id,"length":null}),
+                "length must be an integer",
+            ),
+            (
+                json!({"sessionId":id,"offset":null,"length":null}),
+                "offset must be integer",
+            ),
+        ] {
+            let result = searches.invoke("get_more_search_results", &args, &dir, &root.0, None);
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["content"][0]["text"], message);
+            assert!(result.get("structuredContent").is_none());
+            assert_eq!(*session.last_read.lock().unwrap(), last_read);
+        }
+        let default = searches.invoke(
+            "get_more_search_results",
+            &json!({"sessionId":id}),
+            &dir,
+            &root.0,
+            None,
+        );
+        assert_eq!(default["structuredContent"]["returnedCount"], 1);
+        assert!(*session.last_read.lock().unwrap() > last_read);
+    }
+    #[test]
+    fn sustained_searches_evict_only_least_recently_read_completed_results() {
+        let name = format!("aic-search-{}", uuid::Uuid::new_v4());
+        let root = SyntheticRoot(std::env::temp_dir().join(name));
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("needle.txt"), "synthetic fixture").unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let searches = Searches::new();
+        let ids = (0..MAX_SESSIONS)
+            .map(|_| completed_search(&searches, &dir, &root.0))
+            .collect::<Vec<_>>();
+        assert_eq!(searches.sessions.lock().unwrap().len(), MAX_SESSIONS);
+
+        // Refresh the original oldest result: at capacity, admission must
+        // retain this result and instead expire the next least-recently read.
+        // Seed distinct recency times in this test so it is deterministic even
+        // when the local monotonic clock has coarse resolution.
+        {
+            let sessions = searches.sessions.lock().unwrap();
+            let now = Instant::now();
+            for (i, id) in ids.iter().enumerate() {
+                *sessions[id].last_read.lock().unwrap() =
+                    now - Duration::from_millis((MAX_SESSIONS - i) as u64);
+            }
+        }
+        assert_ne!(page(&searches, &dir, &root.0, &ids[0])["isError"], true);
+        let newest = completed_search(&searches, &dir, &root.0);
+        assert_ne!(page(&searches, &dir, &root.0, &ids[0])["isError"], true);
+        let old = page(&searches, &dir, &root.0, &ids[1]);
+        assert_eq!(old["isError"], true);
+        assert!(
+            old["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("expired or evicted")
+        );
+        assert_ne!(page(&searches, &dir, &root.0, &newest)["isError"], true);
+
+        // This was formerly rejected on the 33rd admission. Exercise 128
+        // real asynchronous, completed and explicitly stopped searches on
+        // one long-lived instance with the same authorized root.
+        let mut last = newest;
+        for _ in MAX_SESSIONS + 1..128 {
+            last = completed_search(&searches, &dir, &root.0);
+            assert_eq!(searches.sessions.lock().unwrap().len(), MAX_SESSIONS);
+        }
+        assert_ne!(page(&searches, &dir, &root.0, &last)["isError"], true);
+        searches.disconnect().unwrap();
+        assert!(searches.sessions.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn capacity_never_evicts_an_unconfirmed_running_or_cancelling_worker() {
+        let searches = Searches::new();
+        let ids = (0..MAX_SESSIONS)
+            .map(|i| format!("active-{i}"))
+            .collect::<Vec<_>>();
+        for id in &ids {
+            searches
+                .admit(id.clone(), Arc::new(session(Duration::ZERO)))
+                .unwrap();
+        }
+        // Cancellation is not completion: the search can still hold resources.
+        let cancelled = searches.sessions.lock().unwrap()[&ids[0]].clone();
+        cancelled.cancel.store(true, Ordering::Release);
+        assert!(
+            searches
+                .admit("overflow".into(), Arc::new(session(Duration::ZERO)))
+                .is_err()
+        );
+        {
+            let active = searches.sessions.lock().unwrap();
+            assert_eq!(active.len(), MAX_SESSIONS);
+            assert!(ids.iter().all(|id| active.contains_key(id)));
+        }
+        // Only after a worker publishes its confirmed final state is its slot
+        // available; all other active workers remain in the table.
+        {
+            let mut state = cancelled.state.lock().unwrap();
+            state.outcome = Some("stopped");
+            state.ended = Some(Instant::now());
+        }
+        searches
+            .admit("replacement".into(), Arc::new(session(Duration::ZERO)))
+            .unwrap();
+        let active = searches.sessions.lock().unwrap();
+        assert_eq!(active.len(), MAX_SESSIONS);
+        assert!(!active.contains_key(&ids[0]));
+        assert!(active.contains_key("replacement"));
+        assert!(ids[1..].iter().all(|id| active.contains_key(id)));
+    }
+    #[test]
+    fn literal_prefilter_never_skips_a_line_match() {
+        let fixtures = [
+            "alpha\r\nNEEDLE\r\nbeta",
+            "你好\nＫelvin\nKelvin",
+            "a\r\nb\n",
+            "a\nb",
+            "",
+            "no match",
+            "[x].*?",
+        ];
+        for pattern in [
+            "needle", "Kelvin", "你好", "a\nb", "a\r\nb", "[x].*?", "nomatch",
+        ] {
+            for insensitive in [false, true] {
+                let q = Query::parse(
+                    &json!({"literalSearch":true,"ignoreCase":insensitive}),
+                    pattern,
+                    "content",
+                )
+                .unwrap();
+                for text in fixtures {
+                    if q.literal_file_has_no_match(text) {
+                        assert!(
+                            !text
+                                .lines()
+                                .any(|line| q.regex.as_ref().unwrap().is_match(line)),
+                            "false negative for {pattern:?} in {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let q = Query::parse(&json!({"literalSearch":true}), "a\nb", "content").unwrap();
+        assert!(!q.literal_file_has_no_match("a\nb"));
+        assert!(
+            !"a\nb"
+                .lines()
+                .any(|line| q.regex.as_ref().unwrap().is_match(line))
+        );
+        // The anchored multiline prefilter must retain a line match.
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        assert!(!q.literal_file_has_no_match("x\nneedle\ny"));
+    }
+    #[test]
+    fn lf_terminated_search_lines_preserve_cr_and_raw_empty_match() {
+        let text = "needle\r\nneedle\n\r\n\nneedle\r";
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        assert_eq!(lines, ["needle\r\n", "needle\n", "\r\n", "\n", "needle\r"]);
+        assert!("".split_inclusive('\n').next().is_none());
+        assert_eq!("\n".split_inclusive('\n').collect::<Vec<_>>(), ["\n"]);
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        for (pattern, expected) in [
+            ("^needle$", vec![(1, "needle")]),
+            (r"^needle\r$", vec![(0, "needle\r"), (4, "needle\r")]),
+            ("^$", vec![(3, "")]),
+            ("$", vec![(0, ""), (1, ""), (2, ""), (3, ""), (4, "")]),
+        ] {
+            let re = Regex::new(pattern).unwrap();
+            let matches = collect_line_matches(text, &lines, &re, None, 100, &s).unwrap();
+            assert_eq!(matches, expected);
+        }
+        let re = Regex::new("needle").unwrap();
+        assert_eq!(
+            collect_line_matches(text, &lines, &re, Some(&re), 100, &s).unwrap(),
+            collect_line_matches(text, &lines, &re, None, 100, &s).unwrap()
+        );
+    }
+    #[test]
+    fn sparse_literal_matches_equal_line_scans() {
+        let mut fixtures = vec![
+            String::from(""),
+            String::from("\r\nneedle\r\n\r\nNEEDLE needle\nlast needle"),
+            String::from("你好\nKelvin Kelvin\r\nx\rneedle\r\n\n"),
+            String::from("a\r\nb\n[?] [x] needle\n"),
+        ];
+        fixtures.push(
+            (0..1200)
+                .map(|i| {
+                    if i % 233 == 0 {
+                        "needle needle\r\n"
+                    } else {
+                        "\r\n"
+                    }
+                })
+                .collect(),
+        );
+        fixtures.push("needle needle\n".repeat(256));
+        let s = session(Duration::ZERO);
+        for pattern in ["needle", "Kelvin", "你好", "[?]", "a", "nomatch"] {
+            for insensitive in [false, true] {
+                for limit in [1, 3, 16, 17, 1000] {
+                    // Reset timeout for each benchmark of the pure helper.
+                    let mut s = session(Duration::ZERO);
+                    s.time_ms = 5000;
+                    let q = Query::parse(
+                        &json!({"literalSearch":true,"ignoreCase":insensitive}),
+                        pattern,
+                        "content",
+                    )
+                    .unwrap();
+                    assert!(q.single_line_literal);
+                    let regex = q.regex.as_ref().unwrap();
+                    for text in &fixtures {
+                        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+                        assert_eq!(
+                            collect_line_matches(text, &lines, regex, Some(regex), limit, &s)
+                                .unwrap(),
+                            collect_line_matches(text, &lines, regex, None, limit, &s).unwrap(),
+                            "pattern={pattern:?}, insensitive={insensitive}, limit={limit}"
+                        );
+                    }
+                }
+            }
+        }
+        let q = Query::parse(&json!({}), "needle", "content").unwrap();
+        assert!(q.single_line_literal);
+        assert!(q.literal_file_has_no_match("other text"));
+        for pattern in [
+            "",
+            "^needle$",
+            "x|y",
+            "a\\nb",
+            "a\nb",
+            "a\rb",
+            "\\bneedle\\b",
+        ] {
+            let q = Query::parse(&json!({}), pattern, "content").unwrap();
+            assert!(!q.single_line_literal, "unsafe fast path: {pattern:?}");
+        }
+        s.cancel.store(true, Ordering::Release);
+        let text = "needle";
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        assert_eq!(
+            collect_line_matches(
+                text,
+                &lines,
+                q.regex.as_ref().unwrap(),
+                q.regex.as_ref(),
+                5,
+                &s
+            ),
+            Err("stopped")
+        );
+    }
+    #[test]
+    fn anchored_literal_whole_search_matches_every_line_span() {
+        let fragments = [
+            "",
+            "\r",
+            "needle",
+            "needle\r",
+            "NEEDLE",
+            "x\rneedle",
+            "needle\rneedle",
+            "Kelvin",
+            "Kelvin\r",
+            "KELVIN",
+            "你好",
+            "你好\r",
+            "σ",
+            "ς",
+            "Σ\r",
+            "a",
+            "a\r",
+            "prefix needle",
+            "needle suffix",
+            "\u{feff}needle",
+        ];
+        let mut texts = vec![String::new()];
+        for a in fragments {
+            for b in fragments {
+                for suffix in ["", "\n"] {
+                    texts.push(format!("{a}\n{b}{suffix}"));
+                }
+            }
+        }
+        texts.extend([
+            "needle\r\n".repeat(300),
+            format!("{}{}", "\n".repeat(112), "needle\r\n".repeat(300)),
+            format!("{}{}", "\n".repeat(113), "needle\r\n".repeat(300)),
+            "needle\n".to_string(),
+            "needle".to_string(),
+            (0..1500)
+                .map(|i| {
+                    if i % 317 == 0 {
+                        "needle\r\n"
+                    } else {
+                        "nothing\r\n"
+                    }
+                })
+                .collect(),
+            "needle\r\nneedle\nneedle\r".to_string(),
+            "Kelvin\nKelvin\r\nKELVIN".to_string(),
+        ]);
+        let spans = |text: &str, matches: Vec<(usize, &str)>| -> Vec<(usize, usize, usize)> {
+            let base = text.as_ptr() as usize;
+            matches
+                .into_iter()
+                .map(|(n, m)| (n, m.as_ptr() as usize - base, m.len()))
+                .collect()
+        };
+        for token in ["needle", "Kelvin", "你好", "σ", "a", "nonmatch"] {
+            for ending in ["", r"\r?"] {
+                let pattern = format!("^{token}{ending}$");
+                for insensitive in [true, false] {
+                    let q = Query::parse(&json!({"ignoreCase":insensitive}), &pattern, "content")
+                        .unwrap();
+                    let original = q.regex.as_ref().unwrap();
+                    let whole = q.anchored_whole.as_ref().unwrap();
+                    assert!(!q.single_line_literal);
+                    assert!(!original.is_match(""));
+                    for text in &texts {
+                        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+                        let mut s = session(Duration::ZERO);
+                        s.time_ms = 5000;
+                        let all =
+                            collect_line_matches(text, &lines, original, None, usize::MAX, &s)
+                                .unwrap();
+                        let a = spans(text, all);
+                        let m = whole
+                            .find_iter(text)
+                            .map(|v| (v.start(), v.len()))
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            a.iter()
+                                .map(|(_, start, len)| (*start, *len))
+                                .collect::<Vec<_>>(),
+                            m,
+                            "pattern={pattern:?} text={text:?} insensitive={insensitive}"
+                        );
+                        assert!(a.iter().all(|(_, _, len)| *len > 0));
+                        assert_eq!(q.literal_file_has_no_match(text), a.is_empty());
+                        for limit in [1, 3, 16, 17, 129, 1000] {
+                            let expected = spans(
+                                text,
+                                collect_line_matches(text, &lines, original, None, limit, &s)
+                                    .unwrap(),
+                            );
+                            let actual = spans(
+                                text,
+                                collect_line_matches(
+                                    text,
+                                    &lines,
+                                    original,
+                                    Some(whole),
+                                    limit,
+                                    &s,
+                                )
+                                .unwrap(),
+                            );
+                            assert_eq!(actual, expected);
+                            let actual = spans(
+                                text,
+                                anchored_prefix_matches(text, original, whole, limit, || stop(&s))
+                                    .unwrap(),
+                            );
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
+        for excluded in [
+            "^$",
+            "^a.*$",
+            r"^a\d$",
+            r"\Aneedle\z",
+            "a|b",
+            "^a|b$",
+            "(?m)^a$",
+            "^a\nb$",
+            "^a\rb$",
+            r"^\r?$",
+        ] {
+            assert!(
+                anchored_literal_whole_regex(excluded, false).is_none(),
+                "{excluded:?}"
+            );
+        }
+        let q = Query::parse(&json!({"literalSearch":true}), "^needle$", "content").unwrap();
+        assert!(q.anchored_whole.is_none());
+        assert!(Query::parse(&json!({}), "^[$", "content").is_err());
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        s.cancel.store(true, Ordering::Release);
+        let text = "needle\nneedle";
+        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+        assert_eq!(
+            collect_line_matches(
+                text,
+                &lines,
+                q.regex.as_ref().unwrap(),
+                q.whole_line_regex(),
+                10,
+                &s
+            ),
+            Err("stopped")
+        );
+    }
+    #[test]
+    fn anchored_prefix_cancels_between_sparse_matches() {
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        let text = format!("needle\n{}needle\n", "你好\r\n".repeat(25000));
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        let checks = std::cell::Cell::new(0);
+        let result = anchored_prefix_matches(
+            &text,
+            q.regex.as_ref().unwrap(),
+            q.anchored_whole.as_ref().unwrap(),
+            100,
+            || {
+                let count = checks.get() + 1;
+                checks.set(count);
+                // First match has been collected, second whole-file find
+                // has returned, but no rows may be committed after cancel.
+                if count == 4 {
+                    s.cancel.store(true, Ordering::Release);
+                }
+                stop(&s)
+            },
+        );
+        assert_eq!(result, Err("stopped"));
+        assert_eq!(checks.get(), 4);
+        s.cancel.store(false, Ordering::Release);
+        s.time_ms = 0;
+        assert_eq!(
+            anchored_prefix_matches(
+                &text,
+                q.regex.as_ref().unwrap(),
+                q.anchored_whole.as_ref().unwrap(),
+                100,
+                || stop(&s),
+            ),
+            Err("timed_out")
+        );
+    }
+
+    #[test]
+    fn anchored_prefix_scan_preserves_result_caps() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-anchored-caps-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("dense.txt"), "needle\n".repeat(MAX_MATCHES + 1)).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let args = json!({"contextLines":0,"ignoreCase":false,"filePattern":"*.txt"});
+        let mut old = Query::parse(&args, "^needle$", "content").unwrap();
+        old.anchored_whole = None;
+        let q = Query::parse(&args, "^needle$", "content").unwrap();
+        for (max, requested, pre_matches, pre_bytes, expected) in [
+            (17, 17, 0, 0, ("max_results", None)),
+            (17, 17, 7, 0, ("max_results", None)),
+            (
+                MAX_MATCHES,
+                0,
+                0,
+                0,
+                ("partial", Some("internal match limit reached".into())),
+            ),
+            (
+                17,
+                17,
+                0,
+                MAX_RESULT_BYTES - 1,
+                ("partial", Some("internal result size limit reached".into())),
+            ),
+        ] {
+            let run = |query: &Query| {
+                let mut s = session(Duration::ZERO);
+                s.time_ms = 5000;
+                s.max = max;
+                s.requested_max = requested;
+                {
+                    let mut v = s.state.lock().unwrap();
+                    v.rows = vec!["previous fixture match".to_string(); pre_matches];
+                    v.matches = pre_matches;
+                    v.bytes = pre_bytes + v.rows.iter().map(String::len).sum::<usize>();
+                }
+                let outcome = scan(&dir, &root.0, Path::new("."), &s, query).unwrap();
+                let v = s.state.into_inner().unwrap();
+                (outcome, v.rows, v.bytes, v.matches)
+            };
+            let a = run(&old);
+            let b = run(&q);
+            assert_eq!(a.0, expected);
+            assert_eq!(a.3, if pre_bytes == 0 { max } else { 0 });
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn anchored_literal_scan_preserves_full_context_termination_and_decoding() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-anchored-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        let body = "first\nneedle\r\n\nNEEDLE\nnear needle\nneedle\r\nend\nneedle";
+        let mut bom = vec![0xef, 0xbb, 0xbf];
+        bom.extend_from_slice(body.as_bytes());
+        std::fs::write(root.0.join("utf8-bom.txt"), bom).unwrap();
+        for (name, le) in [("utf16le.txt", true), ("utf16be.txt", false)] {
+            let mut bytes = if le {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for unit in body.encode_utf16() {
+                bytes.extend(if le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            std::fs::write(root.0.join(name), bytes).unwrap();
+        }
+        std::fs::write(root.0.join("plain.txt"), body).unwrap();
+        std::fs::write(root.0.join("binary.txt"), b"\0needle").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("plain.txt", root.0.join("link.txt")).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        for context in [0, 1, 2, 5] {
+            for max in [1, 3, 17, 100] {
+                for pattern in ["^needle$", r"^needle\r?$"] {
+                    let args =
+                        json!({"ignoreCase":true,"contextLines":context,"filePattern":"*.txt"});
+                    let mut old = Query::parse(&args, pattern, "content").unwrap();
+                    old.anchored_whole = None;
+                    let candidate = Query::parse(&args, pattern, "content").unwrap();
+                    let mut a = session(Duration::ZERO);
+                    a.time_ms = 5000;
+                    a.max = max;
+                    a.requested_max = max as u64;
+                    let mut b = session(Duration::ZERO);
+                    b.time_ms = 5000;
+                    b.max = max;
+                    b.requested_max = max as u64;
+                    let ra = scan(&dir, &root.0, Path::new("."), &a, &old).unwrap();
+                    let rb = scan(&dir, &root.0, Path::new("."), &b, &candidate).unwrap();
+                    assert_eq!(ra, rb);
+                    let a = a.state.lock().unwrap();
+                    let b = b.state.lock().unwrap();
+                    assert_eq!(a.rows, b.rows);
+                    assert_eq!((a.bytes, a.matches), (b.bytes, b.matches));
+                }
+            }
+        }
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        s.cancel.store(true, Ordering::Release);
+        let q = Query::parse(&json!({}), "^needle$", "content").unwrap();
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &s, &q).unwrap().0,
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn literal_search_cancellation_is_not_reported_as_completion() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-cancel-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("fixture.txt"), "no matching text").unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let session = session(Duration::ZERO);
+        session.cancel.store(true, Ordering::Release);
+        let q = Query::parse(&json!({"literalSearch":true}), "needle", "content").unwrap();
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &session, &q).unwrap().0,
+            "stopped"
+        );
+    }
+    #[test]
+    fn bounded_read_keeps_exact_limit_and_no_follow() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-read-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        std::fs::write(root.0.join("empty"), []).unwrap();
+        std::fs::write(root.0.join("exact"), b"12345678").unwrap();
+        std::fs::write(root.0.join("oversized"), b"123456789").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("exact", root.0.join("link")).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        assert!(
+            bounded_file(&dir, Path::new("empty"), 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            bounded_file(&dir, Path::new("exact"), 8).unwrap(),
+            b"12345678"
+        );
+        assert!(bounded_file(&dir, Path::new("oversized"), 8).is_err());
+        #[cfg(unix)]
+        assert!(bounded_file(&dir, Path::new("link"), 8).is_err());
+    }
+    #[test]
+    fn ordinary_negative_directory_filter_only_prunes_matching_directories() {
+        for kind in ["content", "files"] {
+            for (pattern, root, nested, upper) in [
+                ("!vendor/", true, true, false),
+                ("!/vendor/", true, false, false),
+                ("!src/vendor/", false, true, false),
+                ("!vendor", true, true, false),
+                ("vendor/", false, false, false),
+            ] {
+                let q = Query::parse(
+                    &json!({"filePattern":pattern,"ignoreCase":false}),
+                    if kind == "files" { "*" } else { "needle" },
+                    kind,
+                )
+                .unwrap();
+                assert_eq!(q.prune_dir(Path::new("vendor")), root, "{kind} {pattern}");
+                assert_eq!(
+                    q.prune_dir(Path::new("src/vendor")),
+                    nested,
+                    "{kind} {pattern}"
+                );
+                assert_eq!(q.prune_dir(Path::new("Vendor")), upper, "{kind} {pattern}");
+                assert!(!q.prune_dir(Path::new("vendored")));
+                if pattern.starts_with('!') {
+                    assert_eq!(
+                        q.select(Path::new("keep/vendor"), false, false),
+                        pattern != "!vendor",
+                        "{kind} {pattern}"
+                    );
+                }
+            }
+            let q = Query::parse(
+                &json!({"filePattern":"*.txt|!vendor/","ignoreCase":true}),
+                if kind == "files" { "*" } else { "needle" },
+                kind,
+            )
+            .unwrap();
+            assert!(q.prune_dir(Path::new("vendor")));
+            assert_eq!(q.prune_dir(Path::new("Vendor")), kind == "files");
+            assert!(q.select(Path::new("keep/visible.txt"), false, false));
+            assert!(!q.select(Path::new("keep/vendor"), false, false));
+        }
+        for unproven in ["vendor//", "./vendor/", "../vendor/", "a\\\\/"] {
+            if let Ok(rule) = Rule::ordinary_filter(unproven, false, true) {
+                assert!(rule.directory_exclusion.is_none(), "{unproven}");
+            }
+        }
+        let q = Query::parse(
+            &json!({"filePattern":"!vendor/|vendor","ignoreCase":false}),
+            "needle",
+            "content",
+        )
+        .unwrap();
+        assert!(!q.prune_dir(Path::new("vendor")));
+        let q = Query::parse(
+            &json!({"filePattern":"vendor|!vendor/","ignoreCase":false}),
+            "needle",
+            "content",
+        )
+        .unwrap();
+        assert!(q.prune_dir(Path::new("vendor")));
+    }
+
+    #[test]
+    fn ordinary_wildcard_directory_exclusions_keep_file_matcher_and_scope() {
+        let names = [
+            "build",
+            "build-cache",
+            "src/build-debug",
+            "BuildRelease",
+            "rebuild",
+            "node_modules",
+            "src/node_modules",
+            "src/deeper/node_modules",
+            "other/Node_Modules",
+        ];
+        for kind in ["content", "files"] {
+            for insensitive in [false, true] {
+                let case_fold = kind == "files" && insensitive;
+                for (pattern, expected) in [
+                    (
+                        "!build*/",
+                        [
+                            true, true, true, case_fold, false, false, false, false, false,
+                        ],
+                    ),
+                    (
+                        "!/build*/",
+                        [
+                            true, true, false, case_fold, false, false, false, false, false,
+                        ],
+                    ),
+                    (
+                        "!**/node_modules/",
+                        [
+                            false, false, false, false, false, true, true, true, case_fold,
+                        ],
+                    ),
+                    (
+                        "!src/**/node_modules/",
+                        [false, false, false, false, false, false, true, true, false],
+                    ),
+                ] {
+                    let q = Query::parse(
+                        &json!({"filePattern":pattern,"ignoreCase":insensitive}),
+                        if kind == "files" { "*" } else { "needle" },
+                        kind,
+                    )
+                    .unwrap();
+                    for (path, prune) in names.iter().zip(expected) {
+                        assert_eq!(
+                            q.prune_dir(Path::new(path)),
+                            prune,
+                            "{kind} {insensitive} {pattern} {path}"
+                        );
+                    }
+                    assert!(q.select(Path::new("keep/build-cache"), false, false));
+                    assert!(q.select(Path::new("keep/node_modules"), false, false));
+                }
+            }
+        }
+        for literal in [
+            "build*/",
+            "build?/",
+            "src/**/build?/",
+            "build/*-cache/",
+            "build/ca*che/",
+            "**/node_modules/",
+            "src/**/node_modules/",
+        ] {
+            assert!(
+                Rule::ordinary_filter(literal, false, true)
+                    .unwrap()
+                    .directory_exclusion
+                    .is_some()
+            );
+            assert!(
+                Rule::ordinary_filter(literal, false, false)
+                    .unwrap()
+                    .directory_exclusion
+                    .is_none()
+            );
+        }
+        // Deliberately outside this finite, independently verified syntax
+        // scope: old validation/matcher still applies, not a new glob parser.
+        for unproven in [
+            "*/",
+            "**/",
+            "build/**/",
+            "b**ld/",
+            "b*u*ld/",
+            "?/",
+            "build??/",
+            "build?*/",
+            "src?/build/",
+            "build[12]/",
+            "build{1,2}/",
+            "build//",
+            "a\\\\/",
+        ] {
+            if let Ok(rule) = Rule::ordinary_filter(unproven, false, true) {
+                assert!(rule.directory_exclusion.is_none(), "{unproven}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_brace_directory_exclusion_only_prunes_matching_directories() {
+        for kind in ["content", "files"] {
+            for insensitive in [false, true] {
+                for (pattern, root, nested) in [
+                    ("!{build,dist}/", true, true),
+                    ("!src/{build,dist}/", false, true),
+                    ("!{tmp,cache}/", false, false),
+                ] {
+                    let q = Query::parse(
+                        &json!({"filePattern":pattern,"ignoreCase":insensitive}),
+                        if kind == "files" { "*" } else { "needle" },
+                        kind,
+                    )
+                    .unwrap();
+                    for name in ["build", "dist"] {
+                        assert_eq!(q.prune_dir(Path::new(name)), root);
+                        assert_eq!(q.prune_dir(Path::new(&format!("src/{name}"))), nested);
+                        assert!(q.select(Path::new(&format!("loose/{name}")), false, false));
+                    }
+                    assert_eq!(
+                        q.prune_dir(Path::new("BUILD")),
+                        root && kind == "files" && insensitive
+                    );
+                    assert!(!q.prune_dir(Path::new("builds")));
+                    assert!(!q.prune_dir(Path::new("src/dist-old")));
+                }
+            }
+        }
+        for pattern in ["{build,dist}/", "src/{build,dist}/"] {
+            assert!(
+                Rule::ordinary_filter(pattern, false, false)
+                    .unwrap()
+                    .directory_exclusion
+                    .is_none()
+            );
+        }
+        // Brace syntax outside the tested ordinary final component remains
+        // on the existing matcher; validation still occurs in Rule::new.
+        for pattern in [
+            "/{build,dist}/",
+            "{build,dist,cache}/",
+            "build{1,2}/",
+            "src*/{build,dist}/",
+            "{build,dist}/cache/",
+            "{build*,dist}/",
+            "{build?,dist}/",
+            "{build,}/",
+            "{.,dist}/",
+            "src//{build,dist}/",
+        ] {
+            if let Ok(rule) = Rule::ordinary_filter(pattern, false, true) {
+                assert!(rule.directory_exclusion.is_none(), "{pattern}");
+            }
+        }
+        for (pattern, expected) in [
+            ("!{build,dist}/|build", false),
+            ("build|!{build,dist}/", true),
+        ] {
+            let q = Query::parse(
+                &json!({"filePattern":pattern,"ignoreCase":false}),
+                "needle",
+                "content",
+            )
+            .unwrap();
+            assert_eq!(q.prune_dir(Path::new("build")), expected);
+        }
+    }
+
+    #[test]
+    fn ordinary_positive_file_question_matches_utf16_only_in_file_postfilter() {
+        let names = [
+            "a.txt",
+            "é.txt",
+            "中.txt",
+            "😀.txt",
+            "e\u{301}.txt",
+            "中文.txt",
+            "ab.txt",
+            "abc.txt",
+            "abcd.txt",
+            "nested/中.txt",
+            "nested/ab.txt",
+        ];
+        for (pattern, expected) in [
+            (
+                "?.txt",
+                [
+                    true, true, true, false, false, false, false, false, false, true, false,
+                ],
+            ),
+            (
+                "??.txt",
+                [
+                    false, false, false, true, true, true, true, false, false, false, true,
+                ],
+            ),
+            (
+                "???.txt",
+                [
+                    false, false, false, false, false, false, false, true, false, false, false,
+                ],
+            ),
+            (
+                "????.txt",
+                [
+                    false, false, false, false, false, false, false, false, true, false, false,
+                ],
+            ),
+            (
+                "nested/?.txt",
+                [
+                    false, false, false, false, false, false, false, false, false, true, false,
+                ],
+            ),
+        ] {
+            let q = Query::parse(
+                &json!({"filePattern":pattern,"ignoreCase":false}),
+                "*",
+                "files",
+            )
+            .unwrap();
+            for (name, expected) in names.iter().zip(expected) {
+                assert_eq!(
+                    q.select(Path::new(name), false, false),
+                    expected,
+                    "{pattern} {name}"
+                );
+                assert_eq!(
+                    q.explicit_file(Path::new(name)),
+                    expected,
+                    "{pattern} {name}"
+                );
+            }
+        }
+        let q = Query::parse(
+            &json!({"filePattern":"NESTED/?.TXT","ignoreCase":true}),
+            "*",
+            "files",
+        )
+        .unwrap();
+        assert!(q.select(Path::new("nested/中.txt"), false, false));
+        assert!(!q.select(Path::new("nested/中文.txt"), false, false));
+        assert!(!q.select(Path::new("nested/sub/中.txt"), false, false));
+        assert!(!q.select(Path::new("other/中.txt"), false, false));
+        for (kind, pattern) in [
+            ("files", "!?.txt"),
+            ("content", "?.txt"),
+            ("content", "!?.txt"),
+            ("files", "*.txt"),
+            ("files", "中.txt"),
+            ("files", "*?.txt"),
+            ("files", "[ab]?.txt"),
+            ("files", "{a,b}?.txt"),
+            ("files", "/?.txt"),
+            ("files", "nested?/?.txt"),
+            ("files", "nested//?.txt"),
+            ("files", "../?.txt"),
+            ("files", "?.txt/"),
+            ("files", "nested/中?.txt"),
+        ] {
+            if let Ok(q) = Query::parse(
+                &json!({"filePattern":pattern,"ignoreCase":false}),
+                if kind == "files" { "*" } else { "needle" },
+                kind,
+            ) {
+                assert!(
+                    q.filters
+                        .iter()
+                        .all(|rule| rule.positive_file_question.is_none()),
+                    "{kind} {pattern}"
+                );
+            }
+        }
+        let q = Query::parse(
+            &json!({"filePattern":"??.txt","ignoreCase":false}),
+            "*",
+            "files",
+        )
+        .unwrap();
+        let r = &q.filters[0];
+        for name in [
+            "ascii.txt",
+            "a\né.txt",
+            "a\ré.txt",
+            "a\u{2028}é.txt",
+            "a\u{2029}é.txt",
+        ] {
+            assert_eq!(
+                r.matches_positive_file(Path::new(name)),
+                r.matches(Path::new(name))
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"\xffa.txt"));
+            assert_eq!(r.matches_positive_file(path), r.matches(path));
+        }
+    }
+
+    #[test]
+    fn ordinary_question_directory_exclusion_is_scoped_and_directory_only() {
+        for kind in ["content", "files"] {
+            for case in [false, true] {
+                for (pattern, nested, deep) in [
+                    ("!build?/", true, true),
+                    ("!/build?/", false, false),
+                    ("!src/**/build?/", true, true),
+                ] {
+                    let q = Query::parse(
+                        &json!({"filePattern":pattern,"ignoreCase":case}),
+                        if kind == "files" { "*" } else { "needle" },
+                        kind,
+                    )
+                    .unwrap();
+                    assert_eq!(q.prune_dir(Path::new("src/build1")), nested);
+                    assert_eq!(q.prune_dir(Path::new("src/deep/build2")), deep);
+                    assert_eq!(
+                        q.prune_dir(Path::new("Build3")),
+                        kind == "files" && case && pattern != "!src/**/build?/"
+                    );
+                    assert!(!q.prune_dir(Path::new("src/build")));
+                    assert!(!q.prune_dir(Path::new("src/buildxy")));
+                    assert!(q.select(Path::new("keep/build1"), false, false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_ignore_bom_is_first_line_only() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-ignore-bom-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&root.0).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        for name in [".gitignore", ".ignore", ".rgignore"] {
+            std::fs::write(
+                root.0.join(name),
+                "\u{feff}blocked.txt\nsecond.txt\n\u{feff}later.txt\n",
+            )
+            .unwrap();
+            let rules = load_ignore(&dir, Path::new("."), name).unwrap().unwrap();
+            for n in ["blocked.txt", "second.txt", "\u{feff}later.txt"] {
+                assert!(rules.matched(Path::new(n), false).is_ignore());
+            }
+            for n in ["\u{feff}blocked.txt", "later.txt", "visible.txt"] {
+                assert!(rules.matched(Path::new(n), false).is_none());
+            }
+            std::fs::write(root.0.join(name), "\u{feff}x\n".repeat(513)).unwrap();
+            assert!(load_ignore(&dir, Path::new("."), name).is_err());
+            std::fs::write(root.0.join(name), "x".repeat(64 * 1024 + 1)).unwrap();
+            assert!(load_ignore(&dir, Path::new("."), name).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_git_directory_boundary_preserves_pre_descent_prune_and_non_git_rules() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-git-boundary-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(root.0.join(".git")).unwrap();
+        for name in ["nested", "blocked"] {
+            std::fs::create_dir_all(root.0.join(name).join(".git")).unwrap();
+        }
+        std::fs::write(root.0.join(".gitignore"), "*.log\nblocked/\n").unwrap();
+        std::fs::write(root.0.join(".ignore"), "skip.txt\n").unwrap();
+        std::fs::write(root.0.join(".rgignore"), "rgskip.txt\n").unwrap();
+        for name in [
+            "outer.log",
+            "nested/inner.log",
+            "nested/skip.txt",
+            "nested/rgskip.txt",
+            "blocked/inner.log",
+        ] {
+            std::fs::write(root.0.join(name), "needle\n").unwrap();
+        }
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        let q = Query::parse(
+            &json!({"literalSearch":true,"contextLines":0}),
+            "needle",
+            "content",
+        )
+        .unwrap();
+        let mut s = session(Duration::ZERO);
+        s.time_ms = 5000;
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &s, &q).unwrap().0,
+            "completed"
+        );
+        let rows = &s.state.lock().unwrap().rows;
+        assert_eq!(
+            rows,
+            &[format!(
+                "📄 {}:1 - needle",
+                root.0.join("nested").join("inner.log").display()
+            )]
+        );
+    }
+
+    #[test]
+    fn query_argument_validation() {
+        assert!(Query::parse(&json!({"contextLines":101}), "a", "content").is_err());
+        assert!(Query::parse(&json!({"ignoreCase":"false"}), "a", "files").is_err());
+        assert!(Query::parse(&json!({}), "[", "content").is_err());
+    }
+}

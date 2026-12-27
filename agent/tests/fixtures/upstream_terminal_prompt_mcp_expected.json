@@ -1,0 +1,117 @@
+{
+  "upstream": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+  "results": {
+    "prompt-answer": {
+      "start": [
+        "Process started with PID N (shell: /bin/sh)\nInitial output:\n>>> \n🔄 Process N is waiting for input (detected: \">>>\")",
+        {
+          "shell": "/bin/sh",
+          "status": "waiting_for_input",
+          "waitCapped": false
+        }
+      ],
+      "interact": [
+        "✅ Input executed in process N:\n\n📤 Output:\nanswer:value\n\n\n🔄 Process N is waiting for input (detected: \">>>\")",
+        {
+          "status": "waiting_for_input",
+          "truncated": false,
+          "shownLines": 1,
+          "totalLines": 1,
+          "waitCapped": false
+        }
+      ],
+      "read": [
+        "[Reading 2 new lines (total: 2 lines)]\n\n>>> answer:value\n>>> \n🔄 Process N is waiting for input (detected: \">>>\")",
+        null
+      ],
+      "terminate": [
+        "Successfully initiated termination of session N",
+        null
+      ]
+    },
+    "prompt-echo": {
+      "start": [
+        "Process started with PID N (shell: /bin/sh)\nInitial output:\n>>> \n🔄 Process N is waiting for input (detected: \">>>\")",
+        {
+          "shell": "/bin/sh",
+          "status": "waiting_for_input",
+          "waitCapped": false
+        }
+      ],
+      "interact": [
+        "✅ Input executed in process N:\n\n📤 Output:\nanswer:value\n\n\n🔄 Process N is waiting for input (detected: \">>>\")",
+        {
+          "status": "waiting_for_input",
+          "truncated": false,
+          "shownLines": 1,
+          "totalLines": 1,
+          "waitCapped": false
+        }
+      ],
+      "read": [
+        "[Reading 3 new lines (total: 3 lines)]\n\n>>> value\nanswer:value\n>>> \n🔄 Process N is waiting for input (detected: \">>>\")",
+        null
+      ],
+      "terminate": [
+        "Successfully initiated termination of session N",
+        null
+      ]
+    },
+    "continuation": {
+      "start": [
+        "Process started with PID N (shell: /bin/sh)\nInitial output:\n>>> \n🔄 Process N is waiting for input (detected: \">>>\")",
+        {
+          "shell": "/bin/sh",
+          "status": "waiting_for_input",
+          "waitCapped": false
+        }
+      ],
+      "interact": [
+        "✅ Input executed in process N.\n📭 (No output produced)\n🔄 Process N is waiting for input (detected: \"...\")",
+        {
+          "status": "waiting_for_input",
+          "truncated": false,
+          "shownLines": 0,
+          "totalLines": 0,
+          "waitCapped": false
+        }
+      ],
+      "read": [
+        "[Reading 2 new lines (total: 2 lines)]\n\n>>> value\n... \n🔄 Process N is waiting for input (detected: \"...\")",
+        null
+      ],
+      "terminate": [
+        "Successfully initiated termination of session N",
+        null
+      ]
+    },
+    "pipe-answer": {
+      "start": [
+        "Process started with PID N (shell: /bin/sh)\nInitial output:\n\n⏳ Process is running. Use read_process_output to get more output.",
+        {
+          "shell": "/bin/sh",
+          "status": "running",
+          "waitCapped": false
+        }
+      ],
+      "interact": [
+        "✅ Input executed in process N:\n\n📤 Output:\nvalue\n\n\n⏱️ Response may be incomplete (timeout reached)",
+        {
+          "status": "timeout",
+          "truncated": false,
+          "shownLines": 1,
+          "totalLines": 1,
+          "waitCapped": false
+        }
+      ],
+      "read": [
+        "[Reading 1 new lines (total: 1 lines)]\n\nvalue",
+        null
+      ],
+      "terminate": [
+        "Successfully initiated termination of session N",
+        null
+      ]
+    }
+  }
+}
