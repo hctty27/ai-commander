@@ -164,3 +164,8 @@ html{scroll-padding-block:12px max(76px,env(safe-area-inset-bottom))}
 #install-command{font-size:12px;line-height:1.5;max-height:8rem;overflow:auto;user-select:text;overscroll-behavior:contain}
 #install-command:focus-visible{outline:3px solid #80adf7;outline-offset:3px}
 .install-copy{margin-top:8px;width:100%;white-space:normal}
+
+.row-version{display:flex;flex-wrap:wrap;gap:3px 8px;min-width:0;font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.version-label,.version-status{color:var(--muted)}
+.version-update{font-weight:650;overflow-wrap:anywhere}
+.version-update:focus-visible{outline:3px solid #80adf7;outline-offset:3px;border-radius:3px}

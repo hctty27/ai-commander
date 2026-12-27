@@ -187,3 +187,23 @@ No new root, relay, name, or permission flags are accepted. Upgrade verifies the
 Before replacing either file, upgrade writes and fsyncs a private recovery record containing the exact old policy and the intended new checksum. The executable and config are replaced using individually fsynced atomic renames, then verified before the record is removed. These are **recoverable**, not a single multi-file atomic transaction: if interrupted, ordinary lifecycle commands from the upgraded implementation refuse the outstanding record. Retry the exact same verified new artifact and command. The three ordered durable states (neither replacement, binary replaced, both replaced) can complete; unrelated or modified files, checksums, policies, symlinks, multiple hard links or inconsistent states are rejected. Do not edit or remove the journal to force recovery. Preserve the same artifact until the upgrade finishes. No automatic rollback or automatic downloads are performed, and the local account must still trust the new code independently of its checksum.
 
 For independently hosted named HTTPS/WSS, preserve the validated TLS, OIDC, exact origin, authorization and reverse-proxy configuration. The transport was exercised with isolated matching/mismatched certificates, explicit opt-in, credential origin mismatch and reconnect. Use the service's authenticated owner dashboard and independently verified artifact; these instructions do not certify arbitrary installations or claim full hosted-vendor compatibility.
+
+
+### Dashboard release notices
+
+The owner dashboard can display the version tag self-reported by an authenticated
+device connection. This is an advisory label, not proof of the installed binary;
+older clients and ordinary developer builds report no release tag. Offline
+connections do not retain a version claim. The MCP app_version field is unchanged.
+The dashboard only compares against explicitly recorded published release tags
+for the same release channel; it does not query a service or automatically
+download or execute updates. The current published preview is
+`v0.1.0-preview.1`; no stable release is listed.
+
+For a future actual release build, supply the exact intended published tag at
+compile time with `AIC_RELEASE_VERSION=vX.Y.Z[-preview.N]` when building the
+agent. Do not set it for ordinary CI/development builds or attempt to label an
+already-published binary retroactively. Once that release is actually published
+and its checksums are verified, update the corresponding channel of
+`publishedReleases` in `web/dashboard.js`. Release notices never alter the
+manual stopped-device upgrade procedure or require pairing again.

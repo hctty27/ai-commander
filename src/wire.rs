@@ -71,3 +71,77 @@ mod tests {
         assert!(!job.review_once);
     }
 }
+
+/// Published package tags are advisory labels, not device authentication.
+/// Explicit v-prefixed SemVer only; an ordinary untagged build reports nothing.
+pub fn valid_release_version(raw: &str) -> bool {
+    if raw.len() > 64 || !raw.is_ascii() {
+        return false;
+    }
+    let Some(version) = raw.strip_prefix('v') else {
+        return false;
+    };
+    fn number(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    }
+    fn identifiers(s: &str, prerelease: bool) -> bool {
+        s.split('.').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!prerelease || !part.bytes().all(|b| b.is_ascii_digit()) || number(part))
+        })
+    }
+    let (without_build, build) = version
+        .split_once('+')
+        .map_or((version, None), |(a, b)| (a, Some(b)));
+    if build.is_some_and(|s| !identifiers(s, false)) {
+        return false;
+    }
+    let (core, pre) = without_build
+        .split_once('-')
+        .map_or((without_build, None), |(a, b)| (a, Some(b)));
+    let mut parts = core.split('.');
+    (0..3).all(|_| parts.next().is_some_and(number))
+        && parts.next().is_none()
+        && pre.is_none_or(|s| identifiers(s, true))
+}
+
+#[cfg(test)]
+mod release_version_tests {
+    use super::valid_release_version;
+
+    #[test]
+    fn only_bounded_explicit_semver_tags_are_accepted() {
+        for version in [
+            "v0.1.0-preview.1",
+            "v0.1.0-preview.10",
+            "v1.0.0",
+            "v1.2.3-rc.0+build.001",
+            "v999999999999999999999999.2.3",
+        ] {
+            assert!(valid_release_version(version), "{version}");
+        }
+        for version in [
+            "",
+            "0.1.0",
+            "v01.1.0",
+            "v0.1",
+            "v0.1.0-preview.01",
+            "v0.1.0-",
+            "v0.1.0+",
+            "v0.1.0+one+two",
+            "v0.1.0-中文",
+            "v0.1.0-preview..2",
+            "v0.1.0<script>",
+            "v0.1.0\n",
+        ] {
+            assert!(!valid_release_version(version), "{version}");
+        }
+        assert!(!valid_release_version(&format!(
+            "v1.2.3-{}",
+            "x".repeat(64)
+        )));
+    }
+}

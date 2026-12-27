@@ -265,3 +265,32 @@ A dedicated non-root `upgrade --prefix ABS --sha256 HEX` command uses the **new 
 Real installed-agent integration verifies incorrect new checksum, running lock, unsupported permission flags, hardlink/symlink refusal, verified upgrade, modes, same-digest no-op, exact preservation of state and identity, actual MCP read and unchanged write/command gates. The interruption cases materialize the exact three durable on-disk states and execute real recovery (they do not claim an actual power-cut experiment); changed policy or inconsistent state refuses. Synthetic distinct artifact bytes are genuinely executed, with identical implementation for the digest transition. A separate cross-build acceptance uses the actual prior stage 41 release-musl CI artifact (run 51435960612, artifact 17707495866; ZIP digest and internal SHA manifest independently verified) then upgrades it to the actual current stage 42 static binary through the new command, retaining its real paired device identity, fixture access and local policy. Seven checks passed; the script is `tests/upgrade_baseline.py`. The guest integration also upgrades a static executable on the signed CentOS7 kernel, reconnects without pairing and reads a real fixture before clean shutdown/logout. Private CI is configured to publish separate verified agent and server static artifacts, not a public release. The named deployment configuration and remaining acceptance gates are documented in [OAuth design](oauth-design.md).
 
 Validation: 873 standard integration assertions (421 MCP/dashboard, 31 OAuth resource, 65 issuer, 150 signed OIDC + official SDK, 32 registration, 24 CIMD, 39 TLS, 24 reconnect, 55 install/upgrade, 32 logout); seven additional true prior-CI-build to current-build assertions; 34 Rust unit tests (27 library + 7 agent); 441 URL fixture assertions (20 additional versus MCP smoke); 17 real upstream config, 38 file-view, 23 process, 22 plain search, 20 Office search cases, actual frozen Chromium/PDF page, Markdown/image and independent Poppler Unicode comparisons passed. The pinned CentOS7 RPM signature and SHA-256 were verified, all guest binaries were verified static; real kernel 3.10.0-1160.el7 boot passed 55 checks without optional CJK fonts, 56 with fonts, both AIC_LEGACY_VM_PASS and clean powerdown. Stage 41 CI run 51435960612 all three jobs green; stage 42 CI begins after commit.
+
+## 2026-12-27: intentional UTF-16LE text mutation improvement
+
+The frozen v0.3.9 original recognizes BOM-marked UTF-16LE for `read_file`,
+but its plain append handler writes UTF-8 bytes and its edit helper reads
+the entire source as UTF-8. The actual frozen handlers therefore corrupt
+the encoded stream on ordinary append and can fail or corrupt replacement
+edits. AI Commander previously read UTF-16LE but refused those mutations.
+
+The new bounded text append and exact edit paths preserve the existing BOM,
+UTF-16LE code units, line endings and ordinary file permissions for strictly
+valid BOM-marked UTF-16LE text. They reject malformed/odd UTF-16, UTF-32LE,
+embedded NUL and oversized source/result; physical encoded bytes including
+the BOM cannot exceed 1 MiB, and the existing decoded working-text bound
+also remains in force. Existing authorized roots, explicit local write
+permission, Unix atomic publication, and the Windows native stable source
+handle, ACL verification and publication procedure are unchanged. Explicit
+`write_file` rewrite still follows the existing UTF-8 rewrite contract.
+Ordinary UTF-8 and UTF-8 BOM operations retain their existing wire results.
+
+Original-first CI 52042836630 used the exact frozen revision and real isolated
+Rust relay/agent to reproduce the defect. Candidate CI 52043212794 passed the
+actual original handler and Linux relay/agent fixture (25 cases each; 9
+unchanged historical native result/error/hash checks). The format-only
+correction and final standard-account Windows native byte, owner/DACL,
+read-only and outside-path checks passed in CI 52043537822. These are scoped
+synthetic tests, not proof of every Unicode encoding or arbitrary OS setup.
+See `tests/utf16_write_original.mjs`, `tests/utf16_write_native.py` and
+`tests/windows_utf16_write_native_account.ps1`.

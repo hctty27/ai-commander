@@ -99,6 +99,7 @@ jobs:
             python3 tests/docx_entity_search_native.py
             python3 tests/edit_intent_parity.py candidate
             python3 tests/write_origin_parity.py candidate
+            python3 tests/utf16_write_native.py candidate
             python3 tests/history_filter_parity.py
             # Original-source and baseline-byte comparisons were separately
             # validated; generic CI exercises candidate contents and checksums
@@ -307,6 +308,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & tests/windows_file_info_timestamp_native_account.ps1 -Candidate target/debug/examples/file_view_reference.exe | Tee-Object -FilePath foreground-evidence/timestamp-native.log
+          if (-not $?) { exit 1 }
+      - name: Actual standard account native UTF16 text mutations
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & tests/windows_utf16_write_native_account.ps1 -Candidate target/debug/examples/file_view_reference.exe | Tee-Object -FilePath foreground-evidence/utf16-native.log
           if (-not $?) { exit 1 }
       - uses: actions/checkout@v4
         with:

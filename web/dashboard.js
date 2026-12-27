@@ -46,6 +46,19 @@ const zh={
   "Compatibility status": "兼容性进度",
   "Online": "在线",
   "Offline": "离线",
+  "Version not reported": "版本未上报",
+  "Device-reported {version} · {channel}": "设备自报 {version} · {channel}",
+  "Preview": "预览版",
+  "Stable": "稳定版",
+  "Pre-release": "预发布版",
+  "Preview update available: {version}": "可升级预览版：{version}",
+  "Matches published preview": "与当前已发布预览版一致",
+  "Newer than the published preview": "高于当前已发布预览版",
+  "Stable update available: {version}": "可升级稳定版：{version}",
+  "Matches published stable version": "与当前已发布稳定版一致",
+  "Newer than the published stable version": "高于当前已发布稳定版",
+  "No stable release listed": "暂无已列出的稳定版",
+  "Manual upgrade only": "仅支持手动升级",
   "Disconnect": "断开连接",
   "Revoke": "撤销授权",
   "Stop remote access to {name}?": "确定停止对 {name} 的远程访问？",
@@ -115,7 +128,55 @@ async function request(path,method='GET',body){
  return data
 }
 function button(label,klass,action){let b=el('button',t(label),klass);b.onclick=async()=>{b.disabled=true;try{await action()}catch(e){showError(e)}finally{b.disabled=false}};return b}
-function rowDevice(d){const row=el('div',undefined,'row'),info=el('div',undefined,'row-info');info.append(el('div',d.device_name,'row-name'),el('div',d.id,'row-id'));const badge=el('span',t(d.status==='online'?'Online':'Offline'),`badge ${d.status==='online'?'online':''}`);const actions=el('div',undefined,'inline');if(d.status==='online'){actions.append(button('Disconnect','ghost',async()=>{if(!confirm(t('Stop remote access to {name}?',{name:d.device_name})))return;const result=await request('/device/disconnect','POST',{device_id:d.id});if(result.isError)throw new UiError('Device rejected disconnect');message('Disconnect requested');await refresh()}))}actions.append(button('Revoke','danger',async()=>{if(!confirm(t('Revoke access for {name}? A new pairing will be required.',{name:d.device_name})))return;await request('/device/revoke','POST',{device_id:d.id});message('Device revoked');await refresh()}));row.append(info,badge,actions);return row}
+// Checked against the published GitHub release; updated only after a new
+// release is actually published. No external queries or automatic upgrades.
+const publishedReleases=Object.freeze({Preview:'v0.1.0-preview.1',Stable:null});
+function parseReleaseTag(raw){
+ if(typeof raw!=='string'||raw.length>64)return null;
+ const m=/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(raw);
+ if(!m||m[0]!==raw)return null;
+ const pre=m[4]?m[4].split('.'):[];
+ if(pre.some(x=>/^0[0-9]+$/.test(x)))return null;
+ return {core:m.slice(1,4),pre,channel:pre.length?(pre[0]==='preview'?'Preview':'Pre-release'):'Stable'};
+}
+function compareNumber(a,b){return a.length!==b.length?(a.length<b.length?-1:1):(a===b?0:a<b?-1:1)}
+function compareReleaseTags(a,b){
+ for(let i=0;i<3;i++){const d=compareNumber(a.core[i],b.core[i]);if(d)return d}
+ if(!a.pre.length||!b.pre.length)return a.pre.length===b.pre.length?0:a.pre.length?-1:1;
+ for(let i=0;i<Math.min(a.pre.length,b.pre.length);i++){
+  const x=a.pre[i],y=b.pre[i],xn=/^[0-9]+$/.test(x),yn=/^[0-9]+$/.test(y);
+  if(x===y)continue;
+  if(xn&&yn)return compareNumber(x,y);
+  if(xn!==yn)return xn?-1:1;
+  return x<y?-1:1;
+ }
+ return a.pre.length===b.pre.length?0:a.pre.length<b.pre.length?-1:1;
+}
+function deviceRelease(d){
+ const tag=d.status==='online'?parseReleaseTag(d.release_version):null;
+ const box=el('div',undefined,'row-version');
+ if(!tag){box.append(el('span',t('Version not reported'),'version-label'));return box}
+ box.append(el('span',t('Device-reported {version} · {channel}',{version:d.release_version,channel:t(tag.channel)}),'version-label'));
+ // Never recommend an upgrade across stable/preview channels or guess
+ // the release order of other pre-release channels.
+ const publishedRelease=publishedReleases[tag.channel];
+ const published=parseReleaseTag(publishedRelease);
+ if(tag.channel==='Stable'&&!published){
+  box.append(el('span',t('No stable release listed'),'version-status'));
+ }else if(published?.channel===tag.channel){
+  const order=compareReleaseTags(tag,published),preview=tag.channel==='Preview';
+  if(order<0){
+   const link=el('a',t(preview?'Preview update available: {version}':'Stable update available: {version}',{version:publishedRelease}),'version-update');
+   link.href='https://github.com/hctty27/ai-commander/releases/tag/'+publishedRelease;
+   box.append(link,el('span',t('Manual upgrade only'),'version-status'));
+  }else{
+   const label=preview?(order===0?'Matches published preview':'Newer than the published preview'):(order===0?'Matches published stable version':'Newer than the published stable version');
+   box.append(el('span',t(label),'version-status'));
+  }
+ }
+ return box;
+}
+function rowDevice(d){const row=el('div',undefined,'row'),info=el('div',undefined,'row-info');info.append(el('div',d.device_name,'row-name'),el('div',d.id,'row-id'),deviceRelease(d));const badge=el('span',t(d.status==='online'?'Online':'Offline'),`badge ${d.status==='online'?'online':''}`);const actions=el('div',undefined,'inline');if(d.status==='online'){actions.append(button('Disconnect','ghost',async()=>{if(!confirm(t('Stop remote access to {name}?',{name:d.device_name})))return;const result=await request('/device/disconnect','POST',{device_id:d.id});if(result.isError)throw new UiError('Device rejected disconnect');message('Disconnect requested');await refresh()}))}actions.append(button('Revoke','danger',async()=>{if(!confirm(t('Revoke access for {name}? A new pairing will be required.',{name:d.device_name})))return;await request('/device/revoke','POST',{device_id:d.id});message('Device revoked');await refresh()}));row.append(info,badge,actions);return row}
 function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});$('device-rows').replaceChildren(...(d.length?d.map(rowDevice):[el('p',t('No devices yet. Pair a device to get started.'),'empty')]))}
 async function refresh(){if(!loggedIn())return;const d=await request('/devices');if(!loggedIn())return;devices=d;renderDevices()}
 function resetSession(){owner='';csrf='';verified=null;devices=[];clearInterval(refreshTimer);$('app').hidden=true;$('signin').hidden=false;$('signout').hidden=true;$('device-rows').replaceChildren();$('pair-confirm').hidden=true;$('pair-code').value='';}
