@@ -1,0 +1,42 @@
+name: Tenant actual browser and native account proof
+on:
+  push:
+    branches: [experiment/tenant-actual-browser-20261228]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tenant-actual-browser-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tenant-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.24.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Exact generated dashboard
+        run: |
+          cd frontend
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          cd ..
+          git diff --exit-code -- web
+      - name: Build actual server and agent
+        run: cargo +1.91.1 build --locked --bin server --bin agent --bin auth_server
+      - name: Install browser dependencies
+        run: |
+          python3 -m pip install -r tests/requirements-sdk.txt
+          python3 -m playwright install --with-deps chromium webkit
+      - name: Actual two native accounts, browser account and authorized client isolation
+        env:
+          AIC_TENANT_RELAY_MATRIX: '1'
+          AIC_TENANT_BROWSER_MATRIX: '1'
+          AIC_TENANT_CLIENT_BROWSER_MATRIX: '1'
+        run: python3 -u tests/tenant_account_http.py
