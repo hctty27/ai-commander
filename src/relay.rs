@@ -1,3 +1,5 @@
+#[path = "dashboard_assets.rs"]
+mod dashboard_assets;
 use crate::calls::RecordedCall;
 use crate::db::Db;
 use crate::history::HISTORY_TOOLS;
@@ -852,17 +854,11 @@ async fn dashboard() -> Response {
         include_str!("../web/index.html"),
     )
 }
-async fn dashboard_css() -> Response {
-    web_asset(
-        "text/css; charset=utf-8",
-        include_str!("../web/dashboard.css"),
-    )
+async fn dashboard_css(headers: HeaderMap) -> Response {
+    dashboard_assets::CSS.respond(&headers)
 }
-async fn dashboard_js() -> Response {
-    web_asset(
-        "text/javascript; charset=utf-8",
-        include_str!("../web/dashboard.js"),
-    )
+async fn dashboard_js(headers: HeaderMap) -> Response {
+    dashboard_assets::JS.respond(&headers)
 }
 async fn reject_install_head() -> StatusCode {
     StatusCode::METHOD_NOT_ALLOWED

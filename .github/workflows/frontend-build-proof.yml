@@ -26,4 +26,4 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - working-directory: frontend
         run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
-      - run: git diff --exit-code -- web/dashboard.js web/dashboard.css
+      - run: git diff --exit-code -- web/dashboard.js web/dashboard.css web/dashboard.js.gz web/dashboard.js.br web/dashboard.css.gz web/dashboard.css.br web/dashboard_etags.rs
