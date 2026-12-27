@@ -263,6 +263,10 @@ verified_same_receipt() {
                 }
                 decoded=decoded c
             }
+            # LC_ALL=C gives byte-stable matching but classifies only ASCII
+            # controls. Native path/name validation also rejects Unicode C1
+            # U+0080..U+009F; in valid UTF-8 these are C2 80..9F.
+            if(kind!="command" && decoded ~ /\302[\200-\237]/) return 0
             return length(decoded)>0
         }
         function val(indent,key,comma,    p,s) {

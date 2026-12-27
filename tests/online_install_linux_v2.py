@@ -347,6 +347,8 @@ os.execv("/usr/bin/cmp",["cmp",*args])
             ("invalid UTF-8 private receipt refused",b'{"invalid":"\xff"}'),
             ("malformed private receipt schema refused",b'{"version":2}'),
             ("wrong pinned executable hash receipt refused",json.dumps({**cfg,"sha256":"0"*64},ensure_ascii=False,indent=2).encode()),
+            ("C1 control in non-command path receipt refused",json.dumps({**cfg,"root":str(primary)+"\u0085suffix"},ensure_ascii=False,indent=2).encode()),
+            ("ASCII DEL in non-command name receipt refused",json.dumps({**cfg,"name":"bad\u007fname"},ensure_ascii=False,indent=2).encode()),
             ("private receipt overlapping root refused",json.dumps({**cfg,"additional_roots":[{"path":str(primary),"writable":True}]},ensure_ascii=False,indent=2).encode()),
         ):
             launch.write_bytes(malformed)
