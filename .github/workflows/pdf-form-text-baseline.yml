@@ -1,0 +1,85 @@
+name: PDF Form text original-first baseline
+on:
+  push:
+    branches: ['test/pdf-form-text-baseline-64a573e']
+permissions:
+  contents: read
+concurrency:
+  group: pdf-form-text-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      DESKTOP_COMMANDER_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact unified source and test-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 64a573e63136b03747790ab09696d31aa86e0016
+          test "$(git rev-parse '64a573e63136b03747790ab09696d31aa86e0016^{tree}')" = d302db7bb2822fa69cd68a65491b0081fc7369f5
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/pdf-form-text-baseline.yml tests/pdf_form_template_fixture.mjs tests/pdf_form_text_baseline.py)"
+          git rev-parse HEAD HEAD^
+          python3 -B -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/pdf_form_text_baseline.py").read_text())'
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+      - name: Exact frozen upstream and locked PDF dependencies
+        working-directory: frozen-upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          test "$(git hash-object package-lock.json)" = 0252741defa29807519b3bad4524622fe72c08b6
+          test "$(node -p 'require("./package.json").version')" = 0.3.9
+          if ! command -v ip >/dev/null || ! command -v rg >/dev/null || ! command -v unzip >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends iproute2 ripgrep unzip
+          fi
+          npm ci --ignore-scripts --no-audit --no-fund
+          test "$(node -p 'require("./node_modules/@opendocsg/pdf2md/package.json").version')" = 0.3.6
+          test "$(node -p 'require("./node_modules/unpdf/package.json").version')" = 1.9.1
+          npx --no-install tsc
+          test -f dist/server.js
+          test -f dist/custom-stdio.js
+      - run: node --check tests/pdf_form_template_fixture.mjs
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: env -u AIC_RELEASE_VERSION cargo +1.91.1 build --locked --bin agent --bin server
+      - name: Actual original-first public MCP and same native isolated PDF worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u tests/pdf_form_text_baseline.py baseline "$PWD/frozen-upstream" "$RUNNER_TEMP/pdf-form-evidence.json" | tee "$RUNNER_TEMP/pdf-form-transcript.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdf-form-text-baseline-evidence
+          path: |
+            ${{ runner.temp }}/pdf-form-evidence.json
+            ${{ runner.temp }}/pdf-form-transcript.log
