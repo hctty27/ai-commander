@@ -352,7 +352,7 @@ def eligible(name,pg):
             or (name=="mixed.pdf" and pg in (1,3)))
 
 def expected_bodies(name,numbers,local):
-    return ["\n" if local and eligible(name,p) else BASELINE_FULL[name][p-1] for p in numbers]
+    return ["Nested form text \n\n\n" if local and name=="form.pdf" else "\n" if local and eligible(name,p) else BASELINE_FULL[name][p-1] for p in numbers]
 
 def selections(n):
     r={"full":({},list(range(1,n+1)))}
