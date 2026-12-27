@@ -17,3 +17,15 @@
 .email-auth-status .icon { width:34px; height:34px; color:var(--accent); margin:0 auto 4px; }
 .email-auth-status p { margin:0; overflow-wrap:anywhere; }
 @media(max-width:380px){.email-auth-nav{justify-content:center}}
+
+.account-panel { min-width:0; }
+.account-identity { display:flex; gap:12px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
+.account-identity-label { display:grid; gap:4px; min-width:0; flex:1 1 180px; }
+.account-identity-label strong { overflow-wrap:anywhere; }
+.account-provider { color:var(--muted); font-size:13px; border:1px solid var(--rule); border-radius:12px; padding:4px 9px; }
+.account-linked { margin:8px 0 0; }
+.account-link-trigger { margin-top:16px; }
+.account-link-form { margin-top:16px; }
+.account-link-form p { margin:0; }
+.account-link-actions { flex-wrap:wrap; }
+.account-link-actions button { overflow-wrap:anywhere; white-space:normal; min-height:44px; }

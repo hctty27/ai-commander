@@ -19,6 +19,10 @@ const zh:Record<string,string>={
   'Too many attempts. Please try again later.':'操作过于频繁，请稍后重试。',
   'Request failed. Please try again.':'操作失败，请重试。',
   'Show password':'显示密码','Hide password':'隐藏密码',
+  'Your account':'您的账户','Verified email':'已验证邮箱','Google account':'Google 账户','Email account':'邮箱账户',
+  'Google is linked':'已绑定 Google','Link Google account':'绑定 Google 账户',
+  'Confirm your password, then sign in to Google to link it to this account.':'确认密码，然后登录 Google 以绑定到当前账户。',
+  'Continue to Google':'继续前往 Google','Cancel':'取消','Waiting for Google sign-in…':'正在等待 Google 登录…',
   'Please wait…':'请稍候…','or':'或'
 };
 export const emailAuthText=(locale:string,key:string)=>locale==='zh-CN'?(zh[key]??key):key;

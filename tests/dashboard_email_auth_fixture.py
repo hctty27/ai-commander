@@ -17,7 +17,7 @@ def page_html(locale):
     <main><section class="signin"><div class="sky" aria-hidden="true"><svg viewBox="0 0 800 960" preserveAspectRatio="xMidYMid slice"><use href="#observatory"/></svg></div>
     <div class="auth-body"><h1>{'登录' if zh else 'Sign in'}</h1><p class="lead">{lead}</p>
     <div id="email-fixture-root"></div><p class="subtle">Synthetic UI fixture only</p><button class="login-link" type="button">{google}</button></div></section>
-    <div id="message" role="status" aria-live="polite" aria-atomic="true" class="message"></div></main><div id="scene" aria-hidden="true"></div></body></html>"""
+    <div id="account-fixture-root"></div><div id="message" role="status" aria-live="polite" aria-atomic="true" class="message"></div></main><div id="scene" aria-hidden="true"></div></body></html>"""
 def check(page,locale,width,scheme,engine):
     zh=locale=='zh-CN';requests=[];errors=[];native=[]
     def route(r):
@@ -111,6 +111,43 @@ def check(page,locale,width,scheme,engine):
     expect(password).to_have_value('')
     assert page.evaluate('window.__emailFixture.active') is True
     assert action_calls()[-1]=={'kind':'login','email':'fixture@example.invalid','password':'Synthetic-password-3'}
+    assert page.locator('#account-fixture-root .account-panel').count()==0
+    owner='verified-owner@example.invalid'
+    page.evaluate("(email)=>window.__emailFixture.setAccount({email,provider:'email',googleLink:'available'})",owner)
+    account=page.locator('.account-panel');expect(account).to_be_visible()
+    expect(page.locator('#verified-account-email')).to_have_text(owner)
+    expect(account.locator('.account-provider')).to_have_text('邮箱账户' if zh else 'Email account')
+    link=account.get_by_role('button',name='绑定 Google 账户' if zh else 'Link Google account')
+    act(link)
+    field=page.locator('#account-link-password')
+    expect(field).to_be_focused()
+    send=account.get_by_role('button',name='继续前往 Google' if zh else 'Continue to Google')
+    act(send)
+    expect(field).to_have_attribute('aria-invalid','true')
+    expect(field).to_be_focused()
+    exact_message('Enter your password.','请输入密码。')
+    assert page.evaluate('window.__emailFixture.linkCalls')==[]
+    act(account.get_by_role('button',name='取消' if zh else 'Cancel'))
+    expect(link).to_be_focused();assert field.count()==0
+    act(link);field.fill('Synthetic-link-password');act(send)
+    exact_message('Email or password is incorrect.','邮箱或密码不正确。');expect(field).to_have_value('')
+    assert page.evaluate('window.__emailFixture.linkCalls')==[{'email':owner,'password':'Synthetic-link-password'}]
+    assert account.locator('.account-linked').count()==0
+    page.evaluate("window.__emailFixture.linkReply('redirecting')")
+    field.fill('Synthetic-link-password-2');act(send)
+    expect(account.get_by_role('button',name='正在等待 Google 登录…' if zh else 'Waiting for Google sign-in…')).to_be_disabled()
+    expect(field).to_have_value('')
+    assert account.locator('.account-linked').count()==0
+    assert page.evaluate('window.__emailFixture.linkCalls')[-1]=={'email':owner,'password':'Synthetic-link-password-2'}
+    page.evaluate("(email)=>window.__emailFixture.setAccount({email,provider:'email',googleLink:'linked'})",owner)
+    expect(account.locator('.account-linked')).to_have_text('已绑定 Google' if zh else 'Google is linked')
+    assert link.count()==0 and field.count()==0
+    second='second-verified@example.invalid'
+    page.evaluate("(email)=>window.__emailFixture.setAccount({email,provider:'google',googleLink:'unavailable'})",second)
+    expect(page.locator('#verified-account-email')).to_have_text(second)
+    assert owner not in account.inner_text() and link.count()==0 and field.count()==0
+    page.evaluate('window.__emailFixture.setAccount(null)')
+    expect(account).to_have_count(0)
     assert page.evaluate('localStorage.length===0&&sessionStorage.length===0') is True
     assert not page.context.cookies()
     assert not native and not errors,(native,errors)
