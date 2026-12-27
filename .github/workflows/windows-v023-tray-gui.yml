@@ -1,0 +1,50 @@
+name: Windows native tray modeless pairing and duplicate instance proof
+on:
+  push:
+    branches: [test/windows-v023-tray-gui-once]
+permissions:
+  contents: read
+concurrency:
+  group: windows-v023-tray-gui
+  cancel-in-progress: true
+jobs:
+  actual-tray-gui:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-
+      - name: Validate source and materialize exact format-only diff
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD^) -cne '3d8c8c36f98f09325e14259cc890104e3e66ecb7'){throw 'wrong source'}
+          cargo +1.91.1 fmt --all
+          if($LASTEXITCODE){throw 'fmt failed'}
+          $files=@(git diff --name-only)
+          if($files.Count -gt 1 -or ($files.Count -eq 1 -and $files[0] -cne 'src/bin/agent_tray.rs')){throw 'unexpected fmt changes'}
+          git diff -- src/bin/agent_tray.rs
+          git hash-object src/bin/agent_tray.rs
+      - name: Actual compiled native GUI test under disposable ordinary account
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $records=@(cargo +1.91.1 test --locked --release --no-default-features --features device-runtime --bin agent-tray --no-run --message-format=json)
+          if($LASTEXITCODE){throw 'native GUI compile failed'}
+          $exe=@($records|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'agent-tray' -and $_.executable}|ForEach-Object {$_.executable})
+          if($exe.Count -ne 1){throw 'expected one native tray test image'}
+          & tests/windows_tray_panel_standard_account.ps1 -Harness $exe[0]
+          git diff --check
