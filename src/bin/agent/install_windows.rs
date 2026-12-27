@@ -329,7 +329,7 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             prefix.recheck_dormant_pair(&held)?;
             Ok(())
         };
-        if operation == OsUserOperation::Runtime {
+        if let Some(mode) = operation.runtime_mode() {
             let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
                 config.version,
                 receipt,
@@ -343,7 +343,7 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
                 },
                 prefix.path(),
             )?;
-            run_os_user_runtime(base, local, &paired, recheck)?;
+            run_os_user_runtime(base, local, &paired, recheck, mode)?;
             let _recheck = prefix.bind_running_executable(&config.sha256)?;
             return Ok(());
         }
