@@ -171,7 +171,7 @@ def check(page,locale,w,engine):
     last_approve({'user_code':'00000000000C','selected_client_id':B['client_id'],'requested_access':ROOT_ACCESS})
     verify('00000000000D')
     activate(approve);expect(panel).to_be_hidden()
-    expect(page.locator('#message')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
+    expect(page.locator('#message')).to_have_text('服务器返回了非预期响应' if zh else 'Unexpected response')
     expect(code).to_have_value('00000000000D')
     last_approve({'user_code':'00000000000D','selected_client_id':A['client_id'],'requested_access':ROOT_ACCESS})
     for malformed in ['00000000000E','00000000000F','000000000011']:

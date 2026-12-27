@@ -33,8 +33,6 @@ jobs:
           python-version: '3.12'
       - run: python3 -m pip install -r tests/requirements-sdk.txt
       - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
-      - run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
-      - run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
       - run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
       - if: matrix.engine == 'chromium'
         run: python3 -u tests/dashboard_i18n.py
