@@ -1092,15 +1092,27 @@ impl Store {
         roots: &[(&Path, &cap_std::fs::Dir)],
         executable_parent: &Path,
     ) -> anyhow::Result<()> {
-        let (drive, names) = local_path(&executable_parent.canonicalize()?)?;
+        let executable_parent = executable_parent.canonicalize()?;
+        let (drive, names) = local_path(&executable_parent)?;
         let executable = walk(drive, &names)?;
         let mut authorized: Vec<DirectoryChain> = Vec::new();
         for (root, cap) in roots {
             let (drive, names) = local_path(root)?;
             let chain = walk(drive, &names)?;
-            ensure!(identity(chain.last())? == text::raw_id(cap.as_raw_handle())?, "authorized root capability identity changed");
-            ensure!(!overlap(&self.chain.ids, &chain.ids) && !overlap(&executable.ids, &chain.ids), "policy root overlaps protected directory identity");
-            ensure!(!authorized.iter().any(|other| overlap(&other.ids, &chain.ids)), "policy root identities overlap");
+            ensure!(
+                identity(chain.last())? == text::raw_id(cap.as_raw_handle())?,
+                "authorized root capability identity changed"
+            );
+            ensure!(
+                !overlap(&self.chain.ids, &chain.ids) && !overlap(&executable.ids, &chain.ids),
+                "policy root overlaps protected directory identity"
+            );
+            ensure!(
+                !authorized
+                    .iter()
+                    .any(|other| overlap(&other.ids, &chain.ids)),
+                "policy root identities overlap"
+            );
             authorized.push(chain);
         }
         Ok(())

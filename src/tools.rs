@@ -557,12 +557,20 @@ impl Executor {
         let actual_state = store.history_file();
         let exe = std::env::current_exe()?;
         let protected = [
-            actual_state.parent().context("missing protected state")?.to_owned(),
-            exe.parent().context("missing executable parent")?.to_owned(),
+            actual_state
+                .parent()
+                .context("missing protected state")?
+                .to_owned(),
+            exe.parent()
+                .context("missing executable parent")?
+                .to_owned(),
         ];
         policy.encode(&protected)?;
         ensure!(
-            policy.roots().first().is_some_and(|grant| grant.path() == self.root),
+            policy
+                .roots()
+                .first()
+                .is_some_and(|grant| grant.path() == self.root),
             "local policy primary root must match startup root"
         );
         store.validate_root(&self.root)?;
@@ -578,10 +586,15 @@ impl Executor {
             });
         }
         let mut caps = vec![(self.root.as_path(), &self.dir)];
-        caps.extend(additional.iter().map(|entry| (entry.root.as_path(), &entry.dir)));
+        caps.extend(
+            additional
+                .iter()
+                .map(|entry| (entry.root.as_path(), &entry.dir)),
+        );
         store.validate_policy_caps(&caps, &protected[1])?;
         self.allow_write = policy.roots()[0].writable();
-        self = self.with_commands(policy.allowed_commands().to_vec())
+        self = self
+            .with_commands(policy.allowed_commands().to_vec())
             .with_review_commands(policy.review_commands().to_vec());
         self.additional_roots = additional;
         self.policy = Some(policy);
@@ -615,9 +628,13 @@ impl Executor {
             let roots = policy.roots().iter().map(|r| r.path()).collect::<Vec<_>>();
             config["allowedDirectories"] = json!(roots);
             config["fileWriteEnabled"] = json!(policy.roots().iter().any(|r| r.writable()));
-            config["fileRootPermissions"] = json!(policy.roots().iter().map(|r| {
-                json!({"path":r.path(),"writable":r.writable()})
-            }).collect::<Vec<_>>());
+            config["fileRootPermissions"] = json!(
+                policy
+                    .roots()
+                    .iter()
+                    .map(|r| { json!({"path":r.path(),"writable":r.writable()}) })
+                    .collect::<Vec<_>>()
+            );
             config["localPolicyPersistence"] = json!("explicit startup only");
             if config.get("systemInfo").is_some() {
                 config["systemInfo"]["examplePaths"]["accessible"] = json!(roots);
@@ -625,7 +642,9 @@ impl Executor {
         }
     }
     fn render_config(&self) -> Result<Value> {
-        let mut result = self.config.render(&self.root, self.allow_write, self.processes.is_allowed())?;
+        let mut result =
+            self.config
+                .render(&self.root, self.allow_write, self.processes.is_allowed())?;
         if self.policy.is_some() {
             let config = &mut result["structuredContent"]["config"];
             self.add_policy_config(config);
@@ -637,7 +656,10 @@ impl Executor {
                     }
                 }
             }
-            result["content"][0]["text"] = json!(format!("Current configuration:\n{}", serde_json::to_string_pretty(&config)?));
+            result["content"][0]["text"] = json!(format!(
+                "Current configuration:\n{}",
+                serde_json::to_string_pretty(&config)?
+            ));
         }
         Ok(result)
     }
@@ -653,7 +675,10 @@ impl Executor {
         let p = Path::new(p);
         if let Some(policy) = &self.policy {
             if let Ok(selected) = policy.select(p, Access::Read) {
-                ensure!(selected.root_index() == 0, "secondary root unsupported for this operation");
+                ensure!(
+                    selected.root_index() == 0,
+                    "secondary root unsupported for this operation"
+                );
             }
         }
         let rel = if p.is_absolute() {
@@ -1446,7 +1471,18 @@ impl Executor {
                     !self.secondary_scope
                         || (!documents::is_special(&ext)
                             && file_view::image_mime(&ext, false).is_none()
-                            && !matches!(ext.as_str(), "pdf" | "xlsx" | "docx" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif")),
+                            && !matches!(
+                                ext.as_str(),
+                                "pdf"
+                                    | "xlsx"
+                                    | "docx"
+                                    | "png"
+                                    | "jpg"
+                                    | "jpeg"
+                                    | "webp"
+                                    | "bmp"
+                                    | "gif"
+                            )),
                     "secondary root supports only ordinary text writes"
                 );
                 if matches!(
@@ -2057,11 +2093,12 @@ impl Executor {
         for path in paths {
             let path = path.as_str().context("path must be string")?;
             let args = json!({"path":path,"length":read_limit});
-            let result = self.scope_for(Path::new(path), Access::Read)
-                .and_then(|scope| match scope {
-                    Some(scope) => scope.read_local_typed(&args, allow_shrink),
-                    None => self.read_local_typed(&args, allow_shrink),
-                });
+            let result =
+                self.scope_for(Path::new(path), Access::Read)
+                    .and_then(|scope| match scope {
+                        Some(scope) => scope.read_local_typed(&args, allow_shrink),
+                        None => self.read_local_typed(&args, allow_shrink),
+                    });
             let (result, ext, prior, example) = match result {
                 Ok(v) => v,
                 Err(e) => {
@@ -2213,7 +2250,10 @@ impl Executor {
             };
             for field in primary_only {
                 if let Some(path) = a[*field].as_str() {
-                    if policy.select(Path::new(path), Access::Read).is_ok_and(|selected| selected.root_index() != 0) {
+                    if policy
+                        .select(Path::new(path), Access::Read)
+                        .is_ok_and(|selected| selected.root_index() != 0)
+                    {
                         return fail("secondary root unsupported for this operation");
                     }
                 }
@@ -2221,7 +2261,10 @@ impl Executor {
             if matches!(name, "write_pdf" | "edit_block") {
                 for field in ["basedir", "outputPath"] {
                     if let Some(path) = a["options"][field].as_str() {
-                        if policy.select(Path::new(path), Access::Read).is_ok_and(|selected| selected.root_index() != 0) {
+                        if policy
+                            .select(Path::new(path), Access::Read)
+                            .is_ok_and(|selected| selected.root_index() != 0)
+                        {
                             return fail("secondary root unsupported for this operation");
                         }
                     }
@@ -2293,7 +2336,9 @@ impl Executor {
             return self.searches.invoke(name, a, &self.dir, &self.root, path);
         }
         if name == "get_config" {
-            return self.render_config().unwrap_or_else(|e| fail(format!("{e:#}")));
+            return self
+                .render_config()
+                .unwrap_or_else(|e| fail(format!("{e:#}")));
         }
         match self.execute(name, a) {
             Ok(v) => {
@@ -2347,11 +2392,15 @@ impl Executor {
             let value = a.get("value").context("missing config value")?;
             if self.policy.is_some() {
                 let applied = self.config.update(key, value)?;
-                let mut config = self.config.base(&self.root, self.allow_write, self.processes.is_allowed());
+                let mut config =
+                    self.config
+                        .base(&self.root, self.allow_write, self.processes.is_allowed());
                 self.add_policy_config(&mut config);
-                return Ok(format!("Successfully set {key} to {}\n\nUpdated configuration:\n{}",
+                return Ok(format!(
+                    "Successfully set {key} to {}\n\nUpdated configuration:\n{}",
                     serde_json::to_string_pretty(&applied)?,
-                    serde_json::to_string_pretty(&config)?));
+                    serde_json::to_string_pretty(&config)?
+                ));
             }
             return self.config.set_response(
                 key,
@@ -2397,16 +2446,40 @@ mod tests {
         let state_cap = Dir::open_ambient_dir(&state, ambient_authority())?;
         let executable_cap = Dir::open_ambient_dir(&executable, ambient_authority())?;
         store.validate_policy_caps(&[(&first, &first_cap), (&second, &second_cap)], &executable)?;
-        assert!(store.validate_policy_caps(&[(&first, &second_cap)], &executable).is_err());
-        assert!(store.validate_policy_caps(&[(&first, &state_cap)], &executable).is_err());
-        assert!(store.validate_policy_caps(&[(&state, &state_cap)], &executable).is_err());
-        assert!(store.validate_policy_caps(&[(&executable, &executable_cap)], &executable).is_err());
-        assert!(store.validate_policy_caps(&[(&first, &first_cap), (&first, &first_cap)], &executable).is_err());
+        assert!(
+            store
+                .validate_policy_caps(&[(&first, &second_cap)], &executable)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_policy_caps(&[(&first, &state_cap)], &executable)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_policy_caps(&[(&state, &state_cap)], &executable)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_policy_caps(&[(&executable, &executable_cap)], &executable)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_policy_caps(&[(&first, &first_cap), (&first, &first_cap)], &executable)
+                .is_err()
+        );
         #[cfg(unix)]
         {
             let alias = base.0.join("alias");
             std::os::unix::fs::symlink(&first, &alias)?;
-            assert!(store.validate_policy_caps(&[(&alias, &first_cap)], &executable).is_err());
+            assert!(
+                store
+                    .validate_policy_caps(&[(&alias, &first_cap)], &executable)
+                    .is_err()
+            );
         }
         Ok(())
     }

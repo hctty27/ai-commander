@@ -76,11 +76,17 @@ impl LocalOptions {
                     }
                 }
                 "--allow-root-read" | "--allow-root-write" => {
-                    let value = args.next().context("additional root requires an absolute directory")?;
+                    let value = args
+                        .next()
+                        .context("additional root requires an absolute directory")?;
                     let path = PathBuf::from(value);
-                    ensure!(path.is_absolute() && options.additional_roots.len() < 31,
-                        "additional roots require absolute directories; at most 32 roots");
-                    options.additional_roots.push((path, flag == "--allow-root-write"));
+                    ensure!(
+                        path.is_absolute() && options.additional_roots.len() < 31,
+                        "additional roots require absolute directories; at most 32 roots"
+                    );
+                    options
+                        .additional_roots
+                        .push((path, flag == "--allow-root-write"));
                 }
                 "--state-dir" => {
                     ensure!(options.state.is_none(), "duplicate --state-dir");
@@ -356,8 +362,10 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>, resume_only: bool
     require_unprivileged("run test agent as a dedicated non-root user")?;
     let additional = !options.additional_roots.is_empty();
     if additional {
-        ensure!(preopened.is_none() && !resume_only && options.state.is_some(),
-            "additional roots require explicit foreground startup with private state");
+        ensure!(
+            preopened.is_none() && !resume_only && options.state.is_some(),
+            "additional roots require explicit foreground startup with private state"
+        );
     }
     let root = Executor::new(Path::new(args.get(2).context("missing authorized root")?))?;
     let name = args.get(3).context("missing device name")?;
@@ -382,19 +390,28 @@ async fn run(args: Vec<String>, preopened: Option<Arc<Store>>, resume_only: bool
             .map(Arc::new)
     };
     let root = if additional {
-        let store = store.as_ref().context("additional roots require private state")?;
+        let store = store
+            .as_ref()
+            .context("additional roots require private state")?;
         let mut roots = vec![(root.root_path().to_owned(), options.allow_write)];
         roots.extend(options.additional_roots);
         let state = store.history_file();
         let exe = std::env::current_exe()?;
         let protected = [
-            state.parent().context("missing protected state")?.to_owned(),
-            exe.parent().context("missing executable parent")?.to_owned(),
+            state
+                .parent()
+                .context("missing protected state")?
+                .to_owned(),
+            exe.parent()
+                .context("missing executable parent")?
+                .to_owned(),
         ];
-        let policy = LocalPolicy::selected(roots, options.commands, options.review_commands, &protected)?;
+        let policy =
+            LocalPolicy::selected(roots, options.commands, options.review_commands, &protected)?;
         root.with_local_policy(policy, Arc::clone(store))?
     } else {
-        let root = root.with_write(options.allow_write)
+        let root = root
+            .with_write(options.allow_write)
             .with_commands(options.commands)
             .with_review_commands(options.review_commands);
         if let Some(store) = &store {
@@ -920,16 +937,30 @@ mod local_options_tests {
     }
     #[test]
     fn local_policy_additional_root_flags_require_absolute_paths() {
-        let absolute = std::env::temp_dir().canonicalize().unwrap().to_string_lossy().into_owned();
+        let absolute = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let options = LocalOptions::parse(&[
-            "--allow-root-read".into(), absolute.clone(),
-            "--allow-root-write".into(), absolute.clone(),
-        ]).unwrap();
-        assert_eq!(options.additional_roots, vec![(PathBuf::from(&absolute), false), (PathBuf::from(&absolute), true)]);
+            "--allow-root-read".into(),
+            absolute.clone(),
+            "--allow-root-write".into(),
+            absolute.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            options.additional_roots,
+            vec![
+                (PathBuf::from(&absolute), false),
+                (PathBuf::from(&absolute), true)
+            ]
+        );
         assert!(!options.allow_write);
         assert!(LocalOptions::parse(&["--allow-root-read".into(), "relative".into()]).is_err());
         assert!(LocalOptions::parse(&["--allow-root-write".into()]).is_err());
-        let command = LocalOptions::parse(&["--allow-command".into(), "--allow-root-read".into()]).unwrap();
+        let command =
+            LocalOptions::parse(&["--allow-command".into(), "--allow-root-read".into()]).unwrap();
         assert!(command.additional_roots.is_empty());
     }
     #[test]

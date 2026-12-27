@@ -67,7 +67,11 @@ impl Store {
         roots: &[(&Path, &cap_std::fs::Dir)],
         executable_parent: &Path,
     ) -> Result<()> {
-        use std::{ffi::CString, os::{fd::FromRawFd, unix::ffi::OsStrExt}, path::Component};
+        use std::{
+            ffi::CString,
+            os::{fd::FromRawFd, unix::ffi::OsStrExt},
+            path::Component,
+        };
         type Identity = (u64, u64);
         fn id(file: &File) -> Result<Identity> {
             let m = file.metadata()?;
@@ -75,8 +79,14 @@ impl Store {
         }
         fn open_at(parent: &File, name: &std::ffi::OsStr, directory: bool) -> Result<File> {
             let name = CString::new(name.as_bytes())?;
-            let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW
-                | if directory { libc::O_DIRECTORY } else { libc::O_NONBLOCK };
+            let flags = libc::O_RDONLY
+                | libc::O_CLOEXEC
+                | libc::O_NOFOLLOW
+                | if directory {
+                    libc::O_DIRECTORY
+                } else {
+                    libc::O_NONBLOCK
+                };
             let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
             if fd < 0 {
                 return Err(std::io::Error::last_os_error().into());
@@ -88,9 +98,18 @@ impl Store {
             ids: Vec<Identity>,
         }
         fn walk(path: &Path) -> Result<Chain> {
-            ensure!(path.is_absolute() && path.canonicalize()? == path, "policy directory changed");
-            let root = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open("/")?;
-            let mut chain = Chain { ids: vec![id(&root)?], handles: vec![root] };
+            ensure!(
+                path.is_absolute() && path.canonicalize()? == path,
+                "policy directory changed"
+            );
+            let root = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open("/")?;
+            let mut chain = Chain {
+                ids: vec![id(&root)?],
+                handles: vec![root],
+            };
             for part in path.components() {
                 match part {
                     Component::RootDir => {}
@@ -110,7 +129,10 @@ impl Store {
                 return Err(std::io::Error::last_os_error().into());
             }
             let stat = unsafe { stat.assume_init() };
-            ensure!(stat.st_mode & libc::S_IFMT == libc::S_IFDIR, "capability is not a directory");
+            ensure!(
+                stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                "capability is not a directory"
+            );
             Ok((stat.st_dev as u64, stat.st_ino as u64))
         }
         fn overlaps(a: &Chain, b: &Chain) -> bool {
@@ -121,15 +143,27 @@ impl Store {
         private(&state_dir.metadata()?, true)?;
         let lock = open_at(state_dir, std::ffi::OsStr::new("lock"), false)?;
         private(&lock.metadata()?, false)?;
-        ensure!(lock.metadata()?.nlink() == 1 && id(&lock)? == id(&self._lock)?, "device state directory identity changed");
+        ensure!(
+            lock.metadata()?.nlink() == 1 && id(&lock)? == id(&self._lock)?,
+            "device state directory identity changed"
+        );
         let executable = walk(&executable_parent.canonicalize()?)?;
         let mut authorized = Vec::new();
         for (root, cap) in roots {
             self.validate_root(root)?;
             let chain = walk(root)?;
-            ensure!(Some(&cap_id(cap)?) == chain.ids.last(), "authorized root capability identity changed");
-            ensure!(!overlaps(&chain, &state) && !overlaps(&chain, &executable), "policy root overlaps protected directory identity");
-            ensure!(!authorized.iter().any(|other| overlaps(&chain, other)), "policy root identities overlap");
+            ensure!(
+                Some(&cap_id(cap)?) == chain.ids.last(),
+                "authorized root capability identity changed"
+            );
+            ensure!(
+                !overlaps(&chain, &state) && !overlaps(&chain, &executable),
+                "policy root overlaps protected directory identity"
+            );
+            ensure!(
+                !authorized.iter().any(|other| overlaps(&chain, other)),
+                "policy root identities overlap"
+            );
             authorized.push(chain);
         }
         Ok(())
