@@ -71,7 +71,10 @@ fn canonical_directory(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "policy directories must be absolute");
     let path = path.canonicalize()?;
     ensure!(path.is_dir(), "policy path must be a directory");
-    ensure!(path.to_str().is_some(), "policy directory requires UTF-8 spelling");
+    ensure!(
+        path.to_str().is_some(),
+        "policy directory requires UTF-8 spelling"
+    );
     #[cfg(windows)]
     {
         use std::path::Prefix;
@@ -315,11 +318,20 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Result<Self> {
-            let path = std::env::temp_dir().join(format!("aic-local-policy-{}", uuid::Uuid::new_v4()));
+            let path =
+                std::env::temp_dir().join(format!("aic-local-policy-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&path)?;
             let path = path.canonicalize()?;
             let fixture = Self(path);
-            for name in ["first", "second", "third", "first/child", "first-sibling", "state", "install"] {
+            for name in [
+                "first",
+                "second",
+                "third",
+                "first/child",
+                "first-sibling",
+                "state",
+                "install",
+            ] {
                 fs::create_dir(fixture.0.join(name))?;
             }
             Ok(fixture)
@@ -352,8 +364,16 @@ mod tests {
         assert!(!legacy.roots()[0].writable());
         assert_eq!(legacy.allowed_commands(), &["echo exact"]);
         assert_eq!(legacy.review_commands(), &["echo reviewed"]);
-        assert!(legacy.select(Path::new("hello.txt"), Access::Write).is_err());
-        assert!(legacy.select(&f.path("second/a.txt"), Access::Read).is_err());
+        assert!(
+            legacy
+                .select(Path::new("hello.txt"), Access::Write)
+                .is_err()
+        );
+        assert!(
+            legacy
+                .select(&f.path("second/a.txt"), Access::Read)
+                .is_err()
+        );
         let bytes = legacy.encode(&protected)?;
         assert_eq!(LocalPolicy::decode(&bytes, &protected)?, legacy);
 
@@ -377,7 +397,11 @@ mod tests {
             assert_eq!(selected.root_index(), root_index);
             assert_eq!(selected.relative(), Path::new(expected));
         }
-        assert!(policy.select(&f.path("second/a.txt"), Access::Write).is_err());
+        assert!(
+            policy
+                .select(&f.path("second/a.txt"), Access::Write)
+                .is_err()
+        );
         for request in [
             f.path("first-sibling/a.txt"),
             f.path("state/credential.json"),
@@ -387,10 +411,25 @@ mod tests {
         ] {
             assert!(policy.select(&request, Access::Read).is_err());
         }
-        assert!(policy.select_move(Path::new("old"), Path::new("new")).is_ok());
-        assert!(policy.select_move(Path::new("old"), &f.path("second/new")).is_err());
-        assert!(policy.select_move(Path::new("old"), &f.path("third/new")).is_err());
-        assert_eq!(LocalPolicy::decode(&policy.encode(&protected)?, &protected)?, policy);
+        assert!(
+            policy
+                .select_move(Path::new("old"), Path::new("new"))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .select_move(Path::new("old"), &f.path("second/new"))
+                .is_err()
+        );
+        assert!(
+            policy
+                .select_move(Path::new("old"), &f.path("third/new"))
+                .is_err()
+        );
+        assert_eq!(
+            LocalPolicy::decode(&policy.encode(&protected)?, &protected)?,
+            policy
+        );
         Ok(())
     }
 
@@ -414,8 +453,13 @@ mod tests {
         while let Some(parent) = top.parent() {
             top = parent;
         }
-        assert!(LocalPolicy::selected(vec![(top.to_owned(), true)], vec![], vec![], &protected).is_err());
-        assert!(LocalPolicy::selected(vec![(f.path("first"), false)], vec![], vec![], &[]).is_err());
+        assert!(
+            LocalPolicy::selected(vec![(top.to_owned(), true)], vec![], vec![], &protected)
+                .is_err()
+        );
+        assert!(
+            LocalPolicy::selected(vec![(f.path("first"), false)], vec![], vec![], &[]).is_err()
+        );
         let policy = LocalPolicy::from_legacy(&f.path("first"), false, vec![], vec![], &protected)?;
         let mut record = serde_json::to_value(&policy)?;
         for (key, value) in [
@@ -434,9 +478,25 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(f.path("first"), f.path("alias"))?;
-            assert!(LocalPolicy::selected(vec![(f.path("first"), false), (f.path("alias"), true)], vec![], vec![], &protected).is_err());
+            assert!(
+                LocalPolicy::selected(
+                    vec![(f.path("first"), false), (f.path("alias"), true)],
+                    vec![],
+                    vec![],
+                    &protected
+                )
+                .is_err()
+            );
             std::os::unix::fs::symlink(f.path("state"), f.path("state-alias"))?;
-            assert!(LocalPolicy::selected(vec![(f.path("state-alias"), true)], vec![], vec![], &protected).is_err());
+            assert!(
+                LocalPolicy::selected(
+                    vec![(f.path("state-alias"), true)],
+                    vec![],
+                    vec![],
+                    &protected
+                )
+                .is_err()
+            );
         }
         Ok(())
     }
