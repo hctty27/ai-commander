@@ -62,6 +62,104 @@ The versioned v0.2.3 repair route is also available at
 `https://ai-commander.hcsi.cc/install/v0.2.3/windows-repair.ps1`. The repair operation asks for local approval and does not silently change an
 existing boot task into a sign-in task or widen a device grant.
 
+## v0.3.0 candidate (not yet published or activated)
+
+The following behavior is implemented and has passed isolated native Windows
+tests, including an actual ordinary Windows account, the real previously
+published v0.2.3 agent/tray archive, and a synthetic exact new package.
+It is **not** a release announcement. The current public v0.2.3 commands above
+remain unchanged until a separately verified v0.3.0 release and hosted
+activation.
+
+### Local MCP without Cloud
+
+The standalone Agent workspace includes the native local stdio MCP entrypoint.
+After obtaining and verifying the intended Windows x64 Agent package, configure
+a local MCP-capable client to start the verified executable:
+
+```powershell
+& 'C:\path\to\verified\agent.exe' mcp --confirm-local-os-user-access --cwd 'C:\path\to\working-directory'
+```
+
+This is a subprocess command for a local stdio MCP client, not a cloud
+pairing command. It requires an explicit ordinary current-Windows-account
+consent flag, does not need a Cloud account or pair code, and reserves stdout
+for MCP JSON-RPC. The working directory is a starting location, not a
+directory-only permission ceiling. Actual Windows ACLs and protected local
+installation/control paths remain enforced; the process does not elevate
+itself. The verified native tool subset includes 18 file, owned terminal and
+search operations. It does not claim all original tools or direct integration
+with every MCP client. Use an actual compatible local MCP host. EOF cleans the
+owned local session; queued cancellation prevents native dispatch.
+
+### Hosted setup and language (after v0.3.0 activation)
+
+The website will offer fixed Chinese and English setup addresses. The
+neutral one-command address remains available:
+
+```powershell
+irm https://ai-commander.hcsi.cc/install/zh/windows.ps1 | iex
+irm https://ai-commander.hcsi.cc/install/en/windows.ps1 | iex
+```
+
+Choose one command; these locale aliases are intended for the future
+activated release, not guaranteed available under current v0.2.3. Each uses
+the same verified package, current ordinary Windows account and authorization
+boundary. The local setup explains the operation and asks **once** for
+`y` or `Y` to continue; `n`, empty input or EOF cancels without stopping,
+installing or altering startup. Browser owner approval remains necessary
+for new pairing, and genuine eligible boot tasks may require their normal,
+separate Windows administrator authentication and account credentials.
+
+The chosen `zh` or `en` preference is saved separately in
+`tray-locale.txt` inside the owner-private installation after the confirmed installation and pairing validation, before startup. It
+does not modify Windows language, device permissions,
+or the pairing credential. Existing valid local consent and pairing are
+retained on update; if an authenticated status confirms revocation, one
+explicitly disclosed confirmation can also authorize an actual new owner
+pairing. Unknown/network errors do not delete or replace credentials.
+A same-version valid no-op never silently overwrites preferences. Without
+a verified saved preference, the tray follows the current Windows UI culture
+(Chinese or English).
+
+### Tray updates and safe stop
+
+The candidate native tray adds a localized **Check for updates** menu item,
+using the existing single modeless status window. The local check displays
+the independently stamped installed version and the currently published
+stable Windows version from the fixed official HTTPS release channel. It
+does not send a device bearer token, follow metadata-provided links, or
+silently reinstall or downgrade. Unsupported custom release origins, unknown
+versions, malformed metadata and network errors do not trigger an upgrade.
+
+When a newer approved release becomes available, **Update now** opens a
+visible ordinary Windows PowerShell installer. The exact immutable script
+bytes are checked against the published SHA-256 before invocation. The
+installer asks for the one local confirmation; only after approval and
+verified package staging can the exact current owner-bound tray request a
+graceful native stop. Canceling leaves the running session and pairing alone.
+No task/process force-kill, elevation, new user identity or remote web-triggered
+update is added. If a pairing operation is already in progress, the graceful
+request may be refused; use the existing visible Exit and retry when safe.
+
+The old v0.2.3 tray has no verified owner-bound stop endpoint. If it is running, its first
+upgrade requires **Exit** once from the current tray (or Ctrl+C from an
+explicit foreground agent), then rerun the approved installer. Subsequent
+compatible v0.3+ trays can request graceful stopping automatically after
+local approval; failure or timeout is reported instead of force termination.
+Startup definition, device name, local consent and pairing are preserved.
+
+Actual candidate tests verified the native named stop event and cleanup of
+an owned process, typed locale preference and pairing preservation, exact
+local consent/cancellation, native single-window update presentation, and the
+previous public v0.2.3-to-candidate update/repair path. The hosted synthetic
+account has no interactive Explorer notification session; it cannot certify
+a real sign-in startup after reboot. Actual prior v0.2.1 sign-in reboot was
+verified on Windows 11. Windows 10 x64 and genuine unattended boot before
+sign-in have not been separately verified on a real device. A standard
+eligible-account boot task and a filtered-administrator sign-in tray remain
+distinct startup paths.
+
 ## Legacy restricted installations (v1/v2 local receipts)
 
 The following manual directory and command policy instructions describe
