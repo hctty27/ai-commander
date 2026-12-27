@@ -385,6 +385,20 @@ enum OsUserOperation {
     Pair,
     Verify,
     Runtime,
+    Resume,
+    Probe,
+}
+#[cfg(any(target_os = "linux", windows))]
+impl OsUserOperation {
+    fn runtime_mode(self) -> Option<ai_commander::full_runtime_client::RuntimeMode> {
+        use ai_commander::full_runtime_client::RuntimeMode;
+        match self {
+            Self::Runtime => Some(RuntimeMode::Once),
+            Self::Resume => Some(RuntimeMode::Resume),
+            Self::Probe => Some(RuntimeMode::Probe),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RemoteMode {
@@ -445,12 +459,16 @@ fn main() -> Result<()> {
                 Some("--pair-os-user") => Some(OsUserOperation::Pair),
                 Some("--verify-os-user") => Some(OsUserOperation::Verify),
                 Some("--run-os-user") => Some(OsUserOperation::Runtime),
+                Some("--resume-os-user") => Some(OsUserOperation::Resume),
+                Some("--probe-os-user-ready") => Some(OsUserOperation::Probe),
                 _ => None,
             } {
                 let message = match operation {
                     OsUserOperation::Pair => "expected remote --pair-os-user --prefix ABS",
                     OsUserOperation::Verify => "expected remote --verify-os-user --prefix ABS",
                     OsUserOperation::Runtime => "expected remote --run-os-user --prefix ABS",
+                    OsUserOperation::Resume => "expected remote --resume-os-user --prefix ABS",
+                    OsUserOperation::Probe => "expected remote --probe-os-user-ready --prefix ABS",
                 };
                 let [flag, prefix] = &args[3..] else {
                     anyhow::bail!("{message}");
@@ -819,8 +837,9 @@ async fn run_os_user_runtime(
     local: ai_commander::full_runtime_client::ValidatedOsUserLaunch,
     paired: &OsUserPairRecord,
     recheck: impl FnMut() -> Result<()>,
+    mode: ai_commander::full_runtime_client::RuntimeMode,
 ) -> Result<()> {
-    ai_commander::full_runtime_client::run_once(base, local, paired, recheck).await
+    ai_commander::full_runtime_client::run(base, local, paired, recheck, mode).await
 }
 
 #[tokio::main]

@@ -258,6 +258,93 @@ impl VerifiedFullJob {
     }
 }
 
+/// Foreground modes share the same actual native grant and kernel. Only
+/// Resume reconnects after a classified transient transport failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeMode {
+    Once,
+    Resume,
+    Probe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RuntimeExit {
+    LocalStop,
+    Revoked,
+    Shutdown,
+    Closed,
+    Retry,
+    Conflict,
+}
+
+#[derive(Debug)]
+struct RuntimeInterrupted(RuntimeExit);
+impl std::fmt::Display for RuntimeInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            RuntimeExit::LocalStop => "local runtime stop",
+            RuntimeExit::Revoked => "runtime authorization revoked",
+            RuntimeExit::Shutdown => "runtime stopped by owner",
+            RuntimeExit::Closed => "runtime connection closed",
+            RuntimeExit::Retry => "transient runtime transport failure",
+            RuntimeExit::Conflict => "runtime device already connected",
+        })
+    }
+}
+impl std::error::Error for RuntimeInterrupted {}
+fn interrupted(exit: RuntimeExit) -> anyhow::Error {
+    RuntimeInterrupted(exit).into()
+}
+
+fn close_error(code: Option<u16>) -> anyhow::Error {
+    match code {
+        Some(CLOSE_REVOKED) => interrupted(RuntimeExit::Revoked),
+        Some(CLOSE_SHUTDOWN) => interrupted(RuntimeExit::Shutdown),
+        None | Some(1000 | 1001) => interrupted(RuntimeExit::Closed),
+        Some(1006 | 1011 | 1012 | 1013) => interrupted(RuntimeExit::Retry),
+        _ => anyhow::anyhow!("runtime connection closed by policy"),
+    }
+}
+
+fn transport_error(error: tokio_tungstenite::tungstenite::Error) -> anyhow::Error {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    match error {
+        Error::Http(response) => match response.status().as_u16() {
+            409 => interrupted(RuntimeExit::Conflict),
+            429 | 502 | 503 | 504 => interrupted(RuntimeExit::Retry),
+            401 | 403 => anyhow::anyhow!("full runtime authorization refused"),
+            _ => anyhow::anyhow!("full runtime connection refused"),
+        },
+        Error::Io(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::NotConnected
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::Interrupted
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+            ) =>
+        {
+            interrupted(RuntimeExit::Retry)
+        }
+        Error::ConnectionClosed
+        | Error::AlreadyClosed
+        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            interrupted(RuntimeExit::Closed)
+        }
+        // TLS/hostname/certificate and malformed protocol/size errors are
+        // terminal, never interpreted as a retryable authorization failure.
+        _ => anyhow::anyhow!("full runtime identity or protocol validation failed"),
+    }
+}
+
 fn wire_error(_: FullRuntimeWireError) -> anyhow::Error {
     anyhow::anyhow!("full runtime transcript or job binding refused")
 }
@@ -275,9 +362,9 @@ async fn send_phase(
     );
     tokio::select! {
         biased;
-        _=signals.wait()=>anyhow::bail!("local stop during runtime handshake"),
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
         res=timeout_at(deadline, socket.send(Message::Text(text.into())))=>{
-            res.context("runtime handshake timed out")?.map_err(|_| anyhow::anyhow!("runtime handshake send failed"))?;
+            res.map_err(|_| interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
         }
     }
     Ok(())
@@ -289,11 +376,15 @@ async fn recv_phase(
 ) -> Result<FullRuntimeFrame> {
     let frame = tokio::select! {
         biased;
-        _=signals.wait()=>anyhow::bail!("local stop during runtime handshake"),
-        res=timeout_at(deadline,socket.next())=>res.context("runtime handshake timed out")?,
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+        res=timeout_at(deadline,socket.next())=>res.map_err(|_| interrupted(RuntimeExit::Retry))?,
     };
-    let Some(Ok(Message::Text(text))) = frame else {
-        anyhow::bail!("runtime handshake refused");
+    let text = match frame {
+        Some(Ok(Message::Text(text))) => text,
+        Some(Ok(Message::Close(c))) => return Err(close_error(c.map(|f| u16::from(f.code)))),
+        Some(Err(error)) => return Err(transport_error(error)),
+        None => return Err(interrupted(RuntimeExit::Closed)),
+        _ => anyhow::bail!("runtime handshake refused"),
     };
     ensure!(
         text.len() <= FULL_RUNTIME_HANDSHAKE_MAX_FRAME,
@@ -323,23 +414,105 @@ async fn reply(
     );
     tokio::select! {
         biased;
-        _=signals.wait()=>anyhow::bail!("local stop during runtime reply"),
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
         res=timeout(CONNECT_TIMEOUT,socket.send(Message::Text(text.into())))=>{
-            res.context("runtime reply timed out")?.map_err(|_| anyhow::anyhow!("runtime reply send failed"))?;
+            res.map_err(|_| interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
         }
     }
     Ok(())
 }
 
-// Staged foreground run: one session only. Loss/revocation/stop does not
-// retry or downgrade. The native installed-object guard remains held by
-// the binary through this function; local_recheck verifies it before every
-// new admitted job. The real typed kernel is constructed before Ready.
-pub async fn run_once(
-    base: Url,
-    local: ValidatedOsUserLaunch,
+// Actual probe readiness: after ReadyAck, a control ping/pong traverses
+// the published runtime connection. No tool is invoked in probe mode.
+async fn probe_ready(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    stamp: &FullRuntimeStamp,
+) -> Result<()> {
+    use tokio_tungstenite::tungstenite::Error;
+    let nonce = secret().into_bytes();
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    tokio::select! {
+        biased;
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+        res=timeout_at(deadline,socket.send(Message::Ping(nonce.clone().into())))=>{
+            res.map_err(|_| interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+        }
+    }
+    loop {
+        let message = tokio::select! {
+            biased;
+            _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+            res=timeout_at(deadline,socket.next())=>res.map_err(|_| interrupted(RuntimeExit::Retry))?,
+        };
+        match message {
+            Some(Ok(Message::Pong(p))) if p.as_ref() == nonce.as_slice() => break,
+            Some(Ok(Message::Pong(_))) => anyhow::bail!("runtime probe pong mismatch"),
+            Some(Ok(Message::Ping(p))) => {
+                timeout_at(deadline, socket.send(Message::Pong(p)))
+                    .await
+                    .map_err(|_| interrupted(RuntimeExit::Retry))?
+                    .map_err(transport_error)?;
+            }
+            Some(Ok(Message::Text(text))) => {
+                let job: FullRuntimeJob = serde_json::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("runtime probe received invalid job"))?;
+                ensure!(stamp.matches_job(&job), "runtime probe job binding refused");
+                reply(
+                    socket,
+                    signals,
+                    stamp,
+                    job.id,
+                    fail("native readiness probe; no tool was executed"),
+                )
+                .await?;
+                anyhow::bail!("runtime readiness probe interrupted by a tool request");
+            }
+            Some(Ok(Message::Close(c))) => return Err(close_error(c.map(|f| u16::from(f.code)))),
+            Some(Err(error)) => return Err(transport_error(error)),
+            None => return Err(interrupted(RuntimeExit::Closed)),
+            _ => anyhow::bail!("runtime probe received unexpected frame"),
+        }
+    }
+    // A probe is successful only after a real normal close handshake;
+    // then run_session still confirms owned native kernel cleanup.
+    let close_deadline = Instant::now() + CONNECT_TIMEOUT;
+    timeout_at(close_deadline, socket.send(Message::Close(None)))
+        .await
+        .map_err(|_| interrupted(RuntimeExit::Retry))?
+        .map_err(transport_error)?;
+    loop {
+        let message = tokio::select! {
+            biased;
+            _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+            res=timeout_at(close_deadline,socket.next())=>res.map_err(|_| interrupted(RuntimeExit::Retry))?,
+        };
+        match message {
+            Some(Ok(Message::Close(c))) => {
+                ensure!(
+                    matches!(c.map(|f| u16::from(f.code)), None | Some(1000 | 1001)),
+                    "runtime probe close rejected"
+                );
+                return Ok(());
+            }
+            Some(Err(Error::ConnectionClosed)) => return Ok(()),
+            // A bare socket EOF, job, or abnormal frame is not an
+            // acknowledged graceful probe stop.
+            _ => anyhow::bail!("runtime probe close was not acknowledged"),
+        }
+    }
+}
+
+// Each session rebuilds the actual native kernel and exact nonce/generation;
+// no process or search ownership crosses a transport boundary.
+async fn run_session(
+    base: &Url,
+    local: &ValidatedOsUserLaunch,
     paired: &OsUserPairRecord,
-    mut local_recheck: impl FnMut() -> Result<()>,
+    local_recheck: &mut impl FnMut() -> Result<()>,
+    signals: &mut LocalStop,
+    mode: RuntimeMode,
+    reached_ready: &mut bool,
 ) -> Result<()> {
     local.validate_current()?;
     local_recheck()?;
@@ -374,15 +547,14 @@ pub async fn run_once(
         .max_message_size(Some(FULL_RUNTIME_MAX_FRAME))
         .max_frame_size(Some(FULL_RUNTIME_MAX_FRAME));
     let connector = crate::tls_client::websocket_connector()?;
-    let mut signals = LocalStop::new()?;
     let connected = tokio::select! {
         biased;
-        _=signals.wait()=>return Ok(()),
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
         result=timeout(CONNECT_TIMEOUT,connect_async_tls_with_config(request,Some(config),false,connector))=>result,
     };
     let (mut socket, _) = connected
-        .context("full runtime connection timed out")?
-        .map_err(|_| anyhow::anyhow!("full runtime connection refused"))?;
+        .map_err(|_| interrupted(RuntimeExit::Retry))?
+        .map_err(transport_error)?;
     let deadline = Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
     let device_id = paired.device_id();
     let access_grant = paired.access_grant().clone();
@@ -395,8 +567,8 @@ pub async fn run_once(
         execution_contract,
     };
     let mut transcript = FullRuntimeTranscript::begin(&hello).map_err(wire_error)?;
-    send_phase(&mut socket, &mut signals, deadline, &hello).await?;
-    let challenge = recv_phase(&mut socket, &mut signals, deadline).await?;
+    send_phase(&mut socket, signals, deadline, &hello).await?;
+    let challenge = recv_phase(&mut socket, signals, deadline).await?;
     transcript.observe(&challenge).map_err(wire_error)?;
     let FullRuntimeFrame::Challenge {
         server_nonce,
@@ -413,7 +585,7 @@ pub async fn run_once(
     };
     local.validate_current()?;
     local_recheck()?;
-    let kernel = OsUserKernel::initialize(&local, &binding)?;
+    let kernel = OsUserKernel::initialize(local, &binding)?;
     // After construction every exit (including malformed/mismatched frames)
     // performs the exact owned process/search cleanup.
     let outcome: Result<()> = async {
@@ -427,37 +599,37 @@ pub async fn run_once(
         ensure!(Instant::now()<deadline,"runtime readiness deadline exceeded");
         let ready=FullRuntimeFrame::Ready {device_id,access_grant:access_grant.clone(),client_nonce:client_nonce.clone(),execution_contract,server_nonce:server_nonce.clone(),session_generation};
         transcript.observe(&ready).map_err(wire_error)?;
-        send_phase(&mut socket,&mut signals,deadline,&ready).await?;
-        let activated=recv_phase(&mut socket,&mut signals,deadline).await?;
+        send_phase(&mut socket,signals,deadline,&ready).await?;
+        let activated=recv_phase(&mut socket,signals,deadline).await?;
         transcript.observe(&activated).map_err(wire_error)?;
         let confirm=FullRuntimeFrame::ConfirmActive {device_id,access_grant,client_nonce,execution_contract,server_nonce,session_generation};
         transcript.observe(&confirm).map_err(wire_error)?;
-        send_phase(&mut socket,&mut signals,deadline,&confirm).await?;
-        let ack=recv_phase(&mut socket,&mut signals,deadline).await?;
+        send_phase(&mut socket,signals,deadline,&confirm).await?;
+        let ack=recv_phase(&mut socket,signals,deadline).await?;
         transcript.observe(&ack).map_err(wire_error)?;
         let stamp=transcript.completed_stamp().context("runtime final acknowledgement missing")?;
         ensure!(stamp==binding.stamp,"runtime final binding changed");
         local.validate_current()?;
         local_recheck()?;
+        *reached_ready = true;
+        if mode == RuntimeMode::Probe {
+            return probe_ready(&mut socket, signals, &stamp).await;
+        }
         println!("Verified native OS-user runtime ready (foreground session).");
         loop {
             let next=tokio::select! {
                 biased;
-                _=signals.wait()=>break,
-                result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.context("runtime heartbeat timed out")?,
+                _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
             };
             match next {
-                None=>break,
-                Some(Ok(Message::Close(frame)))=>{
-                    let code=frame.map(|f|u16::from(f.code));
-                    ensure!(matches!(code,None|Some(1000|1001|CLOSE_REVOKED|CLOSE_SHUTDOWN)),
-                        "runtime connection closed by policy");
-                    break;
-                }
+                None=>return Err(interrupted(RuntimeExit::Closed)),
+                Some(Ok(Message::Close(frame)))=>return Err(close_error(frame.map(|f|u16::from(f.code)))),
+                Some(Err(error))=>return Err(transport_error(error)),
                 Some(Ok(Message::Ping(p)))=>{
                     timeout(CONNECT_TIMEOUT,socket.send(Message::Pong(p))).await
-                        .context("runtime heartbeat reply timed out")?
-                        .map_err(|_|anyhow::anyhow!("runtime heartbeat reply failed"))?;
+                        .map_err(|_| interrupted(RuntimeExit::Retry))?
+                        .map_err(transport_error)?;
                 }
                 Some(Ok(Message::Pong(_)))=>{}
                 Some(Ok(Message::Text(text)))=>{
@@ -469,22 +641,227 @@ pub async fn run_once(
                     match transcript.check_job(&job) {
                         Ok(())=>{}
                         Err(FullRuntimeWireError::DuplicateJob)=>{
-                            reply(&mut socket,&mut signals,&stamp,job.id,fail("duplicate job ID; not executed again")).await?;
+                            reply(&mut socket,signals,&stamp,job.id,fail("duplicate job ID; not executed again")).await?;
                             continue;
                         }
                         Err(error)=>return Err(wire_error(error)),
                     }
                     let verified=VerifiedFullJob{stamp:stamp.clone(),job};
                     let result=kernel.invoke(&verified);
-                    reply(&mut socket,&mut signals,&stamp,verified.id(),result).await?;
+                    reply(&mut socket,signals,&stamp,verified.id(),result).await?;
                 }
                 _=>anyhow::bail!("runtime connection or frame failed"),
             }
         }
-        Ok(())
     }.await;
     transcript.abort();
-    let cleaned = kernel.disconnect();
-    // Do not reconnect or resubmit an uncertain operation.
-    outcome.and(cleaned)
+    // A failed cleanup is terminal even if the network failure was
+    // otherwise transient. Never reconnect with uncertain owned children.
+    kernel
+        .disconnect()
+        .context("native runtime owned cleanup failed")?;
+    outcome
+}
+
+fn next_backoff(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_secs(30))
+}
+
+fn bounded_conflict_wait(
+    delay: Duration,
+    since: Option<Instant>,
+    now: Instant,
+) -> Result<Duration> {
+    let Some(since) = since else {
+        return Ok(delay);
+    };
+    let limit = since + Duration::from_secs(30);
+    ensure!(
+        now < limit,
+        "previous runtime connection did not release within bound"
+    );
+    Ok(delay.min(limit.saturating_duration_since(now)))
+}
+
+pub async fn run(
+    base: Url,
+    local: ValidatedOsUserLaunch,
+    paired: &OsUserPairRecord,
+    mut local_recheck: impl FnMut() -> Result<()>,
+    mode: RuntimeMode,
+) -> Result<()> {
+    let mut signals = LocalStop::new()?;
+    let mut delay = Duration::from_secs(1);
+    let mut conflicts_since: Option<Instant> = None;
+    loop {
+        let mut reached_ready = false;
+        let outcome = run_session(
+            &base,
+            &local,
+            paired,
+            &mut local_recheck,
+            &mut signals,
+            mode,
+            &mut reached_ready,
+        )
+        .await;
+        if reached_ready {
+            delay = Duration::from_secs(1);
+            conflicts_since = None;
+        }
+        match outcome {
+            Ok(()) => {
+                ensure!(
+                    mode == RuntimeMode::Probe,
+                    "runtime stopped without an explicit outcome"
+                );
+                println!("Verified native OS-user readiness probe completed and stopped.");
+                return Ok(());
+            }
+            Err(error) => {
+                let Some(exit) = error
+                    .downcast_ref::<RuntimeInterrupted>()
+                    .map(|value| value.0)
+                else {
+                    // Local validation, kernel cleanup, protocol, TLS or
+                    // authorization error: terminal; never automatic retry.
+                    return Err(error);
+                };
+                if mode == RuntimeMode::Probe {
+                    return Err(error.context("native readiness probe did not complete"));
+                }
+                match exit {
+                    RuntimeExit::LocalStop | RuntimeExit::Revoked | RuntimeExit::Shutdown => {
+                        println!("{}", RuntimeInterrupted(exit));
+                        return Ok(());
+                    }
+                    RuntimeExit::Closed if mode == RuntimeMode::Once && reached_ready => {
+                        return Ok(());
+                    }
+                    _ if mode != RuntimeMode::Resume => return Err(error),
+                    _ => {}
+                }
+                // A startup can follow a real native readiness probe whose
+                // relay-side close is still finalizing. Waiting never evicts
+                // another session. Once a conflict was observed, keep the
+                // same absolute bound until a real ReadyAck, even if an
+                // intervening transport failure occurs.
+                if exit == RuntimeExit::Conflict && conflicts_since.is_none() {
+                    conflicts_since = Some(Instant::now());
+                }
+                let wait = bounded_conflict_wait(delay, conflicts_since, Instant::now())?;
+                println!(
+                    "Native runtime reconnecting after {}s (no job resubmission).",
+                    wait.as_secs()
+                );
+                tokio::select! {
+                    biased;
+                    _=signals.wait()=>return Ok(()),
+                    _=tokio::time::sleep(wait)=>{}
+                }
+                delay = next_backoff(delay);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::io::{Error as IoError, ErrorKind};
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError, http::Response};
+
+    fn interruption(error: anyhow::Error) -> Option<RuntimeExit> {
+        error
+            .downcast_ref::<RuntimeInterrupted>()
+            .map(|value| value.0)
+    }
+
+    #[test]
+    fn runtime_classifies_only_typed_transient_errors() {
+        for code in [401, 403, 400, 404, 302] {
+            let response = Response::builder().status(code).body(None).unwrap();
+            assert_eq!(
+                interruption(transport_error(Error::Http(Box::new(response)))),
+                None
+            );
+        }
+        for code in [429, 502, 503, 504] {
+            let response = Response::builder().status(code).body(None).unwrap();
+            assert_eq!(
+                interruption(transport_error(Error::Http(Box::new(response)))),
+                Some(RuntimeExit::Retry)
+            );
+        }
+        let duplicate = Response::builder().status(409).body(None).unwrap();
+        assert_eq!(
+            interruption(transport_error(Error::Http(Box::new(duplicate)))),
+            Some(RuntimeExit::Conflict)
+        );
+        assert_eq!(
+            interruption(transport_error(Error::Io(IoError::from(
+                ErrorKind::TimedOut
+            )))),
+            Some(RuntimeExit::Retry)
+        );
+        assert_eq!(
+            interruption(transport_error(Error::Io(IoError::from(
+                ErrorKind::PermissionDenied
+            )))),
+            None
+        );
+        assert_eq!(
+            interruption(transport_error(Error::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake
+            ))),
+            Some(RuntimeExit::Closed)
+        );
+        assert_eq!(
+            interruption(close_error(Some(CLOSE_REVOKED))),
+            Some(RuntimeExit::Revoked)
+        );
+        assert_eq!(
+            interruption(close_error(Some(CLOSE_SHUTDOWN))),
+            Some(RuntimeExit::Shutdown)
+        );
+        assert_eq!(interruption(close_error(Some(1008))), None);
+        assert_eq!(interruption(close_error(Some(4003))), None);
+        assert_eq!(
+            interruption(close_error(Some(1001))),
+            Some(RuntimeExit::Closed)
+        );
+        assert_eq!(
+            interruption(close_error(Some(1013))),
+            Some(RuntimeExit::Retry)
+        );
+    }
+
+    #[test]
+    fn backoff_is_bounded_and_resets_only_on_real_ready() {
+        let mut d = Duration::from_secs(1);
+        let mut observed = Vec::new();
+        for _ in 0..9 {
+            observed.push(d.as_secs());
+            d = next_backoff(d);
+        }
+        assert_eq!(observed, [1, 2, 4, 8, 16, 30, 30, 30, 30]);
+        let start = Instant::now();
+        assert_eq!(
+            bounded_conflict_wait(
+                Duration::from_secs(30),
+                Some(start),
+                start + Duration::from_secs(29)
+            )
+            .unwrap(),
+            Duration::from_secs(1)
+        );
+        assert!(
+            bounded_conflict_wait(
+                Duration::from_secs(1),
+                Some(start),
+                start + Duration::from_secs(30)
+            )
+            .is_err()
+        );
+    }
 }

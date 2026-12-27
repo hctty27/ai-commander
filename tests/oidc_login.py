@@ -1098,13 +1098,89 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         with sqlite3.connect(named_db) as con:
             confirms=con.execute("SELECT count(*) FROM audit WHERE json_extract(event_json,'$.device')=? AND json_extract(event_json,'$.event')='full_runtime_handshake' AND json_extract(event_json,'$.outcome')='native_contract_confirmed'",(native_id,)).fetchone()[0]
         check('only two actual native sessions acquired runtime contract',confirms==2)
-        st,_,_=req(issuer+'/device/revoke',obj={'device_id':native_id},headers=full_headers)
-        check('signed owner can revoke actual installed active runtime',st==200)
+        st,b,_=req(issuer+'/device/disconnect',obj={'device_id':native_id},headers=full_headers)
+        check('owner stops second actual one-shot runtime before lifecycle proof',st==200 and b.get('isError') is not True)
         stop_native_runtime(runtime_proc,runtime_output)
-        denied_output=native_call(native_bin,['remote','--run-os-user','--prefix',str(native_prefix)],False)
-        check('actual revoked native device cannot activate and cannot modify local receipt',
-              b'Verified native OS-user runtime ready' not in denied_output and native_token.encode() not in denied_output
-              and native_id not in ids_for(dyn2) and native_local_unchanged())
+        wait_status(native_offline,'second native one-shot runtime is offline')
+        probe_output=native_call(native_bin,['remote','--probe-os-user-ready','--prefix',str(native_prefix)],True,
+                                 b'Verified native OS-user readiness probe completed and stopped.')
+        # Start persistent native runtime immediately after successful probe,
+        # without owner-offline polling, credentials, or guessed delay.
+        check('native readiness probe returns only after actual handshake, control pong and owned stop',
+              native_token.encode() not in probe_output and native_local_unchanged()
+              and native_marker()==(0,'os_user_native_v1'))
+        def resume_runtime(suffix, contend=False):
+            log=pathlib.Path(td)/('native-resume-'+suffix+'.log')
+            def spawn():
+                with log.open('wb') as output:
+                    p=subprocess.Popen([str(native_bin),'remote','--resume-os-user','--prefix',str(native_prefix)],
+                                       env=native_env,stdout=output,stderr=subprocess.STDOUT)
+                procs.append(p)
+                return p
+            if contend:
+                # Real authenticated slot reservation, never a fake Ready or
+                # ConfirmActive. The competing local runtime may only wait.
+                with RawFullWs(native_token,runtime_header) as occupied:
+                    runtime_ready(occupied,runtime_hello(native_id,native_grant))
+                    p=spawn()
+                    wait_status(lambda:log.exists() and b'Native runtime reconnecting after ' in log.read_bytes(),
+                                'initial actual runtime conflict waits without evicting authenticated slot')
+                    check('raw reserved slot remains pending while native waits',not native_online() and p.poll() is None)
+            else:
+                p=spawn()
+            def ready_count():
+                raw=log.read_bytes()
+                assert len(raw)<=8192 and native_token.encode() not in raw,'unsafe native lifecycle transcript'
+                return raw.count(b'Verified native OS-user runtime ready (foreground session).')
+            wait_status(lambda:p.poll() is None and ready_count()==1 and native_online(),
+                        'actual persistent native process reaches first ReadyAck and online state')
+            return p,log,ready_count
+        resume_proc,resume_log,resume_ready_count=resume_runtime('restart')
+        resume_os_pid=resume_proc.pid
+        resumed_child=native_tool('start_process',{'command':'sleep 60','timeout_ms':50})
+        resumed_pid=resumed_child['structuredContent']['pid']
+        resumed_identity=process_identity(resumed_pid)
+        assert resumed_identity is not None,'persistent runtime owned child missing'
+        # Actual relay process interruption with preserved fixture SQLite,
+        # then a fresh server. No fake socket or credential rewrite.
+        named_proc.terminate();named_proc.wait(timeout=5)
+        wait_status(lambda:process_identity(resumed_pid)!=resumed_identity,
+                    'transient relay loss cleans actual owned native child before reconnect')
+        wait_status(lambda:b'Native runtime reconnecting after ' in resume_log.read_bytes(),
+                    'actual persistent native uses classified bounded reconnect, not a new pair')
+        check('same persistent native OS process waits across transient relay outage',
+              resume_proc.poll() is None and resume_proc.pid==resume_os_pid and native_local_unchanged())
+        named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
+        wait_status(lambda:resume_proc.poll() is None and resume_ready_count()==2 and native_online(),
+                    'same actual persistent native process negotiates fresh generation after real relay restart')
+        check('real reconnect preserves selected grant, token, local bytes and runtime contract',
+              resume_proc.pid==resume_os_pid and native_binding()==(*expected_native_binding[:-1],0)
+              and native_marker()==(0,'os_user_native_v1') and native_local_unchanged()
+              and native_id in ids_for(dyn2) and native_id not in ids_for(access))
+        check('actual fresh runtime session still serves ordinary selected-client file',
+              outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
+        sessions=native_tool('list_sessions')
+        check('transient reconnect does not retain or replay prior owned terminal session',
+              not any(x['pid']==resumed_pid for x in sessions['structuredContent']['sessions']))
+        st,b,_=req(issuer+'/device/disconnect',obj={'device_id':native_id},headers=full_headers)
+        check('owner disconnect terminates persistent foreground instead of reconnecting',st==200 and b.get('isError') is not True)
+        assert resume_proc.wait(timeout=15)==0,'persistent runtime did not stop cleanly'
+        wait_status(native_offline,'actual persistent runtime owner disconnect remains offline')
+        time.sleep(.35)
+        check('intentional owner disconnect never schedules a retry',
+              resume_ready_count()==2 and b'runtime stopped by owner' in resume_log.read_bytes())
+        resume_proc,resume_log,resume_ready_count=resume_runtime('revoke',contend=True)
+        st,_,_=req(issuer+'/device/revoke',obj={'device_id':native_id},headers=full_headers)
+        check('signed owner can revoke actual persistent active runtime',st==200)
+        assert resume_proc.wait(timeout=15)==0,'revoked persistent runtime did not stop cleanly'
+        time.sleep(.35)
+        check('intentional revocation is terminal and never schedules a retry',
+              resume_ready_count()==1 and b'runtime authorization revoked' in resume_log.read_bytes()
+              and native_id not in ids_for(dyn2))
+        denied_output=native_call(native_bin,['remote','--resume-os-user','--prefix',str(native_prefix)],False)
+        check('actual revoked native account cannot reconnect or change local receipt',
+              b'Verified native OS-user runtime ready' not in denied_output and b'Native runtime reconnecting' not in denied_output
+              and native_token.encode() not in denied_output and native_local_unchanged())
         # A different dormant device is revoked after challenge, before confirm.
         mid,mid_v=full_start('synthetic-full-revoke-mid-handshake')
         assert req(issuer+'/device/approve',obj={'user_code':mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
