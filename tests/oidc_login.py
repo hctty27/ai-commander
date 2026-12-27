@@ -643,6 +643,38 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         st,b,_=client_tool(access,'who_am_i')
         check('unbound client usage aggregate also excludes pending bound device',st==200 and b['result']['structuredContent']['usage']['paired_devices']==len(ids_for(access)))
 
+        def run_actual_wrapper():
+            from linux_native_final_wrapper import execute as actual_wrapper_execute
+            def wrapper_pair(code):
+                st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
+                eligible={row['client_id'] for row in opts.get('eligible_clients',[])}
+                check('actual wrapper browser signed owner verifies exact full request and eligible client',
+                      st==200 and opts['requested_access']==mode and opts['selected_client_id'] is None and dynamic in eligible)
+                st,approved,_=req(issuer+'/device/approve',obj={'user_code':code,'selected_client_id':dynamic},headers=full_headers)
+                check('actual wrapper signed owner selected exact OAuth client',
+                      st==200 and approved=={'approved':True,'requested_access':mode})
+            def wrapper_online(device_id):
+                st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+                return st==200 and any(row['id']==device_id and row['status']=='online' for row in rows)
+            def wrapper_disconnect(device_id):
+                if not wrapper_online(device_id):return
+                st,b,_=req(issuer+'/device/disconnect',obj={'device_id':device_id},headers=full_headers)
+                assert st==200 and b.get('isError') is not True
+            def wrapper_selected_read(device_id,path):
+                st,b,_=completed(client_tool(dyn2,'read_file',{'deviceId':device_id,'path':path}),
+                                 lambda cid:client_tool(dyn2,'get_tool_result',{'call_id':cid}))
+                result=b.get('result',{})
+                return (st==200 and result.get('isError') is not True
+                        and 'ACTUAL NATIVE WRAPPER SENTINEL' in '\n'.join(item.get('text','') for item in result.get('content',[]) if item.get('type')=='text')
+                        and device_id in ids_for(dyn2) and device_id not in ids_for(access))
+            wrapper_id=actual_wrapper_execute(issuer,ca_cert,BIN/'agent',wrapper_pair,wrapper_online,wrapper_disconnect,wrapper_selected_read,check)
+            check('actual wrapper fixture revoked after offline proof',req(issuer+'/device/revoke',obj={'device_id':wrapper_id},headers=full_headers)[0]==200 and wrapper_id not in ids_for(dyn2))
+        if os.environ.get('AIC_TEST_LINUX_NATIVE_WRAPPER_ONLY')=='1':
+            assert os.environ.get('AIC_TEST_LINUX_NATIVE_WRAPPER')=='1'
+            run_actual_wrapper()
+            print('PASS scoped actual wrapper after signed owner and client authorization controls',flush=True)
+            raise SystemExit(0)
+
         # Dormant full grant negotiation on actual signed named HTTPS relay.
         # The test socket is not an Executor; all frames are synthetic.
         import struct
@@ -1196,31 +1228,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
               b'Verified native OS-user runtime ready' not in denied_output and b'Native runtime reconnecting' not in denied_output
               and native_token.encode() not in denied_output and native_local_unchanged())
         if os.environ.get('AIC_TEST_LINUX_NATIVE_WRAPPER')=='1':
-            from linux_native_final_wrapper import execute as actual_wrapper_execute
-            def wrapper_pair(code):
-                st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
-                eligible={row['client_id'] for row in opts.get('eligible_clients',[])}
-                check('actual wrapper browser signed owner verifies exact full request and eligible client',
-                      st==200 and opts['requested_access']==mode and opts['selected_client_id'] is None and dynamic in eligible)
-                st,approved,_=req(issuer+'/device/approve',obj={'user_code':code,'selected_client_id':dynamic},headers=full_headers)
-                check('actual wrapper signed owner selected exact OAuth client',
-                      st==200 and approved=={'approved':True,'requested_access':mode})
-            def wrapper_online(device_id):
-                st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
-                return st==200 and any(row['id']==device_id and row['status']=='online' for row in rows)
-            def wrapper_disconnect(device_id):
-                if not wrapper_online(device_id):return
-                st,b,_=req(issuer+'/device/disconnect',obj={'device_id':device_id},headers=full_headers)
-                assert st==200 and b.get('isError') is not True
-            def wrapper_selected_read(device_id,path):
-                st,b,_=completed(client_tool(dyn2,'read_file',{'deviceId':device_id,'path':path}),
-                                 lambda cid:client_tool(dyn2,'get_tool_result',{'call_id':cid}))
-                result=b.get('result',{})
-                return (st==200 and result.get('isError') is not True
-                        and 'ACTUAL NATIVE WRAPPER SENTINEL' in result_text(result)
-                        and device_id in ids_for(dyn2) and device_id not in ids_for(access))
-            wrapper_id=actual_wrapper_execute(issuer,ca_cert,native_agent,wrapper_pair,wrapper_online,wrapper_disconnect,wrapper_selected_read,check)
-            check('actual wrapper fixture revoked after offline proof',req(issuer+'/device/revoke',obj={'device_id':wrapper_id},headers=full_headers)[0]==200 and wrapper_id not in ids_for(dyn2))
+            run_actual_wrapper()
         # A different dormant device is revoked after challenge, before confirm.
         mid,mid_v=full_start('synthetic-full-revoke-mid-handshake')
         assert req(issuer+'/device/approve',obj={'user_code':mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
