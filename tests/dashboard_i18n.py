@@ -1,4 +1,4 @@
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 import json, os, hashlib
 from pathlib import Path
 root=Path(__file__).resolve().parent.parent
@@ -46,7 +46,7 @@ with sync_playwright() as p:
  assert page.locator('#lang-zh').get_attribute('aria-checked')=='true'
  page.keyboard.press('ArrowDown');page.keyboard.press('Escape')
  page.get_by_role('menu').wait_for(state='hidden')
- page.wait_for_function("document.activeElement.id==='language-trigger'", timeout=3000)
+ expect(trigger).to_be_focused(timeout=3000)
  assert page.evaluate('document.activeElement.id')=='language-trigger'
  page.locator('#language-trigger').click()
  page.locator('#lang-en').click();assert page.locator('#oidc-link').inner_text()=='Sign in with Google'
