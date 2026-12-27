@@ -418,6 +418,14 @@ impl Relay {
                 "/install/v0.1.0/windows.ps1",
                 get(install_windows_v010).head(reject_install_head),
             )
+            .route(
+                "/install/v0.2.0/linux.sh",
+                get(install_linux_current).head(reject_install_head),
+            )
+            .route(
+                "/install/v0.2.0/windows.ps1",
+                get(install_windows_pipe).head(reject_install_head),
+            )
             .route("/admin/session", get(admin_session_status))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
@@ -1224,7 +1232,7 @@ async fn install_linux() -> Response {
 async fn install_linux_current() -> Response {
     web_asset(
         "text/plain; charset=utf-8",
-        include_str!("../scripts/install-remote-linux-current.sh"),
+        include_str!("../scripts/install-remote-linux-v0.2.0.sh"),
     )
 }
 async fn install_windows() -> Response {
@@ -1238,7 +1246,7 @@ async fn install_windows() -> Response {
 // The versioned raw script remains byte-for-byte unchanged.
 const WINDOWS_PIPE_SCRIPT: &str = concat!(
     "& {\n",
-    include_str!("../scripts/install-remote-windows-current.ps1"),
+    include_str!("../scripts/install-remote-windows-v0.2.0.ps1"),
     "\n}\n"
 );
 async fn install_windows_pipe() -> Response {
@@ -3703,16 +3711,30 @@ mod installer_routes_tests {
                 true,
             ),
             (
+                "/install/v0.2.0/linux.sh",
+                include_bytes!("../scripts/install-remote-linux-v0.2.0.sh").as_slice(),
+                "936ef1244132b1870204790262e34d9da7111d4811902afb6823cefd44cbe0c3",
+                false,
+                false,
+            ),
+            (
+                "/install/v0.2.0/windows.ps1",
+                WINDOWS_PIPE_SCRIPT.as_bytes(),
+                "c83bcb58c2649bd2377ec4de4068b9e69789bcb01f64878805cd8f6d13a9bab9",
+                false,
+                true,
+            ),
+            (
                 "/install/linux.sh",
-                include_bytes!("../scripts/install-remote-linux-current.sh").as_slice(),
-                "d549f467e80b5adc271e751f22e70da3e48a93aea352e06460e624ead8d7f4c8",
+                include_bytes!("../scripts/install-remote-linux-v0.2.0.sh").as_slice(),
+                "936ef1244132b1870204790262e34d9da7111d4811902afb6823cefd44cbe0c3",
                 true,
                 false,
             ),
             (
                 "/install/windows.ps1",
                 WINDOWS_PIPE_SCRIPT.as_bytes(),
-                "b98d9d5d4f6756d36ee38d1041c9b791b79a8ea304a5b1d82256237e644c18cd",
+                "c83bcb58c2649bd2377ec4de4068b9e69789bcb01f64878805cd8f6d13a9bab9",
                 true,
                 true,
             ),
@@ -3748,23 +3770,26 @@ mod installer_routes_tests {
             // approved shortened browser command no longer includes this hash.
             assert_eq!(hash, published_hash);
             if wrapped {
-                let raw = if short {
-                    include_bytes!("../scripts/install-remote-windows-current.ps1").as_slice()
+                let (raw, wrapper_hash) = if path.starts_with("/install/v0.1.0/") {
+                    (
+                        include_bytes!("../scripts/install-remote-windows-v0.1.0.ps1").as_slice(),
+                        "bffba6008a6949a7b59b24994a450a061e39ed81220829611516000ebda2b9aa",
+                    )
                 } else {
-                    include_bytes!("../scripts/install-remote-windows-v0.1.0.ps1").as_slice()
+                    (
+                        include_bytes!("../scripts/install-remote-windows-v0.2.0.ps1").as_slice(),
+                        "078f7494e312848b2463423e85f8416fb52cc48e45efc2e1fa0f140de1512151",
+                    )
                 };
                 assert_eq!(script, raw);
-                assert_eq!(
-                    format!("{:x}", Sha256::digest(&bytes)),
-                    "bffba6008a6949a7b59b24994a450a061e39ed81220829611516000ebda2b9aa"
-                );
+                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), wrapper_hash);
             }
             assert!(!js.contains(&hash));
             assert_eq!(
                 js.contains(&format!("https://ai-commander.hcsi.cc{path}")),
                 short
             );
-            if short || path.starts_with("/install/v0.1.0/") {
+            if short || path.starts_with("/install/v0.1.0/") || path.starts_with("/install/v0.2.0/") {
                 assert_eq!(
                     client.head(&url).send().await.unwrap().status(),
                     StatusCode::METHOD_NOT_ALLOWED

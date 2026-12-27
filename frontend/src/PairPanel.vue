@@ -58,7 +58,7 @@ async function approve(){
       <button type="button" id="copy-install" class="ghost install-copy" @click="copy(commands[os])">{{ text('Copy command') }}</button>
     </div>
     <p class="subtle">{{ text('The command downloads and directly executes the installer over HTTPS. The installer verifies the package checksum before installation; the command does not separately verify the downloaded script.') }}</p>
-    <p class="notice">{{ text('Select the directories and permissions on this device. After pairing, confirm background startup locally.') }}</p>
+    <p class="notice">{{ text('Confirm access for your current OS account on the device, then select the MCP client during pairing. Action approvals remain separate. Background startup requires local system authorization.') }}</p>
   </div>
   <div class="step-block verify-block">
     <h3 class="pair-step">{{ text('2. Verify the device') }}</h3>

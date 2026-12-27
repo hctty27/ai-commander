@@ -14,9 +14,9 @@ CASES=[
  ("older", "v0.1.0-preview.0", "online"),
  ("equal", "v0.1.0-preview.1", "online"),
  ("newer", "v0.1.0-preview.10", "online"),
- ("stable", "v0.0.9", "online"),
- ("stable-equal", "v0.1.0", "online"),
- ("stable-newer", "v0.1.1", "online"),
+ ("stable", "v0.1.0", "online"),
+ ("stable-equal", "v0.2.0", "online"),
+ ("stable-newer", "v0.2.1", "online"),
  ("other-pre", "v0.1.0-rc.1", "online"),
  ("unknown", None, "online"),
  ("invalid", "v0.1.0-preview.01", "online"),
@@ -26,7 +26,7 @@ CASES=[
  ("build", "v0.1.0-preview.1+local.001", "online"),
 ]
 RELEASE="https://github.com/hctty27/ai-commander/releases/tag/v0.1.0-preview.1"
-STABLE_RELEASE="https://github.com/hctty27/ai-commander/releases/tag/v0.1.0"
+STABLE_RELEASE="https://github.com/hctty27/ai-commander/releases/tag/v0.2.0"
 def fixture(page):
     requests=[]
     def route(r):

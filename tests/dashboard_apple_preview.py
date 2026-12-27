@@ -88,8 +88,8 @@ with sync_playwright() as p:
                 assert page.locator(".row").count()==2 and page.locator(".badge.online").count()==1
                 visible=page.locator("body").inner_text()
                 assert not any(word in visible.lower() for word in ("beta","preview","测试版","预览版")),visible
-                assert ("在设备上选择授权目录及权限" if lang=="zh-CN" else "Select the directories and permissions on this device.") in visible
-                assert ("配对后，在本机确认后台启动" if lang=="zh-CN" else "After pairing, confirm background startup locally.") in visible
+                assert ("在设备上确认当前系统账号的访问权限" if lang=="zh-CN" else "Confirm access for your current OS account on the device") in visible
+                assert ("后台运行需在本机授权" if lang=="zh-CN" else "Background startup requires local system authorization.") in visible
                 assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
