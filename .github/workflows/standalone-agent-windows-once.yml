@@ -1,0 +1,84 @@
+name: Standalone extracted Agent Windows actual native proof
+on:
+  push:
+    branches: ['experiment/standalone-agent-windows-1']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  agent-only-native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      AIC_RELEASE_VERSION: v0.3.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Export only exact Agent subtree (no repository or Cloud)
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse 'HEAD~1^{tree}') -ne '25dbd1b6a4ffd650a4ac906252a93141aa745dbc'){throw 'wrong exact product tree'}
+          $archive=Join-Path $env:RUNNER_TEMP 'agent-standalone-proof.zip'
+          $dir=Join-Path $env:RUNNER_TEMP 'standalone-agent'
+          if(Test-Path -LiteralPath $dir){throw 'unexpected existing Agent export'}
+          git archive --format=zip --output $archive HEAD:agent
+          if($LASTEXITCODE -ne 0){throw 'Agent subtree export failed'}
+          Expand-Archive -LiteralPath $archive -DestinationPath $dir
+          if(!(Test-Path -LiteralPath (Join-Path $dir 'Cargo.lock') -PathType Leaf) -or !(Test-Path -LiteralPath (Join-Path $dir 'protocol\Cargo.toml') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $dir '.git')) -or (Test-Path -LiteralPath (Join-Path $dir 'cloud'))){throw 'not a truly isolated Agent export'}
+          Write-Output 'PASS independent standalone Agent subtree without any Cloud source or repository'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/standalone-agent/target/debug
+          key: aic-agent-export-win-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-export-win-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Verify standalone workspace and actual native build, no cloud dependency
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Set-Location (Join-Path $env:RUNNER_TEMP 'standalone-agent')
+          $metadata=(cargo +1.91.1 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json)
+          if($LASTEXITCODE -ne 0 -or @($metadata.packages).Count -ne 2 -or @($metadata.packages|Where-Object {$_.name -in @('ai-commander','ai-commander-protocol')}).Count -ne 2){throw 'unexpected standalone Agent workspace package'}
+          $tree=cargo +1.91.1 tree --locked -e normal,build
+          if($LASTEXITCODE -ne 0 -or $tree -match '(^|\s)(axum|rusqlite|rmcp|oxide-auth|oxide-auth-axum|openidconnect|axum-server) v'){throw 'unexpected Cloud runtime dependency'}
+          cargo +1.91.1 build --locked --bin agent --bin agent-tray
+          if($LASTEXITCODE -ne 0){throw 'actual extracted native build failed'}
+          cargo +1.91.1 test --locked --bin agent -- --nocapture
+          if($LASTEXITCODE -ne 0){throw 'actual extracted Agent unit tests failed'}
+          $messages=@(cargo +1.91.1 test --locked --bin agent-tray --no-run --message-format json)
+          if($LASTEXITCODE -ne 0){throw 'actual extracted tray test build failed'}
+          $harness=@($messages|ForEach-Object {try{$_|ConvertFrom-Json}catch{}}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'agent-tray' -and $_.profile.test -eq $true -and $_.executable}|ForEach-Object {$_.executable})
+          if($harness.Count -ne 1 -or !(Test-Path -LiteralPath $harness[0] -PathType Leaf)){throw 'exact extracted tray fixture missing'}
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'aic-tray-harness-path.txt'),$harness[0])
+      - name: Actual local MCP no cloud and non-elevated native file/terminal authority
+        shell: powershell
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'standalone-agent')
+          & tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe
+          if(-not $?){throw 'actual extracted local MCP proof failed'}
+      - name: Actual extracted native updater, single-window UI, locale and graceful exit
+        shell: powershell
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'standalone-agent')
+          & tests/windows_v030_installer_contract.ps1
+          if(-not $?){throw 'actual extracted locale/consent contract failed'}
+          $harness=[IO.File]::ReadAllText((Join-Path $env:RUNNER_TEMP 'aic-tray-harness-path.txt'))
+          & tests/windows_tray_update_locale_standard_account.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -Harness $harness
+          if(-not $?){throw 'actual extracted native tray proof failed'}
+      - name: Formatting of independent workspace
+        shell: powershell
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'standalone-agent')
+          cargo +1.91.1 fmt --all --check
