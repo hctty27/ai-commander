@@ -11,13 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Build exact combined relay and native binaries
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "febf932d53e13303f938976fde50dd6fe912001d"
+          test "$(git rev-parse HEAD^^)" = "febf932d53e13303f938976fde50dd6fe912001d"
           rustup toolchain install 1.91.1 --profile minimal --component rustfmt
           cargo +1.91.1 fmt --all
           git diff
@@ -44,7 +44,7 @@ jobs:
           mkdir "$d"
           cat > "$d/Dockerfile" <<'DOCKER'
           FROM ubuntu:24.04
-          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates curl && rm -rf /var/lib/apt/lists/*
           RUN useradd -m -u 1001 aic-proof && printf '%s\n' 'aic-proof ALL=(root) NOPASSWD: /usr/bin/python3 /proof/tests/linux_root_native_runtime.py *' > /etc/sudoers.d/aic-proof && chmod 0440 /etc/sudoers.d/aic-proof && visudo -cf /etc/sudoers.d/aic-proof
           DOCKER
           docker build --pull -t aic-root-synthetic-proof "$d"
