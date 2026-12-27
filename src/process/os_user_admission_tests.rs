@@ -224,10 +224,14 @@ fn complete_output(processes: &Processes, start: &Value) -> Result<String> {
             }
             drop(buffer);
         }
-        ensure!(
-            Instant::now() < deadline,
-            "actual fixture command timed out"
-        );
+        if Instant::now() >= deadline {
+            let buffer = session.output.buffer.lock().unwrap();
+            let snapshot = buffer.since(Snapshot { bytes: 0, streams: [0, 0] }).0;
+            println!("ACTUAL fixture timeout id={id} readers={} output={snapshot:?}", buffer.readers);
+            drop(buffer);
+            let _ = processes.disconnect();
+            bail!("actual fixture command timed out");
+        }
         thread::sleep(Duration::from_millis(25));
     }
 }
@@ -269,6 +273,22 @@ fn actual_os_user_admission_existing_process_lifecycle() -> Result<()> {
     let legacy = processes.invoke("start_process", &json!({"command":write}), 1000);
     assert_eq!(legacy["isError"], true);
     assert!(!fixture.0.join("sample.txt").exists());
+    #[cfg(windows)]
+    {
+        // Legacy exact-command authority remains unchanged; only built-in
+        // module discovery gets the fixed trusted system directory.
+        let command = "Set-Content -LiteralPath 'legacy.txt' -Value 'legacy'; Get-Content -LiteralPath 'legacy.txt'";
+        let mut legacy = Processes::new(fixture.0.clone());
+        legacy.set_allowed(vec![command.to_owned()]);
+        let allowed = legacy.invoke("start_process", &json!({"command":command,"timeout_ms":3000}), 1000);
+        ensure!(allowed["isError"] != true, "legacy exact command rejected: {allowed}");
+        assert!(complete_output(&legacy,&allowed)?.contains("legacy"));
+        assert_eq!(std::fs::read_to_string(fixture.0.join("legacy.txt"))?.trim(),"legacy");
+        assert_eq!(legacy.invoke("start_process", &json!({"command":write}),1000)["isError"],true);
+        assert!(!fixture.0.join("sample.txt").exists());
+        legacy.disconnect()?;
+        println!("ACTUAL_LEGACY_EXACT_CMDLET_GATE_OK");
+    }
     let start = actual_start(&processes, &grant, write)?;
     complete_output(&processes, &start)?;
     assert_eq!(

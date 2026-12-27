@@ -200,6 +200,13 @@ fn environment(root: &Path, win: &Path, sys: &Path, exe: &Path) -> Result<Vec<u1
         .context("shell parent directory missing")?
         .to_str()
         .context("non-Unicode shell directory")?;
+    // The same trusted System32 interpreter must load its built-in
+    // Cmdlets without inheriting user/profile module paths. A standard
+    // account with a cleared environment otherwise stalls during module
+    // discovery (Console-only commands can still appear healthy).
+    let modules = exe.parent().context("shell parent directory missing")?.join("Modules");
+    ensure!(modules.is_dir(), "trusted system PowerShell module directory is unavailable");
+    let module_path = modules.to_str().context("non-Unicode trusted shell module path")?;
     let drive = Path::new(win)
         .components()
         .next()
@@ -222,6 +229,7 @@ fn environment(root: &Path, win: &Path, sys: &Path, exe: &Path) -> Result<Vec<u1
         ("LOCALAPPDATA", home.to_owned()),
         ("PATH", format!("{sys_s};{shell_dir}")),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+        ("PSModulePath", module_path.to_owned()),
         ("PROGRAMDATA", home.to_owned()),
         ("SYSTEMDRIVE", drive.to_owned()),
         ("SYSTEMROOT", win.to_owned()),
