@@ -958,6 +958,21 @@ impl Processes {
                 "structuredContent":{"blocked":true,"review_required":true,"command":cmd}
             }));
         }
+        self.start_admitted(cmd, shell, timeout, verbose, limit, begin)
+    }
+
+    // Private common lifecycle; callers must complete their own local
+    // authorization before entering. The existing legacy path above retains
+    // exactly its original gate and one-time review semantics.
+    fn start_admitted(
+        &self,
+        cmd: &str,
+        shell: &str,
+        timeout: u64,
+        verbose: bool,
+        limit: u64,
+        begin: Instant,
+    ) -> Result<Value> {
         let mut m = self.sessions.lock().unwrap();
         let active = m
             .values()
@@ -1532,3 +1547,7 @@ mod tests {
         assert!(is_prompt("bash-5.2$ "));
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[path = "process/os_user_admission_tests.rs"]
+mod os_user_admission_tests;

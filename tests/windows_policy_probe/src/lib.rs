@@ -644,7 +644,7 @@ fn inspect_wrapper(
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::{
@@ -700,15 +700,15 @@ mod tests {
         "start",
     ];
 
-    fn run_ast_worker(inputs: &[&str]) -> Vec<Value> {
+    pub(crate) fn run_ast_worker(inputs: &[&str]) -> Vec<Value> {
         assert!(inputs.len() <= 32 && inputs.iter().all(|s| s.len() <= 512 && s.is_ascii()));
         // This is a hosted isolated runner test, not a remote-selected
         // executable. Fixed system path and fixed checked-in parser script.
         let system = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot"));
         let executable = system.join("System32/WindowsPowerShell/v1.0/powershell.exe");
         assert!(executable.is_file());
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("worker.ps1");
-        assert!(script.is_file());
+        // Exact checked-in fixed worker, embedded at compile time so a
+        // disposable standard account need not access the build checkout.
         let fixture = std::env::temp_dir().join(format!(
             "aic-win-parser-{}-{}",
             std::process::id(),
@@ -725,6 +725,8 @@ mod tests {
             }
         }
         let fixture = Fixture(fixture);
+        let script = fixture.0.join("worker.ps1");
+        std::fs::write(&script, include_bytes!("../worker.ps1")).unwrap();
         let marker = fixture.0.join("EXECUTION_MUST_NOT_EXIST");
         assert!(!marker.exists());
         let mut child = Command::new(&executable)

@@ -138,6 +138,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring","std",
 rustls-pemfile = "2"
 url = { version = "2", optional = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Test-only actual original-first OS-user command admission; not an agent dependency.
+brush-parser = "=0.4.0"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
