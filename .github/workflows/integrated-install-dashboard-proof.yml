@@ -1,0 +1,75 @@
+name: Integrated installer routes and approved dashboard proof
+on:
+  push:
+    branches: ['experiment/integrated-install-dashboard-20261227']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: integrated-install-dashboard-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+      - run: git diff --exit-code -- web
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
+      - if: matrix.engine == 'chromium'
+        run: python3 -u tests/dashboard_i18n.py
+      - run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
+      - run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
+      - run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-pairing-dashboard-${{ matrix.engine }}-synthetic
+          path: |
+            pair-scope-*.png
+            aic-dashboard-*.png
+            dashboard-mobile-screenshots/*.png
+            apple-dashboard-preview/*.png
+          if-no-files-found: warn
+  relay-assets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 test --locked --lib actual_dashboard_asset_negotiation_and_etags --color never -- --nocapture
+      - run: cargo +1.91.1 test --locked --lib installer_routes_tests --color never -- --nocapture
