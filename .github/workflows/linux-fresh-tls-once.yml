@@ -1,0 +1,28 @@
+name: Linux fresh install current TLS regression
+on:
+  push:
+    branches: ['test/linux-fresh-tls-combined']
+permissions:
+  contents: read
+concurrency:
+  group: linux-fresh-tls-combined-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  fresh-direct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact combined candidate
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = 436d01b899cf85bfe166eae44a3198926169c12b
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-current.sh)" = 0ab70004d5f0cf58770e3c79e55b8e07cc582ccf
+          test "$(git rev-parse HEAD:tests/online_install_linux.py)" = 44f1e8be5d4a943f17a6269781187bee7a7b50ee
+          sh -n scripts/install-remote-linux-current.sh
+      - name: Actual pinned published package and fresh selected policy TLS pipeline
+        run: sudo python3 -u tests/online_install_linux.py
