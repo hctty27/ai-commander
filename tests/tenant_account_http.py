@@ -186,7 +186,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         # actions; account HTTP fixture passes only synthetic credentials.
         if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
             from tenant_relay_matrix import execute
-            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check)
+            browser_check=None
+            if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
+                from tenant_account_browser import check_live_devices
+                browser_check=lambda:check_live_devices(issuer,A,email,password,check)
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check,browser_check=browser_check)
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
@@ -239,6 +243,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         Bnew,_=login(new_password)
         stop(proc);proc=launch(tenant)
         check('restart preserves independent migrated and email sessions',session(A)['authenticated'] and session(Bnew)['authenticated'] and introspect(oldA)['active'])
+        if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
+            from tenant_account_browser import execute as browser_execute
+            browser_execute(req,issuer,resource,ca_cert,maildir,check)
         stop(proc);proc=None
         bad=subprocess.run([str(BIN/'server'),addr,str(relaydb)],env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|base,capture_output=True,timeout=12)
         check('migrated stores cannot silently reopen in legacy mode',bad.returncode!=0)

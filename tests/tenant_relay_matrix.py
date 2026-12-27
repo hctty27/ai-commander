@@ -6,7 +6,7 @@ import hashlib,json,os,pathlib,re,secrets,select,subprocess,tempfile,time,uuid
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
 
-def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check):
+def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,browser_check=None):
     assert os.geteuid()!=0 and issuer.startswith('https://localhost:') and resource==issuer+'/mcp'
     mode='full_current_account_v1'
     Aheaders={'Cookie':A,'Origin':issuer,'X-AIC-CSRF':Acsrf}
@@ -118,6 +118,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check):
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            if browser_check:browser_check()
             for token,own,other,root,sentinel in [(A2,a,b,ar,sa),(Btoken,b,a,br,sb)]:
                 result=complete(token,tool(token,'read_file',{'path':str(root/'proof.txt')}))
                 check('implicit device resolves only own online device',not result.get('isError',False) and sentinel in message(result))

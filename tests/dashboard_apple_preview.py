@@ -102,17 +102,17 @@ with sync_playwright() as p:
                 assert page.locator(".row").count()==2 and page.locator(".badge.online").count()==1
                 visible=page.locator("body").inner_text()
                 assert not any(word in visible.lower() for word in ("beta","preview","测试版","预览版")),visible
-                assert ("本机确认系统账号权限" if lang=="zh-CN" else "Confirm OS account access locally") in visible
-                assert ("后台运行需本机授权" if lang=="zh-CN" else "background startup needs local authorization.") in visible
+                assert ("本机确认系统账号权限" if lang=="zh-CN" else "Confirm OS account access locally") not in visible
+                assert ("后台运行需本机授权" if lang=="zh-CN" else "background startup needs local authorization.") not in visible
                 assert not page.locator('a[href*="upstream-parity.md"]').count()
-                assert ("HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。" if lang=="zh-CN" else "HTTPS runs the installer directly; the package checksum is verified, not the script.") in visible
+                assert ("HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。" if lang=="zh-CN" else "HTTPS runs the installer directly; the package checksum is verified, not the script.") not in visible
                 assert page.locator("#install-command").text_content()=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh"
-                assert page.locator("#install-hint").inner_text()==("v0.2.3 · 在 Linux 终端以当前系统账户运行。" if lang=="zh-CN" else "v0.2.3 · Run in a Linux terminal as the current OS user.")
+                assert page.locator("#install-hint").count()==0
                 check_layout(page,label+"-dashboard")
                 page.screenshot(path=OUT/f"{label}-dashboard.png",animations="disabled",full_page=True)
                 page.locator("#install-windows").click()
                 assert page.locator("#install-command").text_content()=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
-                assert page.locator("#install-hint").inner_text()==("v0.2.3 · 普通权限的 64 位 PowerShell。管理员组登录后启动；标准本地账号使用开机任务。" if lang=="zh-CN" else "v0.2.3 · Non-elevated x64 PowerShell. Admin-group: sign-in startup; standard local: boot task.")
+                assert page.locator("#install-hint").count()==0
                 check_layout(page,label+"-windows")
                 if w==390 and lang=="zh-CN":page.screenshot(path=OUT/f"{label}-windows.png",animations="disabled",full_page=True)
                 page.locator("#copy-install").focus()

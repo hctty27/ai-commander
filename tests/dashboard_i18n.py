@@ -86,7 +86,9 @@ with sync_playwright() as p:
    assert hashlib.sha256((root/'scripts'/script).read_bytes()).hexdigest()==expected_hash
    assert expected_hash not in command
    assert command=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh" if platform=='linux' else command=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
-   assert ('HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。' if locale=='zh-CN' else 'HTTPS runs the installer directly; the package checksum is verified, not the script.') in page.locator('#app').inner_text()
+   assert page.locator('#install-hint').count()==0
+   assert ('HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。' if locale=='zh-CN' else 'HTTPS runs the installer directly; the package checksum is verified, not the script.') not in page.locator('#app').inner_text()
+   assert ('本机确认系统账号权限' if locale=='zh-CN' else 'Confirm OS account access locally') not in page.locator('#app').inner_text()
    assert '<test-directory>' not in command
    page.locator('#copy-install').click()
    expect(page.locator('#copy-install')).to_have_text('已复制' if locale=='zh-CN' else 'Copied')
