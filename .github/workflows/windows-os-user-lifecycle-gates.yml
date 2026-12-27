@@ -1,0 +1,28 @@
+name: Future Windows OS-user lifecycle refusal gates
+on:
+  push:
+    branches: ['experiment/windows-os-user-lifecycle-gates-*']
+permissions:
+  contents: read
+concurrency:
+  group: windows-os-user-lifecycle-gates-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gates:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Actual ordinary-account lifecycle gates, no runtime or scheduler
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($path in @('scripts/install-remote-windows-os-user-lifecycle-candidate.ps1','tests/windows_os_user_lifecycle_gates.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path,[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+          & tests/windows_os_user_lifecycle_gates.ps1
+          if(-not $?){exit 1}
