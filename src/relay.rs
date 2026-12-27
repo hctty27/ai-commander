@@ -1895,9 +1895,10 @@ async fn device_status(
     // device. This is not a browser/OAuth authorization or re-pair action.
     let error = |code, msg| {
         let mut response = status(code, msg);
-        response
-            .headers_mut()
-            .insert(axum::http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            "no-store".parse().unwrap(),
+        );
         response
     };
     if p.device_id.is_nil() || p.request_id.is_nil() {
@@ -5010,15 +5011,35 @@ mod device_status_tests {
             );
         }
         assert_eq!(
-            client.post(&url).json(&body(active_id)).send().await.unwrap().status(),
+            client
+                .post(&url)
+                .json(&body(active_id))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            client.post(&url).bearer_auth(secret()).json(&body(active_id)).send().await.unwrap().status(),
+            client
+                .post(&url)
+                .bearer_auth(secret())
+                .json(&body(active_id))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            client.post(&url).bearer_auth(&token).json(&body(Uuid::new_v4())).send().await.unwrap().status(),
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&body(Uuid::new_v4()))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::UNAUTHORIZED
         );
         for invalid in [
@@ -5026,14 +5047,26 @@ mod device_status_tests {
             json!({"device_id":Uuid::nil(),"request_id":nonce}),
         ] {
             assert_eq!(
-                client.post(&url).bearer_auth(&token).json(&invalid).send().await.unwrap().status(),
+                client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .json(&invalid)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
                 StatusCode::BAD_REQUEST
             );
         }
         assert_eq!(
-            client.post(&url).bearer_auth(&token)
+            client
+                .post(&url)
+                .bearer_auth(&token)
                 .json(&json!({"device_id":active_id,"request_id":nonce,"revoked":true}))
-                .send().await.unwrap().status(),
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
         check_snapshot();
@@ -5041,26 +5074,66 @@ mod device_status_tests {
             // A deliberately inconsistent disposable database must not
             // yield a fabricated active/revoked receipt.
             let inner = relay.inner.lock().unwrap();
-            inner.db.as_ref().unwrap().upsert(active_id, "active-fixture", &digest(&token), true).unwrap();
+            inner
+                .db
+                .as_ref()
+                .unwrap()
+                .upsert(active_id, "active-fixture", &digest(&token), true)
+                .unwrap();
         }
-        let response = client.post(&url).bearer_auth(&token).json(&body(active_id)).send().await.unwrap();
+        let response = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body(active_id))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(response.json::<Value>().await.unwrap().get("revoked").is_none());
+        assert!(
+            response
+                .json::<Value>()
+                .await
+                .unwrap()
+                .get("revoked")
+                .is_none()
+        );
         {
             let inner = relay.inner.lock().unwrap();
-            inner.db.as_ref().unwrap().upsert(active_id, "active-fixture", &digest(&token), false).unwrap();
+            inner
+                .db
+                .as_ref()
+                .unwrap()
+                .upsert(active_id, "active-fixture", &digest(&token), false)
+                .unwrap();
         }
         // A real SQLite query failure, confined to this disposable fixture.
         {
             let external = rusqlite::Connection::open(&path).unwrap();
-            external.execute_batch("ALTER TABLE devices RENAME TO fixture_unavailable_devices;").unwrap();
+            external
+                .execute_batch("ALTER TABLE devices RENAME TO fixture_unavailable_devices;")
+                .unwrap();
         }
-        let response = client.post(&url).bearer_auth(&token).json(&body(active_id)).send().await.unwrap();
+        let response = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body(active_id))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(response.json::<Value>().await.unwrap().get("revoked").is_none());
+        assert!(
+            response
+                .json::<Value>()
+                .await
+                .unwrap()
+                .get("revoked")
+                .is_none()
+        );
         {
             let external = rusqlite::Connection::open(&path).unwrap();
-            external.execute_batch("ALTER TABLE fixture_unavailable_devices RENAME TO devices;").unwrap();
+            external
+                .execute_batch("ALTER TABLE fixture_unavailable_devices RENAME TO devices;")
+                .unwrap();
         }
         check_snapshot();
         task.abort();
