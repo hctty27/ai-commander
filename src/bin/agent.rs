@@ -458,6 +458,8 @@ fn main() -> Result<()> {
         Some("upgrade") => install::upgrade(&args[2..]),
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
+        #[cfg(windows)]
+        Some("upgrade-tray") => install_windows::upgrade_tray(&args[2..]),
         Some("remote") => {
             if let Some(operation) = match args.get(2).map(String::as_str) {
                 Some("--pair-os-user") => Some(OsUserOperation::Pair),

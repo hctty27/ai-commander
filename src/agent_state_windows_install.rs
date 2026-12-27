@@ -14,6 +14,8 @@ const STATE: &str = "state";
 const JOURNAL: &str = ".upgrade.json";
 const OS_USER_PAIR: &str = "os-user-pair.json";
 const OS_USER_PAIR_LOCK: &str = ".os-user-pair.lock";
+const TRAY: &str = "agent-tray.exe";
+const TRAY_JOURNAL: &str = ".tray-upgrade.json";
 const TRAY_STATUS: &str = "tray-status.txt";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
@@ -71,6 +73,42 @@ fn regular_single_file(h: &OwnedHandle) -> Result<()> {
 fn private_executable(h: &OwnedHandle, sid: &str) -> Result<()> {
     regular_single_file(h)?;
     verify_acl_mask(h, sid, EXECUTABLE_ACCESS)
+}
+
+// v0.2.1 copied the tray into its private prefix before the native tray
+// publisher existed. Accept only its exact pinned digest, regular identity
+// and current owner; new artifacts always use the native protected DACL.
+fn owned_tray(h: &OwnedHandle, sid: &str) -> Result<()> {
+    regular_single_file(h)?;
+    let mut owner = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(h.raw(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+            &mut owner, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut sd)
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let _allocation = LocalAllocation(sd);
+    check(!owner.is_null() && sid_string(owner)? == sid, "wrong tray artifact owner")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrayUpgradeJournal {
+    old_sha256: Option<String>,
+    old_identity: Option<String>,
+    new_sha256: String,
+    launch_sha256: String,
+    pair_fingerprint: String,
+}
+
+fn tray_identity(h: &OwnedHandle) -> anyhow::Result<String> {
+    let id = identity(h)?;
+    let mut digest = Sha256::new();
+    digest.update(id.volume.to_le_bytes());
+    digest.update(id.identifier);
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn open_executable(
@@ -744,7 +782,11 @@ impl WindowsInstallPrefix {
     ) -> anyhow::Result<FileIdInfo> {
         let expected = if let Some(old) = &old {
             if executable {
-                private_executable(old, &self.sid)?;
+                if name == TRAY {
+                    owned_tray(old, &self.sid)?;
+                } else {
+                    private_executable(old, &self.sid)?;
+                }
             } else {
                 private(old, &self.sid, false, true)?;
             }
@@ -809,7 +851,13 @@ impl WindowsInstallPrefix {
                 // Reopen the exact destination while the original verified
                 // no-write/no-delete handle is still held. Basic native rename
                 // requires closing these destination handles before replacement.
-                let named_old = if executable {
+                let named_old = if executable && name == TRAY {
+                    let h = relative_raw(self.parent(), OsStr::new(TRAY),
+                        GENERIC_READ | READ_CONTROL, SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+                        false, None)?;
+                    owned_tray(&h, &self.sid)?;
+                    h
+                } else if executable {
                     open_executable(
                         self.parent(),
                         name,
@@ -948,6 +996,91 @@ impl WindowsInstallPrefix {
             ensure!(read_bytes(temp, 64)? == bytes, "tray status copy changed");
             Ok(())
         })?;
+        Ok(())
+    }
+
+    fn tray_record(&self) -> anyhow::Result<Option<OwnedHandle>> {
+        match relative_raw(self.parent(), OsStr::new(TRAY), GENERIC_READ | READ_CONTROL,
+            SHARE_READ, false, None) {
+            Ok(h) => { owned_tray(&h, &self.sid)?; Ok(Some(h)) }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Stopped, locally authorized, fixed-leaf tray publication. Caller
+    /// retains the native launch lock and the held exact installed image,
+    /// launch and pair receipts through this operation.
+    pub fn upgrade_tray(&self, source_path: &Path, expected: Option<&str>, target: &str,
+        lock: &DormantPairLock, launch: &InstallRecord, pair: &InstallRecord) -> anyhow::Result<()> {
+        ensure!(identity(self.parent())? == lock.prefix_id && launch.id == lock.launch.id
+            && launch.bytes == lock.launch.bytes, "wrong tray upgrade launch lock");
+        self.ensure_dormant_pair_state(true)?;
+        let pair_fingerprint = self.dormant_upgrade_pair_fingerprint(pair)?;
+        let launch_sha256 = format!("{:x}", Sha256::digest(&launch.bytes));
+        let (drive, mut names) = local_path(source_path)?;
+        let leaf = names.pop().context("missing tray source leaf")?;
+        let chain = walk(drive, &names)?;
+        ensure!(!chain.ids.starts_with(&self.chain.ids), "tray source must be outside installation");
+        let source = relative_raw(chain.last(), leaf, GENERIC_READ | READ_CONTROL,
+            SHARE_READ, false, None)?;
+        owned_tray(&source, &self.sid)?;
+        ensure!(hash_copy(&source, None)? == target, "tray source checksum mismatch");
+        let old = self.tray_record()?;
+        let observed = old.as_ref().map(|h| hash_copy(h, None)).transpose()?;
+        ensure!(observed.as_deref() == expected, "installed tray changed since confirmation");
+        let old_identity = old.as_ref().map(tray_identity).transpose()?;
+        let (journal, held) = if let Some(held) = self.record(TRAY_JOURNAL, 4096, true)? {
+            let journal: TrayUpgradeJournal = serde_json::from_slice(held.bytes())?;
+            ensure!(journal.new_sha256 == target && journal.launch_sha256 == launch_sha256
+                && journal.pair_fingerprint == pair_fingerprint
+                && journal.old_sha256.is_some() == journal.old_identity.is_some()
+                && journal.old_sha256.as_deref() != Some(target),
+                "interrupted tray upgrade requires same artifact and receipts");
+            (journal, held)
+        } else {
+            if observed.as_deref() == Some(target) {
+                private_executable(old.as_ref().context("missing tray")?, &self.sid)?;
+                return Ok(());
+            }
+            let journal = TrayUpgradeJournal { old_sha256: observed.clone(), old_identity: old_identity.clone(),
+                new_sha256: target.to_owned(), launch_sha256, pair_fingerprint: pair_fingerprint.clone() };
+            let bytes = serde_json::to_vec(&journal)?;
+            let id = self.stage(TRAY_JOURNAL, false, None, |temp| {
+                write_bytes(temp, &bytes)?;
+                ensure!(read_bytes(temp, 4096)? == bytes, "tray journal copy changed");
+                Ok(())
+            })?;
+            let held = self.record(TRAY_JOURNAL, 4096, true)?.context("missing tray journal")?;
+            ensure!(held.id == id && held.bytes == bytes, "tray journal publication changed");
+            (journal, held)
+        };
+        let final_id = if observed.as_deref() == Some(target) {
+            let h = old.as_ref().context("missing upgraded tray")?;
+            private_executable(h, &self.sid)?;
+            identity(h)?
+        } else {
+            ensure!(journal.old_sha256 == observed && journal.old_identity == old_identity,
+                "unexpected installed tray during recovery");
+            self.stage(TRAY, true, old, |temp| {
+                ensure!(hash_copy(&source, Some(temp))? == target && hash_copy(temp, None)? == target,
+                    "tray copy checksum mismatch");
+                Ok(())
+            })?
+        };
+        let final_file = self.tray_record()?.context("missing upgraded tray")?;
+        private_executable(&final_file, &self.sid)?;
+        ensure!(identity(&final_file)? == final_id && hash_copy(&final_file, None)? == target
+            && self.dormant_upgrade_pair_fingerprint(pair)? == pair_fingerprint,
+            "final tray or pairing receipt changed");
+        let named = relative_file(self.parent(), TRAY_JOURNAL, &self.sid, GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE, false)?;
+        ensure!(identity(&named)? == held.id && identity(&held.file)? == held.id,
+            "tray journal identity changed");
+        drop(named);
+        dispose(&held.file)?;
+        drop(held);
+        ensure!(self.absent(TRAY_JOURNAL)?, "tray journal removal not visible");
         Ok(())
     }
 
