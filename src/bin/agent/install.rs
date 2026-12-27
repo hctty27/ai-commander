@@ -1,6 +1,7 @@
 // User-local installer for an already-obtained, independently verified static
 // agent artifact. No downloads, sudo, daemon spawning, or server mutations.
-use super::{LocalOptions, validate_name, validate_relay};
+use super::{LaunchRoot, LocalOptions, canonical_launch_roots, launch_root_flags, launch_version,
+    validate_installed_scope, validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay};
 use ai_commander::agent_state::Store;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ const STATE: &str = "state";
 const UPGRADE: &str = ".upgrade.json";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX] # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX] # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +35,8 @@ struct Launch {
     commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     review_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_roots: Vec<LaunchRoot>,
 }
 pub struct Remote {
     pub args: Vec<String>,
@@ -150,10 +153,7 @@ fn copy_hash(src: &mut File, mut out: Option<&mut File>) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 fn validate_config(config: &Launch, prefix: &Path) -> Result<()> {
-    ensure!(
-        config.version == 1,
-        "unsupported launch configuration version"
-    );
+    validate_launch_version(config.version, &config.additional_roots)?;
     ensure!(
         validate_relay(&config.relay, config.allow_remote_https)?.as_str() == config.relay,
         "relay must use canonical URL"
@@ -192,6 +192,7 @@ impl Launch {
             flags.push("--review-command".into());
             flags.push(command.clone());
         }
+        launch_root_flags(&self.additional_roots, &mut flags)?;
         Ok(flags)
     }
     fn args(&self, prefix: &Path) -> Result<Vec<String>> {
@@ -219,12 +220,18 @@ fn get_config(prefix: &Path) -> Result<Launch> {
     validate_config(&cfg, prefix)?;
     Ok(cfg)
 }
-fn lock_state(prefix: &Path, config: &Launch, create: bool) -> Result<Arc<Store>> {
+fn lock_primary_state(prefix: &Path, config: &Launch, create: bool) -> Result<Arc<Store>> {
     let state = prefix.join(STATE);
     if !create {
         private(&fs::symlink_metadata(&state)?, true)?;
     }
     Ok(Arc::new(Store::open_for_root(&state, &config.root)?))
+}
+fn lock_state(prefix: &Path, config: &Launch, create: bool) -> Result<Arc<Store>> {
+    let store = lock_primary_state(prefix, config, create)?;
+    validate_installed_scope(prefix, &config.root, config.allow_write, &config.additional_roots,
+        &config.commands, &config.review_commands, &store)?;
+    Ok(store)
 }
 fn verify_binary(prefix: &Path, cfg: &Launch) -> Result<File> {
     let mut bin =
@@ -283,6 +290,10 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
                 local.push(flag.clone());
                 local.push(iter.next().context("missing exact command")?.clone());
             }
+            "--allow-root-read" | "--allow-root-write" => {
+                local.push(flag.clone());
+                local.push(iter.next().context("missing absolute additional root")?.clone());
+            }
             "--reinstall" => {
                 ensure!(!reinstall, "duplicate --reinstall");
                 reinstall = true;
@@ -307,8 +318,9 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
     }
     let prefix = prefix_path(Path::new(&prefix.context("missing --prefix")?))?;
     let opts = LocalOptions::parse(&local)?;
+    let additional_roots = canonical_launch_roots(opts.additional_roots)?;
     let cfg = Launch {
-        version: 1,
+        version: launch_version(&additional_roots),
         relay: validate_relay(&relay.context("missing --relay")?, opts.allow_remote_https)?
             .to_string(),
         root: canonical_root(Path::new(&root.context("missing --root")?))?,
@@ -318,7 +330,9 @@ fn installation_args(args: &[String]) -> Result<(PathBuf, Launch, bool)> {
         allow_remote_https: opts.allow_remote_https,
         commands: opts.commands,
         review_commands: opts.review_commands,
+        additional_roots,
     };
+    validate_intended_launch_scope(&prefix, &cfg.root, &cfg.additional_roots)?;
     validate_config(&cfg, &prefix)?;
     Ok((prefix, cfg, reinstall))
 }
@@ -620,12 +634,12 @@ fn selected_prefix(args: &[String]) -> Result<PathBuf> {
         _ => anyhow::bail!("expected only optional --prefix ABS"),
     }
 }
-pub fn remote(args: &[String]) -> Result<Remote> {
+pub fn remote(args: &[String], logout: bool) -> Result<Remote> {
     nonroot()?;
     let prefix = selected_prefix(args)?;
     let cfg = get_config(&prefix)?;
     // Hold state lock through verification AND the entire running device.
-    let store = lock_state(&prefix, &cfg, false)?;
+    let store = if logout { lock_primary_state(&prefix, &cfg, false)? } else { lock_state(&prefix, &cfg, false)? };
     ensure_idle_upgrade(&prefix)?;
     ensure!(
         get_config(&prefix)? == cfg,
@@ -647,7 +661,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     nonroot()?;
     let prefix = selected_prefix(args)?;
     let cfg = get_config(&prefix)?;
-    let _lock = lock_state(&prefix, &cfg, false)?;
+    let _lock = lock_primary_state(&prefix, &cfg, false)?;
     ensure_idle_upgrade(&prefix)?;
     ensure!(
         get_config(&prefix)? == cfg,
@@ -719,6 +733,11 @@ pub fn service(args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
+    let _scope_lock = if cfg.additional_roots.is_empty() { None } else {
+        let store = lock_state(&prefix, &cfg, false)?;
+        ensure!(get_config(&prefix)? == cfg, "launch configuration changed before lock");
+        Some(store)
+    };
     let binary = unit_arg(text_path(&prefix.join(BINARY))?)?;
     let dir = unit_arg(text_path(&prefix)?)?;
     verify_binary(&prefix, &cfg)?;
@@ -732,6 +751,33 @@ pub fn service(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_policy_launch_v1_serialization_and_v2_consistency() -> Result<()> {
+        let original = serde_json::json!({
+            "version": 1, "relay": "http://127.0.0.1:9/", "root": "primary",
+            "name": "synthetic", "sha256": "a".repeat(64), "allow_write": false,
+            "allow_remote_https": false, "commands": ["echo exact"]
+        });
+        let legacy: Launch = serde_json::from_value(original.clone())?;
+        assert_eq!(serde_json::to_value(&legacy)?, original);
+        assert!(legacy.additional_roots.is_empty());
+        validate_launch_version(legacy.version, &legacy.additional_roots)?;
+        let absolute = std::env::temp_dir().canonicalize()?;
+        let mut selected = legacy.clone();
+        selected.additional_roots = vec![LaunchRoot { path: absolute, writable: true }];
+        assert!(validate_launch_version(selected.version, &selected.additional_roots).is_err());
+        selected.version = 2;
+        validate_launch_version(selected.version, &selected.additional_roots)?;
+        let bytes = serde_json::to_vec(&selected)?;
+        let decoded: Launch = serde_json::from_slice(&bytes)?;
+        assert_eq!(decoded, selected);
+        let flags = selected.local_flags(Path::new("prefix"))?;
+        assert_eq!(flags[flags.len()-2], "--allow-root-write");
+        assert_eq!(selected.commands, legacy.commands);
+        assert!(validate_launch_version(2, &[]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn digest_requires_exact_hex() {
         assert!(validate_digest("abcd").is_err());

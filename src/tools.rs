@@ -498,6 +498,7 @@ pub struct Executor {
     policy: Option<LocalPolicy>,
     additional_roots: Vec<RootCapability>,
     secondary_scope: bool,
+    policy_persistent: bool,
 }
 impl Executor {
     pub fn new(root: &Path) -> Result<Self> {
@@ -517,6 +518,7 @@ impl Executor {
             policy: None,
             additional_roots: Vec::new(),
             secondary_scope: false,
+            policy_persistent: false,
         })
     }
     pub fn disconnect(&self) -> Result<()> {
@@ -553,27 +555,39 @@ impl Executor {
     }
     /// Explicit process-lifetime local opt-in. No remote tool can call this,
     /// and no persisted policy is implied by this constructor.
-    pub fn with_local_policy(mut self, policy: LocalPolicy, store: Arc<Store>) -> Result<Self> {
+    pub fn with_local_policy(self, policy: LocalPolicy, store: Arc<Store>) -> Result<Self> {
+        self.with_policy(policy, store, false)
+    }
+    /// Called by the installed launch path after reading owner-controlled
+    /// local launch configuration under its existing state lock.
+    pub fn with_installed_local_policy(self, policy: LocalPolicy, store: Arc<Store>) -> Result<Self> {
+        self.with_policy(policy, store, true)
+    }
+    /// Validate a stopped installation's locally selected policy without
+    /// starting the device or touching its credential. The destination
+    /// prefix, not the standalone source artifact's location, is protected.
+    pub fn validate_installed_local_policy(
+        policy: &LocalPolicy, store: &Store, installed_prefix: &Path,
+    ) -> Result<()> {
+        let root = policy.roots().first().context("missing primary policy root")?.path();
+        let dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        Self::open_policy_caps(root, &dir, policy, store, installed_prefix)?;
+        Ok(())
+    }
+    fn open_policy_caps(
+        root: &Path, dir: &Dir, policy: &LocalPolicy, store: &Store, executable_parent: &Path,
+    ) -> Result<Vec<RootCapability>> {
         let actual_state = store.history_file();
-        let exe = std::env::current_exe()?;
         let protected = [
-            actual_state
-                .parent()
-                .context("missing protected state")?
-                .to_owned(),
-            exe.parent()
-                .context("missing executable parent")?
-                .to_owned(),
+            actual_state.parent().context("missing protected state")?.to_owned(),
+            executable_parent.to_owned(),
         ];
         policy.encode(&protected)?;
         ensure!(
-            policy
-                .roots()
-                .first()
-                .is_some_and(|grant| grant.path() == self.root),
+            policy.roots().first().is_some_and(|grant| grant.path() == root),
             "local policy primary root must match startup root"
         );
-        store.validate_root(&self.root)?;
+        store.validate_root(root)?;
         let mut additional = Vec::new();
         for grant in &policy.roots()[1..] {
             store.validate_root(grant.path())?;
@@ -585,19 +599,23 @@ impl Executor {
                 writable: grant.writable(),
             });
         }
-        let mut caps = vec![(self.root.as_path(), &self.dir)];
-        caps.extend(
-            additional
-                .iter()
-                .map(|entry| (entry.root.as_path(), &entry.dir)),
-        );
-        store.validate_policy_caps(&caps, &protected[1])?;
+        let mut caps = vec![(root, dir)];
+        caps.extend(additional.iter().map(|entry| (entry.root.as_path(), &entry.dir)));
+        store.validate_policy_caps(&caps, executable_parent)?;
+        Ok(additional)
+    }
+    fn with_policy(mut self, policy: LocalPolicy, store: Arc<Store>, persistent: bool) -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        let additional = Self::open_policy_caps(
+            &self.root, &self.dir, &policy, &store,
+            exe.parent().context("missing executable parent")?,
+        )?;
         self.allow_write = policy.roots()[0].writable();
-        self = self
-            .with_commands(policy.allowed_commands().to_vec())
+        self = self.with_commands(policy.allowed_commands().to_vec())
             .with_review_commands(policy.review_commands().to_vec());
         self.additional_roots = additional;
         self.policy = Some(policy);
+        self.policy_persistent = persistent;
         self.with_store(store)
     }
     // The selected secondary scope borrows the SAME configuration, terminal
@@ -621,6 +639,7 @@ impl Executor {
             policy: None,
             additional_roots: Vec::new(),
             secondary_scope: true,
+            policy_persistent: false,
         }))
     }
     fn add_policy_config(&self, config: &mut Value) {
@@ -635,7 +654,11 @@ impl Executor {
                     .map(|r| { json!({"path":r.path(),"writable":r.writable()}) })
                     .collect::<Vec<_>>()
             );
-            config["localPolicyPersistence"] = json!("explicit startup only");
+            config["localPolicyPersistence"] = json!(if self.policy_persistent {
+                "protected local launch configuration"
+            } else {
+                "explicit startup only"
+            });
             if config.get("systemInfo").is_some() {
                 config["systemInfo"]["examplePaths"]["accessible"] = json!(roots);
             }

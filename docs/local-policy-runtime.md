@@ -22,11 +22,31 @@ identity against a no-reparse/no-follow directory chain, including prior
 roots and the protected state/executable chains. On Unix, the opened state
 directory is also checked against the actual held state lock. These are
 startup identity checks, not protection against arbitrary same-account OS
-changes or a terminal sandbox. It does not migrate or persist a new scope; restarting
-without the explicit flags restores the old single-root authority and keeps
-the same existing device credential. Installed launch/service configuration
-does not accept these new flags yet. No remote configuration tool can change
-these grants.
+changes or a terminal sandbox. Direct foreground scope does not persist: restarting without the explicit
+flags restores the old single-root authority and keeps the same device
+credential. Fresh local installation may explicitly persist the identical
+scope in the existing owner-only launch configuration:
+
+```
+agent install --prefix ABS --sha256 HEX --relay URL --root PRIMARY_ROOT --name NAME \
+  --allow-root-read SECONDARY_READ_ROOT --allow-root-write SECONDARY_WRITE_ROOT
+```
+
+A single-root install retains the exact v1 launch schema; an install with
+additional roots records ordered canonical grants in v2. Installed
+`remote` and `remote --resume-only` load the same local grants under the
+existing state lock. The latter still requires an already paired credential
+and cannot silently pair. Generated service/task actions continue using the
+verified installed executable and protected prefix; no paths or permissions
+are accepted from the remote caller. Upgrades preserve the launch policy and
+credential; reinstall requires the exact old authorization, including grants.
+Older binaries that do not understand v2 fail closed. An explicit stopped
+local scope-change command for an existing installation is not provided yet.
+If an additional root becomes unavailable, the installed launch fails before
+networking; confirmed logout can still use existing installed executable,
+primary root and private state identity to revoke its unchanged credential.
+Uninstall similarly does not need access to unused secondary directories.
+No remote configuration tool can change these grants.
 
 Converted secondary operations:
 - read_file (native bounded local reads), list_directory, get_file_info;
@@ -41,6 +61,6 @@ or output references. The sole process, search, preferences and history
 state remains shared; there is no per-root duplicate device or pairing.
 
 This is not host-wide access, a shell sandbox, or proof of full original
-authorization parity. A protected persistent local launch policy and real
-standard-account relay/CLI regression on both OS are required before
-installer integration or release.
+authorization parity. Native installed lifecycle and standard-account relay/CLI regressions on
+both OS are required before packaging or release; actual boot after reboot
+is a separate platform gate.
