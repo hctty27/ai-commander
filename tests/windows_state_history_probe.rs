@@ -1,17 +1,16 @@
-// This is the real runtime History + Store source, built independently of the
-// remaining native device-agent port. All data and paths in this test are synthetic.
+// This is the real runtime History + Store source in an independent regression
+// harness. All data and paths in this test are synthetic.
 #[path = "../src/agent_state.rs"]
 mod agent_state;
 #[path = "../src/device_config.rs"]
 mod device_config;
 #[path = "../src/history.rs"]
 mod history;
-mod wire {
-    pub use ai_commander::wire::{fail, ok};
-}
+#[path = "../src/wire.rs"]
+mod wire;
 
 use agent_state::{Credential, Store};
-use ai_commander::process;
+use ai_commander::{local_policy, process};
 use history::History;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};

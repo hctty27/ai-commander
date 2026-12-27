@@ -1,11 +1,13 @@
-// Compile the actual runtime files, without the still-unported full Windows agent.
+// Compile the actual runtime files in the independent state regression harness.
 #[path = "../src/agent_state.rs"]
 mod agent_state;
 #[path = "../src/device_config.rs"]
 mod device_config;
+#[path = "../src/wire.rs"]
+mod wire;
 
 use agent_state::{Credential, Store};
-use ai_commander::process;
+use ai_commander::{local_policy, process};
 use device_config::Preferences;
 use std::{
     fs,
