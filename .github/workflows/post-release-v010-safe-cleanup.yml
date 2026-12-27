@@ -1,0 +1,131 @@
+name: Post-release v0.1.0 safe obsolete-branch cleanup
+on:
+  push:
+    branches: [test/post-release-v010-safe-branch-cleanup-once]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: post-release-v010-safe-branch-cleanup-once
+  cancel-in-progress: false
+jobs:
+  exact-cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate exact release and atomically remove approved leases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly main=02779536945be7dc09e2284890dd9f66275bdffd
+          readonly tag=f7c87d15f7a38c9751c14072fff0db469e11962e
+          readonly finalproof=42bd880f6241d7790408b8f74b8142ae129ad4e8
+          readonly manifestproof=b0e05482448b4885dab902326ea7f0d80a841e6d
+          readonly oldproof=d243d5e966d356fcbcafab02148a872dd1c35623
+          readonly retryproof=ea4eb5aa89a56697b634eca578a2bb87af009404
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/post-release-v010-safe-branch-cleanup-once
+          test "$(git rev-parse HEAD^)" = "$main"
+          test "$(git rev-parse HEAD~1^{tree})" = 3b7b19840c90ab3f2f8de77a23b7e0ce3e92232e
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/post-release-v010-safe-cleanup.yml
+          test "$(git remote get-url origin)" = https://github.com/hctty27/ai-commander
+          remote_sha() {
+            git ls-remote --refs origin "$1" | awk -v ref="$1" '$2==ref {print $1}'
+          }
+          gates() {
+            test "$(remote_sha refs/heads/main)" = "$main"
+            # Formal tag is validated both live and in the full local checkout.
+            test "$(git ls-remote origin 'refs/tags/v0.1.0' 'refs/tags/v0.1.0^{}' | awk '$2=="refs/tags/v0.1.0^{}" {print $1; found=1} $2=="refs/tags/v0.1.0" {raw=$1} END {if(!found)print raw}')" = "$tag"
+            test "$(git rev-parse refs/tags/v0.1.0^{commit})" = "$tag"
+            test "$(remote_sha refs/heads/test/release-v0.1.0-package-proof-handles-once)" = "$finalproof"
+            test "$(remote_sha refs/heads/test/release-v0.1.0-manifest-stamp-recovery-logfix-once)" = "$manifestproof"
+          }
+          gates
+          git merge-base --is-ancestor "$tag" "$main"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.1.0" | jq -e '.tag_name=="v0.1.0" and .draft==false and .prerelease==false and ([.assets[].name]|sort)==(["SHA256SUMS","ai-commander-v0.1.0-linux-x86_64-agent.tar.gz","ai-commander-v0.1.0-linux-x86_64-server.tar.gz","ai-commander-v0.1.0-windows-x64-agent.zip","release-manifest.json"]|sort)'
+          # The older two proof heads are unique only test evidence. Confirm
+          # exactly the superseded diff, identical retained Windows fixture,
+          # and positive substantive proof + manifest provenance before deletion.
+          for sha in "$oldproof" "$retryproof" "$finalproof" "$manifestproof"; do
+            test "$(git merge-base "$tag" "$sha")" = "$tag"
+          done
+          test "$(git diff --name-only "$tag" "$oldproof")" = .github/workflows/release-v0.1.0-package-proof.yml
+          test "$(git diff --name-only "$tag" "$retryproof" | sort | paste -sd ' ')" = ".github/workflows/release-v0.1.0-package-proof.yml tests/windows_stopped_installer.ps1"
+          test "$(git rev-parse "$retryproof:tests/windows_stopped_installer.ps1")" = d071e5126de7e59445a5746f21712e3e0ce2b4d1
+          test "$(git rev-parse "$finalproof:tests/windows_stopped_installer.ps1")" = d071e5126de7e59445a5746f21712e3e0ce2b4d1
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52066629817" | jq -e --arg sha "$oldproof" '.head_sha==$sha and .status=="completed" and .conclusion=="failure"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52067863019" | jq -e --arg sha "$retryproof" '.head_sha==$sha and .status=="completed" and .conclusion=="failure"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52068519086" | jq -e --arg sha "$finalproof" '.head_sha==$sha and .status=="completed" and .conclusion=="failure"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52068519086/jobs?filter=latest&per_page=100" | jq -e '([.jobs[]|{name,conclusion}]|sort_by(.name))==([{"name":"gate","conclusion":"success"},{"name":"linux","conclusion":"success"},{"name":"windows","conclusion":"success"},{"name":"legacy","conclusion":"success"},{"name":"independent-manifest","conclusion":"failure"}]|sort_by(.name))'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52069732806" | jq -e --arg sha "$manifestproof" '.head_sha==$sha and .status=="completed" and .conclusion=="success"'
+          # The allowlist is the only deletion set. Fail closed on any changed
+          # or missing ref; never enumerate branches for deletion.
+          leases=()
+          deletions=()
+          refs=()
+          while read -r branch sha; do
+            ref="refs/heads/$branch"
+            test "$(remote_sha "$ref")" = "$sha"
+            git merge-base --is-ancestor "$sha" "$main"
+            leases+=("--force-with-lease=$ref:$sha")
+            deletions+=(":$ref")
+            refs+=("$ref")
+            printf 'APPROVED MERGED %s %s\n' "$ref" "$sha"
+          done <<'MERGED'
+          ci/parallel-cache-20261224 223d3ad737b5db98e7bedcf8fb3d7f8dc5557567
+          fix/browser-consent-origin-20261224 15858e5925e7386c97c0877ba225c857797d9d9f
+          fix/chatgpt-tool-annotations-integrated-20261224 90249e35712c53e85a78f77d7afcdd74f440fe6d
+          fix/chatgpt-ui-locales-20261224 ee44fceb85350f1b801527d0600056a65e361750
+          fix/complex-file-parity-20261224 68dd5faa2b0c7129459860a82842adee9084b071
+          fix/mcp-public-host-20261224 6a4735ca95f88b398ed01683851a961e681bea02
+          fix/terminal-permission-parity-20261224 55b2ce3fa6606b7e78b58e853c5db5d485b17ae1
+          fix/xlsx-hyperlink-parity-20261224 70c7901b7b6411cd375a220818707bdff8bab715
+          test/named-private-proxy-20261224 4527cc33a26af7f61d319e59fee8a7801ae6ef5b
+          test/pdf-indexed-palette-parity-20261224 c84b736f52bbc6dddd8ffe1e68b87bf3b00b661d
+          test/pdf-packed-gray-parity-20261224 8a1583bf836eb0355356f17a3a2b0c5d76b95d40
+          test/terminal-graceful-cleanup-20261224 c931fb1341825ceba7d6cdfa4e6dd62de0abc444
+          test/terminal-optional-timeout-20261224 0a7e25e7ba707877f8f2e7e0ccfdcc600f1d02b5
+          test/terminal-prompt-parity-20261224 29619f49dfe37a1ad53700bcdfefbde76992253f
+          test/terminal-start-timing-20261224 5083bb7840ea7724ee500d43260fc87d72a21847
+          test/xlsx-date-parity-20261224 2bb78973d34f84223d153ba33a877368025fcd4d
+          test/xlsx-merged-parity-20261224 6876f4d01fa8e658c42429b50d26df9015f9b2dc
+          MERGED
+          test "${#refs[@]}" = 17
+          for pair in "test/release-v0.1.0-package-proof-once $oldproof" "test/release-v0.1.0-package-proof-retry-once $retryproof"; do
+            read -r branch sha <<< "$pair"
+            ref="refs/heads/$branch"
+            test "$(remote_sha "$ref")" = "$sha"
+            leases+=("--force-with-lease=$ref:$sha")
+            deletions+=(":$ref")
+            refs+=("$ref")
+            printf 'APPROVED SUPERSEDED PROOF %s %s\n' "$ref" "$sha"
+          done
+          test "${#refs[@]}" = 19
+          test "$(printf '%s\n' "${refs[@]}" | sort -u | wc -l)" = 19
+          gates
+          # Only these 19 refs are touched, as one atomic leased push.
+          # No token in argv, logs, checkout config, or remote URL.
+          askpass=$(mktemp)
+          trap 'rm -f "$askpass"' EXIT
+          cat > "$askpass" <<'ASKPASS'
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+          chmod 700 "$askpass"
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git -c credential.helper= push --atomic "${leases[@]}" origin "${deletions[@]}"
+          for ref in "${refs[@]}"; do
+            test -z "$(remote_sha "$ref")"
+            printf 'DELETED %s\n' "$ref"
+          done
+          gates
+          echo "PASS 19 exact obsolete refs deleted; main, v0.1.0 and retained proof refs unchanged"
