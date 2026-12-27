@@ -1,0 +1,48 @@
+{
+  "source": "f7c87d15f7a38c9751c14072fff0db469e11962e",
+  "tag": "v0.1.0",
+  "package_run": 52068519086,
+  "package_head": "42bd880f6241d7790408b8f74b8142ae129ad4e8",
+  "stamp_run": 52069732806,
+  "stamp_head": "b0e05482448b4885dab902326ea7f0d80a841e6d",
+  "draft_run": 52070022161,
+  "draft_head": "fdf3ebb08fcfcea85933b27f1a6dcc1ccb9c7459",
+  "draft_artifact_id": 17960370750,
+  "draft_artifact_size": 2601,
+  "draft_artifact_sha256": "ac509ef3294d7860f688efde36c618d94070a51a5bec5b5b24695bae6d08fe0a",
+  "release_id": 499256926,
+  "release_body_sha256": "4cef455644ead1943e2c092edc6212f06efad329b659750d887423933e2be7e9",
+  "manifest_sha256": "5ab6609db3b89eade0e95e2800efc882d8136609f7570dba59d6160d100b36c2",
+  "assets": [
+    {
+      "id": 950758026,
+      "name": "ai-commander-v0.1.0-linux-x86_64-agent.tar.gz",
+      "size": 6380308,
+      "digest": "sha256:6e797ab122ad2ff617f61342bad4379e6e1d849d6034deddfd1d5ef30bc58b0c"
+    },
+    {
+      "id": 950758013,
+      "name": "ai-commander-v0.1.0-linux-x86_64-server.tar.gz",
+      "size": 6657065,
+      "digest": "sha256:c4025475fc4e8c0f7387eef6d2efa3a7492a75c37d708b53f2a7f4f44009bb53"
+    },
+    {
+      "id": 950758028,
+      "name": "ai-commander-v0.1.0-windows-x64-agent.zip",
+      "size": 4126914,
+      "digest": "sha256:344acbb52999e7de7498b78eadec93d46ac7478cf4ae6ccc0fbae17ad5b07673"
+    },
+    {
+      "id": 950758017,
+      "name": "release-manifest.json",
+      "size": 3488,
+      "digest": "sha256:5ab6609db3b89eade0e95e2800efc882d8136609f7570dba59d6160d100b36c2"
+    },
+    {
+      "id": 950758016,
+      "name": "SHA256SUMS",
+      "size": 421,
+      "digest": "sha256:a319b5d66d7bd81566c61609b468c29461cc01315951f47ab19d426d4d149713"
+    }
+  ]
+}

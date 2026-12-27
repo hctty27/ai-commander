@@ -1,0 +1,50 @@
+name: AI Commander v0.1.0 publish exact verified formal draft
+on:
+  push:
+    branches: [test/release-v0.1.0-publish-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: release-v0.1.0-publish-once
+  cancel-in-progress: false
+jobs:
+  read-only-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    # GitHub requires contents:write even to GET a private draft release.
+    # This gate still runs only the read-only code path, without PATCH.
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate exact draft proof, asset identities and unpublished state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tests/release_v010_publish.py gate
+  publish:
+    needs: read-only-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Revalidate exact draft, publish only this release, verify unchanged assets and exact public tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u tests/release_v010_publish.py publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v010-public-release-evidence
+          path: public-release-evidence.json
+          if-no-files-found: error
+          retention-days: 7
