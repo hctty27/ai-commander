@@ -283,6 +283,9 @@ pub(crate) struct LoginProof {
     account: AccountId,
     version: i64,
 }
+impl LoginProof {
+    pub(crate) fn account(&self) -> AccountId { self.account }
+}
 pub(crate) struct PendingMail {
     id: Uuid,
     purpose: Purpose,
@@ -576,12 +579,22 @@ impl<'a> AccountStore<'a> {
         tx.commit()?;
         Ok(Some(id))
     }
-    pub(crate) fn finish_reset(
+    pub(crate) fn finish_reset(&mut self, proof: ChallengeProof, password: PasswordDigest, now: i64) -> Result<bool> {
+        Ok(self.finish_reset_inner(proof,password,now,false)?.is_some())
+    }
+    pub(crate) fn finish_reset_tenant(&mut self, proof: ChallengeProof, password: PasswordDigest, now: i64) -> Result<Option<AccountId>> {
+        self.finish_reset_inner(proof,password,now,true)
+    }
+    pub(crate) fn verify_login_proof(&self, proof:&LoginProof)->Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM local_accounts a JOIN local_account_mail m ON m.account_id=a.id WHERE a.id=?1 AND a.auth_version=?2)",params![proof.account.db(),proof.version],|r|r.get(0))?)
+    }
+    fn finish_reset_inner(
         &mut self,
         proof: ChallengeProof,
         password: PasswordDigest,
         now: i64,
-    ) -> Result<bool> {
+        tenant: bool,
+    ) -> Result<Option<AccountId>> {
         valid_time(now)?;
         ensure!(proof.purpose == Purpose::Reset, "wrong reset proof");
         ensure!(
@@ -590,14 +603,16 @@ impl<'a> AccountStore<'a> {
         );
         let account = proof.account.context("missing reset account")?;
         let tx = self.tx()?;
+        let migrated: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tenant_auth_migration')", [], |r|r.get(0))?;
+        ensure!(migrated == tenant, "reset requires exact tenant authority");
         if !Self::consume(&tx, &proof, now)? {
-            return Ok(false);
+            return Ok(None);
         }
         let updated=tx.execute("UPDATE local_accounts SET auth_version=auth_version+1 WHERE id=?1 AND auth_version=?2 AND auth_version<9223372036854775807 AND EXISTS(SELECT 1 FROM local_account_mail WHERE account_id=?1 AND email=?3)",
             params![account.db(),proof.version,proof.email.as_str()])?;
         if updated != 1 {
             tx.commit()?;
-            return Ok(false);
+            return Ok(None);
         }
         ensure!(
             tx.execute(
@@ -614,8 +629,12 @@ impl<'a> AccountStore<'a> {
             "DELETE FROM local_account_challenges WHERE account_id=?1 OR email=?2",
             params![account.db(), proof.email.as_str()],
         )?;
+        if tenant {
+            tx.execute("DELETE FROM browser_sessions WHERE account_id=?1", [account.db()])?;
+            tx.execute("DELETE FROM auth_tokens WHERE account_id=?1", [account.db()])?;
+        }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(account))
     }
     pub(crate) fn login_attempt(
         &mut self,
