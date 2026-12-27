@@ -3148,7 +3148,7 @@ mod tests {
             rows,
             &[format!(
                 "📄 {}:1 - needle",
-                root.0.join("nested/inner.log").display()
+                root.0.join("nested").join("inner.log").display()
             )]
         );
     }
