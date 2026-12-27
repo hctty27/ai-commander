@@ -89,7 +89,6 @@ const zh={
   "{count} devices": "{count} 台设备",
   "No devices yet. Pair a device to get started.": "暂无设备，配对一台设备即可开始使用。",
   "Sign-out failed": "退出登录失败",
-  "Signed out": "已退出登录",
   "Could not check sign-in status": "无法检查登录状态",
   "Copied": "已复制",
   "Copy the URL from the field": "复制失败，请手动复制地址",
@@ -219,7 +218,7 @@ $('signin-form').onsubmit=async e=>{
  catch(err){resetSession();showError(err)}
  finally{submit.disabled=false}
 };
-$('signout').onclick=async()=>{try{if(mode==='oidc'){const response=await fetch('/signin/logout',{method:'POST',credentials:'same-origin',cache:'no-store',body:new URLSearchParams({csrf,consent_id:''})});if(!response.ok)throw new UiError('Sign-out failed')}resetSession();message('Signed out')}catch(e){showError(e)}};
+$('signout').onclick=async()=>{try{if(mode==='oidc'){const response=await fetch('/signin/logout',{method:'POST',credentials:'same-origin',cache:'no-store',body:new URLSearchParams({csrf,consent_id:''})});if(!response.ok)throw new UiError('Sign-out failed')}resetSession();clearTimeout(noticeTimer);$('message').textContent='';$('message').classList.remove('error');lastMessage=null}catch(e){showError(e)}};
 async function initAuth(){
  $('signin').hidden=true;
  $('app').hidden=true;

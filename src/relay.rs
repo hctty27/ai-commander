@@ -3749,7 +3749,11 @@ mod installer_routes_tests {
             assert_eq!(response.headers()["x-content-type-options"], "nosniff");
             assert_eq!(response.headers()["content-security-policy"], CSP);
             assert!(!response.headers().contains_key("set-cookie"));
-            assert!(!response.headers().contains_key("access-control-allow-origin"));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
             assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
             assert_eq!(
                 client.post(&url).send().await.unwrap().status(),
@@ -3757,7 +3761,10 @@ mod installer_routes_tests {
             );
         }
         assert_eq!(
-            format!("{:x}", Sha256::digest(include_bytes!("../assets/ai-commander.svg"))),
+            format!(
+                "{:x}",
+                Sha256::digest(include_bytes!("../assets/ai-commander.svg"))
+            ),
             "c89325bfa28d6c0883e28db19893e59fcfc0d28180cc9523946d5f70abe80371"
         );
         assert_eq!(

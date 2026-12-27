@@ -26,7 +26,9 @@ def handle(route):
  elif path=='/device/approve': data={'ok':True}
  elif path=='/device/disconnect': devices[0]['status']='offline';data={'isError':False}
  elif path=='/device/revoke': devices.pop(1);data={'ok':True}
- elif path=='/signin/logout': state['authenticated']=False;data={'ok':True}
+ elif path=='/signin/logout':
+  if state.get('logout_fail'):route.fulfill(status=503,content_type='application/json',body='{"error":"fixture"}');return
+  state['authenticated']=False;data={'ok':True}
  else: route.fulfill(status=404,body='');return
  route.fulfill(content_type='application/json',body=json.dumps(data))
 with sync_playwright() as p:
@@ -83,7 +85,7 @@ with sync_playwright() as p:
    assert hashlib.sha256((root/'scripts'/script).read_bytes()).hexdigest()==expected_hash
    assert expected_hash not in command
    assert command=="curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh" if platform=='linux' else command=="irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"
-   assert ('命令通过 HTTPS 下载并直接执行安装脚本' if locale=='zh-CN' else 'downloads and directly executes the installer over HTTPS') in page.locator('#app').inner_text()
+   assert ('HTTPS 直接执行安装脚本；校验安装包，不独立校验脚本。' if locale=='zh-CN' else 'HTTPS runs the installer directly; the package checksum is verified, not the script.') in page.locator('#app').inner_text()
    assert '<test-directory>' not in command
    page.locator('#copy-install').click()
    assert page.evaluate('navigator.clipboard.readText()')==command
@@ -114,7 +116,14 @@ with sync_playwright() as p:
  page.get_by_role('button',name='断开连接').click();page.get_by_text('已请求断开连接',exact=True).wait_for()
  page.get_by_role('button',name='撤销授权').nth(1).click();page.get_by_text('已撤销设备授权',exact=True).wait_for()
  page.locator('#reload').click()
- page.locator('#signout').click();page.locator('#signin').wait_for(state='visible');assert page.get_by_text('已退出登录',exact=True).is_visible()
+ state['logout_fail']=True
+ page.locator('#signout').click()
+ expect(page.locator('#message')).to_have_text('退出登录失败')
+ expect(page.locator('#app')).to_be_visible()
+ assert state['authenticated']
+ state.pop('logout_fail')
+ page.locator('#signout').click();page.locator('#signin').wait_for(state='visible')
+ assert page.locator('#app').is_hidden() and page.locator('#message').text_content()==''
  for path,method,body,headers,post in calls:
   if path in ['/device/verify','/device/approve','/device/disconnect','/device/revoke']:
    assert method=='POST' and headers.get('x-aic-csrf')=='fixture-csrf' and 'authorization' not in headers,(path,headers)
@@ -122,7 +131,7 @@ with sync_playwright() as p:
  assert [x[2] for x in calls if x[0]=='/device/approve']==[{'user_code':'ABC-123'}]
  assert [x[2] for x in calls if x[0]=='/device/disconnect']==[{'device_id':'fixture-1'}]
  assert [x[2] for x in calls if x[0]=='/device/revoke']==[{'device_id':'fixture-2'}]
- assert [x[4] for x in calls if x[0]=='/signin/logout']==['csrf=fixture-csrf&consent_id=']
+ assert [x[4] for x in calls if x[0]=='/signin/logout']==['csrf=fixture-csrf&consent_id=']*2
  # Same route fixture exercises the local credential flow separately.
  state.clear();state['mode']='local'
  page.set_viewport_size({'width':1280,'height':900})

@@ -215,11 +215,13 @@ footer .icon { width: 15px; height: 15px; }
   .brand { font-size: 17px; gap: 7px; }
   .brand svg { width: 31px; height: 31px; }
   .brand span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .actions { gap: 4px; }
+  .header-inner { flex-wrap: wrap; }
+  .brand { flex: 1 1 108px; }
+  .actions { gap: 4px; flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; max-width: 100%; }
   .actions button { padding-inline: 6px; }
   .theme-trigger { width: 44px; }
   #signout::before { display: none; }
-  #signout { margin-right: -5px; }
+  #signout { margin-right: 0; }
   #signout span { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
   #app { padding-top: 24px; }
   .setup { margin-top: 16px; gap: 16px; }

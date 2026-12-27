@@ -269,6 +269,7 @@ def interaction(browser, engine, device, lang):
     page.locator("#reload").tap()
     page.locator("#signout").tap()
     page.locator("#signin").wait_for(state="visible")
+    assert page.locator("#app").is_hidden() and page.locator("#message").text_content()==""
     assert_layout(page,(engine,lang,"signin landscape"))
     page.set_viewport_size({"width":320,"height":568})
     assert_layout(page,(engine,lang,"signin portrait"))
