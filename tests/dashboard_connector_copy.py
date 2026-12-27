@@ -126,10 +126,9 @@ def check(browser,engine,origin,local,width,locale):
         # Necessary status stays at top, below visible header, and cannot intercept input.
         if width==320:
             page.evaluate("""() => {
-              for(const n of document.querySelectorAll('.header, .header *, #message')){
-                const size=parseFloat(getComputedStyle(n).fontSize)
-                if(Number.isFinite(size))n.style.fontSize=size*2+'px'
-              }
+              const nodes=[...document.querySelectorAll('.header, .header *, #message')]
+              const sizes=nodes.map(n=>parseFloat(getComputedStyle(n).fontSize))
+              nodes.forEach((n,i)=>{if(Number.isFinite(sizes[i]))n.style.fontSize=sizes[i]*2+'px'})
             }""")
             page.wait_for_timeout(100)
         toast=page.evaluate("""() => {
@@ -138,7 +137,7 @@ def check(browser,engine,origin,local,width,locale):
           return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,header:header.bottom,v:document.documentElement.clientWidth,
             pointer:getComputedStyle(m).pointerEvents}
         }""")
-        assert toast["top"]>=max(12,toast["header"]+8)-2 and toast["top"]<300,toast
+        assert abs(toast["top"]-min(144,max(12,toast["header"]+8)))<2 and toast["top"]<=144 and toast["bottom"]<300,toast
         assert toast["left"]>=-1 and toast["right"]<=toast["v"]+1 and toast["pointer"]=="none",toast
         if width>700:assert toast["v"]-toast["right"]<=20,toast
         else:assert abs((toast["left"]+toast["right"])-toast["v"])<4,toast

@@ -130,7 +130,7 @@ const $=id=>document.getElementById(id);let owner='',csrf='',mode='loading',noti
 function positionMessage(){
  if(!lastMessage)return;
  const header=document.querySelector('.header');
- if(header)$('message').style.setProperty('--message-top',Math.max(12,Math.ceil(header.getBoundingClientRect().bottom+8))+'px');
+ if(header)$('message').style.setProperty('--message-top',Math.min(144, Math.max(12,Math.ceil(header.getBoundingClientRect().bottom+8)))+'px');
 }
 function message(key,error=false,values={}){const n=$('message');lastMessage={key,values};positionMessage();n.textContent=t(key,values);n.classList.toggle('error',error);clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{n.textContent='';lastMessage=null},3500)}
 if(typeof ResizeObserver==='function')new ResizeObserver(positionMessage).observe(document.querySelector('.header'));
