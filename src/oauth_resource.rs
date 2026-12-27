@@ -386,8 +386,7 @@ impl OAuthResource {
         if !data.active
             || !aud_matches
             || data.iss.as_deref() != Some(self.issuer.as_str())
-            || (!self.tenant_enabled()
-                && data.sub.as_deref() != Some(self.owner_subject.as_str()))
+            || (!self.tenant_enabled() && data.sub.as_deref() != Some(self.owner_subject.as_str()))
             || !data.exp.is_some_and(|exp| exp > now)
             || data.nbf.is_some_and(|nbf| nbf > now)
             || !data

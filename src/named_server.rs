@@ -236,12 +236,15 @@ impl NamedServer {
         let auth_db = private_path(&required("AIC_AUTH_DB")?)?;
         ensure!(db != auth_db, "relay and OAuth databases must be separate");
         let tenant_mode = match std::env::var("AIC_TENANT_MODE") {
-            Ok(v) => { ensure!(v == "1", "invalid tenant mode"); true }
+            Ok(v) => {
+                ensure!(v == "1", "invalid tenant mode");
+                true
+            }
             Err(std::env::VarError::NotPresent) => false,
             Err(e) => return Err(e.into()),
         };
         if !tenant_mode {
-            absent(&["AIC_ACCOUNT_REGISTRATION","AIC_ACCOUNT_TEST_MAIL_DIR"])?;
+            absent(&["AIC_ACCOUNT_REGISTRATION", "AIC_ACCOUNT_TEST_MAIL_DIR"])?;
         }
         let binding = crate::wire::digest(&serde_json::to_string(&[
             mode,
@@ -275,50 +278,78 @@ impl NamedServer {
             use crate::tenant_migration::LegacyConfig;
             // Validate optional mail configuration before migration; no
             // provider request is made during construction.
-            let account_http=crate::account_http::AccountHttp::from_named(&self)?;
-            let provider=required("AIC_OIDC_ISSUER")?;
-            let oidc_subject=required("AIC_OIDC_OWNER_SUBJECT")?;
-            let oauth_subject=required("AIC_AUTH_OWNER_SUBJECT")?;
-            let oidc_client=required("AIC_OIDC_CLIENT_ID")?;
-            let oidc_secret=required("AIC_OIDC_CLIENT_SECRET")?;
-            let static_client=required("AIC_AUTH_CLIENT_ID")?;
-            let static_redirect=required("AIC_AUTH_REDIRECT")?;
-            let resource=required("AIC_AUTH_RESOURCE")?;
+            let account_http = crate::account_http::AccountHttp::from_named(&self)?;
+            let provider = required("AIC_OIDC_ISSUER")?;
+            let oidc_subject = required("AIC_OIDC_OWNER_SUBJECT")?;
+            let oauth_subject = required("AIC_AUTH_OWNER_SUBJECT")?;
+            let oidc_client = required("AIC_OIDC_CLIENT_ID")?;
+            let oidc_secret = required("AIC_OIDC_CLIENT_SECRET")?;
+            let static_client = required("AIC_AUTH_CLIENT_ID")?;
+            let static_redirect = required("AIC_AUTH_REDIRECT")?;
+            let resource = required("AIC_AUTH_RESOURCE")?;
             // Reconstruct exactly the previous released binding, not a new
             // inferred user identity. Migration SQL verifies it before any
             // ownership assignment and preserves old session/token bytes.
-            let auth_identity=crate::wire::digest(&serde_json::to_string(&[
-                self.origin.as_str(),resource.as_str(),static_client.as_str(),static_redirect.as_str(),oauth_subject.as_str(),provider.as_str(),oidc_client.as_str(),oidc_subject.as_str(),if self.fixture {"named-fixture"} else {"named-production-candidate"}
+            let auth_identity = crate::wire::digest(&serde_json::to_string(&[
+                self.origin.as_str(),
+                resource.as_str(),
+                static_client.as_str(),
+                static_redirect.as_str(),
+                oauth_subject.as_str(),
+                provider.as_str(),
+                oidc_client.as_str(),
+                oidc_subject.as_str(),
+                if self.fixture {
+                    "named-fixture"
+                } else {
+                    "named-production-candidate"
+                },
             ])?);
-            let session_binding=crate::wire::digest(&serde_json::to_string(&[
-                self.origin.as_str(),provider.as_str(),oidc_client.as_str(),oidc_subject.as_str(),oidc_secret.as_str(),if self.fixture {"mock"} else {"google"}
+            let session_binding = crate::wire::digest(&serde_json::to_string(&[
+                self.origin.as_str(),
+                provider.as_str(),
+                oidc_client.as_str(),
+                oidc_subject.as_str(),
+                oidc_secret.as_str(),
+                if self.fixture { "mock" } else { "google" },
             ])?);
-            let legacy=LegacyConfig{
-                auth_identity:&auth_identity,
-                relay_identity:&self.binding,
-                session_binding:&session_binding,
-                oidc_issuer:&provider,
-                oidc_subject:&oidc_subject,
-                oauth_subject:&oauth_subject,
-                static_client:&static_client,
-                static_redirect:&static_redirect,
+            let legacy = LegacyConfig {
+                auth_identity: &auth_identity,
+                relay_identity: &self.binding,
+                session_binding: &session_binding,
+                oidc_issuer: &provider,
+                oidc_subject: &oidc_subject,
+                oauth_subject: &oauth_subject,
+                static_client: &static_client,
+                static_redirect: &static_redirect,
             };
-            let (mut auth,prepared)=crate::oauth_db::AuthDb::open_tenant_prepare(&self.auth_db,&legacy,chrono::Utc::now().timestamp())?;
-            let (mut relay_db,marker)=crate::db::Db::open_tenant_prepare(&self.db,&prepared,&legacy)?;
-            let ready=auth.finish_tenant(&relay_db,&prepared,&marker,&legacy)?;
+            let (mut auth, prepared) = crate::oauth_db::AuthDb::open_tenant_prepare(
+                &self.auth_db,
+                &legacy,
+                chrono::Utc::now().timestamp(),
+            )?;
+            let (mut relay_db, marker) =
+                crate::db::Db::open_tenant_prepare(&self.db, &prepared, &legacy)?;
+            let ready = auth.finish_tenant(&relay_db, &prepared, &marker, &legacy)?;
             relay_db.set_tenant_ready(&ready)?;
-            let issuer=crate::oauth_issuer::AuthorizationServer::from_named_tenant_db(&self,auth)?
-                .configure_oidc().await?.configure_accounts(account_http)?;
-            let oauth=crate::oauth_resource::OAuthResource::from_named_env(&self)?
+            let issuer =
+                crate::oauth_issuer::AuthorizationServer::from_named_tenant_db(&self, auth)?
+                    .configure_oidc()
+                    .await?
+                    .configure_accounts(account_http)?;
+            let oauth = crate::oauth_resource::OAuthResource::from_named_env(&self)?
                 .context("named HTTPS requires configured protected resource")?
                 .with_tenant_db(issuer.auth_db().context("tenant issuer DB unavailable")?)?;
-            let relay=crate::relay::Relay::persistent_tenant(relay_db)?;
-            (issuer,oauth,relay)
+            let relay = crate::relay::Relay::persistent_tenant(relay_db)?;
+            (issuer, oauth, relay)
         } else {
-            let issuer=crate::oauth_issuer::AuthorizationServer::from_named_env(&self)?.configure_oidc().await?;
-            let oauth=crate::oauth_resource::OAuthResource::from_named_env(&self)?.context("named HTTPS requires configured protected resource")?;
-            let relay=crate::relay::Relay::persistent_named(&self.db,&self.binding)?;
-            (issuer,oauth,relay)
+            let issuer = crate::oauth_issuer::AuthorizationServer::from_named_env(&self)?
+                .configure_oidc()
+                .await?;
+            let oauth = crate::oauth_resource::OAuthResource::from_named_env(&self)?
+                .context("named HTTPS requires configured protected resource")?;
+            let relay = crate::relay::Relay::persistent_named(&self.db, &self.binding)?;
+            (issuer, oauth, relay)
         };
         let router = issuer.combined_named_router(relay, oauth, self.fixture)?;
         if self.private_proxy {

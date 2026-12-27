@@ -224,7 +224,8 @@ impl TokenStore {
                 }
                 .context("missing live tenant token")?;
                 let subject = stored.grant.owner_id.clone();
-                let account_id = db.resolve_oauth_subject(&subject)?
+                let account_id = db
+                    .resolve_oauth_subject(&subject)?
                     .context("unmapped live tenant token subject")?;
                 scoped.push(TenantSavedToken {
                     token: row,
@@ -251,8 +252,10 @@ impl TokenStore {
         self.spent.retain(|_, v| v.grant.until > now);
     }
     fn remove_family(&mut self, family: Uuid, subject: &str) {
-        self.access.retain(|_, v| v.family != family || v.grant.owner_id != subject);
-        self.refresh.retain(|_, v| v.family != family || v.grant.owner_id != subject);
+        self.access
+            .retain(|_, v| v.family != family || v.grant.owner_id != subject);
+        self.refresh
+            .retain(|_, v| v.family != family || v.grant.owner_id != subject);
         // Retain spent hashes until absolute expiry so replay cannot recreate a family.
     }
     fn replay(&mut self, token: &str, client: &str) -> Result<bool, ()> {
@@ -344,15 +347,11 @@ impl Issuer for TokenStore {
         }
         self.prune();
         let h = digest(refresh);
-        if self
-            .refresh
-            .get(&h)
-            .is_none_or(|v| {
-                v.grant.client_id != grant.client_id
-                    || v.grant.owner_id != grant.owner_id
-                    || v.grant.redirect_uri != grant.redirect_uri
-            })
-        {
+        if self.refresh.get(&h).is_none_or(|v| {
+            v.grant.client_id != grant.client_id
+                || v.grant.owner_id != grant.owner_id
+                || v.grant.redirect_uri != grant.redirect_uri
+        }) {
             return Err(());
         }
         let old = self.refresh.remove(&h).ok_or(())?;
@@ -543,7 +542,10 @@ impl AuthorizationServer {
         config: &crate::named_server::NamedServer,
         db: AuthDb,
     ) -> Result<Self> {
-        ensure!(db.tenant_ready().is_some(), "tenant issuer database not ready");
+        ensure!(
+            db.tenant_ready().is_some(),
+            "tenant issuer database not ready"
+        );
         Self::from_env_inner(Some(config), Some(db))
     }
     fn from_env_inner(
@@ -702,10 +704,14 @@ impl AuthorizationServer {
             None if named.is_none() => TokenStore::default(),
             None => anyhow::bail!("named HTTPS requires persistent OAuth database"),
         };
-        let tenant_mode = tokens.db.as_ref().is_some_and(|db| {
-            db.lock().is_ok_and(|db| db.tenant_ready().is_some())
-        });
-        ensure!(tenant_mode == requested_tenant, "tenant authorization startup mismatch");
+        let tenant_mode = tokens
+            .db
+            .as_ref()
+            .is_some_and(|db| db.lock().is_ok_and(|db| db.tenant_ready().is_some()));
+        ensure!(
+            tenant_mode == requested_tenant,
+            "tenant authorization startup mismatch"
+        );
         let introspection_auth_hash =
             digest(&format!("Basic {}", STANDARD.encode(format!("{id}:{key}"))));
         Ok(Self {
@@ -737,12 +743,17 @@ impl AuthorizationServer {
         self.inner.lock().ok()?.tokens.db.clone()
     }
     pub(crate) fn account_registration_enabled(&self) -> bool {
-        self.account_http.as_ref().is_some_and(|http| http.registration_enabled())
+        self.account_http
+            .as_ref()
+            .is_some_and(|http| http.registration_enabled())
     }
     pub(crate) fn account_http(&self) -> Option<Arc<crate::account_http::AccountHttp>> {
         self.account_http.clone()
     }
-    pub(crate) fn configure_accounts(mut self, http: crate::account_http::AccountHttp) -> Result<Self> {
+    pub(crate) fn configure_accounts(
+        mut self,
+        http: crate::account_http::AccountHttp,
+    ) -> Result<Self> {
         ensure!(self.tenant_mode, "account HTTP requires ready tenant mode");
         self.account_http = Some(Arc::new(http));
         Ok(self)
@@ -751,7 +762,13 @@ impl AuthorizationServer {
         if !self.tenant_mode || self.account_http.is_none() {
             return false;
         }
-        self.inner.lock().is_ok_and(|i| i.tokens.healthy && i.tokens.db.as_ref().is_some_and(|db| db.lock().is_ok_and(|db| db.tenant_ready().is_some())))
+        self.inner.lock().is_ok_and(|i| {
+            i.tokens.healthy
+                && i.tokens
+                    .db
+                    .as_ref()
+                    .is_some_and(|db| db.lock().is_ok_and(|db| db.tenant_ready().is_some()))
+        })
     }
     pub(crate) fn browser_principal(&self, h: &HeaderMap) -> Option<BrowserPrincipal> {
         self.browser_auth(h).map(|auth| auth.principal)
@@ -766,8 +783,7 @@ impl AuthorizationServer {
             return None;
         }
         let auth = self.browser_auth(h)?;
-        bool::from(digest(csrf).ct_eq(&digest(auth.principal.csrf())))
-            .then_some(auth.principal)
+        bool::from(digest(csrf).ct_eq(&digest(auth.principal.csrf()))).then_some(auth.principal)
     }
     fn browser_auth(&self, h: &HeaderMap) -> Option<BrowserAuth> {
         let i = self.inner.lock().ok()?;
@@ -813,7 +829,9 @@ impl AuthorizationServer {
         if !self.tenant_mode {
             return self.oidc.as_ref().is_some_and(|o| o.is_browser_token(raw));
         }
-        let Some(db) = self.auth_db() else { return true };
+        let Some(db) = self.auth_db() else {
+            return true;
+        };
         db.lock()
             .ok()
             .and_then(|mut db| db.browser_principal(raw, Utc::now().timestamp()).ok())
@@ -825,13 +843,21 @@ impl AuthorizationServer {
     }
 
     pub(crate) fn browser_login_available(&self, h: &HeaderMap) -> bool {
-        let Ok((google,local)) = crate::account_http::session_cookies(h) else { return false };
-        let Ok(i) = self.inner.lock() else { return false };
-        if !self.tenant_mode || !i.tokens.healthy { return false; }
-        let Some(db) = i.tokens.db.as_ref() else { return false };
+        let Ok((google, local)) = crate::account_http::session_cookies(h) else {
+            return false;
+        };
+        let Ok(i) = self.inner.lock() else {
+            return false;
+        };
+        if !self.tenant_mode || !i.tokens.healthy {
+            return false;
+        }
+        let Some(db) = i.tokens.db.as_ref() else {
+            return false;
+        };
         let Ok(mut db) = db.lock() else { return false };
-        for raw in [google,local].into_iter().flatten() {
-            match db.browser_principal(&raw,Utc::now().timestamp()) {
+        for raw in [google, local].into_iter().flatten() {
+            match db.browser_principal(&raw, Utc::now().timestamp()) {
                 Ok(None) => {}
                 _ => return false,
             }
@@ -843,16 +869,27 @@ impl AuthorizationServer {
         &self,
         h: &HeaderMap,
         proof: crate::account_auth::LoginProof,
-    ) -> Result<(String,String)> {
+    ) -> Result<(String, String)> {
         let Some(auth) = self.browser_auth(h) else {
             anyhow::bail!("verified local linking session required");
         };
-        ensure!(auth.principal.is_local() && auth.principal.account_id()==proof.account(), "linking account mismatch");
-        let (google,_) = crate::account_http::session_cookies(h)?;
-        ensure!(google.is_none(),"logout before linking browser account");
-        let db=self.auth_db().context("tenant database unavailable")?;
-        ensure!(db.lock().map_err(|_| anyhow::anyhow!("tenant database unavailable"))?.with_accounts(|store| store.verify_login_proof(&proof))?,"linking password credential changed");
-        self.oidc.as_ref().context("Google identity provider unavailable")?.start_link(h,&auth.raw,proof)
+        ensure!(
+            auth.principal.is_local() && auth.principal.account_id() == proof.account(),
+            "linking account mismatch"
+        );
+        let (google, _) = crate::account_http::session_cookies(h)?;
+        ensure!(google.is_none(), "logout before linking browser account");
+        let db = self.auth_db().context("tenant database unavailable")?;
+        ensure!(
+            db.lock()
+                .map_err(|_| anyhow::anyhow!("tenant database unavailable"))?
+                .with_accounts(|store| store.verify_login_proof(&proof))?,
+            "linking password credential changed"
+        );
+        self.oidc
+            .as_ref()
+            .context("Google identity provider unavailable")?
+            .start_link(h, &auth.raw, proof)
     }
 
     // Password reset commits session and durable grant revocation atomically
@@ -863,32 +900,69 @@ impl AuthorizationServer {
         proof: crate::account_auth::ChallengeProof,
         password: crate::account_auth::PasswordDigest,
     ) -> Result<bool> {
-        let mut i = self.inner.lock().map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
-        ensure!(self.tenant_mode && i.tokens.healthy,"tenant issuer unavailable");
-        let db=i.tokens.db.clone().context("tenant store unavailable")?;
-        let reset = (|| -> anyhow::Result<Option<(AccountId,std::collections::HashSet<String>)>> {
-            let mut db=db.lock().map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
-            let Some(account)=db.finish_account_reset(proof,password,Utc::now().timestamp())? else { return Ok(None) };
-            let mut subjects=std::collections::HashSet::new();
-            for subject in i.tokens.access.values().chain(i.tokens.refresh.values()).chain(i.tokens.spent.values()).map(|v| &v.grant.owner_id).chain(i.codes.entries.values().map(|v| &v.owner_id)) {
-                let owner=db.resolve_oauth_subject(subject)?.context("unmapped live OAuth grant")?;
-                if owner==account { subjects.insert(subject.clone()); }
-            }
-            Ok(Some((account,subjects)))
-        })();
-        let (account,subjects)=match reset {
-            Ok(Some(value))=>value,
-            Ok(None)=>return Ok(false),
-            Err(e)=>{
-                i.tokens.healthy=false;
+        let mut i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(
+            self.tenant_mode && i.tokens.healthy,
+            "tenant issuer unavailable"
+        );
+        let db = i.tokens.db.clone().context("tenant store unavailable")?;
+        let reset =
+            (|| -> anyhow::Result<Option<(AccountId, std::collections::HashSet<String>)>> {
+                let mut db = db
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+                let Some(account) =
+                    db.finish_account_reset(proof, password, Utc::now().timestamp())?
+                else {
+                    return Ok(None);
+                };
+                let mut subjects = std::collections::HashSet::new();
+                for subject in i
+                    .tokens
+                    .access
+                    .values()
+                    .chain(i.tokens.refresh.values())
+                    .chain(i.tokens.spent.values())
+                    .map(|v| &v.grant.owner_id)
+                    .chain(i.codes.entries.values().map(|v| &v.owner_id))
+                {
+                    let owner = db
+                        .resolve_oauth_subject(subject)?
+                        .context("unmapped live OAuth grant")?;
+                    if owner == account {
+                        subjects.insert(subject.clone());
+                    }
+                }
+                Ok(Some((account, subjects)))
+            })();
+        let (account, subjects) = match reset {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                i.tokens.healthy = false;
                 return Err(e);
             }
         };
-        i.tokens.access.retain(|_,v| !subjects.contains(&v.grant.owner_id));
-        i.tokens.refresh.retain(|_,v| !subjects.contains(&v.grant.owner_id));
-        i.tokens.spent.retain(|_,v| !subjects.contains(&v.grant.owner_id));
-        i.codes.entries.retain(|_,v| !subjects.contains(&v.owner_id));
-        i.pending.retain(|_,p| p.tenant_consent.as_ref().is_none_or(|b| b.account!=account));
+        i.tokens
+            .access
+            .retain(|_, v| !subjects.contains(&v.grant.owner_id));
+        i.tokens
+            .refresh
+            .retain(|_, v| !subjects.contains(&v.grant.owner_id));
+        i.tokens
+            .spent
+            .retain(|_, v| !subjects.contains(&v.grant.owner_id));
+        i.codes
+            .entries
+            .retain(|_, v| !subjects.contains(&v.owner_id));
+        i.pending.retain(|_, p| {
+            p.tenant_consent
+                .as_ref()
+                .is_none_or(|b| b.account != account)
+        });
         Ok(true)
     }
 
@@ -920,15 +994,30 @@ impl AuthorizationServer {
     ) -> Result<Vec<PairingClient>> {
         ensure!(i.tokens.healthy, "authorization storage unavailable");
         let db = if account.is_some() {
-            let db = i.tokens.db.as_ref().context("tenant issuer database missing")?;
-            let db = db.lock().map_err(|_| anyhow::anyhow!("tenant issuer database unavailable"))?;
-            ensure!(db.tenant_ready().is_some(), "tenant issuer database not ready");
+            let db = i
+                .tokens
+                .db
+                .as_ref()
+                .context("tenant issuer database missing")?;
+            let db = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("tenant issuer database unavailable"))?;
+            ensure!(
+                db.tenant_ready().is_some(),
+                "tenant issuer database not ready"
+            );
             Some(db)
         } else {
             // Explicit non-tenant fixture/legacy mode only; no fallback
             // after migration.
             if let Some(db) = &i.tokens.db {
-                ensure!(db.lock().map_err(|_| anyhow::anyhow!("issuer database unavailable"))?.tenant_ready().is_none(), "tenant account required");
+                ensure!(
+                    db.lock()
+                        .map_err(|_| anyhow::anyhow!("issuer database unavailable"))?
+                        .tenant_ready()
+                        .is_none(),
+                    "tenant account required"
+                );
             }
             None
         };
@@ -993,7 +1082,10 @@ impl AuthorizationServer {
     ) -> Result<Option<R>> {
         let i = self.inner.lock().unwrap();
         let eligible = self.pairing_clients_locked(&i, Some(account))?;
-        Ok(eligible.iter().find(|c| c.client_id == exact_client_id).map(f))
+        Ok(eligible
+            .iter()
+            .find(|c| c.client_id == exact_client_id)
+            .map(f))
     }
 
     pub(crate) fn with_pairing_client_fixture<R>(
@@ -1003,7 +1095,10 @@ impl AuthorizationServer {
     ) -> Result<Option<R>> {
         let i = self.inner.lock().unwrap();
         let eligible = self.pairing_clients_locked(&i, None)?;
-        Ok(eligible.iter().find(|c| c.client_id == exact_client_id).map(f))
+        Ok(eligible
+            .iter()
+            .find(|c| c.client_id == exact_client_id)
+            .map(f))
     }
     pub fn combined_router(
         mut self,
@@ -1024,7 +1119,10 @@ impl AuthorizationServer {
                 ),
             "combined issuer and protected resource configuration mismatch"
         );
-        ensure!(self.tenant_mode == oauth.tenant_enabled(), "issuer/resource tenant mode mismatch");
+        ensure!(
+            self.tenant_mode == oauth.tenant_enabled(),
+            "issuer/resource tenant mode mismatch"
+        );
         self.shared_dashboard = true;
         let relay = relay
             .with_oauth_resource(Some(oauth))
@@ -1496,7 +1594,7 @@ async fn signin_start(
         return error(StatusCode::BAD_REQUEST, "invalid_consent");
     }
     if s.tenant_mode && !s.browser_login_available(&h) {
-        return error(StatusCode::FORBIDDEN,"logout_before_account_switch");
+        return error(StatusCode::FORBIDDEN, "logout_before_account_switch");
     }
     match oidc.start(id, &h) {
         Ok((url, cookie)) => redirect_to(&url, &[cookie]),
@@ -1519,7 +1617,7 @@ async fn signin_dashboard(State(s): State<AuthorizationServer>, h: HeaderMap) ->
         return redirect_to("/", &[]);
     }
     if s.tenant_mode && !s.browser_login_available(&h) {
-        return error(StatusCode::FORBIDDEN,"logout_before_account_switch");
+        return error(StatusCode::FORBIDDEN, "logout_before_account_switch");
     }
     match oidc.start("__dashboard__", &h) {
         Ok((url, cookie)) => redirect_to(&url, &[cookie]),
@@ -1599,9 +1697,16 @@ async fn signout(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes
             return error(StatusCode::FORBIDDEN, "invalid_session");
         }
         let logged_out = if auth.principal.is_local() {
-            s.auth_db().and_then(|db| {
-                db.lock().ok()?.with_accounts(|store| store.logout(&auth.raw,csrf,Utc::now().timestamp())).ok()
-            }).unwrap_or(false)
+            s.auth_db()
+                .and_then(|db| {
+                    db.lock()
+                        .ok()?
+                        .with_accounts(|store| {
+                            store.logout(&auth.raw, csrf, Utc::now().timestamp())
+                        })
+                        .ok()
+                })
+                .unwrap_or(false)
         } else {
             oidc.logout(&h, csrf)
         };
@@ -1610,21 +1715,16 @@ async fn signout(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes
         }
         cookies.push(crate::account_http::clear_local_cookie());
     } else if !oidc.logout(&h, csrf) {
-        return error(StatusCode::FORBIDDEN,"invalid_session");
+        return error(StatusCode::FORBIDDEN, "invalid_session");
     }
     let id = getp(&p, "consent_id");
     if !s.tenant_mode && pending_valid(&s, id) {
-        redirect_to(
-            &format!("/authorize/resume?consent_id={id}"),
-            &cookies,
-        )
+        redirect_to(&format!("/authorize/resume?consent_id={id}"), &cookies)
     } else {
         let mut r = secure(StatusCode::NO_CONTENT.into_response());
         for cookie in cookies {
-            r.headers_mut().append(
-                header::SET_COOKIE,
-                HeaderValue::from_str(&cookie).unwrap(),
-            );
+            r.headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
         }
         r
     }
@@ -1654,7 +1754,10 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
             return error(StatusCode::BAD_REQUEST, "invalid_consent");
         };
         let tenant_csrf = if let Some(auth) = auth {
-            if p.tenant_consent.as_ref().is_some_and(|prior| prior != &auth.binding) {
+            if p.tenant_consent
+                .as_ref()
+                .is_some_and(|prior| prior != &auth.binding)
+            {
                 return error(StatusCode::FORBIDDEN, "invalid_consent_session");
             }
             p.tenant_consent = Some(auth.binding);
@@ -1682,7 +1785,11 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
         html = html.replace(&format!("{{{{{key}}}}}"), &html_escape(value));
     }
     let controls = if let Some(oidc) = &s.oidc {
-        let csrf = if s.tenant_mode { tenant_csrf } else { oidc.csrf(headers) };
+        let csrf = if s.tenant_mode {
+            tenant_csrf
+        } else {
+            oidc.csrf(headers)
+        };
         if let Some(csrf) = csrf {
             format!(
                 r#"<div class="notice">Verified owner account. Review the exact requested permissions.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><div class="actions"><button name="decision" value="deny" class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">Sign out</button></form>"#,
@@ -1696,7 +1803,10 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
                 "Sign in with Google"
             };
             let email_link = if s.tenant_mode {
-                format!(r#"<p><a class="secondary sign-in" href="/account/login?consent_id={}">Sign in with email</a></p>"#,html_escape(id))
+                format!(
+                    r#"<p><a class="secondary sign-in" href="/account/login?consent_id={}">Sign in with email</a></p>"#,
+                    html_escape(id)
+                )
             } else {
                 String::new()
             };
@@ -1836,8 +1946,12 @@ async fn decide_inner(
             let Some((expected, headers)) = tenant.as_ref() else {
                 return error(StatusCode::FORBIDDEN, "invalid_session");
             };
-            if s.browser_auth_locked_for_decision(&i, headers, expected).is_none()
-                || !i.pending.get(&digest(&p.consent_id)).is_some_and(|p| p.tenant_consent.as_ref() == Some(expected))
+            if s.browser_auth_locked_for_decision(&i, headers, expected)
+                .is_none()
+                || !i
+                    .pending
+                    .get(&digest(&p.consent_id))
+                    .is_some_and(|p| p.tenant_consent.as_ref() == Some(expected))
             {
                 return error(StatusCode::FORBIDDEN, "invalid_session");
             }
@@ -1867,15 +1981,28 @@ async fn decide_inner(
             return error(StatusCode::FORBIDDEN, "invalid_session");
         };
         let Some(db) = i.tokens.db.as_ref() else {
-            return error(StatusCode::SERVICE_UNAVAILABLE, "authorization_storage_unavailable");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_storage_unavailable",
+            );
         };
         let mut db = match db.lock() {
             Ok(db) => db,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "authorization_storage_unavailable"),
+            Err(_) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_storage_unavailable",
+                );
+            }
         };
         match db.ensure_oauth_subject(current) {
             Ok(subject) => subject,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "authorization_storage_unavailable"),
+            Err(_) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization_storage_unavailable",
+                );
+            }
         }
     } else {
         if s.tenant_mode {
@@ -2096,19 +2223,30 @@ async fn introspect(State(s): State<AuthorizationServer>, h: HeaderMap, body: By
             let mut value = json!({"active":true,"iss":s.issuer,"aud":s.resource,"sub":g.owner_id,"client_id":g.client_id,"scope":g.scope.to_string(),"exp":g.until.timestamp(),"token_type":"Bearer"});
             if s.tenant_mode {
                 let Some(db) = i.tokens.db.as_ref() else {
-                    return error(StatusCode::SERVICE_UNAVAILABLE,"authorization_storage_unavailable");
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_storage_unavailable",
+                    );
                 };
                 let Ok(db) = db.lock() else {
-                    return error(StatusCode::SERVICE_UNAVAILABLE,"authorization_storage_unavailable");
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authorization_storage_unavailable",
+                    );
                 };
                 match db.resolve_oauth_subject(&g.owner_id) {
                     Ok(Some(account)) => value["account_id"] = json!(account.db()),
-                    Ok(None) => return response(StatusCode::OK,json!({"active":false})),
-                    Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE,"authorization_storage_unavailable"),
+                    Ok(None) => return response(StatusCode::OK, json!({"active":false})),
+                    Err(_) => {
+                        return error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "authorization_storage_unavailable",
+                        );
+                    }
                 }
             }
-            response(StatusCode::OK,value)
-        },
+            response(StatusCode::OK, value)
+        }
         _ => response(StatusCode::OK, json!({"active":false})),
     }
 }

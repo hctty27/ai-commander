@@ -15,9 +15,27 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check):
     binary_hash=hashlib.sha256(native.read_bytes()).hexdigest()
     env={**{k:v for k,v in os.environ.items() if not k.startswith('AIC_')},'AIC_TLS_CA':str(ca_cert)}
     def tool(token,name,args=None):
-        st,b,_=req('/mcp',obj={'jsonrpc':'2.0','id':905,'method':'tools/call','params':{'name':name,'arguments':args or {}}},
+        st,b,h= req('/mcp',obj={'jsonrpc':'2.0','id':905,'method':'tools/call','params':{'name':name,'arguments':args or {}}},
                    headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
-        assert st==200 and 'result' in b,'actual MCP request failed'
+        # Report bounded protocol/status only, never raw content or credentials.
+        ctype=(h.get('Content-Type') or '').split(';')[0]
+        if st==200 and ctype=='text/event-stream' and isinstance(b.get('raw'),str):
+            # MCP transport permits SSE as advertised in Accept. A single
+            # matching JSON-RPC result event is required; no arbitrary raw output.
+            events=[]
+            for block in b['raw'].replace('\r\n','\n').split('\n\n'):
+                data='\n'.join(line[6:] for line in block.splitlines() if line.startswith('data: '))
+                if data:
+                    event=json.loads(data)
+                    if event.get('id')==905:events.append(event)
+            if len(events)==1:b=events[0]
+        if not (st==200 and 'result' in b):
+            auth_hint=h.get('WWW-Authenticate') or ''
+            hint=next((v for v in ('invalid_token','insufficient_scope') if v in auth_hint),'none')
+            error=b.get('error')
+            allowed_error=error if isinstance(error,str) and error in ('authorization_service_unavailable','authorization storage unavailable','owner authentication required') else ('jsonrpc' if isinstance(error,dict) else 'other')
+            rpc_code=error.get('code') if isinstance(error,dict) and isinstance(error.get('code'),int) else None
+            raise AssertionError(f'actual MCP request failed: status={st},content-type={ctype},auth={hint},error={allowed_error},rpc_code={rpc_code},has_raw={"raw" in b},has_result={"result" in b}')
         return b['result']
     def listing(token):
         result=tool(token,'list_devices')

@@ -71,7 +71,10 @@ struct Access {
 }
 impl Access {
     fn fixture(client: Option<&str>) -> Self {
-        Self { scope: Scope::Fixture, client: client.map(str::to_owned) }
+        Self {
+            scope: Scope::Fixture,
+            client: client.map(str::to_owned),
+        }
     }
     fn client_id(&self) -> Option<&str> {
         self.client.as_deref()
@@ -84,10 +87,14 @@ struct OwnedCall {
 }
 impl Deref for OwnedCall {
     type Target = RecordedCall;
-    fn deref(&self) -> &RecordedCall { &self.record }
+    fn deref(&self) -> &RecordedCall {
+        &self.record
+    }
 }
 impl DerefMut for OwnedCall {
-    fn deref_mut(&mut self) -> &mut RecordedCall { &mut self.record }
+    fn deref_mut(&mut self) -> &mut RecordedCall {
+        &mut self.record
+    }
 }
 #[derive(Clone)]
 pub struct Relay {
@@ -151,7 +158,11 @@ struct Device {
 }
 impl Device {
     fn allows(&self, access: &Access) -> bool {
-        self.scope == access.scope && self.binding.as_ref().is_none_or(|b| b.allows(access.client_id()))
+        self.scope == access.scope
+            && self
+                .binding
+                .as_ref()
+                .is_none_or(|b| b.allows(access.client_id()))
     }
     fn binding_stamp(&self) -> Option<crate::device_binding::BindingStamp> {
         self.binding.as_ref().map(|b| b.stamp())
@@ -161,14 +172,19 @@ impl Device {
     }
     fn wire_ready(&self) -> bool {
         self.binding.as_ref().map_or_else(
-            || self.conn.as_ref().is_none_or(|c| c.scope==self.scope && c.runtime.is_none()),
+            || {
+                self.conn
+                    .as_ref()
+                    .is_none_or(|c| c.scope == self.scope && c.runtime.is_none())
+            },
             |b| {
                 b.runtime_activated()
                     && self.conn.as_ref().is_none_or(|c| {
-                        c.scope==self.scope && c.runtime.as_ref().is_some_and(|stamp| {
-                            stamp.session_generation() == c.generation
-                                && b.access_grant().as_ref() == Some(stamp.access_grant())
-                        })
+                        c.scope == self.scope
+                            && c.runtime.as_ref().is_some_and(|stamp| {
+                                stamp.session_generation() == c.generation
+                                    && b.access_grant().as_ref() == Some(stamp.access_grant())
+                            })
                     })
             },
         )
@@ -242,7 +258,13 @@ struct Revoke {
 fn status(s: StatusCode, msg: &str) -> Response {
     (s, Json(json!({"error":msg}))).into_response()
 }
-fn private_json(value:Value)->Response {([(axum::http::header::CACHE_CONTROL,"no-store")],Json(value)).into_response()}
+fn private_json(value: Value) -> Response {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(value),
+    )
+        .into_response()
+}
 fn bearer(h: &HeaderMap) -> Option<&str> {
     let mut values = h.get_all("authorization").iter();
     let raw = values.next()?.to_str().ok()?;
@@ -258,27 +280,62 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 }
 fn push_audit(i: &mut Inner, scope: Scope, record: Audit) {
     // Tenant history stays authoritative in SQLite; no all-tenant audit cache.
-    if matches!(scope,Scope::Tenant(_)){return;}
+    if matches!(scope, Scope::Tenant(_)) {
+        return;
+    }
     let rows = i.audit.entry(scope).or_default();
     rows.push_back(record);
-    while rows.len() > 2048 { rows.pop_front(); }
+    while rows.len() > 2048 {
+        rows.pop_front();
+    }
 }
-fn audit_rows(i:&Inner,scope:Scope)->Result<Vec<Audit>> {
-    let rows=match scope{
-        Scope::Fixture=>return Ok(i.audit.get(&scope).into_iter().flatten().cloned().collect()),
-        Scope::Tenant(account)=>i.db.as_ref().ok_or_else(||anyhow::anyhow!("tenant database unavailable"))?.tenant_recent_audit(account)?,
+fn audit_rows(i: &Inner, scope: Scope) -> Result<Vec<Audit>> {
+    let rows = match scope {
+        Scope::Fixture => return Ok(i.audit.get(&scope).into_iter().flatten().cloned().collect()),
+        Scope::Tenant(account) => {
+            i.db.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("tenant database unavailable"))?
+                .tenant_recent_audit(account)?
+        }
     };
-    rows.into_iter().map(|row|{
-        let event:Audit=serde_json::from_str(&row)?;
-        ensure!(event.device.is_none_or(|id|i.devices.get(&id).is_none_or(|d|d.scope==scope)),"audit tenant/device mismatch");
-        Ok(event)
-    }).collect()
+    rows.into_iter()
+        .map(|row| {
+            let event: Audit = serde_json::from_str(&row)?;
+            ensure!(
+                event
+                    .device
+                    .is_none_or(|id| i.devices.get(&id).is_none_or(|d| d.scope == scope)),
+                "audit tenant/device mismatch"
+            );
+            Ok(event)
+        })
+        .collect()
 }
-fn audit_for(i: &mut Inner, scope: Scope, d: Option<Uuid>, event: &str, tool: Option<&str>, outcome: &str) {
+fn audit_for(
+    i: &mut Inner,
+    scope: Scope,
+    d: Option<Uuid>,
+    event: &str,
+    tool: Option<&str>,
+    outcome: &str,
+) {
     // Never log a foreign supplied ID under another account, even on denial.
-    let d = d.filter(|id| i.devices.get(id).is_some_and(|device| device.scope == scope));
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let record = Audit { time: t, device: d, event: event.into(), tool: tool.map(String::from), outcome: outcome.into() };
+    let d = d.filter(|id| {
+        i.devices
+            .get(id)
+            .is_some_and(|device| device.scope == scope)
+    });
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let record = Audit {
+        time: t,
+        device: d,
+        event: event.into(),
+        tool: tool.map(String::from),
+        outcome: outcome.into(),
+    };
     if let Some(db) = &i.db {
         let encoded = serde_json::to_string(&record).unwrap();
         let result = match scope {
@@ -342,26 +399,60 @@ impl Relay {
     }
     fn restore(self, db: Db) -> Result<Self> {
         let s = self;
-        ensure!(s.tenant == db.tenant_ready().is_some(), "relay database scope mismatch");
+        ensure!(
+            s.tenant == db.tenant_ready().is_some(),
+            "relay database scope mismatch"
+        );
         let devices = if s.tenant {
-            db.tenant_devices()?.into_iter().map(|(a, d)| (Scope::Tenant(a), d)).collect::<Vec<_>>()
+            db.tenant_devices()?
+                .into_iter()
+                .map(|(a, d)| (Scope::Tenant(a), d))
+                .collect::<Vec<_>>()
         } else {
-            db.devices()?.into_iter().map(|d| (Scope::Fixture, d)).collect()
+            db.devices()?
+                .into_iter()
+                .map(|d| (Scope::Fixture, d))
+                .collect()
         };
         let mut calls = if s.tenant {
-            db.tenant_calls()?.into_iter().map(|(a, record)| OwnedCall { scope: Scope::Tenant(a), record }).collect::<Vec<_>>()
+            db.tenant_calls()?
+                .into_iter()
+                .map(|(a, record)| OwnedCall {
+                    scope: Scope::Tenant(a),
+                    record,
+                })
+                .collect::<Vec<_>>()
         } else {
-            db.calls()?.into_iter().map(|record| OwnedCall { scope: Scope::Fixture, record }).collect()
+            db.calls()?
+                .into_iter()
+                .map(|record| OwnedCall {
+                    scope: Scope::Fixture,
+                    record,
+                })
+                .collect()
         };
         let support = if s.tenant {
-            db.tenant_support_cases()?.into_iter().map(|(a, c)| (Scope::Tenant(a), c)).collect::<Vec<_>>()
+            db.tenant_support_cases()?
+                .into_iter()
+                .map(|(a, c)| (Scope::Tenant(a), c))
+                .collect::<Vec<_>>()
         } else {
-            db.support_cases()?.into_iter().map(|c| (Scope::Fixture, c)).collect()
+            db.support_cases()?
+                .into_iter()
+                .map(|c| (Scope::Fixture, c))
+                .collect()
         };
         // Tenant audits are read from scoped durable rows on demand, not
         // loaded globally into RAM. Old isolated fixture keeps its cache.
-        let events=if s.tenant{Vec::new()}else{vec![(Scope::Fixture,db.recent_audit()?)]};
-        ensure!(!s.tenant || (calls.len()<=8192 && support.len()<=8192),"tenant retained-state capacity exceeded");
+        let events = if s.tenant {
+            Vec::new()
+        } else {
+            vec![(Scope::Fixture, db.recent_audit()?)]
+        };
+        ensure!(
+            !s.tenant || (calls.len() <= 8192 && support.len() <= 8192),
+            "tenant retained-state capacity exceeded"
+        );
         for c in &mut calls {
             if !c.terminal() {
                 c.interrupt();
@@ -375,30 +466,47 @@ impl Relay {
             let mut i = s.inner.lock().unwrap();
             for (scope, d) in devices {
                 ensure!(!i.devices.contains_key(&d.id), "duplicate device identity");
-                i.devices.insert(d.id, Device {
-                    scope, name: d.name, token_hash: d.hash, revoked: d.revoked,
-                    conn: None, binding: d.binding, platform: d.platform,
-                });
+                i.devices.insert(
+                    d.id,
+                    Device {
+                        scope,
+                        name: d.name,
+                        token_hash: d.hash,
+                        revoked: d.revoked,
+                        conn: None,
+                        binding: d.binding,
+                        platform: d.platform,
+                    },
+                );
             }
             for (scope, rows) in events {
                 for row in rows {
                     let event: Audit = serde_json::from_str(&row)?;
                     // Do not expose migrated corrupt foreign account references.
-                    if event.device.is_some_and(|id| i.devices.get(&id).is_some_and(|d| d.scope != scope)) {
+                    if event
+                        .device
+                        .is_some_and(|id| i.devices.get(&id).is_some_and(|d| d.scope != scope))
+                    {
                         anyhow::bail!("audit tenant/device mismatch");
                     }
                     push_audit(&mut i, scope, event);
                 }
             }
             for c in calls {
-                ensure!(!s.tenant || i.devices.get(&c.device).is_some_and(|d| d.scope == c.scope), "call tenant/device mismatch");
+                ensure!(
+                    !s.tenant || i.devices.get(&c.device).is_some_and(|d| d.scope == c.scope),
+                    "call tenant/device mismatch"
+                );
                 ensure!(i.calls.insert(c.id, c).is_none(), "duplicate call identity");
             }
             let mut groups = HashMap::new();
             for (scope, case) in support {
                 groups.entry(scope).or_insert_with(Vec::new).push(case);
             }
-            i.support = groups.into_iter().map(|(scope, cases)| (scope, Support::from_cases(cases))).collect();
+            i.support = groups
+                .into_iter()
+                .map(|(scope, cases)| (scope, Support::from_cases(cases)))
+                .collect();
             i.db = Some(db);
         }
         Ok(s)
@@ -418,7 +526,10 @@ impl Relay {
     }
     fn admin_get(&self, h: &HeaderMap) -> Option<Scope> {
         if self.tenant {
-            return self.pairing_issuer.as_ref()?.browser_principal(h)
+            return self
+                .pairing_issuer
+                .as_ref()?
+                .browser_principal(h)
                 .map(|p| Scope::Tenant(p.account_id()));
         }
         if let Some((_, login)) = &self.admin_session {
@@ -429,7 +540,10 @@ impl Relay {
     }
     fn admin_post(&self, h: &HeaderMap) -> Option<Scope> {
         if self.tenant {
-            return self.pairing_issuer.as_ref()?.browser_post_principal(h)
+            return self
+                .pairing_issuer
+                .as_ref()?
+                .browser_post_principal(h)
                 .map(|p| Scope::Tenant(p.account_id()));
         }
         if let Some((origin, login)) = &self.admin_session {
@@ -449,8 +563,13 @@ impl Relay {
             Scope::Fixture => !self.tenant,
             Scope::Tenant(account) if self.tenant => {
                 let mut i = self.inner.lock().unwrap();
-                if !i.healthy { return false; }
-                if i.db.as_ref().is_some_and(|db| db.ensure_tenant_account(account).is_ok()) {
+                if !i.healthy {
+                    return false;
+                }
+                if i.db
+                    .as_ref()
+                    .is_some_and(|db| db.ensure_tenant_account(account).is_ok())
+                {
                     true
                 } else {
                     i.healthy = false;
@@ -460,16 +579,30 @@ impl Relay {
             Scope::Tenant(_) => false,
         }
     }
-    fn pairing_clients_scoped(&self, scope: Scope) -> Result<Vec<crate::oauth_issuer::PairingClient>> {
-        let issuer = self.pairing_issuer.as_ref().ok_or_else(|| anyhow::anyhow!("authorization issuer unavailable"))?;
+    fn pairing_clients_scoped(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<crate::oauth_issuer::PairingClient>> {
+        let issuer = self
+            .pairing_issuer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("authorization issuer unavailable"))?;
         match scope {
             Scope::Fixture if !self.tenant => issuer.pairing_clients_fixture(),
             Scope::Tenant(account) if self.tenant => issuer.pairing_clients(account),
             _ => anyhow::bail!("authorization scope mismatch"),
         }
     }
-    fn with_pairing_client_scoped<R>(&self, scope: Scope, client: &str, f: impl FnOnce(&crate::oauth_issuer::PairingClient) -> R) -> Result<Option<R>> {
-        let issuer = self.pairing_issuer.as_ref().ok_or_else(|| anyhow::anyhow!("authorization issuer unavailable"))?;
+    fn with_pairing_client_scoped<R>(
+        &self,
+        scope: Scope,
+        client: &str,
+        f: impl FnOnce(&crate::oauth_issuer::PairingClient) -> R,
+    ) -> Result<Option<R>> {
+        let issuer = self
+            .pairing_issuer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("authorization issuer unavailable"))?;
         match scope {
             Scope::Fixture if !self.tenant => issuer.with_pairing_client_fixture(client, f),
             Scope::Tenant(account) if self.tenant => issuer.with_pairing_client(account, client, f),
@@ -634,9 +767,7 @@ impl Relay {
         let mut online = i
             .devices
             .iter()
-            .filter(|(_, d)| {
-                !d.revoked && d.wire_ready() && d.conn.is_some() && d.allows(access)
-            })
+            .filter(|(_, d)| !d.revoked && d.wire_ready() && d.conn.is_some() && d.allows(access))
             .map(|(id, _)| *id);
         let one = online.next()?;
         if online.next().is_some() {
@@ -675,7 +806,9 @@ impl Relay {
         // installation version or a promise that a device was last seen then.
         // Preserve the existing REST dashboard and MCP JSON array shape.
         let mut latest = HashMap::new();
-        let Ok(rows)=audit_rows(&i,access.scope) else{return fail("persistent audit unavailable");};
+        let Ok(rows) = audit_rows(&i, access.scope) else {
+            return fail("persistent audit unavailable");
+        };
         for entry in rows.iter().rev() {
             if entry.event == "agent_connection"
                 && matches!(entry.outcome.as_str(), "online" | "offline")
@@ -707,11 +840,17 @@ impl Relay {
         )
     }
     #[cfg(test)]
-    fn list(&self) -> Value { self.list_scoped(Scope::Fixture) }
+    fn list(&self) -> Value {
+        self.list_scoped(Scope::Fixture)
+    }
     #[cfg(test)]
-    fn list_mcp_for(&self, client_id: Option<&str>) -> Value { self.list_mcp_scoped(&Access::fixture(client_id)) }
+    fn list_mcp_for(&self, client_id: Option<&str>) -> Value {
+        self.list_mcp_scoped(&Access::fixture(client_id))
+    }
     #[cfg(test)]
-    fn list_mcp(&self) -> Value { self.list_mcp_for(None) }
+    fn list_mcp(&self) -> Value {
+        self.list_mcp_for(None)
+    }
     #[cfg(test)]
     fn select_device(&self, arg: Option<&Value>, client_id: Option<&str>) -> Option<Uuid> {
         self.select_device_scoped(arg, &Access::fixture(client_id))
@@ -721,43 +860,59 @@ impl Relay {
         // Report the validated account role/mode, never the opaque OIDC subject,
         // bearer, browser session, client ID, or unverified personal claims.
         let legacy_identity = match access.scope {
-            Scope::Tenant(account) => self.inner.lock().unwrap().db.as_ref().and_then(Db::tenant_ready).is_some_and(|ready|ready.legacy_account()==account),
+            Scope::Tenant(account) => self
+                .inner
+                .lock()
+                .unwrap()
+                .db
+                .as_ref()
+                .and_then(Db::tenant_ready)
+                .is_some_and(|ready| ready.legacy_account() == account),
             Scope::Fixture => true,
         };
         let (mode, provider, fixture, label) = if !legacy_identity {
-            ("self_hosted_account_oauth","verified_ai_commander_account",self.admin_session.as_ref().is_some_and(|(_,login)|login.is_mock()),"Authenticated AI Commander account")
-        } else { match (&self.oauth, &self.admin_session) {
-            (Some(_), Some((_, login))) if login.is_mock() => (
-                "oidc_oauth_fixture",
-                "signed_mock_oidc",
-                true,
-                "Authenticated owner (signed OIDC/OAuth test fixture)",
-            ),
-            (Some(_), Some(_)) => (
-                "self_hosted_oidc_oauth",
-                "google_oidc",
-                false,
-                "Authenticated self-hosted owner (verified Google OIDC/OAuth account)",
-            ),
-            (Some(oauth), None) if oauth.is_loopback_mock() => (
-                "oauth_resource_fixture",
-                "mock_oauth_introspection",
-                true,
-                "Authenticated configured OAuth owner (loopback test fixture)",
-            ),
-            (Some(_), None) => (
-                "oauth_resource",
-                "configured_oauth_introspection",
-                false,
-                "Authenticated configured OAuth owner",
-            ),
-            (None, _) => (
-                "local_test_owner",
-                "local_test_bearer",
-                true,
-                "Authenticated local test owner (fixture)",
-            ),
-        }};
+            (
+                "self_hosted_account_oauth",
+                "verified_ai_commander_account",
+                self.admin_session
+                    .as_ref()
+                    .is_some_and(|(_, login)| login.is_mock()),
+                "Authenticated AI Commander account",
+            )
+        } else {
+            match (&self.oauth, &self.admin_session) {
+                (Some(_), Some((_, login))) if login.is_mock() => (
+                    "oidc_oauth_fixture",
+                    "signed_mock_oidc",
+                    true,
+                    "Authenticated owner (signed OIDC/OAuth test fixture)",
+                ),
+                (Some(_), Some(_)) => (
+                    "self_hosted_oidc_oauth",
+                    "google_oidc",
+                    false,
+                    "Authenticated self-hosted owner (verified Google OIDC/OAuth account)",
+                ),
+                (Some(oauth), None) if oauth.is_loopback_mock() => (
+                    "oauth_resource_fixture",
+                    "mock_oauth_introspection",
+                    true,
+                    "Authenticated configured OAuth owner (loopback test fixture)",
+                ),
+                (Some(_), None) => (
+                    "oauth_resource",
+                    "configured_oauth_introspection",
+                    false,
+                    "Authenticated configured OAuth owner",
+                ),
+                (None, _) => (
+                    "local_test_owner",
+                    "local_test_bearer",
+                    true,
+                    "Authenticated local test owner (fixture)",
+                ),
+            }
+        };
         let i = self.inner.lock().unwrap();
         let mut devices = 0usize;
         let mut online = 0usize;
@@ -832,8 +987,17 @@ impl Relay {
     }
     fn support_call(&self, name: &str, args: &Value, access: &Access) -> Value {
         let mut i = self.inner.lock().unwrap();
-        if !i.healthy { return fail("persistent state unavailable"); }
-        if self.tenant && name=="search_remote_support" && args.get("support_case_id").and_then(Value::as_str).is_none() && i.support.values().map(Support::case_count).sum::<usize>()>=8192 {
+        if !i.healthy {
+            return fail("persistent state unavailable");
+        }
+        if self.tenant
+            && name == "search_remote_support"
+            && args
+                .get("support_case_id")
+                .and_then(Value::as_str)
+                .is_none()
+            && i.support.values().map(Support::case_count).sum::<usize>() >= 8192
+        {
             return fail("support case capacity reached");
         }
         let support = i.support.entry(access.scope).or_insert_with(Support::new);
@@ -935,11 +1099,17 @@ impl Relay {
             d.binding.is_some()
         };
         if bound {
-            let Some(client) = access.client_id() else { return fail("unknown or expired call_id"); };
-            return self.with_pairing_client_scoped(access.scope, client, |_| {
+            let Some(client) = access.client_id() else {
+                return fail("unknown or expired call_id");
+            };
+            return self
+                .with_pairing_client_scoped(access.scope, client, |_| {
                     let i = self.inner.lock().unwrap();
                     Self::call_result_inner(&i, id, access, true)
-                }).ok().flatten().unwrap_or_else(|| fail("unknown or expired call_id"));
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| fail("unknown or expired call_id"));
         }
         Self::call_result_inner(&self.inner.lock().unwrap(), id, access, false)
     }
@@ -951,31 +1121,54 @@ impl Relay {
             return fail("unknown or expired call_id");
         };
         if (d.binding.is_some() && (!bound_authorized || !i.healthy))
-            || !d.wire_ready() || !d.allows(access) || !d.call_binding_matches(c) {
+            || !d.wire_ready()
+            || !d.allows(access)
+            || !d.call_binding_matches(c)
+        {
             return fail("unknown or expired call_id");
         }
-        if d.revoked { return fail("device has been revoked"); }
+        if d.revoked {
+            return fail("device has been revoked");
+        }
         c.as_tool_result()
     }
     fn recent_deferred_scoped(&self, limit: usize, access: &Access) -> Value {
         if let Some(client) = access.client_id() {
-            if let Some(result) = self.with_pairing_client_scoped(access.scope, client, |_| {
-                Self::recent_deferred_inner(&self.inner.lock().unwrap(), limit, access, true)
-            }).ok().flatten() {
+            if let Some(result) = self
+                .with_pairing_client_scoped(access.scope, client, |_| {
+                    Self::recent_deferred_inner(&self.inner.lock().unwrap(), limit, access, true)
+                })
+                .ok()
+                .flatten()
+            {
                 return result;
             }
         }
         Self::recent_deferred_inner(&self.inner.lock().unwrap(), limit, access, false)
     }
-    fn recent_deferred_inner(i: &Inner, limit: usize, access: &Access, bound_authorized: bool) -> Value {
-        let mut rows = i.calls.values().filter(|r| {
-            r.scope == access.scope && r.deferred && i.devices.get(&r.device).is_some_and(|d| {
-                !d.revoked && (d.binding.is_none() || (bound_authorized && i.healthy)) &&
-                d.wire_ready() && d.allows(access) && d.call_binding_matches(r)
+    fn recent_deferred_inner(
+        i: &Inner,
+        limit: usize,
+        access: &Access,
+        bound_authorized: bool,
+    ) -> Value {
+        let mut rows = i
+            .calls
+            .values()
+            .filter(|r| {
+                r.scope == access.scope
+                    && r.deferred
+                    && i.devices.get(&r.device).is_some_and(|d| {
+                        !d.revoked
+                            && (d.binding.is_none() || (bound_authorized && i.healthy))
+                            && d.wire_ready()
+                            && d.allows(access)
+                            && d.call_binding_matches(r)
+                    })
             })
-        }).collect::<Vec<_>>();
-        rows.sort_by_key(|x| std::cmp::Reverse((x.created,x.id)));
-        rows.truncate(limit.clamp(1,50));
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|x| std::cmp::Reverse((x.created, x.id)));
+        rows.truncate(limit.clamp(1, 50));
         ok(json!(rows.into_iter().map(|r| r.overview()).collect::<Vec<_>>()).to_string())
     }
     #[cfg(test)]
@@ -1004,7 +1197,8 @@ impl Relay {
             }
             let b = d.binding.as_ref()?;
             let c = d.conn.as_ref()?;
-            if c.scope != d.scope || c.generation != stamp.session_generation()
+            if c.scope != d.scope
+                || c.generation != stamp.session_generation()
                 || c.runtime.as_ref() != Some(stamp)
                 || b.access_grant().as_ref() != Some(stamp.access_grant())
             {
@@ -1018,21 +1212,32 @@ impl Relay {
         };
         self.with_pairing_client_scoped(scope, &client, |_| {
             let mut i = self.inner.lock().unwrap();
-            if current(&i, stamp) != Some((scope, client.clone())) { return None; }
+            if current(&i, stamp) != Some((scope, client.clone())) {
+                return None;
+            }
             f(&mut i)
-        }).ok().flatten().flatten()
+        })
+        .ok()
+        .flatten()
+        .flatten()
     }
     // An unbound legacy device remains account-wide, but a tenant MCP
     // caller still needs its own active OAuth client lease at each stage.
     // Fixture owner authority and browser-owned shutdown stay distinct.
-    fn with_current_access<R>(&self, access: &Access, f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
+    fn with_current_access<R>(
+        &self,
+        access: &Access,
+        f: impl FnOnce(&mut Inner) -> R,
+    ) -> Option<R> {
         match access.scope {
             Scope::Fixture if !self.tenant => Some(f(&mut self.inner.lock().unwrap())),
             Scope::Tenant(_) if self.tenant => {
                 if let Some(client) = access.client_id() {
                     self.with_pairing_client_scoped(access.scope, client, |_| {
                         f(&mut self.inner.lock().unwrap())
-                    }).ok().flatten()
+                    })
+                    .ok()
+                    .flatten()
                 } else {
                     Some(f(&mut self.inner.lock().unwrap()))
                 }
@@ -1042,31 +1247,61 @@ impl Relay {
     }
     #[cfg(test)]
     fn mark_runtime_executing(&self, stamp: &FullRuntimeStamp, id: Uuid) -> bool {
-        self.with_current_runtime(stamp, |i| Self::mark_executing_inner(i,stamp.device_id(),stamp.session_generation(),id).then_some(())).is_some()
+        self.with_current_runtime(stamp, |i| {
+            Self::mark_executing_inner(i, stamp.device_id(), stamp.session_generation(), id)
+                .then_some(())
+        })
+        .is_some()
     }
-    fn mark_runtime_executing_scoped(&self, stamp:&FullRuntimeStamp,id:Uuid,access:&Access)->bool {
-        self.with_current_runtime(stamp,|i|{
-            if !i.devices.get(&stamp.device_id()).is_some_and(|d|d.allows(access)) ||
-                i.calls.get(&id).is_none_or(|c|c.scope!=access.scope){return None;}
-            Self::mark_executing_inner(i,stamp.device_id(),stamp.session_generation(),id).then_some(())
-        }).is_some()
+    fn mark_runtime_executing_scoped(
+        &self,
+        stamp: &FullRuntimeStamp,
+        id: Uuid,
+        access: &Access,
+    ) -> bool {
+        self.with_current_runtime(stamp, |i| {
+            if !i
+                .devices
+                .get(&stamp.device_id())
+                .is_some_and(|d| d.allows(access))
+                || i.calls.get(&id).is_none_or(|c| c.scope != access.scope)
+            {
+                return None;
+            }
+            Self::mark_executing_inner(i, stamp.device_id(), stamp.session_generation(), id)
+                .then_some(())
+        })
+        .is_some()
     }
     #[cfg(test)]
     fn mark_executing(&self, device: Uuid, generation: Uuid, id: Uuid) -> bool {
         self.mark_executing_scoped(device, generation, id, &Access::fixture(None))
     }
-    fn mark_executing_scoped(&self, device: Uuid, generation: Uuid, id: Uuid, access: &Access) -> bool {
+    fn mark_executing_scoped(
+        &self,
+        device: Uuid,
+        generation: Uuid,
+        id: Uuid,
+        access: &Access,
+    ) -> bool {
         self.with_current_access(access, |i| {
-            if i.calls.get(&id).is_none_or(|c| c.scope != access.scope) || i.devices.get(&device).is_none_or(|d| d.scope != access.scope) { return false; }
+            if i.calls.get(&id).is_none_or(|c| c.scope != access.scope)
+                || i.devices
+                    .get(&device)
+                    .is_none_or(|d| d.scope != access.scope)
+            {
+                return false;
+            }
             Self::mark_executing_inner(i, device, generation, id)
-        }).unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
     fn mark_executing_inner(i: &mut Inner, device: Uuid, generation: Uuid, id: Uuid) -> bool {
         if !i.healthy
             || i.devices
                 .get(&device)
                 .filter(|d| !d.revoked && d.wire_ready())
-                .and_then(|d| d.conn.as_ref().filter(|c|c.scope==d.scope))
+                .and_then(|d| d.conn.as_ref().filter(|c| c.scope == d.scope))
                 .is_none_or(|c| c.generation != generation)
         {
             return false;
@@ -1087,22 +1322,58 @@ impl Relay {
     }
     #[cfg(test)]
     async fn dispatch(&self, device: Uuid, tool: String, args: Value) -> Value {
-        self.dispatch_inner_scoped(device, tool, args, None, Access::fixture(None), false).await
+        self.dispatch_inner_scoped(device, tool, args, None, Access::fixture(None), false)
+            .await
     }
     #[cfg(test)]
-    async fn dispatch_mcp(&self, device: Uuid, tool: String, args: Value, client_id: Option<&str>) -> Value {
-        self.dispatch_mcp_scoped(device, tool, args, &Access::fixture(client_id)).await
+    async fn dispatch_mcp(
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        client_id: Option<&str>,
+    ) -> Value {
+        self.dispatch_mcp_scoped(device, tool, args, &Access::fixture(client_id))
+            .await
     }
     #[cfg(test)]
-    async fn dispatch_inner(&self, device: Uuid, tool: String, args: Value, approval: Option<ReviewAuthorization>, client_id: Option<&str>, owner_shutdown: bool) -> Value {
-        self.dispatch_inner_scoped(device, tool, args, approval, Access::fixture(client_id), owner_shutdown).await
+    async fn dispatch_inner(
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        approval: Option<ReviewAuthorization>,
+        client_id: Option<&str>,
+        owner_shutdown: bool,
+    ) -> Value {
+        self.dispatch_inner_scoped(
+            device,
+            tool,
+            args,
+            approval,
+            Access::fixture(client_id),
+            owner_shutdown,
+        )
+        .await
     }
-    async fn dispatch_mcp_scoped(&self, device: Uuid, tool: String, args: Value, access: &Access) -> Value {
-        self.dispatch_inner_scoped(device, tool, args, None, access.clone(), false).await
+    async fn dispatch_mcp_scoped(
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        access: &Access,
+    ) -> Value {
+        self.dispatch_inner_scoped(device, tool, args, None, access.clone(), false)
+            .await
     }
     async fn dispatch_inner_scoped(
-        &self, device: Uuid, tool: String, args: Value,
-        approval: Option<ReviewAuthorization>, access: Access, owner_shutdown: bool,
+        &self,
+        device: Uuid,
+        tool: String,
+        args: Value,
+        approval: Option<ReviewAuthorization>,
+        access: Access,
+        owner_shutdown: bool,
     ) -> Value {
         if !ALL_LOCAL.contains(&tool.as_str())
             && !PROCESS_TOOLS.contains(&tool.as_str())
@@ -1135,17 +1406,27 @@ impl Relay {
                 .get(&device)
                 .filter(|d| {
                     d.scope == access.scope
-                        && !d.revoked && d.wire_ready()
+                        && !d.revoked
+                        && d.wire_ready()
                         && (d.allows(&access) || (owner_shutdown && tool == "shutdown"))
                 })
                 .and_then(|d| d.conn.clone().map(|c| (c, d.binding_stamp())));
             let Some((c, binding_stamp)) = conn else {
-                audit_for(i, access.scope, Some(device), "tool_call", Some(&tool), "denied_unavailable");
+                audit_for(
+                    i,
+                    access.scope,
+                    Some(device),
+                    "tool_call",
+                    Some(&tool),
+                    "denied_unavailable",
+                );
                 return Err(fail("device not paired, revoked or offline"));
             };
             // Runtime transport has its own fixed capability set and no
             // legacy review authority or owner-shutdown Job.
-            if c.scope != access.scope { return Err(fail("device not paired, revoked or offline")); }
+            if c.scope != access.scope {
+                return Err(fail("device not paired, revoked or offline"));
+            }
             if c.runtime.is_some()
                 && (!full_runtime_tool(&tool, &job.args) || approval.is_some() || owner_shutdown)
             {
@@ -1194,10 +1475,18 @@ impl Relay {
             }
             // Shared memory pressure must never evict another account's
             // retained calls. Return the generic service-capacity error.
-            if self.tenant && i.calls.len() >= 8192 { return Err(fail("remote queue capacity reached")); }
+            if self.tenant && i.calls.len() >= 8192 {
+                return Err(fail("remote queue capacity reached"));
+            }
             let mut record = RecordedCall::new(id, device, tool.clone());
             record.binding_stamp = binding_stamp;
-            if !Self::remember(i, OwnedCall { scope: access.scope, record }) {
+            if !Self::remember(
+                i,
+                OwnedCall {
+                    scope: access.scope,
+                    record,
+                },
+            ) {
                 return Err(fail("could not persist call; not dispatched"));
             };
             Ok(c)
@@ -1206,7 +1495,8 @@ impl Relay {
             self.with_current_runtime(stamp, |i| Some(prepare(i)))
                 .unwrap_or_else(|| Err(fail("device runtime authorization unavailable")))
         } else {
-            self.with_current_access(&access, prepare).unwrap_or_else(|| Err(fail("device authorization unavailable")))
+            self.with_current_access(&access, prepare)
+                .unwrap_or_else(|| Err(fail("device authorization unavailable")))
         };
         let c = match prepared {
             Ok(c) => c,
@@ -1226,11 +1516,17 @@ impl Relay {
             }
             Err(_) => {
                 let defer = |i: &mut Inner| {
-                    let Some(mut c) = i.calls.get(&id).filter(|c| c.scope == access.scope).cloned() else {
+                    let Some(mut c) = i
+                        .calls
+                        .get(&id)
+                        .filter(|c| c.scope == access.scope)
+                        .cloned()
+                    else {
                         return fail("call record unavailable");
                     };
                     if i.devices.get(&device).is_none_or(|d| {
-                        d.scope != access.scope || d.revoked
+                        d.scope != access.scope
+                            || d.revoked
                             || !d.wire_ready()
                             || !d.call_binding_matches(&c)
                             || c.device != device
@@ -1251,12 +1547,23 @@ impl Relay {
                 if let Some(stamp) = snapshot.as_ref() {
                     self.with_current_runtime(stamp, |i| Some(defer(i))).unwrap_or_else(|| fail("device runtime authorization changed; execution may be uncertain; not retried"))
                 } else {
-                    self.with_current_access(&access, defer).unwrap_or_else(|| fail("device authorization changed; execution may be uncertain; not retried"))
+                    self.with_current_access(&access, defer).unwrap_or_else(|| {
+                        fail(
+                            "device authorization changed; execution may be uncertain; not retried",
+                        )
+                    })
                 }
             }
         }
     }
-    async fn run_call(&self, device: Uuid, tool: String, job: Job, c: Connection, access: Access) -> Value {
+    async fn run_call(
+        &self,
+        device: Uuid,
+        tool: String,
+        job: Job,
+        c: Connection,
+        access: Access,
+    ) -> Value {
         let id = job.id;
         let (tx, rx) = oneshot::channel();
         let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1266,11 +1573,27 @@ impl Relay {
             {
                 return Err(());
             }
-            if c.scope != access.scope || (c.runtime.is_none() && self.with_current_access(&access, |i| {
-                i.devices.get(&device).is_some_and(|d| d.scope == access.scope && !d.revoked && d.conn.as_ref().is_some_and(|current| current.generation == c.generation && current.scope == access.scope))
-            }) != Some(true)) { return Err(()); }
+            if c.scope != access.scope
+                || (c.runtime.is_none()
+                    && self.with_current_access(&access, |i| {
+                        i.devices.get(&device).is_some_and(|d| {
+                            d.scope == access.scope
+                                && !d.revoked
+                                && d.conn.as_ref().is_some_and(|current| {
+                                    current.generation == c.generation
+                                        && current.scope == access.scope
+                                })
+                        })
+                    }) != Some(true))
+            {
+                return Err(());
+            }
             c.queue
-                .send(Dispatch { access: access.clone(), job, reply: tx })
+                .send(Dispatch {
+                    access: access.clone(),
+                    job,
+                    reply: tx,
+                })
                 .await
                 .map_err(|_| ())?;
             rx.await.map_err(|_| ())
@@ -1315,7 +1638,15 @@ impl Relay {
         }) {
             return done;
         }
-        Self::finish_call(&mut self.inner.lock().unwrap(), device, &tool, id, &c, fail("device authorization changed"), false)
+        Self::finish_call(
+            &mut self.inner.lock().unwrap(),
+            device,
+            &tool,
+            id,
+            &c,
+            fail("device authorization changed"),
+            false,
+        )
     }
     fn finish_call(
         i: &mut Inner,
@@ -1333,13 +1664,16 @@ impl Relay {
             .devices
             .get(&device)
             .filter(|d| {
-                d.scope == c.scope && !d.revoked
+                d.scope == c.scope
+                    && !d.revoked
                     && d.wire_ready()
                     && d.call_binding_matches(&record)
                     && record.device == device
             })
             .and_then(|d| d.conn.as_ref())
-            .is_some_and(|q| q.scope == c.scope && q.generation == c.generation && q.runtime == c.runtime);
+            .is_some_and(|q| {
+                q.scope == c.scope && q.generation == c.generation && q.runtime == c.runtime
+            });
         let result = if still && authorization_current {
             result
         } else {
@@ -1528,45 +1862,83 @@ async fn install_windows_v010() -> Response {
 }
 async fn admin_session_status(State(s): State<Relay>, h: HeaderMap) -> Response {
     let value = if s.tenant {
-        let mock = s.admin_session.as_ref().is_some_and(|(_,login)| login.is_mock());
-        let registration = s.pairing_issuer.as_ref().is_some_and(|issuer| issuer.account_registration_enabled());
-        match s.pairing_issuer.as_ref().and_then(|issuer| issuer.browser_principal(&h)) {
-            Some(p) => json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
+        let mock = s
+            .admin_session
+            .as_ref()
+            .is_some_and(|(_, login)| login.is_mock());
+        let registration = s
+            .pairing_issuer
+            .as_ref()
+            .is_some_and(|issuer| issuer.account_registration_enabled());
+        match s
+            .pairing_issuer
+            .as_ref()
+            .and_then(|issuer| issuer.browser_principal(&h))
+        {
+            Some(p) => {
+                json!({"mode":"oidc","authenticated":true,"csrf":p.csrf(),"mock":mock,"account_registration":registration,"email_login":true,
                 "account_type":if p.is_local() {"email"}else{"google"},
-                "google_link_available":p.is_local() && s.admin_session.is_some()}),
-            None => json!({"mode":"oidc","authenticated":false,"mock":mock,"account_registration":registration,"email_login":true}),
+                "google_link_available":p.is_local() && s.admin_session.is_some()})
+            }
+            None => {
+                json!({"mode":"oidc","authenticated":false,"mock":mock,"account_registration":registration,"email_login":true})
+            }
         }
     } else if let Some((_, login)) = &s.admin_session {
         match login.csrf(&h) {
-            Some(csrf) => json!({"mode":"oidc","authenticated":true,"csrf":csrf,"mock":login.is_mock()}),
+            Some(csrf) => {
+                json!({"mode":"oidc","authenticated":true,"csrf":csrf,"mock":login.is_mock()})
+            }
             None => json!({"mode":"oidc","authenticated":false,"mock":login.is_mock()}),
         }
-    } else { json!({"mode":"local","authenticated":false}) };
-    ([(axum::http::header::CACHE_CONTROL,"no-store")],Json(value)).into_response()
+    } else {
+        json!({"mode":"local","authenticated":false})
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(value),
+    )
+        .into_response()
 }
 fn pair_visible(pair: &Pending, scope: Scope, code: &str) -> bool {
-    pair.user_code == code && pair.deadline > Instant::now() && pair.scope.is_none_or(|owner| owner == scope)
+    pair.user_code == code
+        && pair.deadline > Instant::now()
+        && pair.scope.is_none_or(|owner| owner == scope)
 }
 async fn verify_pair(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -> Response {
     let Some(scope) = s.admin_post(&h) else {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     };
     if !s.ensure_scope(scope) {
-        return status(StatusCode::SERVICE_UNAVAILABLE, "authorization storage unavailable");
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization storage unavailable",
+        );
     }
     let (name, code, requested, selected) = {
         let mut i = s.inner.lock().unwrap();
-        let Some(found) = i.pairs.values_mut().find(|pair| pair_visible(pair, scope, &p.user_code)) else {
+        let Some(found) = i
+            .pairs
+            .values_mut()
+            .find(|pair| pair_visible(pair, scope, &p.user_code))
+        else {
             return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
         };
-        if found.requested_access.is_some() && (p.selected_client_id.is_some() || !p.extra.is_empty()) {
+        if found.requested_access.is_some()
+            && (p.selected_client_id.is_some() || !p.extra.is_empty())
+        {
             return status(StatusCode::BAD_REQUEST, "invalid full pairing verification");
         }
         // The anonymous native PKCE code is initially unowned. First
         // authenticated verification claims it immutably for that account.
         // No later browser can even see the claimed name or client selection.
         found.scope = Some(scope);
-        (found.name.clone(),found.user_code.clone(),found.requested_access,found.selected_client_id.clone())
+        (
+            found.name.clone(),
+            found.user_code.clone(),
+            found.requested_access,
+            found.selected_client_id.clone(),
+        )
     };
     if requested.is_none() {
         return Json(json!({"device_name":name,"user_code":code})).into_response();
@@ -1577,7 +1949,9 @@ async fn verify_pair(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve
     }
 }
 async fn pending_reviews(State(s): State<Relay>, h: HeaderMap) -> Response {
-    let Some(scope) = s.admin_get(&h) else { return status(StatusCode::UNAUTHORIZED,"owner authentication required"); };
+    let Some(scope) = s.admin_get(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    };
     let i = s.inner.lock().unwrap();
     Json(json!(i.reviews.iter().filter_map(|(id,r)|{
         if r.scope != scope {return None}
@@ -1586,26 +1960,59 @@ async fn pending_reviews(State(s): State<Relay>, h: HeaderMap) -> Response {
         Some(json!({"review_id":id,"device_name":d.name,"device_id":r.device,"tool_name":r.tool,"arguments":r.args,"summary":r.summary}))
     }).collect::<Vec<_>>())).into_response()
 }
-async fn disconnect_device(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> Response {
-    let Some(scope) = s.admin_post(&h) else {return status(StatusCode::UNAUTHORIZED,"owner authentication required");};
+async fn disconnect_device(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Json(p): Json<Revoke>,
+) -> Response {
+    let Some(scope) = s.admin_post(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    };
     {
         let mut i = s.inner.lock().unwrap();
-        let Some(device) = i.devices.get(&p.device_id).filter(|d| d.scope==scope) else {
-            if s.tenant {return status(StatusCode::NOT_FOUND,"unknown device")}
+        let Some(device) = i.devices.get(&p.device_id).filter(|d| d.scope == scope) else {
+            if s.tenant {
+                return status(StatusCode::NOT_FOUND, "unknown device");
+            }
             return Json(fail("device not paired, revoked or offline")).into_response();
         };
         if device.binding.is_some() {
-            let Some(conn) = i.devices.get_mut(&p.device_id)
-                .filter(|d| d.scope==scope&&!d.revoked&&d.wire_ready())
-                .and_then(|d|d.conn.take()).filter(|c| c.scope==scope&&c.runtime.is_some()) else {
+            let Some(conn) = i
+                .devices
+                .get_mut(&p.device_id)
+                .filter(|d| d.scope == scope && !d.revoked && d.wire_ready())
+                .and_then(|d| d.conn.take())
+                .filter(|c| c.scope == scope && c.runtime.is_some())
+            else {
                 return Json(fail("device not paired, revoked or offline")).into_response();
             };
-            let _=conn.stop.send(ConnectionStop::Shutdown);
-            audit_for(&mut i,scope,Some(p.device_id),"agent_connection",None,"offline");
+            let _ = conn.stop.send(ConnectionStop::Shutdown);
+            audit_for(
+                &mut i,
+                scope,
+                Some(p.device_id),
+                "agent_connection",
+                None,
+                "offline",
+            );
             return Json(ok("device disconnected")).into_response();
         }
     }
-    Json(s.dispatch_inner_scoped(p.device_id,"shutdown".into(),json!({}),None,Access{scope,client:None},true).await).into_response()
+    Json(
+        s.dispatch_inner_scoped(
+            p.device_id,
+            "shutdown".into(),
+            json!({}),
+            None,
+            Access {
+                scope,
+                client: None,
+            },
+            true,
+        )
+        .await,
+    )
+    .into_response()
 }
 async fn oauth_metadata(State(s): State<Relay>) -> Response {
     match &s.oauth {
@@ -1622,7 +2029,10 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
     if let Some(oauth) = &s.oauth {
         if s.owner(req.headers())
             || s.known_device_token(req.headers())
-            || (s.tenant && s.pairing_issuer.as_ref().is_some_and(|issuer| bearer(req.headers()).is_some_and(|token| issuer.browser_token_known(token))))
+            || (s.tenant
+                && s.pairing_issuer.as_ref().is_some_and(|issuer| {
+                    bearer(req.headers()).is_some_and(|token| issuer.browser_token_known(token))
+                }))
             || s.admin_session.as_ref().is_some_and(|(_, login)| {
                 bearer(req.headers()).is_some_and(|token| login.is_browser_token(token))
             })
@@ -1630,7 +2040,9 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
             return oauth.invalid();
         }
         let access = if s.tenant {
-            if !oauth.tenant_enabled() { return oauth.invalid(); }
+            if !oauth.tenant_enabled() {
+                return oauth.invalid();
+            }
             match oauth.authorize_tenant(bearer(req.headers())).await {
                 Ok(principal) => Access {
                     scope: Scope::Tenant(principal.account_id()),
@@ -1639,14 +2051,22 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
                 Err(response) => return response,
             }
         } else {
-            if oauth.tenant_enabled() { return oauth.invalid(); }
+            if oauth.tenant_enabled() {
+                return oauth.invalid();
+            }
             match oauth.authorize(bearer(req.headers())).await {
-                Ok(client) => Access { scope: Scope::Fixture, client },
+                Ok(client) => Access {
+                    scope: Scope::Fixture,
+                    client,
+                },
                 Err(response) => return response,
             }
         };
         if !s.ensure_scope(access.scope) {
-            return status(StatusCode::SERVICE_UNAVAILABLE, "authorization storage unavailable");
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization storage unavailable",
+            );
         }
         req.extensions_mut().insert(AuthenticatedClient(access));
         return next.run(req).await;
@@ -1654,7 +2074,8 @@ async fn owner_gate(State(s): State<Relay>, mut req: Request, next: Next) -> Res
     if s.tenant || !s.owner(req.headers()) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
-    req.extensions_mut().insert(AuthenticatedClient(Access::fixture(None)));
+    req.extensions_mut()
+        .insert(AuthenticatedClient(Access::fixture(None)));
     next.run(req).await
 }
 async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
@@ -1688,9 +2109,12 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
         return status(StatusCode::TOO_MANY_REQUESTS, "pairing capacity reached");
     }
     let dc = secret();
-    let uc = (0..8).map(|_| Uuid::new_v4().simple().to_string()[..12].to_uppercase())
+    let uc = (0..8)
+        .map(|_| Uuid::new_v4().simple().to_string()[..12].to_uppercase())
         .find(|code| !i.pairs.values().any(|pair| pair.user_code == *code));
-    let Some(uc) = uc else { return status(StatusCode::SERVICE_UNAVAILABLE, "pairing code unavailable"); };
+    let Some(uc) = uc else {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "pairing code unavailable");
+    };
     i.pairs.insert(
         dc.clone(),
         Pending {
@@ -1714,7 +2138,12 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
     let Some(scope) = s.admin_post(&h) else {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     };
-    if !s.ensure_scope(scope) {return status(StatusCode::SERVICE_UNAVAILABLE,"authorization storage unavailable");}
+    if !s.ensure_scope(scope) {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization storage unavailable",
+        );
+    }
     // Inspect mode under relay lock, then release it before acquiring issuer.
     let requested = {
         let i = s.inner.lock().unwrap();
@@ -1774,7 +2203,14 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
             pair.scope = Some(scope);
             pair.selected_client_id = Some(client.client_id.clone());
             pair.approved = true;
-            audit_for(&mut i, scope, None, "pairing_approval", None, "approved_full_pending");
+            audit_for(
+                &mut i,
+                scope,
+                None,
+                "pairing_approval",
+                None,
+                "approved_full_pending",
+            );
             if !i.healthy {
                 return status(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1801,9 +2237,11 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
         );
     }
     let mut i = s.inner.lock().unwrap();
-    let Some(pair) = i.pairs.values_mut().find(|pair| {
-        pair_visible(pair, scope, &p.user_code) && pair.requested_access.is_none()
-    }) else {
+    let Some(pair) = i
+        .pairs
+        .values_mut()
+        .find(|pair| pair_visible(pair, scope, &p.user_code) && pair.requested_access.is_none())
+    else {
         return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
     };
     pair.scope = Some(scope);
@@ -1858,7 +2296,8 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
                 i.pairs.remove(&p.device_code);
                 return status(StatusCode::GONE, "pairing expired");
             }
-            if !pair.approved || pair.scope != Some(scope)
+            if !pair.approved
+                || pair.scope != Some(scope)
                 || pair.challenge != challenge(&p.code_verifier)
                 || pair.requested_access != Some(mode)
                 || pair.selected_client_id.as_deref() != Some(client.client_id.as_str())
@@ -1919,11 +2358,19 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
             let db = i.db.as_ref().expect("persistent checked");
             let encoded = serde_json::to_string(&event).unwrap();
             let saved = match scope {
-                Scope::Fixture => db.insert_full_pending(id,&name,&digest(&tok),&binding,&encoded),
-                Scope::Tenant(account) => db.tenant_insert_full_pending(account,id,&name,&digest(&tok),&binding,&encoded),
+                Scope::Fixture => {
+                    db.insert_full_pending(id, &name, &digest(&tok), &binding, &encoded)
+                }
+                Scope::Tenant(account) => db.tenant_insert_full_pending(
+                    account,
+                    id,
+                    &name,
+                    &digest(&tok),
+                    &binding,
+                    &encoded,
+                ),
             };
-            if saved.is_err()
-            {
+            if saved.is_err() {
                 i.healthy = false;
                 return status(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1975,22 +2422,47 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
         return status(StatusCode::FORBIDDEN, "pairing access mode mismatch");
     }
     let pair = i.pairs.remove(&p.device_code).unwrap();
-    let Some(scope)=pair.scope else{return status(StatusCode::FORBIDDEN,"pairing lacks verified owner");};
+    let Some(scope) = pair.scope else {
+        return status(StatusCode::FORBIDDEN, "pairing lacks verified owner");
+    };
     let id = Uuid::new_v4();
     let tok = secret();
     if !i.healthy {
         return status(StatusCode::SERVICE_UNAVAILABLE, "state unavailable");
     }
-    let event=Audit{time:SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-        device:Some(id),event:"pairing".into(),tool:None,outcome:"completed".into()};
-    if let Some(db)=&i.db {
-        let saved=match scope {
-            Scope::Fixture=>db.upsert(id,&pair.name,&digest(&tok),false),
-            Scope::Tenant(account)=>db.tenant_insert_device(account,id,&pair.name,&digest(&tok),&serde_json::to_string(&event).unwrap()),
+    let event = Audit {
+        time: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        device: Some(id),
+        event: "pairing".into(),
+        tool: None,
+        outcome: "completed".into(),
+    };
+    if let Some(db) = &i.db {
+        let saved = match scope {
+            Scope::Fixture => db.upsert(id, &pair.name, &digest(&tok), false),
+            Scope::Tenant(account) => db.tenant_insert_device(
+                account,
+                id,
+                &pair.name,
+                &digest(&tok),
+                &serde_json::to_string(&event).unwrap(),
+            ),
         };
-        if saved.is_err(){i.healthy=false;return status(StatusCode::SERVICE_UNAVAILABLE,"could not persist paired device");}
-    } else if matches!(scope,Scope::Tenant(_)) {
-        return status(StatusCode::SERVICE_UNAVAILABLE,"persistent authorization storage unavailable");
+        if saved.is_err() {
+            i.healthy = false;
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist paired device",
+            );
+        }
+    } else if matches!(scope, Scope::Tenant(_)) {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persistent authorization storage unavailable",
+        );
     }
     i.devices.insert(
         id,
@@ -2004,32 +2476,85 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
             platform: None,
         },
     );
-    if scope==Scope::Fixture {audit(&mut i,Some(id),"pairing",None,"completed");} else {push_audit(&mut i,scope,event);}
+    if scope == Scope::Fixture {
+        audit(&mut i, Some(id), "pairing", None, "completed");
+    } else {
+        push_audit(&mut i, scope, event);
+    }
     Json(json!({"device_id":id,"device_token":tok})).into_response()
 }
 async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> Response {
-    let Some(scope)=s.admin_post(&h) else{return status(StatusCode::UNAUTHORIZED,"owner authentication required");};
-    let mut i=s.inner.lock().unwrap();
-    let Some(prior)=i.devices.get(&p.device_id).filter(|d|d.scope==scope) else{return status(StatusCode::NOT_FOUND,"unknown device");};
-    if !i.healthy {return status(StatusCode::SERVICE_UNAVAILABLE,"could not persist device revocation");}
-    if prior.revoked && matches!(scope,Scope::Tenant(_)) {return Json(json!({"revoked":true})).into_response();}
-    let record=Audit{time:SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-        device:Some(p.device_id),event:"device_revoke".into(),tool:None,outcome:"completed".into()};
-    if let Some(db)=&i.db {
-        let saved=match scope {
-            Scope::Fixture=>db.upsert(p.device_id,&prior.name,&prior.token_hash,true),
-            Scope::Tenant(account)=>db.tenant_revoke_owner(account,p.device_id,&serde_json::to_string(&record).unwrap()).and_then(|changed| {
-                ensure!(changed,"device revocation state mismatch");Ok(())
-            }),
-        };
-        if saved.is_err(){i.healthy=false;return status(StatusCode::SERVICE_UNAVAILABLE,"could not persist device revocation");}
-    } else if matches!(scope,Scope::Tenant(_)) {
-        return status(StatusCode::SERVICE_UNAVAILABLE,"persistent authorization storage unavailable");
+    let Some(scope) = s.admin_post(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    };
+    let mut i = s.inner.lock().unwrap();
+    let Some(prior) = i.devices.get(&p.device_id).filter(|d| d.scope == scope) else {
+        return status(StatusCode::NOT_FOUND, "unknown device");
+    };
+    if !i.healthy {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not persist device revocation",
+        );
     }
-    let Some(d)=i.devices.get_mut(&p.device_id).filter(|d|d.scope==scope) else{return status(StatusCode::NOT_FOUND,"unknown device");};
-    d.revoked=true;
-    if let Some(c)=d.conn.take(){let _=c.stop.send(ConnectionStop::Revoked);}
-    if scope==Scope::Fixture{audit(&mut i,Some(p.device_id),"device_revoke",None,"completed");}else{push_audit(&mut i,scope,record);}
+    if prior.revoked && matches!(scope, Scope::Tenant(_)) {
+        return Json(json!({"revoked":true})).into_response();
+    }
+    let record = Audit {
+        time: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        device: Some(p.device_id),
+        event: "device_revoke".into(),
+        tool: None,
+        outcome: "completed".into(),
+    };
+    if let Some(db) = &i.db {
+        let saved = match scope {
+            Scope::Fixture => db.upsert(p.device_id, &prior.name, &prior.token_hash, true),
+            Scope::Tenant(account) => db
+                .tenant_revoke_owner(
+                    account,
+                    p.device_id,
+                    &serde_json::to_string(&record).unwrap(),
+                )
+                .and_then(|changed| {
+                    ensure!(changed, "device revocation state mismatch");
+                    Ok(())
+                }),
+        };
+        if saved.is_err() {
+            i.healthy = false;
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist device revocation",
+            );
+        }
+    } else if matches!(scope, Scope::Tenant(_)) {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persistent authorization storage unavailable",
+        );
+    }
+    let Some(d) = i.devices.get_mut(&p.device_id).filter(|d| d.scope == scope) else {
+        return status(StatusCode::NOT_FOUND, "unknown device");
+    };
+    d.revoked = true;
+    if let Some(c) = d.conn.take() {
+        let _ = c.stop.send(ConnectionStop::Revoked);
+    }
+    if scope == Scope::Fixture {
+        audit(
+            &mut i,
+            Some(p.device_id),
+            "device_revoke",
+            None,
+            "completed",
+        );
+    } else {
+        push_audit(&mut i, scope, record);
+    }
     Json(json!({"revoked":true})).into_response()
 }
 async fn device_status(
@@ -2078,7 +2603,10 @@ async fn device_status(
             "device status requires persistent relay state",
         );
     };
-    let durable = match device.scope { Scope::Fixture=>db.device_revoked(p.device_id,&hash), Scope::Tenant(account)=>db.tenant_device_revoked(account,p.device_id,&hash) };
+    let durable = match device.scope {
+        Scope::Fixture => db.device_revoked(p.device_id, &hash),
+        Scope::Tenant(account) => db.tenant_device_revoked(account, p.device_id, &hash),
+    };
     let Ok(Some(revoked)) = durable else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2119,8 +2647,13 @@ async fn self_revoke(
     };
     let hash = digest(token);
     let mut i = s.inner.lock().unwrap();
-    let Some(scope)=i.devices.get(&p.device_id).filter(|d|bool::from(hash.ct_eq(&d.token_hash))).map(|d|d.scope) else {
-        return status(StatusCode::UNAUTHORIZED,"device credential required");
+    let Some(scope) = i
+        .devices
+        .get(&p.device_id)
+        .filter(|d| bool::from(hash.ct_eq(&d.token_hash)))
+        .map(|d| d.scope)
+    else {
+        return status(StatusCode::UNAUTHORIZED, "device credential required");
     };
     if !i.healthy {
         return status(
@@ -2144,10 +2677,10 @@ async fn self_revoke(
         tool: None,
         outcome: "completed".into(),
     };
-    let encoded=serde_json::to_string(&record).unwrap();
-    let saved=match scope{
-        Scope::Fixture=>db.revoke_self(p.device_id,&hash,&encoded),
-        Scope::Tenant(account)=>db.tenant_revoke_self(account,p.device_id,&hash,&encoded),
+    let encoded = serde_json::to_string(&record).unwrap();
+    let saved = match scope {
+        Scope::Fixture => db.revoke_self(p.device_id, &hash, &encoded),
+        Scope::Tenant(account) => db.tenant_revoke_self(account, p.device_id, &hash, &encoded),
     };
     let changed = match saved {
         Ok(changed) => changed,
@@ -2159,12 +2692,18 @@ async fn self_revoke(
             );
         }
     };
-    let device=i.devices.get_mut(&p.device_id).filter(|d|d.scope==scope).expect("checked device");
+    let device = i
+        .devices
+        .get_mut(&p.device_id)
+        .filter(|d| d.scope == scope)
+        .expect("checked device");
     device.revoked = true;
     if let Some(c) = device.conn.take() {
         let _ = c.stop.send(ConnectionStop::Revoked);
     }
-    if changed {push_audit(&mut i,scope,record);}
+    if changed {
+        push_audit(&mut i, scope, record);
+    }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(crate::wire::SelfRevokeReceipt {
@@ -2181,13 +2720,20 @@ async fn review_decision(
     h: HeaderMap,
     Json(d): Json<ReviewDecision>,
 ) -> Response {
-    let Some(scope)=s.admin_post(&h) else{return status(StatusCode::UNAUTHORIZED,"owner authentication required");};
+    let Some(scope) = s.admin_post(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    };
     let review = {
         let mut i = s.inner.lock().unwrap();
-        if !i.reviews.get(&d.review_id).is_some_and(|r| r.scope==scope && i.devices.get(&r.device).is_none_or(|d|d.scope==scope)) {
-            return status(StatusCode::NOT_FOUND,"review expired or already used");
+        if !i.reviews.get(&d.review_id).is_some_and(|r| {
+            r.scope == scope && i.devices.get(&r.device).is_none_or(|d| d.scope == scope)
+        }) {
+            return status(StatusCode::NOT_FOUND, "review expired or already used");
         }
-        let Some(r) = i.reviews.remove(&d.review_id).filter(|r|r.deadline>Instant::now())
+        let Some(r) = i
+            .reviews
+            .remove(&d.review_id)
+            .filter(|r| r.deadline > Instant::now())
         else {
             return status(StatusCode::NOT_FOUND, "review expired or already used");
         };
@@ -2195,9 +2741,9 @@ async fn review_decision(
             && r.generation.is_some_and(|generation| {
                 i.devices
                     .get(&r.device)
-                    .filter(|device| device.scope==scope&&!device.revoked)
+                    .filter(|device| device.scope == scope && !device.revoked)
                     .and_then(|device| device.conn.as_ref())
-                    .is_none_or(|conn|conn.scope!=scope||conn.generation!=generation)
+                    .is_none_or(|conn| conn.scope != scope || conn.generation != generation)
             })
         {
             audit(
@@ -2233,22 +2779,51 @@ async fn review_decision(
             generation,
         };
         s.dispatch_inner_scoped(
-            review.device,review.tool,review.args,Some(approval),Access{scope,client:None},false,
+            review.device,
+            review.tool,
+            review.args,
+            Some(approval),
+            Access {
+                scope,
+                client: None,
+            },
+            false,
         )
         .await
     } else {
-        s.dispatch_inner_scoped(review.device,review.tool,review.args,None,Access{scope,client:None},false).await
+        s.dispatch_inner_scoped(
+            review.device,
+            review.tool,
+            review.args,
+            None,
+            Access {
+                scope,
+                client: None,
+            },
+            false,
+        )
+        .await
     };
     Json(result).into_response()
 }
 async fn devices(State(s): State<Relay>, h: HeaderMap) -> Response {
-    let Some(scope)=s.admin_get(&h) else{return status(StatusCode::UNAUTHORIZED,"owner authentication required");};
+    let Some(scope) = s.admin_get(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    };
     private_json(s.list_scoped(scope))
 }
 async fn audit_list(State(s): State<Relay>, h: HeaderMap) -> Response {
-    let Some(scope)=s.admin_get(&h) else{return status(StatusCode::UNAUTHORIZED,"owner authentication required");};
-    let i=s.inner.lock().unwrap();
-    match audit_rows(&i,scope){Ok(rows)=>private_json(json!(rows)),Err(_)=>status(StatusCode::SERVICE_UNAVAILABLE,"persistent audit unavailable")}
+    let Some(scope) = s.admin_get(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    };
+    let i = s.inner.lock().unwrap();
+    match audit_rows(&i, scope) {
+        Ok(rows) => private_json(json!(rows)),
+        Err(_) => status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persistent audit unavailable",
+        ),
+    }
 }
 // A snapshot requires a bound full device, exact authenticated current
 // bearer, and no ordinary connection. Dormant verify additionally requires
@@ -2273,7 +2848,11 @@ fn bound_full_snapshot(
             b.wire_pending() || b.runtime_activated()
         }
     })?;
-    Some((device.scope,binding.exact_client_id().to_owned(),binding.access_grant()?))
+    Some((
+        device.scope,
+        binding.exact_client_id().to_owned(),
+        binding.access_grant()?,
+    ))
 }
 
 impl Relay {
@@ -2296,16 +2875,22 @@ impl Relay {
         // Relay snapshot first, release lock, then issuer -> relay ordering.
         // No mutex crosses a WSS await. Revalidate exact binding and bearer
         // under the same issuer lock used by pairing/revocation.
-        let (scope,client,grant)={
-            let i=self.inner.lock().unwrap();
-            bound_full_snapshot(&i,id,token_hash,require_pending)?
+        let (scope, client, grant) = {
+            let i = self.inner.lock().unwrap();
+            bound_full_snapshot(&i, id, token_hash, require_pending)?
         };
-        self.with_pairing_client_scoped(scope,&client, |_|{
-            let mut i=self.inner.lock().unwrap();
-            let (current_scope,current_client,current_grant)=bound_full_snapshot(&i,id,token_hash,require_pending)?;
-            if current_scope!=scope||current_client!=client||current_grant!=grant{return None;}
-            f(&mut i,&grant)
-        }).ok().flatten().flatten()
+        self.with_pairing_client_scoped(scope, &client, |_| {
+            let mut i = self.inner.lock().unwrap();
+            let (current_scope, current_client, current_grant) =
+                bound_full_snapshot(&i, id, token_hash, require_pending)?;
+            if current_scope != scope || current_client != client || current_grant != grant {
+                return None;
+            }
+            f(&mut i, &grant)
+        })
+        .ok()
+        .flatten()
+        .flatten()
     }
 }
 
@@ -2318,7 +2903,7 @@ struct FullHandshakeSlot {
 impl Drop for FullHandshakeSlot {
     fn drop(&mut self) {
         let mut i = self.relay.inner.lock().unwrap();
-        if i.full_handshake_slots.get(&self.device) == Some(&(self.scope,self.generation)) {
+        if i.full_handshake_slots.get(&self.device) == Some(&(self.scope, self.generation)) {
             i.full_handshake_slots.remove(&self.device);
         }
     }
@@ -2360,13 +2945,13 @@ async fn full_frame_send(
 async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut socket: WebSocket) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(FULL_GRANT_TIMEOUT_SECS);
     let generation = Uuid::new_v4();
-    let Some((scope,grant)) = s.with_current_pending_full(id, &token_hash, |i, grant| {
+    let Some((scope, grant)) = s.with_current_pending_full(id, &token_hash, |i, grant| {
         if i.full_handshake_slots.contains_key(&id) {
             return None;
         }
-        let scope=i.devices.get(&id)?.scope;
-        i.full_handshake_slots.insert(id,(scope,generation));
-        Some((scope,grant.clone()))
+        let scope = i.devices.get(&id)?.scope;
+        i.full_handshake_slots.insert(id, (scope, generation));
+        Some((scope, grant.clone()))
     }) else {
         send_agent_close(&mut socket, 1008, "full grant handshake unavailable").await;
         return;
@@ -2393,7 +2978,8 @@ async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut sock
     // A revoke or selected OAuth grant change while waiting for Hello must
     // not receive the challenge. Neither branch installs a Connection.
     if s.with_current_pending_full(id, &token_hash, |i, current| {
-        (current == &grant && i.full_handshake_slots.get(&id) == Some(&(scope,generation))).then_some(())
+        (current == &grant && i.full_handshake_slots.get(&id) == Some(&(scope, generation)))
+            .then_some(())
     })
     .is_none()
     {
@@ -2429,7 +3015,7 @@ async fn full_grant_handshake(s: Relay, id: Uuid, token_hash: [u8; 32], mut sock
         return;
     }
     if s.with_current_pending_full(id, &token_hash, |i, current| {
-        if current != &grant || i.full_handshake_slots.get(&id) != Some(&(scope,generation)) {
+        if current != &grant || i.full_handshake_slots.get(&id) != Some(&(scope, generation)) {
             return None;
         }
         // Proof of exact grant negotiation only. No device record mutation,
@@ -2521,13 +3107,13 @@ async fn full_runtime_handshake(
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
     let generation = Uuid::new_v4();
-    let Some((scope,grant)) = s.with_current_bound_full(id, &token_hash, false, |i, grant| {
+    let Some((scope, grant)) = s.with_current_bound_full(id, &token_hash, false, |i, grant| {
         if i.full_handshake_slots.contains_key(&id) {
             return None;
         }
-        let scope=i.devices.get(&id)?.scope;
-        i.full_handshake_slots.insert(id,(scope,generation));
-        Some((scope,grant.clone()))
+        let scope = i.devices.get(&id)?.scope;
+        i.full_handshake_slots.insert(id, (scope, generation));
+        Some((scope, grant.clone()))
     }) else {
         send_agent_close(&mut socket, 1008, "full runtime handshake unavailable").await;
         return;
@@ -2565,7 +3151,8 @@ async fn full_runtime_handshake(
         return;
     };
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
-        (current == &grant && i.full_handshake_slots.get(&id) == Some(&(scope,generation))).then_some(())
+        (current == &grant && i.full_handshake_slots.get(&id) == Some(&(scope, generation)))
+            .then_some(())
     })
     .is_none()
     {
@@ -2600,7 +3187,8 @@ async fn full_runtime_handshake(
         return;
     }
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
-        (current == &grant && i.full_handshake_slots.get(&id) == Some(&(scope,generation))).then_some(())
+        (current == &grant && i.full_handshake_slots.get(&id) == Some(&(scope, generation)))
+            .then_some(())
     })
     .is_none()
     {
@@ -2654,7 +3242,7 @@ async fn full_runtime_handshake(
     // not online state. A failed final send cannot leave an executable
     // Connection; all future reconnects must repeat the typed handshake.
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
-        if current != &grant || i.full_handshake_slots.get(&id) != Some(&(scope,generation)) {
+        if current != &grant || i.full_handshake_slots.get(&id) != Some(&(scope, generation)) {
             return None;
         }
         let binding = i.devices.get(&id)?.binding.as_ref()?.clone();
@@ -2671,10 +3259,12 @@ async fn full_runtime_handshake(
         let Some(db) = i.db.as_ref() else {
             return None;
         };
-        let encoded=serde_json::to_string(&event).ok()?;
-        let saved=match scope{
-            Scope::Fixture=>db.activate_full_runtime(id,&token_hash,&binding,&encoded),
-            Scope::Tenant(account)=>db.tenant_activate_full_runtime(account,id,&token_hash,&binding,&encoded),
+        let encoded = serde_json::to_string(&event).ok()?;
+        let saved = match scope {
+            Scope::Fixture => db.activate_full_runtime(id, &token_hash, &binding, &encoded),
+            Scope::Tenant(account) => {
+                db.tenant_activate_full_runtime(account, id, &token_hash, &binding, &encoded)
+            }
         };
         if saved.is_err() {
             i.healthy = false;
@@ -2685,7 +3275,7 @@ async fn full_runtime_handshake(
             .binding
             .as_mut()?
             .mark_runtime_activated();
-        push_audit(i,scope,event);
+        push_audit(i, scope, event);
         Some(())
     })
     .is_none()
@@ -2706,7 +3296,7 @@ async fn full_runtime_handshake(
     // Do not publish online, or permit enqueue, until final ReadyAck was
     // successfully sent and the exact same authorization is still current.
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
-        if current != &grant || i.full_handshake_slots.get(&id) != Some(&(scope,generation)) {
+        if current != &grant || i.full_handshake_slots.get(&id) != Some(&(scope, generation)) {
             return None;
         }
         if !i.devices.get(&id)?.binding.as_ref()?.runtime_activated() {
@@ -2866,20 +3456,24 @@ fn remember_device_platform(
     platform: Option<DevicePlatform>,
 ) {
     let Some(platform) = platform else { return };
-    let Some(device) = i
-        .devices
-        .get_mut(&id)
-        .filter(|d| d.scope==scope&&!d.revoked&&d.conn.as_ref().is_some_and(|c|c.scope==scope&&c.generation==generation))
-    else {
+    let Some(device) = i.devices.get_mut(&id).filter(|d| {
+        d.scope == scope
+            && !d.revoked
+            && d.conn
+                .as_ref()
+                .is_some_and(|c| c.scope == scope && c.generation == generation)
+    }) else {
         return;
     };
     if device.platform == Some(platform) {
         return;
     }
     if let Some(db) = &i.db {
-        let saved=match scope{
-            Scope::Fixture=>db.save_device_platform(id,&device.token_hash,platform),
-            Scope::Tenant(account)=>db.tenant_save_device_platform(account,id,&device.token_hash,platform),
+        let saved = match scope {
+            Scope::Fixture => db.save_device_platform(id, &device.token_hash, platform),
+            Scope::Tenant(account) => {
+                db.tenant_save_device_platform(account, id, &device.token_hash, platform)
+            }
         };
         if !saved.unwrap_or(false) {
             return;
@@ -2902,7 +3496,7 @@ async fn agent_conn(
     s: Relay,
     id: Uuid,
     scope: Scope,
-    token_hash: [u8;32],
+    token_hash: [u8; 32],
     mut socket: WebSocket,
     release_version: Option<String>,
     platform: Option<DevicePlatform>,
@@ -2915,7 +3509,9 @@ async fn agent_conn(
         if !i.healthy {
             Some((1013, "relay state unavailable"))
         } else {
-            match i.devices.get_mut(&id).filter(|d|d.scope==scope&&!d.revoked&&bool::from(d.token_hash.ct_eq(&token_hash))) {
+            match i.devices.get_mut(&id).filter(|d| {
+                d.scope == scope && !d.revoked && bool::from(d.token_hash.ct_eq(&token_hash))
+            }) {
                 None => Some((CLOSE_REVOKED, "device revoked")),
                 Some(d) if d.binding.is_some() => {
                     Some((1008, "full device grant requires typed native runtime"))
@@ -2950,7 +3546,13 @@ async fn agent_conn(
         disconnect(&s, id, scope, generation);
         return;
     }
-    remember_device_platform(&mut s.inner.lock().unwrap(), id, scope, generation, platform);
+    remember_device_platform(
+        &mut s.inner.lock().unwrap(),
+        id,
+        scope,
+        generation,
+        platform,
+    );
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     let mut last_heard = Instant::now();
     loop {
@@ -3157,8 +3759,11 @@ async fn exchange(socket: &mut WebSocket, job: Job) -> Result<Reply> {
 }
 fn disconnect(s: &Relay, id: Uuid, scope: Scope, generation: Uuid) {
     let mut i = s.inner.lock().unwrap();
-    if let Some(d)=i.devices.get_mut(&id).filter(|d|d.scope==scope){
-        if d.conn.as_ref().is_some_and(|c|c.scope==scope&&c.generation==generation){
+    if let Some(d) = i.devices.get_mut(&id).filter(|d| d.scope == scope) {
+        if d.conn
+            .as_ref()
+            .is_some_and(|c| c.scope == scope && c.generation == generation)
+        {
             d.conn = None;
             audit(&mut i, Some(id), "agent_connection", None, "offline");
         }
@@ -3680,15 +4285,27 @@ impl ServerHandler for Mcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let tool = request.name.to_string();
-        let Some(access)=ctx.extensions
+        let Some(access) = ctx
+            .extensions
             .get::<axum::http::request::Parts>()
-            .and_then(|parts|parts.extensions.get::<AuthenticatedClient>())
-            .map(|principal|principal.0.clone()) else {
-                return Ok(CallToolResult::error(vec![ContentBlock::text("authenticated account required")]).into());
-            };
+            .and_then(|parts| parts.extensions.get::<AuthenticatedClient>())
+            .map(|principal| principal.0.clone())
+        else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "authenticated account required",
+            )])
+            .into());
+        };
         let mut a = Value::Object(request.arguments.unwrap_or_default());
         let value = match tool.as_str() {
-            "list_devices" => {let rows=self.0.list_mcp_scoped(&access);if rows["isError"]==true{rows}else{ok(rows.to_string())}},
+            "list_devices" => {
+                let rows = self.0.list_mcp_scoped(&access);
+                if rows["isError"] == true {
+                    rows
+                } else {
+                    ok(rows.to_string())
+                }
+            }
             "who_am_i" => self.0.who_am_i(&access),
             "review_device_call" => self.0.review(&a, &access),
             name @ ("search_remote_support"
@@ -3711,7 +4328,10 @@ impl ServerHandler for Mcp {
                 if let Some(id) = id {
                     a.as_object_mut().unwrap().remove("deviceId");
                     let warning = read_argument_advisory(name, &a);
-                    let mut result = self.0.dispatch_mcp_scoped(id, tool.to_owned(), a, &access).await;
+                    let mut result = self
+                        .0
+                        .dispatch_mcp_scoped(id, tool.to_owned(), a, &access)
+                        .await;
                     if let Some(warning) = warning {
                         present_read_advisory(name, &mut result, warning);
                     }
@@ -4842,8 +5462,20 @@ mod dormant_client_binding_tests {
                     platform: None,
                 },
             );
-            i.calls.insert(old, OwnedCall{scope:Scope::Fixture,record:stale});
-            i.calls.insert(current, OwnedCall{scope:Scope::Fixture,record:fresh});
+            i.calls.insert(
+                old,
+                OwnedCall {
+                    scope: Scope::Fixture,
+                    record: stale,
+                },
+            );
+            i.calls.insert(
+                current,
+                OwnedCall {
+                    scope: Scope::Fixture,
+                    record: fresh,
+                },
+            );
         }
         let mut no_issuer = relay.clone();
         no_issuer.pairing_issuer = None;
@@ -5030,7 +5662,13 @@ mod stale_wire_pending_tests {
                         platform: None,
                     },
                 );
-                i.calls.insert(call_id,OwnedCall{scope:Scope::Fixture,record});
+                i.calls.insert(
+                    call_id,
+                    OwnedCall {
+                        scope: Scope::Fixture,
+                        record,
+                    },
+                );
             }
             assert_eq!(
                 relay.list_mcp_for(Some("fixture-A"))[0]["status"],
@@ -5137,7 +5775,10 @@ mod device_status_tests {
             .unwrap();
         let check_snapshot = || {
             let inner = relay.inner.lock().unwrap();
-            assert_eq!(inner.audit.get(&Scope::Fixture).map_or(0,VecDeque::len), prior_audit.len());
+            assert_eq!(
+                inner.audit.get(&Scope::Fixture).map_or(0, VecDeque::len),
+                prior_audit.len()
+            );
             assert!(inner.calls.is_empty());
             let db = inner.db.as_ref().unwrap();
             assert_eq!(db.recent_audit().unwrap(), prior_audit);

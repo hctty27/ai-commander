@@ -4,10 +4,6 @@ mod account_auth;
 mod account_http;
 #[cfg(feature = "runtime")]
 mod account_mail;
-#[cfg(feature = "runtime")]
-mod tenant_migration;
-#[cfg(feature = "runtime")]
-mod tenant_scope;
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
 #[path = "bin/agent/platform.rs"]
 mod agent_platform;
@@ -79,6 +75,10 @@ pub mod relay;
 pub mod search;
 #[cfg(feature = "runtime")]
 pub mod support;
+#[cfg(feature = "runtime")]
+mod tenant_migration;
+#[cfg(feature = "runtime")]
+mod tenant_scope;
 #[cfg(feature = "runtime")]
 pub mod tls;
 pub mod tls_client;

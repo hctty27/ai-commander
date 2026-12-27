@@ -284,9 +284,15 @@ impl OidcLogin {
             client.set_auth_type(openidconnect::AuthType::RequestBody)
         };
         if let Some(db) = &session_db {
-            let mut db = db.lock().map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?;
+            let mut db = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?;
             if db.tenant_ready().is_some() {
-                db.prune_tenant_browser_sessions(&session_binding, chrono::Utc::now().timestamp(), MAX)?;
+                db.prune_tenant_browser_sessions(
+                    &session_binding,
+                    chrono::Utc::now().timestamp(),
+                    MAX,
+                )?;
             } else {
                 db.prune_browser_sessions(&session_binding, chrono::Utc::now().timestamp(), MAX)?;
             }
@@ -332,11 +338,15 @@ impl OidcLogin {
         raw_session: &str,
         proof: crate::account_auth::LoginProof,
     ) -> Result<(String, String)> {
-        self.start_inner("__account_link__", h, Some(LinkFlow {
-            account: proof.account(),
-            session: digest(raw_session),
-            proof,
-        }))
+        self.start_inner(
+            "__account_link__",
+            h,
+            Some(LinkFlow {
+                account: proof.account(),
+                session: digest(raw_session),
+                proof,
+            }),
+        )
     }
 
     fn start_inner(
@@ -415,8 +425,7 @@ impl OidcLogin {
             .claims(&verifier, &flow.nonce)
             .map_err(|_| anyhow::anyhow!("ID token rejected"))?;
         ensure!(
-            claims.audiences().len() == 1
-                && claims.audiences()[0].as_str() == self.client_id,
+            claims.audiences().len() == 1 && claims.audiences()[0].as_str() == self.client_id,
             "identity not authorized"
         );
         let now = chrono::Utc::now();
@@ -435,38 +444,74 @@ impl OidcLogin {
         }
         let subject = claims.subject().as_str();
         let tenant_account = if let Some(db) = &self.session_db {
-            let mut db = db.lock().map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?;
+            let mut db = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))?;
             if db.tenant_ready().is_some() {
-                ensure!(!self.session_storage_failed.load(Ordering::Acquire),"browser session storage unavailable");
-                let (google,local) = crate::account_http::session_cookies(h)?;
+                ensure!(
+                    !self.session_storage_failed.load(Ordering::Acquire),
+                    "browser session storage unavailable"
+                );
+                let (google, local) = crate::account_http::session_cookies(h)?;
                 if let Some(link) = flow.link {
                     let local = local.context("missing linking browser credential")?;
-                    ensure!(google.is_none() && bool::from(link.session.ct_eq(&digest(&local))), "linking browser session changed");
-                    let principal = db.account_browser_principal(&local, chrono::Utc::now().timestamp())?
+                    ensure!(
+                        google.is_none() && bool::from(link.session.ct_eq(&digest(&local))),
+                        "linking browser session changed"
+                    );
+                    let principal = db
+                        .account_browser_principal(&local, chrono::Utc::now().timestamp())?
                         .context("invalid linking browser session")?;
-                    ensure!(principal.account_id() == link.account && link.proof.account() == link.account, "linking account changed");
-                    ensure!(db.with_accounts(|store| store.verify_login_proof(&link.proof))?, "linking credential changed");
-                    ensure!(db.link_oidc_account(&principal, &self.provider_issuer, subject)?, "identity already linked or unavailable");
+                    ensure!(
+                        principal.account_id() == link.account
+                            && link.proof.account() == link.account,
+                        "linking account changed"
+                    );
+                    ensure!(
+                        db.with_accounts(|store| store.verify_login_proof(&link.proof))?,
+                        "linking credential changed"
+                    );
+                    ensure!(
+                        db.link_oidc_account(&principal, &self.provider_issuer, subject)?,
+                        "identity already linked or unavailable"
+                    );
                     return Ok(("__account_link__".into(), self.clear_flow_cookie()));
                 }
                 // Never silently change an authenticated local email account
                 // into a Google account in the same browser.
                 if let Some(local) = local {
-                    ensure!(db.account_browser_principal(&local, chrono::Utc::now().timestamp())?.is_none(), "logout before switching account");
+                    ensure!(
+                        db.account_browser_principal(&local, chrono::Utc::now().timestamp())?
+                            .is_none(),
+                        "logout before switching account"
+                    );
                 }
-                let account=db.resolve_oidc_account(&self.provider_issuer,subject)?.context("Google identity is not linked")?;
-                if let Some(google)=google {
-                    if let Some(principal)=db.browser_principal(&google,chrono::Utc::now().timestamp())? {
-                        ensure!(!principal.is_local() && principal.account_id()==account,"logout before switching account");
+                let account = db
+                    .resolve_oidc_account(&self.provider_issuer, subject)?
+                    .context("Google identity is not linked")?;
+                if let Some(google) = google {
+                    if let Some(principal) =
+                        db.browser_principal(&google, chrono::Utc::now().timestamp())?
+                    {
+                        ensure!(
+                            !principal.is_local() && principal.account_id() == account,
+                            "logout before switching account"
+                        );
                     }
                 }
                 Some(account)
             } else {
-                ensure!(flow.link.is_none() && subject == self.owner_subject, "identity not authorized");
+                ensure!(
+                    flow.link.is_none() && subject == self.owner_subject,
+                    "identity not authorized"
+                );
                 None
             }
         } else {
-            ensure!(flow.link.is_none() && subject == self.owner_subject, "identity not authorized");
+            ensure!(
+                flow.link.is_none() && subject == self.owner_subject,
+                "identity not authorized"
+            );
             None
         };
         let session = secret();
@@ -483,7 +528,16 @@ impl OidcLogin {
                     .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
                     .and_then(|mut db| {
                         if let Some(account) = tenant_account {
-                            db.insert_tenant_browser_session(account,&digest(&session),&self.session_binding,&csrf,old,now,now + PERSISTENT_SESSION_SECONDS,MAX)
+                            db.insert_tenant_browser_session(
+                                account,
+                                &digest(&session),
+                                &self.session_binding,
+                                &csrf,
+                                old,
+                                now,
+                                now + PERSISTENT_SESSION_SECONDS,
+                                MAX,
+                            )
                         } else {
                             db.insert_browser_session(
                                 &digest(&session),
@@ -568,7 +622,13 @@ impl OidcLogin {
                         .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
                         .and_then(|db| {
                             if db.tenant_ready().is_some() {
-                                Ok(db.tenant_browser_session(&digest(&token), &self.session_binding, chrono::Utc::now().timestamp())?.map(|(_,csrf)|csrf))
+                                Ok(db
+                                    .tenant_browser_session(
+                                        &digest(&token),
+                                        &self.session_binding,
+                                        chrono::Utc::now().timestamp(),
+                                    )?
+                                    .map(|(_, csrf)| csrf))
                             } else {
                                 db.browser_session_csrf(
                                     &digest(&token),
@@ -604,10 +664,23 @@ impl OidcLogin {
                     db.lock()
                         .map_err(|_| anyhow::anyhow!("browser session storage unavailable"))
                         .and_then(|mut db| {
-                            let now=chrono::Utc::now().timestamp();
+                            let now = chrono::Utc::now().timestamp();
                             if db.tenant_ready().is_some() {
-                                let Some((account,_)) = db.tenant_browser_session(&digest(&token),&self.session_binding,now)? else { return Ok(false) };
-                                db.revoke_tenant_browser_session(account,&digest(&token),&self.session_binding,csrf,now)
+                                let Some((account, _)) = db.tenant_browser_session(
+                                    &digest(&token),
+                                    &self.session_binding,
+                                    now,
+                                )?
+                                else {
+                                    return Ok(false);
+                                };
+                                db.revoke_tenant_browser_session(
+                                    account,
+                                    &digest(&token),
+                                    &self.session_binding,
+                                    csrf,
+                                    now,
+                                )
                             } else {
                                 db.revoke_browser_session(
                                     &digest(&token),
