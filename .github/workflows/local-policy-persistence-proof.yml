@@ -1,0 +1,124 @@
+name: Local policy installed persistence proof
+on:
+  push:
+    branches: ['test/local-policy-persistence-once']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  runtime-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact parent, candidate source and separate format verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/head.txt
+          test "$(git rev-parse HEAD^)" = 02178950206f7f2aa1270139ee02591520e054a8
+          test "$(git rev-parse HEAD^^{tree})" = 801087374e972abfc18d478d63f224c727b8d602
+          test "$(git rev-parse HEAD:src/tools.rs)" = eb83b5f6b32e4907f7d591c6ee9a5db31fcb51a5
+          test "$(git rev-parse HEAD:src/bin/agent.rs)" = 5c87fe56509361aa52cb7f243084b1918d30f32f
+          test "$(git rev-parse HEAD:src/bin/agent/install.rs)" = 503480910dae63e1384cbbca5ba7552ed2bac181
+          test "$(git rev-parse HEAD:src/bin/agent/install_windows.rs)" = b52b18f927bb5d5beac026263d29b8c40b0c355d
+          test "$(git rev-parse HEAD:src/agent_state_unix.rs)" = adb28e8e9ed2097823658cc8685ce978c9e51b82
+          test "$(git rev-parse HEAD:src/agent_state_windows.rs)" = 959a6b5c4202bcd6eab1801a6597653b15b45593
+          test "$(git rev-parse HEAD:src/agent_state_windows_text.rs)" = 1b394c93dc891c89768bd61ce361cd9e93bd0cd8
+          test "$(git rev-parse HEAD:tests/local_policy_runtime.rs)" = ec7489d828a9e29438d8c1d2583a9bdd7d098a38
+          expected=$'.github/workflows/local-policy-persistence-proof.yml\ntests/local_policy_persistence_linux_wire.py\ntests/local_policy_persistence_mock_wire.py\ntests/local_policy_persistence_windows_wire.ps1'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          rustc +1.91.1 -vV | tee evidence/rustc.txt
+          if cargo +1.91.1 fmt --check > evidence/rustfmt.txt 2>&1; then
+            echo "format PASS" | tee evidence/fmt-verdict.txt
+          else
+            echo "format FAIL (separate; source unchanged)" | tee evidence/fmt-verdict.txt
+          fi
+          cat evidence/rustfmt.txt
+          git diff --exit-code
+      - name: Actual native Linux non-root tests and WSS runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          cargo +1.91.1 test --locked --lib local_policy_runtime_ --color never -- --nocapture 2>&1 | tee evidence/native-lib.txt
+          grep -F '1 passed; 0 failed;' evidence/native-lib.txt
+          cargo +1.91.1 test --locked --test local_policy_runtime local_policy_runtime_ --color never -- --nocapture 2>&1 | tee evidence/native-runtime.txt
+          grep -F '2 passed; 0 failed;' evidence/native-runtime.txt
+          cargo +1.91.1 test --locked --bin agent local_policy_launch_v1_serialization --color never -- --nocapture 2>&1 | tee evidence/cli.txt
+          grep -F '1 passed; 0 failed;' evidence/cli.txt
+          cargo +1.91.1 build --locked --bin agent --color never
+          python3 tests/local_policy_persistence_linux_wire.py target/debug/agent | tee evidence/actual-wire.txt
+          grep -F 'PASS native installed Linux v2 exact WSS lifecycle counts' evidence/actual-wire.txt
+          git diff --exit-code
+      - name: Build Windows actual runtime and native test executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json > evidence/lib-build.json
+          if ($LASTEXITCODE -ne 0) {
+              Get-Content evidence/lib-build.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' } | ForEach-Object { $_.message.rendered }
+              exit 1
+          }
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --test local_policy_runtime --no-run --message-format=json > evidence/runtime-build.json
+          if ($LASTEXITCODE -ne 0) {
+              Get-Content evidence/runtime-build.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' } | ForEach-Object { $_.message.rendered }
+              exit 1
+          }
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent local_policy_launch_v1_serialization --color never -- --nocapture | Tee-Object -FilePath evidence/cli.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path evidence/cli.txt -Pattern '1 passed; 0 failed;' -SimpleMatch)) { throw 'CLI test missing' }
+          & cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual disposable Windows standard user native tests and WSS runtime
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function TestExe([string]$path,[string]$targetName) {
+              $records = @(Get-Content -LiteralPath $path | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.profile.test -and $_.target.name -eq $targetName })
+              if ($records.Count -ne 1) { throw "expected one native test executable in $path" }
+              return $records[0].executable
+          }
+          $libTest = TestExe 'evidence/lib-build.json' 'ai_commander'
+          $runtimeTest = TestExe 'evidence/runtime-build.json' 'local_policy_runtime'
+          & tests/local_policy_persistence_windows_wire.ps1 -Agent target/debug/agent.exe -LibTest $libTest -RuntimeTest $runtimeTest | Tee-Object -FilePath evidence/actual-wire.txt
+          if (-not $?) { exit 1 }
+          if (-not (Select-String -Path evidence/actual-wire.txt -Pattern 'PASS actual Windows standard-account installed v2 WSS lifecycle counts' -SimpleMatch)) { throw 'actual native scope proof missing' }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-policy-persistence-${{ runner.os }}
+          path: evidence/
+          if-no-files-found: error
