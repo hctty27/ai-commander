@@ -112,9 +112,17 @@ with sync_playwright() as p:
  page.screenshot(path='aic-dashboard-zh-mobile.png',full_page=True)
  page.set_viewport_size({'width':320,'height':700})
  assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
- page.on('dialog', lambda dialog: dialog.accept())
- page.get_by_role('button',name='断开连接').click();page.get_by_text('已请求断开连接',exact=True).wait_for()
- page.get_by_role('button',name='撤销授权').nth(1).click();page.get_by_text('已撤销设备授权',exact=True).wait_for()
+ native_dialogs=[]
+ page.on('dialog', lambda dialog:(native_dialogs.append(dialog.message),dialog.dismiss()))
+ page.get_by_role('button',name='断开连接').click()
+ expect(page.get_by_role('alertdialog',name='断开设备连接')).to_be_visible()
+ page.locator('#device-action-confirm').click();page.get_by_text('已请求断开连接',exact=True).wait_for()
+ expect(page.get_by_role('alertdialog')).to_be_hidden()
+ page.get_by_role('button',name='撤销授权').nth(1).click()
+ expect(page.get_by_role('alertdialog',name='撤销设备授权')).to_be_visible()
+ page.locator('#device-action-confirm').click();page.get_by_text('已撤销设备授权',exact=True).wait_for()
+ expect(page.get_by_role('alertdialog')).to_be_hidden()
+ assert not native_dialogs,native_dialogs
  page.locator('#reload').click()
  state['logout_fail']=True
  page.locator('#signout').click()

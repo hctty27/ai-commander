@@ -80,6 +80,8 @@ const zh={
   "Manual upgrade only": "仅支持手动升级",
   "Disconnect": "断开连接",
   "Revoke": "撤销授权",
+  "Disconnect device": "断开设备连接",
+  "Revoke device access": "撤销设备授权",
   "Stop remote access to {name}?": "确定停止对 {name} 的远程访问？",
   "Revoke access for {name}? A new pairing will be required.": "确定撤销 {name} 的访问权限？此设备需要重新配对。",
   "Device rejected disconnect": "设备拒绝断开连接",
@@ -186,12 +188,10 @@ function deviceRelease(d){
 async function deviceAction(kind,d){
  try{
   if(kind==='disconnect'){
-   if(!confirm(t('Stop remote access to {name}?',{name:d.device_name})))return;
    const result=await request('/device/disconnect','POST',{device_id:d.id});
    if(result.isError)throw new UiError('Device rejected disconnect');
    message('Disconnect requested');await refresh();
   }else if(kind==='revoke'){
-   if(!confirm(t('Revoke access for {name}? A new pairing will be required.',{name:d.device_name})))return;
    await request('/device/revoke','POST',{device_id:d.id});message('Device revoked');await refresh();
   }
  }catch(e){showError(e)}

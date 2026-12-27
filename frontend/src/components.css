@@ -116,3 +116,21 @@ label.client-select, summary { cursor: pointer; }
   .confirm button, #pair-form button { flex: 1 1 auto; padding-inline: 13px; }
   .client-choice { padding: 10px; }
 }
+
+.device-dialog-overlay { position: fixed; inset: 0; z-index: 110; background: #10102670; backdrop-filter: blur(3px); }
+.device-dialog {
+  position: fixed; z-index: 111; top: 50%; left: 50%; transform: translate(-50%,-50%);
+  width: min(440px, calc(100% - 32px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px);
+  overflow: auto; background: var(--paper); color: var(--ink); border: 1px solid var(--rule);
+  border-radius: 18px; box-shadow: 0 24px 80px #13132945; padding: clamp(20px,5vw,28px);
+  overflow-wrap: anywhere;
+}
+.device-dialog-mark { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; margin-bottom: 16px; color: var(--accent); background: var(--tint); }
+.device-dialog-mark.destructive { color: var(--danger); background: var(--danger-bg); }
+.device-dialog-mark .icon { width: 22px; height: 22px; }
+.device-dialog h2 { display: block; font-size: 21px; margin: 0 0 8px; }
+.device-dialog p { margin: 0; font-size: 15px; line-height: 1.55; color: var(--muted); }
+.device-dialog-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 24px; flex-wrap: wrap; }
+.device-dialog-actions button { min-height: 44px; flex: 1 1 100px; }
+.destructive-action { background: #b83b50; color: #fff; }
+.destructive-action:not(:disabled):hover { background: #a22d41; }

@@ -3,7 +3,7 @@ from pathlib import Path
 import json
 import os
 import sys
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
 HTML = (ROOT / "web/index.html").read_text(encoding="utf-8")
@@ -248,23 +248,28 @@ def interaction(browser, engine, device, lang):
     assert page.locator("#pair-code").input_value()==""
     page.set_viewport_size({"width":844,"height":390})
     assert_layout(page,(engine,lang,"orientation changed"))
-    # Native browser confirmation dialog, reject then accept.
-    dialogs=[]
-    def on_dialog(d):
-        dialogs.append(d.message)
-        if len(dialogs)==1:
-            d.dismiss()
-        else:
-            d.accept()
-    page.on("dialog",on_dialog)
+    # The app's accessible confirmation is not a browser-native dialog.
+    native_dialogs=[]
+    page.on("dialog",lambda d:(native_dialogs.append(d.message),d.dismiss()))
     disconnect=page.get_by_role("button",name="断开连接" if lang=="zh-CN" else "Disconnect",exact=True)
     disconnect.tap()
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    expect(page.locator("#device-action-cancel")).to_be_focused()
+    page.locator("#device-action-cancel").tap()
+    expect(page.get_by_role("alertdialog")).to_be_hidden()
+    expect(disconnect).to_be_focused()
     assert not [q for q in requests if q[0]=="/device/disconnect"]
     disconnect.tap()
-    page.get_by_role("button",name="断开连接" if lang=="zh-CN" else "Disconnect",exact=True).wait_for(state="hidden")
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    page.locator("#device-action-confirm").tap()
+    expect(page.get_by_role("alertdialog")).to_be_hidden()
+    disconnect.wait_for(state="hidden")
     revoke=page.get_by_role("button",name="撤销授权" if lang=="zh-CN" else "Revoke",exact=True)
     revoke.nth(1).tap()
-    assert len(dialogs)==3
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    page.locator("#device-action-confirm").tap()
+    expect(page.get_by_role("alertdialog")).to_be_hidden()
+    assert not native_dialogs,native_dialogs
     page.locator("#device-count").filter(has_text="1").wait_for()
     page.locator("#reload").tap()
     page.locator("#signout").tap()
