@@ -28,7 +28,7 @@ const MAX_ACCOUNTS: i64 = 100_000;
 const MAX_SESSIONS: i64 = 4096;
 const MAX_ACCOUNT_SESSIONS: i64 = 16;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct AccountId(Uuid);
 impl AccountId {
     pub(crate) fn new() -> Self {
