@@ -944,6 +944,52 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             root_native_execute(issuer,ca_cert,BIN/'agent',approve_native_root,root_native_online,
                                 lambda tool,args:client_tool(dyn2,tool,args),
                                 lambda tool,args:client_tool(access,tool,args),revoke_native_root,check)
+        if os.environ.get('AIC_TEST_LINUX_PAIR_REPAIR')=='1':
+            from linux_pair_repair import execute as linux_pair_repair_execute
+            old_linux_agent=pathlib.Path(os.environ['AIC_TEST_OLD_LINUX_AGENT'])
+            def approve_linux_repair(code,requested_mode,name):
+                assert requested_mode in (mode,root_mode)
+                st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
+                check('actual Linux repair owner sees exact account scope and device name',st==200 and opts['device_name']==name and opts['requested_access']==requested_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
+                approval={'user_code':code,'selected_client_id':dynamic}
+                if requested_mode==root_mode:
+                    approval['requested_access']=requested_mode
+                st,response,_=req(issuer+'/device/approve',obj=approval,headers=full_headers)
+                check('actual Linux repair signed owner explicitly approves exact scope',st==200 and response=={'approved':True,'requested_access':requested_mode})
+            def repair_online(device):
+                st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+                assert st==200
+                return any(row['id']==device and row['status']=='online' for row in rows)
+            def repair_revoke(device):
+                check('actual Linux repair signed owner revokes selected device',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
+            linux_pair_repair_execute(issuer,ca_cert,old_linux_agent,BIN/'agent',approve_linux_repair,
+                                      repair_online,lambda tool,args:client_tool(dyn2,tool,args),repair_revoke,check)
+        if os.environ.get('AIC_TEST_LINUX_PAIR_REPAIR_WRAPPER')=='1':
+            from linux_pair_repair_wrapper import execute as wrapper_repair_execute,run_root as root_wrapper_repair_execute
+            import socket
+            expected_hostname=re.sub(r'[^A-Za-z0-9._-]','',socket.gethostname())[:63] or 'linux-device'
+            old_linux_archive=pathlib.Path(os.environ['AIC_TEST_OLD_LINUX_ARCHIVE'])
+            package_linux_archive=os.environ.get('AIC_PACKAGE_LINUX_ARCHIVE')
+            def approve_wrapper_repair(code,requested_mode):
+                assert requested_mode in (mode,root_mode)
+                st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
+                check('actual Linux wrapper repair owner sees exact requested account mode',st==200 and opts['device_name']==expected_hostname and opts['requested_access']==requested_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
+                approval={'user_code':code,'selected_client_id':dynamic}
+                if requested_mode==root_mode:approval['requested_access']=requested_mode
+                st,response,_=req(issuer+'/device/approve',obj=approval,headers=full_headers)
+                check('actual Linux wrapper repair exact signed owner approval',st==200 and response=={'approved':True,'requested_access':requested_mode})
+            def wrapper_repair_online(device):
+                st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+                assert st==200
+                return any(row['id']==device and row['status']=='online' for row in rows)
+            def wrapper_repair_revoke(device):
+                check('actual wrapper repair signed owner revokes exact device',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
+            def wrapper_repair_read(device,path):
+                st,b,_=client_tool(dyn2,'read_file',{'deviceId':device,'path':path})
+                return st==200 and not b['result'].get('isError') and 'ACTUAL NATIVE WRAPPER SENTINEL' in json.dumps(b['result'])
+            for wrapper in (wrapper_repair_execute,root_wrapper_repair_execute):
+                wrapper(issuer,ca_cert,BIN/'agent',approve_wrapper_repair,wrapper_repair_online,
+                        wrapper_repair_revoke,wrapper_repair_read,check,old_linux_archive,package_linux_archive)
         # Actual ordinary-account installed native agent -> signed owner pair ->
         # actual TLS WSS dormant verification. This is not a native Executor.
         import select, stat

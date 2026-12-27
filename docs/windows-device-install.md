@@ -12,7 +12,7 @@ Run the following command in ordinary Windows PowerShell under the intended non-
 irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex
 ```
 
-### Windows v0.2.2
+### Windows v0.2.3
 
 The installer verifies the exact Windows package, native agent, tray
 executable and boot helper before use. Fresh installations request one
@@ -20,13 +20,15 @@ explicit local OS-user consent; the owner selects the authorized client in the
 dashboard. The device runs with the ordinary current Windows account's
 permissions, without elevation or a default dedicated file folder.
 
-An existing compatible v0.2.1 OS-user installation upgrades only after
+An existing compatible v0.2.2 OS-user installation upgrades only after
 explicit approval and when its native runtime and tray are stopped. Its local
 consent, device name, pairing and exact compatible startup registration are
-retained. Installations still on v0.2.0 should use the separately verified
-immutable v0.2.1 installer first, not skip the supported upgrade path.
-Repeating v0.2.2 reports that it is already current without downloading,
-changing startup or re-pairing.
+retained. Older installations should use the separately verified intermediate
+versioned installers; unknown installations are refused. Repeating v0.2.3
+checks authenticated pairing status without downloading or changing a valid
+pair. A confirmed cloud revocation prompts for explicit repair and new owner
+approval. Network failures and ambiguous authorization errors never erase or
+replace the stored credential. Canceling repair preserves the prior record.
 
 For eligible ordinary local accounts the installer can configure boot startup
 with a separate explicit local administrator confirmation and password prompt.
@@ -37,11 +39,14 @@ in an interactive session, with the same AI Commander icon as the executables
 and website. The current user's AI Commander Start menu entry can reopen the
 tray after Exit; it is not an additional auto-start task. Tray Exit stops the
 current local session; it does not uninstall the device, revoke its pairing,
-or remove the authorized sign-in startup. Full v3 uninstall is not included
+or remove the authorized sign-in startup. The native tray offers an explicit
+Unpair or Re-pair action according to authenticated pairing status; opening
+the tray twice focuses the existing status window rather than starting
+another agent. Full v3 uninstall is not included
 in this startup update. A failed startup-task transition is reported and
 the existing startup entry is retained rather than falsely reporting online.
 Real Windows 11 sign-in after reboot was verified for the prior v0.2.1
-installation. This v0.2.2 update and Windows 10 have not been separately
+installation. This v0.2.3 update and Windows 10 have not been separately
 verified on a real rebooted user device; actual unattended boot without login
 is not certified. Hosted native no-console, resource and task demand-start
 tests do not establish those claims.
@@ -53,14 +58,14 @@ repair option after stopping the current agent:
 irm https://ai-commander.hcsi.cc/install/windows-repair.ps1 | iex
 ```
 
-The versioned v0.2.2 repair route is also available at
-`https://ai-commander.hcsi.cc/install/v0.2.2/windows-repair.ps1`. The repair operation asks for local approval and does not silently change an
+The versioned v0.2.3 repair route is also available at
+`https://ai-commander.hcsi.cc/install/v0.2.3/windows-repair.ps1`. The repair operation asks for local approval and does not silently change an
 existing boot task into a sign-in task or widen a device grant.
 
 ## Legacy restricted installations (v1/v2 local receipts)
 
 The following manual directory and command policy instructions describe
-legacy restricted installations, not the default v0.2.2 OS-user installer.
+legacy restricted installations, not the default v0.2.3 OS-user installer.
 Existing restricted grants are not automatically migrated.
 
 ### Install as the dedicated ordinary account

@@ -2,7 +2,7 @@
 
 The independent Rust agent requires no Node.js, npm, Python, or Rust toolchain on the target. Static musl compatibility is tested separately with a real signed CentOS 7 3.10 kernel. AI Commander supports independently hosted named HTTPS relays with Google OIDC owner login and scoped OAuth; literal loopback with a test owner token remains a separate fixture mode. The agent accepts a canonical named HTTPS relay only when the installer explicitly elects it locally. This does not imply compatibility with the official Desktop Commander hosted service or certify every target host.
 
-## Hosted one-command installation and boot service (v0.2.2)
+## Hosted one-command installation and boot service (v0.2.3)
 
 From the authenticated owner dashboard, copy the Linux setup command and run it
 under the current account you intend the device to use:
@@ -33,10 +33,16 @@ the explicitly consented root identity; they never elevate an existing ordinary
 grant or fall back to another grant. Setup reports failure instead of claiming
 the device is online.
 
-Fresh ordinary and root setups are distinct from migration. Existing compatible
-v0.2.0 ordinary OS-user installations are retained; an in-place Linux v3 upgrade
-to v0.2.2 has not been verified and is not performed silently. Repeat execution
-for the same verified version does not recreate pairing or change permissions.
+Fresh ordinary and root setups are distinct from migration. The verified v0.2.2
+installation can be upgraded explicitly under the same account; the approved
+installer stops only its exact recognized service gracefully and preserves the
+local consent, working directory and paired credential. Older Linux versions
+or unknown installations are refused rather than silently migrated. Repeat
+execution checks the authenticated pairing status without changing a valid
+pair. If the owner previously revoked the pairing, the installer offers an
+explicit repair and new owner-approved pairing; a network error or ambiguous
+response does not remove old credentials. Canceling repair preserves the old
+record. After a verified successful pair, the same approved service can resume.
 
 The Linux root native proof uses an actual isolated root UID/GID 0 and signed
 owner/selected client, actual synthetic file and terminal operations, and owner
@@ -48,7 +54,7 @@ A container fixture that simulates a service manager is not an actual boot test.
 
 The following sections retain previous-version provenance and manual
 restricted-directory/command instructions (v1/v2 receipts). They do not
-describe the default v0.2.2 ordinary/root fresh setup.
+describe the default v0.2.3 ordinary/root fresh setup.
 
 ## Release provenance
 

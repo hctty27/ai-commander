@@ -3,9 +3,10 @@
 #[cfg(target_os = "linux")]
 use super::run_os_user_runtime;
 use super::{
-    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, create_linux_root_receipt,
-    create_os_user_receipt, deserialize_os_user_receipt, launch_root_flags, launch_version,
-    perform_os_user_pair, require_restricted_launch, validate_dormant_os_user_receipt,
+    LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, confirm_os_user_pair_logout,
+    create_linux_root_receipt, create_os_user_receipt, deserialize_os_user_receipt,
+    launch_root_flags, launch_version, perform_os_user_pair, print_os_user_pair_status,
+    query_os_user_pair_status, require_restricted_launch, validate_dormant_os_user_receipt,
     validate_installed_scope, validate_intended_launch_scope, validate_launch_version,
     validate_name, validate_relay, verify_os_user_pair,
 };
@@ -671,8 +672,80 @@ fn dormant_absent_at(prefix: &File, name: &str) -> Result<bool> {
     }
 }
 
+fn dormant_named_private(prefix: &File, name: &str, mode: u32) -> Result<File> {
+    let file = dormant_open_at(
+        prefix,
+        &CString::new(name)?,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    )?;
+    let m = file.metadata()?;
+    private(&m, false)?;
+    ensure!(
+        m.nlink() == 1 && m.permissions().mode() & 0o777 == mode,
+        "invalid private installed file"
+    );
+    Ok(file)
+}
+fn dormant_same_named(prefix: &File, name: &str, old: &File, mode: u32) -> Result<()> {
+    let m = dormant_named_private(prefix, name, mode)?.metadata()?;
+    let expected = old.metadata()?;
+    ensure!(
+        m.dev() == expected.dev() && m.ino() == expected.ino(),
+        "installed file identity changed"
+    );
+    Ok(())
+}
+fn dormant_remove_named(prefix: &File, name: &str, old: &File, mode: u32) -> Result<()> {
+    dormant_same_named(prefix, name, old, mode)?;
+    let name = CString::new(name)?;
+    ensure!(
+        unsafe { libc::unlinkat(prefix.as_raw_fd(), name.as_ptr(), 0) } == 0,
+        "could not safely remove verified private entry"
+    );
+    prefix.sync_all()?;
+    Ok(())
+}
+fn dormant_replace_named(
+    prefix: &File,
+    name: &str,
+    old: &File,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<()>,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let temp = format!(".replace-{}.tmp", uuid::Uuid::new_v4());
+    dormant_publish_at(prefix, &temp, mode, write)?;
+    let staged = dormant_named_private(prefix, &temp, mode)?;
+    let result = (|| {
+        recheck()?;
+        dormant_same_named(prefix, name, old, mode)?;
+        dormant_same_named(prefix, &temp, &staged, mode)?;
+        let temp_name = CString::new(temp.as_str())?;
+        let target = CString::new(name)?;
+        let fd = prefix.as_raw_fd();
+        ensure!(
+            unsafe { libc::renameat(fd, temp_name.as_ptr(), fd, target.as_ptr()) } == 0,
+            "could not atomically replace verified private entry"
+        );
+        dormant_same_named(prefix, name, &staged, mode)?;
+        prefix.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() && dormant_same_named(prefix, &temp, &staged, mode).is_ok() {
+        let _ = dormant_remove_named(prefix, &temp, &staged, mode);
+    }
+    result
+}
+fn dormant_backup_pair(prefix: &File, bytes: &[u8]) -> Result<()> {
+    let backup = format!(".revoked-pair-{}.json", uuid::Uuid::new_v4());
+    dormant_publish_at(prefix, &backup, 0o600, |f| {
+        f.write_all(bytes)?;
+        Ok(())
+    })
+}
 pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperation) -> Result<()> {
-    let verify = operation != OsUserOperation::Pair;
+    let status_only = operation == OsUserOperation::PairStatus;
     if unsafe { libc::geteuid() } == 0 {
         local_root_identity()?;
     } else {
@@ -704,11 +777,23 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
     };
     check_named()?;
     // Serialize local pairing attempts without creating a lock/state file.
-    ensure!(
-        unsafe { libc::flock(prefix_dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "another process is pairing this dormant installation"
-    );
+    if !status_only {
+        ensure!(
+            unsafe { libc::flock(prefix_dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "another process is pairing or running this installation; stop it locally first"
+        );
+    }
+    // Status takes no write lock: it only reads held immutable files and
+    // revalidates exact identity/bytes before returning the remote status.
     const PAIR: &str = "os-user-pair.json";
+    let pair_present = !dormant_absent_at(&prefix_dir, PAIR)?;
+    match operation {
+        OsUserOperation::Pair => ensure!(!pair_present, "fresh pairing requires no existing pair"),
+        OsUserOperation::PairStatus | OsUserOperation::LogoutPair | OsUserOperation::RepairPair => {
+            ()
+        }
+        _ => ensure!(pair_present, "missing verified pair record"),
+    }
     let check_absent = || -> Result<()> {
         for name in [STATE, UPGRADE] {
             ensure!(
@@ -717,8 +802,8 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             );
         }
         ensure!(
-            dormant_absent_at(&prefix_dir, PAIR)? != verify,
-            "fresh dormant pairing requires no existing pair record, state, or upgrade"
+            dormant_absent_at(&prefix_dir, PAIR)? != pair_present,
+            "pair presence changed during operation"
         );
         Ok(())
     };
@@ -813,7 +898,7 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
     check_binary(&mut binary)?;
     check_launch()?;
     let base = validate_relay(&config.relay, config.allow_remote_https)?;
-    if verify {
+    if pair_present {
         let read_pair = || -> Result<(File, Vec<u8>)> {
             let mut file = open_named(PAIR)?;
             let metadata = file.metadata()?;
@@ -851,6 +936,72 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             );
             Ok(())
         };
+        if operation == OsUserOperation::PairStatus {
+            let revoked = query_os_user_pair_status(base, &paired)?;
+            recheck()?;
+            check_binary(&mut binary)?;
+            print_os_user_pair_status(Some(revoked));
+            return Ok(());
+        }
+        if operation == OsUserOperation::LogoutPair {
+            recheck()?;
+            confirm_os_user_pair_logout(base, &paired)?;
+            recheck()?;
+            let mut current_binary = open_named(BINARY)?;
+            check_binary(&mut current_binary)?;
+            dormant_backup_pair(&prefix_dir, &original_pair)?;
+            recheck()?;
+            dormant_remove_named(&prefix_dir, PAIR, &held_pair, 0o600)?;
+            check_named()?;
+            ensure!(
+                dormant_absent_at(&prefix_dir, PAIR)?,
+                "local pair removal not confirmed"
+            );
+            println!(
+                "Verified OS-user device revocation and local unpair. Existing local consent retained."
+            );
+            return Ok(());
+        }
+        if operation == OsUserOperation::RepairPair {
+            ensure!(
+                query_os_user_pair_status(base.clone(), &paired)?,
+                "existing device is still paired; explicitly logout first"
+            );
+            recheck()?;
+            let replacement = perform_os_user_pair(base.clone(), &config.name, receipt)?;
+            ensure!(
+                replacement.device_id() != paired.device_id(),
+                "repair must use a distinct newly approved device"
+            );
+            verify_os_user_pair(base, receipt, &replacement)?;
+            recheck()?;
+            let replacement_bytes = replacement.private_bytes(receipt)?;
+            dormant_backup_pair(&prefix_dir, &original_pair)?;
+            let mut current_binary = open_named(BINARY)?;
+            check_binary(&mut current_binary)?;
+            dormant_replace_named(
+                &prefix_dir,
+                PAIR,
+                &held_pair,
+                0o600,
+                |out| {
+                    out.write_all(&replacement_bytes)?;
+                    Ok(())
+                },
+                recheck,
+            )?;
+            let (_, current_pair) = read_pair()?;
+            ensure!(
+                current_pair == replacement_bytes,
+                "repaired pair record mismatch"
+            );
+            check_named()?;
+            check_launch()?;
+            println!(
+                "Verified OS-user pairing repaired. Existing local consent retained; native runtime remains stopped."
+            );
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         if let Some(mode) = operation.runtime_mode() {
             let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
@@ -876,7 +1027,21 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         println!("Dormant grant verified. Device remains inactive; no tool access was enabled.");
         return Ok(());
     }
-    let paired = perform_os_user_pair(base, &config.name, receipt)?;
+    if matches!(
+        operation,
+        OsUserOperation::PairStatus | OsUserOperation::LogoutPair
+    ) {
+        check_named()?;
+        check_launch()?;
+        check_binary(&mut binary)?;
+        check_absent()?;
+        print_os_user_pair_status(None);
+        return Ok(());
+    }
+    let paired = perform_os_user_pair(base.clone(), &config.name, receipt)?;
+    if operation == OsUserOperation::RepairPair {
+        verify_os_user_pair(base, receipt, &paired)?;
+    }
     // Revalidate local consent and actual held objects before recording the
     // owner-approved dormant credential. Never enter the ordinary Store.
     check_named()?;
@@ -890,9 +1055,15 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         Ok(())
     })?;
     check_named()?;
-    println!(
-        "Verified dormant pairing receipt saved. No device connection or tool access was enabled."
-    );
+    if operation == OsUserOperation::RepairPair {
+        println!(
+            "Verified OS-user pairing repaired. Existing local consent retained; native runtime remains stopped."
+        );
+    } else {
+        println!(
+            "Verified dormant pairing receipt saved. No device connection or tool access was enabled."
+        );
+    }
     Ok(())
 }
 
@@ -1047,11 +1218,258 @@ fn replace_verified(
     }
     result
 }
+const LINUX_V022_AGENT_SHA256: &str =
+    "f3a635995410c4e1701c9764a8f921d485f6eef19e72da557909e7017ee49b52";
+const OS_PAIR_FILE: &str = "os-user-pair.json";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OsUserUpgradePairStamp {
+    dev: u64,
+    ino: u64,
+    sha256: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OsUserUpgradeJournal {
+    old: Launch,
+    new_sha256: String,
+    pair: Option<OsUserUpgradePairStamp>,
+}
+
+fn dormant_read_small(prefix: &File, name: &str, mode: u32, limit: u64) -> Result<(File, Vec<u8>)> {
+    let mut file = dormant_named_private(prefix, name, mode)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "private installed metadata exceeds bound"
+    );
+    Ok((file, bytes))
+}
+fn os_user_upgrade_pair_stamp(
+    prefix: &File,
+    receipt: &OsUserReceiptV3,
+) -> Result<Option<OsUserUpgradePairStamp>> {
+    if dormant_absent_at(prefix, OS_PAIR_FILE)? {
+        return Ok(None);
+    }
+    let (file, raw) = dormant_read_small(prefix, OS_PAIR_FILE, 0o600, 8192)?;
+    let record: OsUserPairRecord = serde_json::from_slice(&raw)
+        .map_err(|_| anyhow::anyhow!("invalid protected pair record"))?;
+    record.validate_local_binding(receipt)?;
+    let m = file.metadata()?;
+    dormant_same_named(prefix, OS_PAIR_FILE, &file, 0o600)?;
+    Ok(Some(OsUserUpgradePairStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        sha256: format!("{:x}", Sha256::digest(&raw)),
+    }))
+}
+
+// Separate v3/v4 stopped upgrade. Lock the same private directory as native
+// runtime and preserve exact local receipt and private paired state. Never
+// enter the legacy Store or authorize pairing during image replacement.
+fn upgrade_os_user(prefix: &Path, digest: &str, from: &str, source: &mut File) -> Result<()> {
+    let prefix_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(prefix)?;
+    let check_prefix = || -> Result<()> {
+        if unsafe { libc::geteuid() } == 0 {
+            root_trusted_ancestors(prefix)?;
+        } else {
+            nonroot()?;
+        }
+        let held = prefix_dir.metadata()?;
+        let named = fs::symlink_metadata(prefix)?;
+        private(&held, true)?;
+        private(&named, true)?;
+        ensure!(
+            held.permissions().mode() & 0o777 == 0o700
+                && held.dev() == named.dev()
+                && held.ino() == named.ino(),
+            "private installation prefix changed"
+        );
+        ensure!(
+            dormant_absent_at(&prefix_dir, STATE)?,
+            "legacy state not permitted"
+        );
+        Ok(())
+    };
+    check_prefix()?;
+    ensure!(
+        unsafe { libc::flock(prefix_dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "agent is running or pairing; stop locally before upgrade"
+    );
+    let (current_file, current_raw) = dormant_read_small(&prefix_dir, CONFIG, 0o600, MAX_CONFIG)?;
+    let current: Launch = serde_json::from_slice(&current_raw)?;
+    validate_dormant_config(&current)?;
+    let receipt = current
+        .os_user_grant
+        .as_ref()
+        .context("missing private OS-user consent")?;
+    let anchor = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&current.root)?;
+    let wanted_pair = os_user_upgrade_pair_stamp(&prefix_dir, receipt)?;
+    let check_shared = || -> Result<()> {
+        check_prefix()?;
+        validate_dormant_config(&current)?;
+        let held = anchor.metadata()?;
+        let named = fs::symlink_metadata(&current.root)?;
+        ensure!(
+            named.is_dir() && held.dev() == named.dev() && held.ino() == named.ino(),
+            "local OS-user working directory changed"
+        );
+        ensure!(
+            os_user_upgrade_pair_stamp(&prefix_dir, receipt)? == wanted_pair,
+            "paired identity or private receipt changed"
+        );
+        Ok(())
+    };
+    let check_current = || -> Result<()> {
+        check_shared()?;
+        dormant_same_named(&prefix_dir, CONFIG, &current_file, 0o600)?;
+        let (_, raw) = dormant_read_small(&prefix_dir, CONFIG, 0o600, MAX_CONFIG)?;
+        ensure!(raw == current_raw, "launch bytes changed during upgrade");
+        Ok(())
+    };
+    check_current()?;
+    let mut installed = dormant_named_private(&prefix_dir, BINARY, 0o700)?;
+    let installed_sha = copy_hash(&mut installed, None)?;
+    ensure!(
+        installed_sha == from,
+        "installed executable changed since upgrade confirmation"
+    );
+    let journal_present = !dormant_absent_at(&prefix_dir, UPGRADE)?;
+    if !journal_present && current.sha256 == digest && installed_sha == digest {
+        check_current()?;
+        dormant_same_named(&prefix_dir, BINARY, &installed, 0o700)?;
+        println!("Verified OS-user agent already at requested checksum; no changes.");
+        return Ok(());
+    }
+    if !journal_present {
+        ensure!(
+            current.sha256 == LINUX_V022_AGENT_SHA256 && installed_sha == current.sha256,
+            "OS-user upgrade requires the verified v0.2.2 installed Linux image"
+        );
+        let journal = OsUserUpgradeJournal {
+            old: current.clone(),
+            new_sha256: digest.to_owned(),
+            pair: wanted_pair.clone(),
+        };
+        let raw = serde_json::to_vec(&journal)?;
+        ensure!(
+            raw.len() as u64 <= MAX_CONFIG + 1024,
+            "OS-user upgrade journal too large"
+        );
+        check_current()?;
+        dormant_same_named(&prefix_dir, BINARY, &installed, 0o700)?;
+        dormant_publish_at(&prefix_dir, UPGRADE, 0o600, |out| {
+            out.write_all(&raw)?;
+            Ok(())
+        })?;
+    }
+    let (journal_file, journal_raw) =
+        dormant_read_small(&prefix_dir, UPGRADE, 0o600, MAX_CONFIG + 1024)?;
+    let journal: OsUserUpgradeJournal = serde_json::from_slice(&journal_raw)?;
+    validate_dormant_config(&journal.old)?;
+    ensure!(
+        journal.old.sha256 == LINUX_V022_AGENT_SHA256
+            && journal.new_sha256 == digest
+            && journal.old.sha256 != digest
+            && journal.pair == wanted_pair,
+        "interrupted upgrade requires same verified OS-user artifact and unchanged pair"
+    );
+    let mut next = journal.old.clone();
+    next.sha256 = digest.to_owned();
+    validate_dormant_config(&next)?;
+    ensure!(
+        current == journal.old || current == next,
+        "OS-user launch policy changed"
+    );
+    ensure!(
+        (current == journal.old && installed_sha == journal.old.sha256) || installed_sha == digest,
+        "unexpected image during ordered OS-user upgrade recovery"
+    );
+    let next_raw = serde_json::to_vec_pretty(&next)?;
+    ensure!(
+        next_raw.len() as u64 <= MAX_CONFIG,
+        "new launch exceeds bound"
+    );
+    let check_journal = || -> Result<()> {
+        dormant_same_named(&prefix_dir, UPGRADE, &journal_file, 0o600)?;
+        let (_, raw) = dormant_read_small(&prefix_dir, UPGRADE, 0o600, MAX_CONFIG + 1024)?;
+        ensure!(raw == journal_raw, "upgrade journal changed");
+        Ok(())
+    };
+    if installed_sha != digest {
+        dormant_replace_named(
+            &prefix_dir,
+            BINARY,
+            &installed,
+            0o700,
+            |out| {
+                ensure!(
+                    copy_hash(source, Some(out))? == digest,
+                    "verified artifact changed"
+                );
+                Ok(())
+            },
+            || {
+                check_current()?;
+                check_journal()?;
+                Ok(())
+            },
+        )?;
+    }
+    let mut final_binary = dormant_named_private(&prefix_dir, BINARY, 0o700)?;
+    ensure!(
+        copy_hash(&mut final_binary, None)? == digest,
+        "upgraded executable mismatch"
+    );
+    if current != next {
+        dormant_replace_named(
+            &prefix_dir,
+            CONFIG,
+            &current_file,
+            0o600,
+            |out| {
+                out.write_all(&next_raw)?;
+                Ok(())
+            },
+            || {
+                check_current()?;
+                check_journal()?;
+                dormant_same_named(&prefix_dir, BINARY, &final_binary, 0o700)?;
+                Ok(())
+            },
+        )?;
+    }
+    check_shared()?;
+    check_journal()?;
+    let (_, final_raw) = dormant_read_small(&prefix_dir, CONFIG, 0o600, MAX_CONFIG)?;
+    ensure!(final_raw == next_raw, "upgraded launch receipt mismatch");
+    dormant_same_named(&prefix_dir, BINARY, &final_binary, 0o700)?;
+    dormant_remove_named(&prefix_dir, UPGRADE, &journal_file, 0o600)?;
+    println!(
+        "Verified OS-user agent upgraded. Existing local consent and pairing retained; no device was started."
+    );
+    Ok(())
+}
+
 pub fn upgrade(args: &[String]) -> Result<()> {
-    nonroot()?;
     let (mut prefix, mut digest, mut from_digest) = (None, None, None);
+    let mut preserve_os_user = false;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
+        if flag == "--preserve-os-user" {
+            ensure!(!preserve_os_user, "duplicate --preserve-os-user");
+            preserve_os_user = true;
+            continue;
+        }
         let slot = match flag.as_str() {
             "--prefix" => &mut prefix,
             "--sha256" => &mut digest,
@@ -1069,6 +1487,17 @@ pub fn upgrade(args: &[String]) -> Result<()> {
         copy_hash(&mut source, None)? == digest,
         "artifact checksum mismatch; nothing upgraded"
     );
+    if preserve_os_user {
+        return upgrade_os_user(
+            &prefix,
+            &digest,
+            from_digest
+                .as_deref()
+                .context("OS-user upgrade requires exact --from-sha256")?,
+            &mut source,
+        );
+    }
+    nonroot()?;
     let initial = get_config(&prefix)?;
     let _lock = lock_state(&prefix, &initial, false)?;
     let current = get_config(&prefix)?;
