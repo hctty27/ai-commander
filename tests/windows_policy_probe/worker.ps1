@@ -7,6 +7,9 @@ $utf8 = [System.Text.UTF8Encoding]::new($false)
 $reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8)
 $writer = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
 $writer.AutoFlush = $true
+# Fixed default alias lookup only; the request never chooses a name to resolve.
+$fixedAlias = Microsoft.PowerShell.Utility\Get-Alias -Name saps -ErrorAction SilentlyContinue
+$fixedAliasTarget = if ($null -ne $fixedAlias) { $fixedAlias.Definition } else { $null }
 # Read exactly one bounded line of test cases from our Rust parent.
 $line = $reader.ReadLine()
 if ($null -eq $line -or $line.Length -gt 32768) { throw 'invalid probe batch' }
@@ -25,12 +28,20 @@ foreach ($source in $request.inputs) {
         [ordered]@{
             name = $command.GetCommandName()
             kinds = @($command.CommandElements | ForEach-Object { $_.GetType().Name })
+            values = @($command.CommandElements | ForEach-Object {
+                $element = $_
+                $value = $null
+                if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $value = $element.Value }
+                elseif ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $value = $element.Extent.Text }
+                [ordered]@{kind=$element.GetType().Name;value=$value}
+            })
             start = $command.Extent.StartOffset
             end = $command.Extent.EndOffset
         }
     })
     $result = [ordered]@{
         errors = @($errors).Count
+        default_saps_target = $fixedAliasTarget
         ast_types = $names
         commands = $commands
     }
