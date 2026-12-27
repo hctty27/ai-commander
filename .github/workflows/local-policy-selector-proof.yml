@@ -1,0 +1,85 @@
+name: Local policy schema selector proof
+on:
+  push:
+    branches: ['test/local-policy-selector-once']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  selector-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Verify exact candidate and proof overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/head.txt
+          test "$(git rev-parse HEAD^)" = 5dbf5bab4e681f3198f17acc6183929eaf2d8007
+          test "$(git rev-parse HEAD^^{tree})" = 50b6fa16e05860d740f1002bb7f3db8157af0c64
+          test "$(git rev-parse HEAD:src/local_policy.rs)" = c6c322bc356127b38b682ecdece8d8c80921091a
+          test "$(git rev-parse HEAD:src/lib.rs)" = 7a2ffa7c386f7ad18cd2092a5f4baaeae0aba601
+          test "$(git rev-parse HEAD:src/tools.rs)" = ed26b977e8438398559b53cf02201d2b76c42f3e
+          expected=$'.github/workflows/local-policy-selector-proof.yml\ntests/local_policy_selector_platform.rs'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          rustc +1.91.1 -vV | tee evidence/rustc.txt
+      - name: Record rustfmt verdict and diff (not a test verdict)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if cargo +1.91.1 fmt --check > evidence/rustfmt.txt 2>&1; then
+            echo "format PASS" | tee evidence/fmt-verdict.txt
+          else
+            echo "format FAIL (separate; source unchanged)" | tee evidence/fmt-verdict.txt
+          fi
+          cat evidence/rustfmt.txt
+          git diff --exit-code
+      - name: Native policy unit tests and platform selector proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          features=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            features=(--no-default-features --features device-runtime)
+          fi
+          cargo +1.91.1 test --locked "${features[@]}" --lib local_policy_ --color never -- --nocapture 2>&1 | tee evidence/unit-tests.txt
+          grep -F '2 passed; 0 failed;' evidence/unit-tests.txt
+          cargo +1.91.1 test --locked "${features[@]}" --test local_policy_selector_platform local_policy_ --color never -- --nocapture 2>&1 | tee evidence/platform-proof.txt
+          grep -F '1 passed; 0 failed;' evidence/platform-proof.txt
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            grep -F 'PASS Windows ordinary DOS spelling' evidence/platform-proof.txt
+          else
+            grep -F 'PASS Unix canonical alias overlap' evidence/platform-proof.txt
+          fi
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-policy-selector-${{ runner.os }}
+          path: evidence/
+          if-no-files-found: error
