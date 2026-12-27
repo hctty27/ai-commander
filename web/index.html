@@ -40,8 +40,8 @@
         <svg viewBox="0 0 800 960" preserveAspectRatio="xMidYMid slice"><use href="#observatory"/></svg>
       </div>
       <div class="auth-body">
-        <h1 data-i18n="Sign in">Sign in</h1>
-        <p class="lead" data-i18n="Connect your computers and use them with AI assistants.">Connect your computers and use them with AI assistants.</p>
+        <h1 id="signin-title" data-i18n="Sign in">Sign in</h1>
+        <p id="signin-lead" class="lead" data-i18n="Connect your computers and use them with AI assistants.">Connect your computers and use them with AI assistants.</p>
         <div id="local-auth" hidden>
           <form id="signin-form" novalidate>
             <label for="credential" data-i18n="Local test owner credential">Local test owner credential</label>
@@ -61,6 +61,8 @@
           </p>
           <p class="local-note" data-i18n="Local development preview. Google and email OAuth are not enabled.">Local development preview. Google and email OAuth are not enabled.</p>
         </div>
+        <div id="email-auth-root" hidden></div>
+        <div id="auth-divider" class="auth-divider" hidden><span data-i18n="or">or</span></div>
         <div id="oidc-auth" hidden>
           <a class="login-link" id="oidc-link" href="/signin/dashboard">
             <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
@@ -116,6 +118,7 @@
           </div>
         </article>
       </div>
+      <div id="account-root" hidden></div>
     </section>
     <div id="message" role="status" aria-live="polite" aria-atomic="true" class="message"></div>
   </main>
