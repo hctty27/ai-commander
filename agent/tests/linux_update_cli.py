@@ -62,10 +62,10 @@ def main():
             start=source.index(name+"() {\n")
             end=source.index("\n}\n",start)+3
             return source[start:end]
-        code="set -eu\numask 077\n"+"\n".join(function(n) for n in ("canonical_directory","root_safe_ancestors","install_cli_launcher","report_cli_launcher"))
-        code += '\nuid="$1"; home="$2"; prefix="$3"; agent_sha="$4"; caller_path="$5"; shift 5\nreport_cli_launcher "$1"\n'
-        def launcher(mode,path):
-            return subprocess.run(["/bin/sh","-c",code,"sh",str(uid),str(home),str(prefix),sha(BIN.read_bytes()),path,mode],env=env,cwd=cwd,text=True,capture_output=True)
+        code="set -eu\numask 077\n"+"\n".join(function(n) for n in ("canonical_directory","root_safe_ancestors","read_cli_locale","install_cli_launcher","persist_cli_locale","report_cli_launcher"))
+        code += '\nuid="$1"; home="$2"; prefix="$3"; agent_sha="$4"; caller_path="$5"; installer_locale="$6"; locale_path="$prefix/installer-locale"; chinese=0; [ "$installer_locale" != zh ] || chinese=1; shift 6\nreport_cli_launcher "$1"\n'
+        def launcher(mode,path,locale="en"):
+            return subprocess.run(["/bin/sh","-c",code,"sh",str(uid),str(home),str(prefix),sha(BIN.read_bytes()),path,locale,mode],env=env,cwd=cwd,text=True,capture_output=True)
         cli_dir.mkdir(mode=0o700);cli.write_text("UNRELATED COMMAND");cli.chmod(0o700)
         conflict=launcher("create",str(cli_dir)+":/usr/bin:/bin")
         check("actual launcher never overwrites unrelated PATH entry",conflict.returncode==0 and cli.read_text()=="UNRELATED COMMAND" and "could not be installed safely" in conflict.stderr)
@@ -75,10 +75,22 @@ def main():
         existing=launcher("existing",str(cli_dir)+":/usr/bin:/bin")
         check("actual normal PATH reports short CLI command",existing.returncode==0 and "Update later: ai-commander update" in existing.stdout)
         link_before=(cli.lstat().st_ino,cli.readlink())
+        locale_path=prefix/"installer-locale"
+        check("actual language preference is private exact English enum",locale_path.read_bytes()==b"en\n" and locale_path.stat().st_uid==uid and stat.S_IMODE(locale_path.stat().st_mode)==0o600)
+        before=snapshot(prefix)
         # Actual TLS and exact request transcript; trust is configured only in
         # the synthetic container using the fixture CA, no runtime URL flag.
-        key=lab/"key.pem";cert=lab/"cert.pem"
-        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-keyout",str(key),"-out",str(cert),"-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost"],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        # Distinct CA and end-entity leaf, using the same actual constraints
+        # as the existing signed TLS fixtures (webpki rejects a CA-as-leaf).
+        ca_key=lab/"ca.key";ca_cert=lab/"ca.pem"
+        key=lab/"key.pem";cert=lab/"cert.pem";csr=lab/"leaf.csr";ext=lab/"leaf.ext"
+        def openssl(*args):
+            subprocess.run(["openssl",*map(str,args)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        openssl("req","-x509","-newkey","rsa:2048","-nodes","-days","1","-keyout",ca_key,"-out",ca_cert,"-subj","/CN=synthetic-aic-update-ca","-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=critical,keyCertSign,cRLSign")
+        openssl("req","-newkey","rsa:2048","-nodes","-keyout",key,"-out",csr,"-subj","/CN=localhost")
+        ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n")
+        openssl("x509","-req","-in",csr,"-CA",ca_cert,"-CAkey",ca_key,"-CAcreateserial","-out",cert,"-days","1","-extfile",ext)
+        openssl("verify","-CAfile",ca_cert,cert)
         requests=[]; routes={}
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self,*args):pass
@@ -92,10 +104,10 @@ def main():
         server=http.server.ThreadingHTTPServer(("127.0.0.1",18443),Handler)
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,key);server.socket=tls.wrap_socket(server.socket,server_side=True)
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        env["SSL_CERT_FILE"]=str(cert)
+        env["SSL_CERT_FILE"]=str(ca_cert)
         env["PATH"]=str(cli_dir)+":/usr/bin:/bin"
         sentinel=cwd/"synthetic-upgrade-only"
-        script=b"#!/bin/sh\n(\nset -eu\nprintf 'Continue synthetic update? [y/N] ' >/dev/tty\nIFS= read -r answer </dev/tty\ncase \"$answer\" in y|Y) :;; *) exit 2;; esac\nprintf 'SYNTHETIC SCRIPT EXECUTED\\n' > synthetic-upgrade-only\n)\n"
+        script=b"#!/bin/sh\n(\nset -eu\nprintf 'Continue synthetic update? [y/N] ' >/dev/tty\nIFS= read -r answer </dev/tty\ncase \"$answer\" in y|Y) :;; *) exit 2;; esac\nprintf 'SYNTHETIC SCRIPT EXECUTED:%s\\n' \"$AIC_INSTALL_LOCALE\" > synthetic-upgrade-only\n)\n"
         def selected(version,digest=sha(script),extra=None):
             body={"version":version,"installer_sha256":digest}
             if extra:body.update(extra)
@@ -119,7 +131,9 @@ def main():
                         os.write(master,(answer+"\n").encode());sent=True
                     assert len(out)<=32768
                     if proc.poll() is not None and not select.select([master],[],[],0)[0]:break
-                return proc.wait(timeout=5),out.decode(errors="replace"),list(requests)
+                rc=proc.wait(timeout=5);transcript=out.decode(errors="replace")
+                print("CLI FIXTURE",{"rc":rc,"paths":list(requests),"output":transcript[-1600:]},flush=True)
+                return rc,transcript,list(requests)
             finally:
                 if proc.poll() is None:os.killpg(proc.pid,signal.SIGTERM);proc.wait(timeout=10)
                 os.close(master)
@@ -147,7 +161,7 @@ def main():
             rc,out,paths=invoke("n")
             check("actual CLI newer exact script asks local tty consent; cancel retains state",rc!=0 and "Continue synthetic update? [y/N]" in out and paths==["/install/linux-release.json",selected_path] and not sentinel.exists() and snapshot(prefix)==before)
             rc,out,paths=invoke("Y")
-            check("actual CLI only verified newer immutable script executes after explicit consent",rc==0 and sentinel.read_text()=="SYNTHETIC SCRIPT EXECUTED\n" and paths==["/install/linux-release.json",selected_path] and snapshot(prefix)==before)
+            check("actual CLI only verified newer immutable script executes after explicit consent",rc==0 and sentinel.read_text()=="SYNTHETIC SCRIPT EXECUTED:en\n" and paths==["/install/linux-release.json",selected_path] and snapshot(prefix)==before)
             check("actual launcher identity unchanged throughout update checks",link_before==(cli.lstat().st_ino,cli.readlink()))
             rc,out,paths=invoke(args=[str(BIN),"update"])
             check("actual non-installed executable update refuses before network",rc!=0 and not paths)
@@ -156,6 +170,23 @@ def main():
             selected(CURRENT)
             rc,out,paths=invoke(args=[str(cli),"update"],path="/usr/bin:/bin")
             check("actual explicit launcher path works without PATH",rc==0 and "already the latest" in out)
+            changed=launcher("create",str(cli_dir)+":/usr/bin:/bin","zh")
+            check("actual explicit locale switch saves exact private Chinese enum",changed.returncode==0 and locale_path.read_bytes()==b"zh\n" and stat.S_IMODE(locale_path.stat().st_mode)==0o600)
+            zh_before=snapshot(prefix)
+            env["AIC_INSTALL_LOCALE"]="INVALID CALLER VALUE"
+            rc,out,paths=invoke()
+            check("actual update uses persisted Chinese locale not arbitrary caller env",rc==0 and "最新版" in out and paths==["/install/linux-release.json"])
+            selected(NEXT)
+            rc,out,paths=invoke("y")
+            check("actual verified neutral script receives only stored fixed locale",rc==0 and sentinel.read_text()=="SYNTHETIC SCRIPT EXECUTED:zh\n" and snapshot(prefix)==zh_before)
+            locale_path.unlink()
+            locale_path.symlink_to(sentinel)
+            rc,out,paths=invoke()
+            check("actual unsafe language symlink refuses before network",rc!=0 and not paths and sentinel.read_text()=="SYNTHETIC SCRIPT EXECUTED:zh\n")
+            locale_path.unlink()
+            locale_path.write_bytes(b"xx\n");locale_path.chmod(0o600)
+            rc,out,paths=invoke()
+            check("actual malformed persisted language refuses before network",rc!=0 and not paths)
         finally:
             server.shutdown();server.server_close();thread.join(timeout=5)
             cli.unlink();cli_dir.rmdir();shutil.rmtree(prefix)

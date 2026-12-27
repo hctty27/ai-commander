@@ -4,10 +4,34 @@
 (
 set -eu
 umask 077
-fail() { printf '%s\n' "$*" >&2; exit 1; }
+fail() {
+    if [ "${chinese:-0}" = 1 ]; then
+        case "$*" in
+          'Cancelled; no installed state.'|'Cancelled; no installed state or service changes.'|'Cancelled; existing local pairing retained.')
+            printf '%s\n' '已取消；未更改现有安装、配对或服务。' >&2 ;;
+          'Local terminal required.'|'No local confirmation.') printf '%s\n' '需要本地终端中的明确确认，操作已取消。' >&2 ;;
+          'Package download failed.') printf '%s\n' '安装包下载失败，未更改现有安装。' >&2 ;;
+          'Package checksum mismatch.'|'Inner checksum mismatch.') printf '%s\n' '安装包校验失败，未执行该安装包。' >&2 ;;
+          'Future Linux account lifecycle is not approved.') printf '%s\n' '此安装版本尚未验证，不执行安装。' >&2 ;;
+          'Pairing status unavailable or unverified. No credentials were removed and no pairing was attempted.')
+            printf '%s\n' '无法确认配对状态，未删除凭据或重新配对。' >&2 ;;
+          *) printf '操作未完成：%s\n' "$*" >&2 ;;
+        esac
+    else
+        printf '%s\n' "$*" >&2
+    fi
+    exit 1
+}
 caller_path=${PATH-}
 caller_language=${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}
-case "$caller_language" in zh*|ZH*) chinese=1;; *) chinese=0;; esac
+locale_override=${AIC_INSTALL_LOCALE-}
+case "$locale_override" in ''|zh|en) :;; *) fail 'Unsupported installer language.';; esac
+if [ -n "$locale_override" ]; then
+    installer_locale=$locale_override
+else
+    case "$caller_language" in zh*|ZH*) installer_locale=zh;; *) installer_locale=en;; esac
+fi
+case "$installer_locale" in zh) chinese=1;; *) chinese=0;; esac
 PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
 uid=$(id -u); gid=$(id -g)
 [ "$(id -ru):$(id -rg)" = "$uid:$gid" ] || fail 'Install with the actual current account (not a changed effective identity).'
@@ -18,13 +42,6 @@ case "$uid:$gid" in
   *) access_mode=os-user; receipt_version=3; consent_flag=--confirm-os-user-access
      scope_notice='Files and ordinary terminal commands available to this OS account.' ;;
 esac
-if [ "$chinese" = 1 ]; then
-    if [ "$uid" = 0 ]; then
-        scope_notice="root（UID 0），允许的文件和终端操作拥有整台机器的 root 权限。"
-    else
-        scope_notice="当前系统用户正常可访问的文件和允许的终端操作。"
-    fi
-fi
 admin() {
     if [ "$uid" = 0 ]; then (unset SUDO_UID SUDO_GID; "$@"); else sudo "$@"; fi
 }
@@ -184,6 +201,30 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
     [ "$before_receipt" = "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$receipt")" ] &&
     [ "$before_image" = "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$installed")" ] || fail 'Existing installation changed during comparison; no changes made.'
 fi
+# Locale is a private current-account preference, never authorization.
+# A fixed web locale alias or the verified updater may select zh/en. With
+# no explicit choice, preserve the safely stored value, otherwise OS locale.
+locale_path="$prefix/installer-locale"
+read_cli_locale() {
+    [ -f "$locale_path" ] && [ ! -L "$locale_path" ] &&
+    [ "$(stat -c '%u:%a:%h:%s' "$locale_path")" = "$uid:600:1:3" ] || return 1
+    if printf 'zh\n' | cmp -s "$locale_path" -; then printf '%s\n' zh
+    elif printf 'en\n' | cmp -s "$locale_path" -; then printf '%s\n' en
+    else return 1; fi
+}
+if [ "$existing" = 1 ] && { [ -e "$locale_path" ] || [ -L "$locale_path" ]; }; then
+    saved_locale=$(read_cli_locale) || fail 'Unsafe installed language preference; no changes made.'
+    [ -n "$locale_override" ] || installer_locale=$saved_locale
+fi
+case "$installer_locale" in zh) chinese=1;; en) chinese=0;; *) fail 'Unsupported installer language.';; esac
+if [ "$chinese" = 1 ]; then
+    if [ "$uid" = 0 ]; then
+        scope_notice="root（UID 0），允许的文件和终端操作拥有整台机器的 root 权限。"
+    else
+        scope_notice="当前系统用户正常可访问的文件和允许的终端操作。"
+    fi
+fi
+
 for dir in "$home/.local" "$home/.local/share"; do
     if [ -e "$dir" ] || [ -L "$dir" ]; then
         [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(canonical_directory "$dir")" = "$dir" ] && [ "$(stat -c %u "$dir")" = "$uid" ] && root_safe_ancestors "$dir" || fail "Unsafe installation parent."
@@ -216,10 +257,45 @@ install_cli_launcher() {
     [ -L "$cli" ] && [ "$(stat -c %u "$cli")" = "$uid" ] &&
     [ "$(readlink "$cli")" = "$prefix/agent" ] || return 1
 }
+persist_cli_locale() {
+    # Preference write only after successful explicit install/upgrade. The
+    # verified private prefix is owned by this account. Do not follow links.
+    (
+        set -eu
+        [ -d "$prefix" ] && [ ! -L "$prefix" ] &&
+        [ "$(canonical_directory "$prefix")" = "$prefix" ] &&
+        [ "$(stat -c '%u:%a' "$prefix")" = "$uid:700" ] &&
+        root_safe_ancestors "$prefix" || exit 1
+        case "$installer_locale" in zh|en) :;; *) exit 1;; esac
+        old_locale_stamp=
+        if [ -e "$locale_path" ] || [ -L "$locale_path" ]; then
+            old_locale=$(read_cli_locale) || exit 1
+            [ "$old_locale" != "$installer_locale" ] || exit 0
+            old_locale_stamp=$(stat -c '%d:%i:%u:%a:%h:%s:%y:%z' "$locale_path") || exit 1
+        fi
+        locale_temp=$(mktemp "$prefix/.installer-locale.XXXXXXXX") || exit 1
+        trap 'rm -f -- "$locale_temp"' EXIT
+        printf '%s\n' "$installer_locale" > "$locale_temp" || exit 1
+        chmod 0600 "$locale_temp" || exit 1
+        [ "$(stat -c '%u:%a:%h:%s' "$locale_temp")" = "$uid:600:1:3" ] || exit 1
+        if [ -z "$old_locale_stamp" ]; then
+            ln -T -- "$locale_temp" "$locale_path" || exit 1
+        else
+            [ "$(stat -c '%d:%i:%u:%a:%h:%s:%y:%z' "$locale_path")" = "$old_locale_stamp" ] || exit 1
+            read_cli_locale >/dev/null || exit 1
+            mv -T -- "$locale_temp" "$locale_path" || exit 1
+        fi
+    )
+}
 report_cli_launcher() {
     if [ "$1" = create ]; then
+        if ! persist_cli_locale; then
+            if [ "$chinese" = 1 ]; then printf '%s\n' '安装已验证，但未能安全保存语言偏好。' >&2
+            else printf '%s\n' 'The installation is verified, but its language preference could not be saved safely.' >&2; fi
+        fi
         if ! install_cli_launcher; then
-            printf '%s\n' 'The installation is verified, but its current-account CLI path could not be installed safely. Existing PATH entries were not overwritten.' >&2
+            if [ "$chinese" = 1 ]; then printf '%s\n' '安装已验证，但未能安全创建当前用户的命令；未覆盖已有命令。' >&2
+            else printf '%s\n' 'The installation is verified, but its current-account CLI path could not be installed safely. Existing PATH entries were not overwritten.' >&2; fi
             printf 'Use the verified installed executable directly: %s update\n' "$prefix/agent" >&2
             return 0
         fi
@@ -229,9 +305,11 @@ report_cli_launcher() {
         [ "$(readlink "$cli")" = "$prefix/agent" ]; then
         found=$(PATH="$caller_path" command -v ai-commander 2>/dev/null || :)
         if [ "$found" = "$cli" ]; then
-            printf '%s\n' 'Update later: ai-commander update'
+            if [ "$chinese" = 1 ]; then printf '%s\n' '以后更新：ai-commander update'
+            else printf '%s\n' 'Update later: ai-commander update'; fi
         else
-            printf 'PATH does not resolve the installed AI Commander launcher; use: "%s" update\n' "$cli"
+            if [ "$chinese" = 1 ]; then printf '当前 PATH 未包含命令，使用："%s" update\n' "$cli"
+            else printf 'PATH does not resolve the installed AI Commander launcher; use: "%s" update\n' "$cli"; fi
         fi
     else
         printf 'Use the verified installed executable directly: "%s" update\n' "$prefix/agent"
@@ -463,9 +541,11 @@ if [ "$existing" = 1 ]; then
         'Verified OS-user pairing status: paired.')
             if [ "$was_running" = 1 ]; then
                 start_existing_verified || fail 'Upgraded pairing retained; authenticated service restart not confirmed.'
-                printf '%s\n' "AI Commander $version upgraded and verified online with the same pairing."
+                if [ "$chinese" = 1 ]; then printf 'AI Commander %s 已更新并使用原配对验证在线。\n' "$version"
+                else printf '%s\n' "AI Commander $version upgraded and verified online with the same pairing."; fi
             else
-                printf '%s\n' "AI Commander $version installed; pairing retained. Existing service state unchanged."
+                if [ "$chinese" = 1 ]; then printf 'AI Commander %s 已安装，原配对和服务状态不变。\n' "$version"
+                else printf '%s\n' "AI Commander $version installed; pairing retained. Existing service state unchanged."; fi
             fi
             if [ "$upgrade_needed" = 1 ]; then report_cli_launcher create; else report_cli_launcher existing; fi
             exit 0;;
@@ -490,7 +570,8 @@ if [ "$existing" = 1 ]; then
             fi
             cat "$probe_log"
             start_existing_verified || fail 'New pairing retained; authenticated service startup not confirmed.'
-            printf '%s\n' 'AI Commander pairing repaired and verified online.'
+            if [ "$chinese" = 1 ]; then printf '%s\n' 'AI Commander 已重新配对并验证在线。'
+            else printf '%s\n' 'AI Commander pairing repaired and verified online.'; fi
             if [ "$upgrade_needed" = 1 ]; then report_cli_launcher create; else report_cli_launcher existing; fi
             exit 0;;
         *) fail 'Unexpected authenticated pairing status; no repair performed.';;
@@ -710,8 +791,13 @@ while :; do
         systemctl is-enabled --quiet ai-commander.service &&
         verify_new_unit || post_failure 'Ready process or service identity changed.'
         boot_done=1
-        printf '%s\n' 'AI Commander paired, running in the background, and enabled for systemd boot startup.'
-        printf '%s\n' 'The service runs as the installing OS account. Stop it with your local administrator authority: systemctl stop ai-commander.service'
+        if [ "$chinese" = 1 ]; then
+            printf '%s\n' 'AI Commander 已配对、后台运行并启用开机自启。'
+            printf '%s\n' '服务使用安装时的系统用户运行。停止：systemctl stop ai-commander.service'
+        else
+            printf '%s\n' 'AI Commander paired, running in the background, and enabled for systemd boot startup.'
+            printf '%s\n' 'The service runs as the installing OS account. Stop it with your local administrator authority: systemctl stop ai-commander.service'
+        fi
         report_cli_launcher create
         exit 0
     fi

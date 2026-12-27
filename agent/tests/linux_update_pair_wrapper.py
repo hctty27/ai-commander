@@ -260,6 +260,8 @@ esac
                       "service_ready": READY in (manager/"service.log").read_text() if (manager/"service.log").exists() else False},flush=True)
             check("actual user upgrade command gracefully stops and verifies same device",rc==0 and "upgraded and verified online" in out and len(codes)==1 and sha(installed)==inner and pair.read_bytes()==old_pair and pair.stat().st_ino==old_inode and online(device_id))
             check("confirmed upgrade creates exact current-account launcher and PATH fallback",cli.is_symlink() and cli.lstat().st_uid==uid and cli.readlink()==installed and "PATH does not resolve" in out)
+            locale_file=prefix/"installer-locale"
+            check("confirmed upgrade persists exact private English locale",locale_file.read_bytes()==b"en\n" and locale_file.stat().st_uid==uid and stat.S_IMODE(locale_file.stat().st_mode)==0o600)
             cli_stamp=(cli.lstat().st_ino,cli.readlink())
             expected={**local,"sha256":inner}
             assert json.loads(launch.read_bytes())==expected and not (prefix/".upgrade.json").exists()
@@ -281,21 +283,26 @@ esac
             revoke(device_id);wait_offline(device_id)
             assert CANDIDATE.read_text()==original and OLD_SCRIPT.read_text()==old_original
             assert prefix.is_dir() and not prefix.is_symlink() and prefix.stat().st_uid==uid
-            assert all(x.name in {"agent","launch.json","os-user-pair.json"} or (x.name.startswith(".revoked-pair-") and x.name.endswith(".json")) for x in prefix.iterdir())
+            assert all(x.name in {"agent","launch.json","os-user-pair.json","installer-locale"} or (x.name.startswith(".revoked-pair-") and x.name.endswith(".json")) for x in prefix.iterdir())
             shutil.rmtree(prefix)
             assert cli.is_symlink() and cli.readlink()==prefix/"agent"
             cli.unlink();cli_dir.rmdir()
             check("only exact fixture installation/launcher removed after revocation",not prefix.exists() and not cli.exists())
             # Same new canonical one-click, fresh installation asks y/N once,
             # uses actual account, creates the launcher only after signed ready.
-            fresh_fix=fixture("fresh-approved")
+            localized_source=candidate.replace("#!/bin/sh\n","#!/bin/sh\nAIC_INSTALL_LOCALE=zh\n",1)
+            invalid_source=candidate.replace("#!/bin/sh\n","#!/bin/sh\nAIC_INSTALL_LOCALE=invalid\n",1)
+            invalid_fix=fixture("invalid-locale",invalid_source)
+            rc,out=invoke(invalid_fix)
+            check("unsupported installer locale fails before any installation",rc!=0 and "Unsupported installer language" in out and not prefix.exists())
+            fresh_fix=fixture("fresh-approved",localized_source)
             home,work,manager,prefix,env=fresh_fix
             marker=work/"fresh-proof.txt";marker.write_text("ACTUAL NATIVE WRAPPER SENTINEL")
             rc,out=invoke(fresh_fix,"y")
             if rc!=0:print("FRESH WRAPPER FAILURE",rc,re.sub(r"[A-Za-z0-9_-]{12,}","[redacted]",out)[-2500:],flush=True)
             local=json.loads((prefix/"launch.json").read_text())
             saved=json.loads((prefix/"os-user-pair.json").read_text());device_id=saved["device_id"]
-            check("actual one-click fresh y confirmation, signed pairing/ready and current-account launcher",rc==0 and PROBE in out and len(codes)==3 and local["os_user_grant"]["consent_subject"]==f"uid:{uid}" and local["sha256"]==inner and cli.is_symlink() and cli.lstat().st_uid==uid and cli.readlink()==prefix/"agent" and online(device_id) and selected_read(device_id,str(marker)))
+            check("actual one-click fresh y confirmation, signed pairing/ready and current-account launcher",rc==0 and PROBE in out and len(codes)==3 and local["os_user_grant"]["consent_subject"]==f"uid:{uid}" and local["sha256"]==inner and cli.is_symlink() and cli.lstat().st_uid==uid and cli.readlink()==prefix/"agent" and "安装 AI Commander" in out and "已配对、后台运行" in out and (prefix/"installer-locale").read_bytes()==b"zh\n" and online(device_id) and selected_read(device_id,str(marker)))
             verified_pid();revoke(device_id);wait_offline(device_id)
             shutil.rmtree(prefix);cli.unlink();cli_dir.rmdir()
             check("fresh fixture exact installation/launcher cleaned",not prefix.exists() and not cli.exists())

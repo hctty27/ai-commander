@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     fs::{self, File},
-    io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -109,7 +109,34 @@ fn trusted_root_ancestors(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn installed_prefix() -> Result<(PathBuf, bool)> {
+fn saved_locale(prefix: &Path, uid: u32) -> Result<Option<&'static str>> {
+    let path = prefix.join("installer-locale");
+    let named = match fs::symlink_metadata(&path) {
+        Ok(value) => value,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    private_metadata(&path, uid, false, 0o600)?;
+    let mut file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path)?;
+    let held = file.metadata()?;
+    ensure!(held.dev()==named.dev() && held.ino()==named.ino() && held.is_file() && held.uid()==uid && held.nlink()==1 && held.permissions().mode() & 0o777==0o600 && held.len()==3,
+        "unsafe installed language preference");
+    let mut raw=[0u8;3];
+    file.read_exact(&mut raw)?;
+    let current=fs::symlink_metadata(&path)?;
+    ensure!(current.dev()==held.dev() && current.ino()==held.ino() && current.uid()==uid && current.nlink()==1 && current.permissions().mode() & 0o777==0o600 && current.len()==3,
+        "installed language preference changed");
+    match &raw {
+        b"zh\n" => Ok(Some("zh")),
+        b"en\n" => Ok(Some("en")),
+        _ => bail!("unsupported installed language preference"),
+    }
+}
+fn os_locale() -> &'static str {
+    let selected=["LC_ALL","LC_MESSAGES","LANG"].iter().find_map(|name|std::env::var(name).ok().filter(|s|!s.is_empty())).unwrap_or_default();
+    if selected.starts_with("zh")||selected.starts_with("ZH") {"zh"} else {"en"}
+}
+fn installed_prefix() -> Result<(PathBuf, bool, Option<&'static str>)> {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     ensure!(
         unsafe { libc::getuid() == uid && libc::getgid() == gid } && (uid == 0) == (gid == 0),
@@ -137,7 +164,8 @@ fn installed_prefix() -> Result<(PathBuf, bool)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    Ok((prefix, journal))
+    let locale=saved_locale(&prefix,uid)?;
+    Ok((prefix, journal, locale))
 }
 async fn fetch(client: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>> {
     let mut response = client.get(url).send().await.context("release download failed")?;
@@ -178,7 +206,8 @@ pub async fn run_installed_update(args: &[String]) -> Result<()> {
         "this installed image has no approved release version; use the official installation command",
     )?;
     let current_tag = tag(current)?;
-    let (prefix, journal) = installed_prefix()?;
+    let (prefix, journal, saved) = installed_prefix()?;
+    let locale=saved.unwrap_or_else(os_locale);
     // Require an actual controlling terminal. The verified installer uses
     // /dev/tty for the same explicit local upgrade/repair consent.
     let _terminal = File::options()
@@ -197,11 +226,12 @@ pub async fn run_installed_update(args: &[String]) -> Result<()> {
     match compare(&tag(&selected.version)?, &current_tag) {
         Ordering::Less => bail!("the selected Linux release is older than the installed release; no downgrade"),
         Ordering::Equal if !journal => {
-            println!("AI Commander {current} is already the latest selected Linux release; no changes made.");
+            if locale=="zh" {println!("AI Commander {current} 已是当前选定的 Linux 最新版，未做更改。");}
+            else {println!("AI Commander {current} is already the latest selected Linux release; no changes made.");}
             return Ok(());
         }
-        Ordering::Equal => eprintln!("An interrupted upgrade exists. The same verified installer will ask for local recovery consent."),
-        Ordering::Greater => eprintln!("AI Commander {current} → {}. The verified installer will ask for local upgrade consent.", selected.version),
+        Ordering::Equal => if locale=="zh" {eprintln!("有未完成的更新。同一已校验安装脚本将请求本机恢复确认。");} else {eprintln!("An interrupted upgrade exists. The same verified installer will ask for local recovery consent.");},
+        Ordering::Greater => if locale=="zh" {eprintln!("AI Commander {current} → {}，校验后的安装脚本将请求本机更新确认。",selected.version);} else {eprintln!("AI Commander {current} → {}. The verified installer will ask for local upgrade consent.", selected.version);},
     }
     let url = format!("{ORIGIN}/install/{}/linux.sh", selected.version);
     let script = fetch(&client, &url, MAX_INSTALLER).await?;
@@ -209,11 +239,12 @@ pub async fn run_installed_update(args: &[String]) -> Result<()> {
     // Re-check current path/identity before any shell receives the verified
     // script. Native installer upgrade remains the authoritative lock+CAS.
     ensure!(
-        installed_prefix()? == (prefix, journal),
+        installed_prefix()? == (prefix, journal, saved),
         "installation changed while selecting the release"
     );
     let mut child = Command::new("/bin/sh")
         .arg("-s")
+        .env("AIC_INSTALL_LOCALE",locale)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
