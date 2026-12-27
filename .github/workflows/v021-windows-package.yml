@@ -1,0 +1,126 @@
+name: AI Commander v0.2.1 Windows artifact candidate (no publication)
+on:
+  push:
+    branches: [test/v021-windows-package-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v021-windows-package
+  cancel-in-progress: false
+env:
+  SOURCE: e80b8d880de9a531598e7e0272b1f40383990464
+  SOURCE_TREE: c0c9890d797488c5043c2bfb3a8537b5fe2309d3
+  TAG: v0.2.1
+  AIC_RELEASE_VERSION: v0.2.1
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact final source and unused release gate
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_REPOSITORY -cne 'hctty27/ai-commander' -or $env:GITHUB_REF -cne 'refs/heads/test/v021-windows-package-once'){throw 'wrong repository or ref'}
+          if((git rev-parse HEAD^) -cne $env:SOURCE -or (git rev-parse 'HEAD~1^{tree}') -cne $env:SOURCE_TREE){throw 'wrong final source'}
+          if(((git diff --name-only HEAD^ HEAD | Sort-Object) -join ' ') -cne '.github/workflows/v021-windows-package.yml tests/package_v021_windows.py tests/windows_v021_upgrade_installer.ps1'){throw 'non-proof source changed'}
+          $refs=(gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$env:TAG" | ConvertFrom-Json)
+          if($LASTEXITCODE -or @($refs|Where-Object {$_.ref -ceq "refs/tags/$env:TAG"}).Count){throw 'tag exists or lookup failed'}
+          $tags=@(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if($LASTEXITCODE -or $tags -ccontains $env:TAG){throw 'release exists or lookup failed'}
+      - name: Build the actual two Windows executables once
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          if($LASTEXITCODE){throw 'toolchain'}
+          cargo +1.91.1 fmt --check
+          if($LASTEXITCODE){throw 'format'}
+          cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent --bin agent-tray
+          if($LASTEXITCODE){throw 'native release compile failed'}
+          python tests/package_v021_windows.py pack --bin-dir target/release --out deliver
+          if($LASTEXITCODE){throw 'pack failed'}
+          python tests/package_v021_windows.py verify --out deliver
+          if($LASTEXITCODE){throw 'verify failed'}
+          git diff --exit-code
+          if($LASTEXITCODE){throw 'source changed'}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v021-windows-package
+          path: deliver/ai-commander-v0.2.1-windows-x64-agent.zip
+          if-no-files-found: error
+          retention-days: 7
+  actual-native:
+    needs: build-windows
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: v021-windows-package
+          path: deliver
+      - name: Verify exact new and public old package bytes, actual ordinary-account proof
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          python tests/package_v021_windows.py verify --out deliver --extract exact-new
+          if($LASTEXITCODE){throw 'packaged candidate verification failed'}
+          New-Item -ItemType Directory old-public|Out-Null
+          curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --max-time 120 https://github.com/hctty27/ai-commander/releases/download/v0.2.0/ai-commander-v0.2.0-windows-x64-agent.zip -o old-public/ai-commander-v0.2.0-windows-x64-agent.zip
+          if($LASTEXITCODE){throw 'public old package download failed'}
+          python tests/package_v021_windows.py verify-old --out old-public --extract exact-old
+          if($LASTEXITCODE){throw 'old package verification failed'}
+          $newAgent=(Resolve-Path -LiteralPath exact-new/agent.exe).Path
+          $newTray=(Resolve-Path -LiteralPath exact-new/agent-tray.exe).Path
+          $oldAgent=(Resolve-Path -LiteralPath exact-old/agent.exe).Path
+          $newZip=(Resolve-Path -LiteralPath deliver/ai-commander-v0.2.1-windows-x64-agent.zip).Path
+          $oldZip=(Resolve-Path -LiteralPath old-public/ai-commander-v0.2.0-windows-x64-agent.zip).Path
+          $before=@(Get-FileHash -LiteralPath $newAgent,$newTray,$oldAgent,$newZip,$oldZip -Algorithm SHA256|ForEach-Object {$_.Hash})
+          # Exact fixture invocation inserted after integration; no fake GUI proof.
+          & tests/windows_v3_upgrade_standard_account.ps1 -Agent $newAgent -OldAgent $oldAgent
+          & tests/windows_gui_stop_standard_account.ps1 -Agent $newAgent
+          & tests/windows_v021_upgrade_installer.ps1 -Agent $newAgent -Tray $newTray -Package $newZip
+          $after=@(Get-FileHash -LiteralPath $newAgent,$newTray,$oldAgent,$newZip,$oldZip -Algorithm SHA256|ForEach-Object {$_.Hash})
+          if(($before -join ',') -cne ($after -join ',')){throw 'packaged proof bytes changed'}
+  independent-manifest:
+    needs: actual-native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v021-windows-package
+          path: deliver
+      - name: Independently validate archive/PE metadata and record manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/package_v021_windows.py manifest --out deliver
+          (cd deliver && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v021-verified-windows-artifact-candidate
+          path: deliver/*
+          if-no-files-found: error
+          retention-days: 7

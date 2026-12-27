@@ -1,7 +1,7 @@
-# Actual v0.2.0 public installed receipt -> v0.2.1 synthetic future package.
+# Actual v0.2.0 public installed receipt -> exact v0.2.1 verified candidate package.
 # Product startup task registration is real. Hosted synthetic account lacks
 # a WTS interactive sign-in, so exact rollback is the expected honest result.
-param([Parameter(Mandatory=$true)][string]$Agent,[Parameter(Mandatory=$true)][string]$Tray)
+param([Parameter(Mandatory=$true)][string]$Agent,[Parameter(Mandatory=$true)][string]$Tray,[Parameter(Mandatory=$true)][string]$Package)
 $ErrorActionPreference='Stop'
 if(!$env:GITHUB_ACTIONS -or !$env:RUNNER_TEMP){throw 'Disposable hosted Windows runner required'}
 $utf8=[Text.UTF8Encoding]::new($false)
@@ -36,15 +36,20 @@ try{
    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0],(Join-Path $base 'old-agent.exe'),$false)
  }finally{$archive.Dispose()}
  Assert ((Digest (Join-Path $base 'old-agent.exe')) -ceq '0660218a32f72a7db08bac8310797d0cf19bb41c3b734fa6ee3d993c6389d01d') 'exact released old agent digest'
+ # Actual independently verified artifact candidate. No synthetic re-archive.
+ $zip=Join-Path $base 'target.zip'
+ Copy-Item -LiteralPath (Resolve-Path -LiteralPath $Package).Path -Destination $zip
+ Assert ((Digest $zip) -ceq (Digest (Resolve-Path -LiteralPath $Package).Path)) 'actual exact new package copied without repackaging'
  $pkg=Join-Path $base 'package';New-Item -ItemType Directory -Path $pkg|Out-Null
- Copy-Item -LiteralPath (Resolve-Path $Agent).Path -Destination (Join-Path $pkg 'agent.exe')
- Copy-Item -LiteralPath (Resolve-Path $Tray).Path -Destination (Join-Path $pkg 'agent-tray.exe')
- foreach($leaf in @('windows-boot-task.ps1','windows-os-user-boot-task.ps1')){Copy-Item -LiteralPath (Resolve-Path ('scripts/'+$leaf)).Path -Destination (Join-Path $pkg $leaf)}
- foreach($leaf in @('windows-device-install.md','LICENSE','PREVIEW-NOTES.md')){[IO.File]::WriteAllText((Join-Path $pkg $leaf),'SYNTHETIC NOT RELEASE',$utf8)}
- $source=(git rev-parse HEAD).Trim()
- [IO.File]::WriteAllLines((Join-Path $pkg 'BUILD-INFO.txt'),@("source_commit=$source",'windows_unattended_reboot_verified=false'),$utf8)
- [IO.File]::WriteAllLines((Join-Path $pkg 'SHA256SUMS'),@(Get-ChildItem -LiteralPath $pkg -File|Sort-Object Name|ForEach-Object {(Digest $_.FullName)+' *'+$_.Name}),$utf8)
- $zip=Join-Path $base 'target.zip';[IO.Compression.ZipFile]::CreateFromDirectory($pkg,$zip)
+ $archive=[IO.Compression.ZipFile]::OpenRead($zip)
+ try{
+   $expected=@('agent.exe','agent-tray.exe','windows-boot-task.ps1','windows-os-user-boot-task.ps1','windows-device-install.md','LICENSE','PREVIEW-NOTES.md','BUILD-INFO.txt','SHA256SUMS')
+   Assert ($archive.Entries.Count -eq 9 -and @($archive.Entries|Where-Object {$_.FullName -cnotin $expected}).Count -eq 0 -and @($archive.Entries.FullName|Sort-Object -Unique).Count -eq 9) 'exact actual package members'
+   foreach($entry in $archive.Entries){[IO.Compression.ZipFileExtensions]::ExtractToFile($entry,(Join-Path $pkg $entry.FullName),$false)}
+ }finally{$archive.Dispose()}
+ $source=$env:SOURCE
+ Assert ($source -cmatch '^[0-9a-f]{40}$' -and @([IO.File]::ReadAllLines((Join-Path $pkg 'BUILD-INFO.txt'))|Where-Object {$_ -ceq "source_commit=$source"}).Count -eq 1) 'actual packaged source exact'
+ Assert ((Digest (Join-Path $pkg 'agent.exe')) -ceq (Digest $Agent) -and (Digest (Join-Path $pkg 'agent-tray.exe')) -ceq (Digest $Tray)) 'actual packaged binaries exact'
  $agentHash=Digest (Join-Path $pkg 'agent.exe');$trayHash=Digest (Join-Path $pkg 'agent-tray.exe')
  Assert ($agentHash -cne '0660218a32f72a7db08bac8310797d0cf19bb41c3b734fa6ee3d993c6389d01d') 'actual different future native artifact'
  $mockDir=Join-Path $base 'mock';New-Item -ItemType Directory -Path $mockDir|Out-Null
