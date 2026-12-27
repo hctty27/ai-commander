@@ -61,6 +61,15 @@ try {
     }
     Copy-Item -LiteralPath $agentPath -Destination (Join-Path $fixture 'bin\agent.exe')
     $python = (Get-Command python).Source
+    # Use exactly the already-working hosted Python chosen for the mock,
+    # not another guessed executable location or ambient standard-user PATH.
+    if($python -notmatch '^[A-Za-z]:\\hostedtoolcache\\windows\\Python\\[^\\]+\\x64\\python\.exe$' -or ((Get-Item -LiteralPath $python -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'expected actual protected hosted Python executable'}
+    $pythonPin=(Get-FileHash -LiteralPath $python -Algorithm SHA256).Hash.ToLowerInvariant()
+    $adapterSource=(Resolve-Path -LiteralPath 'tests/windows_oneclick_v2_https_fetch.py').Path
+    $adapterPath=Join-Path $fixture 'https-fetch.py'
+    Copy-Item -LiteralPath $adapterSource -Destination $adapterPath
+    $adapterPin=(Get-FileHash -LiteralPath $adapterSource -Algorithm SHA256).Hash.ToLowerInvariant()
+    if((Get-FileHash -LiteralPath $adapterPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $adapterPin){throw 'fixture adapter copy mismatch'}
     $mockScript = (Resolve-Path -LiteralPath 'tests/windows_oneclick_v2_mock_wire.py').Path
     $installerScript=(Resolve-Path -LiteralPath 'scripts/install-remote-windows-persistent-v2.ps1').Path
     $helperScript=(Resolve-Path -LiteralPath 'scripts/windows-boot-task.ps1').Path
@@ -87,6 +96,10 @@ $originUri=[Uri]$originBase
 if($originUri.Scheme -cne 'https' -or $originUri.Host -cne '127.0.0.1' -or $originUri.Port -le 0 -or $originUri.AbsolutePath -cne '/' -or $originUri.UserInfo -or $originUri.Query -or $originUri.Fragment){throw 'fixture must use exact loopback HTTPS origin'}
 $caPin='__CA_PIN__'
 $wrongCaPin='__WRONG_CA_PIN__'
+$python='__PYTHON__'
+$pythonPin='__PYTHON_PIN__'
+$adapterPin='__ADAPTER_PIN__'
+$adapterPath=Join-Path $base 'https-fetch.py'
 $expectedSid = '__SID__'
 $agent = Join-Path $base 'bin\agent.exe'
 $first = Join-Path $base 'first'
@@ -162,23 +175,41 @@ function Check-Private([string]$path,[int]$mask) {
 }
 
 # The exact test CA never enters any Windows certificate store. Use the
-# already installed Git for Windows curl/OpenSSL process with its explicit
-# CA file and ordinary built-in certificate and hostname verification.
+# exact hosted Python already used by this same test mock. A separate
+# standard-library HTTPS process uses its explicit CA file and ordinary
+# certificate and hostname verification.
 # No certificate-validation callback, insecure flag, redirect, proxy or
 # global trust/configuration is used. Scope the adapter to synthetic URLs.
 function Invoke-FixtureHttps([string]$Uri,[string]$OutFile,[string]$Certificate) {
     if($Uri -cnotin @("$originBase/tls-probe","$originBase/packages/first.zip","$originBase/packages/next.zip")){
         throw 'fixture HTTPS adapter refuses any other endpoint'
     }
-    $oldError=$ErrorActionPreference;$ErrorActionPreference='Continue'
+    # Python isolated mode ignores user/environment module paths and site
+    # customization. Use only the already pinned actual executable/script.
+    if((Digest $python) -cne $pythonPin -or (Digest $adapterPath) -cne $adapterPin){throw 'fixture Python or HTTPS adapter pin changed'}
+    $arguments=@('-I','-S',$adapterPath,$originBase,$Uri,$Certificate,$OutFile)
+    $quoted=@($arguments|ForEach-Object {if($_.Contains('"')){throw 'unexpected fixture argument quote'};'"'+$_+'"'})
+    $log=Join-Path $localHome ('https-fetch-'+[Guid]::NewGuid().ToString('N'))
+    $stdout=$log+'.out';$stderr=$log+'.err'
+    $process=$null;$code=$null;$output='';$failure=''
     try{
-        $output=& $curl --disable --silent --show-error --fail --noproxy '*' --proto '=https' --proto-redir '=https' --max-redirs 0 --connect-timeout 5 --max-time 30 --cacert $Certificate --output $OutFile --write-out '%{http_code}' $Uri 2>&1|Out-String
-        $code=$LASTEXITCODE
-    }finally{$ErrorActionPreference=$oldError}
-    $reported=$output.Trim() -replace '[A-Za-z0-9_-]{40,}','[redacted]'
-    if($reported.Length -gt 500){$reported=$reported.Substring(0,500)+'[truncated]'}
-    Add-Content -LiteralPath $report -Value ("FIXTURE HTTPS exit="+$code+' output='+$reported)
-    return @{Code=$code;Output=$output.Trim()}
+        $process=Start-Process -FilePath $python -ArgumentList $quoted -WorkingDirectory $localHome -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        $null=$process.Handle
+        if(-not $process.WaitForExit(35000)){
+            $process.Kill();[void]$process.WaitForExit(5000);throw 'bounded synthetic HTTPS process timeout'
+        }
+        $process.WaitForExit()
+        $code=$process.ExitCode
+        $output=[IO.File]::ReadAllText($stdout).Trim()
+        $failure=[IO.File]::ReadAllText($stderr).Trim()
+        $reported=($output+' '+$failure).Trim() -replace '[A-Za-z0-9_-]{40,}','[redacted]'
+        if($reported.Length -gt 500){$reported=$reported.Substring(0,500)+'[truncated]'}
+        Add-Content -LiteralPath $report -Value ("FIXTURE HTTPS exit="+$code+' output='+$reported)
+        return @{Code=$code;Output=$output;Error=$failure}
+    }finally{
+        if($process -and $process.HasExited){$process.Dispose()}
+        foreach($file in @($stdout,$stderr)){if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file -Force}}
+    }
 }
 function AssertFixtureCAAbsent {
     $checkStore=[Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
@@ -201,14 +232,13 @@ try {
     $der=[Convert]::FromBase64String(($pem -replace '-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s',''))
     $cert=[Security.Cryptography.X509Certificates.X509Certificate2]::new($der)
     AssertFixtureCAAbsent
-    $curl=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Git\mingw64\bin\curl.exe'
-    Check ([IO.File]::Exists($curl)) 'trusted hosted Git curl executable present'
-    $version=(& $curl --disable --version|Out-String)
-    Check ($LASTEXITCODE -eq 0 -and $version -match '(OpenSSL|LibreSSL)/') 'hosted Git curl has actual explicit-CA-capable OpenSSL TLS backend'
+    Check ([IO.File]::Exists($python) -and (Digest $python) -ceq $pythonPin -and (Digest $adapterPath) -ceq $adapterPin) 'actual ordinary account reads exact parent-hosted Python executable and pinned adapter'
+    $version=(& $python -I -S -c 'import sys,ssl; print(sys.version.split()[0],ssl.OPENSSL_VERSION)'|Out-String)
+    Check ($LASTEXITCODE -eq 0 -and $version -match 'OpenSSL') 'actual same hosted Python isolated standard-library TLS executable available'
     $probe=Join-Path $localHome 'tls-probe.json'
     Add-Content -LiteralPath $report -Value 'TLS STAGE wrong independent CA request, bounded 30 seconds; no HTTP expected'
     $r=Invoke-FixtureHttps "$originBase/tls-probe" $probe $wrongCertFile
-    Check ($r.Code -eq 60 -and (-not(Test-Path -LiteralPath $probe) -or (Get-Item -LiteralPath $probe).Length -eq 0)) 'wrong independent CA rejected by actual TLS verification before any HTTP'
+    Check ($r.Code -eq 60 -and $r.Error.Contains('CERTIFICATE_VERIFY_FAILED') -and (-not(Test-Path -LiteralPath $probe) -or (Get-Item -LiteralPath $probe).Length -eq 0)) 'wrong independent CA rejected by actual TLS verification before any HTTP'
     if(Test-Path -LiteralPath $probe){Remove-Item -LiteralPath $probe -Force}
     Add-Content -LiteralPath $report -Value 'TLS STAGE exact scoped CA request, bounded 30 seconds'
     $r=Invoke-FixtureHttps "$originBase/tls-probe" $probe $certFile
@@ -347,7 +377,7 @@ try {
 if ($failed) { exit 1 }
 exit 0
 '@
-    $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid).Replace('__CA_PIN__',$caPin).Replace('__WRONG_CA_PIN__',$wrongCaPin)
+    $body = $body.Replace('__FIXTURE__',$fixture).Replace('__ORIGIN__',$ready.origin).Replace('__SID__',$sid).Replace('__CA_PIN__',$caPin).Replace('__WRONG_CA_PIN__',$wrongCaPin).Replace('__PYTHON__',$python).Replace('__PYTHON_PIN__',$pythonPin).Replace('__ADAPTER_PIN__',$adapterPin)
     # CreateProcessWithLogonW has a small command-line bound. Use a short
     # -File invocation, not an oversized encoded command. No policy bypass.
     $scriptPath = Join-Path $fixture 'standard-test.ps1'
