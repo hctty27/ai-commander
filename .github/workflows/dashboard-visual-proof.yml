@@ -2,15 +2,18 @@ name: Dashboard visual and interaction regression
 on:
   push:
     branches: [main]
-    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_device_dialog.py', 'tests/dashboard_connector_copy.py', 'tests/dashboard_form_validation.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+    paths: ['cloud/web/**', 'cloud/assets/ai-commander.svg', 'cloud/tests/dashboard_session_theme.py', 'cloud/tests/dashboard_device_dialog.py', 'cloud/tests/dashboard_connector_copy.py', 'cloud/tests/dashboard_form_validation.py', 'cloud/tests/dashboard_pair_scope.py', 'cloud/tests/dashboard_apple_preview.py', 'cloud/tests/dashboard_i18n.py', 'cloud/tests/dashboard_mobile.py', 'cloud/tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
   pull_request:
-    paths: ['web/**', 'assets/ai-commander.svg', 'tests/dashboard_session_theme.py', 'tests/dashboard_device_dialog.py', 'tests/dashboard_connector_copy.py', 'tests/dashboard_form_validation.py', 'tests/dashboard_pair_scope.py', 'tests/dashboard_apple_preview.py', 'tests/dashboard_i18n.py', 'tests/dashboard_mobile.py', 'tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
+    paths: ['cloud/web/**', 'cloud/assets/ai-commander.svg', 'cloud/tests/dashboard_session_theme.py', 'cloud/tests/dashboard_device_dialog.py', 'cloud/tests/dashboard_connector_copy.py', 'cloud/tests/dashboard_form_validation.py', 'cloud/tests/dashboard_pair_scope.py', 'cloud/tests/dashboard_apple_preview.py', 'cloud/tests/dashboard_i18n.py', 'cloud/tests/dashboard_mobile.py', 'cloud/tests/requirements-sdk.txt', '.github/workflows/dashboard-visual-proof.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: dashboard-visual-proof-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    working-directory: cloud
 jobs:
   browser:
     strategy:
@@ -44,19 +47,19 @@ jobs:
         if: always()
         with:
           name: apple-dashboard-${{ matrix.engine }}-simulated-preview
-          path: apple-dashboard-preview/*.png
+          path: cloud/apple-dashboard-preview/*.png
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always() && matrix.engine == 'chromium'
         with:
           name: apple-dashboard-review-simulated
           path: |
-            apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
-            apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
-            apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
-            apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
-            apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
-            apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
           if-no-files-found: warn
       - name: Existing desktop locale and session/copy behavior
         if: matrix.engine == 'chromium'
@@ -69,7 +72,7 @@ jobs:
         with:
           name: apple-dashboard-${{ matrix.engine }}-regression-screenshots
           path: |
-            device-dialog-preview/*.png
-            dashboard-mobile-screenshots/*.png
-            aic-dashboard-*.png
+            cloud/device-dialog-preview/*.png
+            cloud/dashboard-mobile-screenshots/*.png
+            cloud/aic-dashboard-*.png
           if-no-files-found: warn
