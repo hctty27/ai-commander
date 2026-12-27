@@ -1,0 +1,32 @@
+name: Future Linux OS-user final lifecycle (mock only)
+on:
+  push:
+    branches: [test/linux-os-user-final-lifecycle-mock-once]
+permissions:
+  contents: read
+concurrency:
+  group: linux-os-user-final-lifecycle-mock
+  cancel-in-progress: true
+jobs:
+  mock-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact unapproved candidate and mock fixture
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD~1)" = f0e8c1eb9b86c2dd1246503ff3710b3153461e56
+          test "$(git rev-parse HEAD~1^{tree})" = bc98db0edbdeb158abb5f1d7895a8fce3a9b0a5e
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-os-user-final.candidate.sh)" = 7252a89437b0005c61a7bb7d8dd22f645d268130
+          test "$(git rev-parse HEAD:tests/online_install_linux_os_user_final_mock.py)" = cc283201dbb7df2f025a5a7c34512b82d6998bc1
+          sh -n scripts/install-remote-linux-os-user-final.candidate.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_os_user_final_mock.py").read_text())'
+      - name: Mock native runner and mocked service manager, ordinary user, no network
+        run: |
+          sudo unshare --net -- true
+          sudo unshare --net -- python3 -u tests/online_install_linux_os_user_final_mock.py
