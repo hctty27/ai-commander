@@ -455,7 +455,29 @@ impl WindowsInstallPrefix {
         verify: bool,
         held_launch: &InstallRecord,
     ) -> anyhow::Result<DormantPairLock> {
-        self.ensure_dormant_pair_state(verify)?;
+        self.lock_dormant_operation(verify, held_launch, false)
+    }
+
+    /// Uses the exact existing v3 runtime byte-range lock. An upgrade
+    /// alone may inspect an interrupted journal, never start the runtime.
+    pub fn lock_dormant_upgrade(
+        &self,
+        held_launch: &InstallRecord,
+    ) -> anyhow::Result<DormantPairLock> {
+        self.lock_dormant_operation(true, held_launch, true)
+    }
+
+    fn lock_dormant_operation(
+        &self,
+        verify: bool,
+        held_launch: &InstallRecord,
+        upgrade: bool,
+    ) -> anyhow::Result<DormantPairLock> {
+        if upgrade {
+            self.ensure_dormant_upgrade_state()?;
+        } else {
+            self.ensure_dormant_pair_state(verify)?;
+        }
         ensure!(
             held_launch.name == CONFIG,
             "dormant lock requires the held launch record"
@@ -495,7 +517,11 @@ impl WindowsInstallPrefix {
             launch,
             prefix_id: identity(self.parent())?,
         };
-        self.ensure_dormant_pair_state(verify)?;
+        if upgrade {
+            self.ensure_dormant_upgrade_state()?;
+        } else {
+            self.ensure_dormant_pair_state(verify)?;
+        }
         let named = self.launch_record()?;
         ensure!(
             named.id == guard.launch.id && named.bytes == guard.launch.bytes,
@@ -532,6 +558,48 @@ impl WindowsInstallPrefix {
             "fresh dormant pairing requires no existing pair record, state, or upgrade"
         );
         Ok(())
+    }
+
+
+    fn ensure_dormant_upgrade_state(&self) -> anyhow::Result<()> {
+        ensure!(
+            self._working_anchor.is_some() && self.root.is_none() && self.authorized.is_none(),
+            "OS-user upgrade requires a verified local working anchor"
+        );
+        ensure!(
+            self.absent(OS_USER_PAIR_LOCK).context("old dormant pairing lock cannot be verified absent")?,
+            "old dormant pairing lock exists; operation refused"
+        );
+        ensure!(self.absent(STATE)?, "OS-user upgrade refuses legacy state");
+        ensure!(!self.absent(OS_USER_PAIR)?, "OS-user upgrade requires an existing paired receipt");
+        Ok(())
+    }
+
+    /// A private existing pair record can be held during an upgrade journal.
+    /// Other lifecycle operations still refuse any journal.
+    pub fn dormant_upgrade_pair_record(&self) -> anyhow::Result<InstallRecord> {
+        self.ensure_dormant_upgrade_state()?;
+        self.record(OS_USER_PAIR, 8192, false)?
+            .context("missing private dormant pairing record")
+    }
+
+    /// Bind both exact held receipt bytes and native NTFS volume/file ID to
+    /// a recovery journal. No bearer bytes or file ID are printed.
+    pub fn dormant_upgrade_pair_fingerprint(&self, held: &InstallRecord) -> anyhow::Result<String> {
+        self.ensure_dormant_upgrade_state()?;
+        ensure!(held.name == OS_USER_PAIR, "upgrade requires the exact held pairing receipt");
+        private(&held.file, &self.sid, false, true)?;
+        ensure!(identity(&held.file)? == held.id, "held pairing receipt identity changed");
+        let named = self.dormant_upgrade_pair_record()?;
+        ensure!(
+            named.id == held.id && named.bytes == held.bytes,
+            "pairing receipt changed during OS-user upgrade"
+        );
+        let mut digest = Sha256::new();
+        digest.update(held.id.volume.to_le_bytes());
+        digest.update(held.id.identifier);
+        digest.update(&held.bytes);
+        Ok(format!("{:x}", digest.finalize()))
     }
 
     pub fn dormant_pair_record(&self) -> anyhow::Result<InstallRecord> {
