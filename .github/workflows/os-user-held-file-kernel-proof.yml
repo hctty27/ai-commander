@@ -1,0 +1,102 @@
+name: Dormant shared held OS-user file kernel proof
+on:
+  push:
+    branches: ['test/os-user-held-file-kernel-ff29c51']
+permissions:
+  contents: read
+concurrency:
+  group: os-user-held-file-kernel-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual-held-files:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - name: Verify exact detached held kernel and platform source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = e7ffcb67aae5c1fe80cbaea40a69913b796c4e32
+          test "$(git rev-parse HEAD~5)" = ff29c51a183719992292b8a80b9af05918f57fcb
+          test "$(git rev-parse 'HEAD~5^{tree}')" = fe37597bbef5f4259732faeea0676b61e9d1b539
+          expected="$(printf '%s\n' .github/workflows/os-user-held-file-kernel-proof.yml tests/windows_os_user_held_file_kernel.ps1)"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          expected="$(printf '%s\n' src/file_view.rs src/lib.rs src/os_user_file_kernel.rs src/os_user_path.rs src/os_user_path_unix.rs src/os_user_path_windows.rs src/os_user_windows_write.rs src/tools.rs)"
+          test "$(git diff --name-only HEAD~5 HEAD^)" = "$expected"
+          test "$(git rev-parse 'HEAD:src/os_user_path_unix.rs')" = 48648b295aa8b71e5a5dfd2465bc49a6a13fe8d6
+          test "$(git rev-parse 'HEAD:src/os_user_path_windows.rs')" = ad67b16a0981f57f73c244aa69ae47ccda9bddd2
+          test "$(git rev-parse 'HEAD:src/os_user_file_kernel.rs')" = b51c43bde6cb3d4b97468f9a82962624bc1bcfb5
+          test "$(git rev-parse 'HEAD:src/os_user_windows_write.rs')" = 493155dd5fc17989e625216e242fc0bc78106e35
+          test "$(git rev-parse 'HEAD:src/tools.rs')" = 51f8126baef2255e10cfde88587bcc8ee915e00b
+          git diff --exit-code HEAD~5 HEAD -- Cargo.toml Cargo.lock src/bin src/process.rs src/wire.rs src/relay.rs
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: os-user-held-file-kernel-${{ runner.os }}
+      - name: Format exact held kernel files only and fetch checked lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/held-file-kernel"
+          files=(src/file_view.rs src/lib.rs src/os_user_file_kernel.rs src/os_user_path.rs src/os_user_path_unix.rs src/os_user_path_windows.rs src/os_user_windows_write.rs src/tools.rs)
+          rustfmt +1.91.1 --edition 2024 --config skip_children=true "${files[@]}"
+          rustfmt +1.91.1 --edition 2024 --config skip_children=true --check "${files[@]}"
+          git diff --check
+          git diff --name-only | while read -r f; do
+            case "$f" in src/file_view.rs|src/lib.rs|src/os_user_file_kernel.rs|src/os_user_path.rs|src/os_user_path_unix.rs|src/os_user_path_windows.rs|src/os_user_windows_write.rs|src/tools.rs) ;; *) exit 1 ;; esac
+          done
+          for f in "${files[@]}"; do printf '%s ' "$f"; git hash-object "$f"; done
+          git diff -- "${files[@]}" > "$RUNNER_TEMP/held-file-kernel/rustfmt.patch"
+          echo HELD_FILE_RUSTFMT_PATCH_BEGIN
+          cat "$RUNNER_TEMP/held-file-kernel/rustfmt.patch"
+          echo HELD_FILE_RUSTFMT_PATCH_END
+          cargo +1.91.1 fetch --locked
+      - name: Compile actual library test binary with existing locked runtime dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --offline --no-default-features --features device-runtime --lib --no-run --message-format=json > "$RUNNER_TEMP/held-file-kernel/test-build.jsonl"
+          python - "$RUNNER_TEMP/held-file-kernel/test-build.jsonl" "$RUNNER_TEMP/held-file-kernel/exe.txt" <<'PY'
+          import json,sys,pathlib
+          rows=[json.loads(s) for s in pathlib.Path(sys.argv[1]).read_text().splitlines() if s.strip()]
+          exe=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="ai_commander" and r.get("profile",{}).get("test")]
+          assert len(exe)==1,exe
+          pathlib.Path(sys.argv[2]).write_text(exe[0])
+          print("Actual test executable:",exe[0])
+          PY
+          git diff --exit-code -- Cargo.lock
+      - name: Actual ordinary Linux token and held-capability operations
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$(cat "$RUNNER_TEMP/held-file-kernel/exe.txt")"
+          test "$(id -u)" -ne 0
+          sudo unshare --net -- bash -ceu '
+            exec runuser -u "$1" -- "$2" tools::os_user_file_kernel::tests::actual_os_user_held_file_kernel --exact --nocapture
+          ' _ "$(id -un)" "$exe" | tee "$RUNNER_TEMP/held-file-kernel/native-result.txt"
+          for marker in ACTUAL_HELD_DISJOINT_HOME_ALIAS_READ_OK ACTUAL_HELD_BATCH_GUARD_LIMITS_OK ACTUAL_HELD_DISJOINT_WRITE_APPEND_EDIT_UI_ALIAS_OK ACTUAL_HELD_MKDIR_MOVE_NO_CLOBBER_OK ACTUAL_HELD_RECURSIVE_FILTER_OS_DENIED_PROTECTED_OK; do grep -F "$marker" "$RUNNER_TEMP/held-file-kernel/native-result.txt"; done
+      - name: Actual standard Windows account and held-capability operations
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe=Get-Content -Raw "$env:RUNNER_TEMP/held-file-kernel/exe.txt"
+          & tests/windows_os_user_held_file_kernel.ps1 -Candidate $exe | Tee-Object -FilePath "$env:RUNNER_TEMP/held-file-kernel/native-result.txt"
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: held-file-kernel-${{ runner.os }}
+          path: ${{ runner.temp }}/held-file-kernel
