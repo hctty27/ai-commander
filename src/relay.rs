@@ -2261,6 +2261,16 @@ mod installer_routes_tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+        let session: Value = client
+            .get(format!("{origin}/admin/session"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(session["authenticated"], false);
+        assert!(session.get("csrf").is_none());
         assert_eq!(
             client
                 .get(format!("{origin}/install/unknown/linux.sh"))

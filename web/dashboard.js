@@ -28,7 +28,7 @@ const zh={
   "Installation command": "安装命令",
   "Copy command": "复制命令",
   "Copy the command from the field": "复制失败，请手动复制命令",
-  "Preview: read-only access to the dedicated aic-allowed directory. No background service is installed. Keep the terminal open until the device is paired.": "预览版：仅允许读取专用 aic-allowed 目录，不安装后台服务。配对完成前请保持终端打开。",
+  "Preview: read-only access to the dedicated aic-allowed directory. Keep the terminal running to stay connected. Closing it takes the device offline. Automatic startup is separate.": "预览版：仅可读取专用 aic-allowed 目录。保持终端运行才能在线，关闭终端即离线。开机自启需另外设置。",
   "2. Verify the device": "2. 验证设备",
   "Enter the code displayed on your computer and confirm the device.": "输入电脑上显示的验证码并确认设备。",
   "Verification code": "验证码",
