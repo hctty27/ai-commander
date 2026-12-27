@@ -1,0 +1,31 @@
+name: Actual Linux systemd boot registration proof
+on:
+  push:
+    branches: ['test/linux-real-systemd-once']
+permissions:
+  contents: read
+concurrency:
+  group: linux-real-systemd-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-systemd-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact known candidate and safe host prerequisites
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^)" = 3148ca80515876e90d7d02cf2f4e29dc6e61b003
+          test "$(git rev-parse HEAD^^)" = 6435e26a29213c1fbc53431d201e0fba06b1cb7a
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-current.sh)" = 0ab70004d5f0cf58770e3c79e55b8e07cc582ccf
+          test "$(git rev-parse HEAD:tests/online_install_linux_systemd.py)" = 7594fb633b4780fd2ec632ac33ff6588471722d7
+          sh -n scripts/install-remote-linux-current.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_systemd.py").read_text())'
+          test "$(cat /proc/1/comm)" = systemd || { echo 'Runner lacks real systemd PID1; no host changes were attempted.'; exit 1; }
+      - name: Actual published package, private relay, actual systemd enable/start/stop; no reboot
+        run: sudo python3 -u tests/online_install_linux_systemd.py
