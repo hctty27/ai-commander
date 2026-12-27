@@ -1885,6 +1885,373 @@ fn apply_report_updates(
     budget.emitted = new_raw;
 }
 
+// A deliberately small, fail-closed proof of actually painted ordinary Form
+// text. This is not a renderer. Reject all operators, dictionaries and
+// geometry outside the supported grammar rather than exposing clipped or
+// invisible text. Reuse the isolated worker's bounded stream decoder and
+// lopdf operator parser; canonical source comparison disallows ignored suffixes.
+#[derive(Clone, Copy)]
+struct FormTextPlacement {
+    dx: i64,
+    dy: i64,
+    clip: [i64; 4],
+}
+
+impl FormTextPlacement {
+    fn translated(self, x: i64, y: i64) -> Option<Self> {
+        let dx = self.dx.checked_add(x)?;
+        let dy = self.dy.checked_add(y)?;
+        if dx.abs() > 100_000 || dy.abs() > 100_000 {
+            return None;
+        }
+        Some(Self { dx, dy, ..self })
+    }
+
+    fn clipped(mut self, rect: [i64; 4]) -> Option<Self> {
+        let [a, b, c, d] = rect;
+        self.clip = [
+            self.clip[0].max(a + self.dx),
+            self.clip[1].max(b + self.dy),
+            self.clip[2].min(c + self.dx),
+            self.clip[3].min(d + self.dy),
+        ];
+        (self.clip[0] < self.clip[2] && self.clip[1] < self.clip[3]).then_some(self)
+    }
+}
+
+fn form_text_rect(object: &Object) -> Option<[i64; 4]> {
+    let values = object.as_array().ok()?;
+    if values.len() != 4 {
+        return None;
+    }
+    let mut rect = [0; 4];
+    for (out, value) in rect.iter_mut().zip(values) {
+        *out = form_text_number(value)?;
+    }
+    (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
+}
+
+fn form_text_number(value: &Object) -> Option<i64> {
+    let n = value.as_i64().ok()?;
+    (-100_000..=100_000).contains(&n).then_some(n)
+}
+
+fn form_text_translation(values: &[Object]) -> Option<(i64, i64)> {
+    if values.len() != 6
+        || !values[..4]
+            .iter()
+            .zip([1, 0, 0, 1])
+            .all(|(v, n)| v.as_i64().ok() == Some(n))
+    {
+        return None;
+    }
+    Some((form_text_number(&values[4])?, form_text_number(&values[5])?))
+}
+
+fn form_text_name(name: &Object) -> Option<&str> {
+    let name = std::str::from_utf8(name.as_name().ok()?).ok()?;
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then_some(name)
+}
+
+fn form_text_dictionary<'a>(
+    doc: &'a Document,
+    object: &'a Object,
+) -> Option<&'a lopdf::Dictionary> {
+    match object {
+        Object::Reference(id) => doc.objects.get(id)?.as_dict().ok(),
+        _ => object.as_dict().ok(),
+    }
+}
+
+struct FormTextProof<'a> {
+    doc: &'a Document,
+    bytes_left: &'a mut usize,
+    ops_left: &'a mut usize,
+    active: std::collections::HashSet<lopdf::ObjectId>,
+    lines: Vec<(i64, i64, String)>,
+}
+
+impl FormTextProof<'_> {
+    fn stream_bytes(&mut self, stream: &lopdf::Stream) -> Option<Vec<u8>> {
+        if usize::try_from(stream.dict.get(b"Length").ok()?.as_i64().ok()?).ok()?
+            != stream.content.len()
+        {
+            return None;
+        }
+        // Aggregate physical + inflated bytes are charged for every invocation,
+        // including repeated references. No speculative decode beyond 4 KiB.
+        *self.bytes_left = self.bytes_left.checked_sub(stream.content.len())?;
+        match stream.dict.get(b"Filter") {
+            Err(_) if stream.content.len() <= 4096 => Some(stream.content.clone()),
+            Ok(filter) if filter.as_name().ok()? == b"FlateDecode" => {
+                let available = *self.bytes_left;
+                let cap = available.min(4096);
+                *self.bytes_left = 0; // failed decode cannot repeatedly consume resources
+                let data = crate::pdf_images::bounded_blank_flate(&stream.content, cap).ok()?;
+                *self.bytes_left = available.checked_sub(data.len())?;
+                Some(data)
+            }
+            _ => None,
+        }
+    }
+
+    fn walk(
+        &mut self,
+        stream: &lopdf::Stream,
+        resources: &lopdf::Dictionary,
+        mut placement: FormTextPlacement,
+        depth: usize,
+    ) -> Option<()> {
+        use std::fmt::Write as _;
+        if depth > 8
+            || *self.bytes_left == 0
+            || *self.ops_left == 0
+            || !blank_keys(resources, &[b"Font", b"XObject"])
+        {
+            return None;
+        }
+        let bytes = self.stream_bytes(stream)?;
+        let raw = std::str::from_utf8(&bytes).ok()?;
+        let content = lopdf::content::Content::decode(&bytes).ok()?;
+        *self.ops_left = self.ops_left.saturating_sub(content.operations.len());
+        if *self.ops_left == 0 {
+            return None;
+        }
+        if content.operations.len() > 64 {
+            return None;
+        }
+        let mut canonical = String::new();
+        let mut saved = Vec::new();
+        let mut ops = content.operations.iter();
+        let mut marks = 0;
+        while let Some(op) = ops.next() {
+            match op.operator.as_str() {
+                "q" if op.operands.is_empty() && saved.len() < 8 => {
+                    saved.push(placement);
+                    writeln!(canonical, "q").ok()?;
+                }
+                "Q" if op.operands.is_empty() => {
+                    placement = saved.pop()?;
+                    writeln!(canonical, "Q").ok()?;
+                }
+                "cm" => {
+                    let (x, y) = form_text_translation(&op.operands)?;
+                    placement = placement.translated(x, y)?;
+                    writeln!(canonical, "1 0 0 1 {x} {y} cm").ok()?;
+                }
+                "Do" if op.operands.len() == 1 => {
+                    let name = form_text_name(&op.operands[0])?;
+                    writeln!(canonical, "/{name} Do").ok()?;
+                    let xobjects = form_text_dictionary(self.doc, resources.get(b"XObject").ok()?)?;
+                    let id = xobjects.get(name.as_bytes()).ok()?.as_reference().ok()?;
+                    if !self.active.insert(id) {
+                        return None;
+                    }
+                    let doc = self.doc;
+                    let nested = doc.objects.get(&id)?.as_stream().ok()?;
+                    if !blank_keys(
+                        &nested.dict,
+                        &[
+                            b"Length",
+                            b"Type",
+                            b"Subtype",
+                            b"BBox",
+                            b"Matrix",
+                            b"Resources",
+                            b"Filter",
+                            b"FormType",
+                        ],
+                    ) || nested.dict.get(b"Type").ok()?.as_name().ok()? != b"XObject"
+                        || nested.dict.get(b"Subtype").ok()?.as_name().ok()? != b"Form"
+                        || nested
+                            .dict
+                            .get(b"FormType")
+                            .ok()
+                            .is_some_and(|v| v.as_i64().ok() != Some(1))
+                    {
+                        return None;
+                    }
+                    let mut local = placement;
+                    if let Ok(matrix) = nested.dict.get(b"Matrix") {
+                        let (x, y) = form_text_translation(matrix.as_array().ok()?)?;
+                        local = local.translated(x, y)?;
+                    }
+                    local = local.clipped(form_text_rect(nested.dict.get(b"BBox").ok()?)?)?;
+                    // Form-local resources only, never search all objects or
+                    // accidentally resolve an identically named parent's font.
+                    let nested_resources =
+                        form_text_dictionary(doc, nested.dict.get(b"Resources").ok()?)?;
+                    self.walk(nested, nested_resources, local, depth + 1)?;
+                    self.active.remove(&id);
+                    marks += 1;
+                }
+                "BT" if depth > 0 && op.operands.is_empty() => {
+                    let tf = ops.next()?;
+                    let td = ops.next()?;
+                    let tj = ops.next()?;
+                    let et = ops.next()?;
+                    if tf.operator != "Tf"
+                        || tf.operands.len() != 2
+                        || td.operator != "Td"
+                        || td.operands.len() != 2
+                        || tj.operator != "Tj"
+                        || tj.operands.len() != 1
+                        || et.operator != "ET"
+                        || !et.operands.is_empty()
+                        || tf.operands[1].as_i64().ok()? != 12
+                        || self.lines.len() >= 2
+                    {
+                        return None;
+                    }
+                    let name = form_text_name(&tf.operands[0])?;
+                    let fonts = form_text_dictionary(self.doc, resources.get(b"Font").ok()?)?;
+                    report_font(self.doc, fonts.get(name.as_bytes()).ok()?, false)?;
+                    let x = form_text_number(&td.operands[0])?;
+                    let y = form_text_number(&td.operands[1])?;
+                    let text = std::str::from_utf8(tj.operands[0].as_str().ok()?).ok()?;
+                    if !(3..=48).contains(&text.len())
+                        || text.starts_with(' ')
+                        || text.ends_with(' ')
+                        || text.contains("  ")
+                        || !text.bytes().any(|b| b.is_ascii_lowercase())
+                        || !text
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b':' | b'.'))
+                    {
+                        return None;
+                    }
+                    // Conservative envelope for ordinary 12pt Helvetica
+                    // WinAnsi ASCII: at most 1.25 em per glyph advance,
+                    // plus a two-em margin around ascent, descent and bearings.
+                    let gx = x + placement.dx;
+                    let gy = y + placement.dy;
+                    let [left, bottom, right, top] = placement.clip;
+                    if gx - 24 < left
+                        || gx + text.len() as i64 * 15 + 24 > right
+                        || gy - 24 < bottom
+                        || gy + 24 > top
+                    {
+                        return None;
+                    }
+                    writeln!(canonical, "BT /{name} 12 Tf {x} {y} Td ({text}) Tj ET").ok()?;
+                    self.lines.push((gx, gy, text.to_owned()));
+                    marks += 1;
+                }
+                _ => return None,
+            }
+        }
+        // Full raw grammar must match every decoded operation, with only
+        // whitespace differences. Unknown suffixes/escapes/comments,
+        // transparency, rendering modes, graphics and clipping are excluded.
+        if !saved.is_empty()
+            || marks == 0
+            || !raw
+                .split_ascii_whitespace()
+                .eq(canonical.split_ascii_whitespace())
+        {
+            return None;
+        }
+        Some(())
+    }
+}
+
+fn proven_form_text_page(
+    doc: &Document,
+    id: lopdf::ObjectId,
+    bytes_left: &mut usize,
+    ops_left: &mut usize,
+) -> Option<String> {
+    if *bytes_left == 0 || *ops_left == 0 || doc.catalog().ok()?.get(b"OCProperties").is_ok() {
+        return None;
+    }
+    let page = doc.objects.get(&id)?.as_dict().ok()?;
+    if !blank_keys(
+        page,
+        &[
+            b"Type",
+            b"Parent",
+            b"MediaBox",
+            b"CropBox",
+            b"Rotate",
+            b"Resources",
+            b"Contents",
+        ],
+    ) || page.get(b"Type").ok()?.as_name().ok()? != b"Page"
+        || page.get(b"Rotate").ok()?.as_i64().ok()? != 0
+    {
+        return None;
+    }
+    let clip = form_text_rect(page.get(b"MediaBox").ok()?)?;
+    let placement = FormTextPlacement { dx: 0, dy: 0, clip }
+        .clipped(form_text_rect(page.get(b"CropBox").ok()?)?)?;
+    let resources = form_text_dictionary(doc, page.get(b"Resources").ok()?)?;
+    resources.get(b"XObject").ok()?;
+    let stream = doc
+        .objects
+        .get(&page.get(b"Contents").ok()?.as_reference().ok()?)?
+        .as_stream()
+        .ok()?;
+    if !blank_keys(&stream.dict, &[b"Length", b"Filter"]) {
+        return None;
+    }
+    let mut proof = FormTextProof {
+        doc,
+        bytes_left,
+        ops_left,
+        active: Default::default(),
+        lines: Vec::new(),
+    };
+    proof.walk(stream, resources, placement, 0)?;
+    match proof.lines.as_slice() {
+        [(_, _, line)] => Some(format!("{line} \n\n\n")),
+        [(x1, y1, first), (x2, y2, second)] if x1 == x2 && (14..=32).contains(&(y1 - y2)) => {
+            Some(format!("{first} {second} \n\n\n"))
+        }
+        _ => None,
+    }
+}
+
+fn apply_form_text_updates(
+    result: &mut Value,
+    budget: &mut PdfResponseBudget,
+    updates: &[(usize, u32, String)],
+) {
+    let growth = updates.iter().map(|(_, _, body)| body.len()).sum::<usize>();
+    let Some(new_size) = budget.emitted.checked_add(growth) else {
+        return;
+    };
+    if growth == 0
+        || new_size > 700_000
+        || !crate::pdf_worker::blank_response_has_room(result, growth + updates.len() * 3)
+    {
+        return;
+    }
+    let Some(items) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for (index, page, _) in updates {
+        if items
+            .get(*index)
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            != Some(format!("<!-- Page: {page} -->\n").as_str())
+        {
+            return;
+        }
+    }
+    for (index, _, body) in updates {
+        if let Value::String(text) = &mut items[*index]["text"] {
+            text.push_str(body);
+        }
+    }
+    budget.emitted = new_size;
+}
+
 pub(crate) fn pdf_read_local(
     bytes: &[u8],
     a: &Value,
@@ -1932,6 +2299,9 @@ pub(crate) fn pdf_read_local(
     let mut two_line_update = None;
     let mut multi_line_update = None;
     let mut report_updates = Vec::new();
+    let mut form_text_updates = Vec::new();
+    let mut form_bytes_left = LIMIT;
+    let mut form_ops_left = 20_000;
     let mut content = vec![json!({"type":"text","text":summary})];
     let mut extractor = crate::pdf_images::Extraction::new();
     for i in start..end {
@@ -1940,6 +2310,17 @@ pub(crate) fn pdf_read_local(
         let page = pages[i].as_reference()?;
         let (images, notes) = extractor.page(&doc, page);
         let body = t.trim_end_matches('\n');
+        if matches!(presentation, PdfReadPresentation::LegacyLocal)
+            && body.is_empty()
+            && images.is_empty()
+            && notes.is_empty()
+        {
+            if let Some(form_text) =
+                proven_form_text_page(&doc, page, &mut form_bytes_left, &mut form_ops_left)
+            {
+                form_text_updates.push((content.len(), p, form_text));
+            }
+        }
         // LF occupies exactly two JSON string bytes. Up to two literal
         // ASCII spaces (or empty) are nonshrinking in batch serialization;
         // longer whitespace is a separate gap requiring outer-cap proof.
@@ -2030,6 +2411,7 @@ pub(crate) fn pdf_read_local(
         apply_multi_line_update(&mut result, &mut budget, index, splits, p);
     }
     apply_report_updates(&mut result, &mut budget, &report_updates, end - start);
+    apply_form_text_updates(&mut result, &mut budget, &form_text_updates);
     Ok(result)
 }
 fn docx_read(bytes: &[u8], a: &Value) -> Result<Value> {
@@ -2496,6 +2878,82 @@ mod pdf_blank_tests {
             );
             assert_eq!(actual["content"][1], old["content"][1]);
         }
+    }
+
+    #[test]
+    fn deferred_form_text_updates_keep_exact_old_cap_results() {
+        let make = |pad: &str| json!({"content":[{"type":"text","text":"<!-- Page: 1 -->\n"},{"type":"text","text":pad}]});
+        let body = "Ordinary form text \n\n\n".to_owned();
+        let growth = body.len();
+        let updates = [(0, 1, body.clone())];
+        for old_size in [700_000 - growth - 1, 700_000 - growth, 700_001 - growth] {
+            let mut result = make("control");
+            let mut budget = PdfResponseBudget {
+                original: old_size,
+                emitted: old_size,
+            };
+            apply_form_text_updates(&mut result, &mut budget, &updates);
+            if old_size + growth <= 700_000 {
+                assert_eq!(
+                    result["content"][0]["text"],
+                    format!("<!-- Page: 1 -->\n{body}")
+                );
+                assert_eq!(budget.emitted, old_size + growth);
+            } else {
+                assert_eq!(result, make("control"));
+                assert_eq!(budget.emitted, old_size);
+            }
+            assert_eq!(budget.original, old_size);
+        }
+        let empty = make("");
+        let envelope = serde_json::to_vec(&json!({"status":"Ok","result":empty}))
+            .unwrap()
+            .len();
+        let max = 2 * 1024 * 1024usize;
+        let encoded_growth = growth + 3;
+        for target in [
+            max - encoded_growth - 1,
+            max - encoded_growth,
+            max - encoded_growth + 1,
+            max,
+            max + 1,
+        ] {
+            let n = target - envelope;
+            let pad = "\u{0000}".repeat(n / 6) + &"x".repeat(n % 6);
+            let old = make(&pad);
+            let mut result = old.clone();
+            let old_size = pad.len() + 100;
+            let mut budget = PdfResponseBudget {
+                original: old_size,
+                emitted: old_size,
+            };
+            apply_form_text_updates(&mut result, &mut budget, &updates);
+            if target + encoded_growth <= max {
+                assert_eq!(
+                    result["content"][0]["text"],
+                    format!("<!-- Page: 1 -->\n{body}")
+                );
+                assert_eq!(
+                    serde_json::to_vec(&json!({"status":"Ok","result":&result}))
+                        .unwrap()
+                        .len(),
+                    target + encoded_growth
+                );
+            } else {
+                assert_eq!(result, old);
+            }
+            assert_eq!(result["content"][1], old["content"][1]);
+        }
+        // Atomic across all candidate pages, and only empty page bodies.
+        let mut old = make("not a generated page marker");
+        let unchanged = old.clone();
+        let mut budget = PdfResponseBudget {
+            original: 100,
+            emitted: 100,
+        };
+        apply_form_text_updates(&mut old, &mut budget, &[(0, 1, body.clone()), (1, 2, body)]);
+        assert_eq!(old, unchanged);
+        assert_eq!(budget.emitted, 100);
     }
 
     #[test]
