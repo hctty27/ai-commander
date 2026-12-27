@@ -1,0 +1,41 @@
+name: Windows native tray compile and status proof
+on:
+  push:
+    branches: ['experiment/windows-tray-compile-*']
+permissions:
+  contents: read
+jobs:
+  actual-compile:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --bin agent-tray
+      - name: Exact tray native status markers (actual Windows)
+        run: cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent-tray gui::tests::native_status_markers_are_exact -- --exact
+      - name: Produce formatted tray source without modifying product checkout
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Copy-Item src/bin/agent_tray.rs tray-formatted.rs
+          & rustup run 1.91.1 rustfmt --edition 2024 --config skip_children=true tray-formatted.rs
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tray-formatted-source
+          path: tray-formatted.rs
