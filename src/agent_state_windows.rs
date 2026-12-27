@@ -1231,3 +1231,215 @@ pub use installation::{
 #[path = "agent_state_windows_text.rs"]
 mod text;
 pub(crate) use text::WindowsTextOrigin;
+
+#[cfg(test)]
+mod case_rename_primitive_proof {
+    use super::*;
+    use cap_std::{ambient_authority, fs::Dir};
+
+    // Native primitive proof only, not a runtime API. The standard-user
+    // PowerShell harness seeds and independently snapshots exact NTFS files.
+    #[test]
+    #[ignore = "requires disposable standard-account Windows CI fixture"]
+    fn native_case_rename_no_replace_primitive() {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_some());
+        let root = PathBuf::from(
+            std::env::var_os("AIC_CASE_RENAME_PROOF_ROOT").expect("synthetic CI root"),
+        );
+        assert_eq!(
+            current_user_sid().unwrap(),
+            std::env::var("AIC_CASE_RENAME_PROOF_SID").unwrap()
+        );
+        let cap = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+        let (drive, names) = local_path(&root).unwrap();
+        let chain = walk(drive, &names).unwrap();
+        let mut id = FileIdInfo::default();
+        win(unsafe {
+            GetFileInformationByHandleEx(
+                cap.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                (&mut id as *mut FileIdInfo).cast(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        })
+        .unwrap();
+        assert_eq!(identity(chain.last()).unwrap(), id);
+
+        let pin_parent = |name: &str| {
+            let h = relative_raw(
+                chain.last(),
+                OsStr::new(name),
+                GENERIC_READ | FILE_TRAVERSE,
+                SHARE_READ | SHARE_WRITE,
+                true,
+                None,
+            )
+            .unwrap();
+            plain_directory(&h).unwrap();
+            assert_eq!(identity(&h).unwrap().volume, id.volume);
+            h
+        };
+        let leaf = |parent: &OwnedHandle, name: &str, access: u32, share: u32| {
+            relative_raw(parent, OsStr::new(name), access, share, false, None).unwrap()
+        };
+        let names = |sub: &str| {
+            let mut found: Vec<_> = std::fs::read_dir(root.join(sub))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            found.sort();
+            found
+        };
+        let facts = |h: &OwnedHandle| {
+            let m = info(h).unwrap();
+            (
+                m.attributes,
+                m.links,
+                m.size_high,
+                m.size_low,
+                m.write.high,
+                m.write.low,
+                m.creation.high,
+                m.creation.low,
+            )
+        };
+        let parent = pin_parent("case");
+        assert_eq!(names("case"), [OsString::from("Readme.txt")]);
+        let source = leaf(&parent, "Readme.txt", GENERIC_READ | DELETE_ACCESS, SHARE_READ);
+        let before = identity(&source).unwrap();
+        let before_facts = facts(&source);
+        assert_eq!(before.volume, id.volume);
+        assert_eq!(before_facts.1, 1);
+        {
+            // Verify alternate case lookup names this same single actual entry,
+            // while the source remains pinned against writes and deletion.
+            let alias = leaf(
+                &parent,
+                "README.txt",
+                READ_CONTROL,
+                SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+            );
+            assert_eq!(identity(&alias).unwrap(), before);
+        }
+        assert!(std::fs::rename(
+            root.join("case").join("Readme.txt"),
+            root.join("case").join("raced.txt")
+        )
+        .is_err());
+        assert!(std::fs::rename(root.join("case"), root.join("raced-parent")).is_err());
+        assert_eq!(names("case"), [OsString::from("Readme.txt")]);
+
+        // The decisive experiment: no replace, no force, no temporary name.
+        // If the kernel refuses or reports success without changing spelling,
+        // this is a blocker, not a reason to weaken the primitive.
+        rename_relative(&source, "README.txt", false).expect("native no-replace case rename");
+        assert_eq!(identity(&source).unwrap(), before);
+        assert_eq!(facts(&source), before_facts);
+        assert_eq!(names("case"), [OsString::from("README.txt")]);
+        drop(source);
+        let named = leaf(
+            &parent,
+            "README.txt",
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        );
+        assert_eq!(identity(&named).unwrap(), before);
+        assert_eq!(facts(&named), before_facts);
+        println!("PASS native same-parent no-replace rename changed actual case and retained identity");
+
+        // A target with a distinct identity cannot be overwritten by this
+        // primitive, even when it appeared after source was pinned.
+        let occupied = pin_parent("occupied");
+        let original = leaf(
+            &occupied,
+            "source.txt",
+            GENERIC_READ | DELETE_ACCESS,
+            SHARE_READ,
+        );
+        let target = leaf(
+            &occupied,
+            "target.txt",
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        );
+        let source_id = identity(&original).unwrap();
+        let target_id = identity(&target).unwrap();
+        assert_ne!(source_id, target_id);
+        drop(target);
+        assert!(rename_relative(&original, "target.txt", false).is_err());
+        assert_eq!(identity(&original).unwrap(), source_id);
+        let still = leaf(
+            &occupied,
+            "target.txt",
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        );
+        assert_eq!(identity(&still).unwrap(), target_id);
+        assert_eq!(
+            names("occupied"),
+            [OsString::from("source.txt"), OsString::from("target.txt")]
+        );
+        println!("PASS native no-replace primitive retains both distinct occupied entries");
+
+        // Same identity is not evidence of a case alias. Never call rename
+        // for these separate links; the product gate must refuse both.
+        let hard = pin_parent("hard");
+        let first = leaf(
+            &hard,
+            "source.txt",
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        );
+        let alias = leaf(
+            &hard,
+            "alias.txt",
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        );
+        assert_eq!(identity(&first).unwrap(), identity(&alias).unwrap());
+        assert_eq!(facts(&first).1, 2);
+        assert_eq!(
+            names("hard"),
+            [OsString::from("alias.txt"), OsString::from("source.txt")]
+        );
+        println!("PASS hard-link identity alone does not prove a single case-insensitive entry");
+
+        // Real race: candidate absent when source pinned, concurrently
+        // created distinct destination before no-replace call.
+        let race = pin_parent("no-write");
+        let pinned = leaf(
+            &race,
+            "Readme.txt",
+            GENERIC_READ | DELETE_ACCESS,
+            SHARE_READ,
+        );
+        let pinned_id = identity(&pinned).unwrap();
+        assert_eq!(names("no-write"), [OsString::from("Readme.txt")]);
+        std::fs::write(root.join("no-write").join("competitor.txt"), b"raced").unwrap();
+        let competitor = leaf(
+            &race,
+            "competitor.txt",
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        );
+        let competitor_id = identity(&competitor).unwrap();
+        assert_ne!(pinned_id, competitor_id);
+        drop(competitor);
+        assert!(rename_relative(&pinned, "competitor.txt", false).is_err());
+        assert_eq!(identity(&pinned).unwrap(), pinned_id);
+        let current = leaf(
+            &race,
+            "competitor.txt",
+            GENERIC_READ,
+            SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+        );
+        assert_eq!(identity(&current).unwrap(), competitor_id);
+        assert_eq!(
+            names("no-write"),
+            [OsString::from("Readme.txt"), OsString::from("competitor.txt")]
+        );
+        drop(current);
+        std::fs::remove_file(root.join("no-write").join("competitor.txt")).unwrap();
+        println!("PASS native no-replace primitive refuses a raced distinct destination");
+    }
+}
