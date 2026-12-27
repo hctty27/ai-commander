@@ -1104,16 +1104,30 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         wait_status(native_offline,'second native one-shot runtime is offline')
         probe_output=native_call(native_bin,['remote','--probe-os-user-ready','--prefix',str(native_prefix)],True,
                                  b'Verified native OS-user readiness probe completed and stopped.')
-        wait_status(native_offline,'actual readiness probe closes its published runtime connection')
+        # Start persistent native runtime immediately after successful probe,
+        # without owner-offline polling, credentials, or guessed delay.
         check('native readiness probe returns only after actual handshake, control pong and owned stop',
               native_token.encode() not in probe_output and native_local_unchanged()
               and native_marker()==(0,'os_user_native_v1'))
-        def resume_runtime(suffix):
+        def resume_runtime(suffix, contend=False):
             log=pathlib.Path(td)/('native-resume-'+suffix+'.log')
-            with log.open('wb') as output:
-                p=subprocess.Popen([str(native_bin),'remote','--resume-os-user','--prefix',str(native_prefix)],
-                                   env=native_env,stdout=output,stderr=subprocess.STDOUT)
-            procs.append(p)
+            def spawn():
+                with log.open('wb') as output:
+                    p=subprocess.Popen([str(native_bin),'remote','--resume-os-user','--prefix',str(native_prefix)],
+                                       env=native_env,stdout=output,stderr=subprocess.STDOUT)
+                procs.append(p)
+                return p
+            if contend:
+                # Real authenticated slot reservation, never a fake Ready or
+                # ConfirmActive. The competing local runtime may only wait.
+                with RawFullWs(native_token,runtime_header) as occupied:
+                    runtime_ready(occupied,runtime_hello(native_id,native_grant))
+                    p=spawn()
+                    wait_status(lambda:log.exists() and b'Native runtime reconnecting after ' in log.read_bytes(),
+                                'initial actual runtime conflict waits without evicting authenticated slot')
+                    check('raw reserved slot remains pending while native waits',not native_online() and p.poll() is None)
+            else:
+                p=spawn()
             def ready_count():
                 raw=log.read_bytes()
                 assert len(raw)<=8192 and native_token.encode() not in raw,'unsafe native lifecycle transcript'
@@ -1155,7 +1169,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         time.sleep(.35)
         check('intentional owner disconnect never schedules a retry',
               resume_ready_count()==2 and b'runtime stopped by owner' in resume_log.read_bytes())
-        resume_proc,resume_log,resume_ready_count=resume_runtime('revoke')
+        resume_proc,resume_log,resume_ready_count=resume_runtime('revoke',contend=True)
         st,_,_=req(issuer+'/device/revoke',obj={'device_id':native_id},headers=full_headers)
         check('signed owner can revoke actual persistent active runtime',st==200)
         assert resume_proc.wait(timeout=15)==0,'revoked persistent runtime did not stop cleanly'

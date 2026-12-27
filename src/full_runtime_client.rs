@@ -639,6 +639,13 @@ fn next_backoff(current: Duration) -> Duration {
     (current * 2).min(Duration::from_secs(30))
 }
 
+fn bounded_conflict_wait(delay: Duration, since: Option<Instant>, now: Instant) -> Result<Duration> {
+    let Some(since) = since else { return Ok(delay); };
+    let limit = since + Duration::from_secs(30);
+    ensure!(now < limit, "previous runtime connection did not release within bound");
+    Ok(delay.min(limit.saturating_duration_since(now)))
+}
+
 pub async fn run(
     base: Url,
     local: ValidatedOsUserLaunch,
@@ -648,7 +655,6 @@ pub async fn run(
 ) -> Result<()> {
     let mut signals = LocalStop::new()?;
     let mut delay = Duration::from_secs(1);
-    let mut ever_ready = false;
     let mut conflicts_since: Option<Instant> = None;
     loop {
         let mut reached_ready = false;
@@ -656,7 +662,6 @@ pub async fn run(
             &base, &local, paired, &mut local_recheck, &mut signals, mode, &mut reached_ready
         ).await;
         if reached_ready {
-            ever_ready = true;
             delay = Duration::from_secs(1);
             conflicts_since = None;
         }
@@ -682,18 +687,17 @@ pub async fn run(
                     }
                     RuntimeExit::Closed if mode == RuntimeMode::Once && reached_ready => return Ok(()),
                     _ if mode != RuntimeMode::Resume => return Err(error),
-                    RuntimeExit::Conflict if !ever_ready => return Err(error),
                     _ => {}
                 }
-                let wait = if exit == RuntimeExit::Conflict {
-                    let since = *conflicts_since.get_or_insert_with(Instant::now);
-                    let limit = since + Duration::from_secs(30);
-                    ensure!(Instant::now() < limit, "previous runtime connection did not release within bound");
-                    delay.min(limit.saturating_duration_since(Instant::now()))
-                } else {
-                    conflicts_since = None;
-                    delay
-                };
+                // A startup can follow a real native readiness probe whose
+                // relay-side close is still finalizing. Waiting never evicts
+                // another session. Once a conflict was observed, keep the
+                // same absolute bound until a real ReadyAck, even if an
+                // intervening transport failure occurs.
+                if exit == RuntimeExit::Conflict && conflicts_since.is_none() {
+                    conflicts_since = Some(Instant::now());
+                }
+                let wait = bounded_conflict_wait(delay, conflicts_since, Instant::now())?;
                 println!("Native runtime reconnecting after {}s (no job resubmission).",wait.as_secs());
                 tokio::select! {
                     biased;
@@ -720,14 +724,14 @@ mod lifecycle_tests {
     fn runtime_classifies_only_typed_transient_errors() {
         for code in [401,403,400,404,302] {
             let response=Response::builder().status(code).body(None).unwrap();
-            assert_eq!(interruption(transport_error(Error::Http(response))),None);
+            assert_eq!(interruption(transport_error(Error::Http(Box::new(response)))),None);
         }
         for code in [429,502,503,504] {
             let response=Response::builder().status(code).body(None).unwrap();
-            assert_eq!(interruption(transport_error(Error::Http(response))),Some(RuntimeExit::Retry));
+            assert_eq!(interruption(transport_error(Error::Http(Box::new(response)))),Some(RuntimeExit::Retry));
         }
         let duplicate=Response::builder().status(409).body(None).unwrap();
-        assert_eq!(interruption(transport_error(Error::Http(duplicate))),Some(RuntimeExit::Conflict));
+        assert_eq!(interruption(transport_error(Error::Http(Box::new(duplicate)))),Some(RuntimeExit::Conflict));
         assert_eq!(interruption(transport_error(Error::Io(IoError::from(ErrorKind::TimedOut)))),Some(RuntimeExit::Retry));
         assert_eq!(interruption(transport_error(Error::Io(IoError::from(ErrorKind::PermissionDenied)))),None);
         assert_eq!(interruption(transport_error(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))),Some(RuntimeExit::Closed));
@@ -748,5 +752,8 @@ mod lifecycle_tests {
             d=next_backoff(d);
         }
         assert_eq!(observed,[1,2,4,8,16,30,30,30,30]);
+        let start=Instant::now();
+        assert_eq!(bounded_conflict_wait(Duration::from_secs(30),Some(start),start+Duration::from_secs(29)).unwrap(),Duration::from_secs(1));
+        assert!(bounded_conflict_wait(Duration::from_secs(1),Some(start),start+Duration::from_secs(30)).is_err());
     }
 }
