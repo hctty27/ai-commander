@@ -46,11 +46,10 @@ impl OsUserKernel {
             !local.protected_paths().is_empty(),
             "OS-account private control paths missing"
         );
-        let context = Arc::new(OsUserPathContext::new(
-            local.cwd(),
-            local.home(),
-            local.protected_paths(),
-        )?);
+        let context = Arc::new(
+            OsUserPathContext::new(local.cwd(), local.home(), local.protected_paths())
+                .context("initialize actual held OS-user filesystem context")?,
+        );
         let cwd = context.resolve(local.cwd(), OsUserPathIntent::Target)?;
         context.revalidate(&cwd)?;
         ensure!(

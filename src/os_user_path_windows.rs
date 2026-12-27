@@ -487,7 +487,13 @@ fn snapshot_tree(
             && ids.len() < MAX_PROTECTED_IDS,
         "protected identity snapshot exceeds bound"
     );
-    let pin = Pin::open(path, false)?;
+    let pin = Pin::open(path, false).with_context(|| {
+        if path.file_name().is_some_and(|name| name == std::ffi::OsStr::new(".os-user-pair.lock")) {
+            "protected local operation-lock identity could not be opened"
+        } else {
+            "protected control-tree identity entry could not be opened"
+        }
+    })?;
     ensure!(
         pin.attributes & REPARSE == 0,
         "unexpected reparse object in protected control tree"
