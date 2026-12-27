@@ -1,0 +1,56 @@
+name: Actual prior public Windows installer one-confirmation upgrade proof
+on:
+  push:
+    branches: ['experiment/windows-v030-installer-1']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  actual-graceful-stop:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse 'HEAD~1^{tree}') -ne '9ab70f8dc4a310a43d500fb4eaf2603872368e58') {throw 'wrong exact source tree'}
+          $tokens=$null;$errors=$null
+          $null=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath 'tests/windows_v030_locale_upgrade_installer.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) {foreach($e in $errors){Write-Output ('PARSE '+$e.Extent.StartLineNumber+': '+$e.ErrorId+' '+$e.Message)};throw 'PowerShell fixture invalid'}
+      - name: Exact static locale wrapper and single local consent contract
+        shell: powershell
+        run: |
+          & tests/windows_v030_installer_contract.ps1
+          if(-not $?){throw 'actual setup confirmation/locale contract failed'}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Build exact candidate device-runtime binaries
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --bin agent-tray
+          if($LASTEXITCODE -ne 0){throw 'candidate native build failed'}
+      - name: Actual immutable published v0.2.3 to new candidate installer upgrade
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe
+          if(-not $?){throw 'actual ordinary installer upgrade failed'}
