@@ -170,6 +170,67 @@ pub struct PairPendingError {
     pub error: String,
 }
 
+// Dormant WSS negotiation is separate from the legacy ready/Job protocol.
+pub const FULL_GRANT_HANDSHAKE_HEADER: &str = "x-aic-handshake";
+pub const FULL_GRANT_HANDSHAKE_VERSION: &str = "full_grant_handshake_v1";
+pub const FULL_GRANT_MAX_FRAME: usize = 8192;
+pub const FULL_GRANT_TIMEOUT_SECS: u64 = 5;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FullGrantStatus {
+    #[serde(rename = "pending_activation")]
+    PendingActivation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum FullGrantFrame {
+    #[serde(rename = "full_grant_hello_v1")]
+    Hello {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+    },
+    #[serde(rename = "full_grant_challenge_v1")]
+    Challenge {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+        server_nonce: String,
+    },
+    #[serde(rename = "full_grant_confirm_v1")]
+    Confirm {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+        server_nonce: String,
+    },
+    #[serde(rename = "full_grant_verified_v1")]
+    Verified {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+        server_nonce: String,
+        status: FullGrantStatus,
+    },
+}
+
+impl FullGrantFrame {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Hello { device_id, client_nonce, .. } =>
+                !device_id.is_nil() && canonical_device_secret(client_nonce),
+            Self::Challenge { device_id, client_nonce, server_nonce, .. }
+            | Self::Confirm { device_id, client_nonce, server_nonce, .. }
+            | Self::Verified { device_id, client_nonce, server_nonce, .. } =>
+                !device_id.is_nil()
+                    && canonical_device_secret(client_nonce)
+                    && canonical_device_secret(server_nonce)
+                    && client_nonce != server_nonce,
+        }
+    }
+}
+
 // Device self-revocation is separate from owner administration and MCP.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
