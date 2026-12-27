@@ -54,8 +54,11 @@ function Mark([int]$stage,[int]$state){return ("AIC_TRAY_STATUS_V1"+[char]10+("s
 function WritePrivate([string]$target,[string]$text){
  if(Test-Path -LiteralPath $target){throw 'Synthetic status test must create a new file'}
  [IO.File]::WriteAllText($target,$text,$utf8)
+ $owner=[IO.File]::GetAccessControl($target,[Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value
+ if($owner -cne $sid){throw 'Fresh synthetic status owner mismatch'}
  $acl=[Security.AccessControl.FileSecurity]::new()
- $acl.SetSecurityDescriptorSddlForm("O:$($sid)D:P(A;;FRFWSD;;;$sid)")
+ # Only access DACL; never ask ordinary account to modify owner/audit.
+ $acl.SetSecurityDescriptorSddlForm("D:P(A;;FRFWSD;;;$sid)",[Security.AccessControl.AccessControlSections]::Access)
  [IO.File]::SetAccessControl($target,$acl)
 }
 function RemoveExact([string]$target){if(Test-Path -LiteralPath $target){[IO.File]::Delete($target)}}
@@ -89,7 +92,7 @@ public static class AicStatusRaceFixture {
     if(file.IsInvalid)throw new Win32Exception(Marshal.GetLastWin32Error());
     ready.Set();Thread.Sleep(milliseconds);
    }
-   if(replacement!=null){
+   if(!String.IsNullOrEmpty(replacement)){
     for(int i=0;i<50;i++){
      if(MoveFileExW(replacement,target,1|8))return;
      int error=Marshal.GetLastWin32Error();
