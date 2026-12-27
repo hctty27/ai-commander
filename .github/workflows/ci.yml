@@ -61,27 +61,11 @@ jobs:
           # mutates binaries until all groups have exited. Keep the smoke/PDF
           # Unicode fixture together, and keep each document comparison's
           # generated inputs in the same group as its consuming test.
-          (
-            set -e
-            mkdir -p "$RUNNER_TEMP/aic-pdf"
-            AIC_TEST_CJK=1 AIC_PDF_MARKDOWN_OUTPUT="$RUNNER_TEMP/aic-pdf" python3 tests/smoke.py
-            python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/aic-pdf"
-            python3 tests/oauth_resource.py
-            python3 tests/oauth_issuer.py
-            AIC_RUN_SDK_OAUTH=1 python3 tests/oidc_login.py
-            python3 tests/oauth_registration.py
-            python3 tests/cimd.py
-            python3 tests/tls_transport.py
-            python3 tests/reconnect.py
-            python3 tests/terminal_permission_parity.py
-            python3 tests/terminal_prompt_parity.py
-            python3 tests/terminal_graceful_cleanup.py
-            python3 tests/terminal_start_timing.py
-            python3 tests/terminal_optional_timeout.py
-            python3 tests/terminal_pagination_null_parity.py
-            python3 tests/identity_help.py
-          ) 2>&1 | sed -u 's/^/[auth-terminal] /' &
-          auth_pid=$!
+          # The file/document shard includes immediate-response assertions
+          # for near-limit text and bounded PDF/document work. Run it alone
+          # before starting other fixtures to avoid CPU/I/O contention turning
+          # an immediate response into a deferred response. Keep all other
+          # isolated groups parallel and retain each failure for the final gate.
           (
             set -e
             python3 tests/cross_volume_move_parity.py candidate
@@ -129,6 +113,34 @@ jobs:
             python3 tests/docx_kb_rounding_native.py
           ) 2>&1 | sed -u 's/^/[file-document] /' &
           file_pid=$!
+          result=0
+          if wait "$file_pid"; then
+            echo "file-document passed"
+          else
+            echo "::error::file-document failed"
+            result=1
+          fi
+          (
+            set -e
+            mkdir -p "$RUNNER_TEMP/aic-pdf"
+            AIC_TEST_CJK=1 AIC_PDF_MARKDOWN_OUTPUT="$RUNNER_TEMP/aic-pdf" python3 tests/smoke.py
+            python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/aic-pdf"
+            python3 tests/oauth_resource.py
+            python3 tests/oauth_issuer.py
+            AIC_RUN_SDK_OAUTH=1 python3 tests/oidc_login.py
+            python3 tests/oauth_registration.py
+            python3 tests/cimd.py
+            python3 tests/tls_transport.py
+            python3 tests/reconnect.py
+            python3 tests/terminal_permission_parity.py
+            python3 tests/terminal_prompt_parity.py
+            python3 tests/terminal_graceful_cleanup.py
+            python3 tests/terminal_start_timing.py
+            python3 tests/terminal_optional_timeout.py
+            python3 tests/terminal_pagination_null_parity.py
+            python3 tests/identity_help.py
+          ) 2>&1 | sed -u 's/^/[auth-terminal] /' &
+          auth_pid=$!
           (
             set -e
             python3 tests/search_page_parity.py candidate
@@ -172,8 +184,7 @@ jobs:
           install_pid=$!
           python3 -u tests/logout.py 2>&1 | sed -u 's/^/[logout] /' &
           logout_pid=$!
-          result=0
-          for entry in "auth-terminal:$auth_pid" "file-document:$file_pid" "search-image-excel:$search_pid" "install:$install_pid" "logout:$logout_pid"; do
+          for entry in "auth-terminal:$auth_pid" "search-image-excel:$search_pid" "install:$install_pid" "logout:$logout_pid"; do
             name="${entry%%:*}"
             pid="${entry#*:}"
             if wait "$pid"; then
