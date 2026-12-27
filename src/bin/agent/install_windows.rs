@@ -312,7 +312,7 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         .context("missing local OS-user receipt")?;
     prefix.bind_dormant_anchor(&config.root, receipt.relay_origin(), receipt)?;
     let _binary = prefix.bind_running_executable(&config.sha256)?;
-    let lock = prefix.lock_dormant_pair(verify)?;
+    let lock = prefix.lock_dormant_pair(verify, &launch)?;
     let base = validate_relay(&config.relay, config.allow_remote_https)?;
     if verify {
         let held = prefix.dormant_pair_record()?;

@@ -256,11 +256,13 @@ pub struct BoundInstalledExecutable {
     _file: OwnedHandle,
 }
 
-/// Delete-pending, exclusively held native pairing lock. The actual NTFS
-/// object is removed when the handle closes, including orderly error paths.
-#[must_use = "keep the pairing lock through receipt publication"]
+/// Exclusive synchronous NTFS byte-range lock on a separately opened,
+/// exact private launch record. The one-byte range lies beyond the bounded
+/// launch contents; acquisition does not alter bytes, size, ACL or mtime.
+/// Closing this owned handle releases the lock, including process exit.
+#[must_use = "keep the pairing lock through receipt publication or runtime"]
 pub struct DormantPairLock {
-    _file: OwnedHandle,
+    launch: InstallRecord,
     prefix_id: FileIdInfo,
 }
 
@@ -448,30 +450,51 @@ impl WindowsInstallPrefix {
         Ok(())
     }
 
-    pub fn lock_dormant_pair(&self, verify: bool) -> anyhow::Result<DormantPairLock> {
+    pub fn lock_dormant_pair(
+        &self,
+        verify: bool,
+        held_launch: &InstallRecord,
+    ) -> anyhow::Result<DormantPairLock> {
         self.ensure_dormant_pair_state(verify)?;
-        let descriptor = descriptor(&self.sid, false, true)?;
-        let file = relative_raw(
-            self.parent(),
-            OsStr::new(OS_USER_PAIR_LOCK),
-            GENERIC_READ | DELETE_ACCESS | READ_CONTROL,
-            0,
-            false,
-            Some(&descriptor),
-        )
-        .context("another process is pairing this dormant installation")?;
-        // Traditional disposition makes the exact held object delete-pending
-        // until the exclusive handle closes, including process interruption.
-        if let Err(error) = private(&file, &self.sid, false, true) {
-            let _ = dispose(&file);
-            return Err(error.into());
-        }
-        dispose(&file)?;
-        self.ensure_dormant_pair_state(verify)?;
-        Ok(DormantPairLock {
-            _file: file,
+        ensure!(held_launch.name == CONFIG, "dormant lock requires the held launch record");
+        private(&held_launch.file, &self.sid, false, true)?;
+        ensure!(identity(&held_launch.file)? == held_launch.id, "held launch identity changed");
+        // Open the same exact named record, not a new file or a path alias.
+        // record() already enforces no-follow, private owner ACL, a bounded
+        // regular file and SHARE_READ (no write/delete) on a synchronous
+        // NT handle. The original record remains held by the caller.
+        let launch = self.launch_record()?;
+        ensure!(
+            launch.id == held_launch.id && launch.bytes == held_launch.bytes,
+            "dormant launch changed before lock"
+        );
+        let mut range = Overlapped {
+            offset: MAX_CONFIG as u32 + 1,
+            ..Overlapped::default()
+        };
+        win(unsafe {
+            LockFileEx(
+                launch.file.raw(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut range,
+            )
+        }).context("another process is pairing this dormant installation")?;
+        // This guard owns the locked handle. Any subsequent validation
+        // failure drops it without creating/removing an on-disk artifact.
+        let guard = DormantPairLock {
+            launch,
             prefix_id: identity(self.parent())?,
-        })
+        };
+        self.ensure_dormant_pair_state(verify)?;
+        let named = self.launch_record()?;
+        ensure!(
+            named.id == guard.launch.id && named.bytes == guard.launch.bytes,
+            "dormant launch changed after lock"
+        );
+        Ok(guard)
     }
 
     pub fn ensure_fresh_dormant_pair(&self) -> anyhow::Result<()> {
@@ -482,6 +505,13 @@ impl WindowsInstallPrefix {
         ensure!(
             self._working_anchor.is_some() && self.root.is_none() && self.authorized.is_none(),
             "dormant pairing requires a verified local working anchor"
+        );
+        // Never ignore an old-style named lock (including delete-pending,
+        // inaccessible or reparse entries). New and old executable
+        // generations cannot silently bypass one another's coordination.
+        ensure!(
+            self.absent(OS_USER_PAIR_LOCK).context("old dormant pairing lock cannot be verified absent")?,
+            "old dormant pairing lock exists; operation refused"
         );
         for name in [STATE, JOURNAL] {
             ensure!(
@@ -516,6 +546,11 @@ impl WindowsInstallPrefix {
         ensure!(
             identity(self.parent())? == lock.prefix_id,
             "dormant pairing lock mismatch"
+        );
+        let named = self.launch_record()?;
+        ensure!(
+            named.id == lock.launch.id && named.bytes == lock.launch.bytes,
+            "dormant locked launch changed before publication"
         );
         ensure!(
             bytes.len() <= 8192,
