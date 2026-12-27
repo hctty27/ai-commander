@@ -768,6 +768,54 @@ fn upgrade_os_user(
     Ok(())
 }
 
+pub fn set_installer_locale(args: &[String]) -> Result<()> {
+    require_unprivileged("set language as the current ordinary installed device user")?;
+    ensure!(
+        args.len() == 4
+            && args[0] == "--prefix"
+            && args[2] == "--locale"
+            && matches!(args[3].as_str(), "zh" | "en"),
+        "expected --set-installer-locale --prefix ABS --locale zh|en"
+    );
+    let path = PathBuf::from(&args[1]);
+    ensure!(
+        path.is_absolute(),
+        "local preference prefix must be absolute"
+    );
+    text_path(&path)?;
+    let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let initial: Launch = serde_json::from_slice(&prefix.read_launch()?)?;
+    validate_dormant_config(&initial)?;
+    let receipt = initial
+        .os_user_grant
+        .as_ref()
+        .context("missing OS-user receipt")?;
+    prefix.bind_dormant_anchor(&initial.root, receipt.relay_origin(), receipt)?;
+    let launch = prefix.launch_record()?;
+    let current: Launch = serde_json::from_slice(launch.bytes())?;
+    ensure!(
+        current == initial && serde_json::to_vec_pretty(&current)? == launch.bytes(),
+        "local language preference requires exact native stored launch"
+    );
+    let _lock = prefix.lock_dormant_pair(true, &launch)?;
+    let source = MappedArtifact::open()?;
+    ensure!(
+        std::env::current_exe()?.canonicalize()?
+            == prefix.path().join("agent.exe").canonicalize()?
+            && source.digest()? == current.sha256,
+        "local language preference requires exact installed agent image"
+    );
+    let _image = prefix.verify_service_executable(&current.sha256)?;
+    let pair = prefix.dormant_pair_record()?;
+    let paired: OsUserPairRecord = serde_json::from_slice(pair.bytes())
+        .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+    paired.validate_local_binding(receipt)?;
+    prefix.write_installer_locale(&args[3])?;
+    prefix.recheck_dormant_pair(&pair)?;
+    println!("Verified local installer language preference; pairing and permissions unchanged.");
+    Ok(())
+}
+
 pub fn upgrade_tray(args: &[String]) -> Result<()> {
     require_unprivileged("upgrade the tray as the current ordinary device user")?;
     let (mut path, mut tray_source, mut digest, mut from_digest) = (None, None, None, None);
