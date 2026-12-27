@@ -745,6 +745,147 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('verified handshake never marks online or clears pending',flag==(1,) and next(x for x in rows if x['id']==full_id)['status']=='offline')
         st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
         check('verified dormant handshake still refuses file tool dispatch',st==200 and b['result']['isError'] is True)
+        # Actual ordinary-account installed native agent -> signed owner pair ->
+        # actual TLS WSS dormant verification. This is not a native Executor.
+        import select, stat
+        check('integrated native proof runs as ordinary Linux account',os.geteuid()!=0)
+        native_root=pathlib.Path(td)/'native-full-working'
+        native_root.mkdir()
+        native_sentinel=native_root/'proof.txt'
+        native_sentinel.write_bytes(b'native dormant sentinel\n')
+        native_prefix=native_root/'installed'
+        native_agent=BIN/'agent'
+        native_hash=hashlib.sha256(native_agent.read_bytes()).hexdigest()
+        native_env={**os.environ,'AIC_TLS_CA':str(ca_cert)}
+        native_name='native-full-installed'
+        def native_call(binary,args,success,marker=None):
+            p=subprocess.run([str(binary),*args],env=native_env,capture_output=True,timeout=20)
+            check('actual native '+args[0]+' '+(args[1] if args[0]=='remote' else 'install')+' expected status',
+                  (p.returncode==0)==success and (marker is None or marker in p.stdout+p.stderr))
+            return p.stdout+p.stderr
+        native_call(native_agent,['install','--prefix',str(native_prefix),'--sha256',native_hash,
+                                  '--relay',issuer,'--root',str(native_root),'--name',native_name,
+                                  '--access-mode','os-user','--confirm-os-user-access','--allow-remote-https'],
+                    True,b'Verified dormant OS-user installation')
+        native_bin=native_prefix/'agent'
+        native_launch=native_prefix/'launch.json'
+        native_pair=native_prefix/'os-user-pair.json'
+        native_launch_bytes=native_launch.read_bytes()
+        native_launch_data=json.loads(native_launch_bytes)
+        expected_receipt={'access_mode':'os-user','consent_version':1,
+                          'consent_subject':'uid:'+str(os.geteuid()),'cwd':str(native_root),
+                          'relay_origin':issuer}
+        check('actual native install writes exact local consent only, no scope or credentials',
+              native_launch_data['version']==3 and native_launch_data['os_user_grant']==expected_receipt
+              and native_launch_data['allow_write'] is False and native_launch_data['commands']==[]
+              and not native_launch_data.get('review_commands') and not native_launch_data.get('additional_roots')
+              and set(x.name for x in native_prefix.iterdir())=={'agent','launch.json'}
+              and hashlib.sha256(native_bin.read_bytes()).hexdigest()==native_hash)
+        # Pair code is the only value consumed from stdout; no raw process
+        # output, synthetic credential or token is logged in this fixture.
+        native_proc=subprocess.Popen([str(native_bin),'remote','--pair-os-user','--prefix',str(native_prefix)],
+                                     env=native_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=0)
+        procs.append(native_proc)
+        collected=b''; native_code=None
+        try:
+            deadline=time.monotonic()+20
+            while native_code is None:
+                remaining=deadline-time.monotonic()
+                assert remaining>0 and native_proc.poll() is None,'native pair code unavailable'
+                readable,_,_=select.select([native_proc.stdout],[],[],remaining)
+                assert readable,'native pair code deadline'
+                chunk=os.read(native_proc.stdout.fileno(),4096)
+                assert chunk and len(collected)+len(chunk)<=8192,'native pair code bounded transcript'
+                collected+=chunk
+                matches=re.findall(rb'^Pairing code: ([A-F0-9]{12})\r?$',collected,re.MULTILINE)
+                if matches:
+                    assert len(matches)==1,'unexpected number of native codes'
+                    native_code=matches[0].decode('ascii')
+            check('signed owner verifies actual native pair code',
+                  bool(native_code))
+            st,native_opts,_=req(issuer+'/device/verify',obj={'user_code':native_code},headers=full_headers)
+            native_eligible={x['client_id']:x for x in native_opts.get('eligible_clients',[])}
+            check('native pair explicitly requested exact full mode with actual eligible clients',
+                  st==200 and native_opts['device_name']==native_name and native_opts['requested_access']==mode
+                  and native_opts['selected_client_id'] is None and set(native_eligible)=={client,dynamic})
+            st,native_approval,_=req(issuer+'/device/approve',
+                                     obj={'user_code':native_code,'selected_client_id':dynamic},headers=full_headers)
+            check('signed owner selects actual OAuth client for installed native pair',
+                  st==200 and native_approval=={'approved':True,'requested_access':mode})
+            tail,_=native_proc.communicate(timeout=20)
+            collected+=tail
+            check('native pair actually consumed approved grant and stopped dormant',
+                  native_proc.returncode==0 and len(collected)<=8192
+                  and b'Verified dormant pairing receipt saved.' in collected)
+        finally:
+            if native_proc.poll() is None:
+                native_proc.terminate()
+                try:native_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:native_proc.kill();native_proc.wait(timeout=5)
+        native_raw=native_pair.read_bytes()
+        native_saved=json.loads(native_raw)
+        native_id=native_saved['device_id']
+        native_grant=native_saved['access_grant']
+        native_token=native_saved['device_token']
+        native_stat=native_pair.stat()
+        check('native pair saved exact private grant record with no credential output',
+              set(native_saved)=={'version','local_receipt','device_id','device_token','access_grant'}
+              and native_saved['version']==1 and native_saved['local_receipt']==expected_receipt
+              and native_grant['mode']==mode and native_grant['epoch']==1
+              and native_grant['client_id_digest']==hashlib.sha256(dynamic.encode()).hexdigest()
+              and native_token.encode() not in collected
+              and native_stat.st_uid==os.geteuid() and native_stat.st_nlink==1
+              and stat.S_IMODE(native_stat.st_mode)==0o600)
+        def native_binding():
+            with sqlite3.connect(named_db) as con:
+                return con.execute('SELECT d.token_hash,d.revoked,b.client_id,b.grant_id,b.epoch,b.wire_pending FROM devices d JOIN device_bindings b ON d.id=b.device_id WHERE d.id=?',(native_id,)).fetchone()
+        expected_native_binding=(hashlib.sha256(native_token.encode()).digest(),0,dynamic,native_grant['grant_id'],1,1)
+        def native_offline():
+            st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
+            return st==200 and any(row['id']==native_id and row['device_name']==native_name and row['status']=='offline' for row in rows)
+        check('actual native receipt matches durable exact selected OAuth grant and pending offline device',
+              native_binding()==expected_native_binding and native_offline()
+              and native_id in ids_for(dyn2) and native_id not in ids_for(access))
+        before_meta=(native_stat.st_dev,native_stat.st_ino,native_stat.st_uid,native_stat.st_mode,native_stat.st_mtime_ns,native_stat.st_nlink)
+        def native_local_unchanged():
+            m=native_pair.stat()
+            return native_pair.read_bytes()==native_raw and native_launch.read_bytes()==native_launch_bytes \
+                and (m.st_dev,m.st_ino,m.st_uid,m.st_mode,m.st_mtime_ns,m.st_nlink)==before_meta \
+                and set(x.name for x in native_prefix.iterdir())=={'agent','launch.json','os-user-pair.json'} \
+                and hashlib.sha256(native_bin.read_bytes()).hexdigest()==native_hash \
+                and native_sentinel.read_bytes()==b'native dormant sentinel\n'
+        verify_output=native_call(native_bin,['remote','--verify-os-user','--prefix',str(native_prefix)],True,b'Dormant grant verified.')
+        check('actual installed native and real relay negotiated exact TLS WSS while pending offline',
+              native_token.encode() not in verify_output and native_binding()==expected_native_binding
+              and native_offline() and native_local_unchanged() and native_id in ids_for(dyn2)
+              and native_id not in ids_for(access))
+        # A second actual connection must use a fresh nonce and cannot turn
+        # pending verification into an active device.
+        repeat_output=native_call(native_bin,['remote','--verify-os-user','--prefix',str(native_prefix)],True,b'Dormant grant verified.')
+        check('repeat actual native handshake remains dormant, no legacy ready loop',
+              native_token.encode() not in repeat_output and native_binding()==expected_native_binding
+              and native_offline() and native_local_unchanged())
+        st,b,_=client_tool(dyn2,'read_file',{'deviceId':native_id,'path':'proof.txt'})
+        check('actual negotiated pending device cannot serve selected-client file requests',st==200 and b['result']['isError'] is True and b['result']['content'][0]['text']=='device not paired, revoked or offline')
+        st,b,_=client_tool(dyn2,'start_process',{'deviceId':native_id,'command':'printf dormant-check','timeout_ms':1000})
+        check('actual negotiated pending device cannot serve selected-client terminal requests',st==200 and b['result']['isError'] is True and b['result']['content'][0]['text']=='device not paired, revoked or offline')
+        with sqlite3.connect(named_db) as con:
+            observations=[json.loads(row[0]) for row in con.execute("SELECT event_json FROM audit WHERE json_extract(event_json,'$.device')=?",(native_id,))]
+            call_count=con.execute("SELECT count(*) FROM remote_calls WHERE json_extract(record_json,'$.device')=?",(native_id,)).fetchone()[0]
+        check('actual relay persisted two verified-pending observations, two unavailable tool denials and no execution',
+              sum(row['event']=='full_grant_handshake' and row['outcome']=='verified_pending' for row in observations)==2
+              and not any(row['event']=='agent_connection' and row['outcome']=='online' for row in observations)
+              and {row['tool'] for row in observations if row['event']=='tool_call' and row['outcome']=='denied_unavailable'}=={'read_file','start_process'}
+              and call_count==0)
+        ordinary_output=native_call(native_bin,['remote','--prefix',str(native_prefix)],False,b'OS-user launch is dormant')
+        check('legacy native remote is refused and local receipt remains unchanged',
+              native_token.encode() not in ordinary_output and native_local_unchanged() and native_binding()==expected_native_binding)
+        st,_,_=req(issuer+'/device/revoke',obj={'device_id':native_id},headers=full_headers)
+        check('signed owner can revoke actual installed dormant device',st==200)
+        denied_output=native_call(native_bin,['remote','--verify-os-user','--prefix',str(native_prefix)],False)
+        check('actual revoked native device cannot renegotiate and cannot modify local receipt',
+              b'Dormant grant verified.' not in denied_output and native_token.encode() not in denied_output
+              and native_id not in ids_for(dyn2) and native_local_unchanged())
         # A different dormant device is revoked after challenge, before confirm.
         mid,mid_v=full_start('synthetic-full-revoke-mid-handshake')
         assert req(issuer+'/device/approve',obj={'user_code':mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
