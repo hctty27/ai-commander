@@ -1,0 +1,51 @@
+name: Actual dormant full-grant TLS WSS typed nonce handshake (no executor)
+on:
+  push:
+    branches: [test/full-grant-relay-handshake-proof-once]
+permissions:
+  contents: read
+concurrency:
+  group: full-grant-relay-handshake-proof
+  cancel-in-progress: true
+jobs:
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact shared wire prerequisite and no agent changes
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/full-grant-relay-handshake-proof-once
+          test "$(git rev-parse HEAD^)" = 7f57510c7c0d9fb4fe386555fd3c1acdbe77b8ca
+          test "$(git rev-parse HEAD~1^{tree})" = 76e2f129858a417fc4c6019260fe47cadede8818
+          test "$(git rev-parse HEAD:src/wire.rs)" = 36c24c8b94137410ad664914619f82155ed148fd
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/full-grant-relay-handshake-proof.yml src/device_binding.rs src/relay.rs tests/oidc_login.py"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-
+      - run: cargo +1.91.1 build --locked --bin server --bin agent
+      - run: cargo +1.91.1 test --locked --lib full_grant
+      - run: cargo +1.91.1 test --locked --lib full_pending
+      - run: cargo +1.91.1 test --locked --lib stale_wire_pending_tests
+      - run: python3 -u tests/oauth_resource.py
+      - run: python3 -u tests/oauth_durable_binding_proof.py
+      - name: Real signed OIDC owner, raw TLS WSS typed challenge and pending-only refusal
+        run: python3 -u tests/oidc_login.py
+      - name: Check Rust formatting independently
+        if: always()
+        run: cargo +1.91.1 fmt --check
