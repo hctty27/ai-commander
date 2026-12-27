@@ -1,0 +1,41 @@
+name: Windows stopped tray upgrade proof
+on:
+  push:
+    branches: ['experiment/windows-v022-tray-upgrade-*']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build actual native device and tray
+        run: cargo build --locked --no-default-features --features device-runtime --bin agent --bin agent-tray
+      - name: Fetch exact published prior Windows archive
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $zip=Join-Path $env:RUNNER_TEMP 'v021.zip'
+          Invoke-WebRequest -Uri 'https://github.com/hctty27/ai-commander/releases/download/v0.2.1/ai-commander-v0.2.1-windows-x64-agent.zip' -UseBasicParsing -OutFile $zip
+          if((Get-Item $zip).Length -ne 4833928 -or (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'd1a93c3591087f236c30d1daca42eb980d48389714db3225005f2e84ec75edf3'){throw 'old package mismatch'}
+          $old=Join-Path $env:RUNNER_TEMP 'v021'
+          Expand-Archive -LiteralPath $zip -DestinationPath $old
+          if((Get-FileHash (Join-Path $old 'agent.exe') -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a12864c4caba00a299c555576c0da2023d987ed7455acc08cd6359f8d800d866' -or (Get-FileHash (Join-Path $old 'agent-tray.exe') -Algorithm SHA256).Hash.ToLowerInvariant() -cne '0172bef1d5448930a3f4b99d01fc71c5b1f639cf8492f9e9959d6d2d3c65507b'){throw 'prior native artifacts mismatch'}
+          .\tests\windows_v022_tray_upgrade_standard_account.ps1 -Agent .\target\debug\agent.exe -OldAgent (Join-Path $old 'agent.exe') -OldTray (Join-Path $old 'agent-tray.exe') -NewTray .\target\debug\agent-tray.exe
+      - name: Parse future disabled installer
+        shell: powershell
+        run: |
+          $tokens=$null;$errors=$null
+          $null=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/install-remote-windows-v0.2.2-candidate.ps1').Path,[ref]$tokens,[ref]$errors)
+          if($errors.Count){$errors | ForEach-Object {Write-Output $_.ErrorId};throw 'installer parse failed'}
+          Write-Output 'PASS exact candidate PowerShell syntax'
+      - name: Verify formatting
+        if: always()
+        run: cargo fmt --all -- --check
