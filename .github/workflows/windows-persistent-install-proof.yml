@@ -1,0 +1,81 @@
+name: Windows persistent install candidate proof
+on:
+  push:
+    branches:
+      - 'experiment/windows-persistent-install-*'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ordinary-account-boot:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact product, tests and immutable base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "c4565e941fb3424b5f79adf41e30b977dbc02ca9"
+          test "$(git rev-parse HEAD^^)" = "c917e302651954b4a9b977135356f2b69b8c0308"
+          test "$(git rev-parse HEAD^^^)" = "64a573e63136b03747790ab09696d31aa86e0016"
+          test "$(git rev-parse 'HEAD:scripts/install-remote-windows-persistent.ps1')" = "b7be9233c377b892b08a04efeb9797f64e03ec78"
+          test "$(git rev-parse 'HEAD:scripts/windows-boot-task.ps1')" = "97704bb2920391996da3900d8667a73ae935cc61"
+          test "$(git rev-parse 'HEAD:tests/windows_persistent_install_scope.ps1')" = "57179b3eb4fc3c09cf2f0f8ead28993e359f1ff9"
+          test "$(git rev-parse 'HEAD:tests/windows_boot_installed_remote.ps1')" = "103d8e11534ac10c50438d877435ddab5e3fd94b"
+          test "$(git rev-parse 'HEAD:tests/windows_boot_mock_wire.py')" = "0cdad19158d767337be148a72abbd9efa2e60369"
+          test "$(git rev-parse 'HEAD:tests/windows_boot_task_test_rights.cs')" = "64cc47442c071099218a00f7e16880fbf8234628"
+          test "$(git rev-parse 'HEAD:docs/windows-persistent-install-preview.md')" = "7826c8d2f4718072fbd0bdd08ade1d9576020ad3"
+          git diff --exit-code HEAD^^^ HEAD -- src examples Cargo.toml Cargo.lock scripts/install-remote-windows.ps1 scripts/install-remote-windows-current.ps1
+      - name: Parse native PowerShell scripts without mutation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($path in @('scripts/install-remote-windows-persistent.ps1','scripts/windows-boot-task.ps1','tests/windows_persistent_install_scope.ps1','tests/windows_boot_installed_remote.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $path),[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+          $source=[IO.File]::ReadAllText((Resolve-Path scripts/install-remote-windows-persistent.ps1).Path)
+          $m=[regex]::Match($source,'(?s)\$fixedBootstrap=@''\r?\n(.*?)\r?\n''@')
+          if(-not $m.Success){throw 'embedded administrator bootstrap missing'}
+          $tokens=$null;$errors=$null
+          [System.Management.Automation.Language.Parser]::ParseInput($m.Groups[1].Value,[ref]$tokens,[ref]$errors)|Out-Null
+          if($errors.Count){throw ($errors|Out-String)}
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --check
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Actual ordinary account selected scope using public preview.1 bytes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_persistent_install_scope.ps1
+          if(-not $?){exit 1}
+      - name: Actual paired ordinary agent, private admin staging and helper demand-start in synthetic fixture
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_boot_installed_remote.ps1 -Agent target/debug/agent.exe
+          if(-not $?){exit 1}
+          git diff --exit-code
+          if($LASTEXITCODE -ne 0){exit 1}
