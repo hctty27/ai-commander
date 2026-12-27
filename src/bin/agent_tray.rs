@@ -29,6 +29,7 @@ mod gui {
         path::{Path, PathBuf},
         process::{Child, ChildStdin, Command, Stdio},
         ptr::{null, null_mut},
+        rc::Rc,
         sync::{
             Arc,
             atomic::{AtomicU8, Ordering},
@@ -68,6 +69,32 @@ mod gui {
     const STOPPED: u8 = 4;
     const FAILED: u8 = 5;
     const READY_LINE: &[u8] = b"Verified native OS-user runtime ready (foreground session).";
+    // Safe phase identifiers only, never private paths, receipt contents or raw errors.
+    static FAILURE_STAGE: AtomicU8 = AtomicU8::new(10);
+    fn phase(value: u8) { FAILURE_STAGE.store(value, Ordering::Release); eprintln!("AIC_TRAY_STAGE={value}"); }
+    fn record_status(prefix: &WindowsInstallPrefix, stage: u8, state: u8) {
+        if prefix.write_tray_status(stage, state).is_err() {
+            eprintln!("AIC_TRAY_STATUS_WRITE_REFUSED");
+        }
+    }
+    fn phase_at(prefix: &WindowsInstallPrefix, value: u8) {
+        phase(value);
+        record_status(prefix, value, CONNECTING);
+    }
+    fn stage_label(value: u8) -> &'static str {
+        match value {
+            10 => "local arguments and effective token",
+            11 => "installed prefix and tray location",
+            12 => "private launch consent and pairing",
+            13 => "exact native image and stopped operation lock",
+            14 => "same-account notification instance",
+            15 => "Windows GUI window registration",
+            16 => "notification area registration",
+            17 => "visible status timer",
+            18 => "verified native child launch",
+            _ => "visible controller message loop",
+        }
+    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -115,15 +142,22 @@ mod gui {
         Ok(instance)
     }
 
-    fn verify_prefix(input: &Path) -> Result<(WindowsInstallPrefix, Launch)> {
+    fn verify_prefix(input: &Path) -> Result<(WindowsInstallPrefix, Launch, Instance)> {
         require_unprivileged("AI Commander tray must use the current ordinary Windows token")?;
         ensure!(input.is_absolute(), "Expected an absolute installed prefix.");
+        phase(11);
         let mut prefix = WindowsInstallPrefix::open_existing(input)?;
         let current = std::env::current_exe()?.canonicalize()?;
         ensure!(
             current == prefix.path().join("agent-tray.exe").canonicalize()?,
             "Run the exact installed AI Commander tray."
         );
+        // Reserve the visible controller before any status update; duplicate
+        // tray attempts cannot overwrite the active controller's report.
+        phase(14);
+        let instance = one_instance(&prefix)?;
+        let result = (|| -> Result<Launch> {
+        phase_at(&prefix, 12);
         let record = prefix.launch_record()?;
         let launch: Launch = serde_json::from_slice(record.bytes())?;
         ensure!(launch.sha256.len() == 64 && launch.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid image digest.");
@@ -149,6 +183,7 @@ mod gui {
         let parsed: OsUserPairRecord = serde_json::from_slice(pair.bytes())?;
         parsed.validate_local_binding(&launch.os_user_grant)?;
         prefix.recheck_dormant_pair(&pair)?;
+        phase_at(&prefix, 13);
         let claimed = prefix.verify_service_executable(&launch.sha256)?;
         // Refuse an already active native operation before spawning a child.
         // The child independently obtains the same lock; the brief transfer
@@ -156,7 +191,15 @@ mod gui {
         let operation = prefix.lock_dormant_pair(true, &record)?;
         drop(operation);
         drop(claimed);
-        Ok((prefix, launch))
+        Ok(launch)
+        })();
+        match result {
+            Ok(launch) => Ok((prefix, launch, instance)),
+            Err(error) => {
+                record_status(&prefix, FAILURE_STAGE.load(Ordering::Acquire), FAILED);
+                Err(error)
+            }
+        }
     }
 
     fn update_from_line(line: &[u8], status: &AtomicU8) {
@@ -206,6 +249,7 @@ mod gui {
     }
 
     struct Controller {
+        prefix: Rc<WindowsInstallPrefix>,
         child: Option<Child>,
         stop: Option<ChildStdin>,
         status: Arc<AtomicU8>,
@@ -214,7 +258,8 @@ mod gui {
         taskbar_created: u32,
     }
     impl Controller {
-        fn launch(prefix: &WindowsInstallPrefix, launch: &Launch, taskbar_created: u32) -> Result<Self> {
+        fn launch(prefix: &Rc<WindowsInstallPrefix>, launch: &Launch, taskbar_created: u32) -> Result<Self> {
+            phase_at(prefix, 18);
             let launch_guard = prefix.launch_record()?;
             let verified: Launch = serde_json::from_slice(launch_guard.bytes())?;
             ensure!(verified.sha256 == launch.sha256 && verified.os_user_grant == launch.os_user_grant, "Local authorization changed before launch.");
@@ -249,12 +294,13 @@ mod gui {
             // std supplies all three pipes requested above. If stdin is
             // unexpectedly missing, the child has no writer and will see EOF.
             ensure!(stop.is_some(), "Native owned-stop pipe unavailable.");
-            Ok(Self { child: Some(child), stop, status, shown: CONNECTING, exiting: false, taskbar_created })
+            Ok(Self { prefix: prefix.clone(), child: Some(child), stop, status, shown: CONNECTING, exiting: false, taskbar_created })
         }
         fn request_exit(&mut self) {
             self.exiting = true;
             if self.child.is_some() {
                 self.status.store(STOPPING, Ordering::Release);
+                record_status(&self.prefix, 19, STOPPING);
                 if let Some(mut stop) = self.stop.take() {
                     let _ = stop.write_all(b"STOP\n");
                     // EOF also requests local graceful stop if write fails.
@@ -403,6 +449,7 @@ mod gui {
                     let status = c.status.load(Ordering::Acquire);
                     let changed = c.shown != status;
                     c.shown = status;
+                    if changed { record_status(&c.prefix, 19, status); }
                     (changed, c.exiting && c.child.is_none(), status)
                 });
                 if changed && !notify(hwnd, NIM_MODIFY, status) {
@@ -435,43 +482,51 @@ mod gui {
     }
 
     pub fn run() -> Result<()> {
+        phase(10);
         let mut args = std::env::args_os().skip(1);
         ensure!(args.next().as_deref() == Some(std::ffi::OsStr::new("--prefix")), "Expected --prefix ABS.");
         let input = PathBuf::from(args.next().context("Missing installed prefix.")?);
         ensure!(args.next().is_none(), "Unexpected tray argument.");
-        let (prefix, launch) = verify_prefix(&input)?;
-        let _instance = one_instance(&prefix)?;
+        let (prefix, launch, _instance) = verify_prefix(&input)?;
+        let prefix = Rc::new(prefix);
 
+        phase_at(&prefix, 15);
         let class = wide("AICommanderVisibleTrayWindow");
         let title = wide("AI Commander tray");
         let instance = unsafe { GetModuleHandleW(null()) };
-        ensure!(!instance.is_null(), "Could not initialize Windows GUI.");
+        if instance.is_null() { record_status(&prefix, 15, FAILED); anyhow::bail!("Could not initialize Windows GUI."); }
         let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
         wc.hInstance = instance;
         wc.lpfnWndProc = Some(window_proc);
         wc.lpszClassName = class.as_ptr();
-        ensure!(unsafe { RegisterClassW(&wc) } != 0, "Could not register the visible tray window.");
+        if unsafe { RegisterClassW(&wc) } == 0 { record_status(&prefix, 15, FAILED); anyhow::bail!("Could not register the visible tray window."); }
         let hwnd = unsafe {
             CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null())
         };
-        ensure!(!hwnd.is_null(), "Could not create the tray window.");
+        if hwnd.is_null() { record_status(&prefix, 15, FAILED); anyhow::bail!("Could not create the tray window."); }
+        phase_at(&prefix, 16);
         let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
         if taskbar_created == 0 || !notify(hwnd, NIM_ADD, CONNECTING) {
+            record_status(&prefix, 16, FAILED);
             unsafe { DestroyWindow(hwnd); }
             anyhow::bail!("Notification area unavailable; the native agent was not started.");
         }
+        phase_at(&prefix, 17);
         if unsafe { SetTimer(hwnd, 1, 250, None) } == 0 {
+            record_status(&prefix, 17, FAILED);
             unsafe { DestroyWindow(hwnd); }
             anyhow::bail!("Status controller could not start; no native agent was started.");
         }
         let controller = match Controller::launch(&prefix, &launch, taskbar_created) {
             Ok(c) => c,
             Err(err) => {
+                record_status(&prefix, 18, FAILED);
                 unsafe { DestroyWindow(hwnd); }
                 return Err(err);
             }
         };
         CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller));
+        phase_at(&prefix, 19);
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         loop {
             let n = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -487,10 +542,12 @@ mod gui {
         }
         Ok(())
     }
-    pub fn report_failure() {
-        // Do not disclose paths, tokens, raw child output or private receipt
-        // parse errors in a notification. The normal installer/CLI diagnoses.
-        display_error("AI Commander tray could not start. Existing pairing is unchanged. Check the normal installer or dashboard.");
+    pub fn report_failure() -> i32 {
+        // Safe phase identifier only. Never disclose paths or credentials.
+        let stage=FAILURE_STAGE.load(Ordering::Acquire);
+        eprintln!("AIC_TRAY_FAILURE_STAGE={stage}");
+        display_error(&format!("AI Commander tray could not start: {} (stage {}). Existing pairing is unchanged. Check the normal installer or dashboard.",stage_label(stage),stage));
+        i32::from(stage)
     }
     #[cfg(test)]
     mod tests {
@@ -515,7 +572,6 @@ mod gui {
 #[cfg(windows)]
 fn main() {
     if gui::run().is_err() {
-        gui::report_failure();
-        std::process::exit(1);
+        std::process::exit(gui::report_failure());
     }
 }
