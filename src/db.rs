@@ -268,6 +268,26 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    // Read the durable revocation state of the exact authenticated credential.
+    // No update, token recovery, session or audit side effect.
+    pub(crate) fn device_revoked(&self, id: Uuid, hash: &[u8; 32]) -> Result<Option<bool>> {
+        use rusqlite::OptionalExtension;
+        let revoked: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT revoked FROM devices WHERE id=?1 AND token_hash=?2",
+                params![id.to_string(), hash.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match revoked {
+            Some(0) => Ok(Some(false)),
+            Some(1) => Ok(Some(true)),
+            None => Ok(None),
+            Some(_) => anyhow::bail!("invalid durable revocation marker"),
+        }
+    }
+
     /// A self-logout confirmation is issued only after durable revocation and
     /// its first audit record commit in the same transaction. A repeat with
     /// the exact original digest confirms the existing revoked row.
