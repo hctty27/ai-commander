@@ -41,6 +41,25 @@ $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.A
 function Say([string]$msg){Add-Content -LiteralPath $report -Value $msg -Encoding UTF8}
 function Check([bool]$ok,[string]$label){if(-not $ok){throw $label};Say ('PASS '+$label)}
 function Json($obj){return ConvertTo-Json -InputObject $obj -Depth 12 -Compress}
+function Parse-Wires([string]$raw,[int]$expected,[string]$label){
+    # Windows PowerShell 5 can emit a top-level JSON array as one pipeline
+    # object; @($raw | ConvertFrom-Json) measured 1 although actual wire has 6.
+    # Wrap only for parsing, preserving exact original/native JSON already logged.
+    $trim=$raw.Trim()
+    if(-not $trim.StartsWith('[') -or -not $trim.EndsWith(']')){throw ($label+' wire is not a JSON array')}
+    $envelope=ConvertFrom-Json -InputObject ('{"results":'+$trim+'}') -ErrorAction Stop
+    $rows=$envelope.results
+    if($rows -isnot [Array]){throw ($label+' decoded wire is not an array')}
+    Say ($label+' decoded exact wire count='+$rows.Count+' expected='+$expected)
+    Check ($rows.Count -eq $expected) ($label+' returned exactly all tool result wires')
+    foreach($row in $rows){
+        if($null -eq $row -or $row.content -isnot [Array] -or $row.content.Count -lt 1 -or $row.content[0].type -cne 'text' -or $row.content[0].text -isnot [string]){
+            throw ($label+' unexpected tool result shape')
+        }
+        if($row.PSObject.Properties['isError'] -and $row.isError -isnot [bool]){throw ($label+' invalid isError type')}
+    }
+    return ,$rows
+}
 # Identity probe is the proven read-only Win32 handle method from
 # windows_structured_acl_candidate.ps1, including volume and link count.
 $identitySource=@"
@@ -194,8 +213,7 @@ try{
     Run-Bounded $node @($oracle,$upstream,$originalRoot,$input,$originalWire) (Join-Path $base 'original-stdout.txt')
     $originalRaw=[IO.File]::ReadAllText($originalWire)
     Say ('ORIGINAL WIRE EXACT '+$originalRaw)
-    $o=@($originalRaw|ConvertFrom-Json)
-    Check ($o.Count -eq $plan.Count) 'actual original returned exactly all public handler results first'
+    $o=Parse-Wires $originalRaw $plan.Count 'actual original public handler first'
     $afterOriginal=FullSnapshot $originalRoot
     Say ('ORIGINAL AFTER '+(Json $afterOriginal))
     # Original expected primary case must be evidenced before candidate.
@@ -226,8 +244,7 @@ try{
     Run-Bounded $exe @($nativeRoot,'--allow-write') $nativeWire $input
     $nativeRaw=[IO.File]::ReadAllText($nativeWire)
     Say ('NATIVE WIRE EXACT '+$nativeRaw)
-    $n=@($nativeRaw|ConvertFrom-Json)
-    Check ($n.Count -eq $plan.Count) 'actual native returned exactly all tool result wires'
+    $n=Parse-Wires $nativeRaw $plan.Count 'actual native Executor'
     $afterNative=FullSnapshot $nativeRoot
     Say ('NATIVE AFTER '+(Json $afterNative))
     Check ($n[0].isError -eq $true -and $n[0].content[0].text -ceq 'destination exists; preview does not overwrite') 'exact native case-only baseline refuses'
@@ -244,7 +261,7 @@ try{
     Run-Bounded $exe @($nativeRoot) $noWriteWire $noWriteInput
     $noWriteRaw=[IO.File]::ReadAllText($noWriteWire)
     Say ('NATIVE NO-WRITE WIRE EXACT '+$noWriteRaw)
-    $nw=@($noWriteRaw|ConvertFrom-Json)
+    $nw=Parse-Wires $noWriteRaw 1 'actual native no-write'
     Check ($nw.Count -eq 1 -and $nw[0].isError -eq $true -and (Exact $beforeNative.'no-write' (Snapshot (Join-Path $nativeRoot 'no-write')))) 'native read-only local policy never permits case-only rename'
     # All directories have exactly the observed validated entry sets, not
     # merely successful response text. Verify no extra staging or output leaf.
