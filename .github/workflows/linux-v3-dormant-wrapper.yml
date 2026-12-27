@@ -1,0 +1,33 @@
+name: Dormant Linux OS-user installer wrapper mock
+on:
+  push:
+    branches: [test/linux-v3-dormant-wrapper-once]
+permissions:
+  contents: read
+concurrency:
+  group: linux-v3-dormant-wrapper
+  cancel-in-progress: true
+jobs:
+  mock-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact unapproved candidate and mock fixture
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD~1)" = bf88d30fcf2c4c4ec6eb6bdfb00fcf42d4d1557e
+          test "$(git rev-parse HEAD~1^{tree})" = 8a2d7b4180f3c743f045f0e412ddc57fb4695419
+          test "$(git rev-parse HEAD:scripts/install-remote-linux-os-user-v3.candidate.sh)" = 65dd68e4968a7c10285ac5227656eb710bd008dd
+          test "$(git rev-parse HEAD:tests/online_install_linux_os_user_v3_mock.py)" = 584bd2b4fe12d4ac7b5af18f4e39106fbfd2438f
+          sh -n scripts/install-remote-linux-os-user-v3.candidate.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_os_user_v3_mock.py").read_text())'
+      - name: Mock only, ordinary UID, no network namespace egress
+        shell: bash
+        run: |
+          sudo unshare --net -- true
+          sudo unshare --net -- python3 -u tests/online_install_linux_os_user_v3_mock.py
