@@ -909,19 +909,39 @@ impl WindowsInstallPrefix {
     /// no credential, path, command, or raw error may be supplied.
     pub fn write_tray_status(&self, stage: u8, state: u8) -> anyhow::Result<()> {
         fn marker(stage: u8, state: u8) -> anyhow::Result<Vec<u8>> {
-            ensure!((10..=19).contains(&stage) && state <= 5, "invalid tray status phase");
+            ensure!(
+                (10..=19).contains(&stage) && state <= 5,
+                "invalid tray status phase"
+            );
             Ok(format!("AIC_TRAY_STATUS_V1\nstage={stage:02}\nstate={state}\n").into_bytes())
         }
         let bytes = marker(stage, state)?;
         let old = self.record(TRAY_STATUS, 64, true)?;
         if let Some(old) = &old {
-            let text = std::str::from_utf8(&old.bytes).context("unrecognized existing tray status")?;
+            let text =
+                std::str::from_utf8(&old.bytes).context("unrecognized existing tray status")?;
             let mut lines = text.lines();
-            ensure!(lines.next() == Some("AIC_TRAY_STATUS_V1"), "unrecognized existing tray status");
-            let old_stage: u8 = lines.next().and_then(|v| v.strip_prefix("stage=")).context("invalid existing tray phase")?.parse()?;
-            let old_state: u8 = lines.next().and_then(|v| v.strip_prefix("state=")).context("invalid existing tray state")?.parse()?;
-            ensure!(marker(old_stage, old_state)? == old.bytes, "unrecognized existing tray status");
-            if old.bytes == bytes { return Ok(()); }
+            ensure!(
+                lines.next() == Some("AIC_TRAY_STATUS_V1"),
+                "unrecognized existing tray status"
+            );
+            let old_stage: u8 = lines
+                .next()
+                .and_then(|v| v.strip_prefix("stage="))
+                .context("invalid existing tray phase")?
+                .parse()?;
+            let old_state: u8 = lines
+                .next()
+                .and_then(|v| v.strip_prefix("state="))
+                .context("invalid existing tray state")?
+                .parse()?;
+            ensure!(
+                marker(old_stage, old_state)? == old.bytes,
+                "unrecognized existing tray status"
+            );
+            if old.bytes == bytes {
+                return Ok(());
+            }
         }
         self.stage(TRAY_STATUS, false, old.map(|record| record.file), |temp| {
             write_bytes(temp, &bytes)?;

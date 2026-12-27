@@ -14,9 +14,7 @@ mod agent_platform;
 mod gui {
     use crate::agent_platform::require_unprivileged;
     use ai_commander::{
-        agent_state::{
-            OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject,
-        },
+        agent_state::{OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject},
         local_policy::os_user::{LegacyScope, OsUserReceiptV3},
     };
     use anyhow::{Context, Result, ensure};
@@ -38,22 +36,24 @@ mod gui {
         time::{Duration, Instant},
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM},
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            Threading::CreateMutexW,
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
+            WPARAM,
         },
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{
-            Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
+            Shell::{
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
+            },
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-                DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-                IDI_APPLICATION, KillTimer, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
-                MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-                RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_RETURNCMD,
-                TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-                WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
-                WM_TIMER, WNDCLASSW,
+                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+                DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
+                KillTimer, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_STRING, MSG,
+                MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+                SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
+                WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL,
+                WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
             },
         },
     };
@@ -72,7 +72,10 @@ mod gui {
     const READY_LINE: &[u8] = b"Verified native OS-user runtime ready (foreground session).";
     // Safe phase identifiers only, never private paths, receipt contents or raw errors.
     static FAILURE_STAGE: AtomicU8 = AtomicU8::new(10);
-    fn phase(value: u8) { FAILURE_STAGE.store(value, Ordering::Release); eprintln!("AIC_TRAY_STAGE={value}"); }
+    fn phase(value: u8) {
+        FAILURE_STAGE.store(value, Ordering::Release);
+        eprintln!("AIC_TRAY_STAGE={value}");
+    }
     fn record_status(prefix: &WindowsInstallPrefix, stage: u8, state: u8) {
         if prefix.write_tray_status(stage, state).is_err() {
             eprintln!("AIC_TRAY_STATUS_WRITE_REFUSED");
@@ -122,13 +125,22 @@ mod gui {
     fn display_error(text: &str) {
         let message = wide(text);
         let caption = wide("AI Commander");
-        unsafe { MessageBoxW(null_mut(), message.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR); }
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                message.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
 
     struct Instance(HANDLE);
     impl Drop for Instance {
         fn drop(&mut self) {
-            unsafe { CloseHandle(self.0); }
+            unsafe {
+                CloseHandle(self.0);
+            }
         }
     }
     fn one_instance(prefix: &WindowsInstallPrefix) -> Result<Instance> {
@@ -136,16 +148,25 @@ mod gui {
         let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
         let name = wide(&format!("Local\\AI-Commander-Tray-{}", &digest[..24]));
         let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-        ensure!(!handle.is_null(), "Could not reserve the same-account tray instance.");
+        ensure!(
+            !handle.is_null(),
+            "Could not reserve the same-account tray instance."
+        );
         let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let instance = Instance(handle);
-        ensure!(!existed, "AI Commander tray is already running for this installation.");
+        ensure!(
+            !existed,
+            "AI Commander tray is already running for this installation."
+        );
         Ok(instance)
     }
 
     fn verify_prefix(input: &Path) -> Result<(WindowsInstallPrefix, Launch, Instance)> {
         require_unprivileged("AI Commander tray must use the current ordinary Windows token")?;
-        ensure!(input.is_absolute(), "Expected an absolute installed prefix.");
+        ensure!(
+            input.is_absolute(),
+            "Expected an absolute installed prefix."
+        );
         phase(11);
         let mut prefix = WindowsInstallPrefix::open_existing(input)?;
         let current = std::env::current_exe()?.canonicalize()?;
@@ -158,41 +179,49 @@ mod gui {
         phase(14);
         let instance = one_instance(&prefix)?;
         let result = (|| -> Result<Launch> {
-        phase_at(&prefix, 12);
-        let record = prefix.launch_record()?;
-        let launch: Launch = serde_json::from_slice(record.bytes())?;
-        ensure!(launch.sha256.len() == 64 && launch.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid image digest.");
-        ensure!(!launch.name.is_empty() && !launch.name.chars().any(char::is_control), "Invalid device name.");
-        let origin = reqwest::Url::parse(&launch.relay)?.origin().ascii_serialization();
-        // Native agent will independently validate the exact relay policy. No
-        // network or user-supplied browser action happens in this preflight.
-        let _same_explicit_https_consent = launch.allow_remote_https;
-        launch.os_user_grant.validate_launch(
-            launch.version,
-            &current_os_user_subject()?,
-            &launch.root,
-            &origin,
-            LegacyScope {
-                allow_write: launch.allow_write,
-                commands: launch.commands.len(),
-                review_commands: launch.review_commands.len(),
-                additional_roots: launch.additional_roots.len(),
-            },
-        )?;
-        prefix.bind_dormant_anchor(&launch.root, &origin, &launch.os_user_grant)?;
-        let pair = prefix.dormant_pair_record()?;
-        let parsed: OsUserPairRecord = serde_json::from_slice(pair.bytes())?;
-        parsed.validate_local_binding(&launch.os_user_grant)?;
-        prefix.recheck_dormant_pair(&pair)?;
-        phase_at(&prefix, 13);
-        let claimed = prefix.verify_service_executable(&launch.sha256)?;
-        // Refuse an already active native operation before spawning a child.
-        // The child independently obtains the same lock; the brief transfer
-        // must never be treated as authority to bypass it.
-        let operation = prefix.lock_dormant_pair(true, &record)?;
-        drop(operation);
-        drop(claimed);
-        Ok(launch)
+            phase_at(&prefix, 12);
+            let record = prefix.launch_record()?;
+            let launch: Launch = serde_json::from_slice(record.bytes())?;
+            ensure!(
+                launch.sha256.len() == 64 && launch.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid image digest."
+            );
+            ensure!(
+                !launch.name.is_empty() && !launch.name.chars().any(char::is_control),
+                "Invalid device name."
+            );
+            let origin = reqwest::Url::parse(&launch.relay)?
+                .origin()
+                .ascii_serialization();
+            // Native agent will independently validate the exact relay policy. No
+            // network or user-supplied browser action happens in this preflight.
+            let _same_explicit_https_consent = launch.allow_remote_https;
+            launch.os_user_grant.validate_launch(
+                launch.version,
+                &current_os_user_subject()?,
+                &launch.root,
+                &origin,
+                LegacyScope {
+                    allow_write: launch.allow_write,
+                    commands: launch.commands.len(),
+                    review_commands: launch.review_commands.len(),
+                    additional_roots: launch.additional_roots.len(),
+                },
+            )?;
+            prefix.bind_dormant_anchor(&launch.root, &origin, &launch.os_user_grant)?;
+            let pair = prefix.dormant_pair_record()?;
+            let parsed: OsUserPairRecord = serde_json::from_slice(pair.bytes())?;
+            parsed.validate_local_binding(&launch.os_user_grant)?;
+            prefix.recheck_dormant_pair(&pair)?;
+            phase_at(&prefix, 13);
+            let claimed = prefix.verify_service_executable(&launch.sha256)?;
+            // Refuse an already active native operation before spawning a child.
+            // The child independently obtains the same lock; the brief transfer
+            // must never be treated as authority to bypass it.
+            let operation = prefix.lock_dormant_pair(true, &record)?;
+            drop(operation);
+            drop(claimed);
+            Ok(launch)
         })();
         match result {
             Ok(launch) => Ok((prefix, launch, instance)),
@@ -214,7 +243,10 @@ mod gui {
             && line.ends_with(b"s (no job resubmission).")
         {
             status.store(RECONNECTING, Ordering::Release);
-        } else if line == b"local runtime stop" || line == b"runtime authorization revoked" || line == b"runtime stopped by owner" {
+        } else if line == b"local runtime stop"
+            || line == b"runtime authorization revoked"
+            || line == b"runtime stopped by owner"
+        {
             status.store(STOPPING, Ordering::Release);
         }
     }
@@ -259,11 +291,18 @@ mod gui {
         taskbar_created: u32,
     }
     impl Controller {
-        fn launch(prefix: &Rc<WindowsInstallPrefix>, launch: &Launch, taskbar_created: u32) -> Result<Self> {
+        fn launch(
+            prefix: &Rc<WindowsInstallPrefix>,
+            launch: &Launch,
+            taskbar_created: u32,
+        ) -> Result<Self> {
             phase_at(prefix, 18);
             let launch_guard = prefix.launch_record()?;
             let verified: Launch = serde_json::from_slice(launch_guard.bytes())?;
-            ensure!(verified.sha256 == launch.sha256 && verified.os_user_grant == launch.os_user_grant, "Local authorization changed before launch.");
+            ensure!(
+                verified.sha256 == launch.sha256 && verified.os_user_grant == launch.os_user_grant,
+                "Local authorization changed before launch."
+            );
             let pair = prefix.dormant_pair_record()?;
             let parsed: OsUserPairRecord = serde_json::from_slice(pair.bytes())?;
             parsed.validate_local_binding(&verified.os_user_grant)?;
@@ -295,7 +334,15 @@ mod gui {
             // std supplies all three pipes requested above. If stdin is
             // unexpectedly missing, the child has no writer and will see EOF.
             ensure!(stop.is_some(), "Native owned-stop pipe unavailable.");
-            Ok(Self { prefix: Rc::clone(prefix), child: Some(child), stop, status, shown: CONNECTING, exiting: false, taskbar_created })
+            Ok(Self {
+                prefix: Rc::clone(prefix),
+                child: Some(child),
+                stop,
+                status,
+                shown: CONNECTING,
+                exiting: false,
+                taskbar_created,
+            })
         }
         fn request_exit(&mut self) {
             self.exiting = true;
@@ -362,14 +409,23 @@ mod gui {
     }
     fn show_status(hwnd: HWND) {
         let status = CONTROLLER.with(|slot| {
-            slot.borrow().as_ref().map(|c| c.status.load(Ordering::Acquire))
+            slot.borrow()
+                .as_ref()
+                .map(|c| c.status.load(Ordering::Acquire))
         });
         let message = wide(&format!(
             "{}.\nThis is your visible same-account AI Commander controller.\nConfirm device connectivity in the authenticated dashboard. Exit stops its owned native agent.",
             status_label(status.unwrap_or(FAILED))
         ));
         let title = wide("AI Commander status");
-        unsafe { MessageBoxW(hwnd, message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION); }
+        unsafe {
+            MessageBoxW(
+                hwnd,
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
     }
     fn begin_exit(hwnd: HWND) {
         let finished = CONTROLLER.with(|slot| {
@@ -382,7 +438,9 @@ mod gui {
             }
         });
         if finished {
-            unsafe { DestroyWindow(hwnd); }
+            unsafe {
+                DestroyWindow(hwnd);
+            }
         } else {
             // Tray remains visible while native cleanup proceeds.
             let _ = notify(hwnd, NIM_MODIFY, STOPPING);
@@ -415,13 +473,23 @@ mod gui {
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // Shell broadcasts this when the notification area is recreated.
         let recreated = CONTROLLER.with(|slot| {
-            slot.borrow().as_ref().is_some_and(|c| msg == c.taskbar_created)
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|c| msg == c.taskbar_created)
         });
         if recreated {
-            let status = CONTROLLER.with(|slot| slot.borrow().as_ref().unwrap().status.load(Ordering::Acquire));
+            let status = CONTROLLER.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .unwrap()
+                    .status
+                    .load(Ordering::Acquire)
+            });
             if !notify(hwnd, NIM_ADD, status) {
                 begin_exit(hwnd);
-                display_error("The notification area is unavailable. AI Commander is stopping safely.");
+                display_error(
+                    "The notification area is unavailable. AI Commander is stopping safely.",
+                );
             }
             return 0;
         }
@@ -445,31 +513,49 @@ mod gui {
             WM_TIMER => {
                 let (changed, destroy, status) = CONTROLLER.with(|slot| {
                     let mut slot = slot.borrow_mut();
-                    let Some(c) = slot.as_mut() else { return (false, false, FAILED); };
+                    let Some(c) = slot.as_mut() else {
+                        return (false, false, FAILED);
+                    };
                     c.tick();
                     let status = c.status.load(Ordering::Acquire);
                     let changed = c.shown != status;
                     c.shown = status;
-                    if changed { record_status(&c.prefix, 19, status); }
+                    if changed {
+                        record_status(&c.prefix, 19, status);
+                    }
                     (changed, c.exiting && c.child.is_none(), status)
                 });
                 if changed && !notify(hwnd, NIM_MODIFY, status) {
                     begin_exit(hwnd);
-                    display_error("The visible notification icon was lost. AI Commander is stopping safely.");
+                    display_error(
+                        "The visible notification icon was lost. AI Commander is stopping safely.",
+                    );
                 } else if destroy {
-                    unsafe { DestroyWindow(hwnd); }
+                    unsafe {
+                        DestroyWindow(hwnd);
+                    }
                 }
                 0
             }
-            WM_CLOSE => { begin_exit(hwnd); 0 }
-            WM_QUERYENDSESSION => { begin_exit(hwnd); 1 }
+            WM_CLOSE => {
+                begin_exit(hwnd);
+                0
+            }
+            WM_QUERYENDSESSION => {
+                begin_exit(hwnd);
+                1
+            }
             WM_ENDSESSION => {
-                if wp != 0 { begin_exit(hwnd); }
+                if wp != 0 {
+                    begin_exit(hwnd);
+                }
                 0
             }
             WM_DESTROY => {
                 CONTROLLER.with(|slot| {
-                    if let Some(c) = slot.borrow_mut().as_mut() { c.request_exit(); }
+                    if let Some(c) = slot.borrow_mut().as_mut() {
+                        c.request_exit();
+                    }
                 });
                 let _ = notify(hwnd, NIM_DELETE, STOPPED);
                 unsafe {
@@ -485,7 +571,10 @@ mod gui {
     pub fn run() -> Result<()> {
         phase(10);
         let mut args = std::env::args_os().skip(1);
-        ensure!(args.next().as_deref() == Some(std::ffi::OsStr::new("--prefix")), "Expected --prefix ABS.");
+        ensure!(
+            args.next().as_deref() == Some(std::ffi::OsStr::new("--prefix")),
+            "Expected --prefix ABS."
+        );
         let input = PathBuf::from(args.next().context("Missing installed prefix.")?);
         ensure!(args.next().is_none(), "Unexpected tray argument.");
         let (prefix, launch, _instance) = verify_prefix(&input)?;
@@ -495,16 +584,38 @@ mod gui {
         let class = wide("AICommanderVisibleTrayWindow");
         let title = wide("AI Commander tray");
         let instance = unsafe { GetModuleHandleW(null()) };
-        if instance.is_null() { record_status(&prefix, 15, FAILED); anyhow::bail!("Could not initialize Windows GUI."); }
+        if instance.is_null() {
+            record_status(&prefix, 15, FAILED);
+            anyhow::bail!("Could not initialize Windows GUI.");
+        }
         let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
         wc.hInstance = instance;
         wc.lpfnWndProc = Some(window_proc);
         wc.lpszClassName = class.as_ptr();
-        if unsafe { RegisterClassW(&wc) } == 0 { record_status(&prefix, 15, FAILED); anyhow::bail!("Could not register the visible tray window."); }
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            record_status(&prefix, 15, FAILED);
+            anyhow::bail!("Could not register the visible tray window.");
+        }
         let hwnd = unsafe {
-            CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null())
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            )
         };
-        if hwnd.is_null() { record_status(&prefix, 15, FAILED); anyhow::bail!("Could not create the tray window."); }
+        if hwnd.is_null() {
+            record_status(&prefix, 15, FAILED);
+            anyhow::bail!("Could not create the tray window.");
+        }
         phase_at(&prefix, 16);
         let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
         // Explorer may still be starting at sign-in. Never spawn an agent
@@ -518,26 +629,36 @@ mod gui {
                     break;
                 }
                 let now = Instant::now();
-                if now >= shell_deadline { break; }
-                thread::sleep(Duration::from_secs(1).min(shell_deadline.saturating_duration_since(now)));
+                if now >= shell_deadline {
+                    break;
+                }
+                thread::sleep(
+                    Duration::from_secs(1).min(shell_deadline.saturating_duration_since(now)),
+                );
             }
         }
         if !visible {
             record_status(&prefix, 16, FAILED);
-            unsafe { DestroyWindow(hwnd); }
+            unsafe {
+                DestroyWindow(hwnd);
+            }
             anyhow::bail!("Notification area unavailable; the native agent was not started.");
         }
         phase_at(&prefix, 17);
         if unsafe { SetTimer(hwnd, 1, 250, None) } == 0 {
             record_status(&prefix, 17, FAILED);
-            unsafe { DestroyWindow(hwnd); }
+            unsafe {
+                DestroyWindow(hwnd);
+            }
             anyhow::bail!("Status controller could not start; no native agent was started.");
         }
         let controller = match Controller::launch(&prefix, &launch, taskbar_created) {
             Ok(c) => c,
             Err(err) => {
                 record_status(&prefix, 18, FAILED);
-                unsafe { DestroyWindow(hwnd); }
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
                 return Err(err);
             }
         };
@@ -549,20 +670,29 @@ mod gui {
             if n <= 0 {
                 if n < 0 {
                     CONTROLLER.with(|slot| {
-                        if let Some(c) = slot.borrow_mut().as_mut() { c.request_exit(); }
+                        if let Some(c) = slot.borrow_mut().as_mut() {
+                            c.request_exit();
+                        }
                     });
                 }
                 break;
             }
-            unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         Ok(())
     }
     pub fn report_failure() -> i32 {
         // Safe phase identifier only. Never disclose paths or credentials.
-        let stage=FAILURE_STAGE.load(Ordering::Acquire);
+        let stage = FAILURE_STAGE.load(Ordering::Acquire);
         eprintln!("AIC_TRAY_FAILURE_STAGE={stage}");
-        display_error(&format!("AI Commander tray could not start: {} (stage {}). Existing pairing is unchanged. Check the normal installer or dashboard.",stage_label(stage),stage));
+        display_error(&format!(
+            "AI Commander tray could not start: {} (stage {}). Existing pairing is unchanged. Check the normal installer or dashboard.",
+            stage_label(stage),
+            stage
+        ));
         i32::from(stage)
     }
     #[cfg(test)]
@@ -575,7 +705,10 @@ mod gui {
             assert_eq!(s.load(Ordering::Acquire), CONNECTING);
             update_from_line(READY_LINE, &s);
             assert_eq!(s.load(Ordering::Acquire), READY);
-            update_from_line(b"Native runtime reconnecting after 2s (no job resubmission).", &s);
+            update_from_line(
+                b"Native runtime reconnecting after 2s (no job resubmission).",
+                &s,
+            );
             assert_eq!(s.load(Ordering::Acquire), RECONNECTING);
             update_from_line(READY_LINE, &s);
             assert_eq!(s.load(Ordering::Acquire), READY);
