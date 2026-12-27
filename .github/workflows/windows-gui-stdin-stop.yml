@@ -1,0 +1,32 @@
+name: Windows GUI-owned native resume stop
+on:
+  push:
+    branches: [test/windows-gui-stdin-stop-once]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if((git rev-parse HEAD^) -cne '977c8b0a2dfc6e3122ac27e3c2342f505a93aa65'){throw 'wrong native source'}
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+          if($LASTEXITCODE){throw 'pinned toolchain unavailable'}
+          cargo +1.91.1 fmt --all
+          git diff
+          foreach($p in @('src/bin/agent.rs','src/bin/agent/platform.rs','src/full_runtime_client.rs')){Write-Host "TESTED BLOB $p $(git hash-object $p)"}
+          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+          if($LASTEXITCODE){throw 'native compile failed'}
+          $agent=(Resolve-Path -LiteralPath target/debug/agent.exe).Path
+          Get-FileHash -LiteralPath $agent -Algorithm SHA256
+          & tests/windows_gui_stop_standard_account.ps1 -Agent $agent
