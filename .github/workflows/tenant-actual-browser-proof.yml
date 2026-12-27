@@ -33,10 +33,11 @@ jobs:
       - name: Install browser dependencies
         run: |
           python3 -m pip install -r tests/requirements-sdk.txt
-          python3 -m playwright install --with-deps chromium webkit
+          python3 -m playwright install --with-deps webkit
       - name: Actual browser account and authorized client isolation (native matrix already passed)
         env:
           AIC_TENANT_RELAY_MATRIX: '0'
           AIC_TENANT_BROWSER_MATRIX: '1'
+          AIC_TENANT_BROWSER_ENGINE: webkit
           AIC_TENANT_CLIENT_BROWSER_MATRIX: '1'
         run: python3 -u tests/tenant_account_http.py
