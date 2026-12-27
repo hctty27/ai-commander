@@ -96,7 +96,28 @@ fn main() -> anyhow::Result<()> {
     ensure!(moved_from.effective==fs::canonicalize(&primary)?.join("move.txt")&&moved_to.effective==fs::canonicalize(&secondary)?.join("moved.txt"));
     context.revalidate(&moved_from)?;
     context.revalidate(&moved_to)?;
-    println!("PASS missing write/mkdir/junction and move entry targets resolved; mutations not exercised by this resolver-only proof");
+    println!("PASS missing write/mkdir/junction and move entry targets resolved");
+    let alias=primary.join("ordinary-move-alias.txt");
+    fs::hard_link(primary.join("move.txt"),&alias)?;
+    let ordinary_alias=context.resolve(&alias,Entry)?;
+    ensure!(context.same_existing_entry(&moved_from,&ordinary_alias)?);
+    ensure!(context.move_existing_entry(&moved_from,&moved_to).is_err(),"ambiguous hardlinked source unexpectedly moved");
+    drop(ordinary_alias);
+    fs::remove_file(&alias)?;
+    context.move_existing_entry(&moved_from,&moved_to)?;
+    let post=context.resolve(Path::new("../secondary/moved.txt"),Entry)?;
+    ensure!(context.same_existing_entry(&moved_from,&post)? && fs::read_to_string(secondary.join("moved.txt"))?=="MOVE SENTINEL" && !primary.join("move.txt").exists());
+    println!("PASS held native cross-parent no-replace move, exact source identity and bytes retained");
+    let occupied_source=primary.join("occupied-source.txt");
+    let occupied_target=secondary.join("occupied-target.txt");
+    fs::write(&occupied_source,b"SOURCE")?;
+    let source=context.resolve(&occupied_source,Entry)?;
+    let target=context.resolve(&occupied_target,Entry)?;
+    fs::write(&occupied_target,b"COMPETITOR")?;
+    ensure!(context.move_existing_entry(&source,&target).is_err());
+    ensure!(fs::read(&occupied_source)?==b"SOURCE"&&fs::read(&occupied_target)?==b"COMPETITOR");
+    drop(source);drop(target);drop(post);
+    println!("PASS raced occupied target refused without mutation");
 
     // The parent pin must stop directory rename; a changed leaf must be
     // detected by revalidate. This is not an operation-atomic mutation proof.
