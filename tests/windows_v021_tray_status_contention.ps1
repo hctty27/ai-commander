@@ -49,6 +49,8 @@ foreach($name in $names){
 }
 $utf8=[Text.UTF8Encoding]::new($false)
 $path=Join-Path $prefix 'tray-status.txt'
+$replacement=Join-Path $prefix 'new-status.txt';$alias=Join-Path $prefix 'alias.txt'
+$race=$null;$ready=$null
 function Mark([int]$stage,[int]$state){return ("AIC_TRAY_STATUS_V1"+[char]10+("stage={0:00}" -f $stage)+[char]10+"state=$state"+[char]10)}
 function WritePrivate([string]$target,[string]$text){
  if(Test-Path -LiteralPath $target){throw 'Synthetic status test must create a new file'}
@@ -61,6 +63,22 @@ function WritePrivate([string]$target,[string]$text){
  [IO.File]::SetAccessControl($target,$acl)
 }
 function RemoveExact([string]$target){if(Test-Path -LiteralPath $target){[IO.File]::Delete($target)}}
+function WriteWriterDiagnostic($exception){
+ $e=$exception
+ while($e -and $e -isnot [AggregateException]){$e=$e.InnerException}
+ if($e -is [AggregateException]){
+   foreach($inner in $e.Flatten().InnerExceptions){
+     $native=if($inner -is [ComponentModel.Win32Exception]){$inner.NativeErrorCode}else{-1}
+     Write-Output ('WRITER_FAILURE type='+$inner.GetType().FullName+' native_error='+$native+' hresult='+$inner.HResult)
+   }
+ }else{
+   Write-Output ('WRITER_FAILURE type='+$exception.GetType().FullName+' hresult='+$exception.HResult)
+ }
+}
+function WaitWriter($task,[int]$milliseconds,[string]$label){
+ try{Assert ($task.Wait($milliseconds)) $label}catch{WriteWriterDiagnostic $_.Exception;throw}
+}
+try{
 $started=[DateTime]::UtcNow.AddSeconds(-2)
 Assert ($null -eq (ReadFreshTrayStatus $started)) 'missing status not ready'
 WritePrivate $path (Mark 19 1)
@@ -104,7 +122,7 @@ public static class AicStatusRaceFixture {
  }
 }
 "@
-$replacement=Join-Path $prefix 'new-status.txt';WritePrivate $replacement (Mark 19 1)
+WritePrivate $replacement (Mark 19 1)
 $ready=[Threading.ManualResetEventSlim]::new($false);$race=[AicStatusRaceFixture]::Begin($path,$replacement,180,$ready)
 Assert ($ready.Wait(5000)) 'actual writer holds DELETE access with SHARE_READ'
 $got32=$false
@@ -112,19 +130,19 @@ try{$f=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileS
 Assert $got32 'actual original reader hits Win32 sharing violation 32'
 $status=ReadFreshTrayStatus $started
 Assert ($null -eq $status -or ($status.Stage -eq 19 -and $status.State -in @(0,1))) 'actual contention reader never throws or invents readiness'
-Assert ($race.Wait(3000)) 'actual same-volume writer replacement completed'
+WaitWriter $race 3000 'actual same-volume writer replacement completed'
 $status=ReadFreshTrayStatus $started
 Assert ($status.Stage -eq 19 -and $status.State -eq 1 -and -not(Test-Path -LiteralPath $replacement)) 'fresh exact replaced status is ready'
-$ready.Dispose()
+$ready.Dispose();$ready=$null
 # Persistent short-duration contention exhausts only inner four attempts;
 # outer startup poll can continue. No change to share mask.
 $ready=[Threading.ManualResetEventSlim]::new($false);$race=[AicStatusRaceFixture]::Begin($path,$null,2200,$ready)
 Assert ($ready.Wait(5000)) 'actual second writer hold'
 $watch=[Diagnostics.Stopwatch]::StartNew();$status=ReadFreshTrayStatus $started;$watch.Stop()
 Assert ($null -eq $status -and -not $race.IsCompleted -and $watch.ElapsedMilliseconds -lt 1800) 'bounded sharing retry exhausted as not-ready, not terminal'
-Assert ($race.Wait(5000)) 'actual writer released'
+WaitWriter $race 5000 'actual writer released'
 Assert ((ReadFreshTrayStatus $started).State -eq 1) 'ready restored after actual hold release'
-$ready.Dispose()
+$ready.Dispose();$ready=$null
 Assert (-not(IsTraySharingViolation ([UnauthorizedAccessException]::new('denied'))) -and -not(IsTraySharingViolation ([IO.IOException]::new('generic failure'))) -and -not(IsTraySharingViolation ([System.ComponentModel.Win32Exception]::new(5)))) 'only sharing error retried, denied/generic errors terminal'
 function ExpectTerminal([string]$label){
  $caught=$false
@@ -139,7 +157,7 @@ $rule=[Security.AccessControl.FileSystemAccessRule]::new(([Security.Principal.Se
 $acl.AddAccessRule($rule);[IO.File]::SetAccessControl($path,$acl)
 ExpectTerminal 'wrong owner-private ACL terminal'
 RemoveExact $path;WritePrivate $path (Mark 19 1)
-$alias=Join-Path $prefix 'alias.txt';New-Item -ItemType HardLink -Path $alias -Target $path -ErrorAction Stop|Out-Null
+New-Item -ItemType HardLink -Path $alias -Target $path -ErrorAction Stop|Out-Null
 ExpectTerminal 'actual hardlink identity terminal'
 Assert ([IO.File]::ReadAllText($alias) -ceq (Mark 19 1)) 'hardlink control bytes not mutated'
 RemoveExact $alias;RemoveExact $path
@@ -148,6 +166,28 @@ WritePrivate $path (Mark 19 1)
 Assert ((ReadFreshTrayStatus $started).State -eq 1) 'valid owner-private status still works after terminal controls'
 RemoveExact $path
 Write-Output 'PASS actual sharing violation bounded retry and exact held status guards'
+}finally{
+ # Never race cleanup against the exact synthetic writer.
+ if($race -and -not $race.IsCompleted){
+   try{$null=$race.Wait(5000)}catch{WriteWriterDiagnostic $_.Exception}
+   if(-not $race.IsCompleted){throw 'Exact synthetic writer still active; no force owner cleanup'}
+ }
+ if($ready){$ready.Dispose()}
+ # The ordinary owner, not the runner admin, removes only the three known
+ # disposable fixture leaves. Unknown entries or wrong ownership refuse.
+ foreach($target in @($alias,$replacement,$path)){
+   if(Test-Path -LiteralPath $target){
+     $entry=Get-Item -LiteralPath $target -Force
+     if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected synthetic cleanup reparse point'}
+     $owner=if($entry.PSIsContainer){[IO.Directory]::GetAccessControl($target,[Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value}else{[IO.File]::GetAccessControl($target,[Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value}
+     if($owner -cne $sid){throw 'Unexpected synthetic cleanup owner'}
+     if($entry.PSIsContainer){[IO.Directory]::Delete($target,$false)}else{[IO.File]::Delete($target)}
+   }
+ }
+ if(@([IO.Directory]::GetFileSystemEntries($prefix)).Count){throw 'Unexpected synthetic status directory contents; no broad removal'}
+ [IO.Directory]::Delete($prefix,$false)
+ Write-Output 'PASS exact ordinary owner status leaves cleaned'
+}
 '@
  $workerPath=Join-Path $base 'worker.ps1';[IO.File]::WriteAllText($workerPath,$body.Replace('__BASE__',$base).Replace('__SID__',$sid),[Text.UTF8Encoding]::new($true))
  $tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)|Out-Null
@@ -158,14 +198,20 @@ Write-Output 'PASS actual sharing violation bounded retry and exact held status 
  $worker.WaitForExit()
  Get-Content -LiteralPath (Join-Path $base 'worker.out')
  if(Test-Path -LiteralPath (Join-Path $base 'worker.err')){Get-Content -LiteralPath (Join-Path $base 'worker.err')}
- Assert ($worker.ExitCode -eq 0 -and (Get-Content -LiteralPath (Join-Path $base 'worker.out')) -ccontains 'PASS actual sharing violation bounded retry and exact held status guards') 'actual ordinary status proof completed'
+ $report=Get-Content -LiteralPath (Join-Path $base 'worker.out')
+ Assert ($worker.ExitCode -eq 0 -and $report -ccontains 'PASS actual sharing violation bounded retry and exact held status guards' -and $report -ccontains 'PASS exact ordinary owner status leaves cleaned') 'actual ordinary status proof completed'
 }catch{$failure=$_.Exception.Message;Write-Output ('FAIL '+$failure)}
 finally{
  if($worker -and -not $worker.HasExited){throw 'Exact fixture worker active; no force cleanup/account change'}
  if($worker){$worker.Dispose()}
  if($account){
+   if(Test-Path -LiteralPath (Join-Path $base 'status')){throw 'Exact owner status cleanup not confirmed; no admin account/file mutation'}
    $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
-   if($profile){if($profile.Loaded -or $profile.Special){$failure='Exact synthetic profile retained; no force unload'}else{$profile|Remove-CimInstance -ErrorAction Stop}}
+   if($profile){
+     $until=[DateTime]::UtcNow.AddSeconds(5)
+     while($profile.Loaded -and -not $profile.Special -and [DateTime]::UtcNow -lt $until){Start-Sleep -Milliseconds 200;$profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"}
+     if($profile){if($profile.Loaded -or $profile.Special){$failure='Exact synthetic profile retained; no force unload'}else{$profile|Remove-CimInstance -ErrorAction Stop}}
+   }
    Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction Stop
  }
  if(Test-Path -LiteralPath $base){Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop}
