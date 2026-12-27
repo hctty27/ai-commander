@@ -14,7 +14,7 @@ mod agent_platform;
 mod gui {
     use crate::agent_platform::require_unprivileged;
     use ai_commander::{
-        agent_state::{OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject},
+        agent_state::{MappedArtifact, OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject},
         local_policy::os_user::{LegacyScope, OsUserReceiptV3},
     };
     use anyhow::{Context, Result, ensure};
@@ -163,10 +163,12 @@ mod gui {
     struct Instance {
         mutex: HANDLE,
         show: HANDLE,
+        stop: HANDLE,
     }
     impl Drop for Instance {
         fn drop(&mut self) {
             unsafe {
+                CloseHandle(self.stop);
                 CloseHandle(self.show);
                 CloseHandle(self.mutex);
             }
@@ -195,6 +197,25 @@ mod gui {
             descriptor: *mut *mut core::ffi::c_void,
         ) -> u32;
         fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, text: *mut *mut u16) -> i32;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut core::ffi::c_void,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+        fn GetAclInformation(
+            acl: *mut core::ffi::c_void,
+            information: *mut core::ffi::c_void,
+            length: u32,
+            class: i32,
+        ) -> i32;
+        fn GetAce(
+            acl: *mut core::ffi::c_void,
+            index: u32,
+            ace: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn IsValidSid(sid: *mut core::ffi::c_void) -> i32;
+        fn GetLengthSid(sid: *mut core::ffi::c_void) -> u32;
+        fn EqualSid(left: *mut core::ffi::c_void, right: *mut core::ffi::c_void) -> i32;
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -235,6 +256,9 @@ mod gui {
         if result != 0 || owner.is_null() {
             return false;
         }
+        sid_matches(owner, sid)
+    }
+    fn sid_matches(owner: *mut core::ffi::c_void, sid: &str) -> bool {
         let mut text = null_mut();
         if unsafe { ConvertSidToStringSidW(owner, &mut text) } == 0 || text.is_null() {
             return false;
@@ -257,6 +281,85 @@ mod gui {
         drop(allocation);
         matches
     }
+    // The stop request is a held same-account kernel object, never a
+    // recyclable HWND/message or process termination. The DACL must be
+    // protected and have exactly one noninherited ordinary-owner allow ACE.
+    // Do not treat an arbitrary named event merely owned by the caller as
+    // an authorized stop channel.
+    fn exact_stop_acl(handle: HANDLE, sid: &str) -> bool {
+        let mut owner = null_mut();
+        let mut dacl = null_mut();
+        let mut descriptor = LocalMemory(null_mut());
+        let result = unsafe {
+            GetSecurityInfo(
+                handle,
+                6, // SE_KERNEL_OBJECT
+                5, // OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor.0,
+            )
+        };
+        if result != 0 || owner.is_null() || dacl.is_null() || descriptor.0.is_null()
+            || !sid_matches(owner, sid) {
+            return false;
+        }
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        let mut info = [0u32; 3]; // ACL_SIZE_INFORMATION
+        let mut ace = null_mut();
+        unsafe {
+            if GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
+                || control & 0x1004 != 0x1004 // SE_DACL_PROTECTED | SE_DACL_PRESENT
+                || GetAclInformation(dacl, info.as_mut_ptr().cast(), 12, 2) == 0
+                || info[0] != 1
+                || GetAce(dacl, 0, &mut ace) == 0
+                || ace.is_null()
+            {
+                return false;
+            }
+            let p = ace.cast::<u8>();
+            // ACCESS_ALLOWED_ACE: header (type, flags, size), mask, SID.
+            let size = u16::from_le_bytes([*p.add(2), *p.add(3)]) as u32;
+            if *p != 0 || *p.add(1) != 0 || size < 16 {
+                return false;
+            }
+            let mask = std::ptr::read_unaligned(p.add(4).cast::<u32>());
+            // Generic all can be mapped by the kernel to EVENT_ALL_ACCESS.
+            if !matches!(mask, 0x1000_0000 | 0x001f_0003) {
+                return false;
+            }
+            let member = p.add(8).cast();
+            IsValidSid(member) != 0
+                && GetLengthSid(member) == size - 8
+                && EqualSid(owner, member) != 0
+        }
+    }
+
+    fn stop_event_name(identity: &str) -> Vec<u16> {
+        let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
+        wide(&format!("Local\\AI-Commander-Tray-{}-GracefulStop", &digest[..24]))
+    }
+
+    fn request_named_stop(sid: &str, identity: &str) -> Result<()> {
+        let name = stop_event_name(identity);
+        // READ_CONTROL | EVENT_MODIFY_STATE. No DELETE, WRITE_DAC or
+        // termination rights, no creation of an absent endpoint.
+        let event = NamedHandle(unsafe { OpenEventW(0x0002_0002, 0, name.as_ptr()) });
+        ensure!(
+            !event.0.is_null() && exact_stop_acl(event.0, sid),
+            "Exact owner-bound graceful stop endpoint unavailable."
+        );
+        ensure!(unsafe { SetEvent(event.0) } != 0, "Could not submit graceful stop request.");
+        Ok(())
+    }
+
+    fn take_stop_request(instance: &Instance) -> bool {
+        unsafe { WaitForSingleObject(instance.stop, 0) == 0 }
+    }
+
     fn reserve_instance(sid: &str, identity: &str) -> Result<InstanceState> {
         let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
         let name = wide(&format!("Local\\AI-Commander-Tray-{}", &digest[..24]));
@@ -305,17 +408,65 @@ mod gui {
             !show.0.is_null() && !event_existed && named_owner(show.0, sid),
             "Could not reserve the visible tray notification."
         );
+        let stop_name = stop_event_name(identity);
+        // Auto-reset: a request while the user is in an explicit pairing
+        // transaction is consumed/refused, not applied later unexpectedly.
+        let mut stop = NamedHandle(unsafe { CreateEventW(&sa, 0, 0, stop_name.as_ptr()) });
+        let stop_existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        ensure!(
+            !stop.0.is_null() && !stop_existed && exact_stop_acl(stop.0, sid),
+            "Could not reserve the exact owner-bound graceful stop endpoint."
+        );
         let result = Instance {
             mutex: mutex.0,
             show: show.0,
+            stop: stop.0,
         };
         mutex.0 = null_mut();
         show.0 = null_mut();
+        stop.0 = null_mut();
         Ok(InstanceState::Primary(result))
     }
     fn one_instance(prefix: &WindowsInstallPrefix) -> Result<InstanceState> {
         let identity = format!("{}|{}", prefix.owner_sid(), prefix.path().display());
         reserve_instance(prefix.owner_sid(), &identity)
+    }
+
+    fn request_stop_cli() -> Result<()> {
+        require_unprivileged("Graceful tray stop requires the current ordinary Windows token")?;
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        ensure!(
+            args.len() == 5 && args[0] == "--request-stop" && args[1] == "--prefix" && args[3] == "--sha256",
+            "Expected --request-stop --prefix ABS --sha256 HEX."
+        );
+        let input = PathBuf::from(&args[2]);
+        ensure!(input.is_absolute(), "Expected an absolute installed prefix.");
+        let expected = args[4].to_str().context("Invalid exact tray SHA-256.")?;
+        ensure!(expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "Invalid exact tray SHA-256.");
+        let prefix = WindowsInstallPrefix::open_existing(&input)?;
+        let current = std::env::current_exe()?.canonicalize()?;
+        let leaf = prefix.path().join("agent-tray.exe");
+        use std::os::windows::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(&leaf)?;
+        ensure!(
+            metadata.is_file() && metadata.file_attributes() & 0x400 == 0
+                && current == leaf.canonicalize()?,
+            "Run the exact installed AI Commander tray."
+        );
+        let mapped = MappedArtifact::open()?;
+        ensure!(mapped.digest()? == expected, "Exact tray image checksum mismatch.");
+        let identity = format!("{}|{}", prefix.owner_sid(), prefix.path().display());
+        request_named_stop(prefix.owner_sid(), &identity)
+    }
+
+    pub fn request_mode() -> Option<i32> {
+        if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--request-stop")) {
+            return None;
+        }
+        // A request submitted is NOT proof the runtime is stopped. The
+        // owning caller must wait for the exact tray and native lock.
+        Some(if request_stop_cli().is_ok() { 0 } else { 125 })
     }
 
     fn verify_prefix(
@@ -845,6 +996,16 @@ mod gui {
             PairView::Idle(self.pair)
         }
         fn tick(&mut self) {
+            if !self.exiting && take_stop_request(&self.instance) {
+                // Do not interrupt an in-flight explicit pairing mutation
+                // or confirmation. The installer waits and falls back to
+                // visible manual Exit on refusal/timeout; no delayed request.
+                if self.confirm.is_none() && self.pending.is_none()
+                    && self.control.as_ref().is_none_or(|c| c.action == PairAction::Status)
+                {
+                    self.request_exit();
+                }
+            }
             if self.status.load(Ordering::Acquire) == READY
                 && self.shown != READY
                 && self.pair == PairState::Unknown
@@ -2179,6 +2340,10 @@ mod gui {
             return Ok(());
         };
         let prefix = Rc::new(prefix);
+        if take_stop_request(&instance_guard) {
+            record_status(&prefix, 14, STOPPED);
+            return Ok(());
+        }
 
         phase_at(&prefix, 15);
         let class = wide("AICommanderVisibleTrayWindow");
@@ -2229,6 +2394,11 @@ mod gui {
         let shell_deadline = Instant::now() + Duration::from_secs(30);
         if taskbar_created != 0 {
             loop {
+                if take_stop_request(&instance_guard) {
+                    record_status(&prefix, 16, STOPPED);
+                    unsafe { DestroyWindow(hwnd); }
+                    return Ok(());
+                }
                 if notify(hwnd, NIM_ADD, CONNECTING) {
                     visible = true;
                     break;
@@ -2256,6 +2426,11 @@ mod gui {
                 DestroyWindow(hwnd);
             }
             anyhow::bail!("Status controller could not start; no native agent was started.");
+        }
+        if take_stop_request(&instance_guard) {
+            record_status(&prefix, 17, STOPPED);
+            unsafe { DestroyWindow(hwnd); }
+            return Ok(());
         }
         let controller =
             match Controller::launch(&prefix, launch, instance_guard, paired, taskbar_created) {
@@ -2568,6 +2743,42 @@ mod gui {
             ));
         }
         #[test]
+        fn actual_owner_bound_graceful_stop_event_refuses_wrong_identity_and_acl() {
+            let subject = current_os_user_subject().unwrap();
+            let sid = subject.as_str().strip_prefix("sid:").unwrap();
+            let identity = format!("synthetic-tray-stop-{}", uuid::Uuid::new_v4());
+            let InstanceState::Primary(instance) = reserve_instance(sid, &identity).unwrap() else {
+                panic!("fresh graceful stop fixture must be primary");
+            };
+            assert!(!take_stop_request(&instance));
+            assert!(request_named_stop(sid, &format!("{identity}-wrong")).is_err());
+            // A different claimed owner must not be accepted, even when
+            // the current ordinary account can open the object handle.
+            assert!(request_named_stop("S-1-5-18", &identity).is_err());
+            assert!(!take_stop_request(&instance));
+            request_named_stop(sid, &identity).unwrap();
+            assert!(take_stop_request(&instance));
+            assert!(!take_stop_request(&instance));
+            let hostile_identity = format!("synthetic-tray-stop-{}", uuid::Uuid::new_v4());
+            let name = stop_event_name(&hostile_identity);
+            let sddl = wide(&format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GR;;;WD)"));
+            let mut descriptor = LocalMemory(null_mut());
+            assert_ne!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor.0, null_mut()) }, 0);
+            let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: 0,
+            };
+            let hostile = NamedHandle(unsafe { CreateEventW(&sa, 0, 0, name.as_ptr()) });
+            assert!(!hostile.0.is_null());
+            assert!(request_named_stop(sid, &hostile_identity).is_err());
+            assert_eq!(unsafe { WaitForSingleObject(hostile.0, 0) }, 258);
+            assert!(reserve_instance(sid, &hostile_identity).is_err());
+            assert!(!take_stop_request(&instance));
+            println!("PASS actual owner-bound named stop event; wrong identity, owner and overbroad DACL refused");
+        }
+
+        #[test]
         fn native_pairing_results_require_exact_marker_success_and_complete_output() {
             let mut out = PairOutput::default();
             out.line(b"runtime authorization revoked");
@@ -2781,6 +2992,49 @@ mod gui {
                     && c.status.load(Ordering::Acquire) == READY
                     && mock.join("old-active.marker").is_file()
             });
+            if std::env::var("AIC_TRAY_GRACEFUL_STOP_FIXTURE").as_deref() == Ok("disposable-ci") {
+                let tray = prefix_path.join("agent-tray.exe");
+                let digest = format!("{:x}", Sha256::digest(std::fs::read(&tray).unwrap()));
+                let invoke = |candidate: &Path, expected: &str| {
+                    let mut p = Command::new(&tray)
+                        .args(["--request-stop", "--prefix"])
+                        .arg(candidate)
+                        .args(["--sha256", expected])
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn().unwrap();
+                    let until = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if let Some(status) = p.try_wait().unwrap() {
+                            break status.code();
+                        }
+                        assert!(Instant::now() < until, "exact request helper timeout");
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                };
+                assert_eq!(invoke(&prefix_path, &"0".repeat(64)), Some(125));
+                assert_eq!(invoke(&lab.join("unexpected-prefix"), &digest), Some(125));
+                assert!(CONTROLLER.with(|slot| !slot.borrow().as_ref().unwrap().exiting));
+                check_preserved();
+                let pid: u32 = std::fs::read_to_string(mock.join("owned-process.pid"))
+                    .unwrap().trim().parse().unwrap();
+                let process = NamedHandle(unsafe {
+                    windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, pid)
+                });
+                assert!(!process.0.is_null());
+                assert_eq!(unsafe { WaitForSingleObject(process.0, 0) }, 258);
+                assert_eq!(invoke(&prefix_path, &digest), Some(0));
+                drive("exact installed owner-bound stop helper gracefully stops actual native runtime", &|c| c.exiting && c.idle());
+                assert_eq!(unsafe { WaitForSingleObject(process.0, 5000) }, 0);
+                check_preserved();
+                assert_eq!(invoke(&prefix_path, &digest), Some(0)); // endpoint still held until controller exits
+                CONTROLLER.with(|slot| *slot.borrow_mut() = None);
+                assert_eq!(invoke(&prefix_path, &digest), Some(125));
+                close_panel();
+                unsafe { DestroyWindow(owner); }
+                println!("PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused");
+                return;
+            }
             std::fs::write(mock.join("status-fault"), "403").unwrap();
             ask_pair(owner, PairAction::Status);
             drive(
@@ -2903,6 +3157,9 @@ mod gui {
 }
 #[cfg(windows)]
 fn main() {
+    if let Some(code) = gui::request_mode() {
+        std::process::exit(code);
+    }
     if gui::run().is_err() {
         std::process::exit(gui::report_failure());
     }
