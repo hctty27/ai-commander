@@ -1,0 +1,66 @@
+name: Hosted v0.2.1 exact activation server artifact
+on:
+  push:
+    branches: ['experiment/host-activation-v021']
+permissions:
+  contents: read
+jobs:
+  exact-activation-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate exact activation product source and isolated proof
+        run: |
+          set -euo pipefail
+          source=91d08c0c4c209517b6b3ed81e5799e18e4ac7176
+          test "$(git rev-parse HEAD^)" = "$source"
+          test "$(git rev-parse "$source^{tree}")" = d27846af5ccb72413137f6af63867ffa8537a6a2
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/host-activation-v021.yml tests/host_activation_v021.py"
+          cp tests/host_activation_v021.py "$RUNNER_TEMP/host_activation_v021.py"
+          git checkout --detach "$source"
+          test -z "$(git status --porcelain)"
+          git rev-parse HEAD HEAD^{tree}
+          git ls-tree HEAD src/relay.rs scripts/install-remote-linux-v0.2.0.sh scripts/install-remote-windows-v0.2.0.ps1 scripts/install-remote-windows-v0.2.1.ps1 web/dashboard.js web/dashboard.js.gz web/dashboard.js.br web/dashboard_etags.rs web/dashboard.css web/dashboard.css.gz web/dashboard.css.br web/index.html
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Build exactly once actual static activation host server
+        run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin server
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          AIC_RELEASE_VERSION: v0.2.1
+      - name: Verify actual static server HTTP routes and compressed dashboard bytes
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/x86_64-unknown-linux-musl/release/server"
+          file "$bin"
+          readelf -l "$bin" > "$RUNNER_TEMP/activation-readelf.txt"
+          ! grep -q INTERP "$RUNNER_TEMP/activation-readelf.txt"
+          python3 -u "$RUNNER_TEMP/host_activation_v021.py" "$bin"
+          mkdir "$RUNNER_TEMP/host-activation"
+          cp "$bin" "$RUNNER_TEMP/host-activation/server"
+          cd "$RUNNER_TEMP/host-activation"
+          sha256sum server > SERVER-SHA256SUMS
+          printf '%s\n' 'source=91d08c0c4c209517b6b3ed81e5799e18e4ac7176' 'tree=d27846af5ccb72413137f6af63867ffa8537a6a2' 'device_release_source=e80b8d880de9a531598e7e0272b1f40383990464' 'target=x86_64-unknown-linux-musl' 'version=v0.2.1' > BUILD-INFO.txt
+          cat BUILD-INFO.txt SERVER-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-activation-server-v0.2.1-91d08c0
+          path: ${{ runner.temp }}/host-activation/
+          if-no-files-found: error
+          retention-days: 7
