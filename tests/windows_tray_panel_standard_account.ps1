@@ -46,7 +46,7 @@ Write-Output 'PASS actual HWND modeless repeat/focus, close/reopen, live state c
  if(!$worker.WaitForExit(60000)){throw 'Actual ordinary panel proof deadline; no force stop'}
  $worker.WaitForExit()
  $output=Get-Content -LiteralPath $out -Raw;Write-Output $output;Get-Content -LiteralPath $err
- if($output -notmatch 'test result: ok\. 3 passed;' -or $output -notmatch 'actual native UI resources GDI/USER/working/private bytes'){throw 'Expected three exact GUI tests and resource snapshot missing'}
+ if($output -notmatch 'test result: ok\. 6 passed;' -or $output -notmatch 'actual native UI resources GDI/USER/working/private bytes'){throw 'Expected six exact GUI tests and resource snapshot missing'}
  if($worker.ExitCode -ne 0){throw 'Actual ordinary panel proof failed'}
 }finally{
  if($worker -and -not $worker.HasExited){throw 'Exact synthetic worker active; no force cleanup'}
