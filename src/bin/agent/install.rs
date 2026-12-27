@@ -18,7 +18,7 @@ const STATE: &str = "state";
 const UPGRADE: &str = ".upgrade.json";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, non-root):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX] # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -473,12 +473,13 @@ fn replace_verified(
 }
 pub fn upgrade(args: &[String]) -> Result<()> {
     nonroot()?;
-    let (mut prefix, mut digest) = (None, None);
+    let (mut prefix, mut digest, mut from_digest) = (None, None, None);
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         let slot = match flag.as_str() {
             "--prefix" => &mut prefix,
             "--sha256" => &mut digest,
+            "--from-sha256" => &mut from_digest,
             _ => anyhow::bail!("unknown upgrade option {flag}"),
         };
         ensure!(slot.is_none(), "duplicate {flag}");
@@ -486,6 +487,7 @@ pub fn upgrade(args: &[String]) -> Result<()> {
     }
     let prefix = prefix_path(Path::new(&prefix.context("missing --prefix")?))?;
     let digest = validate_digest(&digest.context("missing --sha256")?)?;
+    let from_digest = from_digest.as_deref().map(validate_digest).transpose()?;
     let mut source = File::open("/proc/self/exe")?;
     ensure!(
         copy_hash(&mut source, None)? == digest,
@@ -505,6 +507,16 @@ pub fn upgrade(args: &[String]) -> Result<()> {
         "installed executable is not executable"
     );
     let installed_digest = copy_hash(&mut installed, None)?;
+    // Optional compare-and-swap for a version-aware online wrapper. Under
+    // the same live-state lock, refuse a race before touching the journal.
+    // During journal recovery the caller observes the actual binary, which
+    // may already be the new artifact; existing journal rules still apply.
+    ensure!(
+        from_digest
+            .as_deref()
+            .is_none_or(|expected| expected == installed_digest),
+        "installed executable changed since upgrade confirmation"
+    );
     let journal = if journal_exists(&prefix)? {
         let journal = read_journal(&prefix)?;
         ensure!(

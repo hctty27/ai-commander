@@ -14,7 +14,7 @@ use std::{
 const STATE: &str = "state";
 const BINARY: &str = "agent.exe";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX]  # stopped device, independently verified target; retry same artifact after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -289,12 +289,13 @@ fn decode_journal(bytes: &[u8], prefix: &WindowsInstallPrefix) -> Result<Upgrade
 
 pub fn upgrade(args: &[String]) -> Result<()> {
     require_unprivileged("upgrade as a dedicated non-admin device user")?;
-    let (mut path, mut digest) = (None, None);
+    let (mut path, mut digest, mut from_digest) = (None, None, None);
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         let slot = match flag.as_str() {
             "--prefix" => &mut path,
             "--sha256" => &mut digest,
+            "--from-sha256" => &mut from_digest,
             _ => anyhow::bail!("unknown upgrade option {flag}"),
         };
         ensure!(slot.is_none(), "duplicate {flag}");
@@ -304,6 +305,7 @@ pub fn upgrade(args: &[String]) -> Result<()> {
     ensure!(path.is_absolute(), "--prefix must be absolute");
     text_path(&path)?;
     let digest = validate_digest(&digest.context("missing --sha256")?)?;
+    let from_digest = from_digest.as_deref().map(validate_digest).transpose()?;
     let source = MappedArtifact::open()?;
     ensure!(
         source.digest()? == digest,
@@ -323,6 +325,16 @@ pub fn upgrade(args: &[String]) -> Result<()> {
     // The actual stopped executable is held no-write/no-delete during its
     // checksum verification and until the immediate native identity check.
     let installed = prefix.installed_executable()?;
+    // Optional compare-and-swap for a version-aware online wrapper. Under
+    // the same live-state lock, refuse a race before touching the journal.
+    // During journal recovery the caller observes the actual binary, which
+    // may already be the new artifact; existing journal rules still apply.
+    ensure!(
+        from_digest
+            .as_deref()
+            .is_none_or(|expected| expected == installed.digest()),
+        "installed executable changed since upgrade confirmation"
+    );
     let (journal, receipt) = if let Some(receipt) = prefix.journal_record()? {
         let journal = decode_journal(receipt.bytes(), &prefix)?;
         ensure!(
