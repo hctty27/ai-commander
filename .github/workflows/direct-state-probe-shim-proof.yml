@@ -1,0 +1,23 @@
+name: Direct state probe compile proof
+on:
+  push:
+    branches: ['experiment/direct-state-probe-shim-*']
+permissions:
+  contents: read
+jobs:
+  compile:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Compile actual direct state test harnesses
+        run: cargo test --locked --no-default-features --features device-runtime --test windows_state_runtime_probe --test windows_state_history_probe --no-run
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
