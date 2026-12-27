@@ -1054,6 +1054,34 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         moved=child_dir/'moved.txt'
         native_tool('move_file',{'source':str(created),'destination':str(moved)})
         check('actual native ordinary move preserved bytes',not created.exists() and moved.read_bytes()==b'beta')
+        # Existing bounded native search now uses per-operand held path
+        # guards and the same exact authorized generation as file/process.
+        search_visible=other_root/'visible-search.txt'
+        search_ignored=other_root/'ignored-search.txt'
+        search_visible.write_text('native-search-visible-marker\n',encoding='utf8')
+        search_ignored.write_text('native-search-visible-marker\n',encoding='utf8')
+        (other_root/'.ignore').write_text('ignored-search.txt\n',encoding='utf8')
+        def search_page(args):
+            result=native_tool('start_search',args)
+            session=result['structuredContent']['sessionId']
+            listings=native_tool('list_searches')
+            check('actual selected native search appears in owned list',session in result_text(listings))
+            end=time.monotonic()+15
+            while time.monotonic()<end:
+                page=native_tool('get_more_search_results',{'sessionId':session,'offset':0,'length':100})
+                if page['structuredContent']['isComplete']:
+                    native_tool('stop_search',{'sessionId':session})
+                    return session,result_text(page)
+                time.sleep(.05)
+            raise AssertionError('actual guarded search result deadline')
+        _content_sid,search_text=search_page({'path':str(other_root),'pattern':'native-search-visible-marker','searchType':'content','literalSearch':True,'contextLines':0})
+        check('actual native guarded content search observes ordinary ignore rules','visible-search.txt' in search_text and 'ignored-search.txt' not in search_text)
+        _file_sid,file_text=search_page({'path':str(other_root),'pattern':'*.txt','searchType':'files','earlyTermination':False})
+        check('actual native guarded filename search includes disjoint ordinary files','outside.txt' in file_text and 'moved.txt' in file_text)
+        native_tool('start_search',{'path':str(native_prefix),'pattern':'*','searchType':'files'},False)
+        native_tool('start_search',{'path':str(other_root),'pattern':'*','searchType':'files'},False,token=access)
+        old_search_sid,protected_page=search_page({'path':str(native_root),'pattern':'*.json','searchType':'files','includeHidden':True,'earlyTermination':False})
+        check('actual guarded traversal never returns private control file names','os-user-pair.json' not in protected_page and 'launch.json' not in protected_page)
         native_tool('read_file',{'path':str(native_pair)},False)
         native_tool('read_file',{'path':str(outside)},False,token=access)
         native_tool('read_file',{'path':'https://foreign.invalid/no-fetch','isUrl':True},False)
@@ -1095,6 +1123,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('disconnect preserves exact local receipt and durable runtime contract',native_local_unchanged() and native_marker()==(0,'os_user_native_v1'))
         runtime_proc,runtime_output=start_native_runtime()
         check('actual native reconnect uses same consent and real current grant with fresh session',outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
+        native_tool('get_more_search_results',{'sessionId':old_search_sid,'offset':0,'length':100},False)
+        check('actual new native generation invalidates old guarded search session',True)
         with sqlite3.connect(named_db) as con:
             confirms=con.execute("SELECT count(*) FROM audit WHERE json_extract(event_json,'$.device')=? AND json_extract(event_json,'$.event')='full_runtime_handshake' AND json_extract(event_json,'$.outcome')='native_contract_confirmed'",(native_id,)).fetchone()[0]
         check('only two actual native sessions acquired runtime contract',confirms==2)

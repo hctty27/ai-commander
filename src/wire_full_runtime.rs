@@ -34,6 +34,10 @@ pub const FULL_RUNTIME_CAPABILITIES_V1: &[&str] = &[
     "list_sessions",
     "force_terminate",
     "kill_process",
+    "start_search",
+    "get_more_search_results",
+    "list_searches",
+    "stop_search",
 ];
 const MAX_RECENT_JOB_IDS: usize = 8192;
 

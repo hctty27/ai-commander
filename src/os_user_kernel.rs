@@ -97,6 +97,13 @@ impl OsUserKernel {
                         job.arguments(),
                     );
                 }
+                if SEARCH_TOOLS.contains(&job.tool()) {
+                    return self.executor.invoke_held_os_user_search(
+                        Arc::clone(&self.context),
+                        job.tool(),
+                        job.arguments(),
+                    );
+                }
                 self.executor
                     .processes
                     .invoke_os_user_verified(job, self.executor.config.read_limit())

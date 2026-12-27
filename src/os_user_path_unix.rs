@@ -317,6 +317,10 @@ impl OsUserPathContext {
         let requested = self.requested(path)?;
         let mut target = normalized(&requested)?;
         let entry = matches!(intent, OsUserPathIntent::Entry);
+        let nofollow_leaf = matches!(
+            intent,
+            OsUserPathIntent::Entry | OsUserPathIntent::TraversalEntry
+        );
         let mut links = 0usize;
         loop {
             self.protect_path(&target, entry)?;
@@ -346,7 +350,7 @@ impl OsUserPathContext {
                     Ok(child) => {
                         let m = child.metadata()?;
                         self.protect_id(identity(&child)?, entry && last, &children)?;
-                        if m.file_type().is_symlink() && !(entry && last) {
+                        if m.file_type().is_symlink() && !(nofollow_leaf && last) {
                             links += 1;
                             ensure!(links <= 40, "too many symbolic links");
                             let link = read_held_link(&child)?;
@@ -359,7 +363,9 @@ impl OsUserPathContext {
                         }
                         if last {
                             ensure!(
-                                m.is_file() || m.is_dir() || (entry && m.file_type().is_symlink()),
+                                m.is_file()
+                                    || m.is_dir()
+                                    || (nofollow_leaf && m.file_type().is_symlink()),
                                 "not an ordinary file, directory, or rename link entry"
                             );
                             result = Some((

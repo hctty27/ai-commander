@@ -38,6 +38,33 @@ impl Executor {
         })
     }
 
+    // A guarded search owns its context and root lease across the worker.
+    // Call only from the same validated kernel generation as file tools.
+    fn invoke_held_os_user_search(
+        &self,
+        ctx: Arc<OsUserPathContext>,
+        name: &str,
+        args: &Value,
+    ) -> Value {
+        (|| -> Result<Value> {
+            ensure!(
+                self.bound_os_user_path.is_none() && self.root == ctx.cwd(),
+                "OS-account search context cwd changed"
+            );
+            ensure!(SEARCH_TOOLS.contains(&name), "not a search operation");
+            let resolved = if name == "start_search" {
+                let input = args["path"].as_str().context("missing search path")?;
+                let root = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
+                ctx.revalidate(&root)?;
+                Some(root)
+            } else {
+                None
+            };
+            Ok(self.searches.invoke_held(name, args, ctx, resolved))
+        })()
+        .unwrap_or_else(|e| fail(format!("{e:#}")))
+    }
+
     // Dormant: intentionally no public/remote call site. The synthetic
     // proof validates the local receipt before calling this method.
     fn invoke_held_os_user_file(&self, ctx: &OsUserPathContext, name: &str, args: &Value) -> Value {
@@ -595,7 +622,7 @@ mod tests {
             "https://synthetic.invalid",
             LegacyScope::default(),
         )?;
-        let ctx = OsUserPathContext::new(&cwd, &home, &[protected])?;
+        let ctx = Arc::new(OsUserPathContext::new(&cwd, &home, &[protected])?);
         let executor = Executor::new(&cwd)?;
         // Synthetic local one-use job binding only; no remote grant/dispatcher.
         let fixture_grant = uuid::Uuid::new_v4();
@@ -627,6 +654,9 @@ mod tests {
                 Ok(())
             })();
             match local {
+                Ok(()) if SEARCH_TOOLS.contains(&name) => {
+                    executor.invoke_held_os_user_search(Arc::clone(&ctx), name, &args)
+                }
                 Ok(()) => executor.invoke_held_os_user_file(&ctx, name, &args),
                 Err(e) => fail(format!("{e:#}")),
             }
@@ -713,6 +743,89 @@ mod tests {
         );
         fs::remove_file(cwd.join("long-batch.txt"))?;
         println!("ACTUAL_HELD_BATCH_GUARD_LIMITS_OK");
+        // Same worker/retention/regex/ignore kernel; only actual per-child
+        // source capability is selected. Use a small synthetic ordinary tree
+        // and real denied/protected paths from the standard-account fixture.
+        let search_root = base.join("secondary");
+        fs::write(
+            search_root.join("visible-search.txt"),
+            "MATCH_SEARCH_NEEDLE\n",
+        )?;
+        fs::write(
+            search_root.join("ignored-search.txt"),
+            "MATCH_SEARCH_NEEDLE\n",
+        )?;
+        fs::write(search_root.join(".ignore"), "ignored-search.txt\n")?;
+        let collect_search = |args: Value| -> Result<String> {
+            let started = ok_result("start_search", args)?;
+            let id = started["structuredContent"]["sessionId"]
+                .as_str()
+                .context("missing guarded search session")?
+                .to_owned();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let page = ok_result(
+                    "get_more_search_results",
+                    json!({"sessionId":id,"offset":0,"length":100}),
+                )?;
+                if page["structuredContent"]["isComplete"] == true {
+                    return Ok(output(&page));
+                }
+                ensure!(
+                    std::time::Instant::now() < until,
+                    "guarded search actual deadline"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        };
+        let content = collect_search(
+            json!({"path":search_root,"pattern":"MATCH_SEARCH_NEEDLE","searchType":"content","contextLines":0,"timeout_ms":15000}),
+        )?;
+        assert!(
+            content.contains("visible-search.txt") && !content.contains("ignored-search.txt"),
+            "{content}"
+        );
+        let names = collect_search(
+            json!({"path":base,"pattern":"*.txt","searchType":"files","earlyTermination":false,"timeout_ms":15000}),
+        )?;
+        assert!(
+            names.contains("visible-search.txt")
+                && names.contains("primary")
+                && names.contains("secondary"),
+            "{names}"
+        );
+        for hidden in [
+            "protected-hardlink.txt",
+            "secret.txt",
+            "denied-junction",
+            "protected-junction",
+            "PRIVATE CONTROL CONTENT",
+            "DENIED SYNTHETIC SENTINEL",
+        ] {
+            assert!(
+                !names.contains(hidden),
+                "guarded filename result leaked {hidden}: {names}"
+            );
+        }
+        let private = collect_search(
+            json!({"path":base,"pattern":"PRIVATE CONTROL CONTENT","searchType":"content","contextLines":0,"timeout_ms":15000}),
+        )?;
+        assert!(
+            !private.contains("PRIVATE CONTROL CONTENT") && !private.contains("secret.txt"),
+            "{private}"
+        );
+        assert_eq!(
+            invoke(
+                "start_search",
+                json!({"path":base.join("protected"),"pattern":"*","searchType":"files"})
+            )["isError"],
+            true
+        );
+        for path in ["visible-search.txt", "ignored-search.txt", ".ignore"] {
+            fs::remove_file(search_root.join(path))?;
+        }
+        executor.searches.disconnect()?;
+        println!("ACTUAL_HELD_ASYNC_SEARCH_GUARD_IGNORE_CLEANUP_OK");
         let written = ok_result(
             "write_file",
             json!({"path":"../secondary/created.txt","content":"alpha","mode":"rewrite"}),

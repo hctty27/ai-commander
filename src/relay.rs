@@ -152,8 +152,8 @@ struct Dispatch {
     job: Job,
     reply: oneshot::Sender<Value>,
 }
-// Only the independently tested native file and owned terminal kernel
-// contract is routable. URL/document worker/config/history/system process
+// Only the independently tested native file, owned terminal and guarded
+// search kernel contract is routable. URL/document worker/config/history/system process
 // APIs remain unavailable; the native kernel rechecks operation semantics.
 fn full_runtime_tool(tool: &str, args: &Value) -> bool {
     args.is_object()
