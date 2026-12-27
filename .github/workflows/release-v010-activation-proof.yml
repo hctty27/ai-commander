@@ -1,0 +1,111 @@
+name: Formal release activation browser and route proof
+on:
+  push:
+    branches: ['experiment/release-v010-activation*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: formal-release-activation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  relay-routes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Current alias and immutable source checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n scripts/install-remote-linux-current.sh
+          printf '%s  %s\n' d549f467e80b5adc271e751f22e70da3e48a93aea352e06460e624ead8d7f4c8 scripts/install-remote-linux-current.sh b98d9d5d4f6756d36ee38d1041c9b791b79a8ea304a5b1d82256237e644c18cd scripts/install-remote-windows-current.ps1 cbd10d02462fee4c736ab88bbf733b61717c6b8e8c20a6767f8099c3439ed360 scripts/install-remote-linux.sh dde4b5f8bbfffb9087c1111fb033b86faaeaf49ad9a98522ab232bb5c680d367 scripts/install-remote-windows.ps1 | sha256sum -c -
+          cargo +1.91.1 fmt --check
+          cargo +1.91.1 test --locked --lib installer_routes_tests --color never -- --nocapture 2>&1 | tee routes.txt
+          grep -F '1 passed; 0 failed;' routes.txt
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -r tests/requirements-sdk.txt
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
+      - run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
+      - if: matrix.engine == 'chromium'
+        run: python3 -u tests/dashboard_i18n.py
+      - run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
+  static-hosted-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Exact runtime source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 4e6a20ab25ff9f2eb93e2a16cc59fccbc26ae23c^{tree})" = 2b365b76f98b2bfc3438a0818f322a55be5628fb
+          test "$(git diff --name-only 4e6a20ab25ff9f2eb93e2a16cc59fccbc26ae23c HEAD)" = .github/workflows/release-v010-activation-proof.yml
+          mkdir -p hosted-server-artifact
+          printf 'activation_source=%s\nactivation_tree=%s\nproof_checkout=%s\nsource_package_commit=%s\n' 4e6a20ab25ff9f2eb93e2a16cc59fccbc26ae23c 2b365b76f98b2bfc3438a0818f322a55be5628fb "$(git rev-parse HEAD)" f7c87d15f7a38c9751c14072fff0db469e11962e > hosted-server-artifact/BUILD-INFO.txt
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Exact static artifact evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          file target/x86_64-unknown-linux-musl/release/server
+          ! readelf -l target/x86_64-unknown-linux-musl/release/server | grep -q INTERP
+          cp target/x86_64-unknown-linux-musl/release/server hosted-server-artifact/server
+          cd hosted-server-artifact
+          sha256sum server > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat BUILD-INFO.txt SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-server-v010-activation-musl
+          path: hosted-server-artifact/
+          if-no-files-found: error
