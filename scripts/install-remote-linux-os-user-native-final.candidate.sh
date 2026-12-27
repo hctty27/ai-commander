@@ -380,15 +380,25 @@ while :; do
     main=$(systemctl show -p MainPID ai-commander.service)
     main=${main#MainPID=}
     case "$main" in ''|0|*[!0-9]*) post_failure 'Could not verify service process.';; esac
-    if ! awk -v u="$uid" -v g="$gid" '
-        /^Uid:/ {uid=($2==u && $3==u && $4==u && $5==u)}
-        /^Gid:/ {gid=($2==g && $3==g && $4==g && $5==g)}
-        END {exit !(uid && gid)}
-    ' "/proc/$main/status"; then
-        post_failure 'Service process identity could not be verified as your ordinary user.'
-    fi
-    [ "$(readlink -f "/proc/$main/exe")" = "$prefix/agent" ] || post_failure 'Service process executable identity could not be verified.'
+    # Type=simple reports the starting PID before exec can finish. Wait for
+    # authenticated readiness from that PID within the existing bounded
+    # deadline, then validate the real ordinary process and exact unit.
     if sudo journalctl --no-pager -o cat -n 100 _SYSTEMD_UNIT=ai-commander.service "_PID=$main" | grep -Fxq 'Verified native OS-user runtime ready (foreground session).'; then
+        main_stamp=$(proc_stamp "$main") || post_failure 'Ready process identity disappeared.'
+        [ -n "$main_stamp" ] || post_failure 'Ready process identity disappeared.'
+        if ! awk -v u="$uid" -v g="$gid" '
+            /^Uid:/ {uid=($2==u && $3==u && $4==u && $5==u)}
+            /^Gid:/ {gid=($2==g && $3==g && $4==g && $5==g)}
+            END {exit !(uid && gid)}
+        ' "/proc/$main/status"; then
+            post_failure 'Service process identity could not be verified as your ordinary user.'
+        fi
+        [ "$(readlink -f "/proc/$main/exe")" = "$prefix/agent" ] || post_failure 'Service process executable identity could not be verified.'
+        [ "$(systemctl show -p MainPID ai-commander.service)" = "MainPID=$main" ] &&
+        [ "$(proc_stamp "$main")" = "$main_stamp" ] &&
+        systemctl is-active --quiet ai-commander.service &&
+        systemctl is-enabled --quiet ai-commander.service &&
+        verify_new_unit || post_failure 'Ready process or service identity changed.'
         boot_done=1
         printf '%s\n' 'AI Commander paired, running in the background, and enabled for systemd boot startup.'
         printf '%s\n' 'The service runs as your ordinary user. Stop it with: sudo systemctl stop ai-commander.service'
