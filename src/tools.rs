@@ -19,6 +19,80 @@ use std::{
 };
 const MAX_BYTES: u64 = 1024 * 1024;
 
+// Ordinary mutation preserves valid BOM-marked UTF-16LE on append/edit.
+// Explicit rewrite and all existing UTF-8 paths retain their old semantics.
+// The physical file bound and the existing UTF-8 working-text bound both
+// apply; reject invalid UTF-16, UTF-32LE and embedded NUL rather than
+// silently replacing malformed code units or treating UTF-32 as text.
+struct MutationText {
+    text: String,
+    utf16le: bool,
+}
+
+impl MutationText {
+    fn utf8(text: String) -> Self {
+        Self {
+            text,
+            utf16le: false,
+        }
+    }
+
+    fn utf16le(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.starts_with(&[0xff, 0xfe])
+                && bytes.len().is_multiple_of(2)
+                && !bytes.starts_with(&[0xff, 0xfe, 0, 0]),
+            "invalid or unsupported UTF-16LE text"
+        );
+        let units = bytes[2..]
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect::<Vec<_>>();
+        let text = String::from_utf16(&units).context("invalid UTF-16LE text")?;
+        ensure!(
+            !text.contains('\0') && text.len() <= MAX_BYTES as usize,
+            "UTF-16LE text contains NUL or exceeds the text working limit"
+        );
+        Ok(Self {
+            text,
+            utf16le: true,
+        })
+    }
+
+    fn into_bytes(self) -> Result<Vec<u8>> {
+        if !self.utf16le {
+            return Ok(self.text.into_bytes());
+        }
+        ensure!(
+            !self.text.contains('\0') && self.text.len() <= MAX_BYTES as usize,
+            "UTF-16LE text contains NUL or exceeds the text working limit"
+        );
+        let size = self
+            .text
+            .encode_utf16()
+            .count()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(2))
+            .context("UTF-16LE encoded size overflow")?;
+        ensure!(size <= MAX_BYTES as usize, "file exceeds 1 MiB preview limit");
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        for unit in self.text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(windows)]
+fn windows_mutation_text(origin: &crate::agent_state::WindowsTextOrigin) -> Result<MutationText> {
+    if origin.sample(2)?.starts_with(&[0xff, 0xfe]) {
+        MutationText::utf16le(&origin.bytes(MAX_BYTES as usize)?)
+    } else {
+        Ok(MutationText::utf8(origin.text(MAX_BYTES as usize)?))
+    }
+}
+
 // Frozen DesktopCommanderMCP chooses the range path when both range and
 // content are provided (even when text replacement arguments also exist).
 // Ordinary text cannot implement that path. Do not silently apply a text
@@ -484,8 +558,15 @@ impl Executor {
             rel.to_owned()
         })
     }
-    fn raw_text(&self, path: &str) -> Result<String> {
-        String::from_utf8(self.raw_bytes(path)?).context("preview supports UTF-8 text only")
+    fn raw_text(&self, path: &str) -> Result<MutationText> {
+        let bytes = self.raw_bytes(path)?;
+        if bytes.starts_with(&[0xff, 0xfe]) {
+            MutationText::utf16le(&bytes)
+        } else {
+            Ok(MutationText::utf8(
+                String::from_utf8(bytes).context("preview supports UTF-8 text only")?,
+            ))
+        }
     }
     fn raw_bytes(&self, path: &str) -> Result<Vec<u8>> {
         file_view::bytes(&self.dir, &self.relative(path)?, MAX_BYTES)
@@ -1454,14 +1535,14 @@ impl Executor {
                         !file_view::binary(&origin.sample(file_view::SAMPLE)?),
                         "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
                     );
-                    let text = if mode == "append" {
-                        let mut text = origin.text(MAX_BYTES as usize)?;
-                        text.push_str(content);
-                        text
+                    let bytes = if mode == "append" {
+                        let mut text = windows_mutation_text(&origin)?;
+                        text.text.push_str(content);
+                        text.into_bytes()?
                     } else {
-                        content.to_owned()
+                        content.as_bytes().to_vec()
                     };
-                    origin.publish(text.as_bytes(), MAX_BYTES as usize)?;
+                    origin.publish(&bytes, MAX_BYTES as usize)?;
                     return Ok(format!("Successfully wrote to {path}"));
                 }
                 if original.is_some() {
@@ -1470,17 +1551,17 @@ impl Executor {
                         "Cannot write binary files directly. Use start_process with appropriate tools (Python, Node.js libraries, command-line utilities)."
                     );
                 }
-                let text = if mode == "append" && original.is_some() {
+                let bytes = if mode == "append" && original.is_some() {
                     let mut text = self.raw_text(path)?;
-                    text.push_str(content);
-                    text
+                    text.text.push_str(content);
+                    text.into_bytes()?
                 } else {
-                    content.to_owned()
+                    content.as_bytes().to_vec()
                 };
                 #[cfg(unix)]
-                self.replace_bytes_inner(&p, text.as_bytes(), None, original.as_ref())?;
+                self.replace_bytes_inner(&p, &bytes, None, original.as_ref())?;
                 #[cfg(windows)]
-                self.replace_bytes_checked(&p, text.as_bytes(), None, None, None, true)?;
+                self.replace_bytes_checked(&p, &bytes, None, None, None, true)?;
                 Ok(format!("Successfully wrote to {path}"))
             }
             "create_directory" => {
@@ -1639,20 +1720,22 @@ impl Executor {
                 {
                     let origin =
                         crate::agent_state::WindowsTextOrigin::open(&self.root, &self.dir, &p)?;
-                    let text = origin.text(MAX_BYTES as usize)?;
+                    let mut text = windows_mutation_text(&origin)?;
                     let (updated, preview) =
-                        crate::edit::plan(&text, old, new, expect, MAX_BYTES as usize)?;
-                    origin.publish(updated.as_bytes(), MAX_BYTES as usize)?;
+                        crate::edit::plan(&text.text, old, new, expect, MAX_BYTES as usize)?;
+                    text.text = updated;
+                    origin.publish(&text.into_bytes()?, MAX_BYTES as usize)?;
                     Ok(preview)
                 }
                 #[cfg(unix)]
                 {
-                    let text = self.raw_text(path)?;
+                    let mut text = self.raw_text(path)?;
                     let (updated, preview) =
-                        crate::edit::plan(&text, old, new, expect, MAX_BYTES as usize)?;
+                        crate::edit::plan(&text.text, old, new, expect, MAX_BYTES as usize)?;
+                    text.text = updated;
                     self.replace_bytes_with_permissions(
                         &p,
-                        updated.as_bytes(),
+                        &text.into_bytes()?,
                         Some(m.permissions()),
                     )?;
                     Ok(preview)

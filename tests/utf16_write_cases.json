@@ -140,5 +140,42 @@
     "op": "edit",
     "old": "one",
     "content": "two"
+  },
+  {
+    "name": "utf16-utf32-bom",
+    "raw": "fffe000041000000",
+    "op": "append",
+    "content": "x"
+  },
+  {
+    "name": "utf16-nul",
+    "raw": "fffe410000004200",
+    "op": "edit",
+    "old": "B",
+    "content": "C"
+  },
+  {
+    "name": "utf16-new-nul-append",
+    "enc": "utf16",
+    "initial": "A",
+    "op": "append",
+    "content": "A\u0000B"
+  },
+  {
+    "name": "utf16-new-nul-edit",
+    "enc": "utf16",
+    "initial": "A",
+    "op": "edit",
+    "old": "A",
+    "content": "B\u0000C"
+  },
+  {
+    "name": "utf16-repeat-astral-edit",
+    "enc": "utf16",
+    "initial": "🌍\r\n🌍",
+    "op": "edit",
+    "old": "🌍",
+    "content": "🍀",
+    "expected": 2
   }
 ]

@@ -57,6 +57,7 @@ import sys
 mode=sys.argv[1]
 assert mode in ('baseline','candidate')
 cases=json.loads((pathlib.Path(__file__).parent/'utf16_write_cases.json').read_text())
+gold={r['name']:r for r in json.loads((pathlib.Path(__file__).parent/'utf16_write_baseline.json').read_text())}
 def source(c):
     if 'raw' in c:return bytes.fromhex(c['raw'])
     text='a'*c['repeat'] if 'repeat' in c else c['initial']
@@ -95,10 +96,15 @@ try:
             check(c['name']+' explicit rewrite contract unchanged',not err and after==c['content'].encode())
         elif mode=='candidate' and c['name'] in ('utf16-append','utf16-empty','utf16-output-exact'):
             check(c['name']+' encoded append',not err and after==before+c['content'].encode('utf-16-le'))
-        elif mode=='candidate' and c['name'] in ('utf16-edit','utf16-repeat-edit'):
+        elif mode=='candidate' and c['name'] in ('utf16-edit','utf16-repeat-edit','utf16-repeat-astral-edit'):
             check(c['name']+' encoded edit',not err and after==before.replace(c['old'].encode('utf-16-le'),c['content'].encode('utf-16-le')))
         else:
             check(c['name']+' refusal and no change',err and after==before)
+        if c['name'] in gold:
+            g=gold[c['name']]; check(c['name']+' exact historical text/error/hash',err==g['error'] and hashlib.sha256(after).hexdigest()==g['sha'] and result['content'][0]['text'][:220]==g['text'])
+        if mode=='candidate' and c['name'] in ('utf16-append','utf16-edit'):
+            expected=after[2:].decode('utf-16-le').replace('\r\n','\n')
+            check(c['name']+' actual read after mutation',mcp('read_file',path=f.name)['content'][0]['text'].endswith('\n\n'+expected))
         check(c['name']+' permission preserved',f.stat().st_mode&0o777==0o640)
     for name in ('escape.txt','../outside.txt'):
         for op in ('append','edit'):
