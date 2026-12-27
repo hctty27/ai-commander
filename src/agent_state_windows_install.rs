@@ -456,9 +456,15 @@ impl WindowsInstallPrefix {
         held_launch: &InstallRecord,
     ) -> anyhow::Result<DormantPairLock> {
         self.ensure_dormant_pair_state(verify)?;
-        ensure!(held_launch.name == CONFIG, "dormant lock requires the held launch record");
+        ensure!(
+            held_launch.name == CONFIG,
+            "dormant lock requires the held launch record"
+        );
         private(&held_launch.file, &self.sid, false, true)?;
-        ensure!(identity(&held_launch.file)? == held_launch.id, "held launch identity changed");
+        ensure!(
+            identity(&held_launch.file)? == held_launch.id,
+            "held launch identity changed"
+        );
         // Open the same exact named record, not a new file or a path alias.
         // record() already enforces no-follow, private owner ACL, a bounded
         // regular file and SHARE_READ (no write/delete) on a synchronous
@@ -481,7 +487,8 @@ impl WindowsInstallPrefix {
                 0,
                 &mut range,
             )
-        }).context("another process is pairing this dormant installation")?;
+        })
+        .context("another process is pairing this dormant installation")?;
         // This guard owns the locked handle. Any subsequent validation
         // failure drops it without creating/removing an on-disk artifact.
         let guard = DormantPairLock {
@@ -510,7 +517,8 @@ impl WindowsInstallPrefix {
         // inaccessible or reparse entries). New and old executable
         // generations cannot silently bypass one another's coordination.
         ensure!(
-            self.absent(OS_USER_PAIR_LOCK).context("old dormant pairing lock cannot be verified absent")?,
+            self.absent(OS_USER_PAIR_LOCK)
+                .context("old dormant pairing lock cannot be verified absent")?,
             "old dormant pairing lock exists; operation refused"
         );
         for name in [STATE, JOURNAL] {
