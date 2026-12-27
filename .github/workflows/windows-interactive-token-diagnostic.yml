@@ -1,0 +1,20 @@
+name: Actual hosted Windows interactive token diagnostic
+on:
+  push:
+    branches: ['experiment/windows-signin-token-*']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Observe exact existing hosted account InteractiveToken LeastPrivilege identity; no product execution
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_interactive_token_diagnostic.ps1
+          if(-not $?){exit 1}
