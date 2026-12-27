@@ -1,4 +1,5 @@
 use crate::calls::RecordedCall;
+use crate::device_binding::DeviceBinding;
 use crate::support::Case;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
@@ -15,6 +16,7 @@ pub struct SavedDevice {
     pub name: String,
     pub hash: [u8; 32],
     pub revoked: bool,
+    pub(crate) binding: Option<DeviceBinding>,
 }
 pub struct Db {
     conn: Connection,
@@ -61,6 +63,11 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL CHECK(length(token_hash)=32), revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, event_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS remote_calls(id TEXT PRIMARY KEY, created INTEGER NOT NULL, status TEXT NOT NULL, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS support_cases(id TEXT PRIMARY KEY, record_json TEXT NOT NULL);")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))")?;
+        // A bound row is explicit and separate from legacy device records.
+        // No public route creates or changes this row in this phase.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0));")?;
+        let orphaned: i64 = conn.query_row("SELECT count(*) FROM device_bindings b LEFT JOIN devices d ON d.id=b.device_id WHERE d.id IS NULL", [], |row| row.get(0))?;
+        ensure!(orphaned == 0, "orphaned durable device binding");
         use rusqlite::OptionalExtension;
         let existing = conn
             .query_row(
@@ -76,7 +83,7 @@ impl Db {
                 "relay database bound to a different named identity"
             ),
             (None, Some(expected)) => {
-                let rows: i64 = conn.query_row("SELECT (SELECT count(*) FROM devices)+(SELECT count(*) FROM audit)+(SELECT count(*) FROM remote_calls)+(SELECT count(*) FROM support_cases)", [], |row| row.get(0))?;
+                let rows: i64 = conn.query_row("SELECT (SELECT count(*) FROM devices)+(SELECT count(*) FROM audit)+(SELECT count(*) FROM remote_calls)+(SELECT count(*) FROM support_cases)+(SELECT count(*) FROM device_bindings)", [], |row| row.get(0))?;
                 ensure!(rows == 0, "cannot adopt populated unbound preview database");
                 conn.execute(
                     "INSERT INTO relay_identity(id,identity) VALUES(1,?1)",
@@ -92,18 +99,30 @@ impl Db {
     pub fn devices(&self) -> Result<Vec<SavedDevice>> {
         let mut q = self
             .conn
-            .prepare("SELECT id, name, token_hash, revoked FROM devices")?;
+            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id")?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Vec<u8>>(2)?,
                 r.get::<_, bool>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
             ))
         })?;
         let mut out = vec![];
         for row in rows {
-            let (id, name, h, revoked) = row?;
+            let (id, name, h, revoked, client, grant, epoch) = row?;
+            let binding = match (client, grant, epoch) {
+                (None, None, None) => None,
+                (Some(client), Some(grant), Some(epoch)) => {
+                    let grant_id: Uuid = grant.parse()?;
+                    ensure!(grant == grant_id.to_string(), "noncanonical durable grant identity");
+                    Some(DeviceBinding::new(client, grant_id, epoch.try_into()?)?)
+                },
+                _ => anyhow::bail!("incomplete durable device binding"),
+            };
             out.push(SavedDevice {
                 id: id.parse()?,
                 name,
@@ -111,6 +130,7 @@ impl Db {
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("invalid token hash"))?,
                 revoked,
+                binding,
             });
         }
         Ok(out)

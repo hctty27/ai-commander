@@ -1,4 +1,5 @@
 use crate::wire::fail;
+use crate::device_binding::BindingStamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +14,8 @@ pub struct RecordedCall {
     pub status: String,
     pub deferred: bool,
     pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) binding_stamp: Option<BindingStamp>,
 }
 impl RecordedCall {
     pub fn new(id: Uuid, device: Uuid, tool: String) -> Self {
@@ -27,6 +30,7 @@ impl RecordedCall {
             status: "pending".into(),
             deferred: false,
             result: None,
+            binding_stamp: None,
         }
     }
     pub fn terminal(&self) -> bool {
