@@ -1,0 +1,75 @@
+name: Windows case-only preparation diagnostic
+on:
+  push:
+    branches:
+      - 'experiment/windows-case-rename-prepare-*'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-primitive:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact test-only candidate and unchanged runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "0b37a6f04b10b99bbfe3f42d5e26e1242eb58b3a"
+          test "$(git rev-parse HEAD^^)" = "c563fbe05fae120f6d3bd34202258c5971a6cd89"
+          test "$(git rev-parse 'HEAD:src/agent_state_windows_case_rename.rs')" = "7905ff04cf6ddaaf4330164bbfa474e235921845"
+          test "$(git rev-parse 'HEAD:tests/windows_case_rename_prepare_diagnostic.ps1')" = "748c35a250aa1342b89d117037822fc946a810ab"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/windows-case-rename-prepare-diagnostic.yml"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ | tr '\n' ' ')" = "src/agent_state_windows_case_rename.rs tests/windows_case_rename_prepare_diagnostic.ps1 "
+          python - <<'PY'
+          import subprocess
+          old = subprocess.check_output(["git", "cat-file", "blob", "deb5db15da5fe4cb8c401840f7aaf0c331a989ce"])
+          new = subprocess.check_output(["git", "cat-file", "blob", "7905ff04cf6ddaaf4330164bbfa474e235921845"])
+          marker = b"\n#[cfg(test)]\nmod diagnostic {"
+          first = next((i for i, (x, y) in enumerate(zip(old, new)) if x != y), None)
+          print(f"old bytes={len(old)} new bytes={len(new)} first prefix mismatch={first} exact test marker={new[len(old):len(old) + len(marker)] == marker}")
+          assert len(old) == 8124 and len(new) == 14792 and new.startswith(old + marker)
+          PY
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-win-case-primitive-${{ runner.arch }}-rust1.91.1-
+      - name: Build exact native library test with no runtime additions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $json=@(cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json)
+          if($LASTEXITCODE -ne 0){$json|Write-Output;exit 1}
+          $artifacts=@($json|ForEach-Object{ConvertFrom-Json -InputObject $_}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.target.kind -contains 'lib' -and $_.profile.test -and $_.executable})
+          if($artifacts.Count -ne 1){throw 'expected one exact library test executable'}
+          "AIC_CASE_PRIMITIVE_EXE=$($artifacts[0].executable)"|Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Verify harness syntax using Windows PowerShell 5
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $tokens=$null;$errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path tests/windows_case_rename_prepare_diagnostic.ps1).Path,[ref]$tokens,[ref]$errors)|Out-Null
+          if($errors.Count){throw ($errors|Out-String)}
+      - name: Actual disposable standard-account nonmutating preparation phase trace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_case_rename_prepare_diagnostic.ps1 -Candidate $env:AIC_CASE_PRIMITIVE_EXE
+          if (-not $?) { exit 1 }
+      - run: cargo +1.91.1 fmt --check
