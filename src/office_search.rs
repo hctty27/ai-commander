@@ -222,6 +222,55 @@ fn excel(bytes: &[u8], sink: &mut Collector) -> Result<()> {
     }
     Ok(())
 }
+// Decode only a single layer of predefined or numeric references in already
+// validated XML. Do not insert line breaks or control characters into a hit.
+fn visible_xml_text(raw: &str) -> Option<String> {
+    if !raw.contains('&') {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((prefix, entity)) = rest.split_once('&') {
+        out.push_str(prefix);
+        let (name, tail) = entity.split_once(';')?;
+        let ch = match name {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            other => {
+                let (digits, radix) = if let Some(hex) = other.strip_prefix("#x") {
+                    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    (hex, 16)
+                } else {
+                    let dec = other.strip_prefix('#')?;
+                    if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    (dec, 10)
+                };
+                char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
+            }
+        };
+        if ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}' | '\u{2028}' | '\u{2029}') {
+            return None;
+        }
+        out.push(ch);
+        rest = tail;
+    }
+    out.push_str(rest);
+    if out.len() > raw.len()
+        || out
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    Some(out)
+}
 fn docx(bytes: &[u8], sink: &mut Collector) -> Result<()> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let names = crate::docx_edit::archive_parts(&mut archive)?;
@@ -236,6 +285,11 @@ fn docx(bytes: &[u8], sink: &mut Collector) -> Result<()> {
         }
         let xml = crate::docx_edit::read_xml(&mut archive, part)?;
         crate::docx_edit::validate_xml(&xml)?;
+        // The existing regex is retained for raw compatibility. Do not broaden
+        // lexical matches inside comments, CDATA or processing instructions.
+        let can_decode = !xml.contains("<!--")
+            && !xml.contains("<![CDATA[")
+            && xml.matches("<?").count() <= usize::from(xml.starts_with("<?xml "));
         let mut line = 0usize;
         for capture in regex.captures_iter(&xml) {
             let raw = capture.get(1).unwrap().as_str();
@@ -248,8 +302,16 @@ fn docx(bytes: &[u8], sink: &mut Collector) -> Result<()> {
             } else {
                 format!(":{}", part.strip_prefix("word/").unwrap())
             };
-            if sink.add(suffix, line, raw) {
+            let before = sink.hits.rows.len();
+            if sink.add(suffix.clone(), line, raw) {
                 return Ok(());
+            }
+            if can_decode && sink.hits.rows.len() == before {
+                if let Some(visible) = visible_xml_text(raw) {
+                    if sink.add(suffix, line, &visible) {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -280,7 +342,26 @@ pub(crate) fn extract(
 
 #[cfg(test)]
 mod tests {
-    use super::search_number;
+    use super::{search_number, visible_xml_text};
+
+    #[test]
+    fn docx_search_visible_entities() {
+        for (raw, expected) in [
+            ("R&amp;D", Some("R&D")),
+            ("&lt;A&gt;", Some("<A>")),
+            ("&amp;amp;", Some("&amp;")),
+            ("&#x4E2D; &#25991;", Some("中 文")),
+            ("&unknown;", None),
+            ("&#0;", None),
+            ("&#10;", None),
+            ("&#x2028;", None),
+            ("&#xD800;", None),
+            ("&#x110000;", None),
+            ("plain", None),
+        ] {
+            assert_eq!(visible_xml_text(raw).as_deref(), expected);
+        }
+    }
 
     #[test]
     fn office_search_numeric_exponents() {
