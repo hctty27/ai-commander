@@ -328,7 +328,10 @@ impl Relay {
             .route("/", get(dashboard))
             .route("/assets/dashboard.css", get(dashboard_css))
             .route("/assets/dashboard.js", get(dashboard_js))
-            .route("/install/linux.sh", get(install_linux).head(reject_install_head))
+            .route(
+                "/install/linux.sh",
+                get(install_linux).head(reject_install_head),
+            )
             .route(
                 "/install/windows.ps1",
                 get(install_windows_pipe).head(reject_install_head),
