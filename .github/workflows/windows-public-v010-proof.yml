@@ -1,0 +1,42 @@
+name: Actual public v0.1.0 Windows activation proof
+on:
+  push:
+    branches: ['experiment/windows-public-v010-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-public-v010-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual-public-package:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read exact reviewed raw Git blobs without checkout EOL conversion
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD^1) -cne '4e6a20ab25ff9f2eb93e2a16cc59fccbc26ae23c') { throw 'wrong activation parent' }
+          if ((git rev-parse HEAD:scripts/install-remote-windows-current.ps1) -cne 'f0ef95fce930a6dce5e2629c49cc8a68d7a13432') { throw 'wrong active installer blob' }
+          if ((git rev-parse HEAD:scripts/install-remote-windows.ps1) -cne 'ce58345d72d795f61671948add19cb90f576e8f3') { throw 'changed old immutable installer blob' }
+          python -c "import pathlib,subprocess; pathlib.Path('raw-current.ps1').write_bytes(subprocess.check_output(['git','show','HEAD:scripts/install-remote-windows-current.ps1'])); pathlib.Path('raw-preview.ps1').write_bytes(subprocess.check_output(['git','show','HEAD:scripts/install-remote-windows.ps1']))"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($path in @('raw-current.ps1','raw-preview.ps1','tests/windows_published_v010.ps1')) {
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path,[ref]$tokens,[ref]$errors)|Out-Null
+            if ($errors.Count) { throw ($errors|Out-String) }
+          }
+      - name: Actual public GitHub package and ordinary PS5 installer/explicit stopped upgrade, no UAC or live pairing
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_published_v010.ps1 -Installer raw-current.ps1 -PreviewInstaller raw-preview.ps1
+          if (-not $?) { exit 1 }
