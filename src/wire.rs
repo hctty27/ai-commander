@@ -170,6 +170,67 @@ pub struct PairPendingError {
     pub error: String,
 }
 
+// Dormant WSS negotiation is separate from the legacy ready/Job protocol.
+pub const FULL_GRANT_HANDSHAKE_HEADER: &str = "x-aic-handshake";
+pub const FULL_GRANT_HANDSHAKE_VERSION: &str = "full_grant_handshake_v1";
+pub const FULL_GRANT_MAX_FRAME: usize = 8192;
+pub const FULL_GRANT_TIMEOUT_SECS: u64 = 5;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FullGrantStatus {
+    #[serde(rename = "pending_activation")]
+    PendingActivation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum FullGrantFrame {
+    #[serde(rename = "full_grant_hello_v1")]
+    Hello {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+    },
+    #[serde(rename = "full_grant_challenge_v1")]
+    Challenge {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+        server_nonce: String,
+    },
+    #[serde(rename = "full_grant_confirm_v1")]
+    Confirm {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+        server_nonce: String,
+    },
+    #[serde(rename = "full_grant_verified_v1")]
+    Verified {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        client_nonce: String,
+        server_nonce: String,
+        status: FullGrantStatus,
+    },
+}
+
+impl FullGrantFrame {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Hello { device_id, client_nonce, .. } =>
+                !device_id.is_nil() && canonical_device_secret(client_nonce),
+            Self::Challenge { device_id, client_nonce, server_nonce, .. }
+            | Self::Confirm { device_id, client_nonce, server_nonce, .. }
+            | Self::Verified { device_id, client_nonce, server_nonce, .. } =>
+                !device_id.is_nil()
+                    && canonical_device_secret(client_nonce)
+                    && canonical_device_secret(server_nonce)
+                    && client_nonce != server_nonce,
+        }
+    }
+}
+
 // Device self-revocation is separate from owner administration and MCP.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +273,44 @@ pub fn fail(text: impl Into<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dormant_handshake_is_strict_and_bound() {
+        let device_id = Uuid::new_v4();
+        let access_grant = AccessGrant::new(
+            AccessMode::FullCurrentAccountV1, Uuid::new_v4(), 7, "a".repeat(64)
+        ).unwrap();
+        let client_nonce = secret();
+        let server_nonce = secret();
+        let frames = [
+            FullGrantFrame::Hello { device_id, access_grant: access_grant.clone(), client_nonce: client_nonce.clone() },
+            FullGrantFrame::Challenge { device_id, access_grant: access_grant.clone(), client_nonce: client_nonce.clone(), server_nonce: server_nonce.clone() },
+            FullGrantFrame::Confirm { device_id, access_grant: access_grant.clone(), client_nonce: client_nonce.clone(), server_nonce: server_nonce.clone() },
+            FullGrantFrame::Verified { device_id, access_grant, client_nonce: client_nonce.clone(), server_nonce, status: FullGrantStatus::PendingActivation },
+        ];
+        for frame in &frames {
+            assert!(frame.valid());
+            let value = serde_json::to_value(frame).unwrap();
+            assert_eq!(serde_json::from_value::<FullGrantFrame>(value.clone()).unwrap(), *frame);
+            let mut extra = value.clone();
+            extra["unexpected"] = serde_json::json!(true);
+            assert!(serde_json::from_value::<FullGrantFrame>(extra).is_err());
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove("client_nonce");
+            assert!(serde_json::from_value::<FullGrantFrame>(missing).is_err());
+            for (key, bad) in [("device_id", serde_json::json!(Uuid::nil())), ("client_nonce", serde_json::json!("invalid"))] {
+                let mut invalid = value.clone();
+                invalid[key] = bad;
+                assert!(!serde_json::from_value::<FullGrantFrame>(invalid).unwrap().valid());
+            }
+            if value.get("server_nonce").is_some() {
+                let mut invalid = value;
+                invalid["server_nonce"] = serde_json::json!(client_nonce);
+                assert!(!serde_json::from_value::<FullGrantFrame>(invalid).unwrap().valid());
+            }
+        }
+        assert!(serde_json::from_value::<FullGrantFrame>(serde_json::json!({"status":"ready","device_id":device_id})).is_err());
+    }
 
     #[test]
     fn full_pair_replies_require_explicit_mode_and_exact_shape() {

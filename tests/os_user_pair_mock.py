@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic full-mode owner-pair relay responses, no live service or real credentials."""
-import base64, hashlib, http.server, json, pathlib, sys, uuid
+import base64, hashlib, http.server, json, pathlib, struct, sys, uuid
 MODE='full_current_account_v1'
 NAMES=['good','old-start','old-poll','bad-grant','bad-mode','bad-start-code','unexpected-409','reject-poll','oversize-start','redirect-start']
 LAB=pathlib.Path(sys.argv[1]);LAB.mkdir(exist_ok=True)
@@ -10,6 +10,13 @@ def uid(label):return str(uuid.uuid5(uuid.NAMESPACE_URL,'synthetic-aic:'+label))
 def grant(name):return {'mode':MODE,'grant_id':uid(name+'/grant'),'epoch':7,'client_id_digest':digest('synthetic-client')}
 def token(name):return secret(name+'/token')
 pairs={};stats={'start':{},'poll':{},'unexpected':0}
+VERIFY=len(sys.argv)==3 and sys.argv[2]=='verify'
+VERIFY_CASES=['good','legacy-ready','wrong-grant','wrong-client-nonce','invalid-server-nonce',
+              'extra-field','wrong-final-nonce','wrong-final-status','close-before-final',
+              'forbidden-upgrade','binary-challenge','oversize-challenge']
+if VERIFY:stats['verify']=[]
+def canonical_nonce(value):
+    return isinstance(value,str) and len(value)==43 and base64.urlsafe_b64encode(base64.urlsafe_b64decode(value+'=')).decode().rstrip('=')==value
 def write_stats():
     temp=LAB/'stats.tmp';temp.write_text(json.dumps(stats));temp.replace(LAB/'stats.json')
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -56,7 +63,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (AssertionError,KeyError,ValueError,TypeError):
             stats['unexpected']+=1;write_stats();self.reply(400,{'error':'unexpected synthetic request'})
     def do_GET(self):
-        stats['unexpected']+=1;write_stats();self.reply(400,{'error':'unexpected synthetic request'})
+        if not VERIFY:
+            stats['unexpected']+=1;write_stats();return self.reply(400,{'error':'unexpected synthetic request'})
+        try:
+            assert self.path=='/agent' and self.headers.get_all('Authorization')==['Bearer '+token('good')]
+            assert self.headers.get_all('x-aic-handshake')==['full_grant_handshake_v1']
+            assert self.headers['Upgrade'].lower()=='websocket'
+            assert self.headers['Sec-WebSocket-Version']=='13'
+            name=VERIFY_CASES[len(stats['verify'])];stats['verify'].append({'name':name,'hello':0,'confirm':0});write_stats()
+            item=stats['verify'][-1]
+            if name=='forbidden-upgrade':return self.reply(403,{'error':'refused'})
+            accept=base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+            self.protocol_version='HTTP/1.1'
+            self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept);self.end_headers()
+            self.close_connection=True
+            self.connection.settimeout(6)
+            def recv():
+                h=self.rfile.read(2);assert len(h)==2 and h[0]==0x81 and h[1]&0x80
+                n=h[1]&127
+                if n==126:n=struct.unpack('!H',self.rfile.read(2))[0]
+                if n==127:n=struct.unpack('!Q',self.rfile.read(8))[0]
+                assert 0<n<=8192
+                mask=self.rfile.read(4);raw=self.rfile.read(n);assert len(raw)==n
+                return json.loads(bytes(b^mask[i%4] for i,b in enumerate(raw)))
+            def send(v,opcode=1):
+                raw=json.dumps(v,separators=(',',':')).encode()
+                n=len(raw);head=bytes([0x80|opcode,n]) if n<126 else bytes([0x80|opcode,126])+struct.pack('!H',n)
+                self.wfile.write(head+raw);self.wfile.flush()
+            hello=recv();assert set(hello)=={'type','device_id','access_grant','client_nonce'}
+            assert hello['type']=='full_grant_hello_v1' and hello['device_id']==uid('good/device') and hello['access_grant']==grant('good') and canonical_nonce(hello['client_nonce'])
+            item['hello']=1;write_stats()
+            if name=='legacy-ready':
+                send({'status':'ready','device_id':hello['device_id']})
+                assert self.rfile.read(1)==b''
+                return
+            challenge=dict(hello,type='full_grant_challenge_v1',server_nonce=secret('verify/'+name))
+            assert challenge['server_nonce']!=hello['client_nonce']
+            if name=='wrong-grant':challenge['access_grant']=dict(challenge['access_grant'],epoch=8)
+            if name=='wrong-client-nonce':challenge['client_nonce']=secret('wrong')
+            if name=='invalid-server-nonce':challenge['server_nonce']='not-a-nonce'
+            if name=='extra-field':challenge['extra']=True
+            if name=='oversize-challenge':challenge['extra']='x'*9000
+            send(challenge,2 if name=='binary-challenge' else 1)
+            if name in {'wrong-grant','wrong-client-nonce','invalid-server-nonce','extra-field','binary-challenge','oversize-challenge'}:
+                assert self.rfile.read(1)==b''
+                return
+            confirm=recv();assert confirm==dict(challenge,type='full_grant_confirm_v1')
+            item['confirm']=1;write_stats()
+            if name=='close-before-final':return
+            final=dict(confirm,type='full_grant_verified_v1',status='pending_activation')
+            if name=='wrong-final-nonce':final['server_nonce']=secret('wrong-final')
+            if name=='wrong-final-status':final['status']='ready'
+            send(final)
+        except (AssertionError,KeyError,ValueError,TypeError,IndexError,TimeoutError,OSError):
+            stats['unexpected']+=1;write_stats()
+
 server=http.server.HTTPServer(('127.0.0.1',0),Handler)
 server.origin='http://127.0.0.1:'+str(server.server_port)
 write_stats()

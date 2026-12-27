@@ -50,6 +50,18 @@ impl OsUserPairRecord {
         Ok(())
     }
 
+    pub fn device_id(&self) -> Uuid {
+        self.device_id
+    }
+
+    pub fn device_token(&self) -> &str {
+        &self.device_token
+    }
+
+    pub fn access_grant(&self) -> &crate::wire::AccessGrant {
+        &self.access_grant
+    }
+
     pub fn private_bytes(
         &self,
         receipt: &crate::local_policy::os_user::OsUserReceiptV3,

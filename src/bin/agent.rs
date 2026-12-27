@@ -435,18 +435,18 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
         Some("remote") => {
-            if args.get(2).map(String::as_str) == Some("--pair-os-user") {
-                let [flag, prefix] = &args[3..] else {
-                    anyhow::bail!("expected remote --pair-os-user --prefix ABS");
-                };
+            if matches!(args.get(2).map(String::as_str), Some("--pair-os-user" | "--verify-os-user")) {
+                let verify = args[2] == "--verify-os-user";
+                let message = if verify { "expected remote --verify-os-user --prefix ABS" } else { "expected remote --pair-os-user --prefix ABS" };
+                let [flag, prefix] = &args[3..] else { anyhow::bail!("{message}"); };
                 ensure!(
                     flag == "--prefix" && Path::new(prefix).is_absolute(),
-                    "expected remote --pair-os-user --prefix ABS"
+                    "{message}"
                 );
                 #[cfg(unix)]
-                return install::pair_os_user(Path::new(prefix));
+                return install::dormant_pair_operation(Path::new(prefix), verify);
                 #[cfg(windows)]
-                return install_windows::pair_os_user(Path::new(prefix));
+                return install_windows::dormant_pair_operation(Path::new(prefix), verify);
             }
             let (local, mode) = installed_remote_args(&args[2..])?;
             if mode == RemoteMode::Logout {
@@ -680,6 +680,86 @@ async fn perform_os_user_pair(
             .map_err(|_| anyhow::anyhow!("relay did not return the exact full-account grant"))?;
         return OsUserPairRecord::from_approved_poll(receipt, approved);
     }
+}
+
+// One-shot negotiation proof only. Never enter the legacy ready loop or
+// construct a Store/Executor/History, even after the relay verifies the grant.
+#[tokio::main]
+async fn verify_os_user_pair(
+    base: Url,
+    receipt: &OsUserReceiptV3,
+    paired: &OsUserPairRecord,
+) -> Result<()> {
+    use ai_commander::wire::{
+        FULL_GRANT_HANDSHAKE_HEADER, FULL_GRANT_HANDSHAKE_VERSION,
+        FULL_GRANT_MAX_FRAME, FULL_GRANT_TIMEOUT_SECS, FullGrantFrame, FullGrantStatus,
+    };
+    paired.validate_local_binding(receipt)?;
+    ensure!(
+        base.origin().ascii_serialization() == receipt.relay_origin(),
+        "local OS-user relay origin changed"
+    );
+    let mut u = base.join("/agent")?;
+    u.set_scheme(if base.scheme() == "https" { "wss" } else { "ws" })
+        .map_err(|_| anyhow::anyhow!("invalid scheme"))?;
+    let mut request = u.as_str().into_client_request()?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", paired.device_token()))?;
+    auth.set_sensitive(true);
+    request.headers_mut().insert("authorization", auth);
+    request.headers_mut().insert(
+        FULL_GRANT_HANDSHAKE_HEADER, HeaderValue::from_static(FULL_GRANT_HANDSHAKE_VERSION)
+    );
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(FULL_GRANT_MAX_FRAME))
+        .max_frame_size(Some(FULL_GRANT_MAX_FRAME));
+    let connector = ai_commander::tls_client::websocket_connector()?;
+    let (mut socket, _) = tokio::time::timeout(
+        CONNECT_TIMEOUT, connect_async_tls_with_config(request, Some(ws_config), false, connector)
+    ).await.context("dormant grant connection timed out")?
+        .map_err(|_| anyhow::anyhow!("dormant grant connection refused"))?;
+    let device_id = paired.device_id();
+    let access_grant = paired.access_grant().clone();
+    let client_nonce = secret();
+    tokio::time::timeout(Duration::from_secs(FULL_GRANT_TIMEOUT_SECS), async {
+        let hello = FullGrantFrame::Hello {
+            device_id, access_grant: access_grant.clone(), client_nonce: client_nonce.clone(),
+        };
+        socket.send(Message::Text(serde_json::to_string(&hello)?.into())).await
+            .map_err(|_| anyhow::anyhow!("dormant hello failed"))?;
+        let challenge = match socket.next().await {
+            Some(Ok(Message::Text(t))) => serde_json::from_str::<FullGrantFrame>(&t)
+                .map_err(|_| anyhow::anyhow!("invalid dormant challenge"))?,
+            _ => anyhow::bail!("missing dormant challenge"),
+        };
+        ensure!(challenge.valid(), "invalid dormant challenge fields");
+        let FullGrantFrame::Challenge {
+            device_id: actual_device, access_grant: actual_grant,
+            client_nonce: actual_nonce, server_nonce,
+        } = challenge else { anyhow::bail!("expected dormant challenge") };
+        ensure!(
+            actual_device == device_id && actual_grant == access_grant
+                && actual_nonce == client_nonce,
+            "dormant challenge did not match the local grant"
+        );
+        let confirm = FullGrantFrame::Confirm {
+            device_id, access_grant: access_grant.clone(),
+            client_nonce: client_nonce.clone(), server_nonce: server_nonce.clone(),
+        };
+        socket.send(Message::Text(serde_json::to_string(&confirm)?.into())).await
+            .map_err(|_| anyhow::anyhow!("dormant confirmation failed"))?;
+        let verified = match socket.next().await {
+            Some(Ok(Message::Text(t))) => serde_json::from_str::<FullGrantFrame>(&t)
+                .map_err(|_| anyhow::anyhow!("invalid dormant verification"))?,
+            _ => anyhow::bail!("missing dormant verification"),
+        };
+        ensure!(verified.valid() && verified == (FullGrantFrame::Verified {
+            device_id, access_grant, client_nonce, server_nonce,
+            status: FullGrantStatus::PendingActivation,
+        }), "dormant verification did not match the local grant");
+        Ok::<_, anyhow::Error>(())
+    }).await.context("dormant grant negotiation timed out")??;
+    // Drop the one-shot connection; no legacy frame is ever consumed.
+    Ok(())
 }
 
 #[tokio::main]

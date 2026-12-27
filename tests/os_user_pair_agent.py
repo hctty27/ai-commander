@@ -2,6 +2,8 @@
 """Actual installed Linux ordinary account; simulator only, no real pairing authority."""
 import hashlib, json, os, pathlib, stat, subprocess, sys, tempfile, time
 assert os.geteuid()!=0
+verify=len(sys.argv)==3 and sys.argv[2]=='verify'
+verify_cases=['good','legacy-ready','wrong-grant','wrong-client-nonce','invalid-server-nonce','extra-field','wrong-final-nonce','wrong-final-status','close-before-final','forbidden-upgrade','binary-challenge','oversize-challenge']
 agent=pathlib.Path(sys.argv[1]).resolve();digest=hashlib.sha256(agent.read_bytes()).hexdigest()
 here=pathlib.Path(__file__).resolve().parent
 cases={'good':True,'old-start':False,'old-poll':False,'bad-grant':False,'bad-mode':False,
@@ -9,7 +11,7 @@ cases={'good':True,'old-start':False,'old-poll':False,'bad-grant':False,'bad-mod
 with tempfile.TemporaryDirectory(prefix='aic-dormant-pair-') as td:
     lab=pathlib.Path(td);root=lab/'cwd';root.mkdir();mock=lab/'mock'
     sentinel=root/'sentinel.txt';sentinel.write_text('unchanged')
-    proc=subprocess.Popen([sys.executable,str(here/'os_user_pair_mock.py'),str(mock)])
+    proc=subprocess.Popen([sys.executable,str(here/'os_user_pair_mock.py'),str(mock)]+(['verify'] if verify else []))
     try:
         ready_path=mock/'ready.json';deadline=time.monotonic()+15
         while not ready_path.exists():
@@ -46,12 +48,30 @@ with tempfile.TemporaryDirectory(prefix='aic-dormant-pair-') as td:
                 call(binary,['remote','--pair-os-user','--prefix',str(prefix)],False,'fresh dormant pairing')
                 call(binary,['remote','--prefix',str(prefix)],False,'OS-user launch is dormant')
                 assert record.read_bytes()==pair_raw and not (prefix/'state').exists()
+                if verify:
+                    oldstat=record.stat()
+                    call(agent,['remote','--verify-os-user','--prefix',str(prefix)],False,'actual installed executable')
+                    for scenario in verify_cases:
+                        result=call(binary,['remote','--verify-os-user','--prefix',str(prefix)],scenario=='good')
+                        assert ('Dormant grant verified.' in result.stdout)==(scenario=='good')
+                        assert saved['device_token'] not in result.stdout+result.stderr
+                        assert record.read_bytes()==pair_raw and launch.read_bytes()==raw
+                        current=record.stat()
+                        assert (current.st_ino,current.st_dev,current.st_mode,current.st_mtime_ns)==(oldstat.st_ino,oldstat.st_dev,oldstat.st_mode,oldstat.st_mtime_ns)
+                        assert not (prefix/'state').exists() and set(p.name for p in prefix.iterdir())=={'agent','launch.json','os-user-pair.json'}
+                        print('PASS actual Linux dormant WSS negotiation',scenario,flush=True)
+                    call(binary,['remote','--prefix',str(prefix)],False,'OS-user launch is dormant')
             else:
                 assert not record.exists()
+                if verify:call(binary,['remote','--verify-os-user','--prefix',str(prefix)],False)
             assert set(p.name for p in prefix.iterdir())==({'agent','launch.json','os-user-pair.json'} if success else {'agent','launch.json'})
             assert hashlib.sha256(binary.read_bytes()).hexdigest()==digest
             print('PASS actual Linux installed dormant pairing',name,'accepted' if success else 'refused',flush=True)
         stats=json.loads((mock/'stats.json').read_text())
+        if verify:
+            expected=[{'name':n,'hello':int(n!='forbidden-upgrade'),'confirm':int(n in {'good','wrong-final-nonce','wrong-final-status','close-before-final'})} for n in verify_cases]
+            assert stats.pop('verify')==expected
+            print('PASS exact dormant handshake frame counts and no tool dispatch; existing receipt unchanged',flush=True)
         assert stats=={'start':{n:1 for n in cases},'poll':{'good':2,'old-poll':1,'bad-grant':1,'unexpected-409':1,'reject-poll':1},'unexpected':0},stats
         print('PASS exact start/poll/PKCE counts, no WSS/redirect/network fallback; one private dormant receipt only',flush=True)
     finally:

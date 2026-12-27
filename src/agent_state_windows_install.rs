@@ -448,8 +448,8 @@ impl WindowsInstallPrefix {
         Ok(())
     }
 
-    pub fn lock_dormant_pair(&self) -> anyhow::Result<DormantPairLock> {
-        self.ensure_fresh_dormant_pair()?;
+    pub fn lock_dormant_pair(&self, verify: bool) -> anyhow::Result<DormantPairLock> {
+        self.ensure_dormant_pair_state(verify)?;
         let descriptor = descriptor(&self.sid, false, true)?;
         let file = relative_raw(
             self.parent(),
@@ -467,7 +467,7 @@ impl WindowsInstallPrefix {
             return Err(error.into());
         }
         dispose(&file)?;
-        self.ensure_fresh_dormant_pair()?;
+        self.ensure_dormant_pair_state(verify)?;
         Ok(DormantPairLock {
             _file: file,
             prefix_id: identity(self.parent())?,
@@ -475,16 +475,39 @@ impl WindowsInstallPrefix {
     }
 
     pub fn ensure_fresh_dormant_pair(&self) -> anyhow::Result<()> {
+        self.ensure_dormant_pair_state(false)
+    }
+
+    pub fn ensure_dormant_pair_state(&self, verify: bool) -> anyhow::Result<()> {
         ensure!(
             self._working_anchor.is_some() && self.root.is_none() && self.authorized.is_none(),
             "dormant pairing requires a verified local working anchor"
         );
-        for name in [OS_USER_PAIR, STATE, JOURNAL] {
+        for name in [STATE, JOURNAL] {
             ensure!(
                 self.absent(name)?,
                 "fresh dormant pairing requires no existing pair record, state, or upgrade"
             );
         }
+        ensure!(
+            self.absent(OS_USER_PAIR)? != verify,
+            "fresh dormant pairing requires no existing pair record, state, or upgrade"
+        );
+        Ok(())
+    }
+
+    pub fn dormant_pair_record(&self) -> anyhow::Result<InstallRecord> {
+        self.ensure_dormant_pair_state(true)?;
+        self.record(OS_USER_PAIR, 8192, false)?
+            .context("missing private dormant pairing record")
+    }
+
+    pub fn recheck_dormant_pair(&self, held: &InstallRecord) -> anyhow::Result<()> {
+        let named = self.dormant_pair_record()?;
+        ensure!(
+            named.id == held.id && named.bytes == held.bytes,
+            "dormant pairing record changed during negotiation"
+        );
         Ok(())
     }
 
