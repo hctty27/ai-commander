@@ -54,9 +54,14 @@ def check(page, lang, width):
     row=lambda name:page.locator(".row").filter(has=page.locator(".row-name",has_text=re.compile("^"+name+"$")))
     zh=lang=="zh-CN"
     for name,version,status in CASES:
-        text=row(name).locator(".row-version").inner_text()
+        version_box=row(name).locator(".row-version")
+        text=version_box.text_content()
         if name in ["unknown","invalid","injection","oversize","offline"]:
+            # WebKit innerText on a flex container appends a layout newline.
+            # Assert exact DOM text AND no extra status/link elements instead.
             assert text==("版本未上报" if zh else "Version not reported"),(name,text)
+            assert version_box.locator(".version-label").count()==1
+            assert not version_box.locator(".version-status,.version-update").count()
         else:
             assert version in text,(name,text)
             assert ("设备自报" if zh else "Device-reported") in text

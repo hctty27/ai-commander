@@ -89,12 +89,8 @@ pub fn valid_release_version(raw: &str) -> bool {
     fn identifiers(s: &str, prerelease: bool) -> bool {
         s.split('.').all(|part| {
             !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && (!prerelease
-                    || !part.bytes().all(|b| b.is_ascii_digit())
-                    || number(part))
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!prerelease || !part.bytes().all(|b| b.is_ascii_digit()) || number(part))
         })
     }
     let (without_build, build) = version
@@ -143,6 +139,9 @@ mod release_version_tests {
         ] {
             assert!(!valid_release_version(version), "{version}");
         }
-        assert!(!valid_release_version(&format!("v1.2.3-{}", "x".repeat(64))));
+        assert!(!valid_release_version(&format!(
+            "v1.2.3-{}",
+            "x".repeat(64)
+        )));
     }
 }

@@ -385,7 +385,8 @@ impl Relay {
                         "device_name": d.name,
                         "status": if d.conn.is_some() {"online"} else {"offline"}
                     });
-                    if let Some(version) = d.conn.as_ref().and_then(|c| c.release_version.as_ref()) {
+                    if let Some(version) = d.conn.as_ref().and_then(|c| c.release_version.as_ref())
+                    {
                         row["release_version"] = json!(version);
                     }
                     row
@@ -1268,12 +1269,7 @@ async fn send_agent_close(socket: &mut WebSocket, code: u16, reason: &'static st
     )
     .await;
 }
-async fn agent_conn(
-    s: Relay,
-    id: Uuid,
-    mut socket: WebSocket,
-    release_version: Option<String>,
-) {
+async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: Option<String>) {
     let generation = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, mut stop_rx) = watch::channel(ConnectionStop::Running);
@@ -2374,9 +2370,10 @@ mod device_release_notice_tests {
         };
         let request = |credential: &str, versions: &[&str]| {
             let mut request = format!("ws://{addr}/agent").into_client_request().unwrap();
-            request
-                .headers_mut()
-                .insert("authorization", format!("Bearer {credential}").parse().unwrap());
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {credential}").parse().unwrap(),
+            );
             for version in versions {
                 request
                     .headers_mut()
