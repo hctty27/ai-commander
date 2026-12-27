@@ -70,11 +70,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert self.headers.get_all("Authorization")==["Bearer "+TOKEN]
             assert self.headers.get_all("x-aic-handshake")==["full_grant_runtime_v1"]
             assert self.headers["Upgrade"].lower()=="websocket" and self.headers["Sec-WebSocket-Version"]=="13"
+            self.protocol_version="HTTP/1.1"
             # First authenticated connection receives a real HTTP 503
             # before any websocket session. Native resume must retry without
             # pairing, then enter a fresh exact ReadyAck session.
             if stats["initial_unavailable"]==0:
                 stats["initial_unavailable"]=1;save()
+                self.close_connection=True
                 return self.reply(503,{"error":"synthetic initial unavailable"})
             name=SCENARIOS[len(stats["scenarios"])]
             phase={"name":name,"frames":[],"jobs":0}
