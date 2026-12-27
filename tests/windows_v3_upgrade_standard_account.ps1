@@ -57,7 +57,14 @@ New-Item -ItemType Directory -Path $root | Out-Null
 $sentinel=Join-Path $root 'sentinel.txt'
 [IO.File]::WriteAllText($sentinel,'UPGRADE-SENTINEL')
 function Check([bool]$ok,[string]$label) { if (-not $ok) { throw $label }; Add-Content -LiteralPath $report -Value ('PASS '+$label) }
-function Digest([string]$path) { return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Digest([string]$path) {
+    # Actual standard-account proof cannot depend on the runner owner's
+    # inherited PSModulePath. Same .NET SHA-256 stream as legacy proof.
+    $sha=[Security.Cryptography.SHA256]::Create()
+    $stream=[IO.File]::OpenRead($path)
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose(); $stream.Dispose() }
+}
 function Invoke-Native([string]$exe,[string[]]$argv,[bool]$success,[string]$marker='') {
     $out=Join-Path $lab 'call.stdout';$err=Join-Path $lab 'call.stderr'
     $quoted=@($argv | ForEach-Object { '"' + $_ + '"' })
@@ -99,6 +106,8 @@ $tempOwner=[IO.Directory]::GetAccessControl($workerTemp).GetOwner([Security.Prin
 Check ($tempOwner -ceq '__SID__') 'ordinary worker owns private fixture compiler temp'
 $env:TEMP=$workerTemp
 $env:TMP=$workerTemp
+$env:PSModulePath=Join-Path $PSHOME 'Modules'
+Check (Test-Path -LiteralPath $env:PSModulePath -PathType Container) 'worker autoload restricted to actual Windows PowerShell system modules'
 Check ([IO.Path]::GetTempPath().TrimEnd('\') -ceq $workerTemp.TrimEnd('\')) 'compiler temp resolves only to disposable worker directory'
 Add-Type -TypeDefinition @"
 using System;
