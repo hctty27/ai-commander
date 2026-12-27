@@ -1,0 +1,50 @@
+name: Dormant full-mode owner pairing authorization and typed grant acknowledgement
+on:
+  push:
+    branches: [test/full-account-owner-pairing-proof-once]
+permissions:
+  contents: read
+concurrency:
+  group: full-account-owner-pairing-proof
+  cancel-in-progress: true
+jobs:
+  pairing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact dormant combined base and no wire/client changes
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/full-account-owner-pairing-proof-once
+          test "$(git rev-parse HEAD^)" = 1f6bb738a871a569ead193332d4a086840560e36
+          test "$(git rev-parse HEAD~1^{tree})" = 67d2a8dba8acb6d588b7facdb0c1457f24f1abce
+          test "$(git rev-parse HEAD:src/wire.rs)" = 0b52168c7e7964771d78083dd64ee3899c799430
+          test "$(git diff --name-only HEAD^ HEAD | sort | paste -sd ' ')" = ".github/workflows/full-account-owner-pairing-proof.yml src/db.rs src/device_binding.rs src/oauth_issuer.rs src/relay.rs tests/oauth_durable_binding_proof.py tests/oidc_login.py"
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-
+      - run: cargo +1.91.1 build --locked --bin server --bin agent
+      - run: cargo +1.91.1 test --locked --lib full_pending
+      - run: cargo +1.91.1 test --locked --lib dormant_client_binding_tests
+      - run: python3 -u tests/oauth_resource.py
+      - run: python3 -u tests/oauth_durable_binding_proof.py
+      - name: Actual signed owner OIDC, real registered OAuth grants, dormant full pairing and legacy regression
+        run: python3 -u tests/oidc_login.py
+      - name: Check Rust formatting separately
+        if: always()
+        run: cargo +1.91.1 fmt --check

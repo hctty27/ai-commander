@@ -65,7 +65,15 @@ impl Db {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))")?;
         // A bound row is explicit and separate from legacy device records.
         // No public route creates or changes this row in this phase.
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0));")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)));")?;
+        // Existing dormant rows default to pending, never authenticated by a
+        // legacy WSS handshake after migration.
+        let mut columns = conn.prepare("PRAGMA table_info(device_bindings)")?;
+        let names = columns.query_map([], |row| row.get::<_, String>(1))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(columns);
+        if !names.iter().any(|name| name == "wire_pending") {
+            conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1));")?;
+        }
         let orphaned: i64 = conn.query_row("SELECT count(*) FROM device_bindings b LEFT JOIN devices d ON d.id=b.device_id WHERE d.id IS NULL", [], |row| row.get(0))?;
         ensure!(orphaned == 0, "orphaned durable device binding");
         use rusqlite::OptionalExtension;
@@ -99,7 +107,7 @@ impl Db {
     pub fn devices(&self) -> Result<Vec<SavedDevice>> {
         let mut q = self
             .conn
-            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id")?;
+            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id")?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -109,20 +117,22 @@ impl Db {
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
             ))
         })?;
         let mut out = vec![];
         for row in rows {
-            let (id, name, h, revoked, client, grant, epoch) = row?;
-            let binding = match (client, grant, epoch) {
-                (None, None, None) => None,
-                (Some(client), Some(grant), Some(epoch)) => {
+            let (id, name, h, revoked, client, grant, epoch, pending) = row?;
+            let binding = match (client, grant, epoch, pending) {
+                (None, None, None, None) => None,
+                (Some(client), Some(grant), Some(epoch), Some(pending)) => {
                     let grant_id: Uuid = grant.parse()?;
                     ensure!(
                         grant == grant_id.to_string(),
                         "noncanonical durable grant identity"
                     );
-                    Some(DeviceBinding::new(client, grant_id, epoch.try_into()?)?)
+                    ensure!(matches!(pending, 0 | 1), "invalid durable wire pending marker");
+                    Some(DeviceBinding::restored(client, grant_id, epoch.try_into()?, pending == 1)?)
                 }
                 _ => anyhow::bail!("incomplete durable device binding"),
             };
@@ -140,6 +150,18 @@ impl Db {
     }
     pub fn upsert(&self, id: Uuid, name: &str, hash: &[u8; 32], revoked: bool) -> Result<()> {
         self.conn.execute("INSERT INTO devices(id,name,token_hash,revoked) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET name=excluded.name, token_hash=excluded.token_hash, revoked=excluded.revoked",params![id.to_string(),name,hash.as_slice(),revoked])?;
+        Ok(())
+    }
+    /// Full-mode enrollment atomically persists the new device, exact
+    /// selected client binding and audit before issuing its credential.
+    /// The pending marker cannot be cleared by this API.
+    pub(crate) fn insert_full_pending(&self, id: Uuid, name: &str, hash: &[u8; 32], binding: &DeviceBinding, audit: &str) -> Result<()> {
+        ensure!(binding.wire_pending(), "full pairing must remain wire pending");
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("INSERT INTO devices(id,name,token_hash,revoked) VALUES(?1,?2,?3,0)", params![id.to_string(),name,hash.as_slice()])?;
+        tx.execute("INSERT INTO device_bindings(device_id,client_id,grant_id,epoch,wire_pending) VALUES(?1,?2,?3,?4,1)", params![id.to_string(),binding.exact_client_id(),binding.grant_id().to_string(),i64::try_from(binding.epoch())?])?;
+        tx.execute("INSERT INTO audit(event_json) VALUES(?1)", [audit])?;
+        tx.commit()?;
         Ok(())
     }
     /// A self-logout confirmation is issued only after durable revocation and
@@ -216,5 +238,34 @@ impl Db {
     pub fn save_support_case(&self, c: &Case) -> Result<()> {
         self.conn.execute("INSERT INTO support_cases(id,record_json) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json",params![c.id.to_string(),serde_json::to_string(c)?])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod full_pending_transaction_tests {
+    use super::*;
+    #[test]
+    fn full_pending_device_binding_audit_commit_atomically() {
+        use std::os::unix::fs::DirBuilderExt;
+        let temp = std::env::temp_dir().join(format!("aic-full-pair-{}",Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
+        let db = Db::open(&temp.join("relay.sqlite")).unwrap();
+        let binding = DeviceBinding::new("fixture-client".into(), Uuid::new_v4(), 1).unwrap();
+        let id = Uuid::new_v4();
+        let hash = [7_u8;32];
+        db.conn.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert!(db.insert_full_pending(id, "fixture", &hash, &binding, "{}").is_err());
+        assert!(db.devices().unwrap().is_empty());
+        assert_eq!(db.conn.query_row("SELECT count(*) FROM device_bindings", [], |r| r.get::<_,i64>(0)).unwrap(),0);
+        assert!(db.recent_audit().unwrap().is_empty());
+        db.conn.execute_batch("DROP TRIGGER fail_audit").unwrap();
+        db.insert_full_pending(id, "fixture", &hash, &binding, "{}").unwrap();
+        let rows = db.devices().unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].id,id);
+        assert!(rows[0].binding.as_ref().unwrap().wire_pending());
+        assert_eq!(db.recent_audit().unwrap().len(),1);
+        drop(db);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 }

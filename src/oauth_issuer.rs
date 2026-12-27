@@ -362,6 +362,16 @@ struct Inner {
     registrar: ClientMap,
     clients: HashMap<String, RegisteredClient>,
 }
+// Owner pairing UI may display this exact client identity and active
+// callback; the self-asserted name is explicitly not verified. No token,
+// token digest, OAuth owner subject, or refresh-family identifier leaves here.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct PairingClient {
+    pub(crate) client_id: String,
+    pub(crate) client_name_unverified: String,
+    pub(crate) active_redirect_uris: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct AuthorizationServer {
     inner: Arc<Mutex<Inner>>,
@@ -664,6 +674,47 @@ impl AuthorizationServer {
         );
         self.combined_router(relay, oauth)
     }
+    fn pairing_clients_locked(&self, i: &Inner) -> Result<Vec<PairingClient>> {
+        ensure!(i.tokens.healthy, "authorization storage unavailable");
+        let now = Utc::now();
+        let mut eligible: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+        for stored in i.tokens.access.values().chain(i.tokens.refresh.values()) {
+            let grant = &stored.grant;
+            if grant.until <= now || grant.owner_id != self.owner_subject
+                || grant.scope.to_string() != SCOPE
+                || !crate::device_binding::valid_client_id(&grant.client_id) {
+                continue;
+            }
+            let Some(client) = i.clients.get(&grant.client_id) else { continue };
+            let redirect = grant.redirect_uri.to_string();
+            if !client.redirects.contains(&redirect) {
+                continue;
+            }
+            eligible.entry(client.id.clone()).or_default().insert(redirect);
+        }
+        let mut clients: Vec<_> = eligible.into_iter().filter_map(|(id, redirects)| {
+            let client = i.clients.get(&id)?;
+            Some(PairingClient {
+                client_id: id,
+                client_name_unverified: client.name.clone(),
+                active_redirect_uris: redirects.into_iter().collect(),
+            })
+        }).collect();
+        clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+        Ok(clients)
+    }
+    pub(crate) fn pairing_clients(&self) -> Result<Vec<PairingClient>> {
+        let i = self.inner.lock().unwrap();
+        self.pairing_clients_locked(&i)
+    }
+    // Hold the issuer lock across the synchronous relay transaction. The
+    // caller must never hold the relay lock before entry or await here.
+    // Revocation/registry changes cannot race the exact grant selection.
+    pub(crate) fn with_pairing_client<R>(&self, exact_client_id: &str, f: impl FnOnce(&PairingClient) -> R) -> Result<Option<R>> {
+        let i = self.inner.lock().unwrap();
+        let eligible = self.pairing_clients_locked(&i)?;
+        Ok(eligible.iter().find(|c| c.client_id == exact_client_id).map(f))
+    }
     pub fn combined_router(
         mut self,
         relay: crate::relay::Relay,
@@ -686,7 +737,8 @@ impl AuthorizationServer {
         self.shared_dashboard = true;
         let relay = relay
             .with_oauth_resource(Some(oauth))
-            .with_admin_session(self.issuer.clone(), login);
+            .with_admin_session(self.issuer.clone(), login)
+            .with_pairing_issuer(self.clone());
         let merged = relay.router().merge(self.clone().router());
         Ok(merged.layer(middleware::from_fn_with_state(self, issuer_host_gate)))
     }

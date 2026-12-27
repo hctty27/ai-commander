@@ -175,7 +175,7 @@ with tempfile.TemporaryDirectory(prefix='aic-durable-binding-') as td:
         # Sole binding creation is offline synthetic fixture setup; no product
         # binding creation, policy migration, or full-account runtime route.
         with sqlite3.connect(db) as con:
-            con.execute('INSERT INTO device_bindings(device_id,client_id,grant_id,epoch) VALUES(?,?,?,?)',(chosen,'proof-client-a',grant,1))
+            con.execute('INSERT INTO device_bindings(device_id,client_id,grant_id,epoch,wire_pending) VALUES(?,?,?,?,0)',(chosen,'proof-client-a',grant,1))
         server_up();check('exact paired IDs and original credentials resume after binding DB restart',agents_up(roots)==ids)
         sa,sb,sl=sessions()
         check('selected authenticated A sees both devices',visible(accepted,sa)=={chosen,ordinary})

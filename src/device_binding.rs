@@ -12,6 +12,7 @@ pub(crate) struct DeviceBinding {
     client_id: String,
     grant_id: Uuid,
     epoch: u64,
+    wire_pending: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,8 +35,18 @@ impl DeviceBinding {
             client_id,
             grant_id,
             epoch,
+            wire_pending: true,
         })
     }
+    pub(crate) fn restored(client_id: String, grant_id: Uuid, epoch: u64, wire_pending: bool) -> Result<Self> {
+        let mut binding = Self::new(client_id, grant_id, epoch)?;
+        binding.wire_pending = wire_pending;
+        Ok(binding)
+    }
+    pub(crate) fn wire_pending(&self) -> bool { self.wire_pending }
+    pub(crate) fn exact_client_id(&self) -> &str { &self.client_id }
+    pub(crate) fn grant_id(&self) -> Uuid { self.grant_id }
+    pub(crate) fn epoch(&self) -> u64 { self.epoch }
     pub(crate) fn allows(&self, client_id: Option<&str>) -> bool {
         client_id.is_some_and(|id| id == self.client_id)
     }
