@@ -53,6 +53,7 @@ pub struct Relay {
     owner_hash: Option<[u8; 32]>,
     admin_session: Option<(String, crate::oidc_login::OidcLogin)>,
     oauth: Option<crate::oauth_resource::OAuthResource>,
+    pairing_issuer: Option<crate::oauth_issuer::AuthorizationServer>,
 }
 struct Inner {
     pairs: HashMap<String, Pending>,
@@ -88,6 +89,8 @@ struct Pending {
     user_code: String,
     deadline: Instant,
     approved: bool,
+    requested_access: Option<crate::wire::AccessMode>,
+    selected_client_id: Option<String>,
 }
 struct Device {
     name: String,
@@ -137,15 +140,24 @@ struct Audit {
 struct StartPair {
     name: String,
     code_challenge: String,
+    requested_access: Option<crate::wire::AccessMode>,
+    #[serde(flatten)]
+    extra: HashMap<String, Value>,
 }
 #[derive(Deserialize)]
 struct Approve {
     user_code: String,
+    selected_client_id: Option<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, Value>,
 }
 #[derive(Deserialize)]
 struct Poll {
     device_code: String,
     code_verifier: String,
+    requested_access: Option<crate::wire::AccessMode>,
+    #[serde(flatten)]
+    extra: HashMap<String, Value>,
 }
 #[derive(Deserialize)]
 struct Revoke {
@@ -206,6 +218,7 @@ impl Relay {
             owner_hash,
             admin_session: None,
             oauth: None,
+            pairing_issuer: None,
             inner: Arc::new(Mutex::new(Inner {
                 pairs: HashMap::new(),
                 devices: HashMap::new(),
@@ -307,6 +320,13 @@ impl Relay {
         resource: Option<crate::oauth_resource::OAuthResource>,
     ) -> Self {
         self.oauth = resource;
+        self
+    }
+    pub(crate) fn with_pairing_issuer(
+        mut self,
+        issuer: crate::oauth_issuer::AuthorizationServer,
+    ) -> Self {
+        self.pairing_issuer = Some(issuer);
         self
     }
     fn mcp_router(&self, named_origin: Option<&str>) -> Router {
@@ -454,7 +474,7 @@ impl Relay {
     fn list_mcp(&self) -> Value {
         self.list_mcp_for(None)
     }
-    fn who_am_i(&self) -> Value {
+    fn who_am_i(&self, client_id: Option<&str>) -> Value {
         // Only the existing owner_gate can reach this authenticated MCP handler.
         // Report the validated account role/mode, never the opaque OIDC subject,
         // bearer, browser session, client ID, or unverified personal claims.
@@ -493,18 +513,22 @@ impl Relay {
         let i = self.inner.lock().unwrap();
         let mut devices = 0usize;
         let mut online = 0usize;
-        for d in i.devices.values().filter(|d| !d.revoked) {
+        for d in i
+            .devices
+            .values()
+            .filter(|d| !d.revoked && d.allows(client_id))
+        {
             devices += 1;
             online += d.conn.is_some() as usize;
         }
         let mut counts = [0usize; 6];
         // These are retained journal records for devices the owner can still
         // access, not monthly, all-time, per-user billing or token usage.
-        for call in i
-            .calls
-            .values()
-            .filter(|call| i.devices.get(&call.device).is_some_and(|d| !d.revoked))
-        {
+        for call in i.calls.values().filter(|call| {
+            i.devices
+                .get(&call.device)
+                .is_some_and(|d| !d.revoked && d.allows(client_id) && d.call_binding_matches(call))
+        }) {
             counts[match call.status.as_str() {
                 "pending" => 0,
                 "executing" => 1,
@@ -989,15 +1013,38 @@ async fn verify_pair(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve
     if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
-    let i = s.inner.lock().unwrap();
-    let Some(found) = i
-        .pairs
-        .values()
-        .find(|pair| pair.user_code == p.user_code && pair.deadline > Instant::now())
-    else {
-        return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
+    let (name, code, requested, selected) = {
+        let i = s.inner.lock().unwrap();
+        let Some(found) = i
+            .pairs
+            .values()
+            .find(|pair| pair.user_code == p.user_code && pair.deadline > Instant::now())
+        else {
+            return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
+        };
+        (
+            found.name.clone(),
+            found.user_code.clone(),
+            found.requested_access,
+            found.selected_client_id.clone(),
+        )
     };
-    Json(json!({"device_name":found.name,"user_code":found.user_code})).into_response()
+    if requested.is_none() {
+        return Json(json!({"device_name":name,"user_code":code})).into_response();
+    }
+    if p.selected_client_id.is_some() || !p.extra.is_empty() {
+        return status(StatusCode::BAD_REQUEST, "invalid full pairing verification");
+    }
+    let Some(issuer) = &s.pairing_issuer else {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "full pairing requires a verified issuer",
+        );
+    };
+    match issuer.pairing_clients() {
+        Ok(clients) => Json(json!({"device_name":name,"user_code":code,"requested_access":requested,"eligible_clients":clients,"selected_client_id":selected})).into_response(),
+        Err(_) => status(StatusCode::SERVICE_UNAVAILABLE, "authorization storage unavailable"),
+    }
 }
 async fn pending_reviews(State(s): State<Relay>, h: HeaderMap) -> Response {
     if !s.admin_get(&h) {
@@ -1066,6 +1113,20 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
         return status(StatusCode::BAD_REQUEST, "invalid pairing request");
     }
     let mut i = s.inner.lock().unwrap();
+    if p.requested_access.is_some() {
+        if !p.extra.is_empty() {
+            return status(
+                StatusCode::BAD_REQUEST,
+                "invalid full pairing request fields",
+            );
+        }
+        if s.pairing_issuer.is_none() || s.admin_session.is_none() || i.db.is_none() || !i.healthy {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "full pairing requires verified owner and persistent authorization storage",
+            );
+        }
+    }
     i.pairs.retain(|_, p| p.deadline > Instant::now());
     if i.pairs.len() >= 128 {
         return status(StatusCode::TOO_MANY_REQUESTS, "pairing capacity reached");
@@ -1080,20 +1141,116 @@ async fn start(State(s): State<Relay>, Json(p): Json<StartPair>) -> Response {
             user_code: uc.clone(),
             deadline: Instant::now() + Duration::from_secs(300),
             approved: false,
+            requested_access: p.requested_access,
+            selected_client_id: None,
         },
     );
-    Json(json!({"device_code":dc,"user_code":uc,"expires_in":300,"interval":2})).into_response()
+    let mut response = json!({"device_code":dc,"user_code":uc,"expires_in":300,"interval":2});
+    if let Some(mode) = p.requested_access {
+        response["requested_access"] = json!(mode);
+    }
+    Json(response).into_response()
 }
 async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -> Response {
     if !s.admin_post(&h) {
         return status(StatusCode::UNAUTHORIZED, "owner authentication required");
     }
+    // Inspect mode under relay lock, then release it before acquiring issuer.
+    let requested = {
+        let i = s.inner.lock().unwrap();
+        let Some(pair) = i
+            .pairs
+            .values()
+            .find(|pair| pair.user_code == p.user_code && pair.deadline > Instant::now())
+        else {
+            return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
+        };
+        pair.requested_access
+    };
+    if let Some(mode) = requested {
+        let Some(selected) = p
+            .selected_client_id
+            .as_deref()
+            .filter(|id| crate::device_binding::valid_client_id(id))
+        else {
+            return status(StatusCode::BAD_REQUEST, "select an authorized OAuth client");
+        };
+        if !p.extra.is_empty() {
+            return status(
+                StatusCode::BAD_REQUEST,
+                "invalid full pairing approval fields",
+            );
+        }
+        let Some(issuer) = &s.pairing_issuer else {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "full pairing requires a verified issuer",
+            );
+        };
+        return match issuer.with_pairing_client(selected, |client| {
+            let mut i = s.inner.lock().unwrap();
+            if !i.healthy || i.db.is_none() {
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "persistent authorization storage unavailable",
+                );
+            }
+            let Some(pair) = i.pairs.values_mut().find(|pair| {
+                pair.user_code == p.user_code
+                    && pair.deadline > Instant::now()
+                    && pair.requested_access == Some(mode)
+            }) else {
+                return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
+            };
+            if pair.approved {
+                if pair.selected_client_id.as_deref() == Some(client.client_id.as_str()) {
+                    return Json(json!({"approved":true,"requested_access":mode})).into_response();
+                }
+                return status(
+                    StatusCode::CONFLICT,
+                    "pairing client selection is already approved",
+                );
+            }
+            pair.selected_client_id = Some(client.client_id.clone());
+            pair.approved = true;
+            audit(
+                &mut i,
+                None,
+                "pairing_approval",
+                None,
+                "approved_full_pending",
+            );
+            if !i.healthy {
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "persistent authorization storage unavailable",
+                );
+            }
+            Json(json!({"approved":true,"requested_access":mode})).into_response()
+        }) {
+            Ok(Some(response)) => response,
+            Ok(None) => status(
+                StatusCode::FORBIDDEN,
+                "selected client has no current owner authorization",
+            ),
+            Err(_) => status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization storage unavailable",
+            ),
+        };
+    }
+    if p.selected_client_id.is_some() {
+        return status(
+            StatusCode::BAD_REQUEST,
+            "legacy pairing does not accept client selection",
+        );
+    }
     let mut i = s.inner.lock().unwrap();
-    let Some(pair) = i
-        .pairs
-        .values_mut()
-        .find(|pair| pair.user_code == p.user_code && pair.deadline > Instant::now())
-    else {
+    let Some(pair) = i.pairs.values_mut().find(|pair| {
+        pair.user_code == p.user_code
+            && pair.deadline > Instant::now()
+            && pair.requested_access.is_none()
+    }) else {
         return status(StatusCode::NOT_FOUND, "pairing code expired or invalid");
     };
     pair.approved = true;
@@ -1101,6 +1258,158 @@ async fn approve(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Approve>) -
     Json(json!({"approved":true})).into_response()
 }
 async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
+    // Revalidate the selected issuer grant before issuing a device credential.
+    // The request's verifier and requested mode cannot select another client.
+    let full = {
+        let mut i = s.inner.lock().unwrap();
+        let Some(pair) = i.pairs.get(&p.device_code) else {
+            return status(StatusCode::NOT_FOUND, "expired or consumed device code");
+        };
+        if pair.deadline <= Instant::now() {
+            i.pairs.remove(&p.device_code);
+            return status(StatusCode::GONE, "pairing expired");
+        }
+        if pair.challenge != challenge(&p.code_verifier) {
+            return status(StatusCode::FORBIDDEN, "invalid PKCE proof");
+        }
+        if pair.requested_access != p.requested_access {
+            return status(StatusCode::FORBIDDEN, "pairing access mode mismatch");
+        }
+        if !pair.approved {
+            return status(StatusCode::CONFLICT, "authorization_pending");
+        }
+        match pair.requested_access {
+            Some(mode) => {
+                if !p.extra.is_empty() {
+                    return status(StatusCode::BAD_REQUEST, "invalid full pairing poll fields");
+                }
+                let Some(selected) = pair.selected_client_id.clone() else {
+                    return status(StatusCode::FORBIDDEN, "full pairing lacks selected client");
+                };
+                Some((mode, selected))
+            }
+            None => None,
+        }
+    };
+    if let Some((mode, selected)) = full {
+        let Some(issuer) = &s.pairing_issuer else {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "full pairing requires a verified issuer",
+            );
+        };
+        return match issuer.with_pairing_client(&selected, |client| {
+            let mut i = s.inner.lock().unwrap();
+            let Some(pair) = i.pairs.get(&p.device_code) else {
+                return status(StatusCode::NOT_FOUND, "expired or consumed device code");
+            };
+            if pair.deadline <= Instant::now() {
+                i.pairs.remove(&p.device_code);
+                return status(StatusCode::GONE, "pairing expired");
+            }
+            if !pair.approved
+                || pair.challenge != challenge(&p.code_verifier)
+                || pair.requested_access != Some(mode)
+                || pair.selected_client_id.as_deref() != Some(client.client_id.as_str())
+            {
+                return status(StatusCode::FORBIDDEN, "full pairing authorization changed");
+            }
+            if !i.healthy || i.db.is_none() {
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "persistent authorization storage unavailable",
+                );
+            }
+            let binding = match crate::device_binding::DeviceBinding::new(
+                client.client_id.clone(),
+                Uuid::new_v4(),
+                1,
+            ) {
+                Ok(binding) => binding,
+                Err(_) => {
+                    return status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "invalid durable client binding",
+                    );
+                }
+            };
+            let client_digest: String = digest(&client.client_id)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let grant = match crate::wire::AccessGrant::new(
+                mode,
+                binding.grant_id(),
+                binding.epoch(),
+                client_digest,
+            ) {
+                Ok(grant) => grant,
+                Err(_) => {
+                    return status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "invalid durable access grant",
+                    );
+                }
+            };
+            let name = pair.name.clone();
+            let id = Uuid::new_v4();
+            let tok = secret();
+            let event = Audit {
+                time: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                device: Some(id),
+                event: "pairing".into(),
+                tool: None,
+                outcome: "completed_full_wire_pending".into(),
+            };
+            if i.db
+                .as_ref()
+                .expect("persistent checked")
+                .insert_full_pending(
+                    id,
+                    &name,
+                    &digest(&tok),
+                    &binding,
+                    &serde_json::to_string(&event).unwrap(),
+                )
+                .is_err()
+            {
+                i.healthy = false;
+                return status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "could not persist pending full pairing",
+                );
+            }
+            i.pairs.remove(&p.device_code);
+            i.devices.insert(
+                id,
+                Device {
+                    name,
+                    token_hash: digest(&tok),
+                    revoked: false,
+                    conn: None,
+                    binding: Some(binding),
+                },
+            );
+            i.audit.push_back(event);
+            while i.audit.len() > 2048 {
+                i.audit.pop_front();
+            }
+            Json(json!({"device_id":id,"device_token":tok,"access_grant":grant})).into_response()
+        }) {
+            Ok(Some(response)) => response,
+            Ok(None) => status(
+                StatusCode::FORBIDDEN,
+                "selected client authorization revoked or expired",
+            ),
+            Err(_) => status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization storage unavailable",
+            ),
+        };
+    }
     let mut i = s.inner.lock().unwrap();
     let Some(pair) = i.pairs.get(&p.device_code) else {
         return status(StatusCode::NOT_FOUND, "expired or consumed device code");
@@ -1114,6 +1423,9 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
     }
     if !pair.approved {
         return status(StatusCode::CONFLICT, "authorization_pending");
+    }
+    if pair.requested_access.is_some() {
+        return status(StatusCode::FORBIDDEN, "pairing access mode mismatch");
     }
     let pair = i.pairs.remove(&p.device_code).unwrap();
     let id = Uuid::new_v4();
@@ -1363,6 +1675,12 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
         };
         // Do not evict an authenticated live connection: the HTTP check is
         // repeated after upgrade to handle simultaneous duplicate handshakes.
+        if d.binding.as_ref().is_some_and(|b| b.wire_pending()) {
+            return status(
+                StatusCode::FORBIDDEN,
+                "full device grant awaits verified native wire handshake",
+            );
+        }
         if d.conn.is_some() {
             return status(StatusCode::CONFLICT, "device already connected");
         }
@@ -1400,6 +1718,10 @@ async fn agent_conn(s: Relay, id: Uuid, mut socket: WebSocket, release_version: 
         } else {
             match i.devices.get_mut(&id).filter(|d| !d.revoked) {
                 None => Some((CLOSE_REVOKED, "device revoked")),
+                Some(d) if d.binding.as_ref().is_some_and(|b| b.wire_pending()) => Some((
+                    1008,
+                    "full device grant awaits verified native wire handshake",
+                )),
                 Some(d) if d.conn.is_some() => Some((CLOSE_DUPLICATE, "device already connected")),
                 Some(d) => {
                     d.conn = Some(Connection {
@@ -2032,7 +2354,7 @@ impl ServerHandler for Mcp {
         let mut a = Value::Object(request.arguments.unwrap_or_default());
         let value = match tool.as_str() {
             "list_devices" => ok(self.0.list_mcp_for(client_id).to_string()),
-            "who_am_i" => self.0.who_am_i(),
+            "who_am_i" => self.0.who_am_i(client_id),
             "review_device_call" => self.0.review(&a, client_id),
             name @ ("search_remote_support"
             | "read_remote_support_article"
@@ -2735,5 +3057,69 @@ mod dormant_client_binding_tests {
             relay.call_result(current, Some("client-A"))["isError"],
             true
         );
+    }
+}
+
+#[cfg(test)]
+mod full_pending_pair_tests {
+    use super::*;
+    #[tokio::test]
+    async fn full_pending_expiry_and_mode_mismatch_never_issue_credential() {
+        let relay = Relay::new(&secret()).unwrap();
+        let verifier = secret();
+        let code = secret();
+        let mode = crate::wire::AccessMode::FullCurrentAccountV1;
+        let pending = Pending {
+            name: "synthetic".into(),
+            challenge: challenge(&verifier),
+            user_code: "SYNTHETIC".into(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            approved: false,
+            requested_access: Some(mode),
+            selected_client_id: None,
+        };
+        relay
+            .inner
+            .lock()
+            .unwrap()
+            .pairs
+            .insert(code.clone(), pending);
+        let body = |requested_access| Poll {
+            device_code: code.clone(),
+            code_verifier: verifier.clone(),
+            requested_access,
+            extra: HashMap::new(),
+        };
+        assert_eq!(
+            poll(State(relay.clone()), Json(body(None))).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            poll(State(relay.clone()), Json(body(Some(mode))))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        relay
+            .inner
+            .lock()
+            .unwrap()
+            .pairs
+            .get_mut(&code)
+            .unwrap()
+            .deadline = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            poll(State(relay.clone()), Json(body(Some(mode))))
+                .await
+                .status(),
+            StatusCode::GONE
+        );
+        assert_eq!(
+            poll(State(relay.clone()), Json(body(Some(mode))))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(relay.inner.lock().unwrap().devices.is_empty());
     }
 }

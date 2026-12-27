@@ -383,10 +383,24 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         line=device.stdout.readline();pair=re.search(r'Pairing code: ([A-Z0-9]+)',line).group(1)
         headers={'Cookie':sess,'Origin':issuer,'X-AIC-CSRF':csrf}
         check('named OIDC pairing denies CSRF forgery and cross-origin',req(issuer+'/device/approve',obj={'user_code':pair},headers={**headers,'X-AIC-CSRF':'wrong'})[0]==401 and req(issuer+'/device/approve',obj={'user_code':pair},headers={**headers,'Origin':'https://foreign.invalid'})[0]==401)
-        check('named signed owner approves exact device pairing',req(issuer+'/device/approve',obj={'user_code':pair},headers=headers)[0]==200)
+        check('legacy verify wire remains exact',req(issuer+'/device/verify',obj={'user_code':pair},headers=headers)[1]=={'device_name':'named-secure-agent','user_code':pair})
+        st,b,h=req(issuer+'/device/approve',obj={'user_code':pair},headers=headers)
+        check('named signed owner approves exact legacy device pairing',st==200 and b=={'approved':True})
         assert 'Device ready' in device.stdout.readline()
         d=next(x for x in req(issuer+'/devices',headers={'Cookie':sess})[1] if x['device_name']=='named-secure-agent')
         check('named agent online via real WSS',d['status']=='online')
+        mode='full_current_account_v1'
+        def full_start(name):
+            verifier=secrets.token_urlsafe(32)
+            st,result,_=req(issuer+'/device/start',obj={'name':name,'code_challenge':pkce(verifier),'requested_access':mode})
+            check('full start echoes exact typed mode and original fields',st==200 and set(result)=={'device_code','user_code','expires_in','interval','requested_access'} and result['requested_access']==mode and result['expires_in']==300 and result['interval']==2)
+            return result,verifier
+        no_grant,no_v=full_start('synthetic-full-no-authorized-client')
+        st,opts,_=req(issuer+'/device/verify',obj={'user_code':no_grant['user_code']},headers=headers)
+        check('full owner pairing without OAuth grant displays zero eligible clients',st==200 and opts['requested_access']==mode and opts['eligible_clients']==[] and opts['selected_client_id'] is None)
+        check('no eligible client cannot be silently approved',req(issuer+'/device/approve',obj={'user_code':no_grant['user_code'],'selected_client_id':client},headers=headers)[0]==403)
+        check('unapproved full poll returns pending without credential',req(issuer+'/device/poll',obj={'device_code':no_grant['device_code'],'code_verifier':no_v,'requested_access':mode})[:2]==(409,{'error':'authorization_pending'}))
+        check('full start rejects untrusted caller-supplied client id',req(issuer+'/device/start',obj={'name':'bad-full','code_challenge':pkce(no_v),'requested_access':mode,'client_id':client})[0]==400)
         v=secrets.token_urlsafe(32);p={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(v)}
         st,b,h=req(issuer+'/authorize?'+urllib.parse.urlencode(p),headers={'Cookie':sess,'Accept':'text/html'})
         consent=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
@@ -582,6 +596,60 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('named DCR different client cannot refresh grant',dynamic_refresh(other,dyn_refresh)[0]==400 and mcp(dyn_access)[0]==200)
         st,b,h=dynamic_refresh(dynamic,dyn_refresh);dyn2,rt2=b['access_token'],b['refresh_token']
         check('named DCR rotates refresh and invalidates old access token',st==200 and mcp(dyn_access)[0]==401 and mcp(dyn2)[0]==200)
+        # Dormant pair authorization using actual signed owner session and
+        # actual registered OAuth clients. No agent full mode is activated.
+        full_headers={'Cookie':sess,'Origin':issuer,'X-AIC-CSRF':csrf}
+        full_pair,full_v=full_start('synthetic-full-bound-client')
+        fcode=full_pair['user_code']
+        fbody={'device_code':full_pair['device_code'],'code_verifier':full_v,'requested_access':mode}
+        st,opts,_=req(issuer+'/device/verify',obj={'user_code':fcode},headers=full_headers)
+        eligible={x['client_id']:x for x in opts['eligible_clients']}
+        check('verified owner full options are exact active grants, not registration or label',st==200 and set(eligible)=={client,dynamic} and other not in eligible and eligible[dynamic]['active_redirect_uris']==[web_cb] and set(eligible[dynamic])=={'client_id','client_name_unverified','active_redirect_uris'})
+        check('full verify and approval reject untrusted cookie or CSRF',req(issuer+'/device/verify',obj={'user_code':fcode},headers={'Cookie':sess})[0]==401 and req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':dynamic},headers={**full_headers,'X-AIC-CSRF':'invalid'})[0]==401)
+        check('OAuth MCP access token cannot select owner full device client',req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':dynamic},headers={'Authorization':'Bearer '+dyn2})[0]==401)
+        check('multiple clients require explicit selection',req(issuer+'/device/approve',obj={'user_code':fcode},headers=full_headers)[0]==400)
+        check('registered without owner grant cannot be selected',req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':other},headers=full_headers)[0]==403)
+        st,b,_=req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':dynamic},headers=full_headers)
+        check('existing signed owner approve selects one exact client',st==200 and b=={'approved':True,'requested_access':mode})
+        check('approved selection cannot be silently replaced',req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':client},headers=full_headers)[0]==409)
+        check('wrong PKCE or legacy mode cannot consume approved full pairing',req(issuer+'/device/poll',obj={**fbody,'code_verifier':secrets.token_urlsafe(32)})[0]==403 and req(issuer+'/device/poll',obj={k:v for k,v in fbody.items() if k!='requested_access'})[0]==403)
+        check('poll cannot supply a client identity',req(issuer+'/device/poll',obj={**fbody,'client_id':client})[0]==400)
+        st,full_ack,_=req(issuer+'/device/poll',obj=fbody)
+        full_id=full_ack['device_id'];full_token=full_ack['device_token'];grant=full_ack['access_grant']
+        check('full poll exact typed grant acknowledgement digest matches owner selection',st==200 and set(full_ack)=={'device_id','device_token','access_grant'} and set(grant)=={'mode','grant_id','epoch','client_id_digest'} and grant['mode']==mode and grant['epoch']==1 and grant['client_id_digest']==hashlib.sha256(dynamic.encode()).hexdigest())
+        check('approved full pairing cannot issue twice',req(issuer+'/device/poll',obj=fbody)[0]==404)
+        with sqlite3.connect(named_db) as con:
+            row=con.execute('SELECT d.token_hash,d.revoked,b.client_id,b.grant_id,b.epoch,b.wire_pending FROM devices d JOIN device_bindings b ON d.id=b.device_id WHERE d.id=?',(full_id,)).fetchone()
+        check('durable selected client+grant+pending marker created; token only hashed',row==(hashlib.sha256(full_token.encode()).digest(),0,dynamic,grant['grant_id'],1,1))
+        def full_ws():
+            import http.client
+            origin=urllib.parse.urlparse(issuer)
+            conn=http.client.HTTPSConnection(origin.hostname,origin.port,context=ssl.create_default_context(cafile=str(ca_cert)),timeout=8)
+            try:
+                conn.request('GET','/agent',headers={'Authorization':'Bearer '+full_token,'Connection':'Upgrade','Upgrade':'websocket','Sec-WebSocket-Version':'13','Sec-WebSocket-Key':base64.b64encode(os.urandom(16)).decode()})
+                response=conn.getresponse()
+                return response.status
+            finally:
+                conn.close()
+        def client_tool(token,name,args=None):
+            return req(resource,obj={'jsonrpc':'2.0','id':905,'method':'tools/call','params':{'name':name,'arguments':args or {}}},headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
+        def ids_for(token):
+            st,b,_=client_tool(token,'list_devices');assert st==200
+            return {x['id'] for x in json.loads(b['result']['content'][0]['text'])}
+        check('pending full grant refuses legacy WSS despite valid device token',full_ws()==403)
+        check('selected client sees pending full device, other existing client does not',full_id in ids_for(dyn2) and full_id not in ids_for(access))
+        st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
+        check('selected client cannot operate pending full device',st==200 and b['result']['isError'] is True)
+        st,b,_=client_tool(access,'who_am_i')
+        check('unbound client usage aggregate also excludes pending bound device',st==200 and b['result']['structuredContent']['usage']['paired_devices']==len(ids_for(access)))
+        # Separate verified client revoked between approval and poll.
+        temp_cb='http://localhost:'+str(port())+'/callback'
+        st,b,_=register(temp_cb,application_type='native');assert st==201
+        temp_client=b['client_id'];temp_access,temp_refresh=dynamic_issue(temp_client,temp_cb)
+        pending,pend_v=full_start('synthetic-full-revoked-before-poll')
+        check('temporary client selected with actual owner grant',req(issuer+'/device/approve',obj={'user_code':pending['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200)
+        check('actual issuer revokes selected client family',req(issuer+'/revoke',form={'client_id':temp_client,'token':temp_access})[0]==200)
+        check('poll revalidates selected client authorization and refuses revoked grant',req(issuer+'/device/poll',obj={'device_code':pending['device_code'],'code_verifier':pend_v,'requested_access':mode})[0]==403)
         cid=provider+'/client.json';count=len(cimd_hits)
         p,v=dynamic_params(provider+'/unlisted.json',redirect);st,b,h=prepare(p)
         check('named CIMD unknown document denied before network request',st==400 and len(cimd_hits)==count and 'Location' not in h)
@@ -594,6 +662,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('named runtime cannot silently reuse registration DB when policies disabled',rejected(named_env,part=b'registered dynamic clients require'))
         named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
         check('named DCR and CIMD grants survive restart with exact registration policies',mcp(dyn2)[0]==200 and mcp(ca_access)[0]==200)
+        check('pending full selection and WSS refusal survive real relay restart',full_ws()==403 and full_id in ids_for(dyn2) and full_id not in ids_for(access))
+        check('owner revoke works for pending full device',req(issuer+'/device/revoke',obj={'device_id':full_id},headers=full_headers)[0]==200 and full_id not in ids_for(dyn2))
         st,b,h=dynamic_refresh(dynamic,rt2);new_dyn=b['access_token']
         check('named DCR persisted client refresh succeeds',st==200 and mcp(new_dyn)[0]==200)
         cimd_mode='unsupported'
