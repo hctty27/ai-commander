@@ -1,0 +1,52 @@
+name: Windows original full OS-user file baseline
+on:
+  push:
+    branches: ['experiment/windows-os-user-baseline-*']
+permissions:
+  contents: read
+concurrency:
+  group: windows-os-user-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  original-only:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build exact frozen original handlers
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          if ((git rev-parse 'HEAD:package-lock.json') -ne '0252741defa29807519b3bad4524622fe72c08b6') { throw 'unexpected frozen dependency lock' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Syntax gates
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $tokens=$null;$errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'tests/windows_os_user_reference.ps1').Path,[ref]$tokens,[ref]$errors)|Out-Null
+          if($errors.Count){throw ($errors|Out-String)}
+          node --check tests/windows_os_user_reference.mjs
+          if($LASTEXITCODE -ne 0){exit 1}
+      - name: Frozen original ordinary-account path and ACL baseline, no candidate activation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_os_user_reference.ps1
+          if(-not $?){exit 1}
