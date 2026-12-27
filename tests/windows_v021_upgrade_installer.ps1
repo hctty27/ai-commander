@@ -1,0 +1,170 @@
+# Actual v0.2.0 public installed receipt -> v0.2.1 synthetic future package.
+# Product startup task registration is real. Hosted synthetic account lacks
+# a WTS interactive sign-in, so exact rollback is the expected honest result.
+param([Parameter(Mandatory=$true)][string]$Agent,[Parameter(Mandatory=$true)][string]$Tray)
+$ErrorActionPreference='Stop'
+if(!$env:GITHUB_ACTIONS -or !$env:RUNNER_TEMP){throw 'Disposable hosted Windows runner required'}
+$utf8=[Text.UTF8Encoding]::new($false)
+$nonce=[Guid]::NewGuid().ToString('N')
+$base=Join-Path "$env:SystemDrive\" ('aic-next-install-'+$nonce)
+$user='aic'+$nonce.Substring(0,12)
+$sid=$null;$account=$null;$worker=$null;$mock=$null;$failure=$null
+function Assert([bool]$ok,[string]$label){if(!$ok){throw $label};Write-Output ('PASS '+$label)}
+function Digest([string]$path){return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+function WaitPath([string]$path,[int]$seconds){$end=[DateTime]::UtcNow.AddSeconds($seconds);do{if(Test-Path -LiteralPath $path){return};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $end);throw 'Exact synthetic fixture deadline'}
+try{
+ New-Item -ItemType Directory -Path $base|Out-Null
+ $bytes=New-Object byte[] 32;$rng=[Security.Cryptography.RandomNumberGenerator]::Create();try{$rng.GetBytes($bytes)}finally{$rng.Dispose()}
+ $pw=ConvertTo-SecureString ([Convert]::ToBase64String($bytes)+'!aA1') -AsPlainText -Force
+ $account=New-LocalUser -Name $user -Password $pw -AccountNeverExpires -Description 'Disposable v0.2.1 installer migration fixture'
+ $sid=$account.SID.Value
+ $users=Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'))
+ if(-not(Get-LocalGroupMember -Group $users.Name|Where-Object {$_.SID.Value -ceq $sid})){Add-LocalGroupMember -Group $users.Name -Member $account}
+ Assert (-not(Get-LocalGroupMember -SID 'S-1-5-32-544'|Where-Object {$_.SID.Value -ceq $sid})) 'exact ordinary fixture account'
+ $credential=[Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$user",$pw);$pw=$null
+ & icacls.exe $base /grant "*$($sid):(OI)(CI)M"|Out-Null
+ if($LASTEXITCODE -ne 0){throw 'Fixture ordinary directory ACL failed'}
+ # Real immutable previous public archive bytes, no earlier source guess.
+ $oldZip=Join-Path $base 'old.zip'
+ Invoke-WebRequest -Uri 'https://github.com/hctty27/ai-commander/releases/download/v0.2.0/ai-commander-v0.2.0-windows-x64-agent.zip' -UseBasicParsing -OutFile $oldZip -TimeoutSec 120 -MaximumRedirection 5
+ Assert ((Get-Item -LiteralPath $oldZip).Length -eq 4432722 -and (Digest $oldZip) -ceq '0e5696950d63a7b61e87ff33d0fadd7ca5353c2f93231dde89dd8f240aa84842') 'actual immutable public v0.2.0 archive checksum'
+ Add-Type -AssemblyName System.IO.Compression.FileSystem
+ $archive=[IO.Compression.ZipFile]::OpenRead($oldZip)
+ try{
+   $entry=@($archive.Entries|Where-Object {$_.FullName -ceq 'agent.exe'})
+   Assert ($entry.Count -eq 1 -and $entry[0].Length -eq 10805760) 'exact public old agent archive member'
+   [IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0],(Join-Path $base 'old-agent.exe'),$false)
+ }finally{$archive.Dispose()}
+ Assert ((Digest (Join-Path $base 'old-agent.exe')) -ceq '0660218a32f72a7db08bac8310797d0cf19bb41c3b734fa6ee3d993c6389d01d') 'exact released old agent digest'
+ $pkg=Join-Path $base 'package';New-Item -ItemType Directory -Path $pkg|Out-Null
+ Copy-Item -LiteralPath (Resolve-Path $Agent).Path -Destination (Join-Path $pkg 'agent.exe')
+ Copy-Item -LiteralPath (Resolve-Path $Tray).Path -Destination (Join-Path $pkg 'agent-tray.exe')
+ foreach($leaf in @('windows-boot-task.ps1','windows-os-user-boot-task.ps1')){Copy-Item -LiteralPath (Resolve-Path ('scripts/'+$leaf)).Path -Destination (Join-Path $pkg $leaf)}
+ foreach($leaf in @('windows-device-install.md','LICENSE','PREVIEW-NOTES.md')){[IO.File]::WriteAllText((Join-Path $pkg $leaf),'SYNTHETIC NOT RELEASE',$utf8)}
+ $source=(git rev-parse HEAD).Trim()
+ [IO.File]::WriteAllLines((Join-Path $pkg 'BUILD-INFO.txt'),@("source_commit=$source",'windows_unattended_reboot_verified=false'),$utf8)
+ [IO.File]::WriteAllLines((Join-Path $pkg 'SHA256SUMS'),@(Get-ChildItem -LiteralPath $pkg -File|Sort-Object Name|ForEach-Object {(Digest $_.FullName)+' *'+$_.Name}),$utf8)
+ $zip=Join-Path $base 'target.zip';[IO.Compression.ZipFile]::CreateFromDirectory($pkg,$zip)
+ $agentHash=Digest (Join-Path $pkg 'agent.exe');$trayHash=Digest (Join-Path $pkg 'agent-tray.exe')
+ Assert ($agentHash -cne '0660218a32f72a7db08bac8310797d0cf19bb41c3b734fa6ee3d993c6389d01d') 'actual different future native artifact'
+ $mockDir=Join-Path $base 'mock';New-Item -ItemType Directory -Path $mockDir|Out-Null
+ $mockSource=(Resolve-Path 'tests/windows_os_user_scheduler_mock.py').Path
+ $mock=Start-Process -FilePath (Get-Command python).Source -ArgumentList @('-u',('"{0}"' -f $mockSource),('"{0}"' -f $mockDir)) -PassThru -RedirectStandardOutput (Join-Path $base 'mock.out') -RedirectStandardError (Join-Path $base 'mock.err')
+ $null=$mock.Handle;WaitPath (Join-Path $mockDir 'ready.json') 20
+ $ready=Get-Content -LiteralPath (Join-Path $mockDir 'ready.json') -Raw|ConvertFrom-Json;$origin=([Uri]$ready.origin).GetLeftPart([UriPartial]::Authority)
+ Assert ($origin -cmatch '^http://127\.0\.0\.1:[0-9]+$') 'exact synthetic loopback only'
+ $raw=[IO.File]::ReadAllText((Resolve-Path 'scripts/install-remote-windows-v0.2.1-candidate.ps1').Path)
+ # Unmodified candidate refuses before even touching token/prefix or prompts.
+ $gated=$false;try{& ([scriptblock]::Create($raw))}catch{$gated=$_.Exception.Message -ceq 'No independently approved Windows package; no prompt, download, installation or startup attempted.'}
+ Assert $gated 'exact unreleased candidate gate before any operation'
+ $row=@'
+@{Version='v0.2.1';Source='__SOURCE__';PackageUrl='https://github.com/hctty27/ai-commander/releases/download/v0.2.1/ai-commander-v0.2.1-windows-x64-agent.zip';ArchiveLength=__ALEN__;ArchiveSha='__ARCHIVE__';AgentLength=__ELEN__;AgentSha='__AGENT__';TrayLength=__TLEN__;TraySha='__TRAY__';OsUserBootHelperSha='__HELPER__';Relay='__RELAY__';ActiveForeground=$true;TrayLifecycle=$true;BootLifecycle=$true;OsUserUpgrade=$true}
+'@
+ $row=$row.Replace('__SOURCE__',$source).Replace('__ALEN__',[string](Get-Item -LiteralPath $zip).Length).Replace('__ARCHIVE__',(Digest $zip)).Replace('__ELEN__',[string](Get-Item -LiteralPath (Join-Path $pkg 'agent.exe')).Length).Replace('__AGENT__',$agentHash).Replace('__TLEN__',[string](Get-Item -LiteralPath (Join-Path $pkg 'agent-tray.exe')).Length).Replace('__TRAY__',$trayHash).Replace('__HELPER__',(Digest (Join-Path $pkg 'windows-os-user-boot-task.ps1'))).Replace('__RELAY__',$origin)
+ $https='$relayUri.Scheme -cne ''https'''
+ foreach($mark in @('$approved = $null',$https)){Assert (([regex]::Matches($raw,[regex]::Escape($mark))).Count -eq 1) 'exact fixture-only substitution mark'}
+ $script=$raw.Replace('$approved = $null',('$approved = '+$row)).Replace($https,'$relayUri.Scheme -cne ''http'' -or $relayUri.Host -cne ''127.0.0.1''')
+ $approved=Join-Path $base 'approved.ps1';[IO.File]::WriteAllText($approved,$script,$utf8)
+ $tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile($approved,[ref]$tokens,[ref]$errors)|Out-Null
+ Assert ($errors.Count -eq 0) 'exact future synthetic pinned script parses under PS5'
+ $body=@'
+$ErrorActionPreference='Stop'
+$base='__BASE__';$sid='__SID__';$origin='__ORIGIN__';$newHash='__NEWHASH__';$trayHash='__TRAYHASH__'
+$id=[Security.Principal.WindowsIdentity]::GetCurrent()
+$p=[Security.Principal.WindowsPrincipal]::new($id)
+if($id.User.Value -cne $sid -or $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Unexpected ordinary token'}
+function Assert([bool]$ok,[string]$label){if(!$ok){throw $label};Write-Output ('PASS '+$label)}
+function Digest([string]$file){
+ $h=[Security.Cryptography.SHA256]::Create()
+ try{$s=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read);try{return [BitConverter]::ToString($h.ComputeHash($s)).Replace('-','').ToLowerInvariant()}finally{$s.Dispose()}}finally{$h.Dispose()}
+}
+$cwd=[Environment]::GetFolderPath('UserProfile')
+$local=[Environment]::GetFolderPath('LocalApplicationData')
+$startup=[Environment]::GetFolderPath('Startup','DoNotVerify')
+if(!$cwd -or !$local -or !$startup -or -not $startup.StartsWith($cwd+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Actual ordinary profile known folders unavailable'}
+if(-not(Test-Path -LiteralPath $startup)){New-Item -ItemType Directory -Path $startup -Force|Out-Null}
+$prefix=Join-Path $local 'ai-commander';$installed=Join-Path $prefix 'agent.exe';$pair=Join-Path $prefix 'os-user-pair.json';$launch=Join-Path $prefix 'launch.json'
+$canonical='\\?\'+$prefix
+$h=[Security.Cryptography.SHA256]::Create();try{$taskId=[BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($sid+'|'+$canonical))).Replace('-','').Substring(0,24)}finally{$h.Dispose()}
+$taskName='AI-Commander-Boot-'+$taskId
+$linkPath=Join-Path $startup ('AI-Commander-Startup-'+$taskId+'.lnk')
+$backup=Join-Path $local ('AI-Commander-Startup-Backup-'+$taskId+'.lnk')
+$svc=New-Object -ComObject Schedule.Service;$svc.Connect();$folder=$svc.GetFolder('\')
+function ExactTask{try{return $folder.GetTask($taskName)}catch{if($_.Exception.HResult -ne -2147024894){throw};return $null}}
+$oldHash='0660218a32f72a7db08bac8310797d0cf19bb41c3b734fa6ee3d993c6389d01d'
+$global:Prompts=0;$global:Downloads=0
+function Read-Host{param([string]$Prompt);$global:Prompts++;return $env:AIC_TEST_ANSWER}
+function Invoke-WebRequest{
+ param([string]$Uri,[switch]$UseBasicParsing,[string]$OutFile,[int]$TimeoutSec,[int]$MaximumRedirection)
+ if($Uri -cne 'https://github.com/hctty27/ai-commander/releases/download/v0.2.1/ai-commander-v0.2.1-windows-x64-agent.zip' -or !$UseBasicParsing -or $TimeoutSec -ne 120 -or $MaximumRedirection -ne 5 -or (Test-Path -LiteralPath $OutFile)){throw 'Unexpected fixture package request'}
+ $global:Downloads++;Copy-Item -LiteralPath (Join-Path $base 'target.zip') -Destination $OutFile
+}
+$oldLinkHash=$null
+try{
+ Assert (-not(Test-Path -LiteralPath $prefix) -and -not(Test-Path -LiteralPath $linkPath) -and -not(ExactTask)) 'fresh exact disposable prefix and startup absent'
+ & (Join-Path $base 'old-agent.exe') install --prefix $prefix --sha256 $oldHash --relay $origin --root $cwd --name good --access-mode os-user --confirm-os-user-access --allow-remote-https
+ if($LASTEXITCODE -ne 0){throw 'Actual public old image install refused'}
+ & $installed remote --pair-os-user --prefix $prefix
+ if($LASTEXITCODE -ne 0){throw 'Actual public old image pairing refused'}
+ & $installed remote --verify-os-user --prefix $prefix
+ if($LASTEXITCODE -ne 0){throw 'Actual public old image dormant verify refused'}
+ $oldLaunch=Digest $launch;$pairHash=Digest $pair
+ $prior=Get-Content -LiteralPath $launch -Raw|ConvertFrom-Json
+ $receipt=($prior.os_user_grant|ConvertTo-Json -Depth 6 -Compress)
+ $wsh=New-Object -ComObject WScript.Shell;$link=$wsh.CreateShortcut($linkPath)
+ $link.TargetPath=$installed;$link.Arguments='remote --resume-os-user --prefix "'+$prefix+'"';$link.WorkingDirectory=$prefix;$link.WindowStyle=7;$link.Description='AI Commander same-account sign-in startup';$link.Save()
+ $oldLinkHash=Digest $linkPath
+ $env:AIC_TEST_ANSWER='CANCEL';$cancelled=$false
+ try{& (Join-Path $base 'approved.ps1') -LoginStartup}catch{$cancelled=$_.Exception.Message -eq 'Cancelled; no installation, upgrade or startup change.'}
+ Assert ($cancelled -and $global:Prompts -eq 1 -and $global:Downloads -eq 0 -and (Digest $installed) -ceq $oldHash -and (Digest $pair) -ceq $pairHash -and (Digest $launch) -ceq $oldLaunch -and (Digest $linkPath) -ceq $oldLinkHash -and -not(ExactTask)) 'actual cancel old upgrade exact image, launch, pairing and shortcut unchanged'
+ $env:AIC_TEST_ANSWER='UPGRADE';$failed=''
+ try{& (Join-Path $base 'approved.ps1') -LoginStartup}catch{$failed=$_.Exception.Message;Write-Output ('ACTUAL_DEMAND_RESULT '+$failed)}
+ # Hosted synthetic account is not a real WTS interactive session. If
+ # demand-start fails, product must preserve exact old shortcut and pairing
+ # rather than create duplicates or claim native startup is online.
+ Assert ($global:Prompts -eq 2 -and $global:Downloads -eq 1) 'one actual explicit upgrade confirmation and one verified archive download'
+ Assert ((Digest $installed) -ceq $newHash -and (Digest $pair) -ceq $pairHash -and (Digest (Join-Path $prefix 'agent-tray.exe')) -ceq $trayHash) 'actual public old image upgraded with native CAS, pair untouched, exact new tray published'
+ $now=Get-Content -LiteralPath $launch -Raw|ConvertFrom-Json
+ Assert ($now.sha256 -ceq $newHash -and ($now.os_user_grant|ConvertTo-Json -Depth 6 -Compress) -ceq $receipt -and $now.name -ceq $prior.name -and $now.relay -ceq $prior.relay -and $now.root -ceq $prior.root) 'exact local consent/device name preserved after native upgrade'
+ Assert ($failed -match 'Exact startup task did not remain running' -and -not(ExactTask) -and (Test-Path -LiteralPath $linkPath) -and (Digest $linkPath) -ceq $oldLinkHash -and -not(Test-Path -LiteralPath $backup)) 'actual no-WTS demand-start failure safely restored exact old shortcut and removed exact stopped task'
+ $env:AIC_TEST_ANSWER='UNEXPECTED';$out=@(& (Join-Path $base 'approved.ps1') 6>&1)
+ Assert (($out|Out-String) -match 'already up to date' -and $global:Prompts -eq 2 -and $global:Downloads -eq 1 -and (Digest $pair) -ceq $pairHash -and (Digest $linkPath) -ceq $oldLinkHash) 'same-version actual no-op never restarts or re-pairs'
+ $env:AIC_TEST_ANSWER='CANCEL';$cancelled=$false
+ try{& (Join-Path $base 'approved.ps1') -RepairStartup -LoginStartup}catch{$cancelled=$_.Exception.Message -eq 'Cancelled; no installation, upgrade or startup change.'}
+ Assert ($cancelled -and $global:Prompts -eq 3 -and $global:Downloads -eq 1 -and (Digest $linkPath) -ceq $oldLinkHash -and (Digest $pair) -ceq $pairHash -and -not(ExactTask)) 'explicit same-version repair cancel preserves exact existing state'
+ Write-Output 'PASS actual v0.2 public upgrade, tray package and no-WTS exact startup rollback'
+}finally{
+ if(ExactTask){throw 'Exact synthetic task retained; no force stop/delete by fixture'}
+ if(Test-Path -LiteralPath $backup){throw 'Exact synthetic rollback backup retained; no broad cleanup'}
+ if(Test-Path -LiteralPath $linkPath){
+   if(!$oldLinkHash -or (Digest $linkPath) -cne $oldLinkHash){throw 'Unknown shortcut retained; no broad cleanup'}
+   [IO.File]::Delete($linkPath)
+ }
+ if(Test-Path -LiteralPath $prefix){Remove-Item -LiteralPath $prefix -Recurse -Force -ErrorAction Stop}
+}
+'@
+ $workerPath=Join-Path $base 'worker.ps1'
+ [IO.File]::WriteAllText($workerPath,$body.Replace('__BASE__',$base).Replace('__SID__',$sid).Replace('__ORIGIN__',$origin).Replace('__NEWHASH__',$agentHash).Replace('__TRAYHASH__',$trayHash),[Text.UTF8Encoding]::new($true))
+ $tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)|Out-Null
+ Assert ($errors.Count -eq 0) 'exact disposable worker parses PS5'
+ $worker=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $base -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $workerPath)) -RedirectStandardOutput (Join-Path $base 'worker.out') -RedirectStandardError (Join-Path $base 'worker.err') -PassThru
+ $null=$worker.Handle
+ if(!$worker.WaitForExit(180000)){throw 'Actual ordinary installer proof deadline; no force stop'}
+ $worker.WaitForExit()
+ Get-Content -LiteralPath (Join-Path $base 'worker.out')
+ if(Test-Path -LiteralPath (Join-Path $base 'worker.err')){Get-Content -LiteralPath (Join-Path $base 'worker.err')}
+ $stats=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw|ConvertFrom-Json
+ Assert ($worker.ExitCode -eq 0 -and $stats.start -eq 1 -and $stats.poll -eq 2 -and $stats.unexpected -eq 0 -and @($stats.runtime).Count -eq 1 -and $stats.runtime[0].name -ceq 'probe' -and @($stats.runtime[0].frames) -contains 'probe_close') 'exact actual old-to-new pairing counts and one authenticated readiness probe, no extra session'
+}catch{$failure=$_.Exception.Message;Write-Output ('FAIL '+$failure)}
+finally{
+ if($mock -and -not $mock.HasExited){$mock.Kill();[void]$mock.WaitForExit(10000)}
+ if($worker -and -not $worker.HasExited){throw 'Exact ordinary worker still active; no force stop/account removal'}
+ if($worker){$worker.Dispose()}
+ if($account){
+   $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$sid'"
+   if($profile){if($profile.Loaded -or $profile.Special){$failure='Exact synthetic profile retained; no force unload'}else{$profile|Remove-CimInstance -ErrorAction Stop}}
+   Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($sid)) -ErrorAction Stop
+ }
+ if(Test-Path -LiteralPath $base){Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop}
+}
+if($failure){throw $failure}
