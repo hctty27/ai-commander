@@ -79,6 +79,7 @@ with tempfile.TemporaryDirectory(prefix="aic-os-user-file-baseline-") as td:
     r=subprocess.run([str(binary),str(cwd),str(home)],cwd=cwd,env={**os.environ,"HOME":str(home)},input=json.dumps(current_cases),preexec_fn=drop,text=True,capture_output=True,timeout=90)
     assert r.returncode==0,(r.stdout[-2000:],r.stderr[-2000:])
     check("actual resolver protection and stale-leaf controls","PASS native held path protection lexical, symlink, hardlink, ancestor and replaced leaf" in r.stderr)
+    check("actual held move postcondition race controls","PASS same-byte entry replacement and parent replacement rejected by held move postcondition" in r.stderr)
     print(r.stderr.strip(),flush=True)
     got2=json.loads(r.stdout)
     check("actual Rust OS-user ordinary primitive results",len(got2)==len(current_cases))

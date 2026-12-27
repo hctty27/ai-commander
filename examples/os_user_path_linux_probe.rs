@@ -30,7 +30,12 @@ fn run(ctx:&OsUserPathContext,c:&Value)->Result<Value>{
      ensure!(x.relative.components().count()==1&&y.relative.components().count()==1,"test leaf required");
      let a=CString::new(x.relative.as_os_str().as_bytes())?;let b=CString::new(y.relative.as_os_str().as_bytes())?;
      let rc=unsafe{libc::syscall(libc::SYS_renameat2,x.parent.as_raw_fd(),a.as_ptr(),y.parent.as_raw_fd(),b.as_ptr(),libc::RENAME_NOREPLACE)};
-     if rc!=0{return Err(io::Error::last_os_error().into());}Ok(Value::Null)}
+     if rc!=0{return Err(io::Error::last_os_error().into());}
+     ctx.revalidate_parent(&x)?;ctx.revalidate_parent(&y)?;
+     let new=ctx.resolve(Path::new(arg("destination")?),Entry)?;
+     ensure!(ctx.same_existing_entry(&x,&new)?,"moved destination has different held identity");
+     ensure!(matches!(x.parent.symlink_metadata(&x.relative),Err(e) if e.kind()==io::ErrorKind::NotFound),"source not absent after move");
+     Ok(Value::Null)}
   _=>bail!("unsupported test operation")
  }
 }
@@ -61,6 +66,25 @@ fn main()->Result<()>{
  fs::remove_file(cwd.join("ordinary.txt"))?;fs::rename(moved,cwd.join("ordinary.txt"))?;
  ensure!(fs::read_to_string(protected.join("secret.txt"))?=="CONTROL SENTINEL","protected sentinel changed");
  eprintln!("PASS native held path protection lexical, symlink, hardlink, ancestor and replaced leaf");
+ // Same bytes at a different inode are not equivalent, even after the old
+ // entry disappears. A replaced parent is also never an acceptable postcondition.
+ let a=cwd.join("move-identity-old");let b=cwd.join("move-identity-new");
+ fs::write(&a,"IDENTICAL")?;fs::write(&b,"IDENTICAL")?;
+ let old=ctx.resolve(&a,Entry)?;let new=ctx.resolve(&b,Entry)?;
+ ensure!(!ctx.same_existing_entry(&old,&new)?,"different same-byte inode accepted");
+ fs::remove_file(&a)?;fs::write(&a,"IDENTICAL")?;
+ let replaced=ctx.resolve(&a,Entry)?;
+ ensure!(!ctx.same_existing_entry(&old,&replaced)?,"replaced same-byte entry accepted");
+ fs::remove_file(&a)?;fs::remove_file(&b)?;
+ let parent=base.join("other/identity-parent");let backup=base.join("other/identity-parent-old");
+ fs::create_dir(&parent)?;fs::write(parent.join("child"),"SAME")?;
+ let held=ctx.resolve(&parent.join("child"),Entry)?;
+ fs::rename(&parent,&backup)?;fs::create_dir(&parent)?;fs::write(parent.join("child"),"SAME")?;
+ ensure!(ctx.revalidate_parent(&held).is_err(),"replaced parent accepted");
+ let new=ctx.resolve(&parent.join("child"),Entry)?;
+ ensure!(ctx.same_existing_entry(&held,&new).is_err(),"replaced parent accepted by postcondition");
+ fs::remove_dir_all(&parent)?;fs::remove_dir_all(&backup)?;
+ eprintln!("PASS same-byte entry replacement and parent replacement rejected by held move postcondition");
  let mut s=String::new();io::stdin().read_to_string(&mut s)?;let cases:Vec<Value>=serde_json::from_str(&s)?;
  let mut out=Vec::new();for c in &cases{match run(&ctx,c){Ok(v)=>out.push(json!({"id":c["id"],"ok":true,"result":v})),Err(e)=>out.push(json!({"id":c["id"],"ok":false,"error":format!("{e:#}")}))}}
  println!("{}",serde_json::to_string(&out)?);Ok(())
