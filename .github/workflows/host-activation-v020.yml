@@ -1,0 +1,66 @@
+name: Hosted v0.2.0 activation server artifact
+on:
+  push:
+    branches: ['experiment/host-activation-v020']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact-activation-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate exact product source
+        run: |
+          set -euo pipefail
+          source=3c3792f3c1c9826d589833ae181f80fab3cb9e69
+          test "$(git rev-parse HEAD^)" = "$source"
+          test "$(git rev-parse "$source^{tree}")" = 31d832749c64b8ccabf0687758bdc32d3a4e3ba4
+          cp tests/host_activation_v020.py "$RUNNER_TEMP/host_activation_v020.py"
+          git checkout --detach "$source"
+          test -z "$(git status --porcelain)"
+          git rev-parse HEAD HEAD^{tree}
+          git ls-tree HEAD src/relay.rs scripts/install-remote-linux-v0.2.0.sh scripts/install-remote-windows-v0.2.0.ps1 web/dashboard.js web/dashboard.js.gz web/dashboard.js.br web/dashboard_etags.rs web/dashboard.css web/dashboard.css.gz web/dashboard.css.br web/index.html
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+            target/x86_64-unknown-linux-musl/release
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
+      - name: Build only actual static activation server
+        run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin server
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          AIC_RELEASE_VERSION: v0.2.0
+      - name: Verify static artifact, public device packages and actual HTTP bytes
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/x86_64-unknown-linux-musl/release/server"
+          file "$bin"
+          readelf -l "$bin" > "$RUNNER_TEMP/activation-readelf.txt"
+          ! grep -q INTERP "$RUNNER_TEMP/activation-readelf.txt"
+          python3 -u "$RUNNER_TEMP/host_activation_v020.py" "$bin"
+          mkdir "$RUNNER_TEMP/host-activation"
+          cp "$bin" "$RUNNER_TEMP/host-activation/server"
+          cd "$RUNNER_TEMP/host-activation"
+          sha256sum server > SERVER-SHA256SUMS
+          printf '%s\n' 'source=3c3792f3c1c9826d589833ae181f80fab3cb9e69' 'tree=31d832749c64b8ccabf0687758bdc32d3a4e3ba4' 'device_release_source=179445ec4c9b3bb958b9bde9dd00a4b1e4a14705' 'target=x86_64-unknown-linux-musl' 'version=v0.2.0' > BUILD-INFO.txt
+          cat BUILD-INFO.txt SERVER-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-activation-server-v0.2.0-3c3792f
+          path: ${{ runner.temp }}/host-activation/
+          if-no-files-found: error
+          retention-days: 7
