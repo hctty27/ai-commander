@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { FULL_ACCOUNT, readVerification, type Verified } from './pairing-contract'
+import { FULL_ROOT, readVerification, type FullAccess, type Verified } from './pairing-contract'
 import { useCopyFeedback } from './copy-feedback'
 import PlatformIcon from './PlatformIcon.vue'
 type OS = 'linux' | 'windows'
@@ -8,7 +8,7 @@ const props = defineProps<{
   locale:string; resetNonce:number; translate:(key:string)=>string
   commands:Readonly<Record<OS,string>>
   verify:(code:string)=>Promise<unknown>
-  approve:(code:string,selectedClientId?:string)=>Promise<void>
+  approve:(code:string,selectedClientId?:string,access?:FullAccess)=>Promise<void>
   copy:(command:string)=>Promise<boolean>
   onError:(error:unknown)=>void
   onValidationError:(key:string|null)=>void
@@ -20,7 +20,7 @@ const pending=ref(false), selectedClientId=ref<string|null>(null), codeError=ref
 const confirmation=ref<HTMLElement|null>(null)
 const codeInput=ref<HTMLInputElement|null>(null)
 let generation=0
-const full=computed(()=>verified.value?.requested_access===FULL_ACCOUNT?verified.value:null)
+const full=computed(()=>verified.value?.requested_access?verified.value:null)
 const locked=computed(()=>full.value?.selected_client_id!==null&&full.value?.selected_client_id!==undefined)
 const visibleClients=computed(()=>full.value?(locked.value?full.value.eligible_clients.filter(c=>c.client_id===full.value?.selected_client_id):full.value.eligible_clients):[])
 const canApprove=computed(()=>Boolean(verified.value&&!pending.value&&(!full.value||(selectedClientId.value!==null&&visibleClients.value.some(c=>c.client_id===selectedClientId.value)))))
@@ -45,9 +45,10 @@ async function verify() {
   pending.value=true
   try {
     const value=readVerification(await props.verify(normalized))
+    if(value.user_code!==normalized)throw new Error('Mismatched pair verification')
     if(revision===generation){
       verified.value=value
-      selectedClientId.value=value.requested_access===FULL_ACCOUNT?(value.selected_client_id??(value.eligible_clients.length===1?value.eligible_clients[0].client_id:null)):null
+      selectedClientId.value=value.requested_access?(value.selected_client_id??(value.eligible_clients.length===1?value.eligible_clients[0].client_id:null)):null
     }
   } catch(error) {
     if(revision===generation){verified.value=null;selectedClientId.value=null;props.onError(error)}
@@ -63,9 +64,10 @@ function cancel(){generation++; verified.value=null;selectedClientId.value=null;
 async function approve(){
   if(!verified.value||!canApprove.value)return
   const value=verified.value.user_code, revision=++generation
+  const access=verified.value.requested_access
   const client=full.value?selectedClientId.value??undefined:undefined
   verified.value=null;selectedClientId.value=null;pending.value=true
-  try{await props.approve(value,client);if(revision===generation)code.value=''}
+  try{await props.approve(value,client,access);if(revision===generation)code.value=''}
   catch(error){if(revision===generation)props.onError(error)}
   finally{if(revision===generation)pending.value=false}
 }
@@ -113,8 +115,8 @@ async function approve(){
       <strong id="check-title">{{ text('Check this device') }}</strong><p id="pair-name">{{ verified ? verified.device_name + ' · ' + verified.user_code : '' }}</p>
       <div v-if="full" id="pair-full-scope" class="full-scope">
         <div class="scope-note">
-          <strong>{{ text('Current OS account access') }}</strong>
-          <p>{{ text('The device has authorized access within its current operating-system account. Choose which authorized MCP client may use this device.') }}</p>
+          <strong>{{ text(full.requested_access===FULL_ROOT?'Machine-wide Linux root access':'Current OS account access') }}</strong>
+          <p>{{ text(full.requested_access===FULL_ROOT?'This device has locally authorized machine-wide root access. Choose which authorized MCP client may use it.':'The device has authorized access within its current operating-system account. Choose which authorized MCP client may use this device.') }}</p>
         </div>
         <fieldset class="client-picker">
           <legend>{{ text('Authorized MCP client') }}</legend>

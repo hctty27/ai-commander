@@ -2,6 +2,7 @@ import { mountLanguage } from './language.ts';
 import { mountTheme, readTheme, applyTheme } from './theme.ts';
 import { mountDevices } from './devices.ts';
 import { mountPairPanel } from './pairing.ts';
+import { FULL_ACCOUNT, FULL_ROOT } from './pairing-contract';
 import { mountConnector } from './connector.ts';
 const zh={
   "Language": "语言",
@@ -45,6 +46,8 @@ const zh={
   "Verify": "验证",
   "Check this device": "确认此设备",
   "Authorize device": "授权设备",
+  "Machine-wide Linux root access": "Linux 整机 root 权限",
+  "This device has locally authorized machine-wide root access. Choose which authorized MCP client may use it.": "设备已在本机授权整机 root 权限。请选择可使用该设备的已授权 MCP 客户端。",
   "Current OS account access": "当前操作系统账户访问范围",
   "The device has authorized access within its current operating-system account. Choose which authorized MCP client may use this device.": "设备已在本机确认当前操作系统账户的访问范围。请选择可使用该设备的已授权 MCP 客户端。",
   "Authorized MCP client": "已授权的 MCP 客户端",
@@ -280,7 +283,7 @@ async function initAuth(){
 $('retry').onclick=initAuth;
 const pairView=mountPairPanel(locale,t,installCommands,
  code=>request('/device/verify','POST',{user_code:code}),
- async (code,selectedClientId)=>{const full=selectedClientId!==undefined;const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};const result=await request('/device/approve','POST',body);if(full&&(result.approved!==true||result.requested_access!=='full_current_account_v1'))throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh()},
+ async (code,selectedClientId,access)=>{const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(full!==Boolean(selectedClientId)||(!full&&access!==undefined))throw new UiError('Unexpected response');const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh()},
  async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
  showError,
  key=>{if(key)message(key,true);else {clearMatchingMessage('Enter the verification code.');clearMatchingMessage('Use the 12-character code (0–9, A–F).')}});
