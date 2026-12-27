@@ -5,10 +5,17 @@ const MAX_BYTES: usize = 512;
 const MAX_NODES: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnseenProgram {
+    pub what: String,
+    pub in_file: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
     Allowed,
     Blocked(String),
     Failed,
+    Unseen(Vec<UnseenProgram>),
     Unsupported,
 }
 
@@ -21,7 +28,11 @@ fn normalized(name: &str) -> Option<String> {
     {
         return None;
     }
-    let basename = name.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    let basename = name
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()?
+        .to_ascii_lowercase();
     // The actual Windows oracle covers plain names and .exe (PATHEXT).
     // Other extensions/lookup variants are out of scope.
     if let Some(base) = basename.strip_suffix(".exe") {
@@ -37,8 +48,113 @@ fn blocked(name: &str, blocks: &[&str]) -> Option<Verdict> {
     let key = normalized(name)?;
     blocks
         .iter()
-        .find(|&&b| b == key)
+        .find(|&&b| normalized(b).as_deref() == Some(key.as_str()))
         .map(|&b| Verdict::Blocked(b.to_owned()))
+}
+
+// Source-derived special reader inventory: generic static commands do not
+// fall through when wrapper/inline/script/control semantics are unproved.
+pub const SPECIALIZED_PROGRAMS: &[&str] = &[
+    "env",
+    "nohup",
+    "xargs",
+    "timeout",
+    "nice",
+    "stdbuf",
+    "setsid",
+    "chroot",
+    "sudo",
+    "doas",
+    "pkexec",
+    "busybox",
+    "wsl",
+    "nsenter",
+    "unshare",
+    "ionice",
+    "taskset",
+    "chrt",
+    "numactl",
+    "prlimit",
+    "setpriv",
+    "capsh",
+    "cpulimit",
+    "systemd-run",
+    "run0",
+    "strace",
+    "ltrace",
+    "time",
+    "firejail",
+    "bwrap",
+    "unbuffer",
+    "rlwrap",
+    "chpst",
+    "setuidgid",
+    "start-stop-daemon",
+    "caffeinate",
+    "arch",
+    "sandbox-exec",
+    "find",
+    "parallel",
+    "xterm",
+    "tmux",
+    "screen",
+    "gsudo",
+    "psexec",
+    "exec",
+    "command",
+    "and",
+    "or",
+    "not",
+    "su",
+    "runuser",
+    "sg",
+    "script",
+    "flock",
+    "watch",
+    "runas",
+    "bash",
+    "sh",
+    "dash",
+    "zsh",
+    "ksh",
+    "ksh93",
+    "mksh",
+    "ash",
+    "fish",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "source",
+    ".",
+    "eval",
+    "invoke-expression",
+    "iex",
+    "start-process",
+    "saps",
+    "start",
+    "call",
+    "if",
+    "for",
+];
+fn specialized(name: &str) -> bool {
+    SPECIALIZED_PROGRAMS.contains(&name)
+}
+
+fn safe_named_variable(value: &str, prefix: char, suffix: Option<char>) -> bool {
+    let Some(name) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    let name = if let Some(suffix) = suffix {
+        let Some(v) = name.strip_suffix(suffix) else {
+            return false;
+        };
+        v
+    } else {
+        name
+    };
+    let mut bytes = name.bytes();
+    matches!(bytes.next(),Some(b) if b.is_ascii_alphabetic() || b==b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict {
@@ -72,9 +188,11 @@ pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict
         // Name shadowing and profile aliases need an independent segment.
         return Verdict::Unsupported;
     }
-    // AST command extents, including literal invocation, nested scriptblocks
-    // and subexpressions, are supplied by the actual trusted PS parser.
-    let mut positive = true;
+    // AST extents, static names, actual default alias meanings and nested
+    // literal data are returned by the fixed parser-only worker. Profile
+    // alias/host setup is not established by this isolated probe.
+    let mut positive = ast["unsupported_variable"].as_bool() == Some(false);
+    let mut unseen = Vec::new();
     for command in commands {
         let (Some(start), Some(end)) = (command["start"].as_u64(), command["end"].as_u64()) else {
             return Verdict::Unsupported;
@@ -82,31 +200,77 @@ pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict
         if start >= end || end > source.len() as u64 {
             return Verdict::Unsupported;
         }
+        let Some(kinds) = command["kinds"].as_array() else {
+            return Verdict::Unsupported;
+        };
+        let Some(values) = command["values"].as_array() else {
+            return Verdict::Unsupported;
+        };
+        if kinds.is_empty() || kinds.len() != values.len() {
+            return Verdict::Unsupported;
+        }
         if let Some(name) = command["name"].as_str() {
-            if let Some(verdict) = blocked(name, blocks) {
-                return verdict;
+            // Frozen PowerShell recognises a literal .ps1 as a script whose
+            // body is not inspected; use the original written path warning.
+            if name.to_ascii_lowercase().ends_with(".ps1") {
+                if commands.len() == 1 && values.len() == 1 {
+                    unseen.push(UnseenProgram {
+                        what: name.to_owned(),
+                        in_file: true,
+                    });
+                } else {
+                    positive = false;
+                }
+            } else {
+                let Some(meaning) = command["meaning"].as_str() else {
+                    return Verdict::Unsupported;
+                };
+                if let Some(verdict) = blocked(meaning, blocks) {
+                    return verdict;
+                }
+                let normal = normalized(meaning);
+                if normal.as_deref() == Some("invoke-expression")
+                    && commands.len() == 1
+                    && values.len() == 2
+                    && values[1]["kind"] == "VariableExpressionAst"
+                    && values[1]["written"]
+                        .as_str()
+                        .is_some_and(|v| safe_named_variable(v, '$', None))
+                {
+                    unseen.push(UnseenProgram {
+                        what: name.to_owned(),
+                        in_file: false,
+                    });
+                } else if normal.as_deref().is_none_or(specialized) || name.starts_with("\\\\") {
+                    positive = false;
+                }
             }
-            if !matches!(
-                normalized(name).as_deref(),
-                Some("write-output" | "set-content")
-            ) {
-                positive = false;
-            }
+        } else if commands.len() == 1
+            && command["invocation"] == "Ampersand"
+            && values[0]["kind"] == "VariableExpressionAst"
+            && values[0]["written"]
+                .as_str()
+                .is_some_and(|v| safe_named_variable(v, '$', None))
+        {
+            unseen.push(UnseenProgram {
+                what: values[0]["written"].as_str().unwrap().to_owned(),
+                in_file: false,
+            });
         } else {
             positive = false;
         }
-        if !command["kinds"].as_array().is_some_and(|kinds| {
-            !kinds.is_empty()
-                && kinds.iter().all(|kind| {
-                    matches!(
-                        kind.as_str(),
-                        Some(
-                            "StringConstantExpressionAst"
-                                | "ConstantExpressionAst"
-                                | "CommandParameterAst"
-                        )
-                    )
-                })
+        if !kinds.iter().all(|kind| {
+            matches!(
+                kind.as_str(),
+                Some(
+                    "StringConstantExpressionAst"
+                        | "ConstantExpressionAst"
+                        | "CommandParameterAst"
+                        | "VariableExpressionAst"
+                        | "ExpandableStringExpressionAst"
+                        | "SubExpressionAst"
+                )
+            )
         }) {
             positive = false;
         }
@@ -122,15 +286,22 @@ pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict
                     | "StringConstantExpressionAst"
                     | "ConstantExpressionAst"
                     | "CommandParameterAst"
+                    | "VariableExpressionAst"
+                    | "ExpandableStringExpressionAst"
+                    | "SubExpressionAst"
+                    | "StatementBlockAst"
+                    | "CommandExpressionAst"
             )
         )
     }) {
         positive = false;
     }
-    if positive {
-        Verdict::Allowed
-    } else {
+    if !positive {
         Verdict::Unsupported
+    } else if !unseen.is_empty() {
+        Verdict::Unseen(unseen)
+    } else {
+        Verdict::Allowed
     }
 }
 
@@ -185,8 +356,11 @@ fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
             }
             b'>' => {
                 i += 1;
-                // Only ordinary single output redirection here. Handles,
-                // append, input, and cross-redirection are unproven.
+                // Ordinary literal overwrite/append; handles and cross-
+                // redirection remain unproved.
+                if bytes.get(i) == Some(&b'>') {
+                    i += 1;
+                }
                 if matches!(bytes.get(i), Some(b'>' | b'&')) {
                     return None;
                 }
@@ -237,6 +411,21 @@ fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
 }
 
 pub fn inspect_cmd(source: &str, blocks: &[&str]) -> Verdict {
+    // Only a simple leading percent variable has observed structured unseen
+    // semantics. Dynamic argument expansion remains unsupported here.
+    if source.len() <= MAX_BYTES && source.is_ascii() && !source.as_bytes().contains(&0) {
+        if let Some((head, tail)) = source.split_once(' ') {
+            if safe_named_variable(head, '%', Some('%'))
+                && tokenize_cmd(tail)
+                    .is_some_and(|tokens| tokens.iter().all(|t| matches!(t, Token::Word(_))))
+            {
+                return Verdict::Unseen(vec![UnseenProgram {
+                    what: head.to_owned(),
+                    in_file: false,
+                }]);
+            }
+        }
+    }
     let Some(tokens) = tokenize_cmd(source) else {
         return Verdict::Unsupported;
     };
@@ -302,7 +491,7 @@ pub fn inspect_cmd(source: &str, blocks: &[&str]) -> Verdict {
                     positive = false;
                 } else if let Some(verdict) = blocked(&word, blocks) {
                     return verdict;
-                } else if normalized(&word).as_deref() != Some("echo") {
+                } else if normalized(&word).as_deref().is_none_or(specialized) {
                     positive = false;
                 }
                 command = false;
@@ -671,6 +860,16 @@ mod tests {
                 Verdict::Failed => {
                     original == "failed" && row["result"]["failureCategory"] == "parse_error"
                 }
+                Verdict::Unseen(items) => {
+                    original == "unseen"
+                        && row["result"]["unseen"]
+                            == json!(
+                                items
+                                    .iter()
+                                    .map(|x| json!({"what":x.what,"inFile":x.in_file}))
+                                    .collect::<Vec<_>>()
+                            )
+                }
                 Verdict::Unsupported => false,
             };
             let outcome = if verdict == Verdict::Unsupported {
@@ -708,12 +907,224 @@ mod tests {
     }
 
     #[test]
+    fn original_ordinary_windows_actual_workload() {
+        let gold: Value =
+            serde_json::from_str(include_str!("../original_ordinary_windows_gold.json")).unwrap();
+        assert_eq!(
+            gold["provenance"]["original_commit"],
+            "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4"
+        );
+        assert_eq!(gold["provenance"]["run"], 52075703316_u64);
+        assert_eq!(gold["provenance"]["job"], 161020479243_u64);
+        assert_eq!(gold["provenance"]["canaryAbsent"], true);
+        let rows = gold["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 80);
+        for values in gold["inventory"].as_object().unwrap().values() {
+            for value in values.as_array().unwrap() {
+                assert!(SPECIALIZED_PROGRAMS.contains(&value.as_str().unwrap()));
+            }
+        }
+        let ps_required = &[
+            "ordinary",
+            "list-flags",
+            "read-file",
+            "write-file",
+            "append-file",
+            "copy-file",
+            "move-file",
+            "remove-file",
+            "mkdir",
+            "git-status",
+            "git-diff",
+            "git-add",
+            "docker-ps",
+            "docker-compose",
+            "services",
+            "service-restart",
+            "custom-name",
+            "custom-exe",
+            "absolute-custom",
+            "quoted-custom",
+            "blocked-word-arg",
+            "git-blocked-data",
+            "docker-blocked-data",
+            "pipe-ordinary",
+            "chain-ordinary",
+            "quoted-variable",
+            "variable-data",
+            "nested-ordinary",
+            "nested-blocked",
+            "blocked-direct",
+            "blocked-path",
+            "blocked-case",
+            "inline-shell",
+            "inline-cmd",
+            "start-wrapper",
+            "source-script",
+            "script-file",
+            "dynamic-command",
+            "eval",
+            "no-execution-canary",
+        ];
+        let cmd_required = &[
+            "ordinary",
+            "read-file",
+            "write-file",
+            "append-file",
+            "copy-file",
+            "move-file",
+            "remove-file",
+            "mkdir",
+            "git-status",
+            "git-diff",
+            "git-add",
+            "docker-ps",
+            "docker-compose",
+            "service-status",
+            "custom-name",
+            "custom-exe",
+            "absolute-custom",
+            "quoted-custom",
+            "blocked-word-arg",
+            "git-blocked-data",
+            "docker-blocked-data",
+            "pipe-ordinary",
+            "chain-ordinary",
+            "escaped-data",
+            "blocked-direct",
+            "blocked-path",
+            "blocked-case",
+            "wrapper-call",
+            "wrapper-start",
+            "inline-cmd",
+            "inline-powershell",
+            "dynamic-command",
+            "malformed-group",
+            "no-execution-canary",
+        ];
+        let inputs = rows
+            .iter()
+            .filter(|row| row["grammar"] == "powershell")
+            .map(|row| row["input"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let ast_rows = inputs
+            .chunks(32)
+            .flat_map(run_ast_worker)
+            .collect::<Vec<_>>();
+        let mut ast = ast_rows.iter();
+        let mut wrappers = Vec::new();
+        for row in rows {
+            let evidence = if row["grammar"] == "powershell" {
+                Some(ast.next().unwrap())
+            } else {
+                None
+            };
+            wrappers.push(static_wrapper(row["input"].as_str().unwrap(), evidence));
+        }
+        assert!(ast.next().is_none());
+        let scripts = wrappers
+            .iter()
+            .filter_map(|target| match target {
+                Some(WrapperTarget::PowerShell(script)) => Some(script.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(scripts.len(), 2);
+        let nested_ast_rows = run_ast_worker(&scripts);
+        let mut nested_ast = nested_ast_rows.iter();
+        let mut ast = ast_rows.iter();
+        let mut results = Vec::new();
+        let mut required = 0;
+        let mut matched = 0;
+        let mut unsupported = 0;
+        let mut mismatches = 0;
+        for (row, wrapper) in rows.iter().zip(wrappers.iter()) {
+            let id = row["id"].as_str().unwrap();
+            let input = row["input"].as_str().unwrap();
+            let ps = row["grammar"] == "powershell";
+            let (mut verdict, ast_evidence) = if ps {
+                let parsed = ast.next().unwrap();
+                (inspect_powershell(input, parsed, BLOCKS), Some(parsed))
+            } else {
+                (inspect_cmd(input, BLOCKS), None)
+            };
+            let nested_evidence = if matches!(wrapper, Some(WrapperTarget::PowerShell(_))) {
+                Some(nested_ast.next().unwrap())
+            } else {
+                None
+            };
+            if verdict == Verdict::Unsupported {
+                if let Some(target) = wrapper {
+                    verdict = inspect_wrapper(target, nested_evidence, BLOCKS);
+                }
+            }
+            let mandatory = if ps {
+                ps_required.contains(&id)
+            } else {
+                cmd_required.contains(&id)
+            };
+            required += usize::from(mandatory);
+            let original = row["result"]["verdict"].as_str().unwrap();
+            let equal = match &verdict {
+                Verdict::Allowed => original == "allowed",
+                Verdict::Blocked(name) => {
+                    original == "blocked" && row["result"]["name"].as_str() == Some(name.as_str())
+                }
+                Verdict::Failed => {
+                    original == "failed" && row["result"]["failureCategory"] == "parse_error"
+                }
+                Verdict::Unseen(items) => {
+                    original == "unseen"
+                        && row["result"]["unseen"]
+                            == json!(
+                                items
+                                    .iter()
+                                    .map(|x| json!({"what":x.what,"inFile":x.in_file}))
+                                    .collect::<Vec<_>>()
+                            )
+                }
+                Verdict::Unsupported => false,
+            };
+            let outcome = if verdict == Verdict::Unsupported {
+                unsupported += 1;
+                if mandatory {
+                    mismatches += 1;
+                    "required_unsupported"
+                } else {
+                    "unsupported"
+                }
+            } else if equal {
+                matched += 1;
+                "matched"
+            } else {
+                mismatches += 1;
+                "mismatch"
+            };
+            let record = json!({"grammar":row["grammar"],"id":id,"input":input,"original":row["result"],
+                "native":format!("{verdict:?}"),"result":outcome,"ast":ast_evidence,"nested_ast":nested_evidence,"wrapper":format!("{wrapper:?}")});
+            println!("NATIVE_ORDINARY_WINDOWS_VERDICT {record}");
+            results.push(record);
+        }
+        assert!(ast.next().is_none());
+        assert!(nested_ast.next().is_none());
+        assert_eq!(required, ps_required.len() + cmd_required.len());
+        println!(
+            "NATIVE_ORDINARY_WINDOWS_SUMMARY {}",
+            json!({"total":rows.len(),"required":required,"matched":matched,"unsupported":unsupported,"mismatches":mismatches})
+        );
+        if let Ok(path) = std::env::var("AIC_ORDINARY_WINDOWS_REPORT") {
+            std::fs::write(path, serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+        }
+        assert_eq!(mismatches, 0);
+        assert!(matched >= required);
+    }
+
+    #[test]
     fn cmd_unproven_inputs_do_not_approve() {
         for input in [
             "",
             "echo %X%",
             "echo !X!",
-            "echo x >> log",
             "echo x < in",
             "cmd /c echo x",
             "echo x & call net.exe",
@@ -726,6 +1137,18 @@ mod tests {
             assert_eq!(inspect_cmd(input, BLOCKS), Verdict::Unsupported, "{input}");
         }
         assert_eq!(inspect_cmd(&"a".repeat(513), BLOCKS), Verdict::Unsupported);
+        assert_eq!(inspect_cmd("echo x >> log", BLOCKS), Verdict::Allowed);
+        assert_eq!(
+            inspect_cmd("NET.EXE help", &["C:\\Windows\\System32\\NET.EXE"]),
+            Verdict::Blocked("C:\\Windows\\System32\\NET.EXE".to_owned())
+        );
+        assert_eq!(
+            inspect_cmd("%AIC_TOOL% sample", BLOCKS),
+            Verdict::Unseen(vec![UnseenProgram {
+                what: "%AIC_TOOL%".to_owned(),
+                in_file: false
+            }])
+        );
         for input in [
             "call %PROGRAM% x",
             "call n^et.exe help",

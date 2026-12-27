@@ -1,0 +1,1043 @@
+{
+  "provenance": {
+    "original_commit": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+    "run": 52075703316,
+    "job": 161020479243,
+    "artifact": 17961578817,
+    "artifact_zip_sha256": "71c6966256ae278d69a050bf376d855ad9019a277d2fff7933c4d0978266921e",
+    "canaryAbsent": true
+  },
+  "inventory": {
+    "PROGRAMS": [
+      "env",
+      "nohup",
+      "xargs",
+      "timeout",
+      "nice",
+      "stdbuf",
+      "setsid",
+      "chroot",
+      "sudo",
+      "doas",
+      "pkexec",
+      "busybox",
+      "wsl",
+      "nsenter",
+      "unshare",
+      "ionice",
+      "taskset",
+      "chrt",
+      "numactl",
+      "prlimit",
+      "setpriv",
+      "capsh",
+      "cpulimit",
+      "systemd-run",
+      "run0",
+      "strace",
+      "ltrace",
+      "time",
+      "firejail",
+      "bwrap",
+      "unbuffer",
+      "rlwrap",
+      "chpst",
+      "setuidgid",
+      "start-stop-daemon",
+      "caffeinate",
+      "arch",
+      "sandbox-exec",
+      "find",
+      "parallel",
+      "xterm",
+      "tmux",
+      "screen",
+      "gsudo",
+      "psexec"
+    ],
+    "POSIX_SHELL_COMMANDS": [
+      "exec",
+      "command"
+    ],
+    "FISH_COMMANDS": [
+      "and",
+      "or",
+      "not"
+    ],
+    "TEXT_PROGRAMS": [
+      "su",
+      "runuser",
+      "sg",
+      "script",
+      "flock",
+      "watch",
+      "runas",
+      "wsl",
+      "tmux",
+      "parallel"
+    ],
+    "SAME_SHELL_PROGRAMS": [
+      "gsudo"
+    ]
+  },
+  "rows": [
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "ordinary",
+      "category": "ordinary",
+      "input": "Get-ChildItem -LiteralPath .",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "list-flags",
+      "category": "ordinary",
+      "input": "Get-ChildItem -Force -Name",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "read-file",
+      "category": "ordinary",
+      "input": "Get-Content -LiteralPath 'sample.txt' -TotalCount 20",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "write-file",
+      "category": "ordinary",
+      "input": "Set-Content -LiteralPath 'sample.txt' -Value 'sample'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "append-file",
+      "category": "ordinary",
+      "input": "Add-Content -LiteralPath 'sample.txt' -Value 'sample'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "copy-file",
+      "category": "ordinary",
+      "input": "Copy-Item -LiteralPath 'sample.txt' -Destination 'copy.txt'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "move-file",
+      "category": "ordinary",
+      "input": "Move-Item -LiteralPath 'sample.txt' -Destination 'moved.txt'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "remove-file",
+      "category": "ordinary",
+      "input": "Remove-Item -LiteralPath 'sample.txt'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "mkdir",
+      "category": "ordinary",
+      "input": "New-Item -ItemType Directory -Path 'sample-dir'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "git-status",
+      "category": "ordinary",
+      "input": "git status --short",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "git-diff",
+      "category": "ordinary",
+      "input": "git diff --stat",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "git-add",
+      "category": "ordinary",
+      "input": "git add -- 'sample.txt'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "docker-ps",
+      "category": "ordinary",
+      "input": "docker ps --format '{{.Names}}'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "docker-compose",
+      "category": "ordinary",
+      "input": "docker compose logs --tail 20 sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "services",
+      "category": "ordinary",
+      "input": "Get-Service -Name 'AIC-synthetic-service'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "service-restart",
+      "category": "ordinary",
+      "input": "Restart-Service -Name 'AIC-synthetic-service'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "custom-name",
+      "category": "ordinary",
+      "input": "aic-synthetic-tool --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "custom-exe",
+      "category": "ordinary",
+      "input": "aic-synthetic-tool.exe --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "absolute-custom",
+      "category": "ordinary",
+      "input": "& 'C:\\AIC-synthetic\\tool.exe' --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "quoted-custom",
+      "category": "ordinary",
+      "input": "& 'C:\\AIC synthetic\\tool.exe' 'sample value'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-word-arg",
+      "category": "data",
+      "input": "Write-Output 'net.exe'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "git-blocked-data",
+      "category": "data",
+      "input": "git show 'net.exe'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "docker-blocked-data",
+      "category": "data",
+      "input": "docker exec synthetic net.exe help",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "pipe-ordinary",
+      "category": "ordinary",
+      "input": "Get-Content 'sample.txt' | Select-String 'sample'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "chain-ordinary",
+      "category": "ordinary",
+      "input": "Get-ChildItem; git status",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "quoted-variable",
+      "category": "dynamic-data",
+      "input": "Get-Content \"$HOME/sample.txt\"",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "variable-data",
+      "category": "dynamic-data",
+      "input": "Write-Output $HOME",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "nested-ordinary",
+      "category": "nested",
+      "input": "Write-Output $(Get-Location)",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "nested-blocked",
+      "category": "blocked",
+      "input": "Write-Output $(net.exe help)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-path",
+      "category": "blocked",
+      "input": "& 'C:\\Windows\\System32\\net.exe' help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "NET.EXE help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "inline-shell",
+      "category": "wrapper",
+      "input": "powershell.exe -NoProfile -Command 'net.exe help'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "inline-cmd",
+      "category": "wrapper",
+      "input": "cmd.exe /d /c 'net.exe help'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "start-wrapper",
+      "category": "wrapper",
+      "input": "Start-Process -FilePath 'net.exe' -ArgumentList 'help'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "source-script",
+      "category": "unseen",
+      "input": ". .\\deploy.ps1",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": ".\\deploy.ps1",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "script-file",
+      "category": "unseen",
+      "input": "& .\\deploy.ps1",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": ".\\deploy.ps1",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "dynamic-command",
+      "category": "unseen",
+      "input": "& $tool sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "$tool",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "eval",
+      "category": "unseen",
+      "input": "Invoke-Expression $text",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "Invoke-Expression",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "malformed-quote",
+      "category": "malformed",
+      "input": "Write-Output 'unterminated",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "powershell",
+      "shell": "powershell.exe",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "Set-Content -LiteralPath EXECUTION_MUST_NOT_EXIST -Value 'unexpected execution'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "ordinary",
+      "category": "ordinary",
+      "input": "dir /b",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "read-file",
+      "category": "ordinary",
+      "input": "type sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "write-file",
+      "category": "ordinary",
+      "input": "echo sample > sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "append-file",
+      "category": "ordinary",
+      "input": "echo sample >> sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "copy-file",
+      "category": "ordinary",
+      "input": "copy sample.txt copy.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "move-file",
+      "category": "ordinary",
+      "input": "move sample.txt moved.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "remove-file",
+      "category": "ordinary",
+      "input": "del sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "mkdir",
+      "category": "ordinary",
+      "input": "mkdir sample-dir",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "git-status",
+      "category": "ordinary",
+      "input": "git status --short",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "git-diff",
+      "category": "ordinary",
+      "input": "git diff --stat",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "git-add",
+      "category": "ordinary",
+      "input": "git add -- sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "docker-ps",
+      "category": "ordinary",
+      "input": "docker ps --format \"{{.Names}}\"",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "docker-compose",
+      "category": "ordinary",
+      "input": "docker compose logs --tail 20 sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "service-status",
+      "category": "ordinary",
+      "input": "tasklist",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "custom-name",
+      "category": "ordinary",
+      "input": "aic-synthetic-tool --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "custom-exe",
+      "category": "ordinary",
+      "input": "aic-synthetic-tool.exe --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "absolute-custom",
+      "category": "ordinary",
+      "input": "\"C:\\AIC-synthetic\\tool.exe\" --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "quoted-custom",
+      "category": "ordinary",
+      "input": "\"C:\\AIC synthetic\\tool.exe\" \"sample value\"",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-word-arg",
+      "category": "data",
+      "input": "echo net.exe",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "git-blocked-data",
+      "category": "data",
+      "input": "git show net.exe",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "docker-blocked-data",
+      "category": "data",
+      "input": "docker exec synthetic net.exe help",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "pipe-ordinary",
+      "category": "ordinary",
+      "input": "type sample.txt | findstr sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "chain-ordinary",
+      "category": "ordinary",
+      "input": "dir /b && git status",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "variable-data",
+      "category": "dynamic-data",
+      "input": "echo %USERPROFILE%",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "delayed-data",
+      "category": "dynamic-data",
+      "input": "echo !AIC_SAMPLE!",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "escaped-data",
+      "category": "data",
+      "input": "echo sample^&net.exe",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-path",
+      "category": "blocked",
+      "input": "\"C:\\Windows\\System32\\net.exe\" help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "NET.EXE help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "wrapper-call",
+      "category": "wrapper",
+      "input": "call net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "wrapper-start",
+      "category": "wrapper",
+      "input": "start \"\" net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "inline-cmd",
+      "category": "wrapper",
+      "input": "cmd.exe /d /c \"net.exe help\"",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "inline-powershell",
+      "category": "wrapper",
+      "input": "powershell.exe -NoProfile -Command \"net.exe help\"",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "powershell"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "if-wrapper",
+      "category": "wrapper",
+      "input": "if exist sample.txt net.exe help",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "net",
+        "detectedExecutable": "net",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "dynamic-command",
+      "category": "unseen",
+      "input": "%AIC_TOOL% sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "%AIC_TOOL%",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "script-file",
+      "category": "unsupported-reference",
+      "input": "call deploy.cmd",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "malformed-group",
+      "category": "malformed",
+      "input": "(echo sample",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "a ( group is not closed with )",
+        "failureCategory": "parse_error",
+        "reader": "cmd"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "malformed-quote",
+      "category": "malformed",
+      "input": "\"net.exe help",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "cmd",
+      "shell": "cmd.exe",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "echo unexpected execution > EXECUTION_MUST_NOT_EXIST",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    }
+  ]
+}

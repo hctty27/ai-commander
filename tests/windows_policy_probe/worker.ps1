@@ -25,15 +25,28 @@ foreach ($source in $request.inputs) {
     $names = @($nodes | ForEach-Object { $_.GetType().Name })
     $commands = @($nodes | Where-Object { $_ -is [System.Management.Automation.Language.CommandAst] } | ForEach-Object {
         $command = $_
+        $name = $command.GetCommandName()
+        $meaning = $name
+        # Actual frozen helper resolves literal aliases/applications with
+        # Get-Command and autoload off. This synthetic probe refuses UNC.
+        if ($null -ne $name -and -not $name.StartsWith('\\')) {
+            $found = @(Microsoft.PowerShell.Core\Get-Command -Name ([System.Management.Automation.WildcardPattern]::Escape($name)) -ErrorAction SilentlyContinue)
+            if ($found.Count -gt 0) {
+                if ($found[0].CommandType -eq 'Alias') { $meaning = $found[0].Definition }
+                else { $meaning = $found[0].Name }
+            }
+        }
         [ordered]@{
-            name = $command.GetCommandName()
+            name = $name
+            meaning = $meaning
+            invocation = [string]$command.InvocationOperator
             kinds = @($command.CommandElements | ForEach-Object { $_.GetType().Name })
             values = @($command.CommandElements | ForEach-Object {
                 $element = $_
                 $value = $null
                 if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $value = $element.Value }
                 elseif ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $value = $element.Extent.Text }
-                [ordered]@{kind=$element.GetType().Name;value=$value}
+                [ordered]@{kind=$element.GetType().Name;value=$value;written=$element.Extent.Text}
             })
             start = $command.Extent.StartOffset
             end = $command.Extent.EndOffset
@@ -41,6 +54,7 @@ foreach ($source in $request.inputs) {
     })
     $result = [ordered]@{
         errors = @($errors).Count
+        unsupported_variable = @($nodes | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and ($_.Splatted -or $_.VariablePath.UserPath -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') }).Count -gt 0
         default_saps_target = $fixedAliasTarget
         ast_types = $names
         commands = $commands

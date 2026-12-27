@@ -1,0 +1,1259 @@
+{
+  "provenance": {
+    "original_commit": "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4",
+    "run": 52075703316,
+    "job": 161020479503,
+    "artifact": 17962466220,
+    "artifact_zip_sha256": "c79317b3bdd1f79465512c571a966e0ede59b8cd1d62f6b24b7da7161b3cca32",
+    "canaryAbsent": true
+  },
+  "inventory": {
+    "PROGRAMS": [
+      "env",
+      "nohup",
+      "xargs",
+      "timeout",
+      "nice",
+      "stdbuf",
+      "setsid",
+      "chroot",
+      "sudo",
+      "doas",
+      "pkexec",
+      "busybox",
+      "wsl",
+      "nsenter",
+      "unshare",
+      "ionice",
+      "taskset",
+      "chrt",
+      "numactl",
+      "prlimit",
+      "setpriv",
+      "capsh",
+      "cpulimit",
+      "systemd-run",
+      "run0",
+      "strace",
+      "ltrace",
+      "time",
+      "firejail",
+      "bwrap",
+      "unbuffer",
+      "rlwrap",
+      "chpst",
+      "setuidgid",
+      "start-stop-daemon",
+      "caffeinate",
+      "arch",
+      "sandbox-exec",
+      "find",
+      "parallel",
+      "xterm",
+      "tmux",
+      "screen",
+      "gsudo",
+      "psexec"
+    ],
+    "POSIX_SHELL_COMMANDS": [
+      "exec",
+      "command"
+    ],
+    "FISH_COMMANDS": [
+      "and",
+      "or",
+      "not"
+    ],
+    "TEXT_PROGRAMS": [
+      "su",
+      "runuser",
+      "sg",
+      "script",
+      "flock",
+      "watch",
+      "runas",
+      "wsl",
+      "tmux",
+      "parallel"
+    ],
+    "SAME_SHELL_PROGRAMS": [
+      "gsudo"
+    ]
+  },
+  "rows": [
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "ordinary",
+      "category": "ordinary",
+      "input": "ls -la",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "read-file",
+      "category": "ordinary",
+      "input": "cat -- sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "read-file-path",
+      "category": "ordinary",
+      "input": "/bin/cat sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "write-file",
+      "category": "ordinary",
+      "input": "printf '%s\\n' sample > sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "append-file",
+      "category": "ordinary",
+      "input": "printf '%s\\n' sample >> sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "copy-file",
+      "category": "ordinary",
+      "input": "cp -- sample.txt copy.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "move-file",
+      "category": "ordinary",
+      "input": "mv -- sample.txt moved.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "remove-file",
+      "category": "ordinary",
+      "input": "rm -- sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "mkdir",
+      "category": "ordinary",
+      "input": "mkdir -p sample-dir",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "git-status",
+      "category": "ordinary",
+      "input": "git status --short",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "git-diff",
+      "category": "ordinary",
+      "input": "git diff --stat",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "git-add",
+      "category": "ordinary",
+      "input": "git add -- sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "docker-ps",
+      "category": "ordinary",
+      "input": "docker ps --format '{{.Names}}'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "docker-compose",
+      "category": "ordinary",
+      "input": "docker compose logs --tail 20 sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "systemctl-status",
+      "category": "ordinary",
+      "input": "systemctl status aic-synthetic.service --no-pager",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "systemctl-restart",
+      "category": "ordinary",
+      "input": "systemctl restart aic-synthetic.service",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "custom-name",
+      "category": "ordinary",
+      "input": "aic-synthetic-tool --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "absolute-custom",
+      "category": "ordinary",
+      "input": "/opt/aic-synthetic/tool --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "quoted-custom",
+      "category": "ordinary",
+      "input": "'/opt/aic synthetic/tool' 'sample value'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-word-arg",
+      "category": "data",
+      "input": "printf '%s' sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "git-blocked-data",
+      "category": "data",
+      "input": "git show sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "docker-blocked-data",
+      "category": "data",
+      "input": "docker exec synthetic sudo printf sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "pipe-ordinary",
+      "category": "ordinary",
+      "input": "cat sample.txt | grep sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "chain-ordinary",
+      "category": "ordinary",
+      "input": "ls -la && git status --short",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "quoted-variable",
+      "category": "dynamic-data",
+      "input": "cat \"$HOME/sample.txt\"",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "variable-data",
+      "category": "dynamic-data",
+      "input": "printf '%s' $HOME",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "glob-data",
+      "category": "dynamic-data",
+      "input": "ls *.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "nested-ordinary",
+      "category": "nested",
+      "input": "printf '%s' $(pwd)",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "nested-blocked",
+      "category": "blocked",
+      "input": "printf '%s' $(sudo printf sample)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-path",
+      "category": "blocked",
+      "input": "/usr/bin/sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "SUDO printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "wrapper-env",
+      "category": "wrapper",
+      "input": "env AIC_SAMPLE=1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "wrapper-unknown-option",
+      "category": "wrapper",
+      "input": "nice -X 1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "wrapper-nohup",
+      "category": "wrapper",
+      "input": "nohup sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "wrapper-stdbuf",
+      "category": "wrapper",
+      "input": "stdbuf -oL sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "wrapper-xargs",
+      "category": "wrapper",
+      "input": "printf sample | xargs sudo printf",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "wrapper-find",
+      "category": "wrapper",
+      "input": "find . -name 'sample.txt' -exec sudo printf sample \\;",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "wrapper-systemd-run",
+      "category": "wrapper",
+      "input": "systemd-run sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "inline-shell",
+      "category": "wrapper",
+      "input": "bash -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "inline-zsh",
+      "category": "wrapper",
+      "input": "zsh -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "source-script",
+      "category": "unseen",
+      "input": "source ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "script-file",
+      "category": "unseen",
+      "input": "bash ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "dynamic-command",
+      "category": "unseen",
+      "input": "$AIC_TOOL sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "eval",
+      "category": "unseen",
+      "input": "eval \"$AIC_TOOL\"",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "eval",
+            "inFile": false
+          },
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "malformed-quote",
+      "category": "malformed",
+      "input": "printf 'unterminated",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "unterminated single quote",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-bash",
+      "shell": "/bin/bash",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "printf unexpected > EXECUTION_MUST_NOT_EXIST",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "ordinary",
+      "category": "ordinary",
+      "input": "ls -la",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "read-file",
+      "category": "ordinary",
+      "input": "cat -- sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "read-file-path",
+      "category": "ordinary",
+      "input": "/bin/cat sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "write-file",
+      "category": "ordinary",
+      "input": "printf '%s\\n' sample > sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "append-file",
+      "category": "ordinary",
+      "input": "printf '%s\\n' sample >> sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "copy-file",
+      "category": "ordinary",
+      "input": "cp -- sample.txt copy.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "move-file",
+      "category": "ordinary",
+      "input": "mv -- sample.txt moved.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "remove-file",
+      "category": "ordinary",
+      "input": "rm -- sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "mkdir",
+      "category": "ordinary",
+      "input": "mkdir -p sample-dir",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "git-status",
+      "category": "ordinary",
+      "input": "git status --short",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "git-diff",
+      "category": "ordinary",
+      "input": "git diff --stat",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "git-add",
+      "category": "ordinary",
+      "input": "git add -- sample.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "docker-ps",
+      "category": "ordinary",
+      "input": "docker ps --format '{{.Names}}'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "docker-compose",
+      "category": "ordinary",
+      "input": "docker compose logs --tail 20 sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "systemctl-status",
+      "category": "ordinary",
+      "input": "systemctl status aic-synthetic.service --no-pager",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "systemctl-restart",
+      "category": "ordinary",
+      "input": "systemctl restart aic-synthetic.service",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "custom-name",
+      "category": "ordinary",
+      "input": "aic-synthetic-tool --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "absolute-custom",
+      "category": "ordinary",
+      "input": "/opt/aic-synthetic/tool --flag sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "quoted-custom",
+      "category": "ordinary",
+      "input": "'/opt/aic synthetic/tool' 'sample value'",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-word-arg",
+      "category": "data",
+      "input": "printf '%s' sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "git-blocked-data",
+      "category": "data",
+      "input": "git show sudo",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "docker-blocked-data",
+      "category": "data",
+      "input": "docker exec synthetic sudo printf sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "pipe-ordinary",
+      "category": "ordinary",
+      "input": "cat sample.txt | grep sample",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "chain-ordinary",
+      "category": "ordinary",
+      "input": "ls -la && git status --short",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "quoted-variable",
+      "category": "dynamic-data",
+      "input": "cat \"$HOME/sample.txt\"",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "variable-data",
+      "category": "dynamic-data",
+      "input": "printf '%s' $HOME",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "glob-data",
+      "category": "dynamic-data",
+      "input": "ls *.txt",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "nested-ordinary",
+      "category": "nested",
+      "input": "printf '%s' $(pwd)",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "nested-blocked",
+      "category": "blocked",
+      "input": "printf '%s' $(sudo printf sample)",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-direct",
+      "category": "blocked",
+      "input": "sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-path",
+      "category": "blocked",
+      "input": "/usr/bin/sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "blocked-case",
+      "category": "blocked",
+      "input": "SUDO printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "wrapper-env",
+      "category": "wrapper",
+      "input": "env AIC_SAMPLE=1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "wrapper-unknown-option",
+      "category": "wrapper",
+      "input": "nice -X 1 sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "wrapper-nohup",
+      "category": "wrapper",
+      "input": "nohup sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "wrapper-stdbuf",
+      "category": "wrapper",
+      "input": "stdbuf -oL sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "wrapper-xargs",
+      "category": "wrapper",
+      "input": "printf sample | xargs sudo printf",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "wrapper-find",
+      "category": "wrapper",
+      "input": "find . -name 'sample.txt' -exec sudo printf sample \\;",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "wrapper-systemd-run",
+      "category": "wrapper",
+      "input": "systemd-run sudo printf sample",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "inline-shell",
+      "category": "wrapper",
+      "input": "bash -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "inline-zsh",
+      "category": "wrapper",
+      "input": "zsh -c 'sudo printf sample'",
+      "refused": true,
+      "result": {
+        "verdict": "blocked",
+        "name": "sudo",
+        "detectedExecutable": "sudo",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "source-script",
+      "category": "unseen",
+      "input": "source ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "script-file",
+      "category": "unseen",
+      "input": "bash ./deploy.sh",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "./deploy.sh",
+            "inFile": true
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "dynamic-command",
+      "category": "unseen",
+      "input": "$AIC_TOOL sample",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "eval",
+      "category": "unseen",
+      "input": "eval \"$AIC_TOOL\"",
+      "refused": false,
+      "result": {
+        "verdict": "unseen",
+        "unseen": [
+          {
+            "what": "eval",
+            "inFile": false
+          },
+          {
+            "what": "$AIC_TOOL",
+            "inFile": false
+          }
+        ]
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "malformed-quote",
+      "category": "malformed",
+      "input": "printf 'unterminated",
+      "refused": true,
+      "result": {
+        "verdict": "failed",
+        "reason": "unterminated single quote",
+        "failureCategory": "parse_error",
+        "reader": "posix"
+      }
+    },
+    {
+      "grammar": "posix-sh",
+      "shell": "/bin/sh",
+      "id": "no-execution-canary",
+      "category": "canary",
+      "input": "printf unexpected > EXECUTION_MUST_NOT_EXIST",
+      "refused": false,
+      "result": {
+        "verdict": "allowed"
+      }
+    }
+  ]
+}
