@@ -1,0 +1,153 @@
+name: Publish exact verified dual-platform v0.2.3 (no rebuild)
+on:
+  push:
+    branches: [test/v023-publish-verified-once]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: v023-publish
+  cancel-in-progress: false
+env:
+  SOURCE: 1850de65f20605760f862662fb304015aeeb8584
+  SOURCE_TREE: 5eb1ab467bbc8d88f8d2f685c18353a46e1661fd
+  TAG: v0.2.3
+  PROOF: 609bcd901ea4965977b3e6c0715d671486e9d3e8
+  PROOF_RUN: '52127882237'
+  ORIGINAL_PROOF: 003585c4cfe716b671c810ebe5dd9a36f6d7a84a
+  ORIGINAL_BUILD_RUN: '52126704033'
+  STATUS_PROOF: e4317cba76a871bd150571b22c1e29cf6b9cf298
+  STATUS_VALIDATION_RUN: '52127517597'
+  ARTIFACT: '17983343151'
+  ARTIFACT_SHA: 27243310ab1cd31fba7b769ba35068244ff530d0927ed3e84cf6c3d0413c0f3a
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact final source, green build and unused stable tag gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/v023-publish-verified-once
+          test "$(git rev-parse HEAD^)" = "$PROOF"
+          test "$(git rev-parse HEAD~2)" = "$ORIGINAL_PROOF"
+          test "$(git rev-parse HEAD~3)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$SOURCE_TREE"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/v023-publish.yml"
+          test "$(git rev-parse HEAD:tests/package_v023_candidate.py)" = "dd8e75c916619dde712778222eb9d3e7a9422162"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PROOF_RUN" | jq -e --arg sha "$PROOF" '.head_sha==$sha and .status=="completed" and .conclusion=="success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PROOF_RUN/jobs" | jq -e '(.jobs|map(.name)|sort)==["gate","independent-manifest"] and all(.jobs[];.conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ORIGINAL_BUILD_RUN" | jq -e --arg sha "$ORIGINAL_PROOF" '.head_sha==$sha and .status=="completed" and .conclusion=="failure"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ORIGINAL_BUILD_RUN/jobs" | jq -e '(.jobs|map(.name)|sort)==["gate","independent-manifest","legacy-centos7","linux-build","linux-native","windows-build","windows-controller","windows-native","windows-status"] and all(.jobs[]; if .name=="windows-status" then .conclusion=="failure" elif .name=="independent-manifest" then .conclusion=="skipped" else .conclusion=="success" end)'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STATUS_VALIDATION_RUN" | jq -e --arg sha "$STATUS_PROOF" '.head_sha==$sha and .status=="completed" and .conclusion=="success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STATUS_VALIDATION_RUN/jobs" | jq -e '(.jobs|map(.name)|sort)==["proof"] and all(.jobs[];.conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" | jq -e --arg dig "sha256:$ARTIFACT_SHA" --argjson run "$PROOF_RUN" --arg sha "$PROOF" '.name=="v023-verified-artifact-candidate" and .expired==false and .digest==$dig and .workflow_run.id==$run and .workflow_run.head_sha==$sha'
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s -e --arg tag "$TAG" 'all((add // [])[]; .tag_name!=$tag)'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.0" --jq .object.sha)" = 179445ec4c9b3bb958b9bde9dd00a4b1e4a14705
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.1" --jq .object.sha)" = e80b8d880de9a531598e7e0272b1f40383990464
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.2" --jq .object.sha)" = 5037e9666329ebcdab5c7eeacf1aabb5396ebec3
+      - name: Download exact artifact ZIP and independently verify each member
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT/zip" > verified-artifact.zip
+          echo "$ARTIFACT_SHA  verified-artifact.zip" | sha256sum -c -
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,stat,sys,zipfile
+          sys.path.insert(0,"tests")
+          from package_v023_candidate import SPECS,verify
+          expected_manifest=json.loads('''{"additional_validation_ci_run":52127882237,"artifact_only":true,"build_platforms":["linux-x86_64-musl","windows-x64"],"centos7_systemd_boot_verified":false,"linux_actual_reboot_verified":false,"packages":[{"member_sizes":{"BUILD-INFO.txt":271,"LICENSE":1108,"PREVIEW-NOTES.md":593,"SHA256SUMS":477,"agent":16295872,"device-install.md":20563,"install-linux.sh":3015},"members":{"BUILD-INFO.txt":"e250d73c3e8102b6380a8abdbcab956a7225aed75041727127e085d445a33106","LICENSE":"e77cff545e0506903bf6a4bf29169fa40911eb76d70d239267df10c5c59370dd","PREVIEW-NOTES.md":"148256782066d90b70684b1c6979449eae5aa29fb4e5976a25c4ac99f0202b5c","agent":"aa66bb1028cc3cf4ee67c550f52f998422213fb68b84132ae64d9b2320b4bda9","device-install.md":"0e9595db588dc1d434efcd6d19816d40eee3db0516d3ffc004f8f1ef44ec365a","install-linux.sh":"e4f3fb24f91321272036d5a75df33ca8bf823976ed14f12a4c2f5ead53b8445f"},"name":"ai-commander-v0.2.3-linux-x86_64-agent.tar.gz","sha256":"146993bc1db0719d11614b1540bac28a10e1fd8549a2eba190f033a972803f25","size":6856123},{"member_sizes":{"BUILD-INFO.txt":272,"LICENSE":1108,"PREVIEW-NOTES.md":593,"README.md":11083,"SHA256SUMS":469,"oauth-design.md":23416,"server":17200688},"members":{"BUILD-INFO.txt":"5c18e8722ff56cdd05103784a86ab0a69f69b89d49fbbbf33e949396627f0c98","LICENSE":"e77cff545e0506903bf6a4bf29169fa40911eb76d70d239267df10c5c59370dd","PREVIEW-NOTES.md":"148256782066d90b70684b1c6979449eae5aa29fb4e5976a25c4ac99f0202b5c","README.md":"c6253248db4f934431cfc935658dced9d843729edeeda352d218d399293db46a","oauth-design.md":"7cc941bc29b9b28376f9729ff035bedbbac3dd4a207bfd452b757f2746b8a36f","server":"32e6e56aabc380f4ccb1a0c942d8b4c0157e42a35046c39c17a8dcb565889702"},"name":"ai-commander-v0.2.3-linux-x86_64-server.tar.gz","sha256":"edf53c3ae9b63ebe43d8d99582b8e69dbf9c430ab4d591746e8c4d1f58d7bc64","size":7164356},{"member_sizes":{"BUILD-INFO.txt":265,"LICENSE":1108,"PREVIEW-NOTES.md":593,"SHA256SUMS":671,"agent-tray.exe":941056,"agent.exe":11065856,"windows-boot-task.ps1":14874,"windows-device-install.md":9271,"windows-os-user-boot-task.ps1":17446},"members":{"BUILD-INFO.txt":"4c9678f4175e4680ad91b5d4390302f2ade5f454b6d574b23dffca4d2b375c8d","LICENSE":"e77cff545e0506903bf6a4bf29169fa40911eb76d70d239267df10c5c59370dd","PREVIEW-NOTES.md":"148256782066d90b70684b1c6979449eae5aa29fb4e5976a25c4ac99f0202b5c","agent-tray.exe":"7e619554a26e3f704b2bd0c66d23b12f6c3ddd7b07800496f47ac0a046a4c0ee","agent.exe":"807b4f28cd5abd3de4faaaa6999f7b455c3530c252cdfcea06a0d3cd0f097a5a","windows-boot-task.ps1":"6bd2194f7210216ef6208688ad55edd3d8b68eebd3a7029260b8ae9caaf2cc1b","windows-device-install.md":"3d6edb22dcc2aee87ea69e74d3b412cae2a1b30ade3cb4d044641ccfe53fe16e","windows-os-user-boot-task.ps1":"3fd1f4e3bf36e2baf3fb8e89649c97ed2b9e605bdc455ce3ae0b94a50884904d"},"name":"ai-commander-v0.2.3-windows-x64-agent.zip","sha256":"8fd71a03db05460ed27e6410726a07d50791dd7b2e0a3aa8699f310a9277f72c","size":4988082}],"published":false,"source_commit":"1850de65f20605760f862662fb304015aeeb8584","source_tree":"5eb1ab467bbc8d88f8d2f685c18353a46e1661fd","validated_ci_run":52126704033,"version":"v0.2.3","windows_actual_explorer_signin_verified":false,"windows_status_validation_ci_run":52127517597,"windows_unattended_reboot_verified":false}''')
+          names=set(SPECS)|{"release-manifest.json","SHA256SUMS"}
+          out=pathlib.Path("deliver");out.mkdir()
+          with zipfile.ZipFile("verified-artifact.zip") as z:
+              assert len(z.infolist())==5 and set(z.namelist())==names
+              for i in z.infolist():
+                  assert not i.is_dir() and not stat.S_ISLNK(i.external_attr>>16) and 0<i.file_size<=512*1024*1024
+                  (out/i.filename).write_bytes(z.read(i))
+          raw=(out/"release-manifest.json").read_bytes()
+          assert json.loads(raw)==expected_manifest
+          assert raw==(json.dumps(expected_manifest,indent=2,sort_keys=True)+"\n").encode()
+          assert expected_manifest["validated_ci_run"]==int(os.environ["ORIGINAL_BUILD_RUN"]) and expected_manifest["additional_validation_ci_run"]==int(os.environ["PROOF_RUN"]) and expected_manifest["windows_status_validation_ci_run"]==int(os.environ["STATUS_VALIDATION_RUN"])
+          for expected in expected_manifest["packages"]:
+              assert verify(out/expected["name"],SPECS[expected["name"]],os.environ["SOURCE"],os.environ["SOURCE_TREE"],os.environ["ORIGINAL_BUILD_RUN"])==expected
+          sums="".join(hashlib.sha256((out/n).read_bytes()).hexdigest()+"  "+n+"\n" for n in sorted(names-{"SHA256SUMS"}))
+          assert (out/"SHA256SUMS").read_text()==sums
+          PY
+          (cd deliver && sha256sum -c SHA256SUMS)
+      - name: Create one draft and verify its existing ID and exact five assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          cat > release-notes.md <<'NOTES'
+          # AI Commander v0.2.3
+          
+          Linux x86_64 static musl and Windows x64 pairing and startup hotfix.
+          
+          Authenticated native pairing status distinguishes a confirmed revoked or unpaired local installation from an unknown/offline connection. Explicit local unpair/re-pair preserves the existing consent and replaces only after new owner approval. The Windows tray provides local confirmation, visible pairing code and cancellation, a single same-account instance, and updated native status controls. Existing stopped v0.2.2 installations use verified artifact upgrades; no silent scope expansion.
+          
+          Linux root remains actual machine-wide OS authority, not a sandbox. Current-version real Windows 10/11 Explorer sign-in, unattended Windows boot without login, and actual Linux full machine reboot are not certified by hosted isolated package tests. CentOS7 kernel compatibility is separate from native systemd boot. Independent Rust implementation; no closed-source hosted Desktop Commander parity claim.
+          
+          Package provenance: verified Actions build 52126704033, fresh strict Windows status validation 52127517597 and independently verified manifest 52127882237; original artifact bytes reused without rebuilding.
+          NOTES
+          gh release create "$TAG" deliver/* --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --title "AI Commander v0.2.3" --notes-file release-notes.md --draft --latest=false
+          # Drafts have an untagged HTML slug; authenticated list, not tags API.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s -e --arg tag "$TAG" '[(add // [])[]|select(.tag_name==$tag)]|if length==1 then .[0] else error("not one exact release") end' > draft.json
+          python3 - <<'PY'
+          import hashlib,json,pathlib,os
+          d=json.load(open("draft.json"))
+          assert d["draft"] and not d["prerelease"] and d["tag_name"]==os.environ["TAG"] and d["target_commitish"]==os.environ["SOURCE"]
+          assert d["name"]=="AI Commander v0.2.3" and os.environ["PROOF_RUN"] in d["body"]
+          files={p.name:p for p in pathlib.Path("deliver").iterdir()}
+          assert len(d["assets"])==5 and {a["name"] for a in d["assets"]}==set(files)
+          for a in d["assets"]:
+              p=files[a["name"]]; assert a["state"]=="uploaded" and a["size"]==p.stat().st_size and a["digest"]=="sha256:"+hashlib.sha256(p.read_bytes()).hexdigest()
+          print("Verified exact draft release ID",d["id"])
+          PY
+          mkdir draft-download
+          while IFS=$'\t' read -r id leaf; do
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "draft-download/$leaf"
+            cmp "deliver/$leaf" "draft-download/$leaf"
+          done < <(jq -r '.assets[]|[.id,.name]|@tsv' draft.json)
+          diff -qr deliver draft-download
+          (cd draft-download && sha256sum -c SHA256SUMS)
+      - name: Publish the exact verified draft, latest stable, verify anonymous public bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE"
+          id="$(jq -er '.id' draft.json)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" | jq -e --arg tag "$TAG" --arg source "$SOURCE" '.draft and .tag_name==$tag and .target_commitish==$source'
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref!=$ref)'
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -F prerelease=false -f make_latest=true > published.json
+          jq -e --arg tag "$TAG" --argjson id "$id" '.id==$id and .tag_name==$tag and (.draft|not) and (.prerelease|not) and (.assets|length)==5' published.json
+          jq '{id,html_url,tag_name,published_at}' published.json
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e --arg tag "$TAG" '.tag_name==$tag'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.0" --jq .object.sha)" = 179445ec4c9b3bb958b9bde9dd00a4b1e4a14705
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.1" --jq .object.sha)" = e80b8d880de9a531598e7e0272b1f40383990464
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.2" --jq .object.sha)" = 5037e9666329ebcdab5c7eeacf1aabb5396ebec3
+          mkdir public-download
+          for file in deliver/*; do
+            leaf="$(basename "$file")"
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 120 "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$leaf" -o "public-download/$leaf"
+            cmp "$file" "public-download/$leaf"
+          done
+          (cd public-download && sha256sum -c SHA256SUMS && sha256sum SHA256SUMS)
+          echo "Formal dual-platform v0.2.3 published, all five public bytes exact; prior tags unchanged."
