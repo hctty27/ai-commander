@@ -469,6 +469,7 @@ impl Relay {
             .route("/device/poll", post(poll))
             .route("/device/revoke", post(revoke))
             .route("/device/self-revoke", post(self_revoke))
+            .route("/device/status", post(device_status))
             .route("/review/decision", post(review_decision))
             .route("/agent", get(agent))
             .route("/devices", get(devices))
@@ -1884,6 +1885,76 @@ async fn revoke(State(s): State<Relay>, h: HeaderMap, Json(p): Json<Revoke>) -> 
         "completed",
     );
     Json(json!({"revoked":true})).into_response()
+}
+async fn device_status(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Json(p): Json<crate::wire::DeviceStatusRequest>,
+) -> Response {
+    // An exact old or current device bearer may inquire about that same
+    // device. This is not a browser/OAuth authorization or re-pair action.
+    let error = |code, msg| {
+        let mut response = status(code, msg);
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            "no-store".parse().unwrap(),
+        );
+        response
+    };
+    if p.device_id.is_nil() || p.request_id.is_nil() {
+        return error(StatusCode::BAD_REQUEST, "invalid device status request");
+    }
+    let Some(token) = bearer(&h).filter(|v| {
+        v.len() == 43
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) else {
+        return error(StatusCode::UNAUTHORIZED, "device credential required");
+    };
+    let hash = digest(token);
+    let i = s.inner.lock().unwrap();
+    let Some(device) = i
+        .devices
+        .get(&p.device_id)
+        .filter(|d| bool::from(hash.ct_eq(&d.token_hash)))
+    else {
+        return error(StatusCode::UNAUTHORIZED, "device credential required");
+    };
+    if !i.healthy {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device status storage unavailable",
+        );
+    }
+    let Some(db) = &i.db else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device status requires persistent relay state",
+        );
+    };
+    let Ok(Some(revoked)) = db.device_revoked(p.device_id, &hash) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device status storage unavailable",
+        );
+    };
+    // Do not issue an authoritative receipt if durable and memory state
+    // disagree. No status-check error is ever evidence of revocation.
+    if revoked != device.revoked {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device status storage unavailable",
+        );
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(crate::wire::DeviceStatusReceipt {
+            device_id: p.device_id,
+            request_id: p.request_id,
+            revoked,
+        }),
+    )
+        .into_response()
 }
 async fn self_revoke(
     State(s): State<Relay>,
@@ -4831,5 +4902,265 @@ mod stale_wire_pending_tests {
                 Err(mpsc::error::TryRecvError::Empty)
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod device_status_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn authenticated_device_status_is_exact_durable_and_nonmutating() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let owner = secret();
+        let token = secret();
+        let revoked_token = secret();
+        let active_id = Uuid::new_v4();
+        let revoked_id = Uuid::new_v4();
+        let temp = std::env::temp_dir().join(format!("aic-device-status-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temp)
+            .unwrap();
+        let path = temp.join("relay.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            for (id, name, hash, revoked) in [
+                (active_id, "active-fixture", digest(&token), false),
+                (revoked_id, "revoked-fixture", digest(&revoked_token), true),
+            ] {
+                let binding = crate::device_binding::DeviceBinding::new(
+                    "fixture-client".into(),
+                    Uuid::new_v4(),
+                    1,
+                )
+                .unwrap();
+                let event = Audit {
+                    time: 1,
+                    device: Some(id),
+                    event: "pairing".into(),
+                    tool: None,
+                    outcome: "completed_full_wire_pending".into(),
+                };
+                let event = serde_json::to_string(&event).unwrap();
+                db.insert_full_pending(id, name, &hash, &binding, &event)
+                    .unwrap();
+                db.activate_full_runtime(id, &hash, &binding, &event)
+                    .unwrap();
+                db.upsert(id, name, &hash, revoked).unwrap();
+            }
+        }
+        let relay = Relay::persistent(&owner, &path).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = relay.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, serving.router()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/device/status");
+        let prior_audit = relay
+            .inner
+            .lock()
+            .unwrap()
+            .db
+            .as_ref()
+            .unwrap()
+            .recent_audit()
+            .unwrap();
+        let check_snapshot = || {
+            let inner = relay.inner.lock().unwrap();
+            assert_eq!(inner.audit.len(), prior_audit.len());
+            assert!(inner.calls.is_empty());
+            let db = inner.db.as_ref().unwrap();
+            assert_eq!(db.recent_audit().unwrap(), prior_audit);
+            let rows = db.devices().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (id, hash, revoked) in [
+                (active_id, digest(&token), false),
+                (revoked_id, digest(&revoked_token), true),
+            ] {
+                let row = rows.iter().find(|r| r.id == id).unwrap();
+                assert_eq!(row.hash, hash);
+                assert_eq!(row.revoked, revoked);
+                assert!(row.binding.as_ref().unwrap().runtime_activated());
+            }
+        };
+        let nonce = Uuid::new_v4();
+        let body = |id| json!({"device_id":id,"request_id":nonce});
+        for (id, bearer, revoked) in [
+            (active_id, &token, false),
+            (revoked_id, &revoked_token, true),
+        ] {
+            for request_id in [nonce, Uuid::new_v4()] {
+                let response = client
+                    .post(&url)
+                    .header("connection", "close")
+                    .bearer_auth(bearer)
+                    .json(&json!({"device_id":id,"request_id":request_id}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let receipt = response.json::<Value>().await.unwrap();
+                assert_eq!(
+                    receipt,
+                    json!({"device_id":id,"request_id":request_id,"revoked":revoked})
+                );
+            }
+        }
+        for (id, credential) in [
+            (active_id, &revoked_token),
+            (revoked_id, &token),
+            (active_id, &owner),
+        ] {
+            let response = client
+                .post(&url)
+                .header("connection", "close")
+                .bearer_auth(credential)
+                .json(&body(id))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"error":"device credential required"})
+            );
+        }
+        assert_eq!(
+            client
+                .post(&url)
+                .json(&body(active_id))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth(secret())
+                .json(&body(active_id))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&body(Uuid::new_v4()))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for invalid in [
+            json!({"device_id":active_id,"request_id":Uuid::nil()}),
+            json!({"device_id":Uuid::nil(),"request_id":nonce}),
+        ] {
+            assert_eq!(
+                client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .json(&invalid)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&json!({"device_id":active_id,"request_id":nonce,"revoked":true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        check_snapshot();
+        {
+            // A deliberately inconsistent disposable database must not
+            // yield a fabricated active/revoked receipt.
+            let inner = relay.inner.lock().unwrap();
+            inner
+                .db
+                .as_ref()
+                .unwrap()
+                .upsert(active_id, "active-fixture", &digest(&token), true)
+                .unwrap();
+        }
+        let response = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body(active_id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            response
+                .json::<Value>()
+                .await
+                .unwrap()
+                .get("revoked")
+                .is_none()
+        );
+        {
+            let inner = relay.inner.lock().unwrap();
+            inner
+                .db
+                .as_ref()
+                .unwrap()
+                .upsert(active_id, "active-fixture", &digest(&token), false)
+                .unwrap();
+        }
+        // A real SQLite query failure, confined to this disposable fixture.
+        {
+            let external = rusqlite::Connection::open(&path).unwrap();
+            external
+                .execute_batch("ALTER TABLE devices RENAME TO fixture_unavailable_devices;")
+                .unwrap();
+        }
+        let response = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body(active_id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            response
+                .json::<Value>()
+                .await
+                .unwrap()
+                .get("revoked")
+                .is_none()
+        );
+        {
+            let external = rusqlite::Connection::open(&path).unwrap();
+            external
+                .execute_batch("ALTER TABLE fixture_unavailable_devices RENAME TO devices;")
+                .unwrap();
+        }
+        check_snapshot();
+        task.abort();
+        let _ = task.await;
+        drop(client);
+        drop(relay);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 }
