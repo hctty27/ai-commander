@@ -1,0 +1,121 @@
+name: AI Commander preview.1 publish exact verified draft
+on:
+  push:
+    branches: [test/preview-release-v0.1.0-preview.1-publish-once]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: preview-release-v0.1.0-preview.1
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: 8cb9acc6be7aabbec2d2e071ab0af112ac02741c
+      TAG: v0.1.0-preview.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact reviewed source and successful draft evidence
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hctty27/ai-commander
+          test "$GITHUB_REF" = refs/heads/test/preview-release-v0.1.0-preview.1-publish-once
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = fea4fe46c5cb968af1b967ef9758820775874587
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/preview-release-publish.yml
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52034922125" > run.json
+          jq -e '.head_sha=="22195fce911619b65ab1cd0ef06fc68af2bb49bd" and .status=="completed" and .conclusion=="success"' run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/160889975001" > job.json
+          jq -e '.run_id==52034922125 and .name=="draft" and .status=="completed" and .conclusion=="success"' job.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17945513439" > artifact.json
+          jq -e '.name=="preview-draft-evidence" and .expired==false and .workflow_run.id==52034922125 and .workflow_run.head_sha=="22195fce911619b65ab1cd0ef06fc68af2bb49bd" and .digest=="sha256:f9a60c3a3a0488763364f32241b49bde15c8811e03e07d2ce3690723bcfe56a7"' artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17945513439/zip" > "$RUNNER_TEMP/evidence.zip"
+          echo "f9a60c3a3a0488763364f32241b49bde15c8811e03e07d2ce3690723bcfe56a7  $RUNNER_TEMP/evidence.zip" | sha256sum -c -
+      - name: Validate exact draft, publish once, verify public prerelease and tag
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,re,subprocess,zipfile
+          source=os.environ["SOURCE"]; tag=os.environ["TAG"]; repo=os.environ["GITHUB_REPOSITORY"]
+          release_id=499035761
+          expected=[[949534871,"ai-commander-v0.1.0-preview.1-linux-x86_64-agent.tar.gz",6339714,"76538f53e72d2ae8605c1aaf14ff34b7e9daed02bca2e90c88e636479397adc9"],[949534863,"ai-commander-v0.1.0-preview.1-linux-x86_64-server.tar.gz",6625429,"6ae2a92b977a74100d2360b1ca0a64c02b49ae8e1d485f761f7c3fbf1bfde114"],[949534872,"ai-commander-v0.1.0-preview.1-windows-x64-agent.zip",4072685,"c3c5f0aa3d06437360092e0273970fe20fcd4e9b79d46a17c08562e1a781f9f8"],[949534874,"release-manifest.json",2529,"71eb161b3d642d7150fb96676cf276a318a3e152059c61f852380a202f3083f2"],[949534865,"SHA256SUMS",451,"e4a90ea257052271828f8e03d6f095a5f08e583f0eded190ce8c1a2e57e3ebc7"]]
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          expected={n:{"id":i,"name":n,"size":s,"digest":"sha256:"+h} for i,n,s,h in expected}
+          assert len(expected)==5
+          with zipfile.ZipFile(pathlib.Path(os.environ["RUNNER_TEMP"])/"evidence.zip") as z:
+              assert len(z.namelist())==3 and set(z.namelist())=={"draft-evidence.json","deliver/release-manifest.json","deliver/SHA256SUMS"}
+              e=json.loads(z.read("draft-evidence.json"))
+              manifest=z.read("deliver/release-manifest.json")
+              sums=z.read("deliver/SHA256SUMS")
+          assert e["release_id"]==release_id and e["tag"]==tag and e["source"]==source and e["draft"] is True and e["prerelease"] is True
+          assert len(e["assets"])==5 and {a["name"]:a for a in e["assets"]}==expected
+          m=json.loads(manifest)
+          assert m["version"]==tag and m["source_commit"]==source and m["validated_ci_run"]==52029701320 and m["windows_unattended_reboot_verified"] is False
+          assert len(m["packages"])==3 and {p["name"] for p in m["packages"]}==set(expected)-{"release-manifest.json","SHA256SUMS"}
+          for p in m["packages"]:
+              a=expected[p["name"]]
+              assert a["size"]==p["size"] and a["digest"]=="sha256:"+p["sha256"]
+              assert len(p["members"])==6 and all(re.fullmatch("[0-9a-f]{64}",v) for v in p["members"].values())
+          for n,b in (("release-manifest.json",manifest),("SHA256SUMS",sums)):
+              assert expected[n]["size"]==len(b) and expected[n]["digest"]=="sha256:"+sha(b)
+          actual_sums={}
+          for line in sums.decode().splitlines():
+              mat=re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)",line)
+              assert mat and mat[2] not in actual_sums
+              actual_sums[mat[2]]="sha256:"+mat[1]
+          assert actual_sums=={n:a["digest"] for n,a in expected.items() if n!="SHA256SUMS"}
+          print("PASS evidence manifest and all five asset identities")
+          def api(endpoint,*args):
+              return json.loads(subprocess.check_output(["gh","api",f"repos/{repo}/{endpoint}",*args],text=True))
+          def assets(r):
+              assert len(r["assets"])==5 and all(a["state"]=="uploaded" for a in r["assets"])
+              return {a["name"]:{k:a[k] for k in ("id","name","size","digest")} for a in r["assets"]}
+          def verify(r,draft):
+              assert r["id"]==release_id and r["tag_name"]==tag and r["target_commitish"]==source
+              assert r["draft"] is draft and r["prerelease"] is True
+              assert "Windows reboot unverified" in r["name"]
+              assert "unattended Windows reboot has NOT been verified" in r["body"]
+              assert "Windows 无人登录时真实重启尚未验证" in r["body"]
+              assert assets(r)==expected
+              for n,h in actual_sums.items():
+                  assert f"{h[7:]}  {n}" in r["body"]
+          def verify_tag(required):
+              refs=api(f"git/matching-refs/tags/{tag}")
+              exact=[r for r in refs if r["ref"]=="refs/tags/"+tag]
+              assert len(exact)<=1
+              if not exact:
+                  assert not required
+                  return
+              obj=exact[0]["object"]
+              for _ in range(4):
+                  if obj["type"]=="commit": break
+                  assert obj["type"]=="tag"
+                  obj=api("git/tags/"+obj["sha"])["object"]
+              assert obj["type"]=="commit" and obj["sha"]==source
+          r=api(f"releases/{release_id}")
+          verify(r,True); verify_tag(False)
+          print("PASS exact existing draft, warning and assets; publishing only this release")
+          result=api(f"releases/{release_id}","-X","PATCH","-F","draft=false")
+          verify(result,False)
+          published=api(f"releases/{release_id}")
+          verify(published,False); verify_tag(True)
+          public=api(f"releases/tags/{tag}")
+          verify(public,False)
+          print("PASS public prerelease verified",published["html_url"],published["id"],"tag source",source)
+          pathlib.Path("public-release-evidence.json").write_text(json.dumps({"id":release_id,"tag":tag,"source":source,"draft":False,"prerelease":True,"url":published["html_url"],"assets":list(expected.values()),"windows_unattended_reboot_verified":False},indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-public-preview-release
+          path: public-release-evidence.json
+          if-no-files-found: error
+          retention-days: 7
