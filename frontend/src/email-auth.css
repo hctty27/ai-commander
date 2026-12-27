@@ -1,0 +1,19 @@
+/* Uses the existing dashboard theme tokens; dormant until explicitly mounted. */
+.email-auth { min-width:0; }
+.email-auth h2 { font-size: clamp(19px,2.3vw,24px); margin: 0 0 18px; outline-offset: 4px; overflow-wrap:anywhere; }
+.email-auth h2:focus-visible { outline:2px solid var(--accent); border-radius:4px; }
+.email-auth-form { display:grid; gap:14px; }
+.email-auth-field { display:grid; gap:6px; min-width:0; }
+.email-auth-field label { font-weight:600; font-size:14px; color:var(--ink); }
+.email-auth-field input { min-width:0; }
+.email-auth .email-submit { width:100%; min-height:48px; margin-top:4px; gap:10px; }
+.email-auth .email-submit .loading-ring { width:15px; height:15px; border-color:currentColor; border-right-color:transparent; }
+.email-auth .email-reveal { flex:none; min-width:44px; min-height:44px; }
+.email-auth-nav { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px; margin-top:8px; }
+.email-auth-nav .quiet,.email-back { color:var(--accent); font-weight:600; min-height:44px; padding-inline:5px; background:transparent; }
+.email-auth-nav .quiet:hover,.email-back:hover { background:var(--soft); }
+.email-back { display:flex; margin:8px auto 0; }
+.email-auth-status { display:grid; gap:9px; text-align:center; padding:12px 0 18px; }
+.email-auth-status .icon { width:34px; height:34px; color:var(--accent); margin:0 auto 4px; }
+.email-auth-status p { margin:0; overflow-wrap:anywhere; }
+@media(max-width:380px){.email-auth-nav{justify-content:center}}
