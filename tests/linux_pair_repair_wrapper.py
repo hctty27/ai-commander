@@ -84,7 +84,10 @@ if [ "$1" = daemon-reload ]; then exit 0; fi
 current_pid() {
     [ -f "$d/pid" ] || return 1
     p=$(cat "$d/pid")
-    [ "$(readlink -f "/proc/$p/exe" 2>/dev/null)" = "$AIC_PREFIX/agent" ] || return 1
+    # Type=simple can report a transitioning but live process; the
+    # actual wrapper checks executable and UID after authenticated ready.
+    kill -0 "$p" 2>/dev/null || return 1
+    awk '{sub(/^.*\) /,""); if($1=="Z" || $1=="X") exit 1}' "/proc/$p/stat" 2>/dev/null || return 1
     printf '%s\n' "$p"
 }
 case "$1:$2" in
@@ -232,7 +235,12 @@ esac
             rc,out=invoke(fix,"cancel")
             check("upgrade cancellation retains exact old image/pair and running service",rc!=0 and "Cancelled" in out and before==snap(prefix) and verified_pid()==old_pid and online(device_id))
             rc,out=invoke(fix,"upgrade")
-            if rc!=0:print("UPGRADE WRAPPER FAILURE",rc,re.sub(r"[A-Za-z0-9_-]{12,}","[redacted]",out)[-2500:],flush=True)
+            if rc!=0:
+                print("UPGRADE WRAPPER FAILURE",rc,re.sub(r"[A-Za-z0-9_-]{12,}","[redacted]",out)[-2500:],flush=True)
+                print("ISOLATED MANAGER",{"pid":(manager/"pid").read_text() if (manager/"pid").exists() else None,
+                      "graceful_kills":(manager/"graceful-kill.log").read_text() if (manager/"graceful-kill.log").exists() else None,
+                      "admin_commands":(manager/"sudo.log").read_text() if (manager/"sudo.log").exists() else None,
+                      "service_ready": READY in (manager/"service.log").read_text() if (manager/"service.log").exists() else False},flush=True)
             check("actual user upgrade command gracefully stops and verifies same device",rc==0 and "upgraded and verified online" in out and len(codes)==1 and sha(installed)==inner and pair.read_bytes()==old_pair and pair.stat().st_ino==old_inode and online(device_id))
             expected={**local,"sha256":inner}
             assert json.loads(launch.read_bytes())==expected and not (prefix/".upgrade.json").exists()

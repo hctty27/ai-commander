@@ -5,7 +5,16 @@ mod agent_state;
 mod device_config;
 
 use agent_state::{Credential, Store};
-use ai_commander::{local_policy, process, wire};
+// The direct state source must use the library's canonical wire types,
+// while its crate-private validation helper remains private in production.
+#[path = "../src/wire.rs"]
+mod wire_source;
+mod wire {
+    pub use ai_commander::wire::{AccessGrant, FullPairPollResponse};
+    pub(crate) use super::wire_source::canonical_device_secret;
+}
+
+use ai_commander::{local_policy, process};
 use device_config::Preferences;
 use std::{
     fs,

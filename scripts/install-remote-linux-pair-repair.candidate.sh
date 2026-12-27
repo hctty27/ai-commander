@@ -306,12 +306,25 @@ stop_existing_gracefully() {
     [ "$(proc_stamp "$pid")" = "$stamp" ] || return 1
     # Release the native runtime lock through its own TERM handler. Do not
     # use systemctl stop (which can force-kill on timeout) or any SIGKILL.
-    admin systemctl kill --signal=SIGTERM --kill-who=main ai-commander.service || return 1
+    if ! admin systemctl kill --signal=SIGTERM --kill-who=main ai-commander.service; then
+        existing_stopped && return 0
+        return 1
+    fi
     n=0
     while [ "$n" -lt 45 ]; do
-        if existing_stopped; then return 0; fi
-        [ "$(systemctl show -p MainPID ai-commander.service)" = "MainPID=$pid" ] || return 1
-        [ "$(proc_stamp "$pid")" = "$stamp" ] || return 1
+        verify_existing_unit || return 1
+        # PID can disappear between consecutive manager/proc observations
+        # as the native runtime exits. Zero or a vanished proc is not a
+        # different process; wait for the exact unit to become inactive.
+        observed=$(systemctl show -p MainPID ai-commander.service) || return 1
+        case "$observed" in
+            MainPID=0)
+                if existing_stopped; then return 0; fi;;
+            "MainPID=$pid")
+                observed_stamp=$(proc_stamp "$pid" || :)
+                [ -z "$observed_stamp" ] || [ "$observed_stamp" = "$stamp" ] || return 1;;
+            *) return 1;;
+        esac
         sleep 1
         n=$((n+1))
     done
