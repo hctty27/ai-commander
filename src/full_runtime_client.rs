@@ -264,6 +264,8 @@ impl VerifiedFullJob {
 pub enum RuntimeMode {
     Once,
     Resume,
+    #[cfg(windows)]
+    ResumeStdin,
     Probe,
 }
 
@@ -725,6 +727,13 @@ pub async fn run(
     mut local_recheck: impl FnMut() -> Result<()>,
     mode: RuntimeMode,
 ) -> Result<()> {
+    #[cfg(windows)]
+    let (mut signals, mode) = if mode == RuntimeMode::ResumeStdin {
+        (LocalStop::stdin_pipe()?, RuntimeMode::Resume)
+    } else {
+        (LocalStop::new()?, mode)
+    };
+    #[cfg(not(windows))]
     let mut signals = LocalStop::new()?;
     let mut delay = Duration::from_secs(1);
     let mut conflicts_since: Option<Instant> = None;

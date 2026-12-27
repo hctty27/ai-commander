@@ -386,6 +386,8 @@ enum OsUserOperation {
     Verify,
     Runtime,
     Resume,
+    #[cfg(windows)]
+    ResumeStdin,
     Probe,
 }
 #[cfg(any(target_os = "linux", windows))]
@@ -395,6 +397,8 @@ impl OsUserOperation {
         match self {
             Self::Runtime => Some(RuntimeMode::Once),
             Self::Resume => Some(RuntimeMode::Resume),
+            #[cfg(windows)]
+            Self::ResumeStdin => Some(RuntimeMode::ResumeStdin),
             Self::Probe => Some(RuntimeMode::Probe),
             _ => None,
         }
@@ -468,9 +472,22 @@ fn main() -> Result<()> {
                     OsUserOperation::Verify => "expected remote --verify-os-user --prefix ABS",
                     OsUserOperation::Runtime => "expected remote --run-os-user --prefix ABS",
                     OsUserOperation::Resume => "expected remote --resume-os-user --prefix ABS",
+                    #[cfg(windows)]
+                    OsUserOperation::ResumeStdin => unreachable!(),
                     OsUserOperation::Probe => "expected remote --probe-os-user-ready --prefix ABS",
                 };
-                let [flag, prefix] = &args[3..] else {
+                #[cfg(windows)]
+                let (operation, tail) = if operation == OsUserOperation::Resume
+                    && args.len() == 6
+                    && args[5] == "--stop-on-stdin"
+                {
+                    (OsUserOperation::ResumeStdin, &args[3..5])
+                } else {
+                    (operation, &args[3..])
+                };
+                #[cfg(not(windows))]
+                let tail = &args[3..];
+                let [flag, prefix] = tail else {
                     anyhow::bail!("{message}");
                 };
                 ensure!(
