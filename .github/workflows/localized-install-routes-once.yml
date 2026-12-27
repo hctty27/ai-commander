@@ -1,0 +1,41 @@
+name: Exact localized installer route proof
+on:
+  push:
+    branches: ['test/localized-install-routes-once']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Exact route-only candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '3e174dd2ebb83836344c5780ec1e8ac8c4b45353'
+          test "$(git rev-parse HEAD^^{tree})" = 'e4dedb5b852ff8f5e4123123614d890fa4935019'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/localized-install-routes-once.yml'
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Actual four static localized routes active/dormant policy
+        run: cargo +1.91.1 test --locked --lib localized_install_tests:: -- --nocapture
+      - name: Old immutable and neutral public bootstrap bytes and owner isolation
+        run: cargo +1.91.1 test --locked --lib versioned_bootstraps_are_exact_public_bytes_without_opening_owner_routes -- --nocapture
+      - name: Canonical Rust formatting
+        if: always()
+        run: cargo +1.91.1 fmt --check
