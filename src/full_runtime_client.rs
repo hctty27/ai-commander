@@ -318,6 +318,11 @@ fn transport_error(error: tokio_tungstenite::tungstenite::Error) -> anyhow::Erro
             401 | 403 => anyhow::anyhow!("full runtime authorization refused"),
             _ => anyhow::anyhow!("full runtime connection refused"),
         },
+        // WinSock getaddrinfo can report WSATRY_AGAIN (11002) before
+        // login networking is ready. Rust preserves that native code;
+        // permanent name failures and all other unclassified I/O stay fatal.
+        #[cfg(windows)]
+        Error::Io(e) if e.raw_os_error() == Some(11002) => interrupted(RuntimeExit::Retry),
         Error::Io(e)
             if matches!(
                 e.kind(),
@@ -878,6 +883,21 @@ mod lifecycle_tests {
             interruption(close_error(Some(1013))),
             Some(RuntimeExit::Retry)
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_dns_retry_is_only_wsa_try_again() {
+        assert_eq!(
+            interruption(transport_error(Error::Io(IoError::from_raw_os_error(11002)))),
+            Some(RuntimeExit::Retry)
+        );
+        for code in [11001, 11003, 11004] {
+            assert_eq!(
+                interruption(transport_error(Error::Io(IoError::from_raw_os_error(code)))),
+                None
+            );
+        }
     }
 
     #[test]
