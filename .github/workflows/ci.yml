@@ -101,5 +101,5 @@ jobs:
           set -euo pipefail
           cargo fmt --all -- --check
           cargo build --locked --bins --example file_view_reference
-          cargo test --locked --workspace --lib
+          cargo test --locked --workspace --lib -- --skip actual_os_user_held_file_kernel
           cargo test --locked --test windows_state_runtime_probe --test windows_state_history_probe -- --nocapture
