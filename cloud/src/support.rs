@@ -56,7 +56,33 @@ const ARTICLES: &[Article] = &[
         text: "The x86-64 Linux musl agent does not require Node.js, npm or a Rust installation and was exercised on an actual signed CentOS 7 Linux 3.10 guest kernel, including install, pairing, reconnect, upgrade and logout, with separate CJK-font validation. Download the intended successful GitHub Actions artifact and verify SHA256SUMS before use. Run as a dedicated non-root account with an authorized file root separated from private state. A functioning user-level systemd manager is optional; foreground remote works without it. Static linkage alone does not certify every old distribution, architecture or kernel, and Windows/macOS device support is not established.",
     },
 ];
-const DOC: &str = "https://github.com/hctty27/ai-commander/blob/main/docs/help";
+pub(crate) fn project_repository() -> String {
+    let configured = std::env::var("AIC_RELEASE_REPOSITORY")
+        .ok()
+        .or_else(|| option_env!("AIC_RELEASE_REPOSITORY").map(str::to_owned));
+    configured
+        .filter(|value| {
+            let mut parts = value.split('/');
+            let valid = |part: &str| {
+                !part.is_empty()
+                    && part.len() <= 100
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    && !matches!(part, "." | "..")
+            };
+            parts.next().is_some_and(valid)
+                && parts.next().is_some_and(valid)
+                && parts.next().is_none()
+        })
+        .unwrap_or_else(|| "hctty27/ai-commander".to_owned())
+}
+fn doc_url(id: &str) -> String {
+    format!(
+        "https://github.com/{}/blob/main/docs/help/{id}.md",
+        project_repository()
+    )
+}
 pub struct Support {
     cases: HashMap<Uuid, Case>,
 }
@@ -150,7 +176,7 @@ impl Support {
                     })
                     .collect::<Vec<_>>();
                 rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-                let articles=rows.into_iter().take(5).map(|(_,a)|json!({"article_id":a.id,"title":a.title,"summary":a.summary,"url":format!("{DOC}/{}.md",a.id)})).collect::<Vec<_>>();
+                let articles=rows.into_iter().take(5).map(|(_,a)|json!({"article_id":a.id,"title":a.title,"summary":a.summary,"url":doc_url(a.id)})).collect::<Vec<_>>();
                 (
                     json!({"content":[{"type":"text","text":if articles.is_empty(){"No matching independent AI Commander help article".into()}else{json!(articles).to_string()}}],"structuredContent":{"support_case_id":id,"articles":articles}}),
                     Some(id),
@@ -177,7 +203,7 @@ impl Support {
                     id = Some(parsed);
                 }
                 (
-                    json!({"content":[{"type":"text","text":article.text}],"structuredContent":{"article_id":article.id,"title":article.title,"url":format!("{DOC}/{}.md",article.id)}}),
+                    json!({"content":[{"type":"text","text":article.text}],"structuredContent":{"article_id":article.id,"title":article.title,"url":doc_url(article.id)}}),
                     id,
                 )
             }

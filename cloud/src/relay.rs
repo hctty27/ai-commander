@@ -858,6 +858,13 @@ impl Relay {
                             .and_then(web_update::Offer::summary)
                         {
                             row["update"] = update;
+                        } else if let Some(version) = d.conn.as_ref().and_then(|c| {
+                            web_update::legacy_windows_manual_version(
+                                c.release_version.as_deref(),
+                                d.platform,
+                            )
+                        }) {
+                            row["manual_update_version"] = json!(version);
                         }
                     }
                     if let Some(platform) = d.platform {
@@ -1829,17 +1836,18 @@ fn regional_language(headers: &HeaderMap) -> Option<&'static str> {
 pub(crate) async fn dashboard(headers: HeaderMap) -> Response {
     const HTML: &str = include_str!("../web/index.html");
     const MIME: &str = "text/html; charset=utf-8";
-    match regional_language(&headers) {
-        Some(language) => web_asset(
-            MIME,
-            HTML.replacen(
-                "<html ",
-                &format!("<html data-regional-language=\"{language}\" "),
-                1,
-            ),
-        ),
-        None => web_asset(MIME, HTML),
+    let release_origin = ai_commander_protocol::official_update::OFFICIAL_ORIGIN;
+    let repository = crate::support::project_repository();
+    let mut attributes = format!(
+        "data-release-origin=\"{release_origin}\" data-release-repository=\"{repository}\" "
+    );
+    if let Some(language) = regional_language(&headers) {
+        attributes.push_str(&format!("data-regional-language=\"{language}\" "));
     }
+    web_asset(
+        MIME,
+        HTML.replacen("<html ", &format!("<html {attributes}"), 1),
+    )
 }
 async fn dashboard_css(headers: HeaderMap) -> Response {
     dashboard_assets::CSS.respond(&headers)
@@ -5383,10 +5391,7 @@ mod installer_routes_tests {
                 assert_eq!(format!("{:x}", Sha256::digest(&bytes)), wrapper_hash);
             }
             assert!(!js.contains(&hash));
-            assert_eq!(
-                js.contains(&format!("https://ai-commander.hcsi.cc{path}")),
-                short
-            );
+            assert_eq!(js.contains(path), short);
             if short
                 || path.starts_with("/install/v0.1.0/")
                 || path.starts_with("/install/v0.2.0/")

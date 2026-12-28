@@ -11,12 +11,18 @@ on:
       - '.github/scripts/test_release.py'
       - '.github/scripts/build_release_channel.py'
       - '.github/scripts/verify_channel_http.py'
+      - '.github/scripts/mirror_release_r2.py'
+      - 'cloud/download-edge/**'
       - 'agent/scripts/package_agent.py'
       - 'agent/scripts/sign_release.py'
       - 'cloud/scripts/package_cloud.py'
       - 'cloud/Dockerfile.release'
 permissions:
   contents: read
+env:
+  AIC_RELEASE_ORIGIN: ${{ vars.AIC_RELEASE_ORIGIN || 'https://ai-commander.hcsi.cc' }}
+  AIC_RELEASE_PUBLIC_KEY_HEX: ${{ vars.AIC_RELEASE_PUBLIC_KEY_HEX || '0a1c5a79a734eb7561e4a7a33bea45919e2aa92dcd82f1eb2d381712f3dc3ea1' }}
+  AIC_RELEASE_REPOSITORY: ${{ github.repository }}
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -47,7 +53,9 @@ jobs:
             python3 .github/scripts/release.py validate --github-output "$GITHUB_OUTPUT"
           fi
       - name: Package and signature regression fixtures
-        run: python3 .github/scripts/test_release.py
+        run: |
+          python3 .github/scripts/test_release.py
+          node --test cloud/download-edge/worker.test.mjs
 
   integration:
     needs: prepare
@@ -298,7 +306,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             test -n "$RELEASE_SIGNING_KEY_PEM" || { echo "::error::Missing RELEASE_SIGNING_KEY_PEM"; exit 1; }
             printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$key"
-            key_id="4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef"
+            key_id="$(PYTHONPATH=.github/scripts python3 -c 'from release import PINNED_KEY; print(PINNED_KEY)')"
           else
             openssl genpkey -algorithm ED25519 -out "$key"
             key_id="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | sha256sum | cut -d ' ' -f1)"
@@ -465,3 +473,34 @@ jobs:
           printf '%s\n' "Cloud image: ghcr.io/$GITHUB_REPOSITORY@$CLOUD_IMAGE_DIGEST" "Verified build and integration run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "Published packages are immutable. The signed update manifest and package hashes are included. Deploy the Cloud image to activate its matching signed installation and update channel." > notes.md
           gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander $VERSION" --generate-notes --notes-file notes.md "ai-commander-$VERSION-linux-x86_64-agent.tar.gz" "ai-commander-$VERSION-windows-x64-agent.zip" "ai-commander-$VERSION-linux-x86_64-server.tar.gz" release-manifest.json official-release.json release-channel.tar.gz SHA256SUMS
           gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" --draft=false --latest
+
+
+  mirror-r2:
+    needs: [prepare, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.AIC_R2_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      AIC_R2_ENDPOINT: ${{ vars.AIC_R2_ENDPOINT }}
+      AIC_R2_BUCKET: ${{ vars.AIC_R2_BUCKET || 'ai-commander' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AIC_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AIC_R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and mirror the public canonical release
+        run: |
+          set -euo pipefail
+          test -n "$AIC_R2_ENDPOINT" && test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY"
+          mkdir "$RUNNER_TEMP/mirror-dist"
+          test "$(gh release view "$VERSION" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
+          gh release download "$VERSION" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/mirror-dist"
+          python3 .github/scripts/mirror_release_r2.py --dist "$RUNNER_TEMP/mirror-dist" --version "$VERSION"

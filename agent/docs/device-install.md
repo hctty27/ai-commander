@@ -87,8 +87,12 @@ The new one-click installer creates a verified same-account command under
 `~/.local/bin/ai-commander` when setup or an explicit supported upgrade succeeds.
 
 ```sh
+ai-commander version
 ai-commander update
 ```
+
+The version command prints the exact installed release stamp without contacting
+the Cloud or changing any local state.
 
 If your PATH does not include that directory, use the full current-account
 launcher path:

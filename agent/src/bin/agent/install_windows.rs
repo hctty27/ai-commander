@@ -455,8 +455,24 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             Ok(())
         };
         if let Some(mode) = operation.runtime_mode() {
-            if mode != ai_commander::full_runtime_client::RuntimeMode::Probe {
-                let _ = ai_commander::auto_update::recover_incomplete(prefix.path());
+            use ai_commander::auto_update::{self, WindowsRestart};
+            use ai_commander::full_runtime_client::RuntimeMode;
+            let restart = match mode {
+                RuntimeMode::ResumeStdin => WindowsRestart::Tray,
+                RuntimeMode::Once => WindowsRestart::Once,
+                _ => WindowsRestart::Resume,
+            };
+            if mode != RuntimeMode::Probe && auto_update::has_pending_update(prefix.path()) {
+                let path = prefix.path().to_path_buf();
+                drop(held);
+                drop(_binary);
+                drop(lock);
+                drop(launch);
+                drop(prefix);
+                if restart == WindowsRestart::Tray {
+                    std::process::exit(auto_update::TRAY_RECOVER_EXIT_CODE);
+                }
+                return auto_update::spawn_apply_helper(&path, restart, true);
             }
             let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
                 config.version,
@@ -472,13 +488,17 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
                 prefix.path(),
             )?;
             run_os_user_runtime(base, local, &paired, recheck, mode)?;
-            if ai_commander::auto_update::has_pending_update(prefix.path()) {
+            if mode != RuntimeMode::Probe && auto_update::has_pending_update(prefix.path()) {
                 let prefix_path = prefix.path().to_path_buf();
                 drop(held);
                 drop(_binary);
                 drop(lock);
+                drop(launch);
                 drop(prefix);
-                ai_commander::auto_update::spawn_apply_helper(&prefix_path)?;
+                if restart == WindowsRestart::Tray {
+                    std::process::exit(auto_update::TRAY_UPDATE_EXIT_CODE);
+                }
+                auto_update::spawn_apply_helper(&prefix_path, restart, false)?;
                 return Ok(());
             }
             let _recheck = prefix.bind_running_executable(&config.sha256)?;

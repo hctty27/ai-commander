@@ -2,7 +2,7 @@
 import { nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
-type Device = { update?: { id: string; version: string }; id: string; device_name: string; status: string; release_version?: string; platform?: string }
+type Device = { update?: { id: string; version: string }; id: string; device_name: string; status: string; release_version?: string; manual_update_version?: string; platform?: string }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 type Translate = (key: string, values?: Record<string, unknown>) => string
 const props = defineProps<{

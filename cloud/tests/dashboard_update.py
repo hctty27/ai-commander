@@ -13,7 +13,7 @@ def scenario(browser, language, width):
     device = {'device_name': 'Demo', 'id': 'abcdef01-2345-4678-9012-345678901234',
               'platform': 'linux', 'status': 'online', 'release_version': 'v0.3.0', 'update': offer}
     other = {**device, 'device_name': 'Other', 'id': 'other', 'status': 'offline'}
-    legacy = {**device, 'device_name': 'Legacy', 'id': 'legacy'}
+    legacy = {**device, 'device_name': 'Legacy', 'id': 'legacy', 'platform': 'windows', 'manual_update_version': 'v0.3.3'}
     del legacy['update']
 
     def route(handler):
@@ -42,6 +42,7 @@ def scenario(browser, language, width):
     button = page.locator('.device-update')
     confirm = page.locator('#device-action-confirm')
     expect(button).to_have_count(1)
+    expect(page.locator('.row').filter(has_text='Legacy').locator('.version-status')).to_have_text('请先从托盘更新至 v0.3.3' if language=='zh-CN' else 'Use the tray to update once to v0.3.3')
     expect(button).to_have_text('更新至 v0.3.1' if language == 'zh-CN' else 'Update to v0.3.1')
     assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
     button.click()

@@ -26,12 +26,8 @@ pub(super) struct Policy {
     ) -> Result<()>,
 }
 
-// Production Ed25519 publisher public key (SHA-256 key ID:
-// 4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef).
-const PUBLISHER_PUBLIC_KEY: [u8; 32] = [
-    10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45, 205,
-    130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161,
-];
+// The public key is pinned at build time in the shared protocol crate.
+const PUBLISHER_PUBLIC_KEY: [u8; 32] = ai_commander_protocol::official_update::PUBLISHER_PUBLIC_KEY;
 
 const POLICY: Option<Policy> = Some(Policy {
     key: PUBLISHER_PUBLIC_KEY,

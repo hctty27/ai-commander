@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const ORIGIN: &str = "https://ai-commander.hcsi.cc";
+const ORIGIN: &str = ai_commander_protocol::official_update::OFFICIAL_ORIGIN;
 const MAX_METADATA: usize = 512;
 const MAX_INSTALLER: usize = 256 * 1024;
 const CREATE_NEW_CONSOLE: u32 = 0x10;
@@ -485,7 +485,7 @@ mod tests {
             .map(|x| u16::from_le_bytes([x[0], x[1]]))
             .collect::<Vec<_>>();
         let script = String::from_utf16(&units).unwrap();
-        assert!(script.contains("https://ai-commander.hcsi.cc/install/v0.3.1/windows.ps1"));
+        assert!(script.contains(&format!("{ORIGIN}/install/v0.3.1/windows.ps1")));
         assert!(
             script.contains("AllowAutoRedirect=$false")
                 && script.contains("UseDefaultCredentials=$false")

@@ -6,13 +6,9 @@ use ai_commander_protocol::official_update::{
     VerifiedRelease, parse_update_frame, verify_release,
 };
 
-// Production Ed25519 publisher public key (SHA-256 key ID:
-// 4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef).
-#[allow(dead_code)]
-pub(super) const PUBLISHER_PUBLIC_KEY: [u8; 32] = [
-    10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45, 205,
-    130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161,
-];
+// The public key is pinned at build time in the shared protocol crate.
+pub(super) const PUBLISHER_PUBLIC_KEY: [u8; 32] =
+    ai_commander_protocol::official_update::PUBLISHER_PUBLIC_KEY;
 
 // A release build pins the independently reviewed public key and exact
 // signed envelope together. Enable once official-release.json is signed via
@@ -45,15 +41,7 @@ pub(super) struct RequestUpdate {
     done: oneshot::Sender<bool>,
 }
 
-pub(super) fn offer(
-    enabled: bool,
-    current: Option<&str>,
-    platform: Option<DevicePlatform>,
-    tx: mpsc::Sender<RequestUpdate>,
-) -> Option<Offer> {
-    if !enabled {
-        return None;
-    }
+fn release_envelope() -> Option<(&'static [u8; 32], &'static [u8])> {
     // RELEASE is retained only for the isolated integration fixture's source
     // substitution. Production uses the same signed image channel as install.
     let (key, envelope) = match RELEASE {
@@ -63,11 +51,47 @@ pub(super) fn offer(
             release_channel::active().ok()??.envelope(),
         ),
     };
+    Some((key, envelope))
+}
+
+pub(super) fn legacy_windows_manual_version(
+    current: Option<&str>,
+    platform: Option<DevicePlatform>,
+) -> Option<String> {
+    if !matches!(platform?, DevicePlatform::Windows) {
+        return None;
+    }
+    let version = StableVersion::parse(current?).ok()?;
+    if version >= StableVersion::parse("v0.3.3").ok()? {
+        return None;
+    }
+    let (key, envelope) = release_envelope()?;
+    let release = verify_release(envelope, key, now(), version, 0).ok()?;
+    release.artifact(ReleasePlatform::Windows)?;
+    Some(release.version().canonical())
+}
+
+pub(super) fn offer(
+    enabled: bool,
+    current: Option<&str>,
+    platform: Option<DevicePlatform>,
+    tx: mpsc::Sender<RequestUpdate>,
+) -> Option<Offer> {
+    if !enabled {
+        return None;
+    }
+    let (key, envelope) = release_envelope()?;
     let platform = match platform? {
         DevicePlatform::Linux => ReleasePlatform::Linux,
         DevicePlatform::Windows => ReleasePlatform::Windows,
     };
     let version = StableVersion::parse(current?).ok()?;
+    // Older Windows helpers did not coordinate tray shutdown and could leave
+    // the existing tray mapped while replacing it. Require the fixed local
+    // installer once before offering future web-triggered upgrades.
+    if platform == ReleasePlatform::Windows && version < StableVersion::parse("v0.3.3").ok()? {
+        return None;
+    }
     let release = verify_release(envelope, key, now(), version, 0).ok()?;
     release.artifact(platform)?;
     Some(Offer {

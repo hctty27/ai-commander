@@ -102,6 +102,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert device is not None and not device["revoked"]
             DEVICE=device["device_id"];GRANT=device["access_grant"]
             assert self.headers.get_all("x-aic-handshake")==["full_grant_runtime_v1"]
+            if GRACEFUL_STOP and (LAB/"native-update-refuse").is_file():
+                stats["native_update_refused"]=stats.get("native_update_refused",0)+1;save()
+                return self.reply(403,{"error":"synthetic readiness refusal"})
             assert self.headers["Upgrade"].lower()=="websocket" and self.headers["Sec-WebSocket-Version"]=="13"
             name=SCENARIOS[len(stats["scenarios"])]
             phase={"name":name,"frames":[],"jobs":0}
@@ -115,7 +118,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 data=self.rfile.read(n)
                 if len(data)!=n: raise EOFError("native closed")
                 return data
-            def recv():
+            def recv(return_control=False):
                 h=self.rfile.read(2)
                 if not h: return None
                 assert len(h)==2 and h[0]&128 and h[1]&128
@@ -125,6 +128,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert n<=2*1024*1024
                 mask=read_exact(4);raw=read_exact(n)
                 payload=bytes(b^mask[i%4] for i,b in enumerate(raw))
+                if return_control:return opcode,payload
                 if opcode==8:return None
                 assert opcode==1
                 return json.loads(payload)
@@ -147,6 +151,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             confirm=recv();check(confirm==dict(ch,type="full_runtime_confirm_active_v1"),"exact native ConfirmActive")
             phase["frames"].append("confirm_active");save()
             send(dict(ch,type="full_runtime_ready_ack_v1"));phase["frames"].append("ready_ack");save()
+            if GRACEFUL_STOP and (LAB/"native-update-probe").is_file():
+                assert name=="new"
+                opcode,payload=recv(True)
+                assert opcode==9 and len(payload)==43
+                send(payload,10)
+                opcode,payload=recv(True)
+                assert opcode==8
+                send(payload,8)
+                phase["native_update_probe"]=True;save()
+                check(True,"actual swapped executable authenticated native probe and closed")
+                return
             stamp={"device_id":DEVICE,"access_grant":GRANT,"session_generation":generation}
             sequence=0
             def job(tool,args,success=True,job_id=None):

@@ -93,6 +93,7 @@ const zh={
   "Newer than the published stable version": "高于当前已发布稳定版",
   "No stable release listed": "暂无已列出的稳定版",
   "Manual upgrade only": "仅支持手动升级",
+  "Use the tray to update once to {version}": "请先从托盘更新至 {version}",
   "Update to {version}": "更新至 {version}",
   "Update device": "更新设备",
   "Update": "更新",
@@ -123,7 +124,15 @@ const zh={
   "Request failed. Please try again.": "操作失败，请重试。",
   "Sign in with the verified owner account.": "请使用已验证的所有者账号登录。",
 };
+const configuredOrigin=document.documentElement.dataset.releaseOrigin;
+const releaseOrigin=typeof configuredOrigin==='string' && /^https:\/\/[a-z0-9.-]+(?::[1-9][0-9]{0,4})?$/.test(configuredOrigin)?configuredOrigin:'https://ai-commander.hcsi.cc';
+const configuredRepository=document.documentElement.dataset.releaseRepository;
+const releaseRepository=typeof configuredRepository==='string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(configuredRepository)?configuredRepository:'hctty27/ai-commander';
+const helpLink=document.getElementById('project-help');
+if(helpLink)helpLink.href='https://github.com/'+releaseRepository+'/blob/main/docs/help/pair-device.md';
+// Official defaults remain exact for existing installers and local previews.
 const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
+const configuredInstallCommands=releaseOrigin==='https://ai-commander.hcsi.cc'?installCommands:Object.freeze({linux:"curl -fsSL "+releaseOrigin+"/install/linux.sh | sh",windows:"irm "+releaseOrigin+"/install/windows.ps1 | iex"});
 const LOCALE_KEY='ai-commander.dashboard.locale';
 function initialLocale(){
  try{const saved=localStorage.getItem(LOCALE_KEY);if(saved==='zh-CN'||saved==='en')return saved}catch{}
@@ -222,7 +231,12 @@ function deviceRelease(d){
  // Stable releases differ by platform; the device wire reports only a version.
  // Never infer OS from a name, a version, or a browser/device request.
  if(tag.channel==='Stable'){
-  return {label:t('{version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
+  const stable={label:t('{version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
+  const manual=parseReleaseTag(d.manual_update_version);
+  if(d.platform==='windows'&&!d.update&&manual?.channel==='Stable'&&compareReleaseTags(tag,manual)<0){
+   stable.status=t('Use the tray to update once to {version}',{version:d.manual_update_version});
+  }
+  return stable;
  }
  // Preview notices remain advisory and compare only that same channel.
  const publishedRelease=publishedReleases[tag.channel];
@@ -231,7 +245,7 @@ function deviceRelease(d){
   const order=compareReleaseTags(tag,published),preview=tag.channel==='Preview';
   if(order<0){
    info.link=t(preview?'Preview update available: {version}':'Stable update available: {version}',{version:publishedRelease});
-   info.href='https://github.com/hctty27/ai-commander/releases/tag/'+publishedRelease;
+   info.href='https://github.com/'+releaseRepository+'/releases/tag/'+publishedRelease;
    info.status=t('Manual upgrade only');
   }else{
    info.status=t(preview?(order===0?'Matches published preview':'Newer than the published preview'):(order===0?'Matches published stable version':'Newer than the published stable version'));
@@ -467,7 +481,7 @@ function emailViewChanged(view){
  }
 }
 $('retry').onclick=initAuth;
-const pairView=mountPairPanel(locale,t,installCommands,
+const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  code=>request('/device/verify','POST',{user_code:code}),
  async (code,access)=>{const epoch=sessionEpoch;const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(!full&&access!==undefined)throw new UiError('Unexpected response');const body={user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body,undefined,epoch);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh(undefined,epoch)},
  async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},

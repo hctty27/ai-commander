@@ -1045,8 +1045,17 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         }
         #[cfg(target_os = "linux")]
         if let Some(mode) = operation.runtime_mode() {
-            if mode != ai_commander::full_runtime_client::RuntimeMode::Probe {
-                let _ = ai_commander::auto_update::recover_incomplete(&prefix);
+            if mode != ai_commander::full_runtime_client::RuntimeMode::Probe
+                && ai_commander::auto_update::recover_incomplete(&prefix)?
+            {
+                // Recovery replaced the mapped executable and launch receipt.
+                // Re-enter the verified original runtime from disk rather than
+                // continuing with stale hashes/handles from the failed image.
+                let resume = mode == ai_commander::full_runtime_client::RuntimeMode::Resume;
+                drop(held_pair);
+                drop(binary);
+                drop(prefix_dir);
+                return ai_commander::auto_update::exec_resume(&prefix, resume);
             }
             let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
                 config.version,
@@ -1062,7 +1071,13 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
                 &prefix,
             )?;
             run_os_user_runtime(base, local, &paired, recheck, mode)?;
-            if ai_commander::auto_update::has_pending_update(&prefix) {
+            // The updater owns the pending journal during its bounded probe.
+            // A probe must exit once after the real readiness handshake; applying
+            // the same journal here recursively spawns more probes and prevents
+            // the parent from committing or rolling back its own transaction.
+            if mode != ai_commander::full_runtime_client::RuntimeMode::Probe
+                && ai_commander::auto_update::has_pending_update(&prefix)
+            {
                 let resume = mode == ai_commander::full_runtime_client::RuntimeMode::Resume;
                 drop(held_pair);
                 drop(binary);

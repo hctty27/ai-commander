@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const ORIGIN: &str = "https://ai-commander.hcsi.cc";
+const ORIGIN: &str = ai_commander_protocol::official_update::OFFICIAL_ORIGIN;
 const MAX_METADATA: usize = 2048;
 const MAX_INSTALLER: usize = 256 * 1024;
 

@@ -19,7 +19,54 @@ use uuid::Uuid;
 
 pub const UPDATE_HEADER: &str = "x-aic-update-protocol";
 pub const UPDATE_VERSION: &str = "signed_update_v1";
-pub const OFFICIAL_ORIGIN: &str = "https://ai-commander.hcsi.cc";
+// Trusted release identity is selected at build time, never by a remote peer.
+pub const OFFICIAL_ORIGIN: &str = match option_env!("AIC_RELEASE_ORIGIN") {
+    Some(value) => checked_origin(value),
+    None => "https://ai-commander.hcsi.cc",
+};
+const fn checked_origin(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    assert!(bytes.len() > 8 && bytes.len() <= 261);
+    let scheme = b"https://";
+    let mut i = 0;
+    while i < scheme.len() {
+        assert!(bytes[i] == scheme[i], "release origin must be HTTPS");
+        i += 1;
+    }
+    while i < bytes.len() {
+        assert!(
+            matches!(bytes[i], b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b':'),
+            "invalid release origin"
+        );
+        i += 1;
+    }
+    value
+}
+pub const PUBLISHER_PUBLIC_KEY: [u8; 32] = match option_env!("AIC_RELEASE_PUBLIC_KEY_HEX") {
+    Some(value) => decode_key(value),
+    None => [
+        10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45,
+        205, 130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161,
+    ],
+};
+const fn decode_key(value: &str) -> [u8; 32] {
+    const fn nibble(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => panic!("release public key must be lowercase hex"),
+        }
+    }
+    let bytes = value.as_bytes();
+    assert!(bytes.len() == 64, "release public key must be 32 bytes");
+    let mut result = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        result[i] = (nibble(bytes[i * 2]) << 4) | nibble(bytes[i * 2 + 1]);
+        i += 1;
+    }
+    result
+}
 pub const MAX_SIGNED_MANIFEST: usize = 32 * 1024;
 pub const MAX_MANIFEST_PAYLOAD: usize = 16 * 1024;
 pub const MAX_UPDATE_FRAME: usize = 8192;

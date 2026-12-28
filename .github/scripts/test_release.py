@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from release import ROOT, PINNED_KEY, numbers, sequence, validate
+from release import ROOT, PINNED_KEY, RELEASE_ORIGIN, numbers, sequence, validate
 
 
 def cmd(*args, env=None, cwd=None, fail=False):
@@ -139,9 +139,35 @@ def fixture(tag):
                 windows_script=tf.extractfile(f"versions/{tag}/windows.ps1").read()
                 assert b"Version='v0.3.0'" in windows_script
                 assert f"Version='{tag}'".encode() in windows_script
+                if numbers(tag) >= numbers("v0.3.3"):
+                    assert f"{RELEASE_ORIGIN}/install/$version/packages/".encode() in installer
+                    assert f"{RELEASE_ORIGIN}/install/{tag}/packages/".encode() in windows_script
+                    assert f"{RELEASE_ORIGIN}/install/'+$approved.Version+'/packages/".encode() in windows_script
+                    assert f"$plan.Url -cne '{RELEASE_ORIGIN}/install/{tag}/packages/ai-commander-{tag}-windows-x64-agent.zip'".encode() in windows_script
+                    assert b"github.com/hctty27/ai-commander/releases/download" not in windows_script
+                    assert f"relay={RELEASE_ORIGIN}".encode() in installer
+                    assert f"Relay='{RELEASE_ORIGIN}'".encode() in windows_script
+                else:
+                    assert b"https://github.com/hctty27/ai-commander/releases/download/$version/" in installer
+                    assert f"https://github.com/hctty27/ai-commander/releases/download/{tag}/".encode() in windows_script
             py(".github/scripts/release.py",*args)
             assert json.loads((dist/"release-manifest.json").read_text())["installer_channel_bundled"]
             cmd("sha256sum","-c","SHA256SUMS",cwd=dist)
+            from mirror_release_r2 import verified_files
+            mirrored = verified_files(dist, tag, public=record[-32:], published=False)
+            assert len(mirrored) == 9 and mirrored["linux.sh"] == installer
+            # A release dry-run with an ephemeral key can never be mirrored.
+            py(".github/scripts/mirror_release_r2.py","--dist",dist,"--version",tag,"--verify-only",fail=True)
+            manifest_path = dist/"release-manifest.json"
+            raw_manifest = manifest_path.read_bytes()
+            manifest_path.write_bytes(raw_manifest + b" ")
+            try:
+                verified_files(dist, tag, public=record[-32:], published=False)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("tampered mirror manifest accepted")
+            manifest_path.write_bytes(raw_manifest)
         with linux.open("ab") as handle:
             handle.write(b"tampered")
         py(".github/scripts/release.py",*args,fail=True)
