@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: v030-integration-${{ github.ref }}
+  group: agent-cloud-v030-${{ github.ref }}
   cancel-in-progress: true
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -44,6 +44,12 @@ jobs:
           } | ForEach-Object { $_.executable })
           if ($harness.Count -ne 1) { throw 'expected one tray test harness' }
           ./tests/windows_tray_update_locale_standard_account.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -Harness $harness[0]
+      - name: Migrate the published v0.2.3 Windows agent with one confirmation
+        run: |
+          $env:AIC_RELEASE_VERSION = 'v0.3.0'
+          cargo build --locked --bin agent --bin agent-tray
+          if ($LASTEXITCODE) { throw 'versioned native build failed' }
+          ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe
       - run: cargo fmt --all -- --check
   cloud:
     runs-on: ubuntu-24.04
@@ -86,6 +92,8 @@ jobs:
           python3 -c 'import ast,pathlib; [ast.parse(pathlib.Path(x).read_text()) for x in ("agent/tests/linux_update_cli.py","agent/tests/linux_update_pair_wrapper.py")]'
           cargo metadata --manifest-path agent/Cargo.toml --locked --format-version 1 >/tmp/aic-update-metadata.json
           cargo test --manifest-path agent/Cargo.toml --locked --lib
+          cargo check --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --no-default-features
+          cargo test --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --features official-update --lib
       - name: Compile test-only isolated HTTPS origin substitution
         shell: bash
         run: |
@@ -169,7 +177,7 @@ jobs:
           trap 'rm -rf "$d"' EXIT
           cat > "$d/Dockerfile" <<'DOCKER'
           FROM ubuntu:24.04
-          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates curl && rm -rf /var/lib/apt/lists/*
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates curl procps && rm -rf /var/lib/apt/lists/*
           RUN useradd -m -u 1001 aic-proof && printf '%s\n' 'aic-proof ALL=(root) NOPASSWD: /usr/bin/python3 /proof/tests/linux_update_pair_wrapper.py *' > /etc/sudoers.d/aic-proof && chmod 0440 /etc/sudoers.d/aic-proof && visudo -cf /etc/sudoers.d/aic-proof
           DOCKER
           docker build -t aic-update-signed-proof "$d"
@@ -178,8 +186,34 @@ jobs:
             printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
             chmod 0644 /run/aic-disposable-root-proof
             mkdir -m 0700 "/run/aic-root-proof-$nonce"
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
             runuser -u aic-proof -- env HOME=/home/aic-proof AIC_TEST_LINUX_UPDATE_WRAPPER=1 AIC_TEST_OLD_LINUX_ARCHIVE=/proof/update-proof-artifacts/old.tar.gz PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/oidc_login.py
             test -z "$(ls -A "/run/aic-root-proof-$nonce")"
             rmdir "/run/aic-root-proof-$nonce"
             rm /run/aic-disposable-root-proof
           '
+
+  dashboard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: cloud/frontend/package-lock.json
+      - working-directory: cloud/frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Browser language, preference and exact clipboard commands
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium webkit
+          python cloud/tests/dashboard_installer_locale.py

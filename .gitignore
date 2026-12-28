@@ -1,6 +1,7 @@
-/target/
+target/
 .env
 *.key
 *.db
 *.token
 *.log
+__pycache__/
