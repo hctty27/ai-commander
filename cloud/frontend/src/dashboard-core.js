@@ -124,7 +124,13 @@ const zh={
   "Request failed. Please try again.": "操作失败，请重试。",
   "Sign in with the verified owner account.": "请使用已验证的所有者账号登录。",
 };
-const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
+const configuredOrigin=document.documentElement.dataset.releaseOrigin;
+const releaseOrigin=typeof configuredOrigin==='string' && /^https:\/\/[a-z0-9.-]+(?::[1-9][0-9]{0,4})?$/.test(configuredOrigin)?configuredOrigin:'https://ai-commander.hcsi.cc';
+const configuredRepository=document.documentElement.dataset.releaseRepository;
+const releaseRepository=typeof configuredRepository==='string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(configuredRepository)?configuredRepository:'hctty27/ai-commander';
+const helpLink=document.getElementById('project-help');
+if(helpLink)helpLink.href='https://github.com/'+releaseRepository+'/blob/main/docs/help/pair-device.md';
+const installCommands=Object.freeze({linux:"curl -fsSL "+releaseOrigin+"/install/linux.sh | sh",windows:"irm "+releaseOrigin+"/install/windows.ps1 | iex"});
 const LOCALE_KEY='ai-commander.dashboard.locale';
 function initialLocale(){
  try{const saved=localStorage.getItem(LOCALE_KEY);if(saved==='zh-CN'||saved==='en')return saved}catch{}
@@ -237,7 +243,7 @@ function deviceRelease(d){
   const order=compareReleaseTags(tag,published),preview=tag.channel==='Preview';
   if(order<0){
    info.link=t(preview?'Preview update available: {version}':'Stable update available: {version}',{version:publishedRelease});
-   info.href='https://github.com/hctty27/ai-commander/releases/tag/'+publishedRelease;
+   info.href='https://github.com/'+releaseRepository+'/releases/tag/'+publishedRelease;
    info.status=t('Manual upgrade only');
   }else{
    info.status=t(preview?(order===0?'Matches published preview':'Newer than the published preview'):(order===0?'Matches published stable version':'Newer than the published stable version'));

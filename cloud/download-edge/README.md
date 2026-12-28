@@ -7,3 +7,7 @@ Enable GitHub repository variable `AIC_R2_ENABLED=true` and `AIC_R2_ENDPOINT=htt
 Objects are `<version>/linux.sh`, `windows.ps1`, `windows-repair.ps1`, `packages/<exact GitHub package name>`, `official-release.json`, `release-manifest.json`, `SHA256SUMS`. The last three are private archival records and do not replace live Cloud metadata. Agent packages and scripts are verified against the publisher's signed manifests and channel index; historical scripts are copied unchanged.
 
 Installation stays `curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh` / `irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex`. The generated v0.3.3+ scripts fetch versioned same-origin packages rather than GitHub directly. Older signed scripts retain their original bytes and URLs.
+
+### Self-hosted release identity
+
+For a custom distribution, set GitHub repository variables `AIC_RELEASE_ORIGIN` (canonical HTTPS URL), `AIC_RELEASE_PUBLIC_KEY_HEX` (32-byte Ed25519 public key, lowercase hex), and optionally `AIC_R2_BUCKET`. Keep the matching private signing key in `RELEASE_SIGNING_KEY_PEM`, never in source. Build all artifacts from the same settings; a different origin or publisher requires a separately installed build. The Cloud dashboard uses the pinned build origin, and `AIC_RELEASE_REPOSITORY` may configure its help/release links (defaults to the build repository). Configure Worker variable `RELEASE_HOST` to match the origin hostname and bind `RELEASES` to that deployment's private R2 bucket. Historical signed installers remain byte-for-byte unchanged.

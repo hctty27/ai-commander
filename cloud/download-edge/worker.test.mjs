@@ -38,3 +38,19 @@ test("immutable cache hits still gate on live release, R2 misses use origin",asy
   response=await serve(req("/install/official-release.json"),env,ctx,origin,edgeCache);
   assert.equal(await response.text(),"origin");assert.equal(lookups,4);
 });
+
+test("custom host remains explicit and uses its own live metadata", async () => {
+  const base="https://downloads.example.invalid";
+  const request=new Request(base+"/install/v0.3.2/linux.sh");
+  assert.equal(match(request),undefined);
+  assert.equal(match(request,"downloads.example.invalid").key,"v0.3.2/linux.sh");
+  const returned=await serve(request,{RELEASE_HOST:"downloads.example.invalid",RELEASES:{get:async()=>null}},
+    {waitUntil(){}},async request=>{
+      if (request.url.endsWith("linux-release.json")){
+        assert.equal(new URL(request.url).origin,base);
+        return new Response(JSON.stringify({version:"v0.3.2"}),{headers:{"Content-Type":"application/json"}});
+      }
+      return new Response("fallback");
+    },{match:async()=>null});
+  assert.equal(await returned.text(),"fallback");
+});

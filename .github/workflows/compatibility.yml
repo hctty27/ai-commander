@@ -132,15 +132,7 @@ jobs:
           git archive --format=tar HEAD:agent | tar -xf - -C "$export_dir"
           chmod 0755 "$export_dir"
           cd "$export_dir"
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("src/linux_update.rs")
-          raw=p.read_text()
-          old='const ORIGIN: &str = "https://ai-commander.hcsi.cc";'
-          assert raw.count(old)==1
-          p.write_text(raw.replace(old,'const ORIGIN: &str = "https://localhost:18443";'))
-          PY
-          AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --bin agent
+          AIC_RELEASE_ORIGIN=https://localhost:18443 AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --bin agent
           mkdir -p target/debug
           cp "$CARGO_TARGET_DIR/debug/agent" target/debug/agent
           sha256sum target/debug/agent

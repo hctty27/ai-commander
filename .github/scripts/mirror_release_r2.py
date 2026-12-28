@@ -13,7 +13,8 @@ import tarfile
 from build_release_channel import CHANNEL_DOMAIN, MAX_SCRIPT, MAX_TOTAL, PUBLISHER, digest, parse_release, pin, require, verify_signature
 from release import numbers, sequence
 
-BUCKET = "ai-commander"
+BUCKET = os.environ.get("AIC_R2_BUCKET") or "ai-commander"
+require(re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", BUCKET), "invalid R2 bucket name")
 SCRIPTS = ("linux.sh", "windows.ps1", "windows-repair.ps1")
 SUFFIX = ("linux-x86_64-agent.tar.gz", "windows-x64-agent.zip", "linux-x86_64-server.tar.gz")
 

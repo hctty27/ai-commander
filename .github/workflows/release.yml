@@ -19,6 +19,10 @@ on:
       - 'cloud/Dockerfile.release'
 permissions:
   contents: read
+env:
+  AIC_RELEASE_ORIGIN: ${{ vars.AIC_RELEASE_ORIGIN || 'https://ai-commander.hcsi.cc' }}
+  AIC_RELEASE_PUBLIC_KEY_HEX: ${{ vars.AIC_RELEASE_PUBLIC_KEY_HEX || '0a1c5a79a734eb7561e4a7a33bea45919e2aa92dcd82f1eb2d381712f3dc3ea1' }}
+  AIC_RELEASE_REPOSITORY: ${{ github.repository }}
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -302,7 +306,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             test -n "$RELEASE_SIGNING_KEY_PEM" || { echo "::error::Missing RELEASE_SIGNING_KEY_PEM"; exit 1; }
             printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$key"
-            key_id="4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef"
+            key_id="$(PYTHONPATH=.github/scripts python3 -c 'from release import PINNED_KEY; print(PINNED_KEY)')"
           else
             openssl genpkey -algorithm ED25519 -out "$key"
             key_id="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | sha256sum | cut -d ' ' -f1)"
@@ -482,6 +486,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       GH_TOKEN: ${{ github.token }}
       AIC_R2_ENDPOINT: ${{ vars.AIC_R2_ENDPOINT }}
+      AIC_R2_BUCKET: ${{ vars.AIC_R2_BUCKET || 'ai-commander' }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AIC_R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AIC_R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto

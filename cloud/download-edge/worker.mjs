@@ -15,9 +15,9 @@ function isActivated(requested, active) {
   for (let i=0; i<3; i++) if (a[i] !== r[i]) return a[i] > r[i];
   return true;
 }
-export function match(request) {
+export function match(request, host=HOST) {
   const u = new URL(request.url);
-  if (u.protocol !== "https:" || u.hostname !== HOST || u.port || u.search ||
+  if (u.protocol !== "https:" || u.hostname !== host || u.port || u.search ||
       request.method !== "GET" || request.headers.has("Range") ||
       request.headers.has("If-None-Match") || request.headers.has("If-Modified-Since")) return;
   const [, install, version, name, filename, extra] = u.pathname.split("/");
@@ -33,12 +33,14 @@ function noStore(response) {
   return new Response(response.body, {status:response.status, headers});
 }
 export async function serve(request, env, ctx, origin=fetch, edgeCache=caches.default) {
-  const item = match(request);
+  const host = env.RELEASE_HOST || HOST;
+  if (!/^[a-z0-9.-]+$/.test(host)) return origin(request);
+  const item = match(request, host);
   if (!item) return origin(request);
   // Always use the live Cloud release metadata, never an R2 latest pointer.
   // On rollback, including a cache hit from a later release, fall back to Cloud.
   try {
-    const meta = await origin(new Request("https://" + HOST + "/install/linux-release.json", {cache:"no-store", redirect:"manual"}));
+    const meta = await origin(new Request("https://" + host + "/install/linux-release.json", {cache:"no-store", redirect:"manual"}));
     if (!meta.ok || !meta.headers.get("Content-Type")?.startsWith("application/json")) return origin(request);
     const active = await meta.json();
     if (!isActivated(item.version, active.version)) return origin(request);

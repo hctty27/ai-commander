@@ -15,10 +15,9 @@ import subprocess
 import tarfile
 import tempfile
 
-from release import numbers, sequence
+from release import numbers, sequence, PUBLISHER, RELEASE_ORIGIN
 
 ROOT = Path(__file__).resolve().parents[2]
-PUBLISHER = bytes([10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45, 205, 130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161])
 MANIFEST_DOMAIN = b"AI-COMMANDER/official-release-manifest/v1\0"
 CHANNEL_DOMAIN = b"AI-COMMANDER/release-channel-index/v1\0"
 SPKI = bytes.fromhex("302a300506032b6570032100")
@@ -119,7 +118,8 @@ def render_linux(version, artifact, old_hashes):
     text = replace_exact(text, old_check, "(" + checks)
     if numbers(version) >= numbers("v0.3.3"):
         text = replace_exact(text, "https://github.com/hctty27/ai-commander/releases/download/$version/ai-commander-$version-linux-x86_64-agent.tar.gz",
-                             "https://ai-commander.hcsi.cc/install/$version/packages/ai-commander-$version-linux-x86_64-agent.tar.gz")
+                             f"{RELEASE_ORIGIN}/install/$version/packages/ai-commander-$version-linux-x86_64-agent.tar.gz")
+        text = replace_exact(text, "relay=https://ai-commander.hcsi.cc", f"relay={RELEASE_ORIGIN}")
     return text.encode()
 
 
@@ -176,13 +176,14 @@ def render_windows(version, artifact, source, old):
     text = text.replace("not an approved v0.2.3 or target image", "not an exact approved previous or target image")
     if numbers(version) >= numbers("v0.3.3"):
         text = replace_exact(text, f"https://github.com/hctty27/ai-commander/releases/download/{version}/ai-commander-{version}-windows-x64-agent.zip",
-                             f"https://ai-commander.hcsi.cc/install/{version}/packages/ai-commander-{version}-windows-x64-agent.zip")
+                             f"{RELEASE_ORIGIN}/install/{version}/packages/ai-commander-{version}-windows-x64-agent.zip")
         text = replace_exact(text, "https://github.com/hctty27/ai-commander/releases/download/'+$approved.Version+'/ai-commander-",
-                             "https://ai-commander.hcsi.cc/install/'+$approved.Version+'/packages/ai-commander-")
+                             f"{RELEASE_ORIGIN}/install/'+$approved.Version+'/packages/ai-commander-")
         # The independent privileged startup helper also validates the plan URL.
         # Keep it pinned to the exact immutable package, not a broader host rule.
         text = replace_exact(text, r"$plan.Url -cnotmatch '^https://github\.com/hctty27/ai-commander/releases/download/v[0-9A-Za-z.+-]+/ai-commander-v[0-9A-Za-z.+-]+-windows-x64-agent\.zip$'",
-                             f"$plan.Url -cne 'https://ai-commander.hcsi.cc/install/{version}/packages/ai-commander-{version}-windows-x64-agent.zip'")
+                             f"$plan.Url -cne '{RELEASE_ORIGIN}/install/{version}/packages/ai-commander-{version}-windows-x64-agent.zip'")
+        text = replace_exact(text, "Relay='https://ai-commander.hcsi.cc'", f"Relay='{RELEASE_ORIGIN}'")
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 
