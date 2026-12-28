@@ -139,6 +139,8 @@ def render_linux(version, artifact, old_hashes):
             """            printf '%s\\n' 'Use the verified current-account executable directly:' '"$HOME/.local/share/ai-commander/agent" version' '"$HOME/.local/share/ai-commander/agent" update' >&2""")
         text = replace_exact(text, """        printf 'Use the verified installed executable directly: "%s" update\\n' "$prefix/agent" """.rstrip(),
             """        printf '%s\\n' 'Use the verified current-account executable directly:' '"$HOME/.local/share/ai-commander/agent" version' '"$HOME/.local/share/ai-commander/agent" update'""")
+        text = replace_exact(text, '        if [ "$found" = "$cli" ]; then',
+                             '        if [ "$found" = "$cli" ]; then\n            configure_cli_path_profiles "$1"')
         text = replace_exact(text, "confirm_local_operation() {", """confirm_local_operation() {
     if [ "$existing" = 0 ] || [ "$upgrade_needed" = 1 ]; then
         if [ "$chinese" = 1 ]; then

@@ -52,6 +52,11 @@ cli_path_write_bash_profile() (
             grep -Fqx '# <<< AI Commander CLI PATH <<<' "$profile" || exit 1
             exit 0
         fi
+        # Respect the common explicit Bash PATH assignments users already
+        # manage themselves; do not try to interpret their surrounding logic.
+        if LC_ALL=C grep -Eq '^[[:space:]]*(export[[:space:]]+)?PATH="(\$HOME/\.local/bin:\$PATH|\$PATH:\$HOME/\.local/bin|\$\{PATH:\+\$PATH:\}\$HOME/\.local/bin)"[[:space:]]*;?[[:space:]]*$' "$profile"; then
+            exit 0
+        fi
         cli_path_bash_syntax_ok "$profile" || exit 1
         original=$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$profile") || exit 1
     fi
@@ -95,19 +100,25 @@ install_cli_path_profiles() {
     return "$profile_result"
 }
 
-report_cli_path_missing() {
-    # The pipe-to-sh cannot alter its parent shell. The account's startup
-    # files are only changed on a confirmed create/upgrade, never on no-op.
-    if [ "$1" = create ] && [ -z "$2" ]; then
-        login_shell=$(getent passwd "$uid" | LC_ALL=C awk -F: -v uid="$uid" 'NF==7 && $3==uid {if(++n==1) s=$7} END{if(n!=1)exit 1;print s}') || login_shell=
-        if install_cli_path_profiles "$login_shell"; then
-            if [ "$chinese" = 1 ]; then printf '%s\n' '已将命令路径加入当前账户的 Bash 启动配置，新终端将使用该配置。'
-            else printf '%s\n' 'CLI PATH configured for this account’s new Bash shells.'; fi
-        else
-            if [ "$chinese" = 1 ]; then printf '%s\n' '部分或全部 shell 启动配置未安全更新；请按下方命令使用。'
-            else printf '%s\n' 'Some or all shell startup files could not be safely updated; use the commands below.'; fi
-        fi
+configure_cli_path_profiles() {
+    # A caller's PATH may have been exported only for the current terminal.
+    # Confirmed setup persists the safe block even when that PATH works now.
+    # No-op checks never change startup files.
+    [ "$1" = create ] || return 0
+    login_shell=$(getent passwd "$uid" | LC_ALL=C awk -F: -v uid="$uid" 'NF==7 && $3==uid {if(++n==1) s=$7} END{if(n!=1)exit 1;print s}') || login_shell=
+    if install_cli_path_profiles "$login_shell"; then
+        if [ "$chinese" = 1 ]; then printf '%s\n' '当前账户的 Bash 命令路径已配置。'
+        else printf '%s\n' 'CLI PATH configured for this account’s Bash shells.'; fi
+    else
+        if [ "$chinese" = 1 ]; then printf '%s\n' '部分或全部 shell 启动配置未安全更新；命令仍可通过完整路径使用。'
+        else printf '%s\n' 'Some or all shell startup files could not be safely updated; the full executable path remains available.'; fi
     fi
+}
+
+report_cli_path_missing() {
+    # The pipe-to-sh cannot alter its parent shell. Never reorder PATH if
+    # another existing command already resolves under the same name.
+    if [ -z "$2" ]; then configure_cli_path_profiles "$1"; fi
     if [ -z "$2" ]; then
         if [ "$chinese" = 1 ]; then printf '%s\n' '当前 Bash/sh 终端可执行：'
         else printf '%s\n' 'For the current Bash/sh terminal:'; fi

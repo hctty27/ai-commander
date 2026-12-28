@@ -14,9 +14,14 @@ def segment(text, start, end):
     return text[text.index(start):text.index(end, text.index(start))]
 
 
-def invoke(home, helper, action, success=True):
-    env = dict(HOME=str(home), PATH="/usr/bin:/bin", LC_ALL="C", TERM="dumb")
-    prelude = 'set -eu\numask 077\nhome=$HOME\nuid=$(id -u)\nchinese=0\n'
+def invoke(home, helper, action, success=True, path="/usr/bin:/bin"):
+    env = dict(HOME=str(home), PATH=path, LC_ALL="C", TERM="dumb")
+    prelude = (
+        'set -eu\numask 077\nhome=$HOME\nuid=$(id -u)\nchinese=0\n'
+        'prefix="$home/.local/share/ai-commander"\n'
+        'agent_sha=$(sha256sum "$prefix/agent" | awk \'{print $1}\')\n'
+        'locale_path="$prefix/installer-locale"\ninstaller_locale=en\ncaller_path=$PATH\n'
+    )
     result = subprocess.run(
         ["/bin/sh", "-c", prelude + helper + "\n" + action],
         env=env, text=True, capture_output=True,
@@ -61,10 +66,12 @@ def main():
     subprocess.run(["/bin/sh", "-n"], input=text, text=True, check=True)
     prelude = segment(text, "canonical_directory() {", "# Reject any control character")
     prelude += segment(text, "root_safe_ancestors() {", 'root_safe_ancestors "$home" || fail')
-    helper = prelude + segment(text, "# BEGIN generated per-account", "# END generated per-account")
+    helper = prelude + segment(text, "read_cli_locale() {", 'if [ "$existing" = 1 ] && { [ -e "$locale_path" ]')
+    helper += segment(text, "install_cli_launcher() {", 'tmp=$(mktemp -d "/tmp/aic-os-user.')
     assert text.count('report_cli_path_missing "$1" "$found"') == 1
     assert text.count('install_cli_path_profiles "$login_shell"') == 1
-    assert 'if [ "$1" = create ] && [ -z "$2" ]; then' in helper
+    assert '[ "$1" = create ] || return 0' in helper
+    assert 'if [ "$found" = "$cli" ]; then\n            configure_cli_path_profiles "$1"' in helper
     assert "If needed, append the CLI PATH" in text
 
     # When run as actual UID 0, the helper's original ancestor checks still
@@ -79,24 +86,32 @@ def main():
             home.mkdir(mode=0o700)
             cli = home / ".local/bin/ai-commander"
             cli.parent.mkdir(parents=True, mode=0o700)
-            cli.write_text("#!/bin/sh\nprintf '%s\\n' 'AI Commander v0.3.4'\n")
-            cli.chmod(0o700)
+            agent = home / ".local/share/ai-commander/agent"
+            agent.parent.mkdir(parents=True, mode=0o700)
+            agent.write_text("#!/bin/sh\nprintf '%s\\n' 'AI Commander v0.3.4'\n")
+            agent.chmod(0o700)
+            cli.symlink_to(agent)
             return home
 
         home = fixture("fresh")
         # No profile writes on a same-version no-op or when an existing
         # unrelated command shadows the account-local CLI.
-        out = invoke(home, helper, 'report_cli_path_missing existing ""')
+        out = invoke(home, helper, 'report_cli_launcher existing')
         assert 'ai-commander version' in out and 'ai-commander update' in out
         assert not (home / ".bashrc").exists() and not (home / ".profile").exists()
-        out = invoke(home, helper, 'report_cli_path_missing create "/usr/bin/ai-commander"')
+        shadow = home / "shadow"
+        shadow.mkdir()
+        other = shadow / "ai-commander"
+        other.write_text("#!/bin/sh\nexit 0\n")
+        other.chmod(0o700)
+        out = invoke(home, helper, 'report_cli_launcher create', path=f"{shadow}:/usr/bin:/bin")
         assert 'export PATH=' not in out
         assert not (home / ".bashrc").exists() and not (home / ".profile").exists()
         # Unsupported/custom account shell: do not make Bash profiles.
         invoke(home, helper, 'install_cli_path_profiles /usr/bin/fish', success=False)
         assert not (home / ".bashrc").exists()
         if pwd.getpwuid(os.getuid()).pw_shell.endswith("/bash"):
-            invoke(home, helper, 'report_cli_path_missing create ""')
+            invoke(home, helper, 'report_cli_launcher create')
         else:
             invoke(home, helper, 'install_cli_path_profiles /bin/bash')
         for name in (".bashrc", ".profile"):
@@ -108,6 +123,29 @@ def main():
         before = {p.name: p.read_bytes() for p in (home / ".bashrc", home / ".profile")}
         invoke(home, helper, 'install_cli_path_profiles /bin/bash')
         assert all((home / name).read_bytes() == raw for name, raw in before.items())
+
+        # Regression for the Huawei user's temporary manual export: executing
+        # the confirmed local launcher setup in a shell where PATH already
+        # works must still persist the configuration for a later shell.
+        home = fixture("temporary-export")
+        exported = f"/usr/bin:/bin:{home}/.local/bin"
+        invoke(home, helper, 'report_cli_launcher existing', path=exported)
+        assert not (home / ".bashrc").exists() and not (home / ".profile").exists()
+        if pwd.getpwuid(os.getuid()).pw_shell.endswith("/bash"):
+            invoke(home, helper, 'report_cli_launcher create', path=exported)
+            read_profile(home, home / ".bashrc", login=False)
+            read_profile(home, home / ".profile", login=True)
+
+        # Recognized user-owned PATH assignments are preserved verbatim,
+        # including their existing command order. Do not insert a marker.
+        home = fixture("user-path")
+        user_path = b'export PATH="$HOME/.local/bin:$PATH"\n'
+        for name in (".bashrc", ".profile"):
+            (home / name).write_bytes(user_path)
+        invoke(home, helper, 'install_cli_path_profiles /bin/bash')
+        assert all((home / name).read_bytes() == user_path for name in (".bashrc", ".profile"))
+        read_profile(home, home / ".bashrc", login=False)
+        read_profile(home, home / ".profile", login=True)
 
         home = fixture("existing")
         marker = home / "profile-was-executed"

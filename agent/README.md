@@ -34,8 +34,10 @@ The version command prints the exact installed release stamp without contacting
 the Cloud or changing any local state.
 
 From v0.3.4, a confirmed local one-click installation or upgrade can append
-`~/.local/bin` to the current account's safe Bash startup files when the
-command is missing from PATH. Existing entries retain their priority; files
+`~/.local/bin` to the current account's safe Bash startup files, including
+when the command works only because PATH was temporarily exported in the
+current terminal. Existing entries retain their priority; recognized user PATH
+assignments and existing installer markers are left intact. Files
 that are unsafe, linked, read-only, or not owned by this account are left
 alone. No global launcher or extra privileges are used. Open a new Bash
 terminal to use its startup configuration. A child installer cannot alter
