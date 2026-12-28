@@ -42,7 +42,7 @@ openidconnect = { version = "=4.0.1" }
 axum-server = { version = "=0.7.3", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
 url = { version = "2" }
-ai-commander-protocol = { path = "../agent/protocol", features = ["tls-client"] }
+ai-commander-protocol = { path = "../agent/protocol", features = ["tls-client", "official-update"] }
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }

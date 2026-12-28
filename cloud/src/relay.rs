@@ -1,3 +1,5 @@
+#[path = "web_update.rs"]
+mod web_update;
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
 use crate::account_auth::AccountId;
@@ -194,6 +196,7 @@ struct Connection {
     runtime: Option<FullRuntimeStamp>,
     // Optional authenticated-connection claim, never an authorization input.
     release_version: Option<String>,
+    update: Option<web_update::Offer>,
     queue: mpsc::Sender<Dispatch>,
     stop: watch::Sender<ConnectionStop>,
 }
@@ -751,6 +754,7 @@ impl Relay {
             .route("/device/start", post(start))
             .route("/device/approve", post(approve))
             .route("/device/poll", post(poll))
+            .route("/device/update", post(web_update::request))
             .route("/device/revoke", post(revoke))
             .route("/device/self-revoke", post(self_revoke))
             .route("/device/status", post(device_status))
@@ -796,6 +800,11 @@ impl Relay {
                     if let Some(version) = d.conn.as_ref().and_then(|c| c.release_version.as_ref())
                     {
                         row["release_version"] = json!(version);
+                    }
+                    if d.wire_ready() {
+                        if let Some(update) = d.conn.as_ref().and_then(|c| c.update.as_ref()).and_then(web_update::Offer::summary) {
+                            row["update"] = update;
+                        }
                     }
                     if let Some(platform) = d.platform {
                         row["platform"] = json!(platform.as_str());
@@ -3362,6 +3371,7 @@ async fn full_runtime_handshake(
     token_hash: [u8; 32],
     release_version: Option<String>,
     platform: Option<DevicePlatform>,
+    updates: bool,
     mut socket: WebSocket,
 ) {
     let deadline =
@@ -3553,6 +3563,8 @@ async fn full_runtime_handshake(
     }
     let (tx, rx) = mpsc::channel::<Dispatch>(16);
     let (stop_tx, stop_rx) = watch::channel(ConnectionStop::Running);
+    let (update_tx, update_rx) = mpsc::channel(1);
+    let update = web_update::offer(updates, release_version.as_deref(), platform, update_tx);
     // Do not publish online, or permit enqueue, until final ReadyAck was
     // successfully sent and the exact same authorization is still current.
     if s.with_current_bound_full(id, &token_hash, false, |i, current| {
@@ -3571,6 +3583,7 @@ async fn full_runtime_handshake(
             generation,
             runtime: Some(stamp.clone()),
             release_version,
+            update,
             queue: tx,
             stop: stop_tx,
         });
@@ -3588,7 +3601,7 @@ async fn full_runtime_handshake(
         return;
     }
     drop(slot);
-    full_runtime_conn(s, socket, transcript, stamp, scope, rx, stop_rx).await;
+    full_runtime_conn(s, socket, transcript, stamp, scope, rx, stop_rx, update_rx).await;
 }
 
 async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
@@ -3674,7 +3687,7 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             .max_message_size(FULL_RUNTIME_MAX_FRAME)
             .max_frame_size(FULL_RUNTIME_MAX_FRAME)
             .on_upgrade(move |socket| {
-                full_runtime_handshake(s, id, sha, release_version, platform, socket)
+                full_runtime_handshake(s, id, sha, release_version, platform, web_update::negotiated(&h), socket)
             });
     }
     if wire == AgentWire::Verify {
@@ -3783,6 +3796,7 @@ async fn agent_conn(
                         generation,
                         runtime: None,
                         release_version,
+                        update: None,
                         queue: tx,
                         stop: stop_tx,
                     });
@@ -3879,6 +3893,7 @@ async fn full_runtime_conn(
     scope: Scope,
     mut rx: mpsc::Receiver<Dispatch>,
     mut stop_rx: watch::Receiver<ConnectionStop>,
+    mut update_rx: mpsc::Receiver<web_update::RequestUpdate>,
 ) {
     let id = stamp.device_id();
     let generation = stamp.session_generation();
@@ -3905,6 +3920,16 @@ async fn full_runtime_conn(
                 if last_heard.elapsed() > Duration::from_secs(20)
                     || socket.send(Message::Ping(vec![1].into())).await.is_err() { break; }
             },
+            Some(update) = update_rx.recv() => {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => None,
+                    result = tokio::time::timeout(Duration::from_secs(80),
+                        web_update::exchange(&s, &mut socket, &stamp, scope, update)) => result.ok().flatten(),
+                };
+                if outcome.is_none() { break; }
+                last_heard = Instant::now();
+            }
             msg = rx.recv() => {
                 let Some(dispatch) = msg else { break; };
                 if dispatch.reply.is_closed() { continue; }
@@ -5970,6 +5995,7 @@ mod dormant_client_binding_tests {
                         generation,
                         runtime: Some(runtime.clone()),
                         release_version: None,
+                        update: None,
                         queue: tx,
                         stop,
                     }),
@@ -6170,6 +6196,7 @@ mod stale_wire_pending_tests {
                             generation,
                             runtime: None,
                             release_version: None,
+                            update: None,
                             queue,
                             stop,
                         }),
