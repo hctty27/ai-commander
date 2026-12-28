@@ -186,7 +186,17 @@ try{
      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.AccessControl.FileSystemRights]0x1f01ff,'Allow'))
      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($priorLogon,[Security.AccessControl.FileSystemRights]0x1200a9,'Allow'))
      if($foreign){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),[Security.AccessControl.FileSystemRights]0x12019f,'Allow'))}
-     [IO.File]::SetAccessControl($path,$acl)
+     # The old updater wrote verified bytes into a new unprotected file
+     # and then replaced the old file. Reproduce that disk transition,
+     # rather than asking the strict old file for WRITE_OWNER/permissions.
+     $temporary=Join-Path $prefix ('synthetic-legacy-'+[Guid]::NewGuid().ToString('N')+'.tmp')
+     $bytes=[IO.File]::ReadAllBytes($path)
+     $stream=[IO.FileStream]::new($temporary,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]0x1f01ff,[IO.FileShare]::Read,4096,[IO.FileOptions]::None,$acl)
+     try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+     $created=[IO.File]::GetAccessControl($temporary)
+     Assert (!$created.AreAccessRulesProtected -and $created.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $sid) 'fixture temporary has unprotected current-owner DACL'
+     Assert ((Digest $temporary) -ceq (Digest $path)) 'fixture temporary is byte-identical old artifact'
+     [IO.File]::Delete($path);[IO.File]::Move($temporary,$path)
    }
    function StrictAcl([string]$path,[int]$mask){
      $acl=[IO.File]::GetAccessControl($path);$rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
@@ -236,9 +246,11 @@ try{
  if($legacyFixture){
    AssertPreserved 'one n no mutation'
    if($legacyLaunchAlreadyPrivate){
-     $acl=[Security.AccessControl.FileSecurity]::new();$acl.SetOwner($owner);$acl.SetAccessRuleProtection($true,$false)
+     $acl=Get-Acl -LiteralPath $launch
+     $acl.SetAccessRuleProtection($true,$false)
+     foreach($rule in @($acl.Access)){$acl.RemoveAccessRuleSpecific($rule)}
      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,[Security.AccessControl.FileSystemRights]0x13019f,'Allow'))
-     [IO.File]::SetAccessControl($launch,$acl)
+     Set-Acl -LiteralPath $launch -AclObject $acl
      Assert ((StrictAcl $launch 0x13019f) -and (Digest $launch) -ceq $oldLaunch -and !(StrictAcl $installed 0x1301bf) -and !(StrictAcl $trayExe 0x1301bf)) 'actual partial legacy repair variant: launch private, both images remain unprotected'
    }
  }
