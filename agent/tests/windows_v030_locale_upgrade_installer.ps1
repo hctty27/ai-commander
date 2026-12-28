@@ -173,14 +173,18 @@ try{
    # SID; fixed profile permissions, no arbitrary principals on positive case.
    $owner=[Security.Principal.SecurityIdentifier]::new($sid)
    $logon=@($id.Groups|Where-Object {$_.Value -match '^S-1-5-5-[0-9]+-[0-9]+$'})
-   Assert ($logon.Count -eq 1) 'actual ordinary logon SID available'
+   # Noninteractive hosted tokens may omit their logon SID from Groups.
+   # An old rollback file can likewise contain a different previous-session
+   # logon SID. Represent that exact read-only ACE with a synthetic SID.
+   $priorLogon=if($logon.Count -eq 1){$logon[0]}else{[Security.Principal.SecurityIdentifier]::new('S-1-5-5-1234567-3456789012')}
+   Assert ($priorLogon.Value -match '^S-1-5-5-[0-9]+-[0-9]+$') 'ordinary or synthetic previous-session logon SID available'
    function Dacl([string]$path){([IO.File]::GetAccessControl($path)).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)}
    function SetLegacyAcl([string]$path,[bool]$foreign=$false){
      $acl=[Security.AccessControl.FileSecurity]::new();$acl.SetOwner($owner)
      $acl.SetAccessRuleProtection($false,$false)
      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,[Security.AccessControl.FileSystemRights]0x1f01ff,'Allow'))
      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.AccessControl.FileSystemRights]0x1f01ff,'Allow'))
-     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($logon[0],[Security.AccessControl.FileSystemRights]0x1200a9,'Allow'))
+     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($priorLogon,[Security.AccessControl.FileSystemRights]0x1200a9,'Allow'))
      if($foreign){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),[Security.AccessControl.FileSystemRights]0x12019f,'Allow'))}
      [IO.File]::SetAccessControl($path,$acl)
    }
@@ -198,16 +202,19 @@ try{
      $nativeArgs=@('upgrade','--prefix',('"'+$prefix+'"'),'--sha256',$newHash,'--from-sha256',$oldHash,'--repair-legacy-launch-sha256',$launchSha,'--repair-legacy-pair-sha256',$pairSha,'--repair-legacy-tray-sha256',$oldTrayHash)
      $out=Join-Path $base 'negative.out';$err=Join-Path $base 'negative.err'
      $p=Start-Process -FilePath (Join-Path $base 'package\agent.exe') -ArgumentList $nativeArgs -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+     $null=$p.Handle
      if(!$p.WaitForExit(20000)){throw 'legacy repair negative deadline'}
      $p.WaitForExit();$code=$p.ExitCode;$p.Dispose()
-     Assert ($code -ne 0 -and ((Get-Content -LiteralPath $err -Raw)+(Get-Content -LiteralPath $out -Raw)).Contains($marker)) ('native migration rejected '+$marker)
+     $diagnostic=(Get-Content -LiteralPath $err -Raw)+(Get-Content -LiteralPath $out -Raw)
+     if($code -eq 0 -or !$diagnostic.Contains($marker)){Write-Output ('NEGATIVE_MIGRATION_DIAGNOSTIC '+$diagnostic)}
+     Assert ($code -ne 0 -and $diagnostic.Contains($marker)) ('native migration rejected '+$marker)
    }
    FailedNativeRepair ('0'*64) 'legacy launch differs from confirmed receipt';AssertPreserved 'wrong confirmed digest'
    FailedNativeRepair $oldLaunch 'legacy pairing differs from confirmed receipt' ('0'*64);AssertPreserved 'wrong confirmed pairing digest'
    $hard=Join-Path $prefix 'fixture-launch-hardlink'
    New-Item -ItemType HardLink -Path $hard -Target $launch|Out-Null
    try{FailedNativeRepair $oldLaunch 'single-link regular disk file';AssertPreserved 'hardlink refusal'}finally{[IO.File]::Delete($hard)}
-   $held=[IO.File]::Open($launch,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+   $held=[IO.File]::Open($launch,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
    try{$held.Lock(2MB+1,1);FailedNativeRepair $oldLaunch 'legacy ACL repair requires a stopped device';AssertPreserved 'active exact runtime range lock'}finally{$held.Dispose()}
 
    SetLegacyAcl $installed $true;$preAcl[$installed]=Dacl $installed
@@ -216,6 +223,7 @@ try{
    # Existing strict upgrade without migration remains strict.
    $nativeArgs=@('upgrade','--prefix',('"'+$prefix+'"'),'--sha256',$newHash,'--from-sha256',$oldHash)
    $p=Start-Process -FilePath (Join-Path $base 'package\agent.exe') -ArgumentList $nativeArgs -RedirectStandardOutput (Join-Path $base 'strict.out') -RedirectStandardError (Join-Path $base 'strict.err') -PassThru
+   $null=$p.Handle
    if(!$p.WaitForExit(20000)){throw 'strict upgrade negative deadline'}
    $p.WaitForExit();Assert ($p.ExitCode -ne 0) 'normal native upgrade still refuses unprotected launch';$p.Dispose();AssertPreserved 'normal upgrade refusal'
  }
