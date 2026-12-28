@@ -124,6 +124,8 @@ def cmd_sign(args: argparse.Namespace) -> None:
     if not key_path.is_file():
         raise SystemExit(f"signing key not found: {key_path}")
     pub = public_key_raw(key_path)
+    if args.expected_key_id and hashlib.sha256(pub).hexdigest() != args.expected_key_id:
+        raise SystemExit("signing key does not match the pinned publisher public key")
 
     artifacts = []
     if args.linux_archive:
@@ -188,6 +190,7 @@ def main() -> None:
 
     p_sign = sub.add_parser("sign", help="Sign official-release.json from release archives")
     p_sign.add_argument("--key", required=True, help="Path to Ed25519 private key PEM")
+    p_sign.add_argument("--expected-key-id", help="Required SHA-256 identity of the pinned publisher public key")
     p_sign.add_argument("--version", required=True, help="Stable release version (e.g. v0.3.1)")
     p_sign.add_argument("--sequence", required=True, type=int, help="Monotonically increasing release sequence")
     p_sign.add_argument("--valid-days", type=int, default=30, help="Manifest validity in days (1..=90)")

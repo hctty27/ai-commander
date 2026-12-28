@@ -1,0 +1,949 @@
+name: Full compatibility
+on:
+  workflow_dispatch:
+    inputs:
+      real_systemd:
+        description: 'Run only the actual systemd service proof on a disposable hosted Ubuntu VM (no reboot)'
+        type: boolean
+        required: false
+        default: false
+  workflow_call:
+    inputs:
+      real_systemd:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: aic-compatibility-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  core:
+    if: ${{ !inputs.real_systemd && github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      all_components: true
+
+  integration-windows:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    if: ${{ !inputs.real_systemd }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: agent
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+      - name: Installer locale and confirmation contract
+        run: ./tests/windows_v030_installer_contract.ps1
+      - name: Native tray and installed worker
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --bin agent --bin agent-tray
+          if ($LASTEXITCODE) { throw 'native build failed' }
+          $messages = @(cargo test --locked --bin agent-tray --no-run --message-format json)
+          if ($LASTEXITCODE) { throw 'tray harness build failed' }
+          $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'agent-tray' -and $_.profile.test -and $_.executable
+          } | ForEach-Object { $_.executable })
+          if ($harness.Count -ne 1) { throw 'expected one tray test harness' }
+          ./tests/windows_tray_update_locale_standard_account.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -Harness $harness[0]
+      - name: Migrate the published v0.2.3 Windows agent with one confirmation
+        run: |
+          $env:AIC_RELEASE_VERSION = 'v0.3.0'
+          cargo build --locked --bin agent --bin agent-tray
+          if ($LASTEXITCODE) { throw 'versioned native build failed' }
+          ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe
+      - run: cargo fmt --all -- --check
+
+  integration-cloud:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cloud
+      - run: cargo test --locked --lib
+      - run: cargo fmt --all -- --check
+        if: always()
+
+  integration-cli:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          prefix-key: cli
+      - name: Compile standalone updater and validate exact lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n agent/scripts/install-remote-linux-update.candidate.sh
+          python3 -c 'import ast,pathlib; [ast.parse(pathlib.Path(x).read_text()) for x in ("agent/tests/linux_update_cli.py","agent/tests/linux_update_pair_wrapper.py")]'
+          cargo metadata --manifest-path agent/Cargo.toml --locked --format-version 1 >/tmp/aic-update-metadata.json
+          cargo test --manifest-path agent/Cargo.toml --locked --lib
+          cargo check --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --no-default-features
+          cargo test --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --features official-update --lib
+      - name: Compile test-only isolated HTTPS origin substitution
+        shell: bash
+        run: |
+          set -euo pipefail
+          export_dir="$(mktemp -d)"
+          export CARGO_TARGET_DIR="$PWD/agent/target"
+          printf 'AIC_UPDATE_EXPORT=%s\n' "$export_dir" >> "$GITHUB_ENV"
+          git archive --format=tar HEAD:agent | tar -xf - -C "$export_dir"
+          chmod 0755 "$export_dir"
+          cd "$export_dir"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/linux_update.rs")
+          raw=p.read_text()
+          old='const ORIGIN: &str = "https://ai-commander.hcsi.cc";'
+          assert raw.count(old)==1
+          p.write_text(raw.replace(old,'const ORIGIN: &str = "https://localhost:18443";'))
+          PY
+          AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --bin agent
+          mkdir -p target/debug
+          cp "$CARGO_TARGET_DIR/debug/agent" target/debug/agent
+          sha256sum target/debug/agent
+      - name: Actual disposable current-user/root CLI TLS and launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof
+          DOCKER
+          docker build -t aic-update-cli-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$AIC_UPDATE_EXPORT,target=/proof,readonly" aic-update-cli-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/linux_update_cli.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/linux_update_cli.py
+            rm /run/aic-disposable-root-proof
+          '
+      - name: Format check actual product only
+        run: cargo fmt --manifest-path agent/Cargo.toml --all -- --check
+
+  integration-signed-wrapper:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            agent
+            cloud
+      - name: Build both independent workspaces and stage immutable fixtures
+        run: |
+          AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
+          cargo build --locked --manifest-path cloud/Cargo.toml --bin server --bin auth_server
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed" --bin agent --bin server --bin auth_server
+          chmod 0755 "$RUNNER_TEMP/mixed"
+      - name: Verify both accounts and native device isolation
+        run: AIC_TENANT_RELAY_MATRIX=1 python3 "$RUNNER_TEMP/mixed/tests/tenant_account_http.py"
+      - name: Download exact previously released v0.2.3 Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mixed"
+          mkdir -m 0755 update-proof-artifacts
+          curl -fLSs --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 -o update-proof-artifacts/old.tar.gz https://github.com/hctty27/ai-commander/releases/download/v0.2.3/ai-commander-v0.2.3-linux-x86_64-agent.tar.gz
+          test "$(stat -c %s update-proof-artifacts/old.tar.gz)" = 6856123
+          echo '146993bc1db0719d11614b1540bac28a10e1fd8549a2eba190f033a972803f25  update-proof-artifacts/old.tar.gz' | sha256sum -c -
+          chmod 0644 update-proof-artifacts/old.tar.gz
+      - name: Actual old-image signed upgrade, same-version, repair and fresh local confirmation
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl sudo ca-certificates curl procps && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof && printf '%s\n' 'aic-proof ALL=(root) NOPASSWD: /usr/bin/python3 /proof/tests/linux_update_pair_wrapper.py *' > /etc/sudoers.d/aic-proof && chmod 0440 /etc/sudoers.d/aic-proof && visudo -cf /etc/sudoers.d/aic-proof
+          DOCKER
+          docker build -t aic-update-signed-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$RUNNER_TEMP/mixed,target=/proof,readonly" aic-update-signed-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            mkdir -m 0700 "/run/aic-root-proof-$nonce"
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            runuser -u aic-proof -- env HOME=/home/aic-proof AIC_TEST_LINUX_UPDATE_WRAPPER=1 AIC_TEST_OLD_LINUX_ARCHIVE=/proof/update-proof-artifacts/old.tar.gz PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/oidc_login.py
+            test -z "$(ls -A "/run/aic-root-proof-$nonce")"
+            rmdir "/run/aic-root-proof-$nonce"
+            rm /run/aic-disposable-root-proof
+          '
+
+  integration-dashboard:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: cloud/frontend/package-lock.json
+      - working-directory: cloud/frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Browser language, preference and exact clipboard commands
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium webkit
+          python cloud/tests/dashboard_update.py
+          python cloud/tests/dashboard_installer_locale.py
+
+  integration-signed-web-update:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - name: Build isolated release and native Agent from a fresh export
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fixture"
+          mkdir "$work"
+          git archive HEAD agent cloud | tar -xf - -C "$work"
+          cd "$work"
+          python3 cloud/tests/stage_web_update_fixture.py
+          AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
+          cargo build --locked --manifest-path cloud/Cargo.toml --bin server --bin auth_server
+      - name: Test authenticated owner and signed device update through real TLS and WSS
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fixture"
+          mkdir -p agent/target/debug cloud/target/debug
+          cp "$work"/agent/target/debug/agent agent/target/debug/
+          cp "$work"/cloud/target/debug/{server,auth_server} cloud/target/debug/
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed" --bin agent --bin server --bin auth_server
+          cd "$work"
+          python3 -u - <<'PY' &
+          import ssl,http.server,os
+          ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain('tls-cert.pem','tls-key.pem')
+          os.chdir('public')
+          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),http.server.SimpleHTTPRequestHandler)
+          server.socket=ctx.wrap_socket(server.socket,server_side=True)
+          server.serve_forever()
+          PY
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          AIC_TEST_SIGNED_UPDATE=1 python3 -u "$RUNNER_TEMP/mixed/tests/oidc_login.py"
+
+          AIC_TEST_SIGNED_UPDATE=1 AIC_TENANT_RELAY_MATRIX=1 python3 -u "$RUNNER_TEMP/mixed/tests/tenant_account_http.py"
+
+  dashboard-browser:
+    defaults:
+      run:
+        working-directory: cloud
+    if: ${{ !inputs.real_systemd }}
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install mcp==1.29.0 playwright==1.62.0
+      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Slow session, early theme and accessible theme controls
+        run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
+      - name: App-owned field validation and actual pairing code format
+        run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
+      - name: Connector, inline copy/refresh feedback, top errors and platform icons
+        run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
+      - name: Actual device confirmation dialogs
+        run: python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
+      - name: Full and legacy owner pairing contract (synthetic API)
+        run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
+      - name: Actual dashboard screenshots, 1440/390/320, both languages and system themes
+        run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-dashboard-${{ matrix.engine }}-simulated-preview
+          path: cloud/apple-dashboard-preview/*.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.engine == 'chromium'
+        with:
+          name: apple-dashboard-review-simulated
+          path: |
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
+            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
+            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
+          if-no-files-found: warn
+      - name: Actual rendered dashboard version notices in both locales and 320/390/desktop
+        run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
+      - name: Existing desktop locale and session/copy behavior
+        if: matrix.engine == 'chromium'
+        run: python3 -u tests/dashboard_i18n.py
+      - name: Existing full mobile matrix and interactions
+        if: always()
+        run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-dashboard-${{ matrix.engine }}-regression-screenshots
+          path: |
+            cloud/device-dialog-preview/*.png
+            cloud/dashboard-mobile-screenshots/*.png
+            cloud/aic-dashboard-*.png
+          if-no-files-found: warn
+
+  linux-installer-v2-synthetic-v2:
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    defaults:
+      run:
+        working-directory: agent
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unapproved candidate and fixture syntax
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sh -n scripts/install-remote-linux-current-v2.candidate.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_v2.py").read_text())'
+          sha256sum scripts/install-remote-linux-current-v2.candidate.sh
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Compile actual native v2 artifact
+        run: cargo +1.91.1 build --locked --bin agent --color never
+      - name: Synthetic static package pins and actual nonroot TLS/WSS installer behavior
+        run: sudo python3 -u tests/online_install_linux_v2.py target/debug/agent
+
+  linux-installer-synthetic-installer:
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-linux-install"
+      - name: Installer and Python fixture syntax
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/aic-mixed-linux-install"
+          sh -n scripts/install-remote-linux.sh
+          sh -n scripts/install-remote-linux-current.sh
+          python3 -c 'import ast,pathlib; [ast.parse(pathlib.Path(p).read_text()) for p in ("tests/online_install_linux.py","tests/online_install_linux_boot.py","tests/online_install_linux_systemd.py")]'
+          sha256sum scripts/install-remote-linux.sh scripts/install-remote-linux-current.sh
+      - name: Actual package, TLS pipeline, fresh policy/pairing prompt
+        run: sudo python3 -u "$RUNNER_TEMP/aic-mixed-linux-install/tests/online_install_linux.py"
+      - name: Actual package and isolated boot lifecycle/rollback fixture
+        run: sudo python3 -u "$RUNNER_TEMP/aic-mixed-linux-install/tests/online_install_linux_boot.py"
+
+  linux-installer-real-systemd:
+    # Never run the real root-owned unit proof automatically for a PR or fork.
+    if: github.event_name == 'workflow_dispatch' && inputs.real_systemd && github.repository == 'hctty27/ai-commander' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-linux-systemd"
+      - name: Verify actual hosted systemd and fixture syntax
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/aic-mixed-linux-systemd"
+          sh -n scripts/install-remote-linux-current.sh
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("tests/online_install_linux_systemd.py").read_text())'
+          test "$(cat /proc/1/comm)" = systemd || { echo 'Runner lacks real systemd PID1; no host changes were attempted.'; exit 1; }
+      - name: Published package, actual isolated pairing, systemd enable/start/stop; no reboot
+        run: sudo python3 -u "$RUNNER_TEMP/aic-mixed-linux-systemd/tests/online_install_linux_systemd.py"
+
+  policy-persistence-runtime-native:
+    defaults:
+      run:
+        working-directory: agent
+    if: ${{ !inputs.real_systemd }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record exact checkout and separate format verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/head.txt
+          git rev-parse 'HEAD^{tree}' | tee evidence/tree.txt
+          git diff --exit-code
+          rustc +1.91.1 -vV | tee evidence/rustc.txt
+          if cargo +1.91.1 fmt --all --check > evidence/rustfmt.txt 2>&1; then
+            echo "format PASS" | tee evidence/fmt-verdict.txt
+          else
+            echo "format FAIL (separate; source unchanged)" | tee evidence/fmt-verdict.txt
+          fi
+          cat evidence/rustfmt.txt
+          git diff --exit-code
+      - name: Actual native Linux non-root tests and WSS runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          cargo +1.91.1 test --locked --lib local_policy_runtime_ --color never -- --nocapture 2>&1 | tee evidence/native-lib.txt
+          grep -F '1 passed; 0 failed;' evidence/native-lib.txt
+          cargo +1.91.1 test --locked --test local_policy_runtime local_policy_runtime_ --color never -- --nocapture 2>&1 | tee evidence/native-runtime.txt
+          grep -F '2 passed; 0 failed;' evidence/native-runtime.txt
+          cargo +1.91.1 test --locked --bin agent local_policy_launch_v1_serialization --color never -- --nocapture 2>&1 | tee evidence/cli.txt
+          grep -F '1 passed; 0 failed;' evidence/cli.txt
+          cargo +1.91.1 build --locked --bin agent --color never
+          python3 tests/local_policy_persistence_linux_wire.py target/debug/agent | tee evidence/actual-wire.txt
+          grep -F 'PASS native installed Linux v2 exact WSS lifecycle counts' evidence/actual-wire.txt
+          git diff --exit-code
+      - name: Build Windows actual runtime and native test executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json > evidence/lib-build.json
+          if ($LASTEXITCODE -ne 0) {
+              Get-Content evidence/lib-build.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' } | ForEach-Object { $_.message.rendered }
+              exit 1
+          }
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --test local_policy_runtime --no-run --message-format=json > evidence/runtime-build.json
+          if ($LASTEXITCODE -ne 0) {
+              Get-Content evidence/runtime-build.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' } | ForEach-Object { $_.message.rendered }
+              exit 1
+          }
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent local_policy_launch_v1_serialization --color never -- --nocapture | Tee-Object -FilePath evidence/cli.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path evidence/cli.txt -Pattern '1 passed; 0 failed;' -SimpleMatch)) { throw 'CLI test missing' }
+          & cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual disposable Windows standard user native tests and WSS runtime
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function TestExe([string]$path,[string]$targetName) {
+              $records = @(Get-Content -LiteralPath $path | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.profile.test -and $_.target.name -eq $targetName })
+              if ($records.Count -ne 1) { throw "expected one native test executable in $path" }
+              return $records[0].executable
+          }
+          $libTest = TestExe 'evidence/lib-build.json' 'ai_commander'
+          $runtimeTest = TestExe 'evidence/runtime-build.json' 'local_policy_runtime'
+          & tests/local_policy_persistence_windows_wire.ps1 -Agent target/debug/agent.exe -LibTest $libTest -RuntimeTest $runtimeTest | Tee-Object -FilePath evidence/actual-wire.txt
+          if (-not $?) { exit 1 }
+          if (-not (Select-String -Path evidence/actual-wire.txt -Pattern 'PASS actual Windows standard-account installed v2 WSS lifecycle counts' -SimpleMatch)) { throw 'actual native scope proof missing' }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Require clean formatter after native proof
+        shell: bash
+        run: grep -Fx 'format PASS' evidence/fmt-verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-policy-persistence-${{ runner.os }}
+          path: agent/evidence/
+          if-no-files-found: error
+
+  policy-runtime-runtime-native:
+    defaults:
+      run:
+        working-directory: agent
+    if: ${{ !inputs.real_systemd }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Committed source and separate format verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/head.txt
+          rustc +1.91.1 -vV | tee evidence/rustc.txt
+          if cargo +1.91.1 fmt --all --check > evidence/rustfmt.txt 2>&1; then
+            echo "format PASS" | tee evidence/fmt-verdict.txt
+          else
+            echo "format FAIL (separate; source unchanged)" | tee evidence/fmt-verdict.txt
+          fi
+          cat evidence/rustfmt.txt
+          git diff --exit-code
+      - name: Actual native Linux non-root tests and WSS runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          # Generic Linux cargo test already covers the integration/unit and CLI tests.
+          cargo +1.91.1 build --locked --bin agent --color never
+          python3 tests/local_policy_runtime_linux_wire.py target/debug/agent | tee evidence/actual-wire.txt
+          grep -F 'PASS native Linux actual WSS exact scope and restart counts' evidence/actual-wire.txt
+          git diff --exit-code
+      - name: Windows native lexical selector only (no Store/runtime activation)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 test --locked --no-default-features --features device-runtime --test local_policy_selector_platform local_policy_ --color never -- --nocapture 2>&1 | tee evidence/selector.txt
+          grep -F '1 passed; 0 failed;' evidence/selector.txt
+      - name: Build Windows actual runtime and native test executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json > evidence/lib-build.json
+          if ($LASTEXITCODE -ne 0) {
+              Get-Content evidence/lib-build.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' } | ForEach-Object { $_.message.rendered }
+              exit 1
+          }
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --test local_policy_runtime --no-run --message-format=json > evidence/runtime-build.json
+          if ($LASTEXITCODE -ne 0) {
+              Get-Content evidence/runtime-build.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' } | ForEach-Object { $_.message.rendered }
+              exit 1
+          }
+          & cargo +1.91.1 test --locked --no-default-features --features device-runtime --bin agent local_policy_additional_root_flags --color never -- --nocapture | Tee-Object -FilePath evidence/cli.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path evidence/cli.txt -Pattern '1 passed; 0 failed;' -SimpleMatch)) { throw 'CLI test missing' }
+          & cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual disposable Windows standard user native tests and WSS runtime
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function TestExe([string]$path,[string]$targetName) {
+              $records = @(Get-Content -LiteralPath $path | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.profile.test -and $_.target.name -eq $targetName })
+              if ($records.Count -ne 1) { throw "expected one native test executable in $path" }
+              return $records[0].executable
+          }
+          $libTest = TestExe 'evidence/lib-build.json' 'ai_commander'
+          $runtimeTest = TestExe 'evidence/runtime-build.json' 'local_policy_runtime'
+          & tests/local_policy_runtime_windows_wire.ps1 -Agent target/debug/agent.exe -LibTest $libTest -RuntimeTest $runtimeTest | Tee-Object -FilePath evidence/actual-wire.txt
+          if (-not $?) { exit 1 }
+          if (-not (Select-String -Path evidence/actual-wire.txt -Pattern 'PASS actual Windows standard-account WSS scope and restart counts' -SimpleMatch)) { throw 'actual native scope proof missing' }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Require clean formatter after native proof
+        shell: bash
+        run: grep -Fx 'format PASS' evidence/fmt-verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-policy-runtime-${{ runner.os }}
+          path: agent/evidence/
+          if-no-files-found: error
+
+  windows-installer-windows:
+    if: ${{ !inputs.real_systemd }}
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        working-directory: agent
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install-remote-windows.ps1).Path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'installer syntax error' }
+          (Get-FileHash -Algorithm SHA256 scripts/install-remote-windows.ps1).Hash
+          & tests/windows_online_install.ps1
+          if (-not $?) { exit 1 }
+
+  release-notice-agent-relay:
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+            cloud/target/debug
+          key: aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock','agent/Cargo.toml','agent/protocol/Cargo.toml','cloud/Cargo.lock','cloud/Cargo.toml') }}
+          restore-keys: |
+            aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - name: Record formatting independently of tests
+        id: formatting
+        shell: bash
+        run: |
+          if cargo +1.91.1 fmt --manifest-path agent/Cargo.toml --all -- --check && cargo +1.91.1 fmt --manifest-path cloud/Cargo.toml --all -- --check; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Real authenticated WebSocket and REST metadata boundary
+        run: |
+          cargo +1.91.1 test --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --lib release_version_tests -- --nocapture
+          cargo +1.91.1 test --manifest-path cloud/Cargo.toml --locked --lib device_release_notice_tests -- --nocapture
+      - name: Existing untagged client and MCP compatibility
+        run: |
+          env -u AIC_RELEASE_VERSION cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
+          cargo +1.91.1 build --manifest-path cloud/Cargo.toml --locked --bin server
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-untagged" --bin agent --bin server
+          python3 -u "$RUNNER_TEMP/aic-mixed-untagged/tests/device_metadata_parity.py"
+      - name: Actual explicit build stamp through real client pairing and connection
+        run: |
+          AIC_RELEASE_VERSION=v0.1.0-preview.0 cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-stamped" --bin agent --bin server
+          python3 -u "$RUNNER_TEMP/aic-mixed-stamped/tests/device_release_notice.py"
+      - name: Enforce recorded rustfmt
+        if: always()
+        run: test "${{ steps.formatting.outputs.passed }}" = true
+
+  upgrade-linux:
+    defaults:
+      run:
+        working-directory: agent
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --bin agent
+      - run: sudo python3 -u tests/online_install_linux_repeat.py target/debug/agent
+
+  upgrade-windows:
+    defaults:
+      run:
+        working-directory: agent
+    if: ${{ !inputs.real_systemd }}
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - name: Native standard-account repeat and conditional guarded upgrade
+        shell: powershell
+        run: .\tests\windows_online_upgrade.ps1 -CasAgent target/debug/agent.exe
+
+  windows-case-rename-original-and-native:
+    defaults:
+      run:
+        working-directory: agent
+    if: ${{ !inputs.real_systemd }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Record exact checked-out implementation and fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git diff --exit-code
+          for path in agent/src/agent_state.rs agent/src/agent_state_windows.rs agent/src/agent_state_windows_case_rename.rs agent/src/tools.rs agent/tests/windows_case_rename_candidate.ps1 agent/tests/windows_case_rename_primitive.ps1 agent/tests/windows_case_rename_reference.mjs; do
+            hash="$(git rev-parse "HEAD:$path")"
+            printf '%s %s\n' "$hash" "$path"
+          done
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: agent/frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build exact frozen original handlers
+        working-directory: agent/frozen-upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
+          if ((git rev-parse 'HEAD:package-lock.json') -ne '0252741defa29807519b3bad4524622fe72c08b6') { throw 'unexpected frozen dependency lock' }
+          node --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & .\node_modules\.bin\tsc.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+          key: aic-agent-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-win-case-primitive-${{ runner.arch }}-rust1.91.1-
+      - name: Build exact native library test with no runtime additions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $json=@(cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json)
+          if($LASTEXITCODE -ne 0){$json|Write-Output;exit 1}
+          $artifacts=@($json|ForEach-Object{ConvertFrom-Json -InputObject $_}|Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.target.kind -contains 'lib' -and $_.profile.test -and $_.executable})
+          if($artifacts.Count -ne 1){throw 'expected one exact library test executable'}
+          "AIC_CASE_PRIMITIVE_EXE=$($artifacts[0].executable)"|Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build actual native public Executor reference
+        run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --example file_view_reference
+      - name: Verify parent harness syntax using Windows PowerShell 5
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($path in @('tests/windows_case_rename_primitive.ps1','tests/windows_case_rename_candidate.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path,[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+      - name: Check frozen oracle syntax without running
+        run: node --check tests/windows_case_rename_reference.mjs
+      - name: Actual disposable standard-account no-replace primitive regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_case_rename_primitive.ps1 -Candidate $env:AIC_CASE_PRIMITIVE_EXE
+          if (-not $?) { exit 1 }
+      - name: Original-first public differential and exact authorization controls
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_case_rename_candidate.ps1 -Candidate target/debug/examples/file_view_reference.exe
+          if (-not $?) { exit 1 }
+      - run: cargo +1.91.1 fmt --all --check
+
+  windows-installer-v2-synthetic-v2:
+    defaults:
+      run:
+        working-directory: agent
+    if: ${{ !inputs.real_systemd }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Future-only candidate and exact test fixture syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($path in @('scripts/install-remote-windows-persistent-v2.ps1','scripts/windows-boot-task.ps1','tests/windows_oneclick_v2.ps1')){
+            $tokens=$null;$errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path,[ref]$tokens,[ref]$errors)|Out-Null
+            if($errors.Count){throw ($errors|Out-String)}
+          }
+          python -m py_compile tests/windows_oneclick_v2_mock_wire.py tests/windows_oneclick_v2_https_fetch.py
+          if($LASTEXITCODE -ne 0){exit 1}
+      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent/target/debug
+          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock', 'agent/Cargo.toml', 'agent/protocol/Cargo.toml') }}
+          restore-keys: |
+            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+      - run: cargo +1.91.1 fmt --all --check
+      - name: Compile actual native agent
+        run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+      - name: Synthetic static pins, isolated validated HTTPS and actual ordinary-account PS5 v2 native WSS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & tests/windows_oneclick_v2.ps1 -Agent target/debug/agent.exe
+          if (-not $?) { exit 1 }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit 1 }

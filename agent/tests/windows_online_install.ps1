@@ -3,7 +3,14 @@ param([string]$Installer = 'scripts/install-remote-windows.ps1')
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'Disposable CI runner required.' }
 $installerPath=(Resolve-Path -LiteralPath $Installer).Path
-$dashboardPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'frontend\src\dashboard-core.js'
+# The Agent and Cloud now live in separate workspaces. The historical
+# mixed-workspace fixture still has its dashboard under the same root.
+$workspace=Split-Path -Parent $PSScriptRoot
+$dashboardPath=Join-Path $workspace 'frontend\src\dashboard-core.js'
+if(-not(Test-Path -LiteralPath $dashboardPath -PathType Leaf)){
+    $dashboardPath=Join-Path (Split-Path -Parent $workspace) 'cloud\frontend\src\dashboard-core.js'
+}
+if(-not(Test-Path -LiteralPath $dashboardPath -PathType Leaf)){throw 'Exact dashboard source not found'}
 $dashboard=[IO.File]::ReadAllText($dashboardPath)
 $commandMatch=[regex]::Match($dashboard,'const installCommands=Object\.freeze\(\{linux:"(?:\\.|[^"\\])*",windows:("(?:\\.|[^"\\])*")\}\);')
 if(-not $commandMatch.Success){throw 'Could not extract exact dashboard copy command'}

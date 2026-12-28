@@ -6,23 +6,28 @@ binary, and source provenance from the release workflow.
 """
 import argparse, gzip, hashlib, io, json, os, pathlib, re, struct, tarfile, tomllib
 
-TAG = "v0.3.0"
-VERSION = TAG[1:]
-ARCHIVE = f"ai-commander-{TAG}-linux-x86_64-server.tar.gz"
+TAG = ""
+VERSION = ""
 PLATFORM = "linux-x86_64-musl"
 FILES = {
     "README.md": "README.md",
     "oauth-design.md": "docs/oauth-design.md",
     "LICENSE": "LICENSE",
 }
-NOTES = (
-    "# AI Commander v0.3.0 Cloud Server\n"
-    "Independent Rust Cloud relay and OAuth/OIDC server.\n"
-    "Supports multi-account email/Google sign-in, isolated per-account device management, "
-    "customizable 1-90 day OAuth client authorization, account-wide device pairing decoupled "
-    "from OAuth clients, localized Linux/Windows installer routes, and owner-controlled signed web updates.\n"
-    "Previous immutable v0.2.3 and earlier installer routes are preserved unchanged.\n"
-).encode("utf-8")
+def configure(tag):
+    global TAG, VERSION, ARCHIVE, NOTES
+    assert re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag) and tag != "v0.0.0"
+    TAG, VERSION = tag, tag[1:]
+    ARCHIVE = f"ai-commander-{TAG}-linux-x86_64-server.tar.gz"
+    NOTES = (
+        f"# AI Commander {TAG} Cloud Server\n"
+        "Independent Rust Cloud relay and OAuth/OIDC server.\n"
+        "Supports multi-account email/Google sign-in, isolated per-account device management, "
+        "customizable 1-90 day OAuth client authorization, account-wide device pairing decoupled "
+        "from OAuth clients, localized Linux/Windows installer routes, and owner-controlled signed web updates.\n"
+        "Previous immutable v0.2.3 and earlier installer routes are preserved unchanged.\n"
+    ).encode("utf-8")
+
 
 
 def sha(raw):
@@ -141,11 +146,13 @@ def verify(root, out, record=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["pack", "verify"])
+    parser.add_argument("--version", help="Stable tag, defaults to the exported Cargo package version")
     parser.add_argument("--root", type=pathlib.Path, required=True)
     parser.add_argument("--bin-dir", type=pathlib.Path)
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--record", type=pathlib.Path)
     args = parser.parse_args()
+    configure(args.version or "v" + tomllib.loads((args.root / "Cargo.toml").read_text())["package"]["version"])
     if args.operation == "pack":
         assert args.bin_dir is not None and args.record is None
         pack(args.root.resolve(strict=True), args.bin_dir, args.out)
