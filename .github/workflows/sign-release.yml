@@ -1,0 +1,108 @@
+name: Sign Official Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Stable release tag (e.g. v0.3.1)"
+        required: true
+        type: string
+      sequence:
+        description: "Monotonically increasing release sequence number (>= 1)"
+        required: true
+        type: string
+      valid_days:
+        description: "Manifest validity in days (1-90)"
+        required: false
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout signing script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            agent/scripts/sign_release.py
+
+      - name: Validate secret and inputs
+        env:
+          HAS_KEY: ${{ secrets.RELEASE_SIGNING_KEY_PEM != '' }}
+          VERSION: ${{ inputs.version }}
+          SEQUENCE: ${{ inputs.sequence }}
+          VALID_DAYS: ${{ inputs.valid_days }}
+        run: |
+          set -eu
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::error::Missing repository secret RELEASE_SIGNING_KEY_PEM. Generate one with: python3 agent/scripts/sign_release.py keygen --out release-signing-key.pem"
+            exit 1
+          fi
+          case "$VERSION" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::version must be a stable tag like v0.3.1"; exit 1 ;;
+          esac
+          case "$SEQUENCE" in
+            ''|*[!0-9]*|0) echo "::error::sequence must be a positive integer"; exit 1 ;;
+          esac
+          case "$VALID_DAYS" in
+            ''|*[!0-9]*|0) echo "::error::valid_days must be between 1 and 90"; exit 1 ;;
+          esac
+
+      - name: Download release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          gh release download "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$RUNNER_TEMP/release-assets" \
+            --pattern "ai-commander-${VERSION}-linux-x86_64-agent.tar.gz" \
+            --pattern "ai-commander-${VERSION}-windows-x64-agent.zip" \
+            || true
+          ls -la "$RUNNER_TEMP/release-assets"
+
+      - name: Sign official-release.json
+        env:
+          RELEASE_SIGNING_KEY_PEM: ${{ secrets.RELEASE_SIGNING_KEY_PEM }}
+          VERSION: ${{ inputs.version }}
+          SEQUENCE: ${{ inputs.sequence }}
+          VALID_DAYS: ${{ inputs.valid_days }}
+        run: |
+          set -eu
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/release-signing-key.pem"
+          OUT_FILE="$RUNNER_TEMP/official-release.json"
+          printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          set -- python3 agent/scripts/sign_release.py sign \
+            --key "$KEY_FILE" \
+            --version "$VERSION" \
+            --sequence "$SEQUENCE" \
+            --valid-days "$VALID_DAYS" \
+            --output "$OUT_FILE"
+
+          LINUX="$RUNNER_TEMP/release-assets/ai-commander-${VERSION}-linux-x86_64-agent.tar.gz"
+          WINDOWS="$RUNNER_TEMP/release-assets/ai-commander-${VERSION}-windows-x64-agent.zip"
+          [ -f "$LINUX" ] && set -- "$@" --linux-archive "$LINUX"
+          [ -f "$WINDOWS" ] && set -- "$@" --windows-archive "$WINDOWS"
+          "$@"
+
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-signing-key.pem"
+
+      - name: Upload signed manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-release-${{ inputs.version }}
+          path: ${{ runner.temp }}/official-release.json
+          retention-days: 30
