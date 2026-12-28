@@ -130,7 +130,9 @@ const configuredRepository=document.documentElement.dataset.releaseRepository;
 const releaseRepository=typeof configuredRepository==='string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(configuredRepository)?configuredRepository:'hctty27/ai-commander';
 const helpLink=document.getElementById('project-help');
 if(helpLink)helpLink.href='https://github.com/'+releaseRepository+'/blob/main/docs/help/pair-device.md';
-const installCommands=Object.freeze({linux:"curl -fsSL "+releaseOrigin+"/install/linux.sh | sh",windows:"irm "+releaseOrigin+"/install/windows.ps1 | iex"});
+// Official defaults remain exact for existing installers and local previews.
+const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh",windows:"irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex"});
+const configuredInstallCommands=releaseOrigin==='https://ai-commander.hcsi.cc'?installCommands:Object.freeze({linux:"curl -fsSL "+releaseOrigin+"/install/linux.sh | sh",windows:"irm "+releaseOrigin+"/install/windows.ps1 | iex"});
 const LOCALE_KEY='ai-commander.dashboard.locale';
 function initialLocale(){
  try{const saved=localStorage.getItem(LOCALE_KEY);if(saved==='zh-CN'||saved==='en')return saved}catch{}
@@ -479,7 +481,7 @@ function emailViewChanged(view){
  }
 }
 $('retry').onclick=initAuth;
-const pairView=mountPairPanel(locale,t,installCommands,
+const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  code=>request('/device/verify','POST',{user_code:code}),
  async (code,access)=>{const epoch=sessionEpoch;const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(!full&&access!==undefined)throw new UiError('Unexpected response');const body={user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body,undefined,epoch);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh(undefined,epoch)},
  async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
