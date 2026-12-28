@@ -1,0 +1,39 @@
+name: Update archive checks
+on:
+  push:
+    branches: [test/v030-archive]
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - name: Resolve only new dependencies and format
+        working-directory: agent
+        run: |
+          cargo metadata --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /dev/null
+          cargo fmt --all
+          git diff --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-sources
+          path: |
+            agent/Cargo.lock
+            agent/src/web_update.rs
+            agent/src/update_archive.rs
+          retention-days: 1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          prefix-key: cli
+      - run: cargo test --locked --manifest-path agent/Cargo.toml --lib web_update

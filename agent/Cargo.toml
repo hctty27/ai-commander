@@ -26,6 +26,7 @@ device-runtime = [
     "dep:subsetter",
     "dep:lopdf",
     "dep:flate2",
+    "dep:tar",
     "dep:image",
     "dep:png",
     "dep:image-webp",
@@ -98,6 +99,7 @@ yaml-rust2 = { version = "=0.10.4", default-features = false, optional = true }
 ttf-parser = { version = "=0.25.1", optional = true }
 subsetter = { version = "=0.2.6", default-features = false, optional = true }
 lopdf = { version = "0.38", default-features = false, optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
 flate2 = { version = "1", optional = true }
 image = { version = "=0.25.9", default-features = false, features = ["jpeg","png","bmp"], optional = true }
 png = { version = "=0.18.1", optional = true, default-features = false }
