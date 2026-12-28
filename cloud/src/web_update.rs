@@ -6,8 +6,17 @@ use ai_commander_protocol::official_update::{
     VerifiedRelease, parse_update_frame, verify_release,
 };
 
+// Production Ed25519 publisher public key (SHA-256 key ID:
+// 4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef).
+#[allow(dead_code)]
+const PUBLISHER_PUBLIC_KEY: [u8; 32] = [
+    10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45, 205,
+    130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161,
+];
+
 // A release build pins the independently reviewed public key and exact
-// signed envelope together. No runtime configuration or HTTP fallback.
+// signed envelope together. Enable once official-release.json is signed via
+// .github/workflows/sign-release.yml.
 const RELEASE: Option<(&[u8; 32], &[u8])> = None;
 
 fn now() -> u64 {

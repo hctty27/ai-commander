@@ -68,7 +68,11 @@ cloud=base/'cloud/src/web_update.rs'
 cloud.write_text(one(cloud.read_text(), 'const RELEASE: Option<(&[u8; 32], &[u8])> = None;',
     'const RELEASE: Option<(&[u8; 32], &[u8])> = Some((&'+str(list(pub))+', include_bytes!("../../public/install/official-release.json")));'))
 agent=base/'agent/src/web_update.rs'
-raw=one(agent.read_text(),'const POLICY: Option<Policy> = None;',"""
+raw=one(agent.read_text(),"""const POLICY: Option<Policy> = Some(Policy {
+    key: PUBLISHER_PUBLIC_KEY,
+    sequence_floor: durable_sequence_floor,
+    handoff: stage_verified_handoff,
+});""","""
 const POLICY: Option<Policy> = Some(Policy {
     key: PUBLIC_KEY,
     sequence_floor: |_,_| Some(1),

@@ -26,14 +26,23 @@ pub(super) struct Policy {
     ) -> Result<()>,
 }
 
-const POLICY: Option<Policy> = None;
+// Production Ed25519 publisher public key (SHA-256 key ID:
+// 4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef).
+const PUBLISHER_PUBLIC_KEY: [u8; 32] = [
+    10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45, 205,
+    130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161,
+];
 
-#[allow(dead_code)]
+const POLICY: Option<Policy> = Some(Policy {
+    key: PUBLISHER_PUBLIC_KEY,
+    sequence_floor: durable_sequence_floor,
+    handoff: stage_verified_handoff,
+});
+
 fn durable_sequence_floor(local: &ValidatedOsUserLaunch, _pair: &OsUserPairRecord) -> Option<u64> {
     crate::auto_update::read_sequence_floor(local.protected_paths().first()?)
 }
 
-#[allow(dead_code)]
 fn stage_verified_handoff(
     local: &ValidatedOsUserLaunch,
     pair: &OsUserPairRecord,
