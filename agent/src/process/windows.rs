@@ -413,15 +413,18 @@ pub(super) fn spawn_os_user(
     let (exe, line_str) = if shell_name.eq_ignore_ascii_case("cmd.exe") {
         let cmd_exe = sys.join("cmd.exe");
         ensure!(cmd_exe.is_file(), "trusted system cmd.exe is unavailable");
-        let exe_s = cmd_exe.to_str().context("non-Unicode cmd.exe path")?;
-        (cmd_exe, format!("{} /d /c {}", quote(exe_s), cmd))
+        let line = {
+            let exe_s = cmd_exe.to_str().context("non-Unicode cmd.exe path")?;
+            format!("{} /d /c {}", quote(exe_s), cmd)
+        };
+        (cmd_exe, line)
     } else if shell_name.eq_ignore_ascii_case("pwsh.exe") {
         let pwsh_exe = find_pwsh().context("pwsh.exe is not installed")?;
-        let exe_s = pwsh_exe.to_str().context("non-Unicode pwsh.exe path")?;
-        (
-            pwsh_exe,
-            format!("{} -NoProfile -Command {}", quote(exe_s), quote(cmd)),
-        )
+        let line = {
+            let exe_s = pwsh_exe.to_str().context("non-Unicode pwsh.exe path")?;
+            format!("{} -NoProfile -Command {}", quote(exe_s), quote(cmd))
+        };
+        (pwsh_exe, line)
     } else {
         ensure!(
             ps_exe.is_file(),
