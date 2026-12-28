@@ -470,26 +470,14 @@ stop_existing_gracefully() {
     done
     return 1
 }
-web_updates=0
-save_web_update_consent() {
-    [ "$web_updates" = 1 ] || return 0
-    if ! "$prefix/agent" remote --allow-web-updates --prefix "$prefix" >/dev/null; then
-        if [ "$chinese" = 1 ]; then fail '无法保存网页更新授权，请在本机检查配对和安装目录。'; fi
-        fail 'Could not save web update permission. Check the local pairing and installation directory.'
-    fi
-    if [ "$chinese" = 1 ]; then printf '%s\n' '已为当前配对保存网页更新授权。'
-    else printf '%s\n' 'Web update permission saved for this pairing.'; fi
-}
 confirm_local_operation() {
     if [ "$chinese" = 1 ]; then
-        printf '%s\n' 'y 继续（保留原设置，新配对默认关闭）' 'u 继续并允许设备所有者今后通过网页安装官方签名更新并重启服务' >/dev/tty || fail 'Local terminal required.'
-        printf '回车取消 [y/u/N] ' >/dev/tty || fail 'Local terminal required.'
+        printf 'y 继续（默认允许官方签名网页更新，保留已有设置），回车取消 [y/N] ' >/dev/tty || fail 'Local terminal required.'
     else
-        printf '%s\n' 'y  Continue (keep current setting, off for new pairs)' 'u  Also let the owner install official signed updates and restart the service from the web in future' >/dev/tty || fail 'Local terminal required.'
-        printf 'Enter to cancel [y/u/N] ' >/dev/tty || fail 'Local terminal required.'
+        printf 'y Continue (official signed web updates on by default; keeps existing setting), Enter to cancel [y/N] ' >/dev/tty || fail 'Local terminal required.'
     fi
     IFS= read -r answer </dev/tty || fail 'No local confirmation.'
-    case "$answer" in y|Y) web_updates=0;; u|U) web_updates=1;; *) fail "$1";; esac
+    case "$answer" in y|Y) ;; *) fail "$1";; esac
 }
 start_existing_verified() {
     existing_stopped || return 1
@@ -559,7 +547,6 @@ if [ "$existing" = 1 ]; then
         fail 'Pairing status unavailable or unverified. No credentials were removed and no pairing was attempted.'
     case "$status" in
         'Verified OS-user pairing status: paired.')
-            save_web_update_consent
             if [ "$was_running" = 1 ]; then
                 start_existing_verified || fail 'Upgraded pairing retained; authenticated service restart not confirmed.'
                 if [ "$chinese" = 1 ]; then printf 'AI Commander %s 已更新并使用原配对验证在线。\n' "$version"
@@ -582,7 +569,6 @@ if [ "$existing" = 1 ]; then
             # can be stopped or replaced by this flow.
             stop_existing_gracefully || fail 'The verified service did not stop gracefully; no pairing repair performed.'
             "$installed" remote --repair-os-user-pair --prefix "$prefix" || fail 'Pairing repair not confirmed; service left stopped. Inspect the local pairing state before retrying.'
-            save_web_update_consent
             probe_log="$tmp/repair-probe.log"
             if ! timeout --foreground --signal=TERM 300s "$installed" remote --probe-os-user-ready --prefix "$prefix" >"$probe_log" 2>&1 ||
                 ! grep -Fxq 'Verified native OS-user readiness probe completed and stopped.' "$probe_log"; then
@@ -645,7 +631,6 @@ private_exact "$prefix/os-user-pair.json" 600 || fail 'Missing private dormant p
 "$prefix/agent" remote --verify-os-user --prefix "$prefix" || fail 'Dormant grant verification failed; no service started.'
 verify_install || fail 'Installation changed during grant verification; no activation.'
 [ ! -e "$prefix/state" ] && [ ! -L "$prefix/state" ] || fail 'Unexpected active state; inspect manually.'
-save_web_update_consent
 # The verified native probe authenticates ReadyAck and control Ping/Pong,
 # executes no jobs, then closes and proves its own runtime cleanup. Require
 # exact success and marker; do not infer readiness from a process being alive.

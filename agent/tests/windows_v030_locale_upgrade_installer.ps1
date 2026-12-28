@@ -1,4 +1,4 @@
-﻿# Actual v0.2.3 public installed receipt -> v0.3.0 synthetic future package.
+# Actual v0.2.3 public installed receipt -> v0.3.0 synthetic future package.
 # Product startup task registration is real. Hosted synthetic account lacks
 # a WTS interactive sign-in, so exact rollback is the expected honest result.
 param([Parameter(Mandatory=$true)][string]$Agent,[Parameter(Mandatory=$true)][string]$Tray)
@@ -157,9 +157,9 @@ try{
  $global:Answers=@('n');$cancelled=$false
  try{& (Join-Path $base 'approved.ps1') -LoginStartup -Locale en}catch{$cancelled=$_.Exception.Message -eq 'Cancelled; no installation, upgrade, stop or startup change.'}
  Assert ($cancelled -and $global:Prompts -eq 1 -and $global:Downloads -eq 0 -and (Digest $installed) -ceq $oldHash -and (Digest $pair) -ceq $pairHash -and (Digest $launch) -ceq $oldLaunch -and (Digest $trayExe) -ceq $oldTrayHash -and (TaskPreserved) -and (Digest $reopen) -ceq $reopenHash -and -not(Test-Path -LiteralPath $localePath)) 'one n cancellation before package, stop or language preference preserves actual old revoked pair and startup'
- $global:Answers=@('U');$failed=''
+ $global:Answers=@('y');$failed=''
  try{& (Join-Path $base 'approved.ps1') -LoginStartup -Locale zh}catch{$failed=$_.Exception.Message;Write-Output ('ACTUAL_DEMAND_RESULT '+$failed)}
- Assert ($global:Prompts -eq 2 -and $global:Downloads -eq 1 -and $global:Answers.Count -eq 0) 'one explicit local U authorizes exact upgrade and conditional authenticated revoked re-pair, no second prompt'
+ Assert ($global:Prompts -eq 2 -and $global:Downloads -eq 1 -and $global:Answers.Count -eq 0) 'one explicit local y authorizes exact upgrade and conditional authenticated revoked re-pair, no second prompt'
  Assert ([IO.File]::ReadAllText($localePath) -ceq ('zh'+[char]10)) 'actual user selected Chinese language persisted separately'
  $localeHash=Digest $localePath;$localeTime=[IO.File]::GetLastWriteTimeUtc($localePath)
  $acl=[IO.File]::GetAccessControl($localePath);$rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
@@ -167,8 +167,13 @@ try{
  $newPair=Get-Content -LiteralPath $pair -Raw|ConvertFrom-Json;$newPairHash=Digest $pair
  Assert ((Digest $installed) -ceq $newHash -and $newPair.device_id -ceq $ready.new_id -and $newPairHash -cne $pairHash -and (Digest $trayExe) -ceq $trayHash) 'actual revoked old pair repaired to distinct ID and exact new tray'
  $webPath=Join-Path $prefix 'web-update-consent'
+ Assert (-not(Test-Path -LiteralPath $webPath)) 'default-on web updates need no consent file'
+ $result=@(& $installed remote --web-update-status --prefix $prefix)
+ Assert ($LASTEXITCODE -eq 0 -and $result -ccontains 'Web updates: enabled.') 'separate process observes default-on web updates'
+ $result=@(& $installed remote --allow-web-updates --prefix $prefix)
+ Assert ($LASTEXITCODE -eq 0 -and $result -ccontains 'Web updates: enabled.') 'explicit pairing-bound record can still be written'
  $webHash=Digest $webPath
- Assert (([IO.File]::ReadAllText($webPath) -cmatch '^v1 [0-9a-f]{64}\n\z')) 'explicit U saved a pairing-bound decision'
+ Assert (([IO.File]::ReadAllText($webPath) -cmatch '^v1 [0-9a-f]{64}\n\z')) 'explicit allow saved a pairing-bound decision'
  $webAcl=[IO.File]::GetAccessControl($webPath)
  Assert ($webAcl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ceq $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -and $webAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $sid) 'permission has the same private ACL and owner as the native language preference'
  $decisionTime=[IO.File]::GetLastWriteTimeUtc($webPath)

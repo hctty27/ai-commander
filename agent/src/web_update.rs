@@ -28,6 +28,52 @@ pub(super) struct Policy {
 
 const POLICY: Option<Policy> = None;
 
+#[allow(dead_code)]
+fn durable_sequence_floor(local: &ValidatedOsUserLaunch, _pair: &OsUserPairRecord) -> Option<u64> {
+    crate::auto_update::read_sequence_floor(local.protected_paths().first()?)
+}
+
+#[allow(dead_code)]
+fn stage_verified_handoff(
+    local: &ValidatedOsUserLaunch,
+    pair: &OsUserPairRecord,
+    permit: CommitPermit,
+    release: VerifiedRelease,
+    components: update_archive::Package,
+) -> Result<()> {
+    let prefix = local
+        .protected_paths()
+        .first()
+        .context("missing installation prefix")?;
+    ensure!(
+        permit.intent().device_id == pair.device_id(),
+        "update permit device mismatch"
+    );
+    let platform = match std::env::consts::OS {
+        "linux" => ReleasePlatform::Linux,
+        "windows" => ReleasePlatform::Windows,
+        _ => anyhow::bail!("unsupported platform for auto-update"),
+    };
+    let artifact = release
+        .artifact(platform)
+        .context("missing platform artifact")?;
+    let version = release.version().canonical();
+    let request_id = permit.intent().request_id.to_string();
+    crate::auto_update::stage_update(
+        prefix,
+        crate::auto_update::StagedPayload {
+            agent: &components.agent,
+            tray: components.tray.as_deref(),
+            boot_helper: components.boot_helper.as_deref(),
+            new_sha256: artifact.agent().sha256(),
+            new_version: &version,
+            new_sequence: release.sequence(),
+            request_id: &request_id,
+        },
+    )?;
+    Ok(())
+}
+
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }

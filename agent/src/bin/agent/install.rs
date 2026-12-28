@@ -1045,6 +1045,9 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         }
         #[cfg(target_os = "linux")]
         if let Some(mode) = operation.runtime_mode() {
+            if mode != ai_commander::full_runtime_client::RuntimeMode::Probe {
+                let _ = ai_commander::auto_update::recover_incomplete(&prefix);
+            }
             let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
                 config.version,
                 receipt,
@@ -1059,6 +1062,24 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
                 &prefix,
             )?;
             run_os_user_runtime(base, local, &paired, recheck, mode)?;
+            if ai_commander::auto_update::has_pending_update(&prefix) {
+                let resume = mode == ai_commander::full_runtime_client::RuntimeMode::Resume;
+                drop(held_pair);
+                drop(binary);
+                drop(prefix_dir);
+                match ai_commander::auto_update::apply_update_with_probe(
+                    &prefix,
+                    ai_commander::auto_update::run_readiness_probe,
+                )? {
+                    ai_commander::auto_update::ApplyResult::Applied { version, sequence } => {
+                        println!("Updated to {version} (sequence {sequence}); restarting.");
+                    }
+                    ai_commander::auto_update::ApplyResult::RolledBack { reason } => {
+                        eprintln!("Update rolled back to previous version: {reason}");
+                    }
+                }
+                return ai_commander::auto_update::exec_resume(&prefix, resume);
+            }
             check_binary(&mut binary)?;
             return Ok(());
         }

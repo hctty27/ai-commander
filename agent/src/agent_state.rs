@@ -83,8 +83,8 @@ pub const WEB_UPDATE_CONSENT_FILE: &str = "web-update-consent";
 pub const WEB_UPDATE_CONSENT_LIMIT: u64 = 68;
 
 impl OsUserPairRecord {
-    // Bind the local decision to the entire credential and OS grant. The
-    // executable hash is intentionally excluded so an upgrade keeps consent.
+    // Bind an explicit opt-in record to the entire credential and OS grant.
+    // The executable hash is intentionally excluded so an upgrade keeps it.
     pub fn web_update_decision(&self, enabled: bool) -> anyhow::Result<Vec<u8>> {
         use sha2::{Digest, Sha256};
         if !enabled {
@@ -97,42 +97,55 @@ impl OsUserPairRecord {
         Ok(format!("v1 {digest:x}\n").into_bytes())
     }
 
+    // Absent consent file defaults to enabled for official signed updates.
+    // Any existing record must match the current pairing's opt-in digest;
+    // "off\n", stale pairing digests, empty/corrupt files, or invalid
+    // permissions fail closed.
     #[cfg(any(target_os = "linux", windows))]
     pub fn web_updates_allowed(&self, prefix: &std::path::Path) -> bool {
         let Ok(expected) = self.web_update_decision(true) else {
             return false;
         };
-        read_web_update_consent(prefix).is_ok_and(|bytes| bytes == expected)
+        match read_web_update_consent(prefix) {
+            Ok(None) => true,
+            Ok(Some(bytes)) => bytes == expected,
+            Err(_) => false,
+        }
     }
 }
 
 // Called only under the validated installation guard. Never follow a link
 // or wait on a pipe in the Agent receive loop.
 #[cfg(target_os = "linux")]
-fn read_web_update_consent(prefix: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+fn read_web_update_consent(prefix: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(prefix.join(WEB_UPDATE_CONSENT_FILE))?;
+        .open(prefix.join(WEB_UPDATE_CONSENT_FILE))
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let m = file.metadata()?;
     anyhow::ensure!(
         m.is_file()
             && m.uid() == unsafe { libc::geteuid() }
             && m.nlink() == 1
             && m.mode() & 0o7777 == 0o600
-            && m.len() == WEB_UPDATE_CONSENT_LIMIT,
+            && m.len() <= WEB_UPDATE_CONSENT_LIMIT,
         "invalid private web update permission"
     );
     let mut bytes = Vec::new();
     file.take(WEB_UPDATE_CONSENT_LIMIT + 1)
         .read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 #[cfg(windows)]
-fn read_web_update_consent(prefix: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+fn read_web_update_consent(prefix: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
     WindowsInstallPrefix::open_existing(prefix)?.read_web_update_consent()
 }
 
@@ -154,3 +167,87 @@ pub use platform::{
     BoundInstalledExecutable, InstallRecord, InstalledExecutable, MappedArtifact,
     WindowsInstallPrefix,
 };
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn sample_pair(device_id: Uuid, token_byte: u8) -> OsUserPairRecord {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let uid = unsafe { libc::geteuid() };
+        let token = URL_SAFE_NO_PAD.encode([token_byte; 32]);
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "local_receipt": {
+                "access_mode": "os-user",
+                "consent_version": 1,
+                "consent_subject": format!("uid:{uid}"),
+                "cwd": "/tmp",
+                "relay_origin": "https://ai-commander.hcsi.cc"
+            },
+            "device_id": device_id,
+            "device_token": token,
+            "access_grant": {
+                "mode": "full_current_account_v1",
+                "grant_id": Uuid::new_v4(),
+                "epoch": 1,
+                "client_id_digest": "a".repeat(64)
+            }
+        }))
+        .expect("valid sample pair")
+    }
+
+    fn write_private(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).expect("write consent");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    }
+
+    #[test]
+    fn web_updates_default_on_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("aic-consent-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("create temp dir");
+        let path = dir.join(WEB_UPDATE_CONSENT_FILE);
+        let pair = sample_pair(Uuid::new_v4(), 1);
+        let other = sample_pair(Uuid::new_v4(), 2);
+
+        // Absent file defaults to enabled.
+        assert!(pair.web_updates_allowed(&dir));
+
+        // Explicit opt-out disables.
+        write_private(&path, &pair.web_update_decision(false).unwrap());
+        assert!(!pair.web_updates_allowed(&dir));
+
+        // Empty file fails closed.
+        write_private(&path, b"");
+        assert!(!pair.web_updates_allowed(&dir));
+
+        // Matching opt-in enables; stale/other pairing digest fails closed.
+        let allow = pair.web_update_decision(true).unwrap();
+        write_private(&path, &allow);
+        assert!(pair.web_updates_allowed(&dir));
+        assert!(!other.web_updates_allowed(&dir));
+
+        // Trailing byte / oversized / bad mode / hardlink / symlink fail closed.
+        let mut corrupt = allow.clone();
+        corrupt.push(b'x');
+        write_private(&path, &corrupt);
+        assert!(!pair.web_updates_allowed(&dir));
+
+        write_private(&path, &allow);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!pair.web_updates_allowed(&dir));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let alias = dir.join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(!pair.web_updates_allowed(&dir));
+        std::fs::remove_file(&alias).unwrap();
+
+        std::fs::rename(&path, &alias).unwrap();
+        symlink(&alias, &path).unwrap();
+        assert!(!pair.web_updates_allowed(&dir));
+
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+}

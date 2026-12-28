@@ -176,6 +176,7 @@ enum RuntimeExit {
     LocalStop,
     Revoked,
     Shutdown,
+    UpdateStaged,
     Closed,
     Retry,
     Conflict,
@@ -189,6 +190,7 @@ impl std::fmt::Display for RuntimeInterrupted {
             RuntimeExit::LocalStop => "local runtime stop",
             RuntimeExit::Revoked => "runtime authorization revoked",
             RuntimeExit::Shutdown => "runtime stopped by owner",
+            RuntimeExit::UpdateStaged => "staged official signed update; restarting",
             RuntimeExit::Closed => "runtime connection closed",
             RuntimeExit::Retry => "transient runtime transport failure",
             RuntimeExit::Conflict => "runtime device already connected",
@@ -632,6 +634,13 @@ async fn run_session(
                                 }
                                 UpdateFrame::Commit { .. } => {
                                     updates.take().context("update already consumed")?.commit(local, paired, &frame)?;
+                                    if local
+                                        .protected_paths()
+                                        .first()
+                                        .is_some_and(|prefix| crate::auto_update::has_pending_update(prefix))
+                                    {
+                                        return Err(interrupted(RuntimeExit::UpdateStaged));
+                                    }
                                 }
                                 _ => anyhow::bail!("unexpected update response"),
                             }
@@ -743,7 +752,10 @@ pub async fn run(
                     return Err(error.context("native readiness probe did not complete"));
                 }
                 match exit {
-                    RuntimeExit::LocalStop | RuntimeExit::Revoked | RuntimeExit::Shutdown => {
+                    RuntimeExit::LocalStop
+                    | RuntimeExit::Revoked
+                    | RuntimeExit::Shutdown
+                    | RuntimeExit::UpdateStaged => {
                         println!("{}", RuntimeInterrupted(exit));
                         return Ok(());
                     }

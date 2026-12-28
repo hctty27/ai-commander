@@ -1,4 +1,4 @@
-﻿# Test-only exact candidate installer contract. Product pin remains disabled.
+# Test-only exact candidate installer contract. Product pin remains disabled.
 param([string]$Path='scripts/install-remote-windows-v0.3.0-candidate.ps1')
 $ErrorActionPreference='Stop'
 $raw=[IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path,[Text.UTF8Encoding]::new($false,$true))
@@ -34,11 +34,11 @@ function Read-Host([string]$Prompt){
 foreach($locale in @('zh','en')){
  $script:chosenLocale=$locale
  foreach($op in @('INSTALL','UPGRADE','RECOVER','REPAIR')){
-  foreach($answer in @('u','y','U','Y','n','N','','UPGRADE','yes',' y ')){
+  foreach($answer in @('y','Y','u','U','n','N','','UPGRADE','yes',' y ')){
    $global:FixturePrompts=0;$global:FixtureAnswer=$answer;$global:FixtureEof=$false
    $accepted=$false
    try{ConfirmLocalOperation $op;$accepted=$true}catch{}
-   if($global:FixturePrompts -ne 1 -or $accepted -ne ($answer -cin @('y','Y','u','U')) -or $script:allowWebUpdates -ne ($answer -cin @('u','U')) -or !$global:FixturePrompt.Contains('[y/u/N]')){throw 'one exact y/u/N prompt contract mismatch'}
+   if($global:FixturePrompts -ne 1 -or $accepted -ne ($answer -cin @('y','Y')) -or !$global:FixturePrompt.Contains('[y/N]')){throw 'one exact y/N prompt contract mismatch'}
    if($locale -ceq 'zh' -and !$global:FixturePrompt.Contains('继续')){throw 'missing localized local prompt'}
   }
   $global:FixturePrompts=0;$global:FixtureEof=$true;$accepted=$false
@@ -46,7 +46,7 @@ foreach($locale in @('zh','en')){
   if($accepted -or $global:FixturePrompts -ne 1){throw 'EOF confirmation did not cancel'}
  }
 }
-Assert $true 'actual exact local helper one prompt, u/U only opts in for every mode and both languages; lowercase/uppercase N, empty, EOF, long word and arbitrary input cancel'
+Assert $true 'actual exact local helper one prompt, y/Y only continues with default-on web updates for every mode and both languages; u/U, n/N, empty, EOF, long word and arbitrary input cancel'
 $invocations=@($ast.FindAll({param($x) $x -is [Management.Automation.Language.CommandAst] -and $x.GetCommandName() -ceq 'ConfirmLocalOperation'},$true))
 Assert ($invocations.Count -eq 1) 'actual canonical script contains one explicit local operation confirmation'
 $approval=$raw.IndexOf('ConfirmLocalOperation $operation')

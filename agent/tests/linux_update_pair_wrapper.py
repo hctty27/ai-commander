@@ -195,7 +195,7 @@ esac
                     if select.select([master],[],[],.1)[0]:
                         try:out.extend(os.read(master,8192))
                         except OSError:break
-                    if not sent and answer is not None and any(prompt in out for prompt in (b"Type install to confirm: ",b"Type upgrade to confirm: ",b"Type repair to confirm: ",b"[y/N] ",b"[y/u/N] ")):
+                    if not sent and answer is not None and any(prompt in out for prompt in (b"Type install to confirm: ",b"Type upgrade to confirm: ",b"Type repair to confirm: ",b"[y/N] ")):
                         os.write(master,(answer+"\n").encode());sent=True
                     if not paired:
                         match=re.search(rb"^Pairing code: ([A-F0-9]{12})\r?$",out,re.MULTILINE)
@@ -251,7 +251,7 @@ esac
             fix=fixture("approved",reuse=fix)
             rc,out=invoke(fix,"n")
             check("upgrade cancellation retains exact old image/pair and running service",rc!=0 and "Cancelled" in out and before==snap(prefix) and verified_pid()==old_pid and online(device_id))
-            rc,out=invoke(fix,"U")
+            rc,out=invoke(fix,"y")
             if rc!=0:
                 print("UPGRADE WRAPPER FAILURE",rc,re.sub(r"[A-Za-z0-9_-]{12,}","[redacted]",out)[-2500:],flush=True)
                 print("ISOLATED MANAGER",{"pid":(manager/"pid").read_text() if (manager/"pid").exists() else None,
@@ -261,7 +261,7 @@ esac
             check("actual user upgrade command gracefully stops and verifies same device",rc==0 and "upgraded and verified online" in out and len(codes)==1 and sha(installed)==inner and pair.read_bytes()==old_pair and pair.stat().st_ino==old_inode and online(device_id))
             check("confirmed upgrade creates exact current-account launcher and PATH fallback",cli.is_symlink() and cli.lstat().st_uid==uid and cli.readlink()==installed and "PATH does not resolve" in out)
             permission=prefix/"web-update-consent"
-            check("explicit U stores one private pairing decision", re.fullmatch(rb"v1 [a-f0-9]{64}\n",permission.read_bytes()) is not None and permission.stat().st_uid==uid and stat.S_IMODE(permission.stat().st_mode)==0o600)
+            check("single y upgrade keeps default-on web updates without a consent file",not permission.exists())
             locale_file=prefix/"installer-locale"
             check("confirmed upgrade persists exact private English locale",locale_file.read_bytes()==b"en\n" and locale_file.stat().st_uid==uid and stat.S_IMODE(locale_file.stat().st_mode)==0o600)
             cli_stamp=(cli.lstat().st_ino,cli.readlink())
@@ -276,7 +276,12 @@ esac
                 result=subprocess.run([str(installed),"remote","--web-update-status","--prefix",str(prefix)],
                                       capture_output=True,env=env,cwd=work,timeout=15)
                 return result.returncode==0 and result.stdout.strip()==f"Web updates: {state}.".encode()
-            check("same pairing retains opt-in on disk",verified_permission("enabled"))
+            check("same pairing defaults to enabled on disk",verified_permission("enabled"))
+            allow_result=subprocess.run([str(installed),"remote","--allow-web-updates","--prefix",str(prefix)],
+                                        capture_output=True,env=env,cwd=work,timeout=15)
+            check("explicit allow stores one private pairing decision",
+                  allow_result.returncode==0 and re.fullmatch(rb"v1 [a-f0-9]{64}\n",permission.read_bytes()) is not None and permission.stat().st_uid==uid and stat.S_IMODE(permission.stat().st_mode)==0o600)
+            before=snap(prefix)
             rc,out=invoke(fix,"n")
             check("revoked repair local cancellation preserves exact pairing and unit",rc!=0 and "revoked." in out and "Cancelled" in out and snap(prefix)==before and len(codes)==1 and not online(device_id))
             rc,out=invoke(fix,"y")
@@ -296,7 +301,7 @@ esac
             assert cli.is_symlink() and cli.readlink()==prefix/"agent"
             cli.unlink();cli_dir.rmdir()
             check("only exact fixture installation/launcher removed after revocation",not prefix.exists() and not cli.exists())
-            # Same new canonical one-click, fresh installation asks y/u/N once,
+            # Same new canonical one-click, fresh installation asks y/N once,
             # uses actual account, creates the launcher only after signed ready.
             localized_source=candidate.replace("#!/bin/sh\n","#!/bin/sh\nAIC_INSTALL_LOCALE=zh\n",1)
             invalid_source=candidate.replace("#!/bin/sh\n","#!/bin/sh\nAIC_INSTALL_LOCALE=invalid\n",1)
@@ -306,13 +311,13 @@ esac
             fresh_fix=fixture("fresh-approved",localized_source)
             home,work,manager,prefix,env=fresh_fix
             marker=work/"fresh-proof.txt";marker.write_text("ACTUAL NATIVE WRAPPER SENTINEL")
-            rc,out=invoke(fresh_fix,"u" if is_root else "y")
+            rc,out=invoke(fresh_fix,"y")
             if rc!=0:print("FRESH WRAPPER FAILURE",rc,re.sub(r"[A-Za-z0-9_-]{12,}","[redacted]",out)[-2500:],flush=True)
             local=json.loads((prefix/"launch.json").read_text())
             saved=json.loads((prefix/"os-user-pair.json").read_text());device_id=saved["device_id"]
             # Diagnose every originally required condition separately; do
             # not short-circuit root signed selected-client/readiness checks.
-            check("fresh install only opts in for u", (prefix/"web-update-consent").exists()==is_root)
+            check("fresh install defaults to enabled without a consent file", not (prefix/"web-update-consent").exists())
             fresh_checks={
                 "rc_zero":rc==0,"authenticated_probe":PROBE in out,"three_distinct_codes":len(codes)==3,
                 "installed_same_uid":local["os_user_grant"]["consent_subject"]==f"uid:{uid}",

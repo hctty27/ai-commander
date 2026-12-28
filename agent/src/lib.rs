@@ -62,5 +62,7 @@ mod os_user_identity;
 
 // Canonical public schemas and transport are shared independently of either runtime.
 pub use ai_commander_protocol::{local_tool_catalog, public_net, tls_client, wire};
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+pub mod auto_update;
 #[cfg(all(feature = "device-runtime", target_os = "linux"))]
 pub mod linux_update;

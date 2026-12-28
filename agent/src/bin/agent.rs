@@ -548,6 +548,8 @@ fn main() -> Result<()> {
         Some("upgrade") => install::upgrade(&args[2..]),
         #[cfg(windows)]
         Some("upgrade") => install_windows::upgrade(&args[2..]),
+        #[cfg(any(target_os = "linux", windows))]
+        Some("apply-update") => ai_commander::auto_update::apply_update_cli(&args[2..]),
         #[cfg(windows)]
         Some("upgrade-tray") => install_windows::upgrade_tray(&args[2..]),
         #[cfg(windows)]

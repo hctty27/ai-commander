@@ -1136,9 +1136,9 @@ impl WindowsInstallPrefix {
         }))
     }
 
-    pub fn read_web_update_consent(&self) -> anyhow::Result<Vec<u8>> {
+    pub fn read_web_update_consent(&self) -> anyhow::Result<Option<Vec<u8>>> {
         let record = self.record(crate::agent_state::WEB_UPDATE_CONSENT_FILE, 68, false)?;
-        Ok(record.map(|r| r.bytes().to_vec()).unwrap_or_default())
+        Ok(record.map(|r| r.bytes().to_vec()))
     }
 
     pub fn write_web_update_consent(&self, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1156,7 +1156,7 @@ impl WindowsInstallPrefix {
             Ok(())
         })?;
         ensure!(
-            self.read_web_update_consent()? == bytes,
+            self.read_web_update_consent()?.as_deref() == Some(bytes),
             "web update permission not saved"
         );
         Ok(())

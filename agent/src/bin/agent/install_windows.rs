@@ -455,6 +455,9 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             Ok(())
         };
         if let Some(mode) = operation.runtime_mode() {
+            if mode != ai_commander::full_runtime_client::RuntimeMode::Probe {
+                let _ = ai_commander::auto_update::recover_incomplete(prefix.path());
+            }
             let local = ai_commander::full_runtime_client::ValidatedOsUserLaunch::from_installed(
                 config.version,
                 receipt,
@@ -469,6 +472,15 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
                 prefix.path(),
             )?;
             run_os_user_runtime(base, local, &paired, recheck, mode)?;
+            if ai_commander::auto_update::has_pending_update(prefix.path()) {
+                let prefix_path = prefix.path().to_path_buf();
+                drop(held);
+                drop(_binary);
+                drop(lock);
+                drop(prefix);
+                ai_commander::auto_update::spawn_apply_helper(&prefix_path)?;
+                return Ok(());
+            }
             let _recheck = prefix.bind_running_executable(&config.sha256)?;
             return Ok(());
         }
