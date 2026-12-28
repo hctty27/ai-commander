@@ -158,7 +158,37 @@ fn limits() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn limits() -> std::io::Result<()> {
+    // Apply POSIX resource bounds safe with macOS dyld shared cache (avoiding
+    // 256 MiB RLIMIT_AS which breaks dyld virtual address mapping on arm64).
+    for (resource, current, max) in [
+        (libc::RLIMIT_CPU, 3u64, 4u64),
+        (libc::RLIMIT_CORE, 0, 0),
+        (libc::RLIMIT_FSIZE, 0, 0),
+        (libc::RLIMIT_NOFILE, 64, 64),
+    ] {
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let max = inherited.rlim_max.min(max as libc::rlim_t);
+        let current = inherited.rlim_cur.min(current as libc::rlim_t).min(max);
+        let r = libc::rlimit {
+            rlim_cur: current,
+            rlim_max: max,
+        };
+        if unsafe { libc::setrlimit(resource, &r) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn execute(request: Request) -> Result<Value> {
     match request {
         Request::ValidateImage { format, bytes } => {
@@ -256,7 +286,7 @@ fn execute(request: Request) -> Result<Value> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn entry() -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
@@ -284,16 +314,42 @@ pub fn entry() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 pub fn entry() -> Result<()> {
-    bail!("PDF worker isolation requires Linux in this preview")
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take((MAX_INPUT + 1) as u64)
+        .read_to_end(&mut input)?;
+    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
+    let response = match serde_json::from_slice::<Request>(&input)
+        .context("invalid PDF worker request")
+        .and_then(execute)
+    {
+        Ok(result) => Response::Ok { result },
+        Err(e) => Response::Error {
+            message: format!("{e:#}").chars().take(1024).collect(),
+        },
+    };
+    let encoded = serde_json::to_vec(&response)?;
+    ensure!(encoded.len() <= MAX_OUTPUT, "PDF worker output limit");
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&encoded)?;
+    stdout.flush()?;
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn entry() -> Result<()> {
+    bail!("PDF worker isolation is unsupported on this platform")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run(request: Request) -> Result<Value> {
     run_controlled(request, std::time::Duration::from_secs(6), &|| false)
 }
-#[cfg(target_os = "linux")]
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_controlled(
     request: Request,
     duration: std::time::Duration,
@@ -319,7 +375,7 @@ fn run_controlled(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // setrlimit/prctl are async-signal-safe Linux syscalls; no allocation in pre_exec.
+    // setrlimit/prctl are async-signal-safe syscalls; no allocation in pre_exec.
     unsafe {
         cmd.pre_exec(limits);
     }
@@ -336,9 +392,218 @@ fn run_controlled(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+fn new_worker_job() -> Result<std::os::windows::io::OwnedHandle> {
+    use std::{
+        mem::size_of_val,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr::null,
+    };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_PROCESS_TIME,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        },
+    };
+    let raw_job = unsafe { CreateJobObjectW(null(), null()) };
+    if raw_job.is_null() || raw_job == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error()).context("create PDF worker Job object");
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        | JOB_OBJECT_LIMIT_PROCESS_TIME;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    // 4 seconds user CPU limit in 100-nanosecond ticks (matches Linux RLIMIT_CPU).
+    limits.BasicLimitInformation.PerProcessUserTimeLimit = 4 * 10_000_000;
+    limits.ProcessMemoryLimit = 256 * MIB;
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("configure PDF worker Job limits");
+    }
+    Ok(job)
+}
+
+#[cfg(windows)]
+struct WindowsWorkerChild {
+    child: std::process::Child,
+    job: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl WindowsWorkerChild {
+    fn terminate(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            let _ = TerminateJobObject(self.job.as_raw_handle(), 1);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsWorkerChild {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[cfg(windows)]
+fn run_controlled(
+    request: Request,
+    duration: std::time::Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value> {
+    use std::{
+        os::windows::{io::AsRawHandle, process::CommandExt},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::System::{
+        JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW,
+    };
+    let input = serde_json::to_vec(&request)?;
+    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
+    let job = new_worker_job()?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg(MODE)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    // Keep only trusted SystemRoot for Windows system DLL loading; never pass
+    // user credentials, relay tokens, or ambient PATH.
+    if let Some(sysroot) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", &sysroot);
+        cmd.current_dir(&sysroot);
+    } else if let Some(parent) = exe.parent() {
+        cmd.current_dir(parent);
+    }
+    let mut child = cmd.spawn().context("start bounded PDF worker")?;
+    // Assign to the resource-limited Job Object before sending any untrusted
+    // input bytes over stdin (child blocks on stdin until we write).
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err).context("assign PDF worker to Job object");
+    }
+    let until = Instant::now() + duration.min(Duration::from_secs(6));
+    let output =
+        transfer_child_windows(WindowsWorkerChild { child, job }, &input, until, cancelled)?;
+    match serde_json::from_slice::<Response>(&output).context("invalid PDF worker response")? {
+        Response::Ok { result } => Ok(result),
+        Response::Error { message } => bail!("{message}"),
+    }
+}
+
+#[cfg(windows)]
+fn transfer_child_windows(
+    worker: WindowsWorkerChild,
+    input: &[u8],
+    until: std::time::Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>> {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+    let oversized = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Bind worker inside the scope closure so its Drop terminates the Job
+        // before std::thread::scope joins the pipe threads on any early return.
+        let mut worker = worker;
+        let mut stdin = worker.child.stdin.take().context("PDF worker stdin")?;
+        let mut stdout = worker.child.stdout.take().context("PDF worker stdout")?;
+        let writer = scope.spawn(move || -> std::io::Result<usize> {
+            let mut sent = 0usize;
+            while sent < input.len() {
+                match stdin.write(&input[sent..(sent + 32 * 1024).min(input.len())]) {
+                    Ok(0) => break,
+                    Ok(n) => sent += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            let _ = stdin.flush();
+            drop(stdin);
+            Ok(sent)
+        });
+        let oversized_ref = &oversized;
+        let reader = scope.spawn(move || -> Result<Vec<u8>> {
+            let mut output = Vec::new();
+            let mut block = [0u8; 32 * 1024];
+            loop {
+                match stdout.read(&mut block) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if output.len() + n > MAX_OUTPUT {
+                            oversized_ref.store(true, Ordering::Release);
+                            drop(stdout);
+                            bail!("PDF worker output limit");
+                        }
+                        output.extend_from_slice(&block[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(output)
+        });
+        let mut status = None;
+        while Instant::now() < until {
+            if cancelled() {
+                worker.terminate();
+                bail!("document worker cancelled");
+            }
+            if oversized.load(Ordering::Acquire) {
+                worker.terminate();
+                bail!("PDF worker output limit");
+            }
+            if let Some(exit) = worker.child.try_wait()? {
+                status = Some(exit);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let Some(status) = status else {
+            worker.terminate();
+            bail!("PDF worker exceeded wall time limit");
+        };
+        let sent = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("PDF worker stdin thread panicked"))??;
+        let output = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("PDF worker stdout thread panicked"))??;
+        ensure!(
+            status.success() && sent == input.len(),
+            "PDF worker terminated (invalid PDF or resource limit)"
+        );
+        Ok(output)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct WorkerChild(std::process::Child);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for WorkerChild {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -348,7 +613,7 @@ impl Drop for WorkerChild {
 
 // No user-supplied executable reaches this helper: production callers create
 // only the same agent's internal worker. Unit tests use a harmless local sleep.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn transfer_child(
     mut child: WorkerChild,
     input: &[u8],
@@ -429,7 +694,7 @@ fn transfer_child(
     Ok(output)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     #[test]
@@ -501,14 +766,54 @@ mod tests {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn run(_: Request) -> Result<Value> {
-    bail!("PDF worker isolation requires Linux in this preview")
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_worker_job_creation_and_cancel_cleanup() {
+        use std::{
+            os::windows::{io::AsRawHandle, process::CommandExt},
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        use windows_sys::Win32::System::{
+            JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW,
+        };
+        let job = new_worker_job().unwrap();
+        let child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) },
+            0
+        );
+        let start = Instant::now();
+        let err = transfer_child_windows(
+            WindowsWorkerChild { child, job },
+            b"small",
+            start + Duration::from_secs(6),
+            &|| start.elapsed() > Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn run(_: Request) -> Result<Value> {
+    bail!("PDF worker isolation is unsupported on this platform")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn run_controlled(_: Request, _: std::time::Duration, _: &dyn Fn() -> bool) -> Result<Value> {
-    bail!("document worker isolation requires Linux in this preview")
+    bail!("document worker isolation is unsupported on this platform")
 }
 
 pub(crate) fn office_search(

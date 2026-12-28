@@ -7,7 +7,8 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -236,6 +237,7 @@ impl Rule {
 struct Query {
     filename: Option<Rule>,
     regex: Option<Regex>,
+    bytes_prefilter: Option<regex::bytes::Regex>,
     literal: bool,
     single_line_literal: bool,
     anchored_whole: Option<Regex>,
@@ -280,6 +282,34 @@ fn literal_glob(p: &str) -> String {
         out.push(c)
     }
     out
+}
+// Whole-file multiline prefilter is sound for any pattern that does not use
+// start/end-of-input anchors (\A, \z) or negate inline flags (e.g. (?-m)).
+// False positives are safe because matching files still run the exact per-line
+// regex and UTF-8/NUL validation.
+fn safe_for_multiline_prefilter(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.contains(r"\A") || pattern.contains(r"\z") {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b':' && bytes[j] != b')' {
+                if bytes[j] == b'-' {
+                    return false;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 // Only nonempty whole-line literals with the exact optional CR suffix
 // can use a second multiline matcher. The original per-line regex remains
@@ -369,9 +399,31 @@ impl Query {
         // A regex with no metacharacters has exactly the same semantics as
         // an escaped literal. Keep every other regex on the per-line path.
         let plain_literal = literal || regex::escape(p) == p;
+        let bytes_prefilter = if kind == "content" && !p.is_empty() {
+            if plain_literal {
+                regex::bytes::RegexBuilder::new(&regex::escape(p))
+                    .case_insensitive(insensitive)
+                    .size_limit(1 << 20)
+                    .build()
+                    .ok()
+            } else if safe_for_multiline_prefilter(p) {
+                regex::bytes::RegexBuilder::new(p)
+                    .case_insensitive(insensitive)
+                    .multi_line(true)
+                    .crlf(false)
+                    .size_limit(1 << 20)
+                    .build()
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Self {
             filename,
             regex,
+            bytes_prefilter,
             literal: plain_literal,
             single_line_literal: plain_literal && !p.is_empty() && !p.contains(['\r', '\n']),
             anchored_whole: if kind == "content" && !literal {
@@ -388,6 +440,18 @@ impl Query {
             exact,
             early: boolean(a, "earlyTermination", true)?,
         })
+    }
+    fn raw_bytes_have_no_match(&self, bytes: &[u8]) -> bool {
+        // UTF-16 BOM files must be decoded before matching and must still
+        // surface bounded-decode errors if oversized.
+        if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+            return false;
+        }
+        let Some(prefilter) = &self.bytes_prefilter else {
+            return false;
+        };
+        let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        !prefilter.is_match(raw)
     }
     fn literal_file_has_no_match(&self, text: &str) -> bool {
         // The escaped literal has no anchors or line-sensitive operators.
@@ -656,6 +720,22 @@ impl<'a> SearchIo<'a> {
             held: None,
         }
     }
+    fn is_held(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.held.is_some()
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            false
+        }
+    }
+    fn open_legacy_dir(&self, path: &Path) -> Result<Option<Arc<Dir>>> {
+        if self.is_held() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(self.dir.open_dir(path)?)))
+    }
     fn operand<'b>(&'b self, path: &'b Path) -> Result<SearchOperand<'b>> {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(held) = &self.held {
@@ -730,11 +810,16 @@ impl SearchOperand<'_> {
         Ok(dir.read_dir(path)?)
     }
     fn bounded_file(&self, max: usize) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.bounded_file_into(max, &mut buf)?;
+        Ok(buf)
+    }
+    fn bounded_file_into(&self, max: usize, buf: &mut Vec<u8>) -> Result<()> {
         self.verify()?;
         let (dir, path) = self.io();
-        let result = bounded_file(dir, path, max)?;
+        bounded_file_into(dir, path, max, buf)?;
         self.verify()?;
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -1134,7 +1219,8 @@ fn max_outcome(s: &Session) -> (&'static str, Option<String>) {
         ("partial", Some("internal match limit reached".into()))
     }
 }
-fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
+fn bounded_file_into(dir: &Dir, p: &Path, max: usize, buf: &mut Vec<u8>) -> Result<()> {
+    buf.clear();
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1152,9 +1238,17 @@ fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
     // limit. Keep the extra-byte growth check and read-to-EOF semantics if
     // the file changes after metadata was captured.
     let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
-    let mut buf = Vec::with_capacity(capacity);
-    f.take(max as u64 + 1).read_to_end(&mut buf)?;
+    if buf.capacity() < capacity {
+        buf.reserve(capacity - buf.capacity());
+    }
+    f.take(max as u64 + 1).read_to_end(buf)?;
     ensure!(buf.len() <= max, "file exceeds search limit");
+    Ok(())
+}
+#[cfg(test)]
+fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    bounded_file_into(dir, p, max, &mut buf)?;
     Ok(buf)
 }
 // ripgrep's default auto encoding sniffs UTF-16 BOMs before binary
@@ -1311,8 +1405,22 @@ fn extend_rules(
     partial: &mut Option<String>,
     count: &mut usize,
 ) {
-    for (priority, name) in [(0, ".gitignore"), (1, ".ignore"), (2, ".rgignore")] {
-        if priority == 0 && !repository {
+    extend_rules_present(io, p, repository, [true, true, true], rules, partial, count);
+}
+fn extend_rules_present(
+    io: &SearchIo<'_>,
+    p: &Path,
+    repository: bool,
+    present: [bool; 3],
+    rules: &mut IgnoreRules,
+    partial: &mut Option<String>,
+    count: &mut usize,
+) {
+    for (idx, (priority, name)) in [(0, ".gitignore"), (1, ".ignore"), (2, ".rgignore")]
+        .into_iter()
+        .enumerate()
+    {
+        if !present[idx] || (priority == 0 && !repository) {
             continue;
         }
         if *count >= 128 {
@@ -1663,6 +1771,434 @@ fn anchored_prefix_matches<'a>(
     Ok(matches)
 }
 
+struct FileTask {
+    path: PathBuf,
+    leaf: OsString,
+    known_regular: bool,
+}
+
+struct FileBatch {
+    dir: Option<Arc<Dir>>,
+    files: Vec<FileTask>,
+}
+
+struct SharedQueue {
+    batches: VecDeque<FileBatch>,
+    closed: bool,
+}
+
+struct ParallelState {
+    queue: Mutex<SharedQueue>,
+    ready: Condvar,
+    space: Condvar,
+    abort: AtomicBool,
+    fatal: Mutex<Option<(&'static str, Option<String>)>>,
+    partial: Mutex<Option<String>>,
+}
+
+impl ParallelState {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(SharedQueue {
+                batches: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            space: Condvar::new(),
+            abort: AtomicBool::new(false),
+            fatal: Mutex::new(None),
+            partial: Mutex::new(None),
+        }
+    }
+    fn set_fatal(&self, outcome: &'static str, error: Option<String>) {
+        let mut slot = self.fatal.lock().unwrap();
+        if slot.is_none() || matches!(outcome, "stopped" | "timed_out") {
+            *slot = Some((outcome, error));
+        }
+        self.abort.store(true, Ordering::Release);
+        self.ready.notify_all();
+        self.space.notify_all();
+    }
+    fn set_partial(&self, message: String) {
+        let mut slot = self.partial.lock().unwrap();
+        *slot = Some(message);
+    }
+    fn aborted(&self) -> bool {
+        self.abort.load(Ordering::Acquire)
+    }
+}
+
+enum FileScanOutcome {
+    Continue,
+    Stop(&'static str, Option<String>),
+}
+
+fn display_path(base: &Path, p: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for c in p.components() {
+        if !matches!(c, std::path::Component::CurDir) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_eloop(err: &anyhow::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::ELOOP))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn render_line_rows(
+    file: &str,
+    lines: &[&str],
+    matches: &[(usize, &str)],
+    regex: &Regex,
+    context: usize,
+    remaining: usize,
+    s: &Session,
+) -> std::result::Result<Vec<(String, bool)>, &'static str> {
+    let mut rows = Vec::with_capacity(matches.len().saturating_mul(context * 2 + 1).min(4096));
+    let mut last = None;
+    for (i, (n, _)) in matches.iter().enumerate() {
+        let start = n
+            .saturating_sub(context)
+            .max(last.map_or(0, |x: usize| x + 1));
+        let end = (n + context + 1).min(lines.len());
+        for row in start..end {
+            if let Some(o) = stop(s) {
+                return Err(o);
+            }
+            let m = matches.binary_search_by_key(&row, |x| x.0).ok();
+            let is_match = m.is_some();
+            let text = if let Some(j) = m {
+                let found = matches[j].1;
+                if found.is_empty() { lines[row] } else { found }
+            } else if matches.len() == remaining && row > matches.last().unwrap().0 {
+                regex
+                    .find(lines[row].strip_suffix('\n').unwrap_or(lines[row]))
+                    .map_or_else(
+                        || lines[row].trim_matches(js_whitespace),
+                        |m| {
+                            if m.as_str().is_empty() {
+                                lines[row]
+                            } else {
+                                m.as_str()
+                            }
+                        },
+                    )
+            } else {
+                lines[row].trim_matches(js_whitespace)
+            };
+            let rendered = if is_match {
+                format!("📄 {file}:{} - {}", row + 1, shown(text))
+            } else {
+                format!("   {file}:{} · {}", row + 1, shown(text))
+            };
+            rows.push((rendered, is_match));
+        }
+        if end > 0 {
+            last = Some(last.map_or(end - 1, |x: usize| x.max(end - 1)))
+        }
+        if i + 1 == matches.len() {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+fn commit_rows(s: &Session, rows: impl IntoIterator<Item = (String, bool)>) -> FileScanOutcome {
+    let mut v = s.state.lock().unwrap();
+    let mut pushed = false;
+    for (row, is_match) in rows {
+        if v.rows.len() >= MAX_ROWS || v.bytes + row.len() > MAX_RESULT_BYTES {
+            if pushed {
+                s.changed.notify_all();
+            }
+            return FileScanOutcome::Stop(
+                "partial",
+                Some("internal result size limit reached".into()),
+            );
+        }
+        v.bytes += row.len();
+        v.rows.push(row);
+        v.matches += usize::from(is_match);
+        pushed = true;
+    }
+    if pushed {
+        s.changed.notify_all();
+    }
+    if v.matches >= s.max {
+        let (o, e) = max_outcome(s);
+        return FileScanOutcome::Stop(o, e);
+    }
+    FileScanOutcome::Continue
+}
+
+fn scan_content_file(
+    io: &SearchIo<'_>,
+    sub_dir: Option<&Dir>,
+    task: &FileTask,
+    s: &Session,
+    q: &Query,
+    buf: &mut Vec<u8>,
+    record_partial: &mut dyn FnMut(String),
+) -> Result<FileScanOutcome> {
+    if let Some(o) = stop(s) {
+        return Ok(FileScanOutcome::Stop(o, None));
+    }
+    let held_operand = if cfg!(unix) && task.known_regular && sub_dir.is_some() && !io.is_held() {
+        let dir = sub_dir.unwrap();
+        if let Err(e) = bounded_file_into(dir, Path::new(&task.leaf), MAX_FILE, buf) {
+            if !is_eloop(&e) {
+                record_partial(format!("file could not be searched: {e}"));
+            }
+            return Ok(FileScanOutcome::Continue);
+        }
+        None
+    } else {
+        let operand = match io.operand(&task.path) {
+            Ok(v) => v,
+            Err(e) => {
+                record_partial(format!("inaccessible file: {e}"));
+                return Ok(FileScanOutcome::Continue);
+            }
+        };
+        let meta = match operand.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                record_partial(format!("inaccessible file: {e}"));
+                return Ok(FileScanOutcome::Continue);
+            }
+        };
+        if operand.is_reparse(&meta)? || !meta.is_file() {
+            return Ok(FileScanOutcome::Continue);
+        }
+        if let Err(e) = operand.bounded_file_into(MAX_FILE, buf) {
+            record_partial(format!("file could not be searched: {e}"));
+            return Ok(FileScanOutcome::Continue);
+        }
+        Some(operand)
+    };
+    if let Some(o) = stop(s) {
+        return Ok(FileScanOutcome::Stop(o, None));
+    }
+    if q.raw_bytes_have_no_match(buf) {
+        return Ok(FileScanOutcome::Continue);
+    }
+    let decoded = match searchable_text(buf) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(FileScanOutcome::Continue),
+        Err(e) => {
+            record_partial(format!("file could not be searched: {e}"));
+            return Ok(FileScanOutcome::Continue);
+        }
+    };
+    let text = decoded.as_ref();
+    if let Some(o) = stop(s) {
+        return Ok(FileScanOutcome::Stop(o, None));
+    }
+    let no_literal_match = q.literal_file_has_no_match(text);
+    if let Some(o) = stop(s) {
+        return Ok(FileScanOutcome::Stop(o, None));
+    }
+    if no_literal_match {
+        return Ok(FileScanOutcome::Continue);
+    }
+    let regex = q.regex.as_ref().unwrap();
+    let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
+    if remaining == 0 {
+        let (o, e) = max_outcome(s);
+        return Ok(FileScanOutcome::Stop(o, e));
+    }
+    if let Some(whole) = q
+        .anchored_whole
+        .as_ref()
+        .filter(|_| q.context == 0 && remaining > 0)
+    {
+        let matches = match anchored_prefix_matches(text, regex, whole, remaining, || stop(s)) {
+            Ok(matches) => matches,
+            Err(o) => return Ok(FileScanOutcome::Stop(o, None)),
+        };
+        if let Some(operand) = &held_operand {
+            operand.verify()?;
+        }
+        if matches.is_empty() {
+            return Ok(FileScanOutcome::Continue);
+        }
+        let display = display_path(io.base, &task.path);
+        let file = display.to_string_lossy();
+        // Enforce s.max atomically under the session lock in case parallel
+        // workers find matches concurrently near the cap.
+        let mut v = s.state.lock().unwrap();
+        let avail = s.max.saturating_sub(v.matches);
+        if avail == 0 {
+            let (o, e) = max_outcome(s);
+            return Ok(FileScanOutcome::Stop(o, e));
+        }
+        let mut pushed = false;
+        for (n, found) in matches.into_iter().take(avail) {
+            let rendered = format!("📄 {file}:{} - {}", n + 1, shown(found));
+            if v.rows.len() >= MAX_ROWS || v.bytes + rendered.len() > MAX_RESULT_BYTES {
+                if pushed {
+                    s.changed.notify_all();
+                }
+                return Ok(FileScanOutcome::Stop(
+                    "partial",
+                    Some("internal result size limit reached".into()),
+                ));
+            }
+            v.bytes += rendered.len();
+            v.rows.push(rendered);
+            v.matches += 1;
+            pushed = true;
+        }
+        if pushed {
+            s.changed.notify_all();
+        }
+        if v.matches >= s.max {
+            let (o, e) = max_outcome(s);
+            return Ok(FileScanOutcome::Stop(o, e));
+        }
+        return Ok(FileScanOutcome::Continue);
+    }
+    // ripgrep's default line terminator is LF, not CRLF. Keep
+    // borrowed raw lines for zero-width snippet fallback and strip
+    // only their LF in per-line matching. The literal fast path
+    // still sees exactly the same line start addresses.
+    let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+    let matches =
+        match collect_line_matches(text, &lines, regex, q.whole_line_regex(), remaining, s) {
+            Ok(matches) => matches,
+            Err(o) => return Ok(FileScanOutcome::Stop(o, None)),
+        };
+    if let Some(operand) = &held_operand {
+        operand.verify()?;
+    }
+    if matches.is_empty() {
+        return Ok(FileScanOutcome::Continue);
+    }
+    let display = display_path(io.base, &task.path);
+    let file = display.to_string_lossy();
+    let mut active_remaining = remaining;
+    let mut active_matches = matches;
+    loop {
+        let rows = match render_line_rows(
+            &file,
+            &lines,
+            &active_matches,
+            regex,
+            q.context,
+            active_remaining,
+            s,
+        ) {
+            Ok(r) => r,
+            Err(o) => return Ok(FileScanOutcome::Stop(o, None)),
+        };
+        let mut v = s.state.lock().unwrap();
+        let avail = s.max.saturating_sub(v.matches);
+        if avail == 0 {
+            let (o, e) = max_outcome(s);
+            return Ok(FileScanOutcome::Stop(o, e));
+        }
+        if active_matches.len() > avail {
+            drop(v);
+            active_matches.truncate(avail);
+            active_remaining = avail;
+            continue;
+        }
+        let mut pushed = false;
+        for (rendered, is_match) in rows {
+            if v.rows.len() >= MAX_ROWS || v.bytes + rendered.len() > MAX_RESULT_BYTES {
+                if pushed {
+                    s.changed.notify_all();
+                }
+                return Ok(FileScanOutcome::Stop(
+                    "partial",
+                    Some("internal result size limit reached".into()),
+                ));
+            }
+            v.bytes += rendered.len();
+            v.rows.push(rendered);
+            v.matches += usize::from(is_match);
+            pushed = true;
+        }
+        if pushed {
+            s.changed.notify_all();
+        }
+        if v.matches >= s.max {
+            let (o, e) = max_outcome(s);
+            return Ok(FileScanOutcome::Stop(o, e));
+        }
+        return Ok(FileScanOutcome::Continue);
+    }
+}
+
+fn worker_loop(io: &SearchIo<'_>, s: &Session, q: &Query, shared: &ParallelState) {
+    let mut buf = Vec::new();
+    let mut record_partial = |msg: String| shared.set_partial(msg);
+    loop {
+        if shared.aborted() {
+            return;
+        }
+        if let Some(o) = stop(s) {
+            shared.set_fatal(o, None);
+            return;
+        }
+        let batch = {
+            let mut guard = shared.queue.lock().unwrap();
+            loop {
+                if shared.aborted() {
+                    return;
+                }
+                if let Some(batch) = guard.batches.pop_front() {
+                    shared.space.notify_one();
+                    break Some(batch);
+                }
+                if guard.closed {
+                    break None;
+                }
+                let (next, _) = shared
+                    .ready
+                    .wait_timeout(guard, Duration::from_millis(5))
+                    .unwrap();
+                guard = next;
+                if let Some(o) = stop(s) {
+                    shared.set_fatal(o, None);
+                    return;
+                }
+            }
+        };
+        let Some(batch) = batch else {
+            return;
+        };
+        let sub_dir = batch.dir.as_deref();
+        for task in &batch.files {
+            if shared.aborted() {
+                return;
+            }
+            match scan_content_file(io, sub_dir, task, s, q, &mut buf, &mut record_partial) {
+                Ok(FileScanOutcome::Continue) => {}
+                Ok(FileScanOutcome::Stop(o, e)) => {
+                    shared.set_fatal(o, e);
+                    return;
+                }
+                Err(e) => {
+                    shared.set_fatal("failed", Some(e.to_string()));
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn scan(
     dir: &Dir,
     base: &Path,
@@ -1678,9 +2214,62 @@ fn scan_io(
     s: &Session,
     q: &Query,
 ) -> Result<(&'static str, Option<String>)> {
-    let meta = io.operand(root)?.metadata()?;
-    let root_file = meta.is_file();
-    let mut visited = 0;
+    let root_operand = io.operand(root)?;
+    let meta = root_operand.metadata()?;
+    if meta.is_file() {
+        if let Some(o) = stop(s) {
+            return Ok((o, None));
+        }
+        if root_operand.is_reparse(&meta)? {
+            return Ok(("completed", None));
+        }
+        let rel = relative_to(root, root);
+        if !q.explicit_file(&rel) {
+            return Ok(("completed", None));
+        }
+        let mut partial = None;
+        if q.filename.is_some() {
+            let display = display_path(io.base, root);
+            root_operand.verify()?;
+            match commit_rows(s, [(format!("📁 {}", display.to_string_lossy()), true)]) {
+                FileScanOutcome::Continue => {
+                    if q.exact && q.early {
+                        return Ok(("completed", None));
+                    }
+                }
+                FileScanOutcome::Stop(o, e) => return Ok((o, e)),
+            }
+        } else {
+            let mut buf = Vec::new();
+            let task = FileTask {
+                path: root.to_owned(),
+                leaf: root.file_name().unwrap_or_default().to_owned(),
+                known_regular: false,
+            };
+            let mut record_partial = |msg: String| partial = Some(msg);
+            match scan_content_file(io, None, &task, s, q, &mut buf, &mut record_partial)? {
+                FileScanOutcome::Continue => {}
+                FileScanOutcome::Stop(o, e) => return Ok((o, e)),
+            }
+        }
+        let (office_outcome, office_error) = scan_office(io, root, s, q)?;
+        if !matches!(office_outcome, "completed" | "partial") {
+            return Ok((office_outcome, office_error));
+        }
+        if let Some(e) = office_error {
+            partial = Some(if let Some(previous) = partial {
+                format!("{previous}; {e}")
+            } else {
+                e
+            })
+        }
+        return Ok(if let Some(e) = partial {
+            ("partial", Some(e))
+        } else {
+            ("completed", None)
+        });
+    }
+
     let mut partial = None;
     let mut ignore_count = 0;
     let mut parents = root
@@ -1697,7 +2286,7 @@ fn scan_io(
     parents.reverse();
     let mut repository = false;
     let mut parent_rules = IgnoreRules::new();
-    if !root_file && root != Path::new(".") {
+    if root != Path::new(".") {
         for p in parents {
             repository |= repo_marker(io, &p, &mut parent_rules);
             extend_rules(
@@ -1710,228 +2299,391 @@ fn scan_io(
             );
         }
     }
-    let mut todo = vec![(root.to_owned(), false, parent_rules, 0usize, repository)];
-    while let Some((p, hidden_parent, mut rules, depth, mut repository)) = todo.pop() {
-        if let Some(o) = stop(s) {
-            return Ok((o, None));
-        }
-        visited += 1;
-        if visited > MAX_VISITED {
-            return Ok(("partial", Some("internal traversal limit reached".into())));
-        }
-        let operand = match io.operand(&p) {
-            Ok(value) => value,
-            Err(e) => {
-                partial = Some(format!("inaccessible file: {e}"));
-                continue;
-            }
-        };
-        let meta = match operand.metadata() {
-            Ok(m) => m,
-            Err(e) => {
-                partial = Some(format!("inaccessible file: {e}"));
-                continue;
-            }
-        };
-        if operand.is_reparse(&meta)? {
-            continue;
-        }
-        let rel = relative_to(root, &p);
-        let hidden = hidden_parent
-            || p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-        if meta.is_dir() {
-            // The explicit root itself is not hidden, even if its name is.
-            let is_root = p == root;
-            if !is_root
-                && (q.prune_dir(&rel)
-                    || (!q.overrides_dir(&rel)
-                        && (ignored(&rules, &p, true) || (hidden && !q.hidden))))
+
+    let worker_count = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 8)
+        - 1;
+    let shared = ParallelState::new();
+    let mut discovered = 1usize;
+    let mut dir_stack = vec![(
+        root.to_owned(),
+        false,
+        Arc::new(parent_rules),
+        0usize,
+        repository,
+    )];
+
+    let walk_result: Option<(&'static str, Option<String>)> =
+        std::thread::scope(|scope| -> Result<_> {
+            let mut spawned = false;
+            let mut inline_buf = Vec::new();
+            let mut early_return: Option<(&'static str, Option<String>)> = None;
+
+            'walk: while let Some((p, hidden_parent, rules, depth, mut repository)) =
+                dir_stack.pop()
             {
-                continue;
-            }
-            if depth >= 64 {
-                partial = Some("internal directory depth limit reached".into());
-                continue;
-            }
-            repository |= repo_marker(io, &p, &mut rules);
-            extend_rules(
-                io,
-                &p,
-                repository,
-                &mut rules,
-                &mut partial,
-                &mut ignore_count,
-            );
-            let entries = match operand.read_dir() {
-                Ok(v) => v,
-                Err(e) => {
-                    partial = Some(format!("inaccessible directory: {e}"));
+                if shared.aborted() {
+                    break;
+                }
+                if let Some(o) = stop(s) {
+                    shared.set_fatal(o, None);
+                    early_return = Some((o, None));
+                    break;
+                }
+                let operand = match io.operand(&p) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        partial = Some(format!("inaccessible file: {e}"));
+                        continue;
+                    }
+                };
+                let meta = match operand.metadata() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        partial = Some(format!("inaccessible file: {e}"));
+                        continue;
+                    }
+                };
+                if operand.is_reparse(&meta)? || !meta.is_dir() {
                     continue;
                 }
-            };
-            for entry in entries {
-                if todo.len() + visited >= MAX_VISITED {
-                    return Ok(("partial", Some("internal traversal limit reached".into())));
+                let rel = relative_to(root, &p);
+                let hidden = hidden_parent
+                    || p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                let is_root = p == root;
+                if !is_root
+                    && (q.prune_dir(&rel)
+                        || (!q.overrides_dir(&rel)
+                            && (ignored(&rules, &p, true) || (hidden && !q.hidden))))
+                {
+                    continue;
                 }
-                if let Some(o) = stop(s) {
-                    return Ok((o, None));
+                if depth >= 64 {
+                    partial = Some("internal directory depth limit reached".into());
+                    continue;
                 }
-                match entry {
-                    Ok(e) => todo.push((
-                        p.join(e.file_name()),
-                        !is_root && hidden,
-                        rules.clone(),
-                        depth + 1,
-                        repository,
-                    )),
-                    Err(e) => partial = Some(format!("inaccessible entry: {e}")),
+                let sub_dir = if !io.is_held() && q.filename.is_none() {
+                    match io.open_legacy_dir(&p) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            partial = Some(format!("inaccessible directory: {e}"));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let entries = if let Some(ref d) = sub_dir {
+                    match d.read_dir(".") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            partial = Some(format!("inaccessible directory: {e}"));
+                            continue;
+                        }
+                    }
+                } else {
+                    match operand.read_dir() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            partial = Some(format!("inaccessible directory: {e}"));
+                            continue;
+                        }
+                    }
+                };
+
+                let mut raw_entries: Vec<(OsString, Option<cap_std::fs::FileType>)> = Vec::new();
+                let mut has_git = false;
+                let mut present_ignores = [false; 3];
+                for entry in entries {
+                    if shared.aborted() {
+                        break 'walk;
+                    }
+                    if let Some(o) = stop(s) {
+                        shared.set_fatal(o, None);
+                        early_return = Some((o, None));
+                        break 'walk;
+                    }
+                    if discovered >= MAX_VISITED {
+                        shared
+                            .set_fatal("partial", Some("internal traversal limit reached".into()));
+                        early_return =
+                            Some(("partial", Some("internal traversal limit reached".into())));
+                        break 'walk;
+                    }
+                    match entry {
+                        Ok(e) => {
+                            discovered += 1;
+                            let name = e.file_name();
+                            if name == ".git" {
+                                has_git = true;
+                            } else if name == ".gitignore" {
+                                present_ignores[0] = true;
+                            } else if name == ".ignore" {
+                                present_ignores[1] = true;
+                            } else if name == ".rgignore" {
+                                present_ignores[2] = true;
+                            }
+                            let ft = e.file_type().ok();
+                            raw_entries.push((name, ft));
+                        }
+                        Err(e) => partial = Some(format!("inaccessible entry: {e}")),
+                    }
                 }
-            }
-            operand.verify()?;
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        if !root_file && !q.select(&rel, ignored(&rules, &p, false), hidden && !q.hidden) {
-            continue;
-        }
-        if root_file && !q.explicit_file(&rel) {
-            continue;
-        }
-        let display = io.base.join(
-            p.components()
-                .filter(|c| !matches!(c, std::path::Component::CurDir))
-                .collect::<PathBuf>(),
-        );
-        let file = display.to_string_lossy();
-        if q.filename.is_some() {
-            operand.verify()?;
-            if !push(s, format!("📁 {file}"), true) {
-                return Ok(("partial", Some("internal result size limit reached".into())));
-            }
-            if capped(s) {
-                return Ok(max_outcome(s));
-            }
-            if q.exact && q.early {
-                return Ok(("completed", None));
-            }
-            continue;
-        }
-        let bytes = match operand.bounded_file(MAX_FILE) {
-            Ok(b) => b,
-            Err(e) => {
-                partial = Some(format!("file could not be searched: {e}"));
-                continue;
-            }
-        };
-        let decoded = match searchable_text(&bytes) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
-            Err(e) => {
-                partial = Some(format!("file could not be searched: {e}"));
-                continue;
-            }
-        };
-        let text = decoded.as_ref();
-        if let Some(o) = stop(s) {
-            return Ok((o, None));
-        }
-        let no_literal_match = q.literal_file_has_no_match(text);
-        if let Some(o) = stop(s) {
-            return Ok((o, None));
-        }
-        if no_literal_match {
-            continue;
-        }
-        let regex = q.regex.as_ref().unwrap();
-        let remaining = s.max.saturating_sub(s.state.lock().unwrap().matches);
-        if let Some(whole) = q
-            .anchored_whole
-            .as_ref()
-            .filter(|_| q.context == 0 && remaining > 0)
-        {
-            let matches = match anchored_prefix_matches(text, regex, whole, remaining, || stop(s)) {
-                Ok(matches) => matches,
-                Err(o) => return Ok((o, None)),
-            };
-            operand.verify()?;
-            for (n, found) in matches {
-                if let Some(o) = stop(s) {
-                    return Ok((o, None));
-                }
-                if !push(s, format!("📄 {file}:{} - {}", n + 1, shown(found)), true) {
-                    return Ok(("partial", Some("internal result size limit reached".into())));
-                }
-            }
-            if capped(s) {
-                return Ok(max_outcome(s));
-            }
-            continue;
-        }
-        // ripgrep's default line terminator is LF, not CRLF. Keep
-        // borrowed raw lines for zero-width snippet fallback and strip
-        // only their LF in per-line matching. The literal fast path
-        // still sees exactly the same line start addresses.
-        let lines = text.split_inclusive('\n').collect::<Vec<_>>();
-        let matches =
-            match collect_line_matches(text, &lines, regex, q.whole_line_regex(), remaining, s) {
-                Ok(matches) => matches,
-                Err(o) => return Ok((o, None)),
-            };
-        operand.verify()?;
-        let mut last = None;
-        for (i, (n, _)) in matches.iter().enumerate() {
-            let start = n
-                .saturating_sub(q.context)
-                .max(last.map_or(0, |x: usize| x + 1));
-            let end = (n + q.context + 1).min(lines.len());
-            for row in start..end {
-                if let Some(o) = stop(s) {
-                    return Ok((o, None));
-                }
-                let m = matches.binary_search_by_key(&row, |x| x.0).ok();
-                let is_match = m.is_some();
-                let text = if let Some(j) = m {
-                    let found = matches[j].1;
-                    if found.is_empty() { lines[row] } else { found }
-                } else if matches.len() == remaining && row > matches.last().unwrap().0 {
-                    regex
-                        .find(lines[row].strip_suffix('\n').unwrap_or(lines[row]))
-                        .map_or_else(
-                            || lines[row].trim_matches(js_whitespace),
-                            |m| {
-                                if m.as_str().is_empty() {
-                                    lines[row]
-                                } else {
-                                    m.as_str()
+                operand.verify()?;
+
+                // Copy-on-write rules: skip cloning and 4 stat syscalls whenever no
+                // .git or ignore files appear in this directory.
+                let need_ignore_load = has_git
+                    || (repository && present_ignores[0])
+                    || present_ignores[1]
+                    || present_ignores[2];
+                let rules = if need_ignore_load {
+                    let mut rules_mut = (*rules).clone();
+                    if has_git {
+                        repository |= repo_marker(io, &p, &mut rules_mut);
+                    }
+                    if (repository && present_ignores[0])
+                        || present_ignores[1]
+                        || present_ignores[2]
+                    {
+                        extend_rules_present(
+                            io,
+                            &p,
+                            repository,
+                            present_ignores,
+                            &mut rules_mut,
+                            &mut partial,
+                            &mut ignore_count,
+                        );
+                    }
+                    Arc::new(rules_mut)
+                } else {
+                    rules
+                };
+
+                let child_hidden_parent = !is_root && hidden;
+                let mut batch_files: Vec<FileTask> = Vec::new();
+                for (name, ft) in raw_entries {
+                    if shared.aborted() {
+                        break 'walk;
+                    }
+                    if let Some(o) = stop(s) {
+                        shared.set_fatal(o, None);
+                        early_return = Some((o, None));
+                        break 'walk;
+                    }
+                    if let Some(t) = ft {
+                        if t.is_symlink() {
+                            continue;
+                        }
+                    }
+                    let child_path = p.join(&name);
+                    let child_hidden =
+                        child_hidden_parent || name.to_string_lossy().starts_with('.');
+                    let child_rel = relative_to(root, &child_path);
+
+                    let kind = match ft {
+                        Some(t) if t.is_dir() => Some(true),
+                        Some(t) if t.is_file() => Some(false),
+                        Some(_) => continue,
+                        None => {
+                            // Fallback for filesystems where DirEntry::file_type() is unavailable.
+                            let op = match io.operand(&child_path) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    partial = Some(format!("inaccessible file: {e}"));
+                                    continue;
                                 }
-                            },
-                        )
+                            };
+                            let m = match op.metadata() {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    partial = Some(format!("inaccessible file: {e}"));
+                                    continue;
+                                }
+                            };
+                            if op.is_reparse(&m)? {
+                                continue;
+                            }
+                            if m.is_dir() {
+                                Some(true)
+                            } else if m.is_file() {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+
+                    match kind {
+                        Some(true) => {
+                            // Prune excluded/ignored/hidden directories before descending.
+                            if q.prune_dir(&child_rel)
+                                || (!q.overrides_dir(&child_rel)
+                                    && (ignored(&rules, &child_path, true)
+                                        || (child_hidden && !q.hidden)))
+                            {
+                                continue;
+                            }
+                            dir_stack.push((
+                                child_path,
+                                child_hidden_parent,
+                                Arc::clone(&rules),
+                                depth + 1,
+                                repository,
+                            ));
+                        }
+                        Some(false) => {
+                            if !q.select(
+                                &child_rel,
+                                ignored(&rules, &child_path, false),
+                                child_hidden && !q.hidden,
+                            ) {
+                                continue;
+                            }
+                            if q.filename.is_some() {
+                                if io.is_held() || !cfg!(unix) || ft.is_none() {
+                                    let op = match io.operand(&child_path) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            partial = Some(format!("inaccessible file: {e}"));
+                                            continue;
+                                        }
+                                    };
+                                    let m = match op.metadata() {
+                                        Ok(m) => m,
+                                        Err(e) => {
+                                            partial = Some(format!("inaccessible file: {e}"));
+                                            continue;
+                                        }
+                                    };
+                                    if op.is_reparse(&m)? || !m.is_file() {
+                                        continue;
+                                    }
+                                    op.verify()?;
+                                }
+                                let display = display_path(io.base, &child_path);
+                                if !push(s, format!("📁 {}", display.to_string_lossy()), true) {
+                                    early_return = Some((
+                                        "partial",
+                                        Some("internal result size limit reached".into()),
+                                    ));
+                                    break 'walk;
+                                }
+                                if capped(s) {
+                                    early_return = Some(max_outcome(s));
+                                    break 'walk;
+                                }
+                                if q.exact && q.early {
+                                    early_return = Some(("completed", None));
+                                    break 'walk;
+                                }
+                            } else {
+                                batch_files.push(FileTask {
+                                    path: child_path,
+                                    leaf: name,
+                                    known_regular: ft.is_some(),
+                                });
+                            }
+                        }
+                        None => {}
+                    }
+                }
+
+                if batch_files.is_empty() {
+                    continue;
+                }
+                if !spawned && dir_stack.is_empty() && batch_files.len() < 8 {
+                    let mut record_partial = |msg: String| partial = Some(msg);
+                    let dir_ref = sub_dir.as_deref();
+                    for task in &batch_files {
+                        match scan_content_file(
+                            io,
+                            dir_ref,
+                            task,
+                            s,
+                            q,
+                            &mut inline_buf,
+                            &mut record_partial,
+                        )? {
+                            FileScanOutcome::Continue => {}
+                            FileScanOutcome::Stop(o, e) => {
+                                early_return = Some((o, e));
+                                break 'walk;
+                            }
+                        }
+                    }
                 } else {
-                    lines[row].trim_matches(js_whitespace)
-                };
-                let rendered = if is_match {
-                    format!("📄 {file}:{} - {}", row + 1, shown(text))
-                } else {
-                    format!("   {file}:{} · {}", row + 1, shown(text))
-                };
-                if !push(s, rendered, is_match) {
-                    return Ok(("partial", Some("internal result size limit reached".into())));
+                    if !spawned {
+                        spawned = true;
+                        for _ in 0..worker_count {
+                            let shared_ref = &shared;
+                            scope.spawn(move || worker_loop(io, s, q, shared_ref));
+                        }
+                    }
+                    let chunk_size = if dir_stack.is_empty() {
+                        batch_files.len().div_ceil(worker_count + 1).clamp(1, 16)
+                    } else {
+                        16
+                    };
+                    let mut iter = batch_files.into_iter();
+                    loop {
+                        let chunk: Vec<FileTask> = iter.by_ref().take(chunk_size).collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let mut guard = shared.queue.lock().unwrap();
+                        while guard.batches.len() >= 32 && !shared.aborted() {
+                            if let Some(o) = stop(s) {
+                                shared.set_fatal(o, None);
+                                early_return = Some((o, None));
+                                break;
+                            }
+                            let (next, _) = shared
+                                .space
+                                .wait_timeout(guard, Duration::from_millis(5))
+                                .unwrap();
+                            guard = next;
+                        }
+                        if shared.aborted() {
+                            break 'walk;
+                        }
+                        guard.batches.push_back(FileBatch {
+                            dir: sub_dir.as_ref().map(Arc::clone),
+                            files: chunk,
+                        });
+                        shared.ready.notify_one();
+                    }
                 }
             }
-            if end > 0 {
-                last = Some(last.map_or(end - 1, |x: usize| x.max(end - 1)))
+
+            {
+                let mut guard = shared.queue.lock().unwrap();
+                guard.closed = true;
+                shared.ready.notify_all();
             }
-            if i + 1 == matches.len() {
-                break;
+            if spawned && !shared.aborted() {
+                // Coordinator participates in draining remaining work across all cores.
+                worker_loop(io, s, q, &shared);
             }
-        }
-        if capped(s) {
-            return Ok(max_outcome(s));
-        }
+            Ok(early_return)
+        })?;
+
+    if let Some(o) = stop(s) {
+        return Ok((o, None));
     }
+    if let Some(fatal) = shared.fatal.into_inner().unwrap() {
+        return Ok(fatal);
+    }
+    if let Some(early) = walk_result {
+        return Ok(early);
+    }
+    if let Some(worker_partial) = shared.partial.into_inner().unwrap() {
+        partial = Some(worker_partial);
+    }
+
     let (office_outcome, office_error) = scan_office(io, root, s, q)?;
     if !matches!(office_outcome, "completed" | "partial") {
         return Ok((office_outcome, office_error));
@@ -3227,5 +3979,112 @@ mod tests {
         assert!(Query::parse(&json!({"contextLines":101}), "a", "content").is_err());
         assert!(Query::parse(&json!({"ignoreCase":"false"}), "a", "files").is_err());
         assert!(Query::parse(&json!({}), "[", "content").is_err());
+    }
+
+    #[test]
+    fn bytes_prefilter_preserves_multiline_unicode_and_anchor_fallbacks() {
+        assert!(!safe_for_multiline_prefilter(""));
+        assert!(!safe_for_multiline_prefilter(r"\Aneedle"));
+        assert!(!safe_for_multiline_prefilter(r"needle\z"));
+        assert!(!safe_for_multiline_prefilter("(?-m)^needle$"));
+        assert!(!safe_for_multiline_prefilter("(?i-m)needle"));
+        assert!(safe_for_multiline_prefilter("^needle_[0-9]+$"));
+        assert!(safe_for_multiline_prefilter("(?i)foo-bar"));
+
+        let samples: &[&[u8]] = &[
+            b"alpha\nNEEDLE_42\nomega\n",
+            b"\xef\xbb\xbfNEEDLE_42\n",
+            "你好\nKelvin_7\n".as_bytes(),
+            b"\xff\xfeN\x00E\x00E\x00D\x00L\x00E\x00_\x004\x002\x00",
+            b"\x00NEEDLE_42\n",
+            b"no hit anywhere\n",
+        ];
+        for (pattern, literal, insensitive) in [
+            ("NEEDLE_42", true, false),
+            ("needle_42", true, true),
+            ("kelvin_7", false, true),
+            (r"^NEEDLE_[0-9]+$", false, false),
+            (r"\Aneedle_42", false, true),
+            ("(?-m)^needle_42$", false, true),
+        ] {
+            let q = Query::parse(
+                &json!({"literalSearch":literal,"ignoreCase":insensitive}),
+                pattern,
+                "content",
+            )
+            .unwrap();
+            let re = q.regex.as_ref().unwrap();
+            for raw in samples {
+                if q.raw_bytes_have_no_match(raw) {
+                    if let Ok(Some(text)) = searchable_text(raw) {
+                        assert!(
+                            !text
+                                .split_inclusive('\n')
+                                .any(|line| re.is_match(line.strip_suffix('\n').unwrap_or(line))),
+                            "bytes_prefilter false negative for {pattern:?} on {raw:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_content_scan_enforces_exact_max_results_and_ignores() {
+        let root = SyntheticRoot(
+            std::env::temp_dir().join(format!("aic-parallel-search-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(root.0.join(".git")).unwrap();
+        std::fs::write(root.0.join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir_all(root.0.join("ignored")).unwrap();
+        std::fs::write(root.0.join("ignored/skip.txt"), "PAR_HIT_001\n").unwrap();
+        for d in 0..6 {
+            let sub = root.0.join(format!("dir_{d}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..20 {
+                let p = sub.join(format!("f_{f:02}.txt"));
+                if f % 5 == 0 {
+                    std::fs::write(p, format!("before\nPAR_HIT_{d}_{f}\nafter\n")).unwrap();
+                } else {
+                    std::fs::write(p, "plain text without match\n".repeat(40)).unwrap();
+                }
+            }
+        }
+        // Binary file with matching ASCII bytes must still be excluded.
+        std::fs::write(root.0.join("dir_0/bin.txt"), b"\x00PAR_HIT_BIN\n").unwrap();
+        // UTF-16LE file must still be decoded and matched.
+        let mut utf16 = vec![0xff, 0xfe];
+        for u in "PAR_HIT_UTF16\n".encode_utf16() {
+            utf16.extend(u.to_le_bytes());
+        }
+        std::fs::write(root.0.join("dir_1/utf16.txt"), utf16).unwrap();
+
+        let dir = Dir::open_ambient_dir(&root.0, cap_std::ambient_authority()).unwrap();
+        // Total matching files: 6 * 4 = 24 + 1 UTF-16 = 25 matches.
+        let q = Query::parse(&json!({"contextLines":1}), r"PAR_HIT_[A-Z0-9_]+", "content").unwrap();
+        let mut full = session(Duration::ZERO);
+        full.time_ms = 5000;
+        full.max = 1000;
+        full.requested_max = 0;
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &full, &q).unwrap(),
+            ("completed", None)
+        );
+        let full_state = full.state.lock().unwrap();
+        assert_eq!(full_state.matches, 25);
+        assert!(full_state.rows.iter().any(|r| r.contains("utf16.txt")));
+        assert!(!full_state.rows.iter().any(|r| r.contains("bin.txt")));
+        assert!(!full_state.rows.iter().any(|r| r.contains("skip.txt")));
+
+        // Capped search must stop at exact maxResults (7) across parallel workers.
+        let mut capped_session = session(Duration::ZERO);
+        capped_session.time_ms = 5000;
+        capped_session.max = 7;
+        capped_session.requested_max = 7;
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &capped_session, &q).unwrap(),
+            ("max_results", None)
+        );
+        assert_eq!(capped_session.state.lock().unwrap().matches, 7);
     }
 }
