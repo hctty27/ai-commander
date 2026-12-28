@@ -79,6 +79,54 @@ impl OsUserPairRecord {
     }
 }
 
+pub const WEB_UPDATE_CONSENT_FILE: &str = "web-update-consent";
+pub const WEB_UPDATE_CONSENT_LIMIT: u64 = 68;
+
+impl OsUserPairRecord {
+    // Bind the local decision to the entire credential and OS grant. The
+    // executable hash is intentionally excluded so an upgrade keeps consent.
+    pub fn web_update_decision(&self, enabled: bool) -> anyhow::Result<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        if !enabled {
+            return Ok(b"off\n".to_vec());
+        }
+        let digest = Sha256::new()
+            .chain_update(b"ai-commander/web-update-consent/v1\0")
+            .chain_update(self.private_bytes(&self.local_receipt)?)
+            .finalize();
+        Ok(format!("v1 {digest:x}\n").into_bytes())
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn web_updates_allowed(&self, prefix: &std::path::Path) -> bool {
+        let Ok(expected) = self.web_update_decision(true) else {return false;};
+        read_web_update_consent(prefix).is_ok_and(|bytes| bytes == expected)
+    }
+}
+
+// Called only under the validated installation guard. Never follow a link
+// or wait on a pipe in the Agent receive loop.
+#[cfg(target_os = "linux")]
+fn read_web_update_consent(prefix: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(prefix.join(WEB_UPDATE_CONSENT_FILE))?;
+    let m = file.metadata()?;
+    anyhow::ensure!(m.is_file() && m.uid() == unsafe {libc::geteuid()} && m.nlink()==1
+        && m.mode() & 0o7777 == 0o600 && m.len()==WEB_UPDATE_CONSENT_LIMIT,
+        "invalid private web update permission");
+    let mut bytes=Vec::new();
+    file.take(WEB_UPDATE_CONSENT_LIMIT + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn read_web_update_consent(prefix: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    WindowsInstallPrefix::open_existing(prefix)?.read_web_update_consent()
+}
+
 #[cfg(unix)]
 #[path = "agent_state_unix.rs"]
 mod platform;

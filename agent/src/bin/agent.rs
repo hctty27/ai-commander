@@ -418,6 +418,8 @@ use agent_platform::{LocalStop, require_unprivileged};
 enum OsUserOperation {
     Pair,
     PairStatus,
+    WebUpdates(bool),
+    WebUpdateStatus,
     LogoutPair,
     RepairPair,
     #[cfg(windows)]
@@ -552,6 +554,9 @@ fn main() -> Result<()> {
         Some("--set-installer-locale") => install_windows::set_installer_locale(&args[2..]),
         Some("remote") => {
             if let Some(operation) = match args.get(2).map(String::as_str) {
+                Some("--allow-web-updates") => Some(OsUserOperation::WebUpdates(true)),
+                Some("--disable-web-updates") => Some(OsUserOperation::WebUpdates(false)),
+                Some("--web-update-status") => Some(OsUserOperation::WebUpdateStatus),
                 Some("--pair-os-user") => Some(OsUserOperation::Pair),
                 Some("--status-os-user-pair") => Some(OsUserOperation::PairStatus),
                 Some("--logout-os-user") => Some(OsUserOperation::LogoutPair),
@@ -564,6 +569,9 @@ fn main() -> Result<()> {
             } {
                 let message = match operation {
                     OsUserOperation::Pair => "expected remote --pair-os-user --prefix ABS",
+                    OsUserOperation::WebUpdates(true) => "expected remote --allow-web-updates --prefix ABS",
+                    OsUserOperation::WebUpdates(false) => "expected remote --disable-web-updates --prefix ABS",
+                    OsUserOperation::WebUpdateStatus => "expected remote --web-update-status --prefix ABS",
                     OsUserOperation::PairStatus => {
                         "expected remote --status-os-user-pair --prefix ABS"
                     }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(super) struct Policy {
     key: [u8; 32],
     // Highest accepted release sequence from local, durable state.
-    consent: fn(&ValidatedOsUserLaunch, &OsUserPairRecord) -> Option<u64>,
+    sequence_floor: fn(&ValidatedOsUserLaunch, &OsUserPairRecord) -> Option<u64>,
     // The OS-specific installer receives only verified components and
     // must own the restart transaction before returning.
     handoff: fn(
@@ -86,7 +86,8 @@ impl Channel {
             _ => return None,
         };
         let installed = StableVersion::parse(option_env!("AIC_RELEASE_VERSION")?).ok()?;
-        let floor = (policy.consent)(local, pair)?;
+        if !pair.web_updates_allowed(local.protected_paths().first()?) {return None;}
+        let floor = (policy.sequence_floor)(local, pair)?;
         Some(Self {
             policy,
             platform,
@@ -104,7 +105,8 @@ impl Channel {
         local.validate_current()?;
         pair.validate_local_binding(local.receipt())?;
         ensure!(
-            (self.policy.consent)(local, pair) == Some(self.floor),
+            local.protected_paths().first().is_some_and(|prefix|pair.web_updates_allowed(prefix))
+             && (self.policy.sequence_floor)(local, pair) == Some(self.floor),
             "update consent changed"
         );
         Ok(())

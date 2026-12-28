@@ -71,10 +71,7 @@ agent=base/'agent/src/web_update.rs'
 raw=one(agent.read_text(),'const POLICY: Option<Policy> = None;',"""
 const POLICY: Option<Policy> = Some(Policy {
     key: PUBLIC_KEY,
-    consent: |local,pair| {
-        let value=std::fs::read_to_string(local.cwd().parent()?.join("test-approval")).ok()?;
-        (value==pair.device_id().to_string()).then_some(1)
-    },
+    sequence_floor: |_,_| Some(1),
     handoff: |local,pair,permit,release,archive| {
         ensure!(archive.agent==b"fixture" && archive.boot_helper.is_none() && archive.tray.is_none(), "wrong archive");
         ensure!(permit.intent().device_id==pair.device_id() && release.sequence()==2,"wrong grant");

@@ -936,6 +936,33 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             );
             Ok(())
         };
+        #[cfg(target_os = "linux")]
+        if matches!(operation,OsUserOperation::WebUpdates(_) | OsUserOperation::WebUpdateStatus) {
+            use ai_commander::agent_state::{WEB_UPDATE_CONSENT_FILE as name, WEB_UPDATE_CONSENT_LIMIT as limit};
+            recheck()?;
+            if let OsUserOperation::WebUpdates(enabled) = operation {
+                let bytes=paired.web_update_decision(enabled)?;
+                let write=|out:&mut File| -> Result<()> {out.write_all(&bytes)?; Ok(())};
+                if dormant_absent_at(&prefix_dir,name)? {
+                    dormant_publish_at(&prefix_dir,name,0o600,write)?;
+                } else {
+                    let (old, previous)=dormant_read_small(&prefix_dir,name,0o600,limit)?;
+                    if previous!=bytes {
+                        dormant_replace_named(&prefix_dir,name,&old,0o600,write,recheck)?;
+                    }
+                }
+                let (saved, actual)=dormant_read_small(&prefix_dir,name,0o600,limit)?;
+                dormant_same_named(&prefix_dir,name,&saved,0o600)?;
+                ensure!(actual==bytes,"web update permission not saved");
+            }
+            let allowed=paired.web_updates_allowed(&prefix);
+            recheck()?;
+            if let OsUserOperation::WebUpdates(enabled)=operation {
+                ensure!(allowed==enabled,"web update permission could not be verified");
+            }
+            println!("Web updates: {}.",if allowed {"enabled"}else{"disabled"});
+            return Ok(());
+        }
         if operation == OsUserOperation::PairStatus {
             let revoked = query_os_user_pair_status(base, &paired)?;
             recheck()?;

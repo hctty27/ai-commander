@@ -9,7 +9,9 @@ function L([string]$en,[string]$zh){if($script:chosenLocale -ceq 'zh'){return $z
 function Say([string]$en,[string]$zh){Write-Host (L $en $zh)}
 function ConfirmLocalOperation([string]$operation){
  $operationZh=@{INSTALL='安装';UPGRADE='升级';RECOVER='恢复升级';REPAIR='修复'}[$operation]
- $answer=Read-Host (L "Continue $operation? [y/N]" "继续${operationZh}？[y/N]")
+ $script:allowWebUpdates=$false
+ $answer=Read-Host (L "Continue $operation? y keeps settings (off for new pairs), u also lets the owner install signed official updates and restart the Agent from the web in future, Enter cancels [y/u/N]" "继续${operationZh}？y 保留原设置（新配对默认关闭），u 继续并允许设备所有者今后通过网页安装官方签名更新并重启 Agent，回车取消 [y/u/N]")
+ if($answer -cin @('u','U')){$script:allowWebUpdates=$true;return}
  if($answer -cnotin @('y','Y')){throw (L 'Cancelled; no installation, upgrade, stop or startup change.' '已取消；未安装、升级、停止程序或修改自启。')}
 }
 $approved = $null
@@ -817,6 +819,12 @@ try{
  elseif($pairConsent){throw 'Pairing state changed since confirmation; no startup attempted.'}
  PrivateFile $pairPath 2MB
  $pairHash=$pairBefore
+ if($script:allowWebUpdates){
+   if((Digest $launch) -cne $receiptHash -or (SnapshotPair) -cne $pairBefore -or (Digest $installed) -cne $approved.AgentSha){throw 'Installation changed before local web update approval.'}
+   $webResult=@(& $installed remote --allow-web-updates --prefix $prefix)
+   if($LASTEXITCODE -ne 0 -or $webResult -cnotcontains 'Web updates: enabled.'){throw (L 'Cannot save web update permission for this pairing.' '无法为当前配对保存网页更新授权。')}
+   Say 'Web update permission saved for this pairing.' '已为当前配对保存网页更新授权。'
+ }
  # Store language independently using the exact installed native
  # owner-bound preference path. A malformed or inaccessible preference
  # fails closed without touching launch, pairing or OS authorization.

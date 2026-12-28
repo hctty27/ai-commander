@@ -111,7 +111,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 call_ok(installed,'remote','--verify-os-user','--prefix',prefix)
                 check('dormant verified '+label+' remains offline',owner_rows(owner)[id]['status']=='offline')
                 if os.environ.get('AIC_TEST_SIGNED_UPDATE')=='1':
-                    (td/'test-approval').write_text(id)
+                    call_ok(installed,'remote','--allow-web-updates','--prefix',prefix)
                 runtime=subprocess.Popen([str(installed),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 processes.append(runtime)
                 row=wait_ready(owner,id)
@@ -123,6 +123,9 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             if os.environ.get('AIC_TEST_SIGNED_UPDATE')=='1':
                 offer=owner_rows(Aheaders)[a]['update']
                 second=owner_rows(Bheaders)[b]['update']
+                # A copy of B's valid private decision cannot authorize A.
+                permission=ar/'installed'/'web-update-consent'
+                permission.write_bytes((br/'installed'/'web-update-consent').read_bytes())
                 # Only B still has consent now. The first offer must be rejected
                 # without stopping its otherwise valid device connection.
                 payload={'device_id':a,'offer_id':offer['id']}

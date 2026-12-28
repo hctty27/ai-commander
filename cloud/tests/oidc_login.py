@@ -1108,11 +1108,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
               native_binding()==expected_native_binding and native_offline()
               and native_id in ids_for(dyn2) and native_id not in ids_for(access))
         before_meta=(native_stat.st_dev,native_stat.st_ino,native_stat.st_uid,native_stat.st_mode,native_stat.st_mtime_ns,native_stat.st_nlink)
+        expected_files={'agent','launch.json','os-user-pair.json'}
         def native_local_unchanged():
             m=native_pair.stat()
             return native_pair.read_bytes()==native_raw and native_launch.read_bytes()==native_launch_bytes \
                 and (m.st_dev,m.st_ino,m.st_uid,m.st_mode,m.st_mtime_ns,m.st_nlink)==before_meta \
-                and set(x.name for x in native_prefix.iterdir())=={'agent','launch.json','os-user-pair.json'} \
+                and set(x.name for x in native_prefix.iterdir())==expected_files \
                 and hashlib.sha256(native_bin.read_bytes()).hexdigest()==native_hash \
                 and native_sentinel.read_bytes()==b'native dormant sentinel\n'
         verify_output=native_call(native_bin,['remote','--verify-os-user','--prefix',str(native_prefix)],True,b'Dormant grant verified.')
@@ -1291,9 +1292,37 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         native_tool('read_file',{'path':str(outside)},False)
         check('disconnect preserves exact local receipt and durable runtime contract',native_local_unchanged() and native_marker()==(0,'os_user_native_v1'))
         if update_test:
-            consent = pathlib.Path(td) / 'test-approval'
+            consent = native_prefix / 'web-update-consent'
             result_path = pathlib.Path(td) / 'handoff'
-            consent.write_text(native_id)
+            def local_decision(flag, enabled):
+                marker=b'Web updates: enabled.' if enabled else b'Web updates: disabled.'
+                native_call(native_bin,['remote','--'+flag,'--prefix',str(native_prefix)],True,marker)
+            local_decision('web-update-status',False)
+            local_decision('allow-web-updates',True)
+            expected_files.add(consent.name)
+            decision=consent.read_bytes()
+            inode=consent.stat().st_ino
+            local_decision('allow-web-updates',True)
+            check('private consent is idempotent, separate and contains no token',
+                  len(decision)==68 and consent.stat().st_ino==inode and consent.stat().st_mode & 0o7777==0o600
+                  and native_token.encode() not in decision and native_local_unchanged())
+            alias=pathlib.Path(td)/'permission-link'
+            alias.hardlink_to(consent)
+            local_decision('web-update-status',False)
+            alias.unlink()
+            consent.rename(alias)
+            consent.symlink_to(alias)
+            local_decision('web-update-status',False)
+            native_call(native_bin,['remote','--allow-web-updates','--prefix',str(native_prefix)],False)
+            consent.unlink()
+            alias.rename(consent)
+            consent.chmod(0o644)
+            local_decision('web-update-status',False)
+            consent.chmod(0o600)
+            consent.write_bytes(decision+b'x')
+            local_decision('web-update-status',False)
+            consent.write_bytes(decision)
+            local_decision('web-update-status',True)
         runtime_proc,runtime_output=start_native_runtime()
         if update_test:
             offer = current_offer()
@@ -1317,7 +1346,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                         'signed manifest, archive and matching commit reach local test handoff')
             check('update request is consumed once and preserves current pairing',
                   update(selection)[0]==409 and current_offer() is None and native_local_unchanged())
-            consent.unlink()
+            native_call(native_bin,['remote','--disable-web-updates','--prefix',str(native_prefix)],False)
+            check('running worker holds the installation lock',consent.read_bytes()==decision)
         check('actual native reconnect uses same consent and real current grant with fresh session',outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
         native_tool('get_more_search_results',{'sessionId':old_search_sid,'offset':0,'length':100},False)
         check('actual new native generation invalidates old guarded search session',True)
@@ -1328,6 +1358,10 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('owner stops second actual one-shot runtime before lifecycle proof',st==200 and b.get('isError') is not True)
         stop_native_runtime(runtime_proc,runtime_output)
         wait_status(native_offline,'second native one-shot runtime is offline')
+        if update_test:
+            local_decision('disable-web-updates',False)
+            local_decision('web-update-status',False)
+            check('withdrawal leaves the original pair intact',consent.read_bytes()==b'off\n' and native_local_unchanged())
         probe_output=native_call(native_bin,['remote','--probe-os-user-ready','--prefix',str(native_prefix)],True,
                                  b'Verified native OS-user readiness probe completed and stopped.')
         # Start persistent native runtime immediately after successful probe,
