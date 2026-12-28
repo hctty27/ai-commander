@@ -124,6 +124,7 @@ def manifest(root, dist, tag, run_id, published, key_id):
         "sequence": sequence(tag),
         "published": published,
         "installer_channel_activated": False,
+        "installer_channel_bundled": (dist / "release-channel.tar.gz").is_file(),
         "linux_actual_reboot_verified": False,
         "windows_actual_explorer_signin_verified": False,
         "windows_unattended_reboot_verified": False,
@@ -131,7 +132,8 @@ def manifest(root, dist, tag, run_id, published, key_id):
     }
     path = dist / "release-manifest.json"
     path.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    names = sorted([rec["name"] for rec in recs] + ["official-release.json", path.name])
+    names = sorted([rec["name"] for rec in recs] + ["official-release.json", path.name]
+                   + (["release-channel.tar.gz"] if data["installer_channel_bundled"] else []))
     (dist / "SHA256SUMS").write_text("".join(f"{sha(dist / name)}  {name}\n" for name in names), encoding="ascii")
 
 

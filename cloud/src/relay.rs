@@ -1,5 +1,7 @@
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
+#[path = "release_channel.rs"]
+mod release_channel;
 #[path = "web_update.rs"]
 mod web_update;
 use crate::account_auth::AccountId;
@@ -671,11 +673,11 @@ impl Relay {
             .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route(
                 "/install/linux.sh",
-                get(install_linux_v030).head(reject_install_head),
+                get(release_channel::linux).head(reject_install_head),
             )
             .route(
                 "/install/windows.ps1",
-                get(install_windows_v030_pipe).head(reject_install_head),
+                get(release_channel::windows).head(reject_install_head),
             )
             .route("/install/v0.1.0-preview.1/linux.sh", get(install_linux))
             .route(
@@ -744,15 +746,15 @@ impl Relay {
             )
             .route(
                 "/install/windows-repair.ps1",
-                get(install_windows_v030_repair).head(reject_install_head),
+                get(release_channel::repair).head(reject_install_head),
             )
             .route(
                 "/install/windows-release.json",
-                get(windows_release_metadata).head(reject_install_head),
+                get(release_channel::windows_metadata).head(reject_install_head),
             )
             .route(
                 "/install/linux-release.json",
-                get(linux_release_metadata).head(reject_install_head),
+                get(release_channel::linux_metadata).head(reject_install_head),
             )
             .route("/admin/session", get(admin_session_status))
             .route(
@@ -775,7 +777,42 @@ impl Relay {
             .route("/devices", get(devices))
             .route("/audit", get(audit_list))
             .with_state(self);
-        merge_localized_install_routes(router, mcp, LOCALIZED_INSTALLERS)
+        // No bundle retains all existing fixture/static route behavior.
+        // The exact historic paths take precedence over version parameters.
+        if !matches!(release_channel::active(), Ok(None)) {
+            router
+                .route(
+                    "/install/official-release.json",
+                    get(release_channel::envelope).head(reject_install_head),
+                )
+                .route(
+                    "/install/{version}/packages/{name}",
+                    get(release_channel::archive).head(reject_install_head),
+                )
+                .route(
+                    "/install/{version}/{name}",
+                    get(release_channel::script).head(reject_install_head),
+                )
+                .route(
+                    "/install/zh/linux.sh",
+                    release_channel::localized_script("linux.sh", "zh", LINUX_V030_ZH_SCRIPT),
+                )
+                .route(
+                    "/install/en/linux.sh",
+                    release_channel::localized_script("linux.sh", "en", LINUX_V030_EN_SCRIPT),
+                )
+                .route(
+                    "/install/zh/windows.ps1",
+                    release_channel::localized_script("windows.ps1", "zh", WINDOWS_V030_ZH_SCRIPT),
+                )
+                .route(
+                    "/install/en/windows.ps1",
+                    release_channel::localized_script("windows.ps1", "en", WINDOWS_V030_EN_SCRIPT),
+                )
+                .merge(mcp)
+        } else {
+            merge_localized_install_routes(router, mcp, LOCALIZED_INSTALLERS)
+        }
     }
     fn select_device_scoped(&self, arg: Option<&Value>, access: &Access) -> Option<Uuid> {
         let i = self.inner.lock().unwrap();

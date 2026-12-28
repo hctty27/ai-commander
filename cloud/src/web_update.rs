@@ -9,7 +9,7 @@ use ai_commander_protocol::official_update::{
 // Production Ed25519 publisher public key (SHA-256 key ID:
 // 4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef).
 #[allow(dead_code)]
-const PUBLISHER_PUBLIC_KEY: [u8; 32] = [
+pub(super) const PUBLISHER_PUBLIC_KEY: [u8; 32] = [
     10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45, 205,
     130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161,
 ];
@@ -54,7 +54,15 @@ pub(super) fn offer(
     if !enabled {
         return None;
     }
-    let (key, envelope) = RELEASE?;
+    // RELEASE is retained only for the isolated integration fixture's source
+    // substitution. Production uses the same signed image channel as install.
+    let (key, envelope) = match RELEASE {
+        Some(value) => value,
+        None => (
+            &PUBLISHER_PUBLIC_KEY,
+            release_channel::active().ok()??.envelope(),
+        ),
+    };
     let platform = match platform? {
         DevicePlatform::Linux => ReleasePlatform::Linux,
         DevicePlatform::Windows => ReleasePlatform::Windows,
