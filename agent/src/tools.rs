@@ -547,6 +547,16 @@ impl Executor {
             bound_os_user_path: None,
         })
     }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn for_os_user(root: &Path, home: &Path, local_wait_cap: bool) -> Result<Self> {
+        let mut ex = Self::new(root)?;
+        let mut processes = Processes::new(ex.root.clone()).with_os_user_home(home.to_path_buf());
+        if local_wait_cap {
+            processes = processes.with_max_wait_ms(crate::process::LOCAL_MAX_WAIT_MS);
+        }
+        ex.processes = Arc::new(processes);
+        Ok(ex)
+    }
     pub fn disconnect(&self) -> Result<()> {
         // Attempt both cleanups even if one fails. Preserve the authorized
         // directory capability and preference instance across connections.
@@ -1223,12 +1233,20 @@ impl Executor {
                 && a.ctime_nsec() == b.ctime_nsec()
         }
 
+        fn is_overlayfs(dir: &Dir) -> bool {
+            const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+            let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            let ok = unsafe { libc::fstatfs(dir.as_raw_fd(), info.as_mut_ptr()) } == 0;
+            ok && (unsafe { info.assume_init().f_type as i64 }) == OVERLAYFS_SUPER_MAGIC
+        }
+
         let first_parent = parent(&self.dir, path)?;
         let first_parent_meta = first_parent.symlink_metadata(".")?;
         writable_parent(&first_parent, &first_parent_meta)?;
         let first = pin(&first_parent, &leaf)?;
         ensure!(
-            first_parent_meta.dev() == initial.dev() && same_leaf(initial, &first.metadata()?),
+            (first_parent_meta.dev() == initial.dev() || is_overlayfs(&first_parent))
+                && same_leaf(initial, &first.metadata()?),
             "identical move source identity changed"
         );
         before_recheck();

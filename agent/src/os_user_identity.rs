@@ -1,7 +1,9 @@
 //! Shared native OS-account identity and profile directory queries.
 //! No relay, credentials, protocol grant or environment-based authority.
 use crate::{agent_platform::require_unprivileged, local_policy::os_user::OsUserSubject};
-use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn actual_subject(linux_root: bool) -> Result<OsUserSubject> {

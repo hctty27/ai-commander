@@ -74,7 +74,7 @@ explicit Linux root profile is available only to the actual root account:
 ```
 
 Neither mode switches accounts or elevates privileges. Local access uses the
-same currently verified native 18-tool kernel, does not require a relay or
+same currently verified native 24-tool kernel, does not require a relay or
 cloud account, and has no cloud device selector or automatic URL fetch.
 Ordinary OS commands retain the account's normal OS network permissions.
 Only queued not-yet-dispatched calls can be canceled without executing; an

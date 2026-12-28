@@ -34,6 +34,10 @@ type OsUserUnseen = os_user_windows::UnseenProgram;
 
 // Configuration advertises the canonical shell selected by the existing start path.
 pub const DEFAULT_SHELL: &str = platform::SHELL;
+pub const LOCAL_MAX_WAIT_MS: u64 = 50_000;
+pub fn os_user_available_shells() -> Vec<&'static str> {
+    platform::os_user_available_shells()
+}
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_LINES: usize = 32768;
@@ -656,6 +660,8 @@ pub struct Processes {
     allowed: Vec<String>,
     review_commands: Vec<String>,
     sessions: Mutex<HashMap<u32, Arc<Session>>>,
+    max_wait_ms: u64,
+    os_user_home: Option<PathBuf>,
 }
 
 fn integer(args: &Value, key: &str, default: u64, max: u64) -> Result<u64> {
@@ -676,9 +682,9 @@ fn boolean(args: &Value, key: &str, default: bool) -> Result<bool> {
         .as_bool()
         .with_context(|| format!("{key} must be boolean"))
 }
-fn wait_fields(capped: bool) -> Value {
+fn wait_fields(capped: bool, max_wait_ms: u64) -> Value {
     if capped {
-        json!({"waitCapped":true,"waitLimitMs":MAX_WAIT_MS})
+        json!({"waitCapped":true,"waitLimitMs":max_wait_ms})
     } else {
         json!({"waitCapped":false})
     }
@@ -802,9 +808,10 @@ impl Session {
     fn wait(
         &self,
         timeout: u64,
+        max_wait_ms: u64,
         mut until: impl FnMut(&Buffer) -> bool,
     ) -> Result<(Option<End>, bool, WaitExit)> {
-        let deadline = Instant::now() + Duration::from_millis(timeout.min(MAX_WAIT_MS));
+        let deadline = Instant::now() + Duration::from_millis(timeout.min(max_wait_ms));
         let mut eof_at = None;
         loop {
             if let Some(end) = self.refresh()? {
@@ -817,7 +824,7 @@ impl Session {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok((None, timeout > MAX_WAIT_MS, WaitExit::Timeout));
+                return Ok((None, timeout > max_wait_ms, WaitExit::Timeout));
             }
             let interval = output_wait_interval(b.readers, &mut eof_at, Instant::now());
             let _ = self
@@ -846,7 +853,17 @@ impl Processes {
             allowed: vec![],
             review_commands: vec![],
             sessions: Mutex::new(HashMap::new()),
+            max_wait_ms: MAX_WAIT_MS,
+            os_user_home: None,
         }
+    }
+    pub fn with_max_wait_ms(mut self, max_wait_ms: u64) -> Self {
+        self.max_wait_ms = max_wait_ms.max(1);
+        self
+    }
+    pub fn with_os_user_home(mut self, home: PathBuf) -> Self {
+        self.os_user_home = Some(home);
+        self
     }
     pub fn set_allowed(&mut self, allowed: Vec<String>) {
         self.allowed = allowed
@@ -931,13 +948,21 @@ impl Processes {
                         command.trim() != "node:local",
                         "node:local is not supported by this native kernel"
                     );
-                    let shell = a["shell"].as_str().unwrap_or(platform::SHELL);
-                    ensure!(platform::shell_supported(shell), platform::SHELL_ERROR);
+                    let requested_shell = a["shell"].as_str().unwrap_or(platform::SHELL);
+                    let resolved_shell = platform::resolve_os_user_shell(requested_shell)
+                        .context(platform::OS_USER_SHELL_ERROR)?;
                     let timeout = integer(a, "timeout_ms", 1000, u64::MAX)?;
                     let verbose = boolean(a, "verbose_timing", false)?;
-                    let unseen = self.os_user_command_check(command)?;
-                    let result =
-                        self.start_admitted(command, shell, timeout, verbose, limit, begin)?;
+                    let unseen = self.os_user_command_check_for_shell(resolved_shell, command)?;
+                    let result = self.start_admitted(
+                        command,
+                        resolved_shell,
+                        timeout,
+                        verbose,
+                        limit,
+                        begin,
+                        true,
+                    )?;
                     Ok(Self::append_os_user_unseen(result, &unseen))
                 }
                 "interact_with_process" => {
@@ -948,11 +973,10 @@ impl Processes {
                     let _owned = self.owned(pid(a)?)?;
                     let input = a["input"].as_str().context("missing input")?;
                     ensure!(
-                        input
-                            .bytes()
-                            .all(|b| b.is_ascii_graphic()
-                                || matches!(b, b' ' | b'\t' | b'\r' | b'\n')),
-                        "interactive input outside verified native parser bounds"
+                        !input
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')),
+                        "interactive input contains unsupported control characters"
                     );
                     let unseen = if input.trim().is_empty() {
                         Vec::new()
@@ -966,6 +990,7 @@ impl Processes {
                 }
                 "read_process_output" => self.read(a, limit),
                 "list_sessions" => self.list(),
+                "list_processes" => self.system_list(),
                 "force_terminate" | "kill_process" => self.terminate(a, name),
                 _ => bail!("OS-account process tool not supported by verified native kernel"),
             }
@@ -975,7 +1000,18 @@ impl Processes {
 
     #[cfg(any(target_os = "linux", windows))]
     fn os_user_command_check(&self, command: &str) -> Result<Vec<OsUserUnseen>> {
+        self.os_user_command_check_for_shell(platform::SHELL, command)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn os_user_command_check_for_shell(
+        &self,
+        shell: &str,
+        command: &str,
+    ) -> Result<Vec<OsUserUnseen>> {
         use crate::local_policy::os_user::FROZEN_DEFAULT_BLOCKED_COMMANDS;
+        #[cfg(target_os = "linux")]
+        let _ = shell;
         #[cfg(target_os = "linux")]
         use os_user_posix::Verdict;
         #[cfg(windows)]
@@ -983,7 +1019,9 @@ impl Processes {
         #[cfg(target_os = "linux")]
         let verdict = os_user_posix::inspect_posix(command, FROZEN_DEFAULT_BLOCKED_COMMANDS);
         #[cfg(windows)]
-        let verdict = {
+        let verdict = if shell.eq_ignore_ascii_case("cmd.exe") {
+            os_user_windows::inspect_cmd(command, FROZEN_DEFAULT_BLOCKED_COMMANDS)
+        } else {
             let ast = platform::parse_os_user_command(&self.root, command)?;
             os_user_windows::inspect_powershell(command, &ast, FROZEN_DEFAULT_BLOCKED_COMMANDS)
         };
@@ -1089,12 +1127,13 @@ impl Processes {
                 "structuredContent":{"blocked":true,"review_required":true,"command":cmd}
             }));
         }
-        self.start_admitted(cmd, shell, timeout, verbose, limit, begin)
+        self.start_admitted(cmd, shell, timeout, verbose, limit, begin, false)
     }
 
     // Private common lifecycle; callers must complete their own local
     // authorization before entering. The existing legacy path above retains
     // exactly its original gate and one-time review semantics.
+    #[allow(clippy::too_many_arguments)]
     fn start_admitted(
         &self,
         cmd: &str,
@@ -1103,6 +1142,7 @@ impl Processes {
         verbose: bool,
         limit: u64,
         begin: Instant,
+        os_user: bool,
     ) -> Result<Value> {
         let mut m = self.sessions.lock().unwrap();
         let active = m
@@ -1115,7 +1155,12 @@ impl Processes {
             id,
             stdout,
             stderr,
-        } = platform::spawn(&self.root, cmd)?;
+        } = if os_user {
+            let home = self.os_user_home.as_deref().unwrap_or(&self.root);
+            platform::spawn_os_user(&self.root, home, shell, cmd)?
+        } else {
+            platform::spawn(&self.root, cmd)?
+        };
         let output = Arc::new(Output::new());
         let s = Arc::new(Session {
             pid: id,
@@ -1145,7 +1190,7 @@ impl Processes {
             }
         });
         let observed_prompt = std::cell::Cell::new(None);
-        let waiting = s.wait(timeout, |b| {
+        let waiting = s.wait(timeout, self.max_wait_ms, |b| {
             let prompt = b.prompt(None);
             if verbose && prompt {
                 let latest = b
@@ -1197,10 +1242,12 @@ impl Processes {
             text += &trace.render(exit, observed_prompt.get());
         }
         let mut facts = json!({"pid":id,"shell":shell,"status":state});
-        facts
-            .as_object_mut()
-            .unwrap()
-            .extend(wait_fields(capped).as_object().unwrap().clone());
+        facts.as_object_mut().unwrap().extend(
+            wait_fields(capped, self.max_wait_ms)
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
         Ok(response(text, facts))
     }
     fn read(&self, a: &Value, default_limit: u64) -> Result<Value> {
@@ -1229,7 +1276,7 @@ impl Processes {
         );
         let verbose = boolean(a, "verbose_timing", false)?;
         let end = if offset == 0 {
-            s.wait(timeout, |b| b.unread())?.0
+            s.wait(timeout, self.max_wait_ms, |b| b.unread())?.0
         } else {
             s.refresh()?
         };
@@ -1311,7 +1358,7 @@ impl Processes {
                 json!({"pid":id,"status":"running","truncated":false,"shownLines":0,"totalLines":0}),
             ));
         }
-        let (end, capped, exit) = s.wait(timeout, |b| {
+        let (end, capped, exit) = s.wait(timeout, self.max_wait_ms, |b| {
             let prompt = b.prompt(Some(snap));
             if let Some(t) = &mut trace {
                 t.observe_interaction(b, &mut trace_position);
@@ -1373,10 +1420,12 @@ impl Processes {
             text += &t.render_interaction(Some(exit), trace_match);
         }
         let mut facts = json!({"pid":id,"status":state,"truncated":clipped||short,"shownLines":shown_lines,"totalLines":total});
-        facts
-            .as_object_mut()
-            .unwrap()
-            .extend(wait_fields(capped).as_object().unwrap().clone());
+        facts.as_object_mut().unwrap().extend(
+            wait_fields(capped, self.max_wait_ms)
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
         Ok(response(text, facts))
     }
     fn list(&self) -> Result<Value> {
@@ -1676,6 +1725,116 @@ mod tests {
         assert!(b.prompt(None));
         assert!(!is_prompt("prompt>"));
         assert!(is_prompt("bash-5.2$ "));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_user_posix_allows_utf8_long_commands_and_still_blocks_forbidden() {
+        use crate::local_policy::os_user::FROZEN_DEFAULT_BLOCKED_COMMANDS;
+        assert_eq!(
+            os_user_posix::inspect_posix(
+                "printf '你好世界 %s\\n' '中文参数'",
+                FROZEN_DEFAULT_BLOCKED_COMMANDS
+            ),
+            os_user_posix::Verdict::Allowed
+        );
+        let long_payload = "x".repeat(2048);
+        let long_cmd = format!("printf '%s\\n' '{long_payload}'");
+        assert_eq!(
+            os_user_posix::inspect_posix(&long_cmd, FROZEN_DEFAULT_BLOCKED_COMMANDS),
+            os_user_posix::Verdict::Allowed
+        );
+        assert_eq!(
+            os_user_posix::inspect_posix(
+                "sudo echo '中文提权拦截'",
+                FROZEN_DEFAULT_BLOCKED_COMMANDS
+            ),
+            os_user_posix::Verdict::Blocked("sudo".into())
+        );
+        assert_eq!(
+            os_user_posix::inspect_posix("echo bad\x07bell", FROZEN_DEFAULT_BLOCKED_COMMANDS),
+            os_user_posix::Verdict::Unsupported
+        );
+        assert_eq!(
+            os_user_posix::inspect_posix(
+                &format!("echo {}", "a".repeat(40 * 1024)),
+                FROZEN_DEFAULT_BLOCKED_COMMANDS
+            ),
+            os_user_posix::Verdict::Unsupported
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_user_shell_utf8_env_and_local_wait_cap() {
+        let dir = std::env::temp_dir().join(format!("aic-proc-p0-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let home = dir.join("fake-home");
+        std::fs::create_dir(&home).unwrap();
+        let processes = Processes::new(dir.clone())
+            .with_os_user_home(home.clone())
+            .with_max_wait_ms(LOCAL_MAX_WAIT_MS);
+        let shells = os_user_available_shells();
+        assert!(shells.contains(&"/bin/sh"));
+        let shell = if shells.iter().any(|s| s.ends_with("/bash")) {
+            "bash"
+        } else {
+            "sh"
+        };
+        let res = processes.invoke_os_user_checked(
+            "start_process",
+            &json!({
+                "command": "printf '你好:%s:[%s]\\n' \"$HOME\" \"$AIC_FAKE_SECRET\"",
+                "shell": shell,
+                "timeout_ms": 5000
+            }),
+            1000,
+        );
+        assert_ne!(res["isError"], true, "{res}");
+        let pid = res["structuredContent"]["pid"].as_u64().unwrap();
+        let mut combined = res["content"][0]["text"].as_str().unwrap_or("").to_owned();
+        if !combined.contains("你好:") {
+            let out = processes.invoke_os_user_checked(
+                "read_process_output",
+                &json!({"pid": pid, "offset": 0, "length": 100, "timeout_ms": 2000}),
+                1000,
+            );
+            combined.push_str(out["content"][0]["text"].as_str().unwrap_or(""));
+        }
+        assert!(
+            combined.contains(&format!("你好:{}:[]", home.display())),
+            "{combined}"
+        );
+        assert_eq!(res["structuredContent"]["waitCapped"], false);
+
+        // Verify UTF-8 interactive input works and control characters are rejected.
+        let cat = processes.invoke_os_user_checked(
+            "start_process",
+            &json!({"command": "cat", "timeout_ms": 500}),
+            1000,
+        );
+        assert_ne!(cat["isError"], true, "{cat}");
+        let cat_pid = cat["structuredContent"]["pid"].as_u64().unwrap();
+        let utf8_in = processes.invoke_os_user_checked(
+            "interact_with_process",
+            &json!({"pid": cat_pid, "input": "中文交互输入", "wait_for_prompt": false}),
+            1000,
+        );
+        assert_ne!(utf8_in["isError"], true, "{utf8_in}");
+        let bad_ctrl = processes.invoke_os_user_checked(
+            "interact_with_process",
+            &json!({"pid": cat_pid, "input": "bad\x07input", "wait_for_prompt": false}),
+            1000,
+        );
+        assert_eq!(bad_ctrl["isError"], true);
+        let listed = processes.invoke_os_user_checked("list_processes", &json!({}), 1000);
+        assert_ne!(listed["isError"], true, "{listed}");
+        assert!(
+            listed["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("PID:")
+        );
+        processes.disconnect().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -16,7 +16,7 @@ if ($null -eq $line -or $line.Length -gt 32768) { throw 'invalid probe batch' }
 $request = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $line
 if ($request.inputs.Count -lt 1 -or $request.inputs.Count -gt 32) { throw 'invalid probe count' }
 foreach ($source in $request.inputs) {
-    if ($source -isnot [string] -or $source.Length -gt 512) { throw 'invalid probe source' }
+    if ($source -isnot [string] -or $source.Length -gt 32768) { throw 'invalid probe source' }
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)

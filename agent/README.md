@@ -19,7 +19,7 @@ The existing remote mode remains a separate choice, with its existing signed pai
 
 The [protocol crate](protocol/) is the public independently usable Agent/Cloud transport and tool catalog, with an optional portable TLS client feature. It never grants native OS access by itself.
 
-Supported local tool inventory is the currently verified 18-tool native kernel, not every historical upstream MCP tool. Native operations already started are not rolled back by JSON-RPC cancellation; queued operations canceled before dispatch do not execute. stdin EOF and supported local stop signals clean up owned processes.
+Supported local tool inventory is the currently verified 24-tool native kernel (including rich DOCX/XLSX/PDF/image read/write/edit, config, process listing, and session history/stats). Native operations already started are not rolled back by JSON-RPC cancellation; queued operations canceled before dispatch do not execute. stdin EOF and supported local stop signals clean up owned processes.
 
 ### Updating an installed Linux Agent
 

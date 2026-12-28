@@ -1473,10 +1473,13 @@ impl Relay {
             if c.runtime != snapshot {
                 return Err(fail("device connection changed; nothing ran"));
             }
-            // Native persistent tool history has no grant epoch yet. Do not
-            // expose pre-binding history until the native history contract is
-            // explicitly migrated; legacy devices are unaffected.
-            if binding_stamp.is_some() && HISTORY_TOOLS.contains(&tool.as_str()) {
+            // Legacy persistent tool history has no grant epoch yet. Full-runtime
+            // OS-user devices keep strictly per-connection in-memory history scoped
+            // to the active grant, so they never leak pre-binding history.
+            if binding_stamp.is_some()
+                && c.runtime.is_none()
+                && HISTORY_TOOLS.contains(&tool.as_str())
+            {
                 return Err(fail(
                     "bound device history is unavailable pending grant-scoped native history",
                 ));
