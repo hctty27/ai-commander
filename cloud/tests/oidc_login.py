@@ -1180,7 +1180,13 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             tail,_=p.communicate(timeout=15)
             check('actual native runtime stops cooperatively without exposing credential',
                   p.returncode==0 and native_token.encode() not in observed+tail and len(observed)+len(tail)<=8192)
+        update_test = os.environ.get('AIC_TEST_SIGNED_UPDATE') == '1'
+        def current_offer():
+            st, rows, _ = req(issuer+'/devices', headers={'Cookie': sess})
+            assert st == 200
+            return next(row for row in rows if row['id']==native_id).get('update')
         runtime_proc,runtime_output=start_native_runtime()
+        check('without local update consent the owner sees no offer', current_offer() is None)
         with RawFullWs(native_token,()) as w:
             check('activated exact bound token cannot downgrade to legacy wire',w.status==403)
         with RawFullWs(native_token,runtime_header) as w:
@@ -1284,7 +1290,34 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         wait_status(lambda:process_identity(cleanup_pid)!=cleanup_identity,'actual owned runtime child cleaned up on disconnect')
         native_tool('read_file',{'path':str(outside)},False)
         check('disconnect preserves exact local receipt and durable runtime contract',native_local_unchanged() and native_marker()==(0,'os_user_native_v1'))
+        if update_test:
+            consent = pathlib.Path(td) / 'test-approval'
+            result_path = pathlib.Path(td) / 'handoff'
+            consent.write_text(native_id)
         runtime_proc,runtime_output=start_native_runtime()
+        if update_test:
+            offer = current_offer()
+            check('only an opted-in actual device has a signed stable update',
+                  offer and set(offer)=={'id','version'} and offer['version']=='v0.3.1')
+            selection={'device_id': native_id,'offer_id': offer['id']}
+            def update(body, headers=full_headers):
+                return req(issuer+'/device/update',obj=body,headers=headers)[:2]
+            check('update rejects missing session, MCP token and incorrect CSRF',
+                  update(selection,{})[0]==401 and
+                  update(selection,{'Authorization':'Bearer '+dyn2})[0]==401 and
+                  update(selection,{**full_headers,'X-AIC-CSRF':'invalid'})[0]==401)
+            check('update rejects stale offer, arbitrary device and additional command fields',
+                  update({**selection,'offer_id':str(uuid.uuid4())})[0]==409 and
+                  update({**selection,'device_id':str(uuid.uuid4())})[0]==404 and
+                  update({**selection,'url':'https://example.invalid'})[0] in (400,422) and
+                  current_offer()==offer and not result_path.exists())
+            check('signed owner request reaches a real native runtime',
+                  update(selection)==(200,{'status':'requested','version':'v0.3.1'}))
+            wait_status(lambda:result_path.is_file() and result_path.read_text()==offer['id'],
+                        'signed manifest, archive and matching commit reach local test handoff')
+            check('update request is consumed once and preserves current pairing',
+                  update(selection)[0]==409 and current_offer() is None and native_local_unchanged())
+            consent.unlink()
         check('actual native reconnect uses same consent and real current grant with fresh session',outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
         native_tool('get_more_search_results',{'sessionId':old_search_sid,'offset':0,'length':100},False)
         check('actual new native generation invalidates old guarded search session',True)

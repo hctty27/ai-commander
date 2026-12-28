@@ -1,6 +1,11 @@
 //! Native full-account runtime transport. This staged foreground entry point
 //! accepts only an explicitly locally consented, owner-paired grant and a
 //! real native kernel. No legacy ready/Job fallback or review override.
+#[path = "web_update.rs"]
+mod web_update;
+use ai_commander_protocol::official_update::{
+    UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, parse_update_frame,
+};
 use crate::{
     agent_platform::LocalStop,
     agent_state::OsUserPairRecord,
@@ -486,6 +491,14 @@ async fn run_session(
             .headers_mut()
             .insert("x-aic-release-version", HeaderValue::from_static(version));
     }
+    let mut updates = if mode == RuntimeMode::Probe {
+        None
+    } else {
+        web_update::Channel::authorized(local, paired)
+    };
+    if updates.is_some() {
+        request.headers_mut().insert(UPDATE_HEADER, HeaderValue::from_static(UPDATE_VERSION));
+    }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
     let config = WebSocketConfig::default()
@@ -580,6 +593,33 @@ async fn run_session(
                 Some(Ok(Message::Pong(_)))=>{}
                 Some(Ok(Message::Text(text)))=>{
                     ensure!(text.len()<=FULL_RUNTIME_MAX_FRAME,"runtime job exceeds size bound");
+                    if let Some(channel) = updates.as_mut() {
+                        if let Ok(frame) = parse_update_frame(text.as_bytes()) {
+                            local_recheck()?;
+                            channel.check(local, paired)?;
+                            match &frame {
+                                UpdateFrame::Prepare { .. } => {
+                                    let prepared = tokio::select! {
+                                        biased;
+                                        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                                        result=timeout(Duration::from_secs(70),channel.prepare(&stamp, &frame))=>result.context("update preparation timeout")??,
+                                    };
+                                    local_recheck()?;
+                                    channel.check(local, paired)?;
+                                    let packet = Message::Text(serde_json::to_string(&prepared)?.into());
+                                    timeout(CONNECT_TIMEOUT,socket.send(packet)).await
+                                        .map_err(|_| interrupted(RuntimeExit::Retry))?
+                                        .map_err(transport_error)?;
+                                }
+                                UpdateFrame::Commit { .. } => {
+                                    updates.take().context("update already consumed")?.commit(local, paired, &frame)?;
+                                }
+                                _ => anyhow::bail!("unexpected update response"),
+                            }
+                            continue;
+                        }
+                        ensure!(!channel.pending(), "expected update commit");
+                    }
                     let job: FullRuntimeJob=serde_json::from_str(&text)
                         .map_err(|_|anyhow::anyhow!("invalid full runtime job"))?;
                     local.validate_current()?;

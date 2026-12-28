@@ -83,7 +83,7 @@ path = "examples/client_core_tls_probe.rs"
 required-features = ["client-core-fixture"]
 
 [dependencies]
-ai-commander-protocol = { path = "protocol", features = ["tls-client"] }
+ai-commander-protocol = { path = "protocol", features = ["tls-client", "official-update"] }
 anyhow = "1"
 base64 = "0.22"
 cap-std = { version = "3.4", optional = true }
