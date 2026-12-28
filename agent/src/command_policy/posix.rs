@@ -4,10 +4,10 @@
 use brush_parser::{Parser, ParserOptions, ast, word};
 use std::{collections::BTreeSet, io::Cursor};
 
-const MAX_BYTES: usize = 512;
-const MAX_RAW_NESTING_MARKERS: usize = 64;
+const MAX_BYTES: usize = 32 * 1024;
+const MAX_RAW_NESTING_MARKERS: usize = 512;
 const MAX_DEPTH: usize = 32;
-const MAX_NODES: usize = 256;
+const MAX_NODES: usize = 2048;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnseenProgram {
@@ -50,10 +50,13 @@ impl Inspection<'_> {
         }
         // Bound before entering the third-party parser; depth and total
         // AST visits further bound recursive command substitution parsing.
+        // Valid UTF-8 non-ASCII (e.g. CJK paths/messages) is allowed; NUL and
+        // non-whitespace control characters remain rejected.
         if source.trim().is_empty()
             || source.len() > MAX_BYTES
-            || !source.is_ascii()
-            || source.as_bytes().contains(&0)
+            || source
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
             || source
                 .bytes()
                 .filter(|b| matches!(b, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b'\x60'))

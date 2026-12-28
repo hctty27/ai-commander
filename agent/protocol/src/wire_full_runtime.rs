@@ -25,6 +25,7 @@ pub const FULL_RUNTIME_CAPABILITIES_V1: &[&str] = &[
     "get_file_info",
     "list_directory",
     "write_file",
+    "write_pdf",
     "edit_block",
     "create_directory",
     "move_file",
@@ -32,12 +33,17 @@ pub const FULL_RUNTIME_CAPABILITIES_V1: &[&str] = &[
     "read_process_output",
     "interact_with_process",
     "list_sessions",
+    "list_processes",
     "force_terminate",
     "kill_process",
     "start_search",
     "get_more_search_results",
     "list_searches",
     "stop_search",
+    "get_config",
+    "set_config_value",
+    "get_recent_tool_calls",
+    "get_usage_stats",
 ];
 const MAX_RECENT_JOB_IDS: usize = 8192;
 

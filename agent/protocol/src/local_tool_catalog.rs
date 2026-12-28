@@ -24,19 +24,10 @@ impl ToolSpec {
         if self.name == "read_file" {
             properties["isUrl"] = json!({"type":"boolean","const":false});
         }
-        let required = if self.name == "edit_block" {
-            let props = properties.as_object_mut().expect("static tool properties");
-            for field in ["range", "content", "options"] {
-                props.remove(field);
-            }
-            &["file_path", "old_string", "new_string"][..]
-        } else {
-            self.required
-        };
         json!({
             "name": self.name,
             "description": self.local_description,
-            "inputSchema": {"type":"object","properties":properties,"required":required},
+            "inputSchema": {"type":"object","properties":properties,"required":self.required},
             "annotations": {
                 "readOnlyHint":self.read_only,
                 "destructiveHint":self.destructive,
@@ -243,7 +234,17 @@ pub fn native_tool_catalog() -> Vec<ToolSpec> {
             "list_sessions",
             "List local process sessions",
             "List agent process sessions",
-            empty,
+            empty.clone(),
+            &[],
+            true,
+            false,
+            false,
+        ),
+        spec(
+            "list_processes",
+            "List visible processes belonging to the current OS user",
+            "List visible processes belonging to the isolated agent OS user",
+            empty.clone(),
             &[],
             true,
             false,
@@ -251,7 +252,7 @@ pub fn native_tool_catalog() -> Vec<ToolSpec> {
         ),
         spec(
             "write_file",
-            "Write or append ordinary local UTF-8 text if permitted by this OS account",
+            "Write or append UTF-8 text or XLSX data, or rewrite DOCX, PDF, or images if permitted by this OS account",
             "Write or append UTF-8 text or XLSX data, or rewrite DOCX, if locally enabled",
             write,
             &["path", "content"],
@@ -260,8 +261,23 @@ pub fn native_tool_catalog() -> Vec<ToolSpec> {
             false,
         ),
         spec(
+            "write_pdf",
+            "Render native Markdown PDF or modify PDF pages with insert/delete operations",
+            "Render native Markdown PDF or modify PDF pages with insert/delete operations, if local writes enabled",
+            json!({
+                "path":{"type":"string"},
+                "content":{"oneOf":[{"type":"string"},{"type":"array","maxItems":100,"items":{"oneOf":[{"type":"object","properties":{"type":{"const":"insert"},"pageIndex":{"type":"integer"},"markdown":{"type":"string"},"sourcePdfPath":{"type":"string"},"pdfOptions":{"type":"object"}},"required":["type","pageIndex"],"oneOf":[{"required":["markdown"]},{"required":["sourcePdfPath"]}]},{"type":"object","properties":{"type":{"const":"delete"},"pageIndexes":{"type":"array","items":{"type":"integer"}}},"required":["type","pageIndexes"]}]}}]},
+                "outputPath":{"type":"string"},
+                "options":{"type":"object"}
+            }),
+            &["path", "content"],
+            false,
+            true,
+            false,
+        ),
+        spec(
             "edit_block",
-            "Replace exact ordinary local text if permitted by this OS account",
+            "Replace exact text or DOCX content, or edit XLSX cell ranges or PDF pages",
             "Exact text or DOCX replacement, XLSX cell range or PDF page editing if locally enabled",
             edit,
             &["file_path"],
@@ -329,6 +345,46 @@ pub fn native_tool_catalog() -> Vec<ToolSpec> {
             false,
             false,
         ),
+        spec(
+            "get_config",
+            "Get current native agent configuration and limits",
+            "Get local agent limits",
+            empty.clone(),
+            &[],
+            true,
+            false,
+            false,
+        ),
+        spec(
+            "set_config_value",
+            "Update supported non-security local settings (fileReadLineLimit, fileWriteLineLimit)",
+            "Update supported non-security local settings; cannot widen agent authorization",
+            json!({"key":{"type":"string"},"value":{}}),
+            &["key", "value"],
+            false,
+            true,
+            false,
+        ),
+        spec(
+            "get_recent_tool_calls",
+            "Get recent session tool call history",
+            "Get recent local tool history",
+            json!({"maxResults":{"type":"integer","minimum":1,"maximum":1000},"toolName":{"type":"string"},"since":{"type":"string"}}),
+            &[],
+            true,
+            false,
+            false,
+        ),
+        spec(
+            "get_usage_stats",
+            "Get session tool usage and outcome statistics",
+            "Get local tool use and outcome statistics",
+            empty,
+            &[],
+            true,
+            false,
+            false,
+        ),
     ]
 }
 
@@ -341,8 +397,10 @@ mod tests {
     fn local_catalog_has_no_remote_routing_or_unimplemented_tools() {
         let list = native_tool_catalog();
         let names = list.iter().map(|s| s.name).collect::<HashSet<_>>();
-        assert_eq!(names.len(), 18);
-        assert!(!names.contains("write_pdf") && !names.contains("set_config_value"));
+        assert_eq!(names.len(), 24);
+        assert!(names.contains("write_pdf") && names.contains("set_config_value"));
+        assert!(names.contains("get_config") && names.contains("list_processes"));
+        assert!(names.contains("get_recent_tool_calls") && names.contains("get_usage_stats"));
         for tool in &list {
             assert!(
                 tool.local_json()["inputSchema"]["properties"]
@@ -357,5 +415,11 @@ mod tests {
             false
         );
         assert!(read.remote_properties()["isUrl"].get("const").is_none());
+        let edit = list.iter().find(|t| t.name == "edit_block").unwrap();
+        assert!(
+            edit.local_json()["inputSchema"]["properties"]
+                .get("range")
+                .is_some()
+        );
     }
 }

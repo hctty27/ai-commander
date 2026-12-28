@@ -205,18 +205,6 @@ impl<'a, E: LocalEngine> Session<'a, E> {
                         tool_error("Local stdio does not fetch network URLs."),
                     ));
                 }
-                if name == "edit_block"
-                    && ["range", "content", "options"]
-                        .iter()
-                        .any(|k| actual.get(*k).is_some())
-                {
-                    return Some(rpc_result(
-                        id,
-                        tool_error(
-                            "Structured document editing is not available in this local native profile.",
-                        ),
-                    ));
-                }
                 let mut result = self.engine.invoke(name, actual);
                 if !result.is_object() || !result["content"].is_array() {
                     return Some(rpc_result(

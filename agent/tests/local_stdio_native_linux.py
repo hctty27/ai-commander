@@ -117,8 +117,8 @@ try:
         try:
             tools=client.rpc("tools/list")["result"]["tools"]
             names={x["name"] for x in tools}
-            expected={"read_file","read_multiple_files","get_file_info","list_directory","write_file","edit_block","create_directory","move_file","start_process","read_process_output","interact_with_process","list_sessions","force_terminate","kill_process","start_search","get_more_search_results","list_searches","stop_search"}
-            check("actual 18 native tools, no cloud routing or unsupported local tools",names==expected and len(tools)==18 and all("deviceId" not in t["inputSchema"]["properties"] for t in tools))
+            expected={"read_file","read_multiple_files","get_file_info","list_directory","write_file","write_pdf","edit_block","create_directory","move_file","start_process","read_process_output","interact_with_process","list_sessions","list_processes","force_terminate","kill_process","start_search","get_more_search_results","list_searches","stop_search","get_config","set_config_value","get_recent_tool_calls","get_usage_stats"}
+            check("actual 24 native tools, no cloud routing or unsupported local tools",names==expected and len(tools)==24 and all("deviceId" not in t["inputSchema"]["properties"] for t in tools))
             check("actual full native account reads outside initial cwd","SYNTHETIC NATIVE STDIO" in text(client.tool("read_file",{"path":str(ordinary)})))
             check("actual relative parent resolution","SYNTHETIC NATIVE STDIO" in text(client.tool("read_file",{"path":"../outside-cwd/sentinel.txt"})))
             check("actual account home expansion","SYNTHETIC REAL HOME" in text(client.tool("read_file",{"path":"~/"+home_sentinel.name})))

@@ -1,8 +1,14 @@
 //! Bounded Windows parser verdict component; no authority or execution itself.
 use serde_json::Value;
 
-const MAX_BYTES: usize = 512;
-const MAX_NODES: usize = 256;
+const MAX_BYTES: usize = 32 * 1024;
+const MAX_NODES: usize = 2048;
+
+fn has_disallowed_control(source: &str) -> bool {
+    source
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnseenProgram {
@@ -160,8 +166,7 @@ fn safe_named_variable(value: &str, prefix: char, suffix: Option<char>) -> bool 
 pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict {
     if source.is_empty()
         || source.len() > MAX_BYTES
-        || !source.is_ascii()
-        || source.as_bytes().contains(&0)
+        || has_disallowed_control(source)
         || ast["errors"].as_u64() != Some(0)
     {
         // Frozen original can say Allowed on malformed PowerShell. That is
@@ -320,7 +325,7 @@ enum Token {
 fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
     if source.is_empty()
         || source.len() > MAX_BYTES
-        || !source.is_ascii()
+        || has_disallowed_control(source)
         || source.bytes().any(|b| matches!(b, 0 | b'%' | b'!'))
     {
         return None;
@@ -368,7 +373,7 @@ fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
             }
             b'<' => return None,
             _ => {
-                let mut word = String::new();
+                let mut word = Vec::new();
                 let mut quoted = false;
                 while i < bytes.len() {
                     let b = bytes[i];
@@ -377,12 +382,13 @@ fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
                         i += 1;
                     } else if !quoted && b == b'^' {
                         i += 1;
-                        let next = *bytes.get(i)?;
-                        if matches!(next, b'\r' | b'\n') {
+                        let ch = source.get(i..)?.chars().next()?;
+                        if matches!(ch, '\r' | '\n') {
                             return None;
                         }
-                        word.push(char::from(next));
-                        i += 1;
+                        let mut buf = [0u8; 4];
+                        word.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        i += ch.len_utf8();
                     } else if !quoted
                         && matches!(
                             b,
@@ -394,7 +400,7 @@ fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
                         if quoted && matches!(b, b'\r' | b'\n' | b'^') {
                             return None;
                         }
-                        word.push(char::from(b));
+                        word.push(b);
                         i += 1;
                     }
                 }
@@ -403,7 +409,7 @@ fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
                 if quoted {
                     return None;
                 }
-                tokens.push(Token::Word(word));
+                tokens.push(Token::Word(String::from_utf8(word).ok()?));
             }
         }
     }
@@ -413,7 +419,7 @@ fn tokenize_cmd(source: &str) -> Option<Vec<Token>> {
 pub fn inspect_cmd(source: &str, blocks: &[&str]) -> Verdict {
     // Only a simple leading percent variable has observed structured unseen
     // semantics. Dynamic argument expansion remains unsupported here.
-    if source.len() <= MAX_BYTES && source.is_ascii() && !source.as_bytes().contains(&0) {
+    if source.len() <= MAX_BYTES && !has_disallowed_control(source) {
         if let Some((head, tail)) = source.split_once(' ') {
             if safe_named_variable(head, '%', Some('%'))
                 && tokenize_cmd(tail)
@@ -517,11 +523,7 @@ enum WrapperTarget {
 // Recognize one entire static outer command only. No guessed command-line
 // splitting, no abbreviated/splatted options or dynamic arguments.
 fn static_wrapper(source: &str, ast: Option<&Value>) -> Option<WrapperTarget> {
-    if source.is_empty()
-        || source.len() > MAX_BYTES
-        || !source.is_ascii()
-        || source.as_bytes().contains(&0)
-    {
+    if source.is_empty() || source.len() > MAX_BYTES || has_disallowed_control(source) {
         return None;
     }
     let argv = if let Some(ast) = ast {
@@ -550,7 +552,7 @@ fn static_wrapper(source: &str, ast: Option<&Value>) -> Option<WrapperTarget> {
         }
         let command = &commands[0];
         if command["start"].as_u64() != Some(0)
-            || command["end"].as_u64() != Some(source.len() as u64)
+            || command["end"].as_u64() != Some(source.encode_utf16().count() as u64)
         {
             return None;
         }

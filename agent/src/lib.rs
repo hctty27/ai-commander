@@ -21,7 +21,7 @@ mod file_view;
 pub mod full_runtime_client;
 #[cfg(feature = "device-runtime")]
 pub mod history;
-#[cfg(all(feature = "device-runtime", target_os = "linux"))]
+#[cfg(feature = "device-runtime")]
 mod image_write;
 #[cfg(feature = "device-runtime")]
 pub mod local_policy;

@@ -1,4 +1,5 @@
 //! Test-only harness for the separate Linux path context; not an agent feature.
+pub use ai_commander::local_policy;
 use anyhow::{Context, Result, bail, ensure};
 use cap_std::fs::Dir;
 use serde_json::{Value, json};

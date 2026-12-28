@@ -6,8 +6,8 @@ on:
       - fix/pdf-link-parity-20261224
     paths:
       - '.github/workflows/upstream-pdf-link-reference.yml'
-      - 'tests/pdf_link_fixture.json'
-      - 'tests/upstream_pdf_link_reference.mjs'
+      - 'agent/tests/pdf_link_fixture.json'
+      - 'agent/tests/upstream_pdf_link_reference.mjs'
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -29,7 +29,7 @@ jobs:
           work="$RUNNER_TEMP/frozen-pdf-reference"
           mkdir -p "$work/upstream" "$work/reference"
           curl -fsSL --retry 3 "https://codeload.github.com/wonderwhy-er/DesktopCommanderMCP/tar.gz/$ref" | tar -xz -C "$work/upstream" --strip-components=1
-          cp tests/pdf_link_fixture.json tests/upstream_pdf_link_reference.mjs "$work/reference/"
+          cp agent/tests/pdf_link_fixture.json agent/tests/upstream_pdf_link_reference.mjs "$work/reference/"
           echo "Exact frozen upstream archive $ref"
           cat > "$work/Dockerfile" <<'EOF'
           FROM node:24-bookworm-slim

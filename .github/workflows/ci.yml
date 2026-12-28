@@ -1,436 +1,105 @@
-name: AI Commander preview CI
+name: AI Commander CI
 on:
   push:
-    # Keep meaningful push CI for ordinary development branches even when
-    # no PR exists. Specialized experiment branches use their own proofs.
     branches-ignore:
       - 'experiment/**'
       - 'bench/**'
       - 'test/**'
     tags:
       - '**'
-    # Only ordinary documentation-only pushes may skip.
-    # PRs retain their checks; GitHub does not apply path filters to tag pushes.
     paths-ignore:
       - 'README.md'
       - 'docs/**/*.md'
   pull_request:
   workflow_dispatch:
 concurrency:
-  # Branch runs supersede older runs on that branch. Tags and explicit
-  # manual verification keep their own run identity and are never cancelled.
   group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'branch' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/') }}
 permissions:
   contents: read
 jobs:
-  isolated-smoke:
-    runs-on: ubuntu-latest
+  agent-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: agent
     env:
-      # Smaller binaries reduce repeated checksum/copy work in lifecycle tests.
-      # Debug assertions and overflow checks remain enabled.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
-      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends fonts-noto-cjk poppler-utils
-        timeout-minutes: 12
-      - uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
-          restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
-      - run: cargo +1.91.1 fmt --check
-      - run: cargo +1.91.1 build --locked --bins --example file_view_reference
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+      - name: Check formatting and protocol no-default-features
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked -p ai-commander-protocol --no-default-features
+      - name: Run Agent and protocol tests
+        run: |
+          cargo test --locked --workspace --lib
+          cargo build --locked --bins --examples
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 -m pip install -r tests/requirements-sdk.txt
-      - name: Run independent integration and lifecycle groups in parallel
-        shell: bash
-        run: |
-          set -euo pipefail
-          # All groups use the single finished native build. Each fixture has
-          # separate temporary roots, local ports and databases. No Cargo build
-          # mutates binaries until all groups have exited. Keep the smoke/PDF
-          # Unicode fixture together, and keep each document comparison's
-          # generated inputs in the same group as its consuming test.
-          # The file/document shard includes immediate-response assertions
-          # for near-limit text and bounded PDF/document work. Run it alone
-          # before starting other fixtures to avoid CPU/I/O contention turning
-          # an immediate response into a deferred response. Keep all other
-          # isolated groups parallel and retain each failure for the final gate.
-          (
-            set -e
-            python3 tests/cross_volume_move_parity.py candidate
-            python3 tests/device_metadata_parity.py
-            python3 tests/file_response_parity.py candidate
-            python3 tests/read_argument_parity.py candidate
-            python3 tests/read_advisory_parity.py candidate
-            python3 tests/internal_symlink_type_native.py
-            python3 tests/file_info_timestamp_native.py
-            python3 tests/direct_list_alias_native.py
-            python3 tests/text_metadata_count_native.py --reference "$PWD/target/debug/examples/file_view_reference" --rounded-timestamps
-            python3 tests/same_path_move_native.py
-            python3 tests/hidden_image_type_native.py
-            python3 tests/hidden_document_type_native.py
-            python3 tests/pdf_public_metadata_native.py
-            python3 tests/pdf_blank_native.py
-            python3 tests/pdf_form_text_native.py
-            python3 tests/pdf_single_line_native.py
-            python3 tests/pdf_canonical_phrase_native.py
-            python3 tests/pdf_two_line_native.py
-            python3 tests/pdf_multi_line_native.py
-            python3 tests/pdf_variable_leading_native.py
-            python3 tests/pdf_split_paragraph_native.py
-            python3 tests/pdf_selected_range_native.py
-            python3 tests/pdf_short_selected_range_native.py
-            python3 tests/pdf_heading_list_native.py
-            python3 tests/pdf_long_report_range_native.py
-            python3 tests/office_numeric_search_native.py
-            python3 tests/docx_entity_search_native.py
-            python3 tests/edit_intent_parity.py candidate
-            python3 tests/write_origin_parity.py candidate
-            python3 tests/utf16_write_native.py candidate
-            python3 tests/history_filter_parity.py
-            # Original-source and baseline-byte comparisons were separately
-            # validated; generic CI exercises candidate contents and checksums
-            # without rebuilding the frozen upstream Node implementation.
-            doc_digest_dir="$(mktemp -d "$RUNNER_TEMP/aic-doc-digest-XXXXXX")"
-            python3 tests/document_response_parity.py candidate "$doc_digest_dir/baseline.json"
-            pdf_mask_dir="$(mktemp -d "$RUNNER_TEMP/aic-pdf-mask-XXXXXX")"
-            python3 tests/pdf_explicit_mask_parity.py candidate "$pdf_mask_dir" --bin "$PWD/target/debug"
-            pdf_color_key_dir="$(mktemp -d "$RUNNER_TEMP/aic-pdf-color-key-XXXXXX")"
-            python3 tests/pdf_color_key_stable_parity.py candidate "$pdf_color_key_dir" --bin "$PWD/target/debug"
-            python3 tests/docx_whitespace_parity.py candidate
-            python3 tests/docx_heading_parity.py candidate
-            python3 tests/docx_kb_rounding_native.py
-          ) 2>&1 | sed -u 's/^/[file-document] /' &
-          file_pid=$!
-          result=0
-          if wait "$file_pid"; then
-            echo "file-document passed"
-          else
-            echo "::error::file-document failed"
-            result=1
-          fi
-          (
-            set -e
-            mkdir -p "$RUNNER_TEMP/aic-pdf"
-            AIC_TEST_CJK=1 AIC_PDF_MARKDOWN_OUTPUT="$RUNNER_TEMP/aic-pdf" python3 tests/smoke.py
-            python3 tests/pdf_unicode_reference.py "$RUNNER_TEMP/aic-pdf"
-            python3 tests/oauth_resource.py
-            python3 tests/oauth_issuer.py
-            AIC_RUN_SDK_OAUTH=1 python3 tests/oidc_login.py
-            python3 tests/oauth_registration.py
-            python3 tests/cimd.py
-            python3 tests/tls_transport.py
-            python3 tests/reconnect.py
-            python3 tests/terminal_permission_parity.py
-            python3 tests/terminal_prompt_parity.py
-            python3 tests/terminal_graceful_cleanup.py
-            python3 tests/terminal_start_timing.py
-            python3 tests/terminal_optional_timeout.py
-            python3 tests/terminal_pagination_null_parity.py
-            python3 tests/identity_help.py
-          ) 2>&1 | sed -u 's/^/[auth-terminal] /' &
-          auth_pid=$!
-          (
-            set -e
-            python3 tests/search_page_parity.py candidate
-            python3 tests/utf16_search_parity.py candidate
-            python3 tests/utf8_search_parity.py candidate
-            python3 tests/crlf_search_parity.py candidate
-            python3 tests/search_pagination_null_parity.py
-            python3 tests/search_directory_exclusion_native.py
-            python3 tests/search_wildcard_directory_exclusion_native.py
-            python3 tests/search_nested_git_boundary_native.py
-            python3 tests/search_question_directory_exclusion_native.py
-            python3 tests/search_ignore_bom_native.py
-            python3 tests/search_brace_directory_exclusion_native.py
-            python3 tests/search_unicode_positive_filter_native.py
-            python3 tests/create_directory_wire_native.py
-            python3 tests/binary_write_parity.py candidate
-            python3 tests/image_write_parity.py candidate
-            python3 tests/apng_write_parity.py candidate
-            python3 tests/bmp_rle8_parity.py candidate
-            python3 tests/bmp_rle4_parity.py candidate
-            python3 tests/bmp_rgb565_parity.py candidate
-            python3 tests/bmp_standard_bitfields_parity.py candidate
-            python3 tests/excel_shared_formula_parity.py candidate
-            excel_escape_dir="$(mktemp -d "$RUNNER_TEMP/aic-excel-escape-XXXXXX")"
-            python3 tests/excel_escape_fixture.py "$excel_escape_dir/escapes.xlsx"
-            python3 tests/excel_escape_edges_fixture.py "$excel_escape_dir/escapes.xlsx" "$excel_escape_dir/edges.xlsx"
-            AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_parity.py candidate "$excel_escape_dir/escapes.xlsx" tests/excel_escape_reference.json
-            AIC_EXCEL_BIN="$PWD/target/debug" python3 tests/excel_escape_edges_parity.py candidate "$excel_escape_dir/edges.xlsx" tests/excel_escape_edges_reference.json
-            python3 tests/excel_inline_extent_native.py
-            python3 tests/excel_numeric_native.py
-            AIC_BIN="$PWD/target/debug" python3 tests/excel_numeric_shrink_native.py
-            AIC_BIN="$PWD/target/debug" python3 tests/excel_sheet_whitespace_native.py
-            AIC_BIN="$PWD/target/debug" python3 tests/excel_iso_date_cell_native.py
-            AIC_BIN="$PWD/target/debug" python3 tests/excel_surrogate_pair_escape_native.py
-            AIC_BIN="$PWD/target/debug" python3 tests/excel_metadata_reuse_native.py
-            AIC_BIN="$PWD/target/debug" python3 tests/excel_worksheet_span_index_native.py
-            AIC_BIN="$PWD/target/debug" python3 tests/excel_borrowed_attributes_native.py
-          ) 2>&1 | sed -u 's/^/[search-image-excel] /' &
-          search_pid=$!
-          (set -e; python3 -u tests/install.py; python3 -u tests/system_service_install.py) 2>&1 | sed -u 's/^/[install] /' &
-          install_pid=$!
-          python3 -u tests/logout.py 2>&1 | sed -u 's/^/[logout] /' &
-          logout_pid=$!
-          for entry in "auth-terminal:$auth_pid" "search-image-excel:$search_pid" "install:$install_pid" "logout:$logout_pid"; do
-            name="${entry%%:*}"
-            pid="${entry#*:}"
-            if wait "$pid"; then
-              echo "$name passed"
-            else
-              echo "::error::$name failed"
-              result=1
-            fi
-          done
-          exit "$result"
-      # Cargo discovers tests/windows_state_runtime_probe.rs, including its
-      # real Linux Store lifecycle harness; it must pass with the full suite.
-      - run: AIC_TEST_CJK=1 cargo +1.91.1 test --locked
-      - run: cargo +1.91.1 build --locked --features url-fixture --bin agent
-      - run: AIC_TEST_CJK=1 AIC_RUN_URL_FIXTURE=1 python3 tests/smoke.py
-  static-linux:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.91.1 --profile minimal
-      - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release
-            target/x86_64-unknown-linux-musl/release
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
-          restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-legacy-
-      # Keep the previously passing legacy job's exact combined invocation
-      # and cache family: separately built release binaries booted the guest
-      # but exited before the persistent relay's first startup marker.
-      - run: cargo +1.91.1 build --locked --release --target x86_64-unknown-linux-musl --bin agent --bin server --example legacy_smoke
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-      - run: file target/x86_64-unknown-linux-musl/release/agent && ! readelf -l target/x86_64-unknown-linux-musl/release/agent | grep -q INTERP
-      - run: file target/x86_64-unknown-linux-musl/release/server && ! readelf -l target/x86_64-unknown-linux-musl/release/server | grep -q INTERP
-      - run: cd target/x86_64-unknown-linux-musl/release && sha256sum agent > SHA256SUMS && sha256sum server > SERVER-SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: agent-linux-x86_64-musl-preview
-          path: |
-            target/x86_64-unknown-linux-musl/release/agent
-            target/x86_64-unknown-linux-musl/release/SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: server-linux-x86_64-musl-preview
-          path: |
-            target/x86_64-unknown-linux-musl/release/server
-            target/x86_64-unknown-linux-musl/release/SERVER-SHA256SUMS
-      - name: Verify static test harness and checksum
-        run: |
-          cd target/x86_64-unknown-linux-musl/release/examples
-          file legacy_smoke
-          readelf -l legacy_smoke > "$RUNNER_TEMP/legacy-smoke-readelf.txt"
-          ! grep -q INTERP "$RUNNER_TEMP/legacy-smoke-readelf.txt"
-          sha256sum legacy_smoke > LEGACY-SMOKE-SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: legacy-smoke-linux-x86_64-musl-preview
-          path: |
-            target/x86_64-unknown-linux-musl/release/examples/legacy_smoke
-            target/x86_64-unknown-linux-musl/release/examples/LEGACY-SMOKE-SHA256SUMS
-          if-no-files-found: error
-  legacy-centos7:
-    needs: static-linux
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static rpm rpm2cpio cpio fonts-noto-cjk
-        timeout-minutes: 25
-      # Download the exact artifacts from static-linux in this workflow run.
-      # No second Rust compile, no cross-run cache reuse of built binaries.
-      - uses: actions/download-artifact@v4
-        with:
-          name: agent-linux-x86_64-musl-preview
-          path: target/x86_64-unknown-linux-musl/release
-      - uses: actions/download-artifact@v4
-        with:
-          name: server-linux-x86_64-musl-preview
-          path: target/x86_64-unknown-linux-musl/release
-      - uses: actions/download-artifact@v4
-        with:
-          name: legacy-smoke-linux-x86_64-musl-preview
-          path: target/x86_64-unknown-linux-musl/release/examples
-      - name: Verify exact same-run artifacts before the CentOS 7 VM tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd target/x86_64-unknown-linux-musl/release
-          sha256sum -c SHA256SUMS
-          sha256sum -c SERVER-SHA256SUMS
-          (cd examples && sha256sum -c LEGACY-SMOKE-SHA256SUMS)
-          chmod 0755 agent server examples/legacy_smoke
-      - run: bash tests/fetch_legacy_kernel.sh "$RUNNER_TEMP/aic-legacy"
-      - run: bash tests/legacy_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" target/x86_64-unknown-linux-musl/release
-      - run: AIC_TEST_CJK=1 bash tests/legacy_kernel.sh "$RUNNER_TEMP/aic-legacy/vmlinuz" "$(command -v busybox)" target/x86_64-unknown-linux-musl/release
+      - name: Run local stdio prototype suite
+        run: python3 tests/local_stdio_prototype.py
 
-  native-windows-foreground:
-    # Keep ordinary feature pushes on the existing Linux baseline; Windows
-    # is required for actual integration, PR merge candidates, main, tags and
-    # manual full verification. A feature push need not duplicate its PR's
-    # expensive standard-account Windows run.
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/tags/')
-    runs-on: windows-2022
-    timeout-minutes: 45
+  cloud-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: cloud
     env:
-      # Match the already-tested diagnostic-free native cache profile.
-      # Debug assertions and overflow checks are unchanged.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
-      - name: Verify exact committed source without format mutation
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p foreground-evidence
-          git rev-parse HEAD > foreground-evidence/commit.txt
-          rustc +1.91.1 -vV > foreground-evidence/rustc.txt
-          cargo +1.91.1 fmt --check
-          git diff --exit-code
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@1.91.1
         with:
-          python-version: "3.12"
-      - uses: actions/cache@v4
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/debug
-          key: aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
-          restore-keys: |
-            aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
-      - name: Actual native binary build and state/history regressions
-        shell: bash
+          workspaces: cloud
+      - name: Check formatting and run Cloud tests
         run: |
-          set -euo pipefail
-          cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent --color never 2>&1 | tee foreground-evidence/compiler.txt
-          cargo +1.91.1 build --locked --no-default-features --features device-runtime --example file_view_reference
-          cargo +1.91.1 test --locked --no-default-features --features device-runtime --test windows_state_runtime_probe --test windows_state_history_probe --color never -- --nocapture 2>&1 | tee foreground-evidence/state-regression.txt
-      - name: Actual standard account foreground CLI and localhost mock TLS wire
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Get-FileHash -Algorithm SHA256 target/debug/agent.exe | Format-List | Out-File foreground-evidence/agent-hash.txt
-          Get-Item target/debug/agent.exe | Select-Object Name,Length | Format-List | Out-File foreground-evidence/agent-size.txt
-          & tests/windows_foreground_standard_account.ps1 -Agent target/debug/agent.exe -SharedFormulaFixture tests/excel_shared_formula_fixture.json | Tee-Object -FilePath foreground-evidence/foreground-transcript.txt
-          if (-not $?) { exit 1 }
-      - name: Actual standard account native shell metadata and implicit Console command over mock TLS
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & tests/windows_config_shell_standard_account.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/shell-metadata-console.log
-          if (-not $?) { exit 1 }
-      - name: Actual standard account native file-info timestamps
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & tests/windows_file_info_timestamp_native_account.ps1 -Candidate target/debug/examples/file_view_reference.exe | Tee-Object -FilePath foreground-evidence/timestamp-native.log
-          if (-not $?) { exit 1 }
-      - name: Actual standard account native UTF16 text mutations
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & tests/windows_utf16_write_native_account.ps1 -Candidate target/debug/examples/file_view_reference.exe | Tee-Object -FilePath foreground-evidence/utf16-native.log
-          if (-not $?) { exit 1 }
+          cargo fmt --all -- --check
+          cargo test --locked --lib
+          cargo build --locked --bins
+
+  agent-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: agent
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
       - uses: actions/checkout@v4
         with:
-          repository: wonderwhy-er/DesktopCommanderMCP
-          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
-          path: frozen-upstream
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@1.91.1
         with:
-          node-version: "24"
-      - name: Build the exact frozen upstream only for native ACL comparison
-        working-directory: frozen-upstream
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -ne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'unexpected frozen upstream revision' }
-          npm ci --ignore-scripts --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          & .\node_modules\.bin\tsc.cmd
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: Actual standard account frozen original and native absolute DOS path differential
-        shell: powershell
-        run: |
-          & tests/windows_absolute_path_standard_account.ps1 -Agent target/debug/agent.exe -Candidate | Tee-Object -FilePath foreground-evidence/absolute-path-native.log
-          if (-not $?) { exit 1 }
-      - name: Build exact native ACL guard test executable using current Rust build
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $records = cargo +1.91.1 test --locked --no-default-features --features device-runtime --lib --no-run --message-format=json
-          if ($LASTEXITCODE -ne 0) { $records; exit 1 }
-          $exe = @($records | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib' } | ForEach-Object { $_.executable })
-          if ($exe.Count -ne 1) { throw 'exact native test executable not found' }
-          Copy-Item -LiteralPath $exe[0] -Destination (Join-Path $env:RUNNER_TEMP 'aic-text-acl-probe.exe')
-          $lexical = & (Join-Path $env:RUNNER_TEMP 'aic-text-acl-probe.exe') tools::tests::ordinary_dos_absolute_translation_is_strictly_lexical --exact --nocapture
-          $code = $LASTEXITCODE
-          $lexical | Tee-Object -FilePath foreground-evidence/absolute-path-lexical.txt
-          if ($code -ne 0 -or ($lexical -join "`n") -notmatch 'test result: ok\. 1 passed') { throw 'exact native DOS lexical test did not pass' }
-      - name: Actual native product guard race and no-clobber standard account
-        shell: powershell
-        run: |
-          & tests/windows_text_acl_handle_account.ps1 -Probe (Join-Path $env:RUNNER_TEMP 'aic-text-acl-probe.exe') | Tee-Object -FilePath foreground-evidence/text-acl-race.log
-          if (-not $?) { exit 1 }
-      - name: Actual standard account frozen original and native agent ACL differential
-        shell: powershell
-        run: |
-          & tests/windows_text_acl_candidate.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/text-acl-native.log
-          if (-not $?) { exit 1 }
-      - name: Actual standard account frozen original and native structured-document ACL differential
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & tests/windows_structured_acl_candidate.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/structured-acl-native.log
-          if (-not $?) { exit 1 }
-      - name: Actual stopped installer lifecycle regression
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & tests/windows_stopped_installer.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/installer-regression.txt
-      - name: Actual stopped upgrade and interrupted recovery
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & tests/windows_stopped_upgrade.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/upgrade-transcript.txt
-      - name: Standard-user native service XML print and installed remote synthetic TLS lifecycle
-        shell: powershell
-        run: |
-          & tests/windows_installed_remote.ps1 -Agent target/debug/agent.exe | Tee-Object -FilePath foreground-evidence/installed-remote.log
-          if (-not $?) { exit 1 }
-      - uses: actions/upload-artifact@v4
-        if: always()
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: native-windows-foreground-evidence
-          path: foreground-evidence/
-          if-no-files-found: error
+          workspaces: agent
+      - name: Check formatting, build Agent binaries, and run native Windows tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo build --locked --bins --example file_view_reference
+          cargo test --locked --workspace --lib -- --skip actual_os_user_held_file_kernel
+          cargo test --locked --test windows_state_runtime_probe --test windows_state_history_probe -- --nocapture

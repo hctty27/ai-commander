@@ -99,11 +99,14 @@ impl Executor {
         if name == "move_file" {
             return self.held_os_user_move(ctx, args);
         }
+        if name == "write_pdf" {
+            return self.held_os_user_write_pdf(ctx, args);
+        }
         let field = match name {
             "read_file" | "get_file_info" | "list_directory" | "write_file"
             | "create_directory" => "path",
             "edit_block" => "file_path",
-            _ => bail!("file operation is not admitted by the dormant OS-account kernel"),
+            _ => bail!("file operation is not admitted by the OS-account kernel"),
         };
         let input = args[field].as_str().context("missing bound path")?;
         ensure!(
@@ -146,47 +149,106 @@ impl Executor {
             }
             "write_file" | "edit_block" => {
                 let ext = file_view::extension(p);
-                // Multi-path PDF/document/image operations require their own
-                // held-capability operand integration, never a broad fallback.
-                ensure!(
-                    !documents::is_special(&ext)
-                        && file_view::image_mime(&ext, false).is_none()
-                        && !matches!(
-                            ext.as_str(),
-                            "docx"
-                                | "xlsx"
-                                | "pdf"
-                                | "png"
-                                | "jpg"
-                                | "jpeg"
-                                | "gif"
-                                | "bmp"
-                                | "webp"
-                        ),
-                    "structured writes not yet admitted by the held OS-account kernel"
+                let is_structured = matches!(
+                    ext.as_str(),
+                    "docx" | "xlsx" | "pdf" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
                 );
+                if ext == "pdf" && name == "write_file" {
+                    let content = args["content"].as_str().context("missing content")?;
+                    let mode = if let Some(value) = args.get("mode") {
+                        value.as_str().context("mode must be rewrite or append")?
+                    } else {
+                        match view.dir.symlink_metadata(p) {
+                            Ok(m) if m.is_file() && m.len() > 0 => bail!(
+                                "Write rejected to prevent accidental data loss: {input} already exists with content ({} bytes), and no 'mode' was specified — the default mode 'rewrite' would REPLACE the entire file. Retry with an explicit mode: 'append' to add your content to the end of the existing file, or 'rewrite' to replace all existing content.",
+                                m.len()
+                            ),
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                        "rewrite"
+                    };
+                    ensure!(matches!(mode, "rewrite" | "append"), "invalid write mode");
+                    ensure!(
+                        mode == "rewrite",
+                        "PDF append not supported. Use write_pdf to modify existing PDF files."
+                    );
+                    let permissions = held_check_existing_writable(ctx, &resolved, &view, true)?;
+                    let bytes = crate::pdf_worker::generate(content, &Value::Null, |reference| {
+                        held_os_user_pdf_image(ctx, reference, &Value::Null)
+                    })?;
+                    ctx.revalidate(&resolved)?;
+                    view.replace_bytes_with_permissions(p, &bytes, permissions)?;
+                    ctx.revalidate_parent(&resolved)?;
+                    let after = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
+                    ensure!(
+                        after.effective == resolved.effective
+                            && after.parent.metadata(&after.relative)?.is_file(),
+                        "write postcondition failed"
+                    );
+                    ctx.revalidate(&after)?;
+                    let response = view.write_tool_response(
+                        name,
+                        args,
+                        format!("Successfully wrote to {input}"),
+                    );
+                    return Ok(ok(response));
+                }
+                if ext == "pdf" && name == "edit_block" {
+                    let range = args["range"]
+                        .as_str()
+                        .filter(|r| !r.is_empty())
+                        .context("PDF editing requires range and operation array")?;
+                    ensure!(
+                        args["content"].is_array(),
+                        "PDF editing requires operation array"
+                    );
+                    let out = args["options"]["outputPath"].as_str().unwrap_or(input);
+                    let out_resolved = ctx.resolve(Path::new(out), OsUserPathIntent::Target)?;
+                    ctx.revalidate(&out_resolved)?;
+                    let pdf_args = json!({
+                        "path": input,
+                        "outputPath": out,
+                        "content": args["content"],
+                        "options": args["options"]
+                    });
+                    let write_res = self.held_os_user_write_pdf(ctx, &pdf_args)?;
+                    let text = if out_resolved.effective == resolved.effective {
+                        format!("Successfully updated range {range} in {input}")
+                    } else {
+                        write_res["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    let mut result = ok(text);
+                    if args["origin"].as_str() == Some("ui") {
+                        let out_view = self.held_os_user_view(&out_resolved, out)?;
+                        result["structuredContent"] =
+                            out_view.ui_metadata(&out_resolved.relative, false, false);
+                    }
+                    return Ok(result);
+                }
                 // Existing atomic replacement must not turn a writable parent
                 // into permission to overwrite a read-only file. Check actual
                 // OS file write access without altering bytes or truncation.
                 #[cfg(not(windows))]
                 let answer = {
+                    let _ = is_structured;
+                    let _ =
+                        held_check_existing_writable(ctx, &resolved, &view, name == "write_file")?;
+                    ctx.revalidate(&resolved)?;
+                    view.execute(name, args)?
+                };
+                #[cfg(windows)]
+                let answer = if is_structured {
                     match view.dir.symlink_metadata(p) {
                         Ok(m) => {
                             ensure!(
                                 m.is_file() && !m.file_type().is_symlink(),
                                 "not an ordinary file"
                             );
-                            let mut opts = OpenOptions::new();
-                            opts.write(true);
-                            #[cfg(unix)]
-                            {
-                                use cap_std::fs::OpenOptionsExt;
-                                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                            }
-                            let opened = view.dir.open_with(p, &opts)?;
-                            ensure!(opened.metadata()?.is_file(), "write target changed");
-                            ctx.revalidate(&resolved)?;
-                            drop(opened);
                         }
                         Err(e)
                             if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {
@@ -195,26 +257,28 @@ impl Executor {
                     }
                     ctx.revalidate(&resolved)?;
                     view.execute(name, args)?
-                };
-                #[cfg(windows)]
-                let answer = match view.dir.symlink_metadata(p) {
-                    Ok(m) => {
-                        ensure!(
-                            m.is_file() && !m.file_type().is_symlink(),
-                            "not an ordinary file"
-                        );
-                        // Existing file must be writable by the actual OS
-                        // token; preserve owner/group/DACL and inode rather
-                        // than replacing another owner's file. Native held
-                        // origin validates identity, exact snapshot and ACL.
-                        let origin = ctx.open_existing_text(&resolved, MAX_BYTES as usize)?;
-                        let result = view.write_tool_inner(name, args, Some(origin))?;
-                        view.write_tool_response(name, args, result)
+                } else {
+                    match view.dir.symlink_metadata(p) {
+                        Ok(m) => {
+                            ensure!(
+                                m.is_file() && !m.file_type().is_symlink(),
+                                "not an ordinary file"
+                            );
+                            // Existing file must be writable by the actual OS
+                            // token; preserve owner/group/DACL and inode rather
+                            // than replacing another owner's file. Native held
+                            // origin validates identity, exact snapshot and ACL.
+                            let origin = ctx.open_existing_text(&resolved, MAX_BYTES as usize)?;
+                            let result = view.write_tool_inner(name, args, Some(origin))?;
+                            view.write_tool_response(name, args, result)
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" =>
+                        {
+                            view.execute(name, args)?
+                        }
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {
-                        view.execute(name, args)?
-                    }
-                    Err(e) => return Err(e.into()),
                 };
                 ctx.revalidate_parent(&resolved)?;
                 let after = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
@@ -248,6 +312,55 @@ impl Executor {
         // Discard any read output if a held path/protected identity changed.
         ctx.revalidate(&resolved)?;
         Ok(result)
+    }
+    fn held_os_user_write_pdf(&self, ctx: &OsUserPathContext, args: &Value) -> Result<Value> {
+        let path = args["path"].as_str().context("missing path")?;
+        let output = args["outputPath"].as_str().unwrap_or(path);
+        let out_resolved = ctx.resolve(Path::new(output), OsUserPathIntent::Target)?;
+        ctx.revalidate(&out_resolved)?;
+        ensure!(
+            out_resolved
+                .relative
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("pdf")),
+            "PDF output must have .pdf extension"
+        );
+        let out_view = self.held_os_user_view(&out_resolved, output)?;
+        let permissions = held_check_existing_writable(ctx, &out_resolved, &out_view, true)?;
+        let parsed = args["content"]
+            .as_str()
+            .filter(|s| s.trim_start().starts_with('['))
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let content = parsed.as_ref().unwrap_or(&args["content"]);
+        let bytes = if let Some(text) = content.as_str() {
+            crate::pdf_worker::generate(text, &args["options"], |reference| {
+                held_os_user_pdf_image(ctx, reference, &args["options"])
+            })?
+        } else {
+            let ops = content
+                .as_array()
+                .context("PDF content must be string or operations")?;
+            let source_bytes = held_os_user_read_raw_bytes(ctx, path)?;
+            crate::pdf_worker::modify(
+                &source_bytes,
+                ops,
+                &args["options"],
+                |source| held_os_user_read_raw_bytes(ctx, source),
+                |reference| held_os_user_pdf_image(ctx, reference, &args["options"]),
+            )?
+        };
+        ctx.revalidate(&out_resolved)?;
+        out_view.replace_bytes_with_permissions(&out_resolved.relative, &bytes, permissions)?;
+        ctx.revalidate_parent(&out_resolved)?;
+        let after = ctx.resolve(Path::new(output), OsUserPathIntent::Target)?;
+        ensure!(
+            after.effective == out_resolved.effective
+                && after.parent.metadata(&after.relative)?.is_file(),
+            "PDF write postcondition failed"
+        );
+        ctx.revalidate(&after)?;
+        Ok(ok(format!("Successfully wrote PDF to {output}")))
     }
     fn held_os_user_move(&self, ctx: &OsUserPathContext, args: &Value) -> Result<Value> {
         let from = args["source"].as_str().context("missing source")?;
@@ -322,6 +435,116 @@ impl Executor {
         ctx.revalidate(&after)?;
         Ok(ok(format!("Successfully moved {from} to {to}")))
     }
+}
+
+fn held_check_existing_writable(
+    ctx: &OsUserPathContext,
+    resolved: &ResolvedOsUserPath,
+    view: &Executor,
+    allow_create: bool,
+) -> Result<Option<cap_std::fs::Permissions>> {
+    let p = &resolved.relative;
+    match view.dir.symlink_metadata(p) {
+        Ok(m) => {
+            ensure!(
+                m.is_file() && !m.file_type().is_symlink(),
+                "not an ordinary file"
+            );
+            let perms = m.permissions();
+            #[cfg(not(windows))]
+            {
+                let mut opts = OpenOptions::new();
+                opts.write(true);
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let opened = view.dir.open_with(p, &opts)?;
+                ensure!(opened.metadata()?.is_file(), "write target changed");
+                ctx.revalidate(resolved)?;
+                drop(opened);
+            }
+            #[cfg(windows)]
+            {
+                let _ = ctx;
+            }
+            Ok(Some(perms))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_create => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn held_os_user_read_raw_bytes(ctx: &OsUserPathContext, raw_path: &str) -> Result<Vec<u8>> {
+    let resolved = ctx.resolve(Path::new(raw_path), OsUserPathIntent::Target)?;
+    ctx.revalidate(&resolved)?;
+    let bytes = file_view::bytes(&resolved.parent, &resolved.relative, MAX_BYTES)?;
+    ctx.revalidate(&resolved)?;
+    Ok(bytes)
+}
+
+fn held_os_user_pdf_image(
+    ctx: &OsUserPathContext,
+    reference: &str,
+    options: &Value,
+) -> Result<Vec<u8>> {
+    let raw = reference.as_bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    let digit = |v: u8| match v {
+        b'0'..=b'9' => Some(v - b'0'),
+        b'a'..=b'f' => Some(v - b'a' + 10),
+        b'A'..=b'F' => Some(v - b'A' + 10),
+        _ => None,
+    };
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            ensure!(i + 2 < raw.len(), "invalid PDF image percent encoding");
+            let a = digit(raw[i + 1]).context("invalid PDF image percent encoding")?;
+            let b = digit(raw[i + 2]).context("invalid PDF image percent encoding")?;
+            decoded.push(a * 16 + b);
+            i += 3;
+        } else {
+            decoded.push(raw[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).context("PDF image path is not UTF-8")?;
+    ensure!(
+        !decoded.is_empty()
+            && !decoded.starts_with("//")
+            && !decoded
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ':' | '\\' | '?' | '#' | '%')),
+        "PDF images require local file paths"
+    );
+    let candidate = if Path::new(&decoded).is_absolute() {
+        PathBuf::from(&decoded)
+    } else {
+        let base = match options.get("basedir") {
+            None | Some(Value::Null) => ctx.cwd().to_path_buf(),
+            Some(v) => {
+                let s = v.as_str().context("PDF basedir must be a path string")?;
+                let resolved_base = ctx.resolve(Path::new(s), OsUserPathIntent::Target)?;
+                ctx.revalidate(&resolved_base)?;
+                ensure!(
+                    resolved_base
+                        .parent
+                        .metadata(&resolved_base.relative)?
+                        .is_dir(),
+                    "PDF basedir must be a directory"
+                );
+                resolved_base.effective
+            }
+        };
+        base.join(&decoded)
+    };
+    let resolved = ctx.resolve(&candidate, OsUserPathIntent::Target)?;
+    ctx.revalidate(&resolved)?;
+    let bytes = file_view::bytes(&resolved.parent, &resolved.relative, MAX_BYTES)?;
+    ctx.revalidate(&resolved)?;
+    Ok(bytes)
 }
 
 // The regular file decoder and document/image caps are shared with the
@@ -975,6 +1198,130 @@ mod tests {
             "PRIVATE CONTROL CONTENT"
         );
         println!("ACTUAL_HELD_RECURSIVE_FILTER_OS_DENIED_PROTECTED_OK");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_user_kernel_structured_writes_config_and_history() -> Result<()> {
+        let fixture = fixture()?;
+        let base = &fixture.base;
+        let cwd = base.join("primary").canonicalize()?;
+        let home = base.join("home").canonicalize()?;
+        let protected = base.join("protected").canonicalize()?;
+        let exe = std::env::current_exe()?.canonicalize()?;
+        let core = checked_kernel::NativeExecutionCore::initialize(
+            &cwd,
+            &home,
+            &[protected, exe],
+            false,
+            true,
+        )?;
+        assert_eq!(core.capabilities().len(), 24);
+        let call = |tool: &str, args: Value| -> Value {
+            core.invoke(&checked_kernel::CheckedNativeCall::new_for_test(
+                tool, &args,
+            ))
+        };
+
+        // DOCX create, read outline, and edit_block
+        let docx = cwd.join("notes.docx");
+        let w = call(
+            "write_file",
+            json!({"path": docx, "content": "# Hello Title\n\nOriginal paragraph.", "mode": "rewrite"}),
+        );
+        assert_ne!(w["isError"], true, "docx write failed: {w}");
+        let r = call("read_file", json!({"path": docx}));
+        assert_ne!(r["isError"], true, "docx read failed: {r}");
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Original paragraph.")
+        );
+        let e = call(
+            "edit_block",
+            json!({"file_path": docx, "old_string": "Original paragraph.", "new_string": "Updated paragraph."}),
+        );
+        assert_ne!(e["isError"], true, "docx edit failed: {e}");
+        let r2 = call("read_file", json!({"path": docx}));
+        assert!(
+            r2["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Updated paragraph.")
+        );
+
+        // XLSX create, range edit_block, and read back
+        let xlsx = cwd.join("sheet.xlsx");
+        let xw = call(
+            "write_file",
+            json!({"path": xlsx, "content": "[[\"Name\",\"Score\"],[\"Alice\",10]]", "mode": "rewrite"}),
+        );
+        assert_ne!(xw["isError"], true, "xlsx write failed: {xw}");
+        let xe = call(
+            "edit_block",
+            json!({"file_path": xlsx, "range": "Sheet1!B2", "content": [[42]]}),
+        );
+        assert_ne!(xe["isError"], true, "xlsx edit failed: {xe}");
+        let xr = call("read_file", json!({"path": xlsx}));
+        assert_ne!(xr["isError"], true, "xlsx read failed: {xr}");
+        assert!(xr["content"][0]["text"].as_str().unwrap().contains("42"));
+
+        // get_config and set_config_value
+        let cfg = call("get_config", json!({}));
+        assert_ne!(cfg["isError"], true, "get_config failed: {cfg}");
+        assert_eq!(cfg["structuredContent"]["config"]["fileWriteEnabled"], true);
+        let shells = cfg["structuredContent"]["uiHints"]["availableShells"]
+            .as_array()
+            .unwrap();
+        assert!(shells.iter().any(|s| s.as_str() == Some("/bin/sh")));
+        let set_ok = call(
+            "set_config_value",
+            json!({"key": "fileReadLineLimit", "value": 250}),
+        );
+        assert_ne!(set_ok["isError"], true, "set_config_value failed: {set_ok}");
+        let cfg2 = call("get_config", json!({}));
+        assert_eq!(
+            cfg2["structuredContent"]["config"]["fileReadLineLimit"],
+            250
+        );
+        let set_ro = call(
+            "set_config_value",
+            json!({"key": "allowedDirectories", "value": ["/"]}),
+        );
+        assert_eq!(set_ro["isError"], true);
+
+        // list_processes + history tools
+        let procs = call("list_processes", json!({}));
+        assert_ne!(procs["isError"], true, "list_processes failed: {procs}");
+        assert!(
+            procs["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("PID:")
+        );
+        let recent = call("get_recent_tool_calls", json!({"maxResults": 10}));
+        assert_ne!(
+            recent["isError"], true,
+            "get_recent_tool_calls failed: {recent}"
+        );
+        assert!(
+            recent["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("edit_block")
+        );
+        let stats = call("get_usage_stats", json!({}));
+        assert_ne!(stats["isError"], true, "get_usage_stats failed: {stats}");
+        assert!(
+            stats["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("write_file")
+        );
+
+        core.disconnect()?;
         Ok(())
     }
 }

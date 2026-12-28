@@ -19,10 +19,35 @@ use std::{
 
 pub(super) const SHELL: &str = "/bin/sh";
 pub(super) const SHELL_ERROR: &str = "only /bin/sh supported in preview";
+pub(super) const OS_USER_SHELL_ERROR: &str =
+    "supported Unix shells are /bin/sh, bash, and zsh (must be installed)";
 pub(super) const STOP_UNCONFIRMED: &str =
     "process termination not confirmed after SIGKILL; session retained for follow-up";
 pub(super) fn shell_supported(shell: &str) -> bool {
     shell == SHELL || shell == "sh"
+}
+
+pub(super) fn os_user_available_shells() -> Vec<&'static str> {
+    let mut shells = vec![SHELL];
+    for candidates in [
+        &["/bin/bash", "/usr/bin/bash"][..],
+        &["/bin/zsh", "/usr/bin/zsh"][..],
+    ] {
+        if let Some(found) = candidates.iter().copied().find(|p| Path::new(p).is_file()) {
+            shells.push(found);
+        }
+    }
+    shells
+}
+
+pub(super) fn resolve_os_user_shell(shell: &str) -> Option<&'static str> {
+    let candidates: &[&str] = match shell {
+        "sh" | "/bin/sh" => &["/bin/sh"],
+        "bash" | "/bin/bash" | "/usr/bin/bash" => &["/bin/bash", "/usr/bin/bash"],
+        "zsh" | "/bin/zsh" | "/usr/bin/zsh" => &["/bin/zsh", "/usr/bin/zsh"],
+        _ => return None,
+    };
+    candidates.iter().copied().find(|p| Path::new(p).is_file())
 }
 
 /// Each platform owns the original child identity until cleanup completes.
@@ -38,20 +63,7 @@ pub(super) struct Spawned {
     pub(super) stdout: ChildStdout,
     pub(super) stderr: ChildStderr,
 }
-pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
-    let mut child = Command::new(SHELL)
-        .args(["-c", cmd])
-        .current_dir(root)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", root)
-        .env("LANG", "C.UTF-8")
-        .env("TERM", "dumb")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()?;
+fn finalize_spawn(mut child: Child) -> Result<Spawned> {
     let id = child.id();
     let setup = (|| -> Result<_> {
         let stdout = child.stdout.take().context("missing stdout")?;
@@ -78,6 +90,70 @@ pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
         stdout,
         stderr,
     })
+}
+pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
+    let child = Command::new(SHELL)
+        .args(["-c", cmd])
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", root)
+        .env("LANG", "C.UTF-8")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    finalize_spawn(child)
+}
+
+/// OS-user mode shell spawn: honors requested installed shell (sh/bash/zsh) and
+/// inherits the OS user's real toolchain environment (PATH, real HOME, locale),
+/// while scrubbing internal AIC_* control/token variables.
+pub(super) fn spawn_os_user(
+    root: &Path,
+    home: &Path,
+    shell_bin: &str,
+    cmd: &str,
+) -> Result<Spawned> {
+    let mut command = Command::new(shell_bin);
+    command
+        .args(["-c", cmd])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    for (k, _) in std::env::vars_os() {
+        if let Some(name) = k.to_str() {
+            if name.starts_with("AIC_") {
+                command.env_remove(&k);
+            }
+        }
+    }
+    command.env("HOME", home);
+    let existing_path = std::env::var_os("PATH")
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if existing_path.is_empty() {
+        command.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    } else if !existing_path
+        .split(':')
+        .any(|p| p == "/bin" || p == "/usr/bin")
+    {
+        command.env(
+            "PATH",
+            format!("{existing_path}:/usr/local/bin:/usr/bin:/bin"),
+        );
+    }
+    if std::env::var_os("TERM").is_none() {
+        command.env("TERM", "dumb");
+    }
+    if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
+        command.env("LANG", "C.UTF-8");
+    }
+    finalize_spawn(command.spawn()?)
 }
 impl OwnedChild {
     /// Observe root exit without reaping until owned group cleanup.

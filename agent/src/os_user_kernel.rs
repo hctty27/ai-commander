@@ -15,6 +15,7 @@ const FILE_CAPABILITIES: &[&str] = &[
     "get_file_info",
     "list_directory",
     "write_file",
+    "write_pdf",
     "edit_block",
     "create_directory",
     "move_file",
@@ -27,7 +28,11 @@ pub(crate) struct CheckedNativeCall<'a> {
     tool: &'a str,
     arguments: &'a Value,
 }
-impl CheckedNativeCall<'_> {
+impl<'a> CheckedNativeCall<'a> {
+    #[cfg(test)]
+    pub(super) fn new_for_test(tool: &'a str, arguments: &'a Value) -> Self {
+        Self { tool, arguments }
+    }
     pub(crate) fn tool(&self) -> &str {
         self.tool
     }
@@ -36,16 +41,19 @@ impl CheckedNativeCall<'_> {
     }
 }
 
-struct NativeExecutionCore {
+pub(super) struct NativeExecutionCore {
     context: Arc<OsUserPathContext>,
     executor: Executor,
+    history: std::sync::Mutex<crate::history::History>,
+    linux_root: bool,
 }
 impl NativeExecutionCore {
-    fn initialize(
+    pub(super) fn initialize(
         cwd: &Path,
         home: &Path,
         protected: &[PathBuf],
         linux_root: bool,
+        local_wait_cap: bool,
     ) -> Result<Self> {
         ensure!(
             !protected.is_empty(),
@@ -71,15 +79,100 @@ impl NativeExecutionCore {
                 && current.parent.metadata(&current.relative)?.is_dir(),
             "OS-account cwd identity not ready"
         );
-        let executor = Executor::new(context.cwd())?;
-        Ok(Self { context, executor })
+        let executor = Executor::for_os_user(context.cwd(), context.home(), local_wait_cap)?;
+        let history = std::sync::Mutex::new(crate::history::History::open_for_store(None)?);
+        Ok(Self {
+            context,
+            executor,
+            history,
+            linux_root,
+        })
     }
 
-    fn capabilities(&self) -> &'static [&'static str] {
+    pub(super) fn capabilities(&self) -> &'static [&'static str] {
         &crate::wire::FULL_RUNTIME_CAPABILITIES_V1
     }
 
-    fn invoke(&self, call: &CheckedNativeCall<'_>) -> Value {
+    fn os_user_config_base(&self) -> Value {
+        use crate::local_policy::os_user::FROZEN_DEFAULT_BLOCKED_COMMANDS;
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "blockedCommands": FROZEN_DEFAULT_BLOCKED_COMMANDS,
+            "allowedDirectories": [self.context.cwd(), self.context.home()],
+            "defaultShell": crate::process::DEFAULT_SHELL,
+            "telemetryEnabled": false,
+            "fileReadLineLimit": self.executor.config.read_limit(),
+            "fileWriteLineLimit": self.executor.config.write_limit(),
+            "fileWriteEnabled": true,
+            "processAllowlistEnabled": false,
+            "accessProfile": if self.linux_root { "linux_root" } else { "os_user" },
+        })
+    }
+
+    fn render_os_user_config(&self) -> Result<Value> {
+        let mut config = self.os_user_config_base();
+        let platform = std::env::consts::OS;
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            "x86" => "ia32",
+            other => other,
+        };
+        let shells = crate::process::os_user_available_shells();
+        config["currentClient"] = Value::Null;
+        config["featureFlags"] = json!({});
+        config["systemInfo"] = json!({
+            "platform": platform,
+            "platformName": if platform == "linux" { "Linux" } else { platform },
+            "defaultShell": crate::process::DEFAULT_SHELL,
+            "pathSeparator": std::path::MAIN_SEPARATOR.to_string(),
+            "isLinux": platform == "linux",
+            "isMacOS": platform == "macos",
+            "isWindows": platform == "windows",
+            "processInfo": {"pid": std::process::id(), "arch": arch, "platform": platform},
+            "examplePaths": {
+                "absolute": self.context.cwd(),
+                "accessible": [self.context.cwd(), self.context.home()],
+            },
+        });
+        let entries = crate::device_config::FIELDS
+            .iter()
+            .map(|(key, value_type, editable)| {
+                json!({
+                    "key": key,
+                    "value": config[*key],
+                    "valueType": value_type,
+                    "editable": editable,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": format!("Current configuration:\n{}", serde_json::to_string_pretty(&config)?)
+            }],
+            "structuredContent": {
+                "config": config,
+                "uiHints": {"availableShells": shells},
+                "entries": entries,
+            }
+        }))
+    }
+
+    fn set_os_user_config(&self, args: &Value) -> Result<Value> {
+        let key = args["key"].as_str().context("missing config key")?;
+        let value = args.get("value").context("missing config value")?;
+        let applied = self.executor.config.update(key, value)?;
+        let config = self.os_user_config_base();
+        Ok(ok(format!(
+            "Successfully set {key} to {}\n\nUpdated configuration:\n{}",
+            serde_json::to_string_pretty(&applied)?,
+            serde_json::to_string_pretty(&config)?
+        )))
+    }
+
+    pub(super) fn invoke(&self, call: &CheckedNativeCall<'_>) -> Value {
+        let started = std::time::Instant::now();
         let checked = (|| -> Result<()> {
             ensure!(
                 self.capabilities().contains(&call.tool()),
@@ -91,31 +184,51 @@ impl NativeExecutionCore {
             self.context.revalidate(&cwd)?;
             Ok(())
         })();
-        match checked {
+        let result = match checked {
             Ok(()) => {
                 if FILE_CAPABILITIES.contains(&call.tool()) {
-                    return self.executor.invoke_held_os_user_file(
+                    self.executor.invoke_held_os_user_file(
                         &self.context,
                         call.tool(),
                         call.arguments(),
-                    );
-                }
-                if SEARCH_TOOLS.contains(&call.tool()) {
-                    return self.executor.invoke_held_os_user_search(
+                    )
+                } else if SEARCH_TOOLS.contains(&call.tool()) {
+                    self.executor.invoke_held_os_user_search(
                         Arc::clone(&self.context),
                         call.tool(),
                         call.arguments(),
-                    );
+                    )
+                } else if call.tool() == "get_config" {
+                    self.render_os_user_config()
+                        .unwrap_or_else(|e| fail(format!("{e:#}")))
+                } else if call.tool() == "set_config_value" {
+                    self.set_os_user_config(call.arguments())
+                        .unwrap_or_else(|e| fail(format!("{e:#}")))
+                } else if crate::history::HISTORY_TOOLS.contains(&call.tool()) {
+                    let history = self
+                        .history
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    history.call(call.tool(), call.arguments())
+                } else {
+                    self.executor
+                        .processes
+                        .invoke_os_user_core(call, self.executor.config.read_limit())
                 }
-                self.executor
-                    .processes
-                    .invoke_os_user_core(call, self.executor.config.read_limit())
             }
             Err(error) => fail(format!("{error:#}")),
+        };
+        if !crate::history::HISTORY_TOOLS.contains(&call.tool()) {
+            let mut history = self
+                .history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = history.record(call.tool(), call.arguments(), &result, started.elapsed());
         }
+        result
     }
 
-    fn disconnect(&self) -> Result<()> {
+    pub(super) fn disconnect(&self) -> Result<()> {
         self.executor.disconnect()
     }
 }
@@ -149,6 +262,7 @@ impl OsUserKernel {
             local.home(),
             local.protected_paths(),
             local.receipt().is_linux_root(),
+            false,
         )?;
         Ok(Self {
             local: local.clone(),
@@ -198,6 +312,7 @@ impl LocalOsUserKernel {
             local.home(),
             local.protected_paths(),
             local.linux_root(),
+            true,
         )?;
         Ok(Self { local, core })
     }
@@ -214,13 +329,6 @@ impl LocalOsUserKernel {
             ensure!(
                 tool != "read_file" || args.get("isUrl").is_none_or(|v| v == &json!(false)),
                 "local stdio does not fetch network URLs"
-            );
-            ensure!(
-                tool != "edit_block"
-                    || ["range", "content", "options"]
-                        .iter()
-                        .all(|k| args.get(*k).is_none()),
-                "structured document editing not available in this local profile"
             );
             Ok(())
         })();

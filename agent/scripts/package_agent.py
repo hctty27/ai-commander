@@ -25,7 +25,7 @@ SPECS = {
 NOTES = (
     "# AI Commander v0.3.0\n"
     "Independent Rust Agent; not the official Desktop Commander hosted service.\n"
-    "Standalone local MCP stdio uses the current locally authorized OS account and the currently supported 18-tool native kernel, with no Cloud login or pairing. Remote mode remains separate.\n"
+    "Standalone local MCP stdio uses the current locally authorized OS account and the currently supported 24-tool native kernel, with no Cloud login or pairing. Remote mode remains separate.\n"
     "Linux installed update command verifies a selected immutable installer and asks for explicit local confirmation; one-click install preserves the supported exact prior pairing/access scope.\n"
     "Actual ordinary and root consent remain distinct. Root is actual machine authority, not a sandbox. Hosted isolated tests do not certify actual unattended Windows reboot or Linux full-system reboot.\n"
 ).encode("utf-8")

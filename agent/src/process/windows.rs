@@ -46,6 +46,8 @@ pub(super) fn spawn_reader(pipe: Arc<OwnedHandle>, output: Arc<Output>, stream: 
 
 pub(super) const SHELL: &str = "powershell.exe";
 pub(super) const SHELL_ERROR: &str = "only trusted system powershell.exe supported on Windows";
+pub(super) const OS_USER_SHELL_ERROR: &str =
+    "supported Windows shells are powershell.exe, pwsh.exe (if installed), and cmd.exe";
 pub(super) const STOP_UNCONFIRMED: &str =
     "owned Windows Job or pipe cleanup not confirmed; session retained for follow-up";
 const STOP_CODE: u32 = 0xA1C;
@@ -53,6 +55,45 @@ const HANDLE_LIST: usize = 0x0002_0002; // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
 const CLEANUP_MS: u32 = 1000;
 pub(super) fn shell_supported(shell: &str) -> bool {
     shell.eq_ignore_ascii_case(SHELL) || shell.eq_ignore_ascii_case("powershell")
+}
+fn find_pwsh() -> Option<PathBuf> {
+    for env_key in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(env_key) {
+            let p = PathBuf::from(root).join("PowerShell/7/pwsh.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("pwsh.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+pub(super) fn os_user_available_shells() -> Vec<&'static str> {
+    let mut shells = vec!["powershell.exe", "cmd.exe"];
+    if find_pwsh().is_some() {
+        shells.insert(1, "pwsh.exe");
+    }
+    shells
+}
+pub(super) fn resolve_os_user_shell(shell: &str) -> Option<&'static str> {
+    if shell.eq_ignore_ascii_case("powershell.exe") || shell.eq_ignore_ascii_case("powershell") {
+        Some("powershell.exe")
+    } else if shell.eq_ignore_ascii_case("cmd.exe") || shell.eq_ignore_ascii_case("cmd") {
+        Some("cmd.exe")
+    } else if (shell.eq_ignore_ascii_case("pwsh.exe") || shell.eq_ignore_ascii_case("pwsh"))
+        && find_pwsh().is_some()
+    {
+        Some("pwsh.exe")
+    } else {
+        None
+    }
 }
 fn api(ok: i32, name: &str) -> Result<()> {
     if ok == 0 {
@@ -302,8 +343,178 @@ fn powershell_cwd(root: &Path) -> Result<PathBuf> {
     Ok(dos)
 }
 
+fn environment_os_user(home: &Path, win: &Path, sys: &Path, ps_exe: &Path) -> Result<Vec<u16>> {
+    let home_s = home
+        .to_str()
+        .context("non-Unicode home directory on Windows")?;
+    let win_s = win.to_str().context("non-Unicode Windows directory")?;
+    let sys_s = sys.to_str().context("non-Unicode system directory")?;
+    let shell_dir = ps_exe
+        .parent()
+        .context("shell parent directory missing")?
+        .to_str()
+        .context("non-Unicode shell directory")?;
+    let mut env: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        let Some(ks) = k.to_str() else { continue };
+        let Some(vs) = v.to_str() else { continue };
+        if ks.is_empty()
+            || ks.contains('=')
+            || ks.as_bytes().contains(&0)
+            || vs.as_bytes().contains(&0)
+            || ks.to_ascii_uppercase().starts_with("AIC_")
+        {
+            continue;
+        }
+        env.insert(ks.to_ascii_uppercase(), (ks.to_owned(), vs.to_owned()));
+    }
+    env.insert("HOME".into(), ("HOME".into(), home_s.to_owned()));
+    env.insert(
+        "USERPROFILE".into(),
+        ("USERPROFILE".into(), home_s.to_owned()),
+    );
+    env.insert("SYSTEMROOT".into(), ("SYSTEMROOT".into(), win_s.to_owned()));
+    env.insert("WINDIR".into(), ("WINDIR".into(), win_s.to_owned()));
+    env.entry("COMSPEC".into()).or_insert_with(|| {
+        (
+            "COMSPEC".into(),
+            sys.join("cmd.exe").to_string_lossy().into_owned(),
+        )
+    });
+    env.entry("TERM".into())
+        .or_insert_with(|| ("TERM".into(), "dumb".into()));
+    let existing_path = env.get("PATH").map(|(_, v)| v.clone()).unwrap_or_default();
+    let final_path = if existing_path.is_empty() {
+        format!("{sys_s};{shell_dir}")
+    } else {
+        existing_path
+    };
+    env.insert("PATH".into(), ("PATH".into(), final_path));
+    let mut block = Vec::new();
+    for (_, (k, v)) in env {
+        block.extend(wide(format!("{k}={v}"))?);
+    }
+    block.push(0);
+    Ok(block)
+}
+
 pub(super) fn spawn(root: &Path, cmd: &str) -> Result<Spawned> {
     spawn_fixed_mode(root, cmd, "-Command")
+}
+
+pub(super) fn spawn_os_user(
+    root: &Path,
+    home: &Path,
+    shell_name: &str,
+    cmd: &str,
+) -> Result<Spawned> {
+    let (win, sys) = security::trusted_system()?;
+    let ps_exe = sys.join("WindowsPowerShell/v1.0/powershell.exe");
+    let (exe, line_str) = if shell_name.eq_ignore_ascii_case("cmd.exe") {
+        let cmd_exe = sys.join("cmd.exe");
+        ensure!(cmd_exe.is_file(), "trusted system cmd.exe is unavailable");
+        let line = {
+            let exe_s = cmd_exe.to_str().context("non-Unicode cmd.exe path")?;
+            format!("{} /d /c {}", quote(exe_s), cmd)
+        };
+        (cmd_exe, line)
+    } else if shell_name.eq_ignore_ascii_case("pwsh.exe") {
+        let pwsh_exe = find_pwsh().context("pwsh.exe is not installed")?;
+        let line = {
+            let exe_s = pwsh_exe.to_str().context("non-Unicode pwsh.exe path")?;
+            format!("{} -NoProfile -Command {}", quote(exe_s), quote(cmd))
+        };
+        (pwsh_exe, line)
+    } else {
+        ensure!(
+            ps_exe.is_file(),
+            "trusted system Windows PowerShell is unavailable"
+        );
+        let exe_s = ps_exe.to_str().context("non-Unicode trusted shell path")?;
+        (
+            ps_exe.clone(),
+            format!("{} -NoProfile -Command {}", quote(exe_s), quote(cmd)),
+        )
+    };
+    let executable = wide(&exe)?;
+    let mut line = wide(&line_str)?;
+    ensure!(
+        line.len() <= 32767,
+        "Windows shell command exceeds native command-line limit"
+    );
+    let shell_root = powershell_cwd(root)?;
+    let cwd = wide(&shell_root)?;
+    let env = environment_os_user(home, &win, &sys, &ps_exe)?;
+    let job = new_job()?;
+    let acl = security::PipeAcl::new()?;
+    let (child_in, stdin) = pipe::pair(&acl, true)?;
+    let (child_out, stdout) = pipe::pair(&acl, false)?;
+    let (child_err, stderr) = pipe::pair(&acl, false)?;
+    let handles = [raw(&child_in), raw(&child_out), raw(&child_err)];
+    let attrs = Attributes::handles(&handles)?;
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
+    startup.lpAttributeList = attrs.ptr;
+    let mut info = PROCESS_INFORMATION::default();
+    let flags = CREATE_SUSPENDED
+        | CREATE_NO_WINDOW
+        | EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_UNICODE_ENVIRONMENT;
+    api(
+        unsafe {
+            CreateProcessW(
+                executable.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                flags,
+                env.as_ptr().cast(),
+                cwd.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        },
+        "start suspended owned Windows OS-user shell",
+    )?;
+    let process = handle(info.hProcess)?;
+    let primary = handle(info.hThread)?;
+    if unsafe { AssignProcessToJobObject(raw(&job), raw(&process)) } == 0 {
+        let err = std::io::Error::last_os_error();
+        let killed = unsafe { TerminateProcess(raw(&process), STOP_CODE) } != 0;
+        let confirmed = killed && wait(&process, CLEANUP_MS).unwrap_or(false);
+        bail!(
+            "owned suspended process Job assignment failed: {err}; termination confirmed={confirmed}"
+        );
+    }
+    let prior = unsafe { ResumeThread(raw(&primary)) };
+    if prior != 1 {
+        drop(job);
+        let confirmed = wait(&process, CLEANUP_MS).unwrap_or(false);
+        bail!("owned shell resume failed; termination confirmed={confirmed}");
+    }
+    drop(primary);
+    drop(attrs);
+    drop(child_in);
+    drop(child_out);
+    drop(child_err);
+    Ok(Spawned {
+        id: info.dwProcessId,
+        child: OwnedChild {
+            job,
+            process,
+            stdin,
+            pending: None,
+            exited_at: None,
+            termination_requested: false,
+        },
+        stdout,
+        stderr,
+    })
 }
 
 fn spawn_fixed_mode(root: &Path, arg: &str, mode: &'static str) -> Result<Spawned> {
@@ -415,9 +626,10 @@ pub(super) fn parse_os_user_command(root: &Path, source: &str) -> Result<serde_j
     use serde_json::json;
     ensure!(
         !source.trim().is_empty()
-            && source.len() <= 512
-            && source.is_ascii()
-            && !source.as_bytes().contains(&0),
+            && source.len() <= 32 * 1024
+            && !source
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')),
         "command outside verified Windows parser bounds"
     );
     let script = include_str!("../command_policy/windows_ast_worker.ps1");
