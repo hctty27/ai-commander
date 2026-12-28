@@ -406,7 +406,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         consent=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
         st,b,h=decide(consent,csrf,sess);q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
         st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
-        access=b['access_token']
+        access,owner_refresh=b['access_token'],b['refresh_token']
         check('named actual issued token initializes MCP using pinned HTTPS introspection',st==200 and mcp(access)[0]==200)
         check('named issued token cannot use owner management',req(issuer+'/devices',headers={'Authorization':'Bearer '+access})[0]==401)
         req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
@@ -964,8 +964,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 check('actual Linux repair signed owner revokes selected device',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
             linux_pair_repair_execute(issuer,ca_cert,old_linux_agent,BIN/'agent',approve_linux_repair,
                                       repair_online,lambda tool,args:client_tool(dyn2,tool,args),repair_revoke,check)
-        if os.environ.get('AIC_TEST_LINUX_PAIR_REPAIR_WRAPPER')=='1':
-            from linux_pair_repair_wrapper import execute as wrapper_repair_execute,run_root as root_wrapper_repair_execute
+        update_wrapper = os.environ.get('AIC_TEST_LINUX_UPDATE_WRAPPER') == '1'
+        if update_wrapper or os.environ.get('AIC_TEST_LINUX_PAIR_REPAIR_WRAPPER')=='1':
+            if update_wrapper:
+                from linux_update_pair_wrapper import execute as wrapper_repair_execute, run_root as root_wrapper_repair_execute
+            else:
+                from linux_pair_repair_wrapper import execute as wrapper_repair_execute, run_root as root_wrapper_repair_execute
             import socket
             expected_hostname=re.sub(r'[^A-Za-z0-9._-]','',socket.gethostname())[:63] or 'linux-device'
             old_linux_archive=pathlib.Path(os.environ['AIC_TEST_OLD_LINUX_ARCHIVE'])
@@ -987,7 +991,19 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             def wrapper_repair_read(device,path):
                 st,b,_=client_tool(dyn2,'read_file',{'deviceId':device,'path':path})
                 return st==200 and not b['result'].get('isError') and 'ACTUAL NATIVE WRAPPER SENTINEL' in json.dumps(b['result'])
+            # Each real install/repair cycle can take minutes. Rotate both
+            # grants between cycles, before the later restart test. Never
+            # refresh on a failed assertion or across the restart itself.
+            def rotate_fixture_grant(cid, token, refresh):
+                status, body, _ = dynamic_refresh(cid, refresh)
+                check('long installer fixture refresh succeeds', status == 200)
+                replacement = body['access_token']
+                check('installer rotation invalidates only the previous access token',
+                      mcp(token)[0] == 401 and mcp(replacement)[0] == 200)
+                return replacement, body['refresh_token']
             for wrapper in (wrapper_repair_execute,root_wrapper_repair_execute):
+                access, owner_refresh = rotate_fixture_grant(client, access, owner_refresh)
+                dyn2, rt2 = rotate_fixture_grant(dynamic, dyn2, rt2)
                 wrapper(issuer,ca_cert,BIN/'agent',approve_wrapper_repair,wrapper_repair_online,
                         wrapper_repair_revoke,wrapper_repair_read,check,old_linux_archive,package_linux_archive)
         # Actual ordinary-account installed native agent -> signed owner pair ->
