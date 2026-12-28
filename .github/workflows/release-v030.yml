@@ -1,0 +1,171 @@
+name: Build v0.3.0 Release Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: "Component to build: agent (Linux + Windows), cloud (Linux server), or all"
+        required: true
+        default: "agent"
+        type: choice
+        options:
+          - agent
+          - cloud
+          - all
+
+permissions:
+  contents: read
+
+jobs:
+  agent-linux:
+    if: inputs.component == 'agent' || inputs.component == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: v030-release-agent-linux-musl
+      - name: Build static musl Agent (v0.3.0)
+        working-directory: agent
+        env:
+          AIC_RELEASE_VERSION: v0.3.0
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -eu
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin agent
+          file target/x86_64-unknown-linux-musl/release/agent
+          ! readelf -l target/x86_64-unknown-linux-musl/release/agent | grep -q INTERP
+      - name: Pack and verify immutable Linux Agent archive
+        run: |
+          set -eu
+          SOURCE="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD:agent)"
+          export SOURCE SOURCE_TREE
+          mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/dist"
+          git archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
+          python3 agent/scripts/package_agent.py pack \
+            --platform linux \
+            --root "$RUNNER_TEMP/agent-export" \
+            --bin-dir agent/target/x86_64-unknown-linux-musl/release \
+            --out "$RUNNER_TEMP/dist"
+          python3 agent/scripts/package_agent.py verify \
+            --platform linux \
+            --root "$RUNNER_TEMP/agent-export" \
+            --out "$RUNNER_TEMP/dist" \
+            --record "$RUNNER_TEMP/dist/linux-agent.record.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v030-agent-linux
+          path: |
+            ${{ runner.temp }}/dist/ai-commander-v0.3.0-linux-x86_64-agent.tar.gz
+            ${{ runner.temp }}/dist/linux-agent.record.json
+          retention-days: 30
+
+  agent-windows:
+    if: inputs.component == 'agent' || inputs.component == 'all'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: v030-release-agent-windows
+      - name: Build Windows x64 Agent and Tray (v0.3.0)
+        working-directory: agent
+        shell: powershell
+        env:
+          AIC_RELEASE_VERSION: v0.3.0
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release --bin agent --bin agent-tray
+          if ($LASTEXITCODE) { throw 'Windows release build failed' }
+      - name: Pack and verify immutable Windows Agent archive
+        shell: bash
+        run: |
+          set -eu
+          SOURCE="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD:agent)"
+          export SOURCE SOURCE_TREE
+          mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/dist"
+          git archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
+          python agent/scripts/package_agent.py pack \
+            --platform windows \
+            --root "$RUNNER_TEMP/agent-export" \
+            --bin-dir agent/target/release \
+            --out "$RUNNER_TEMP/dist"
+          python agent/scripts/package_agent.py verify \
+            --platform windows \
+            --root "$RUNNER_TEMP/agent-export" \
+            --out "$RUNNER_TEMP/dist" \
+            --record "$RUNNER_TEMP/dist/windows-agent.record.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v030-agent-windows
+          path: |
+            ${{ runner.temp }}/dist/ai-commander-v0.3.0-windows-x64-agent.zip
+            ${{ runner.temp }}/dist/windows-agent.record.json
+          retention-days: 30
+
+  cloud-server:
+    if: inputs.component == 'cloud' || inputs.component == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cloud
+          key: v030-release-cloud-linux-musl
+      - name: Build static musl Cloud server (v0.3.0)
+        working-directory: cloud
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -eu
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin server
+          file target/x86_64-unknown-linux-musl/release/server
+          ! readelf -l target/x86_64-unknown-linux-musl/release/server | grep -q INTERP
+      - name: Pack and verify immutable Cloud server archive
+        run: |
+          set -eu
+          SOURCE="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          export SOURCE SOURCE_TREE
+          mkdir -p "$RUNNER_TEMP/cloud-export" "$RUNNER_TEMP/dist"
+          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/cloud-export"
+          python3 cloud/scripts/package_cloud.py pack \
+            --root "$RUNNER_TEMP/cloud-export" \
+            --bin-dir cloud/target/x86_64-unknown-linux-musl/release \
+            --out "$RUNNER_TEMP/dist"
+          python3 cloud/scripts/package_cloud.py verify \
+            --root "$RUNNER_TEMP/cloud-export" \
+            --out "$RUNNER_TEMP/dist" \
+            --record "$RUNNER_TEMP/dist/linux-server.record.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v030-cloud-server
+          path: |
+            ${{ runner.temp }}/dist/ai-commander-v0.3.0-linux-x86_64-server.tar.gz
+            ${{ runner.temp }}/dist/linux-server.record.json
+          retention-days: 30

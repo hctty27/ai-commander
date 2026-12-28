@@ -1,7 +1,7 @@
 name: Agent and Cloud integration
 on:
   push:
-    branches: [test/v030-integration]
+    branches: [main, test/v030-integration]
   workflow_dispatch:
 permissions:
   contents: read
