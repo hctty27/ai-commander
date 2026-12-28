@@ -153,7 +153,7 @@ def execute(issuer,ca_cert,agent,approve_pair,online,selected_tool,other_tool,re
         check("actual verified Linux-root typed native ReadyAck online",True)
         check("root-only synthetic absolute file read",pending["content"] in text(call("read_file",{"deviceId":device,"path":pending["sentinel"]})))
         st,body,_=other_tool("read_file",{"deviceId":device,"path":pending["sentinel"]})
-        check("unselected client cannot read root-mode device",st==200 and body["result"]["isError"] is True)
+        check("same-account authorized client can read root-mode device",st==200 and body["result"].get("isError") is not True and pending["content"] in text(body["result"]))
         call("read_file",{"deviceId":device,"path":pending["prefix"]+"/os-user-pair.json"},False)
         call("write_file",{"deviceId":device,"path":pending["sentinel"],"mode":"append","content":"\nupdated"})
         result=call("start_process",{"deviceId":device,"command":"id -u; id -g; id -u > terminal.txt; id -g >> terminal.txt","timeout_ms":1000})

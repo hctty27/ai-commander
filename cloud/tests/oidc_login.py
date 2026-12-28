@@ -1,7 +1,7 @@
 """Synthetic OIDC provider with real RSA signatures; Rust RP + issuer + relay."""
 from mcp_result import completed
 import uuid
-import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
+import base64,hashlib,http.server,json,os,pathlib,re,secrets,socket,sqlite3,ssl,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from tls_fixture import ca,leaf
 
 BIN=pathlib.Path(__file__).resolve().parents[1]/'target/debug'
@@ -417,8 +417,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
         st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
         access,owner_refresh=b['access_token'],b['refresh_token']
-        with sqlite3.connect(named_db) as con:
-            refresh_exp=con.execute('SELECT expires FROM oauth_tokens WHERE kind=? AND token_hash=?',('refresh',hashlib.sha256(owner_refresh.encode()).digest())).fetchone()[0]
+        with sqlite3.connect(named_auth) as con:
+            refresh_exp=con.execute('SELECT expires FROM auth_tokens WHERE kind=? AND hash=?',(1,hashlib.sha256(owner_refresh.encode()).digest())).fetchone()[0]
         check('custom 45-day grant duration persisted on refresh family',44*86400<=refresh_exp-int(time.time())<=46*86400)
         check('named actual issued token initializes MCP using pinned HTTPS introspection',st==200 and mcp(access)[0]==200)
         check('named issued token cannot use owner management',req(issuer+'/devices',headers={'Authorization':'Bearer '+access})[0]==401)
