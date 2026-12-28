@@ -39,6 +39,20 @@ fn durable_sequence_floor(local: &ValidatedOsUserLaunch, _pair: &OsUserPairRecor
     crate::auto_update::read_sequence_floor(local.protected_paths().first()?)
 }
 
+/// A verified update could not be staged; no live install files were replaced.
+/// Unlike invalid commit frames, this can be recovered by a fresh session
+/// after rechecking the still-installed native runtime and pairing.
+#[derive(Debug)]
+pub(super) struct StagingFailed;
+
+impl std::fmt::Display for StagingFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("official update staging failed")
+    }
+}
+
+impl std::error::Error for StagingFailed {}
+
 fn stage_verified_handoff(
     local: &ValidatedOsUserLaunch,
     pair: &OsUserPairRecord,
@@ -75,7 +89,8 @@ fn stage_verified_handoff(
             new_sequence: release.sequence(),
             request_id: &request_id,
         },
-    )?;
+    )
+    .map_err(|error| error.context(StagingFailed))?;
     Ok(())
 }
 

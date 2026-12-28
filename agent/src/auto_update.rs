@@ -258,6 +258,18 @@ pub fn read_sequence_floor(prefix: &Path) -> Option<u64> {
     Some(state.sequence)
 }
 
+/// Best-effort owner-private diagnostic for an update that failed before
+/// the transaction journal was published. Contains no raw error or secret.
+pub(crate) fn record_staging_failure(prefix: &Path) -> Result<()> {
+    ensure!(!has_pending_update(prefix), "update transaction pending");
+    write_atomic(
+        prefix,
+        "update-result.json",
+        b"{\"status\":\"staging_failed\"}\n",
+        0o600,
+    )
+}
+
 /// Returns true if an update transaction journal is currently present in `prefix`.
 pub fn has_pending_update(prefix: &Path) -> bool {
     fs::symlink_metadata(prefix.join(UPDATE_JOURNAL_FILE)).is_ok()
