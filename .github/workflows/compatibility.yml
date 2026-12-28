@@ -66,6 +66,13 @@ jobs:
           cargo build --locked --bin agent --bin agent-tray
           if ($LASTEXITCODE) { throw 'versioned native build failed' }
           ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe
+      - name: Repair actual v0.3.0 rollback ACLs through future release installer
+        run: |
+          $env:AIC_RELEASE_VERSION = 'v0.3.4'
+          cargo build --locked --bin agent --bin agent-tray
+          if ($LASTEXITCODE) { throw 'versioned native migration build failed' }
+          ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -LegacyAclV030
+          ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -LegacyAclV030 -LegacyLaunchAlreadyPrivate
       - run: cargo fmt --all -- --check
 
   integration-cloud:

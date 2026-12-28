@@ -664,6 +664,7 @@ fn upgrade_os_user(
     source: &MappedArtifact,
     digest: &str,
     from_digest: Option<&str>,
+    legacy_pair_digest: Option<&str>,
 ) -> Result<()> {
     let expected = from_digest
         .context("OS-user upgrade requires --from-sha256 for the observed installed executable")?;
@@ -688,6 +689,10 @@ fn upgrade_os_user(
         "OS-user upgrade requires the exact canonical stored launch"
     );
     let held_pair = prefix.dormant_upgrade_pair_record()?;
+    ensure!(
+        legacy_pair_digest.is_none_or(|expected| bytes_digest(held_pair.bytes()) == expected),
+        "legacy pairing changed before the exact upgrade"
+    );
     let paired: OsUserPairRecord = serde_json::from_slice(held_pair.bytes())
         .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
     paired.validate_local_binding(receipt)?;
@@ -952,13 +957,23 @@ pub fn upgrade_tray(args: &[String]) -> Result<()> {
 
 pub fn upgrade(args: &[String]) -> Result<()> {
     require_unprivileged("upgrade as a dedicated non-admin device user")?;
-    let (mut path, mut digest, mut from_digest) = (None, None, None);
+    let (
+        mut path,
+        mut digest,
+        mut from_digest,
+        mut legacy_launch_digest,
+        mut legacy_tray_digest,
+        mut legacy_pair_digest,
+    ) = (None, None, None, None, None, None);
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         let slot = match flag.as_str() {
             "--prefix" => &mut path,
             "--sha256" => &mut digest,
             "--from-sha256" => &mut from_digest,
+            "--repair-legacy-launch-sha256" => &mut legacy_launch_digest,
+            "--repair-legacy-tray-sha256" => &mut legacy_tray_digest,
+            "--repair-legacy-pair-sha256" => &mut legacy_pair_digest,
             _ => anyhow::bail!("unknown upgrade option {flag}"),
         };
         ensure!(slot.is_none(), "duplicate {flag}");
@@ -974,11 +989,89 @@ pub fn upgrade(args: &[String]) -> Result<()> {
         source.digest()? == digest,
         "artifact checksum mismatch; nothing upgraded"
     );
+    // This path is called only with the explicit stopped-upgrade option
+    // after a release-pinned installer has confirmed the exact old image
+    // and launch digest. All normal runtime and upgrade admission stays strict.
+    let legacy_pair_digest = legacy_pair_digest
+        .as_deref()
+        .map(validate_digest)
+        .transpose()?;
+    ensure!(
+        (legacy_tray_digest.is_none() || legacy_launch_digest.is_some())
+            && legacy_pair_digest.is_some() == legacy_launch_digest.is_some(),
+        "legacy ACL repair requires both confirmed launch and pair digests"
+    );
+    if let Some(expected_launch) = legacy_launch_digest.as_deref() {
+        let expected_launch = validate_digest(expected_launch)?;
+        let expected_image = from_digest
+            .as_deref()
+            .context("legacy ACL repair requires an observed image digest")?;
+        let expected_tray = legacy_tray_digest
+            .as_deref()
+            .map(validate_digest)
+            .transpose()?;
+        ensure!(
+            expected_image != digest,
+            "legacy ACL repair requires a distinct verified upgrade"
+        );
+        let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+        let launch = prefix.legacy_upgrade_launch_record()?;
+        ensure!(
+            bytes_digest(launch.bytes()) == expected_launch,
+            "legacy launch differs from confirmed receipt"
+        );
+        let initial: Launch = serde_json::from_slice(launch.bytes())
+            .context("invalid legacy launch configuration")?;
+        validate_dormant_config(&initial)?;
+        ensure!(
+            initial.sha256 == expected_image
+                && serde_json::to_vec_pretty(&initial)? == launch.bytes(),
+            "legacy ACL repair requires the exact canonical stored launch and old image digest"
+        );
+        let receipt = initial
+            .os_user_grant
+            .as_ref()
+            .context("missing local OS-user receipt")?;
+        prefix.bind_dormant_anchor(&initial.root, receipt.relay_origin(), receipt)?;
+        let pair = prefix.dormant_upgrade_pair_record()?;
+        ensure!(
+            legacy_pair_digest
+                .as_deref()
+                .is_some_and(|expected| bytes_digest(pair.bytes()) == expected),
+            "legacy pairing differs from confirmed receipt"
+        );
+        let paired: OsUserPairRecord = serde_json::from_slice(pair.bytes())
+            .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+        paired.validate_local_binding(receipt)?;
+        prefix.tighten_legacy_upgrade_acls(
+            &launch,
+            &pair,
+            expected_image,
+            expected_tray.as_deref(),
+        )?;
+        println!(
+            "Verified stopped legacy Windows file permissions; existing local consent and paired credential retained."
+        );
+    }
     let mut prefix = WindowsInstallPrefix::open_existing(&path)?;
+    let launch_bytes = prefix.read_launch()?;
+    ensure!(
+        legacy_launch_digest
+            .as_deref()
+            .is_none_or(|expected| bytes_digest(&launch_bytes).eq_ignore_ascii_case(expected)),
+        "legacy launch changed before the exact upgrade"
+    );
     let initial: Launch =
-        serde_json::from_slice(&prefix.read_launch()?).context("invalid launch configuration")?;
+        serde_json::from_slice(&launch_bytes).context("invalid launch configuration")?;
     if initial.version == 3 || initial.os_user_grant.is_some() {
-        return upgrade_os_user(prefix, initial, &source, &digest, from_digest.as_deref());
+        return upgrade_os_user(
+            prefix,
+            initial,
+            &source,
+            &digest,
+            from_digest.as_deref(),
+            legacy_pair_digest.as_deref(),
+        );
     }
     require_restricted_launch(initial.version, initial.os_user_grant.as_ref())?;
     prefix.bind_root(&initial.root)?;

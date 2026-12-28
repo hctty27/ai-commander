@@ -123,6 +123,77 @@ def render_linux(version, artifact, old_hashes):
     return text.encode()
 
 
+def add_windows_legacy_acl_migration(text):
+    # Old released snapshots are read from the signed channel unchanged.
+    # Only a new script may explicitly request a stopped exact-byte migration.
+    text = replace_exact(text, "    PrivateFile $path 2MB\n    $stream=", """    $legacy=$script:legacyAclMigration -and $path -ceq $launch
+    if($legacy){
+      try{PrivateFile $path 2MB}catch{LegacyLaunchPreflight $path;$script:legacyAclNeeded=$true}
+    }else{PrivateFile $path 2MB}
+    $stream=""")
+    text = replace_exact(text, '        if($stream.Length -gt 2MB){throw \'Installed receipt exceeds bound.\'}', """        if($stream.Length -gt 2MB){throw 'Installed receipt exceeds bound.'}
+        if($legacy){
+          $hash=[Security.Cryptography.SHA256]::Create()
+          try{$heldHash=[BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','').ToLowerInvariant()}finally{$hash.Dispose()}
+          $stream.Position=0
+          if($script:legacyLaunchSha -and $script:legacyLaunchSha -cne $heldHash){throw 'Legacy launch changed before confirmation.'}
+          $script:legacyLaunchSha=$heldHash
+        }""")
+    helper = r"""
+# Explicit repair preflight accepts only the observed default/profile DACL.
+# The native held-handle repair independently validates all file identities,
+# exact digests, local receipt, private pair, lock and DACL before any write.
+$script:legacyAclMigration=$false;$script:legacyAclNeeded=$false;$script:legacyLaunchSha=$null
+function LegacyLaunchPreflight([string]$path){
+  $item=Get-Item -LiteralPath $path -Force
+  if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 2MB){throw 'Invalid legacy launch object.'}
+  $acl=[IO.File]::GetAccessControl($path)
+  $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+  if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid -or $acl.AreAccessRulesProtected -or $rules.Count -notin @(1,2,3)){throw 'Unsupported legacy launch DACL; no repair attempted.'}
+  $seen=@{};$logon=$false
+  foreach($rule in $rules){
+    $principal=$rule.IdentityReference.Value;$mask=[int]$rule.FileSystemRights
+    if($rule.AccessControlType -ne 'Allow' -or $rule.InheritanceFlags -ne 'None' -or $rule.PropagationFlags -ne 'None' -or $seen.ContainsKey($principal)){throw 'Unsupported legacy launch ACE; no repair attempted.'}
+    if($principal -ceq $sid -or $principal -ceq 'S-1-5-18'){
+      if($mask -ne 0x1f01ff){throw 'Unexpected legacy owner or SYSTEM access.'}
+    }elseif($principal -cmatch '^S-1-5-5-[0-9]+-[0-9]+$' -and !$logon -and $mask -eq 0x1200a9){$logon=$true}
+    else{throw 'Unexpected legacy launch principal or access; no repair attempted.'}
+    $seen[$principal]=$true
+  }
+  if(!$seen.ContainsKey($sid)){throw 'Missing exact legacy owner access.'}
+}
+function HasExactExecutableAcl([string]$path){
+  $acl=[IO.File]::GetAccessControl($path)
+  $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+  return ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $sid -and $acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference.Value -ceq $sid -and $rules[0].AccessControlType -eq 'Allow' -and !$rules[0].IsInherited -and [int]$rules[0].FileSystemRights -eq 0x1301bf)
+}
+"""
+    text = replace_exact(text, "function ReadLaunch([string]$path){", helper + "\nfunction ReadLaunch([string]$path){")
+    # First select a pinned released old executable (no launch contents used
+    # to select one). Never enable relaxed preflight for a current, unknown,
+    # older restricted, or interrupted stopped CAS installation.
+    text = replace_exact(text, " $config=ReadLaunch $launch\n $journalPath=Join-Path $prefix '.upgrade.json'\n $oldMatches=", " $journalPath=Join-Path $prefix '.upgrade.json'\n $oldMatches=")
+    text = replace_exact(text, " $observedTray=ObserveTray\n", """ $script:legacyAclMigration=($old.Version -cin @('v0.3.0','v0.3.1','v0.3.2') -and $observed -ceq $old.AgentSha -and !(Test-Path -LiteralPath $journalPath) -and !$RepairStartup)
+ $config=ReadLaunch $launch
+ $observedTray=ObserveTray
+ if($script:legacyAclMigration){
+   if(!(HasExactExecutableAcl $installed) -or ($observedTray -cne 'absent' -and !(HasExactExecutableAcl $trayExe))){$script:legacyAclNeeded=$true}
+ }
+""")
+    text = replace_exact(text, "ConfirmLocalOperation $operation\n$stage=$null", """if($script:legacyAclNeeded){Say 'The confirmed stopped upgrade will also restore exact current-account permissions on the verified old files. No pairing or local authority is changed.' '确认后，停止升级会同时恢复已校验旧文件的当前账户专用权限；不修改配对或本机授权。'}
+ConfirmLocalOperation $operation
+$stage=$null""")
+    text = replace_exact(text, '   & $artifact upgrade --prefix $prefix --sha256 $approved.AgentSha --from-sha256 $observed', """   $legacyArgs=@()
+   if($script:legacyAclMigration -and $script:legacyAclNeeded -and $operation -ceq 'UPGRADE'){
+     if($script:legacyLaunchSha -cnotmatch '^[0-9a-f]{64}$'){throw 'Missing confirmed legacy launch digest.'}
+     $legacyArgs=@('--repair-legacy-launch-sha256',$script:legacyLaunchSha,'--repair-legacy-pair-sha256',$pairBefore)
+     if($observedTray -cne 'absent'){$legacyArgs+=@('--repair-legacy-tray-sha256',$observedTray)}
+   }
+   & $artifact upgrade --prefix $prefix --sha256 $approved.AgentSha --from-sha256 $observed @legacyArgs
+   $script:legacyAclMigration=$false""")
+    return text
+
+
 def render_windows(version, artifact, source, old):
     text = (ROOT / "cloud/scripts/install-remote-windows-v0.3.0.ps1").read_text()
     values = {
@@ -184,6 +255,8 @@ def render_windows(version, artifact, source, old):
         text = replace_exact(text, r"$plan.Url -cnotmatch '^https://github\.com/hctty27/ai-commander/releases/download/v[0-9A-Za-z.+-]+/ai-commander-v[0-9A-Za-z.+-]+-windows-x64-agent\.zip$'",
                              f"$plan.Url -cne '{RELEASE_ORIGIN}/install/{version}/packages/ai-commander-{version}-windows-x64-agent.zip'")
         text = replace_exact(text, "Relay='https://ai-commander.hcsi.cc'", f"Relay='{RELEASE_ORIGIN}'")
+    if numbers(version) >= numbers("v0.3.4"):
+        text = add_windows_legacy_acl_migration(text)
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 

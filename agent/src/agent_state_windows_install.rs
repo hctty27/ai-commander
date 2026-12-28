@@ -21,6 +21,177 @@ const TRAY_STATUS: &str = "tray-status.txt";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
 
+// The v0.3.0–v0.3.2 web updater could restore exact old bytes through a
+// temporary file with the Windows token/default or inherited DACL. This exception
+// is for a stopped, explicitly confirmed, exact-release CAS repair only.
+// No other lifecycle operation accepts loosely protected metadata.
+const LEGACY_WRITE_DAC: u32 = 0x0004_0000;
+const LEGACY_PROTECTED_DACL: u32 = 0x8000_0000;
+const LEGACY_INHERITED_ACE: u8 = 0x10;
+const LEGACY_LOGON_READ_EXECUTE: u32 = 0x0012_00a9;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn GetSecurityDescriptorDacl(
+        descriptor: *const c_void,
+        present: *mut i32,
+        dacl: *mut *mut c_void,
+        defaulted: *mut i32,
+    ) -> i32;
+    fn SetSecurityInfo(
+        handle: Handle,
+        object_type: u32,
+        information: u32,
+        owner: *const c_void,
+        group: *const c_void,
+        dacl: *const c_void,
+        sacl: *const c_void,
+    ) -> u32;
+}
+
+// Returns whether the ACL actually needs tightening. A correctly protected
+// file does not need a rewrite. On an unprotected file accept only the
+// default/inherited profile pattern: this owner, optionally SYSTEM, optionally
+// a logon SID with read/execute but no write or security rights.
+fn legacy_upgrade_acl(h: &OwnedHandle, sid: &str, executable: bool) -> Result<bool> {
+    regular_single_file(h)?;
+    let want = if executable {
+        EXECUTABLE_ACCESS
+    } else {
+        OWNER_FILE_ACCESS
+    };
+    if verify_acl_mask(h, sid, want).is_ok() {
+        return Ok(false);
+    }
+    let mut owner = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            h.raw(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let _alloc = LocalAllocation(sd);
+    check(
+        !sd.is_null() && !dacl.is_null(),
+        "legacy migration requires a present DACL",
+    )?;
+    check(
+        !owner.is_null() && sid_string(owner)? == sid,
+        "legacy migration requires the exact current owner",
+    )?;
+    let mut control = 0;
+    let mut revision = 0;
+    win(unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) })?;
+    check(
+        control & (SE_DACL_PRESENT | SE_DACL_PROTECTED) == SE_DACL_PRESENT,
+        "legacy migration accepts only the known unprotected default/profile DACL",
+    )?;
+    let mut size = AclSizeInformation::default();
+    win(unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut size as *mut AclSizeInformation).cast(),
+            std::mem::size_of::<AclSizeInformation>() as u32,
+            ACL_SIZE_INFORMATION_CLASS,
+        )
+    })?;
+    check(
+        (1..=3).contains(&size.ace_count),
+        "unexpected legacy ACL entry count",
+    )?;
+    let (mut owner_seen, mut system_seen, mut logon_seen) = (false, false, false);
+    for index in 0..size.ace_count {
+        let mut raw = ptr::null_mut();
+        win(unsafe { GetAce(dacl, index, &mut raw) })?;
+        check(!raw.is_null(), "invalid legacy ACE")?;
+        let ace = unsafe { &*raw.cast::<AccessAllowedAce>() };
+        check(
+            ace.ace_type == ACCESS_ALLOWED_ACE_TYPE
+                && matches!(ace.ace_flags, 0 | LEGACY_INHERITED_ACE)
+                && ace.ace_size as usize >= std::mem::size_of::<AccessAllowedAce>(),
+            "legacy ACL must contain only ordinary allow ACEs",
+        )?;
+        let principal = sid_string(ptr::addr_of!(ace.sid_start).cast())?;
+        if principal == sid {
+            check(
+                !owner_seen && ace.mask == OWNER_DIRECTORY_ACCESS,
+                "unexpected legacy owner grant",
+            )?;
+            owner_seen = true;
+        } else if principal == "S-1-5-18" {
+            check(
+                !system_seen && ace.mask == OWNER_DIRECTORY_ACCESS,
+                "unexpected legacy SYSTEM grant",
+            )?;
+            system_seen = true;
+        } else {
+            let logon = principal.strip_prefix("S-1-5-5-").is_some_and(|tail| {
+                let Some((hi, lo)) = tail.split_once('-') else {
+                    return false;
+                };
+                hi.parse::<u32>().is_ok() && lo.parse::<u32>().is_ok()
+            });
+            check(
+                !logon_seen && logon && ace.mask == LEGACY_LOGON_READ_EXECUTE,
+                "unknown principal or writable non-owner legacy grant",
+            )?;
+            logon_seen = true;
+        }
+    }
+    check(owner_seen, "missing exact legacy owner grant")?;
+    Ok(true)
+}
+
+fn tighten_legacy_upgrade_acl(h: &OwnedHandle, sid: &str, executable: bool) -> Result<()> {
+    if !legacy_upgrade_acl(h, sid, executable)? {
+        return Ok(());
+    }
+    let sd = if executable {
+        executable_descriptor(sid)?
+    } else {
+        descriptor(sid, false, true)?
+    };
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl = ptr::null_mut();
+    win(unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) })?;
+    check(present != 0 && !dacl.is_null(), "missing replacement DACL")?;
+    let rc = unsafe {
+        SetSecurityInfo(
+            h.raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | LEGACY_PROTECTED_DACL,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    verify_acl_mask(
+        h,
+        sid,
+        if executable {
+            EXECUTABLE_ACCESS
+        } else {
+            OWNER_FILE_ACCESS
+        },
+    )
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
@@ -1113,6 +1284,150 @@ impl WindowsInstallPrefix {
             id,
             bytes,
         }))
+    }
+
+    /// The opt-in stopped legacy repair holds the exact current file without
+    /// sharing write/delete. It is never called by the normal runtime.
+    pub fn legacy_upgrade_launch_record(&self) -> anyhow::Result<InstallRecord> {
+        let file = relative_raw(
+            self.parent(),
+            OsStr::new(CONFIG),
+            GENERIC_READ | READ_CONTROL | LEGACY_WRITE_DAC,
+            SHARE_READ,
+            false,
+            None,
+        )?;
+        legacy_upgrade_acl(&file, &self.sid, false)?;
+        let id = identity(&file)?;
+        let bytes = read_bytes(&file, MAX_CONFIG)?;
+        Ok(InstallRecord {
+            name: CONFIG,
+            file,
+            id,
+            bytes,
+        })
+    }
+
+    /// Invoked only after the caller validates the exact canonical receipt
+    /// and private paired credential, plus both digests from the installer.
+    /// No bytes, owner, prefix, credentials or startup entries are changed.
+    pub fn tighten_legacy_upgrade_acls(
+        &self,
+        launch: &InstallRecord,
+        pair: &InstallRecord,
+        expected_image: &str,
+        expected_tray: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.ensure_dormant_upgrade_state()?;
+        self.ensure_idle()?;
+        ensure!(
+            self.absent(TRAY_JOURNAL)? && self.absent("update-journal.json")?,
+            "legacy ACL repair refuses a pending update journal"
+        );
+        ensure!(
+            launch.name == CONFIG && identity(&launch.file)? == launch.id,
+            "legacy launch identity changed"
+        );
+        let mut range = Overlapped {
+            offset: MAX_CONFIG as u32 + 1,
+            ..Overlapped::default()
+        };
+        win(unsafe {
+            LockFileEx(
+                launch.file.raw(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut range,
+            )
+        })
+        .context("legacy ACL repair requires a stopped device")?;
+        // The caller drops this held launch handle after repair, releasing the
+        // exact runtime lock. A concurrent owner may not swap/write these
+        // held files; no path-based ACL setters are used.
+        let fingerprint = self.dormant_upgrade_pair_fingerprint(pair)?;
+        let binary = relative_raw(
+            self.parent(),
+            OsStr::new(BINARY),
+            GENERIC_READ | READ_CONTROL | LEGACY_WRITE_DAC,
+            SHARE_READ,
+            false,
+            None,
+        )?;
+        let launch_needs_repair = legacy_upgrade_acl(&launch.file, &self.sid, false)?;
+        let binary_needs_repair = legacy_upgrade_acl(&binary, &self.sid, true)?;
+        let tray = if let Some(expected) = expected_tray {
+            let tray = relative_raw(
+                self.parent(),
+                OsStr::new(TRAY),
+                GENERIC_READ | READ_CONTROL | LEGACY_WRITE_DAC,
+                SHARE_READ,
+                false,
+                None,
+            )?;
+            let needs_repair = legacy_upgrade_acl(&tray, &self.sid, true)?;
+            ensure!(
+                hash_copy(&tray, None)? == expected,
+                "legacy tray differs from the confirmed artifact"
+            );
+            let id = identity(&tray)?;
+            Some((tray, needs_repair, id, expected))
+        } else {
+            ensure!(
+                self.absent(TRAY)?,
+                "legacy tray exists but no exact digest was confirmed"
+            );
+            None
+        };
+        let binary_id = identity(&binary)?;
+        ensure!(
+            image_name()? != final_path(&binary, 2)? && hash_copy(&binary, None)? == expected_image,
+            "legacy executable differs from the confirmed stopped artifact"
+        );
+        ensure!(
+            read_bytes(&launch.file, MAX_CONFIG)? == launch.bytes,
+            "legacy launch changed while held"
+        );
+        ensure!(
+            self.dormant_upgrade_pair_fingerprint(pair)? == fingerprint,
+            "legacy pairing changed before ACL repair"
+        );
+        self.ensure_idle()?;
+        ensure!(
+            self.absent(TRAY_JOURNAL)? && self.absent("update-journal.json")?,
+            "legacy ACL repair refuses a pending update journal"
+        );
+        // All validation precedes the first write. A failure while tightening
+        // the second file leaves only a safer ACL on the first; no content
+        // or authority is altered and the exact repair remains retryable.
+        if binary_needs_repair {
+            tighten_legacy_upgrade_acl(&binary, &self.sid, true)?;
+        }
+        if let Some((tray, true, _, _)) = &tray {
+            tighten_legacy_upgrade_acl(tray, &self.sid, true)?;
+        }
+        if launch_needs_repair {
+            tighten_legacy_upgrade_acl(&launch.file, &self.sid, false)?;
+        }
+        if let Some((tray, _, id, expected)) = &tray {
+            private_executable(tray, &self.sid)?;
+            ensure!(
+                identity(tray)? == *id && hash_copy(tray, None)? == *expected,
+                "legacy tray identity or bytes changed"
+            );
+        }
+        private_executable(&binary, &self.sid)?;
+        private(&launch.file, &self.sid, false, true)?;
+        ensure!(
+            identity(&binary)? == binary_id
+                && hash_copy(&binary, None)? == expected_image
+                && identity(&launch.file)? == launch.id
+                && read_bytes(&launch.file, MAX_CONFIG)? == launch.bytes
+                && self.dormant_upgrade_pair_fingerprint(pair)? == fingerprint,
+            "legacy ACL repair changed verified file or pairing identity"
+        );
+        Ok(())
     }
 
     pub fn launch_record(&self) -> anyhow::Result<InstallRecord> {
