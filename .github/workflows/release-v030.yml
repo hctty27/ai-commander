@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       component:
-        description: "Component to build: agent (Linux + Windows), cloud (Linux server), or all"
+        description: "Component: agent, cloud, all, or publish"
         required: true
         default: "agent"
         type: choice
@@ -12,6 +12,22 @@ on:
           - agent
           - cloud
           - all
+          - publish
+      agent_run_id:
+        description: "Verified Agent build run ID (required when component=publish)"
+        required: false
+        default: ""
+        type: string
+      cloud_run_id:
+        description: "Verified Cloud build run ID (required when component=publish)"
+        required: false
+        default: ""
+        type: string
+      integration_run_id:
+        description: "Verified 6-job integration CI run ID (required when component=publish)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -171,3 +187,142 @@ jobs:
             ${{ runner.temp }}/dist/ai-commander-v0.3.0-linux-x86_64-server.tar.gz
             ${{ runner.temp }}/dist/linux-server.record.json
           retention-days: 30
+
+  publish:
+    if: inputs.component == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download verified release artifacts without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_RUN_ID: ${{ inputs.agent_run_id }}
+          CLOUD_RUN_ID: ${{ inputs.cloud_run_id }}
+        run: |
+          set -eu
+          test -n "$AGENT_RUN_ID" && test -n "$CLOUD_RUN_ID"
+          mkdir -p "$RUNNER_TEMP/dist"
+          gh run download "$AGENT_RUN_ID" -R "$GITHUB_REPOSITORY" -n v030-agent-linux -D "$RUNNER_TEMP/dist"
+          gh run download "$AGENT_RUN_ID" -R "$GITHUB_REPOSITORY" -n v030-agent-windows -D "$RUNNER_TEMP/dist"
+          gh run download "$CLOUD_RUN_ID" -R "$GITHUB_REPOSITORY" -n v030-cloud-server -D "$RUNNER_TEMP/dist"
+          ls -la "$RUNNER_TEMP/dist"
+      - name: Cross-check pinned installer hashes and generate release-manifest.json and SHA256SUMS
+        env:
+          INTEGRATION_RUN_ID: ${{ inputs.integration_run_id }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+
+          dist = pathlib.Path(os.environ["RUNNER_TEMP"]) / "dist"
+          linux_agent = json.loads((dist / "linux-agent.record.json").read_text())
+          linux_server = json.loads((dist / "linux-server.record.json").read_text())
+          win_agent = json.loads((dist / "windows-agent.record.json").read_text())
+
+          def sha256_file(p):
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+
+          for rec in (linux_agent, linux_server, win_agent):
+              p = dist / rec["name"]
+              assert p.is_file(), rec["name"]
+              assert p.stat().st_size == rec["size"], rec["name"]
+              assert sha256_file(p) == rec["sha256"], rec["name"]
+
+          linux_installer = pathlib.Path("cloud/scripts/install-remote-linux-v0.3.0.sh").read_text()
+          assert f"archive_sha={linux_agent['sha256']}" in linux_installer
+          assert f"agent_sha={linux_agent['members']['agent']}" in linux_installer
+
+          win_installer = pathlib.Path("cloud/scripts/install-remote-windows-v0.3.0.ps1").read_text()
+          assert f"ArchiveSha='{win_agent['sha256']}'" in win_installer
+          assert f"AgentSha='{win_agent['members']['agent.exe']}'" in win_installer
+          assert f"TraySha='{win_agent['members']['agent-tray.exe']}'" in win_installer
+          assert f"OsUserBootHelperSha='{win_agent['members']['windows-os-user-boot-task.ps1']}'" in win_installer
+
+          def pkg_entry(r):
+              return {
+                  "member_sizes": r["member_sizes"],
+                  "members": r["members"],
+                  "name": r["name"],
+                  "sha256": r["sha256"],
+                  "size": r["size"],
+              }
+
+          integration_run = os.environ.get("INTEGRATION_RUN_ID", "").strip()
+          manifest = {
+              "agent_build_ci_run": linux_agent["validated_ci_run"],
+              "agent_source_commit": linux_agent["source_commit"],
+              "agent_source_tree": linux_agent["source_tree"],
+              "build_platforms": ["linux-x86_64-musl", "windows-x64"],
+              "cloud_build_ci_run": linux_server["validated_ci_run"],
+              "cloud_source_commit": linux_server["source_commit"],
+              "cloud_source_tree": linux_server["source_tree"],
+              "integration_ci_run": int(integration_run) if integration_run.isdecimal() else None,
+              "linux_actual_reboot_verified": False,
+              "packages": [pkg_entry(linux_agent), pkg_entry(linux_server), pkg_entry(win_agent)],
+              "published": True,
+              "publisher_public_key_id": "4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef",
+              "version": "v0.3.0",
+              "windows_actual_explorer_signin_verified": False,
+              "windows_unattended_reboot_verified": False,
+          }
+          (dist / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+          sum_files = [
+              "ai-commander-v0.3.0-linux-x86_64-agent.tar.gz",
+              "ai-commander-v0.3.0-linux-x86_64-server.tar.gz",
+              "ai-commander-v0.3.0-windows-x64-agent.zip",
+              "release-manifest.json",
+          ]
+          (dist / "SHA256SUMS").write_text("".join(f"{sha256_file(dist / n)}  {n}\n" for n in sum_files), encoding="ascii")
+          print("VERIFIED SHA256SUMS:")
+          print((dist / "SHA256SUMS").read_text())
+          PY
+      - name: Publish GitHub Release v0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_RUN_ID: ${{ inputs.agent_run_id }}
+          CLOUD_RUN_ID: ${{ inputs.cloud_run_id }}
+          INTEGRATION_RUN_ID: ${{ inputs.integration_run_id }}
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/RELEASE_NOTES.md" <<EOF
+          # AI Commander v0.3.0
+
+          Split independent Rust **Agent** and **Cloud** architecture for Linux x86_64 (static musl) and Windows x64.
+
+          ## Highlights
+
+          - **Independent Agent & Cloud Workspaces**: Standalone local MCP over stdio (no Cloud login or pairing required) alongside optional remote relay mode.
+          - **Multi-Account & Device Isolation**: Email registration/login/reset, Google OIDC linking, strict per-account device isolation, and independent per-client OAuth revocation.
+          - **Custom 1–90 Day OAuth Authorization**: Configurable client authorization duration on the consent page (default 30 days, bounded 1–90 days).
+          - **Account-Wide Device Pairing**: Device pairing is decoupled from OAuth client selection — pair devices before or after authorizing clients, and any active authorized client on the same account can access the account's devices.
+          - **Simplified Single-\`y\` Install / Upgrade / Repair & Localized Installers**: Automatic language detection (\`zh\`/\`en\`) with \`/install/zh/*\` and \`/install/en/*\` routes, single \`y\` confirmation preserving existing settings, and immutable \`v0.2.3\` and earlier routes preserved.
+          - **Signed Web Updates & Atomic Self-Update / Rollback**: Production Ed25519 publisher key pinned (\`4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef\`), default-on signed web updates (with local \`--disable-web-updates\` opt-out), Linux in-process atomic apply + \`exec\`, Windows detached backup helper, 90s readiness verification, durable sequence floor, and automatic rollback.
+
+          ## Provenance
+
+          - Agent build (Linux static musl + Windows x64): Actions run \`${AGENT_RUN_ID}\`
+          - Cloud server build (Linux static musl): Actions run \`${CLOUD_RUN_ID}\`
+          - Full 6-job integration CI on \`main\`: Actions run \`${INTEGRATION_RUN_ID}\`
+          - Original verified artifact bytes reused without rebuilding.
+          - Linux root remains actual machine-wide OS authority, not a sandbox. Hosted isolated package tests do not certify unattended Windows reboot or actual Linux full machine reboot. Independent Rust implementation; no closed-source hosted Desktop Commander parity claim.
+          EOF
+          sed -i 's/^          //' "$RUNNER_TEMP/RELEASE_NOTES.md"
+          gh release create v0.3.0 \
+            -R "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "AI Commander v0.3.0" \
+            --notes-file "$RUNNER_TEMP/RELEASE_NOTES.md" \
+            --latest \
+            "$RUNNER_TEMP/dist/ai-commander-v0.3.0-linux-x86_64-agent.tar.gz" \
+            "$RUNNER_TEMP/dist/ai-commander-v0.3.0-linux-x86_64-server.tar.gz" \
+            "$RUNNER_TEMP/dist/ai-commander-v0.3.0-windows-x64-agent.zip" \
+            "$RUNNER_TEMP/dist/release-manifest.json" \
+            "$RUNNER_TEMP/dist/SHA256SUMS"
+
