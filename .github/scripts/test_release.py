@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Synthetic package/provenance regression; no production key or publication."""
 import hashlib
+import io
+import tarfile
 import json
 import os
 from pathlib import Path
@@ -64,6 +66,15 @@ def fixture(tag):
         cmd("git","add",".",cwd=root)
         cmd("git","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","fixture",cwd=root)
         validate(root, tag)
+        # On Windows, Git's default CRLF conversion can make the package
+        # differ from a Linux re-verification. Use canonical blob bytes.
+        def archive_script(*options):
+            raw = subprocess.check_output(["git", *options, "archive", "HEAD:agent"], cwd=root)
+            with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+                return archive.extractfile("scripts/windows-boot-task.ps1").read()
+        exact = (root/"agent/scripts/windows-boot-task.ps1").read_bytes()
+        assert archive_script("-c","core.autocrlf=false","-c","core.eol=lf")==exact
+        assert archive_script("-c","core.autocrlf=true")!=exact
         other = "v8.9.0" if tag != "v8.9.0" else "v8.9.1"
         py(".github/scripts/release.py","--root",root,"validate","--tag",other,fail=True)
         dist = Path(t)/"dist"

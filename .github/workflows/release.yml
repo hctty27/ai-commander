@@ -6,8 +6,9 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
-      - '.github/workflows/v030-integration.yml'
-      - '.github/scripts/**'
+      - '.github/workflows/compatibility.yml'
+      - '.github/scripts/release.py'
+      - '.github/scripts/test_release.py'
       - 'agent/scripts/package_agent.py'
       - 'agent/scripts/sign_release.py'
       - 'cloud/scripts/package_cloud.py'
@@ -16,7 +17,7 @@ permissions:
   contents: read
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   prepare:
     runs-on: ubuntu-24.04
@@ -48,7 +49,7 @@ jobs:
 
   integration:
     needs: prepare
-    uses: ./.github/workflows/v030-integration.yml
+    uses: ./.github/workflows/compatibility.yml
 
   agent-linux:
     needs: prepare
@@ -84,7 +85,7 @@ jobs:
           SOURCE_TREE="$(git rev-parse HEAD:agent)"
           export SOURCE SOURCE_TREE
           mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/dist"
-          git archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
+          git -c core.autocrlf=false -c core.eol=lf archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
           python3 agent/scripts/package_agent.py pack \
             --version "$AIC_RELEASE_VERSION" --platform linux \
             --root "$RUNNER_TEMP/agent-export" \
@@ -136,7 +137,7 @@ jobs:
           SOURCE_TREE="$(git rev-parse HEAD:agent)"
           export SOURCE SOURCE_TREE
           mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/dist"
-          git archive --format=tar -o "$RUNNER_TEMP/agent-export.tar" HEAD:agent
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o "$RUNNER_TEMP/agent-export.tar" HEAD:agent
           python -c "import sys, tarfile; tarfile.open(sys.argv[1], 'r').extractall(sys.argv[2], filter='data')" \
             "$RUNNER_TEMP/agent-export.tar" "$RUNNER_TEMP/agent-export"
           python agent/scripts/package_agent.py pack \
@@ -191,7 +192,7 @@ jobs:
           SOURCE_TREE="$(git rev-parse HEAD:cloud)"
           export SOURCE SOURCE_TREE
           mkdir -p "$RUNNER_TEMP/cloud-export" "$RUNNER_TEMP/dist"
-          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/cloud-export"
+          git -c core.autocrlf=false -c core.eol=lf archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/cloud-export"
           python3 cloud/scripts/package_cloud.py pack --version "$AIC_RELEASE_VERSION" \
             --root "$RUNNER_TEMP/cloud-export" \
             --bin-dir cloud/target/x86_64-unknown-linux-musl/release \
@@ -234,8 +235,8 @@ jobs:
           dist="$RUNNER_TEMP/dist"
           export SOURCE="$(git rev-parse HEAD)"
           mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/cloud-export"
-          git archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
-          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/cloud-export"
+          git -c core.autocrlf=false -c core.eol=lf archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
+          git -c core.autocrlf=false -c core.eol=lf archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/cloud-export"
           export SOURCE_TREE="$(git rev-parse HEAD:agent)"
           for platform in linux windows; do
             python3 agent/scripts/package_agent.py verify --version "$VERSION" --platform "$platform" --root "$RUNNER_TEMP/agent-export" --out "$dist" --record "$RUNNER_TEMP/$platform-agent.record.json"

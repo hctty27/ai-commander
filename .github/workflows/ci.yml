@@ -1,22 +1,55 @@
 name: AI Commander CI
 on:
   push:
-    branches-ignore:
-      - 'experiment/**'
-      - 'bench/**'
-      - 'test/**'
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**/*.md'
+    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      all_components:
+        type: boolean
+        default: true
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'branch' }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/') }}
+  group: aic-ci-${{ github.ref }}-${{ (inputs.all_components || github.event_name == 'workflow_dispatch') && github.run_id || 'branch' }}
+  cancel-in-progress: ${{ !inputs.all_components && github.event_name != 'workflow_dispatch' }}
 permissions:
   contents: read
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      agent: ${{ steps.paths.outputs.agent }}
+      cloud: ${{ steps.paths.outputs.cloud }}
+      frontend: ${{ steps.paths.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          ALL_COMPONENTS: ${{ inputs.all_components || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/ci_scope.py --self-test
+          base="$BEFORE"
+          if [ "$EVENT" = pull_request ]; then base="$PR_BASE"; fi
+          if [ "$ALL_COMPONENTS" = true ] || [ "$EVENT" = workflow_dispatch ] || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            python3 .github/scripts/ci_scope.py --all --output "$GITHUB_OUTPUT"
+          elif { git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$base"; } && git diff --no-renames --name-only -z "$base" HEAD > "$RUNNER_TEMP/ci-paths"; then
+            python3 .github/scripts/ci_scope.py --paths "$RUNNER_TEMP/ci-paths" --output "$GITHUB_OUTPUT"
+          else
+            python3 .github/scripts/ci_scope.py --all --output "$GITHUB_OUTPUT"
+          fi
+
   agent-linux:
+    needs: scope
+    if: needs.scope.outputs.agent == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -35,13 +68,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: agent
+      - name: Verify independent Agent dependency boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/aic-agent-metadata.json"
+          python3 - "$RUNNER_TEMP/aic-agent-metadata.json" <<'PY'
+          import json, sys
+          p=json.load(open(sys.argv[1]))["packages"]
+          assert {x["name"] for x in p if x["source"] is None}=={"ai-commander","ai-commander-protocol"}
+          assert not {"rusqlite","libsqlite3-sys","axum","axum-server","rmcp","oxide-auth","oxide-auth-axum","openidconnect"} & {x["name"] for x in p}
+          PY
       - name: Check formatting and protocol no-default-features
         run: |
           cargo fmt --all -- --check
           cargo check --locked -p ai-commander-protocol --no-default-features
       - name: Run Agent and protocol tests
         run: |
-          cargo test --locked --workspace --lib
+          cargo test --locked --workspace --all-targets
           cargo build --locked --bins --examples
       - uses: actions/setup-python@v5
         with:
@@ -49,7 +93,30 @@ jobs:
       - name: Run local stdio prototype suite
         run: python3 tests/local_stdio_prototype.py
 
+      - name: Actual disposable ordinary and root local stdio
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cat > "$d/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 aic-proof
+          DOCKER
+          docker build -t aic-agent-native-proof "$d"
+          docker run --rm --network none --mount "type=bind,source=$PWD,target=/proof,readonly" aic-agent-native-proof bash -euc '
+            nonce="$(python3 -c "import secrets; print(secrets.token_hex(16))")"
+            printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
+            chmod 0644 /run/aic-disposable-root-proof
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            rm /run/aic-disposable-root-proof
+          '
+
   cloud-linux:
+    needs: scope
+    if: needs.scope.outputs.cloud == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -75,6 +142,8 @@ jobs:
           cargo build --locked --bins
 
   agent-windows:
+    needs: scope
+    if: needs.scope.outputs.agent == 'true'
     runs-on: windows-latest
     timeout-minutes: 35
     defaults:
@@ -101,3 +170,52 @@ jobs:
           cargo build --locked --bins --example file_view_reference
           cargo test --locked --workspace --lib -- --skip actual_os_user_held_file_kernel
           cargo test --locked --test windows_state_runtime_probe --test windows_state_history_probe -- --nocapture
+
+  frontend:
+    needs: scope
+    if: needs.scope.outputs.frontend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: npm
+          cache-dependency-path: cloud/frontend/package-lock.json
+      - working-directory: cloud/frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
+
+  ci-result:
+    if: always()
+    needs: [scope, agent-linux, agent-windows, cloud-linux, frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      AGENT: ${{ needs.scope.outputs.agent }}
+      CLOUD: ${{ needs.scope.outputs.cloud }}
+      FRONTEND: ${{ needs.scope.outputs.frontend }}
+      LINUX_RESULT: ${{ needs.agent-linux.result }}
+      WINDOWS_RESULT: ${{ needs.agent-windows.result }}
+      CLOUD_RESULT: ${{ needs.cloud-linux.result }}
+      FRONTEND_RESULT: ${{ needs.frontend.result }}
+    steps:
+      - name: Assert selected jobs passed
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          check() {
+            if [ "$1" = true ]; then test "$2" = success
+            elif [ "$1" = false ]; then test "$2" = skipped
+            else return 1
+            fi
+          }
+          check "$AGENT" "$LINUX_RESULT"
+          check "$AGENT" "$WINDOWS_RESULT"
+          check "$CLOUD" "$CLOUD_RESULT"
+          check "$FRONTEND" "$FRONTEND_RESULT"

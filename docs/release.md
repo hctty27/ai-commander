@@ -19,7 +19,7 @@ image. Routine product-only PRs do not trigger this release workflow.
 3. **Release AI Commander** validates that the tag matches all manifests and
    lockfiles and points to main history. It builds Linux x86_64 musl Agent,
    Windows x64 Agent/tray, and Linux x86_64 musl Cloud packages in parallel with
-   the full six-job integration workflow. It re-verifies the exact artifact
+   the full compatibility workflow. It re-verifies the exact artifact
    bytes and source/run provenance before signing.
 4. Configure the existing matching Ed25519 private key once as the repository
    secret `RELEASE_SIGNING_KEY_PEM` (never commit it). The workflow requires the
@@ -38,8 +38,9 @@ image. Routine product-only PRs do not trigger this release workflow.
    stable. Existing published versions are never overwritten. No manual
    build-run IDs are required.
 
-The historical v0.3.0 release workflow and immutable historical installer
-snapshots are retained for provenance. The new workflow does **not** mutate
+The old v0.3.0 release workflow remains available in the historical Git tag;
+its superseded main-branch definition has been removed. Immutable historical
+installer snapshots remain in the repository. The new workflow does **not** mutate
 production or change the published installation aliases; Cloud deployment and
 activation of the corresponding versioned installer snapshots and signed
 release policy remain separate operations. An artifact-only release is not proof
@@ -52,3 +53,24 @@ Compose configuration, persistent database/TLS volumes, network and environment.
 Remove the old local `build:` entry only when switching a deployment to the
 registry image. Preserve its service arguments and credentials. Pull the pinned
 image and recreate just the relay service during an approved maintenance window.
+
+## CI structure
+
+- **AI Commander CI**: one scoped workflow per PR or main push (not every
+  development-branch push). Agent = Linux and Windows; Cloud = server; changes
+  to the shared protocol check both, frontend/web/assets also require the
+  deterministic frontend build. Documentation-only changes complete the scope
+  check without compiling; ambiguous changes run all checks. A newer PR run
+  cancels an obsolete one.
+- **Full compatibility**: real/native and specialized lifecycle, permission,
+  installer, dashboard and frozen upstream regression checks consolidated in one
+  workflow. Runs for releases or explicit manual checks, not ordinary PRs.
+  Release-pipeline PRs exercise it in non-publishing dry-run mode. The actual
+  systemd service proof remains a manual opt-in.
+- **Release AI Commander**: verified package/OCI build, signed manifest,
+  publication on a stable tag only. The release workflow calls full compatibility.
+- **Benchmark**, **Sign Official Release**, **Full Ubuntu VM systemd boot proof**,
+  and **Frozen upstream PDF link reference** remain independent special-purpose
+  workflows.
+
+Old workflow names and run history on GitHub remain historical records.
