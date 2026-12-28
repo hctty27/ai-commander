@@ -97,6 +97,18 @@ Native $harness @('--exact','gui::tests::actual_single_modeless_status_panel_and
 Write-Output 'PASS actual native update metadata/strict versions and distinct origin, modeless localized views'
 $env:AIC_TRAY_GRACEFUL_STOP_FIXTURE='disposable-ci'
 Native $harness @('--exact','gui::tests::actual_owner_bound_graceful_stop_event_refuses_wrong_identity_and_acl','--nocapture') 'PASS actual owner-bound named stop event'
+# Reproduce the real pre-v0.3.3 leftover: an inert, private-parent
+# agent backup with a known unprotected owner/SYSTEM DACL. No journal exists.
+$stale=Join-Path $prefix 'agent.exe.bak'
+if(Test-Path -LiteralPath (Join-Path $prefix 'update-journal.json')){throw 'Unexpected pending transaction'}
+[IO.File]::WriteAllText($stale,'obsolete legacy backup fixture')
+$staleAcl=Get-Acl -LiteralPath $stale
+if($staleAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne '__SID__'){throw 'Unexpected backup owner'}
+$staleAcl.SetSecurityDescriptorSddlForm('D:(A;;FA;;;SY)(A;;FA;;;__SID__)',[Security.AccessControl.AccessControlSections]::Access)
+Set-Acl -LiteralPath $stale -AclObject $staleAcl
+$staleAcl=Get-Acl -LiteralPath $stale
+if($staleAcl.AreAccessRulesProtected -or $staleAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne '__SID__'){throw 'Legacy backup fixture ACL did not match'}
+Write-Output 'PASS created unprotected obsolete backup under actual ordinary account'
 $env:AIC_TRAY_PAIR_CTRL_FIXTURE='disposable-ci';$env:AIC_TRAY_PAIR_CTRL_PREFIX=$prefix;$env:AIC_TRAY_PAIR_CTRL_MOCK=$mockDir
 $native=Start-Process -FilePath $harness -ArgumentList @('--ignored','--exact','gui::tests::actual_controller_native_pairing_lifecycle','--nocapture') -RedirectStandardOutput (Join-Path $lab 'gui.out') -RedirectStandardError (Join-Path $lab 'gui.err') -PassThru
 $null=$native.Handle;$proofActive=$true
@@ -105,7 +117,7 @@ $native.WaitForExit();$proofActive=$false;$code=$native.ExitCode;$native.Dispose
 $output=Get-Content -LiteralPath (Join-Path $lab 'gui.out') -Raw
 Write-Output $output
 Get-Content -LiteralPath (Join-Path $lab 'gui.err')
-if($code -ne 0 -or $output -notmatch 'test result: ok\. 1 passed;' -or $output -notmatch 'PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused' -or $output -notmatch 'PASS actual Windows native update probe and refusal rollback'){throw 'Actual native controller pairing failed'}
+if($code -ne 0 -or $output -notmatch 'test result: ok\. 1 passed;' -or $output -notmatch 'PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused' -or $output -notmatch 'PASS obsolete legacy backup replaced by the verified installed Windows image' -or $output -notmatch 'PASS actual Windows native update probe and refusal rollback'){throw 'Actual native controller pairing failed'}
 $stats=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw|ConvertFrom-Json
 if($stats.start -ne 1 -or @($stats.approved).Count -ne 1 -or $stats.self_revoke -ne 0 -or $stats.unexpected -ne 0 -or @($stats.scenarios).Count -ne 2 -or !$stats.scenarios[0].local_stop -or $stats.scenarios[0].jobs -ne 2 -or !$stats.scenarios[1].native_update_probe -or $stats.scenarios[1].jobs -ne 0 -or $stats.native_update_refused -ne 1){throw 'Unexpected native pair/revoke/runtime count'}
 if(-not(Test-Path -LiteralPath (Join-Path $prefix 'os-user-pair.json'))){throw 'Pair record unexpectedly changed or removed after graceful stop'}
