@@ -1408,8 +1408,21 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             local_decision('disable-web-updates',False)
             local_decision('web-update-status',False)
             check('withdrawal leaves the original pair intact',consent.read_bytes()==b'off\n' and native_local_unchanged())
-        probe_output=native_call(native_bin,['remote','--probe-os-user-ready','--prefix',str(native_prefix)],True,
-                                 b'Verified native OS-user readiness probe completed and stopped.')
+        # A real updater holds its pending transaction while the new image
+        # connects for readiness. The probe must neither parse nor apply that
+        # journal; only the parent updater owns the transaction. This catches
+        # the production recursion in which each probe spawned another probe.
+        probe_journal=native_prefix/'update-journal.json'
+        probe_bytes=b'{"fixture":"parent-owned pending transaction"}'
+        probe_journal.write_bytes(probe_bytes)
+        probe_journal.chmod(0o600)
+        try:
+            probe_output=native_call(native_bin,['remote','--probe-os-user-ready','--prefix',str(native_prefix)],True,
+                                     b'Verified native OS-user readiness probe completed and stopped.')
+            check('actual native readiness probe leaves parent-owned pending journal untouched',
+                  probe_journal.read_bytes()==probe_bytes and probe_output.count(b'Verified native OS-user readiness probe completed and stopped.')==1)
+        finally:
+            probe_journal.unlink()
         # Start persistent native runtime immediately after successful probe,
         # without owner-offline polling, credentials, or guessed delay.
         check('native readiness probe returns only after actual handshake, control pong and owned stop',
@@ -1475,6 +1488,74 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         time.sleep(.35)
         check('intentional owner disconnect never schedules a retry',
               resume_ready_count()==2 and b'runtime stopped by owner' in resume_log.read_bytes())
+        if update_test:
+            # The signed transport above intentionally uses a synthetic handoff.
+            # Exercise the real local binary swap, native WSS readiness probe,
+            # durable commit/rollback and exec-resume here with exact private
+            # staged fixture bytes. No production key, installation or host.
+            import signal
+            def native_apply_fixture(candidate,target,seq,should_apply):
+                before_agent=native_bin.read_bytes()
+                before_launch=native_launch.read_bytes()
+                old_hash=hashlib.sha256(before_agent).hexdigest()
+                new_hash=hashlib.sha256(candidate).hexdigest()
+                assert old_hash!=new_hash and native_local_unchanged()
+                state_path=native_prefix/'update-state.json'
+                state_before=state_path.read_bytes() if state_path.exists() else None
+                paths={'agent.bak':(before_agent,0o700),'agent.new':(candidate,0o700),
+                       'launch.json.bak':(before_launch,0o600)}
+                journal=dict(old_sha256=old_hash,old_launch_sha256=hashlib.sha256(before_launch).hexdigest(),
+                             new_sha256=new_hash,new_version=target,new_sequence=seq,request_id=str(uuid.uuid4()),
+                             parent_pid=os.getpid(),has_tray=False,has_boot_helper=False,tray_existed=False,boot_helper_existed=False,
+                             old_tray_sha256=None,old_boot_helper_sha256=None,new_tray_sha256=None,new_boot_helper_sha256=None)
+                paths['update-journal.json']=(json.dumps(journal).encode(),0o600)
+                for name,(data,mode) in paths.items():
+                    file=native_prefix/name
+                    assert not file.exists()
+                    file.write_bytes(data);file.chmod(mode)
+                log=pathlib.Path(td)/('native-apply-'+target+'.log')
+                with log.open('wb') as output:
+                    p=subprocess.Popen([str(native_bin),'apply-update','--prefix',str(native_prefix)],env=native_env,
+                                       stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
+                procs.append(p)
+                try:
+                    deadline=time.monotonic()+35
+                    marker=b'and verified ready.' if should_apply else b'rolled back to previous version:'
+                    while True:
+                        raw=log.read_bytes()
+                        if p.poll() is None and marker in raw and b'Verified native OS-user runtime ready (foreground session).' in raw and native_online():break
+                        assert p.poll() is None and time.monotonic()<deadline, f'native update failed to recover online: {raw[-1000:]!r}'
+                        time.sleep(.1)
+                    check('actual native apply/rollback execs a running Agent on the same PID',p.poll() is None and native_token.encode() not in raw)
+                    check('actual update transaction removes staging and journal',all(not (native_prefix/name).exists() for name in paths))
+                    if should_apply:
+                        check('real successful probe commits exact staged image and durable sequence',
+                              native_bin.read_bytes()==candidate and json.loads(state_path.read_text())=={'sequence':seq,'version':target}
+                              and native_launch.read_bytes()==before_launch.replace(old_hash.encode(),new_hash.encode(),1))
+                    else:
+                        check('failed real probe restores exact prior image, receipt, and sequence',
+                              native_bin.read_bytes()==before_agent and native_launch.read_bytes()==before_launch and state_path.read_bytes()==state_before)
+                    check('local upgrade retains paired credential',native_pair.read_bytes()==native_raw)
+                    check('restarted real runtime serves existing account tool',outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
+                    st,b,_=req(issuer+'/device/disconnect',obj={'device_id':native_id},headers=full_headers)
+                    check('owner disconnects updated or restored native runtime',st==200 and b.get('isError') is not True)
+                    assert p.wait(timeout=15)==0
+                    wait_status(native_offline,'updated/restored native runtime stops once')
+                finally:
+                    if p.poll() is None:
+                        os.killpg(p.pid,signal.SIGTERM)
+                        try:p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=5)
+            # A second copy of the executable with a harmless distinct trailer
+            # is still a real runnable native image (different pinned SHA-256).
+            payload=native_bin.read_bytes()+b'\nAIC disposable native update proof\n'
+            native_apply_fixture(payload,'v0.3.1',2,True)
+            native_hash=hashlib.sha256(payload).hexdigest()
+            native_launch_bytes=native_launch.read_bytes()
+            expected_files.add('update-state.json')
+            check('success changes only the approved image and receipt hash',native_local_unchanged())
+            native_apply_fixture(b'#!/bin/sh\nexit 37\n','v0.3.2',3,False)
+            check('failed readiness rollback retains new prior image and durable sequence',native_local_unchanged())
         if os.environ.get('AIC_TEST_SYSTEMD_RUNTIME')=='1':
             from linux_native_systemd_fixture import execute as actual_systemd_execute
             def systemd_online(device_id):

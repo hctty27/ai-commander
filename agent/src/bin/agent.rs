@@ -519,10 +519,24 @@ fn main() -> Result<()> {
             ensure!(args.len() == 2, "invalid internal worker arguments");
             ai_commander::pdf_worker::entry()
         }
+        Some("version" | "--version") => {
+            ensure!(args.len() == 2, "usage: ai-commander version");
+            if let Some(version) = option_env!("AIC_RELEASE_VERSION")
+                .filter(|version| ai_commander::wire::valid_release_version(version))
+            {
+                println!("AI Commander {version}");
+            } else {
+                println!(
+                    "AI Commander v{} (development build)",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+            Ok(())
+        }
         Some("--help") => {
             #[cfg(unix)]
             println!(
-                "{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}\n\nInstalled Linux update: ai-commander update",
+                "{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}\n\nInstalled Linux commands: ai-commander version | ai-commander update",
                 install::HELP
             );
             #[cfg(windows)]

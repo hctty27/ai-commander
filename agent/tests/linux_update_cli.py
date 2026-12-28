@@ -75,6 +75,13 @@ def main():
         existing=launcher("existing",str(cli_dir)+":/usr/bin:/bin")
         check("actual normal PATH reports short CLI command",existing.returncode==0 and "Update later: ai-commander update" in existing.stdout)
         link_before=(cli.lstat().st_ino,cli.readlink())
+        # This fixture stamps v0.3.0 independently of the Cargo package
+        # version; both CLI spellings must report the actual installed image.
+        for cmd in ('version','--version'):
+            result=subprocess.run([str(cli),cmd],env=env,cwd=cwd,capture_output=True,text=True,timeout=5)
+            check("actual installed CLI reports release stamp "+cmd,result.returncode==0 and result.stdout.strip()=='AI Commander v0.3.0')
+        wrong=subprocess.run([str(cli),'version','extra'],env=env,cwd=cwd,capture_output=True,text=True,timeout=5)
+        check("version refuses unexpected arguments without state changes",wrong.returncode!=0 and (cli.lstat().st_ino,cli.readlink())==link_before)
         locale_path=prefix/"installer-locale"
         check("actual language preference is private exact English enum",locale_path.read_bytes()==b"en\n" and locale_path.stat().st_uid==uid and stat.S_IMODE(locale_path.stat().st_mode)==0o600)
         before=snapshot(prefix)
