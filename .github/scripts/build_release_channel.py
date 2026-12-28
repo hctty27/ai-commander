@@ -195,7 +195,7 @@ $stage=$null""")
 
 
 def render_windows(version, artifact, source, old):
-    text = (ROOT / "cloud/scripts/install-remote-windows-v0.3.0.ps1").read_text()
+    text = (ROOT / "cloud/scripts/install-remote-windows-v0.3.0.ps1").read_text(encoding="utf-8")
     values = {
         "Version": f"'{version}'", "Source": f"'{source}'",
         "PackageUrl": f"'https://github.com/hctty27/ai-commander/releases/download/{version}/ai-commander-{version}-windows-x64-agent.zip'",

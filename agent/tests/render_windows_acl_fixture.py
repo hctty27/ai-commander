@@ -25,4 +25,4 @@ text = channel.replace_exact(text, "$relayUri.Scheme -cne 'https'", "$relayUri.S
 # Strip the outer release wrapper ONLY to call the exact script with fixture
 # arguments. No product logic or installer/package pins are substituted.
 assert text.startswith("& {\n") and text.endswith("\n}\n")
-pathlib.Path(output).write_text(text[4:-3], encoding="utf-8-sig")
+pathlib.Path(output).write_text(text[4:-3], encoding="utf-8-sig", newline="\n")

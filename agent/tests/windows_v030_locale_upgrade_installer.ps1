@@ -34,7 +34,7 @@ try{
  $oldTrayLength=if($LegacyAclV030){4269056}else{941056}
  $oldZip=Join-Path $base 'old.zip'
  Invoke-WebRequest -Uri ('https://github.com/hctty27/ai-commander/releases/download/'+$oldVersion+'/ai-commander-'+$oldVersion+'-windows-x64-agent.zip') -UseBasicParsing -OutFile $oldZip -TimeoutSec 120 -MaximumRedirection 5
- Assert ((Get-Item -LiteralPath $oldZip).Length -eq $oldZipLength -and (Digest $oldZip) -ceq $oldZipHash) 'actual immutable public v0.2.3 archive checksum'
+ Assert ((Get-Item -LiteralPath $oldZip).Length -eq $oldZipLength -and (Digest $oldZip) -ceq $oldZipHash) ('actual immutable public '+$oldVersion+' archive checksum')
  Add-Type -AssemblyName System.IO.Compression.FileSystem
  $archive=[IO.Compression.ZipFile]::OpenRead($oldZip)
  try{
@@ -146,7 +146,7 @@ try{
    & (Join-Path $base 'old-agent.exe') upgrade-tray --prefix $prefix --tray-source $sourceTray --sha256 $oldTrayHash --from-sha256 absent
    if($LASTEXITCODE -ne 0){throw 'Prior native tray publication refused'}
  }finally{[IO.File]::Delete($sourceTray)}
- Assert ((Digest $trayExe) -ceq $oldTrayHash) 'actual v0.2.3 installed tray bytes'
+ Assert ((Digest $trayExe) -ceq $oldTrayHash) 'actual prior released installed tray bytes'
  $wsh=New-Object -ComObject WScript.Shell
  $d=$svc.NewTask(0)
  $d.RegistrationInfo.Description='AI Commander visible same-account tray, interactive sign-in'
@@ -188,7 +188,7 @@ try{
      $acl=[IO.File]::GetAccessControl($path);$rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
      return ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $sid -and $acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference.Value -ceq $sid -and $rules[0].AccessControlType -eq 'Allow' -and !$rules[0].IsInherited -and [int]$rules[0].FileSystemRights -eq $mask)
    }
-   foreach($path in @($launch,$installed,$trayExe)){SetLegacyAcl $path;Assert (!(Get-Acl -LiteralPath $path).AreAccessRulesProtected) ('legacy unprotected DACL '+[IO.Path]::GetFileName($path))}
+   foreach($path in @($launch,$installed,$trayExe)){SetLegacyAcl $path;Assert (-not (Get-Acl -LiteralPath $path).AreAccessRulesProtected) ('legacy unprotected DACL '+[IO.Path]::GetFileName($path))}
    $preAcl=@{};foreach($path in @($launch,$installed,$trayExe,$pair)){$preAcl[$path]=Dacl $path}
    function AssertPreserved([string]$label){
      Assert ((Digest $launch) -ceq $oldLaunch -and (Digest $installed) -ceq $oldHash -and (Digest $trayExe) -ceq $oldTrayHash -and (Digest $pair) -ceq $pairHash) ($label+' exact bytes and pairing')
