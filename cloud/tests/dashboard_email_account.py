@@ -6,7 +6,7 @@ ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://dashboard.test'
 TOKEN='A'*43
 CONSENT='B'*42+'E'
-PASSWORD='Synthetic-password-123'
+PASSWORD='abcdefgh'
 A={'id':'account-a-device','device_name':'Account A device','status':'online','platform':'linux'}
 B={'id':'account-b-device','device_name':'Account B device','status':'online','platform':'windows'}
 GOOGLE='https://accounts.google.com/o/oauth2/v2/auth?client_id=synthetic&state=fixture-only'
@@ -176,7 +176,7 @@ def token_flow(page,entry,locale,width,engine):
     assert not [x for x in state['calls'] if x[0]=='/devices']
     password=page.locator('#account-password');confirm=page.locator('#account-confirm-password');button=form.locator('.email-submit')
     def act(target):return target.tap() if width<400 else target.click()
-    password.fill('short');confirm.fill('short');act(button)
+    password.fill('1234567');confirm.fill('1234567');act(button)
     expect(password).to_have_attribute('aria-invalid','true')
     assert not [x for x in state['calls'] if x[0]==path and x[1]=='POST']
     password.fill(PASSWORD);confirm.fill('different');act(button)

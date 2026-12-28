@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Generate the signed release channel after final Agent package signing.
+
+Historical publisher signatures identify only old upgrade bytes, including
+expired manifests. New web offers still require a live signed manifest.
+"""
+import argparse
+import base64
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+
+from release import numbers, sequence
+
+ROOT = Path(__file__).resolve().parents[2]
+PUBLISHER = bytes([10, 28, 90, 121, 167, 52, 235, 117, 97, 228, 167, 163, 59, 234, 69, 145, 158, 42, 169, 45, 205, 130, 241, 235, 45, 56, 23, 18, 243, 220, 62, 161])
+MANIFEST_DOMAIN = b"AI-COMMANDER/official-release-manifest/v1\0"
+CHANNEL_DOMAIN = b"AI-COMMANDER/release-channel-index/v1\0"
+SPKI = bytes.fromhex("302a300506032b6570032100")
+MAX_SCRIPT = 256 * 1024
+MAX_TOTAL = 64 * 1024 * 1024
+LINUX_LEGACY = [
+    "f3a635995410c4e1701c9764a8f921d485f6eef19e72da557909e7017ee49b52",
+    "aa66bb1028cc3cf4ee67c550f52f998422213fb68b84132ae64d9b2320b4bda9",
+    "5df29d17b13633af1fce6412f0d661dfda7482d2673e3489f6fa2d2632fe7bcb",
+]
+WINDOWS_LEGACY = [
+    ("v0.2.3", "807b4f28cd5abd3de4faaaa6999f7b455c3530c252cdfcea06a0d3cd0f097a5a", 11065856, "7e619554a26e3f704b2bd0c66d23b12f6c3ddd7b07800496f47ac0a046a4c0ee", 941056, False),
+    ("v0.3.0", "0a8e856ac8ebbd36e6b1a60016abf42be1133b2ffb378eb595ce81c6226024f4", 11830784, "0d02ec7fd437e9a59c80133eea7fcc03c1e172d7f31d5fe36464afdcda71779e", 4269056, True),
+]
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def pin(data):
+    return {"sha256": digest(data), "size": len(data)}
+
+
+def openssl(*args):
+    return subprocess.check_output(["openssl", *map(str, args)], stderr=subprocess.PIPE)
+
+
+def verify_signature(data, signature, public, domain):
+    require(len(signature) == 64 and len(public) == 32, "invalid signature/key size")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "pub").write_bytes(SPKI + public)
+        (root / "data").write_bytes(domain + data)
+        (root / "sig").write_bytes(signature)
+        openssl("pkeyutl", "-verify", "-pubin", "-inkey", root / "pub", "-keyform", "DER",
+                "-rawin", "-in", root / "data", "-sigfile", root / "sig")
+
+
+def sign(data, key, domain):
+    with tempfile.TemporaryDirectory() as tmp:
+        f = Path(tmp) / "data"
+        f.write_bytes(domain + data)
+        return openssl("pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", f)
+
+
+def b64decode(s):
+    value = base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    require(base64.urlsafe_b64encode(value).rstrip(b"=").decode() == s, "invalid base64url")
+    return value
+
+
+def parse_release(envelope, public, version):
+    require(len(envelope) <= 32768, "manifest too large")
+    signed = json.loads(envelope)
+    require(set(signed) == {"payload", "signature"}, "bad envelope")
+    payload = b64decode(signed["payload"])
+    verify_signature(payload, b64decode(signed["signature"]), public, MANIFEST_DOMAIN)
+    manifest = json.loads(payload)
+    require(manifest["manifest_version"] == 1 and manifest["publisher_key_id"] == digest(public)
+            and manifest["version"] == version and manifest["sequence"] == sequence(version),
+            "signed release identity mismatch")
+    require(0 < manifest["published_at"] < manifest["expires_at"], "bad signed release time")
+    artifacts = {a["platform"]: a for a in manifest["artifacts"]}
+    require(len(manifest["artifacts"]) == 2 and set(artifacts) == {"linux", "windows"}, "bad platforms")
+    for platform, artifact in artifacts.items():
+        require(artifact["arch"] == "x86_64", "bad arch")
+        members = ("archive", "agent") if platform == "linux" else ("archive", "agent", "tray", "boot_helper")
+        for name in members:
+            p = artifact[name]
+            require(set(p) == {"size", "sha256"} and type(p["size"]) is int and 0 < p["size"] <= MAX_TOTAL
+                    and re.fullmatch("[a-f0-9]{64}", p["sha256"]), "bad file pin")
+    return artifacts
+
+
+def replace_exact(text, old, new):
+    require(text.count(old) == 1, f"missing/ambiguous installer template marker: {old[:75]}")
+    return text.replace(old, new)
+
+
+def render_linux(version, artifact, old_hashes):
+    text = (ROOT / "cloud/scripts/install-remote-linux-v0.3.0.sh").read_text()
+    text = replace_exact(text, "version=v0.3.0", f"version={version}")
+    text = replace_exact(text, "archive_sha=b32b5a503386c0c11e1004a81a74f5e31106d356a44a642396e88bf5ddf20040", "archive_sha=" + artifact["archive"]["sha256"])
+    text = replace_exact(text, "agent_sha=" + LINUX_LEGACY[-1], "agent_sha=" + artifact["agent"]["sha256"])
+    text = text.replace("# AI Commander v0.3.0 Linux", f"# AI Commander {version} Linux").replace("exact v0.3.0 package", f"exact {version} package")
+    text = replace_exact(text, "|".join(LINUX_LEGACY[:2]) + ") upgrade_needed=1;;", "|".join(old_hashes) + ") upgrade_needed=1;;")
+    nr6 = next(line for line in text.splitlines() if line.lstrip().startswith("NR==6 "))
+    old_check = nr6[nr6.index('($0=='):nr6.index(')))bad()')]
+    parts = old_check[1:].split(" || ")
+    require(len(parts) == 2 and all(h in x for h, x in zip(LINUX_LEGACY[:2], parts)), "unexpected recovery guard")
+    checks = " || ".join(parts[0].replace(LINUX_LEGACY[0], h) for h in old_hashes)
+    return replace_exact(text, old_check, "(" + checks).encode()
+
+
+def render_windows(version, artifact, source, old):
+    text = (ROOT / "cloud/scripts/install-remote-windows-v0.3.0.ps1").read_text()
+    values = {
+        "Version": f"'{version}'", "Source": f"'{source}'",
+        "PackageUrl": f"'https://github.com/hctty27/ai-commander/releases/download/{version}/ai-commander-{version}-windows-x64-agent.zip'",
+        "ArchiveLength": str(artifact["archive"]["size"]), "ArchiveSha": f"'{artifact['archive']['sha256']}'",
+        "AgentLength": str(artifact["agent"]["size"]), "AgentSha": f"'{artifact['agent']['sha256']}'",
+        "TrayLength": str(artifact["tray"]["size"]), "TraySha": f"'{artifact['tray']['sha256']}'",
+        "OsUserBootHelperSha": f"'{artifact['boot_helper']['sha256']}'",
+    }
+    for field, value in values.items():
+        text, count = re.subn(rf"(?m)^    {field}=.*$", f"    {field}={value}", text)
+        require(count == 1, "bad approved Windows field " + field)
+    text = replace_exact(text, r"^v0\.3\.0$", "^" + version.replace(".", r"\.") + "$")
+    text = text.replace("# AI Commander v0.3.0 Windows", f"# AI Commander {version} Windows")
+    old_line = next(line for line in text.splitlines() if line.startswith("$old=@"))
+    def row(item):
+        ver, ah, al, th, tl, graceful = item
+        flag = "$true" if graceful else "$false"
+        return f"@{{Version='{ver}';AgentSha='{ah}';AgentLength={al};TraySha='{th}';TrayLength={tl};GracefulStop={flag}}}"
+    text = replace_exact(text, old_line, "$oldReleases=@(\n " + "\n ".join(row(v) for v in old) + "\n)\n$old=$oldReleases[-1]")
+    text = replace_exact(text, "@(10805760,10830336,10930688,$old.AgentLength,$approved.AgentLength)",
+                         "(@(10805760,10830336,10930688,$approved.AgentLength)+@($oldReleases|ForEach-Object {$_.AgentLength}))")
+    # Choose one exact known old release via native agent or the original
+    # journal/old tray when the target image was already published.
+    old_select = """ $config=ReadLaunch $launch
+ $journalPath=Join-Path $prefix '.upgrade.json'
+ $oldMatches=@($oldReleases|Where-Object {$_.AgentSha -ceq $observed})
+ if($observed -ceq $approved.AgentSha){
+   if(Test-Path -LiteralPath $journalPath){
+     $existingJournal=ReadLaunch $journalPath
+     $oldMatches=@($oldReleases|Where-Object {$_.AgentSha -ceq $existingJournal.old.sha256})
+     if($oldMatches.Count -ne 1){throw 'Interrupted upgrade has no exact approved previous image.'}
+   }elseif(Test-Path -LiteralPath $trayExe){
+     $oldTrayItem=Get-Item -LiteralPath $trayExe -Force
+     if($oldTrayItem.PSIsContainer -or ($oldTrayItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $oldTrayItem.Length -notin (@($approved.TrayLength)+@($oldReleases|ForEach-Object {$_.TrayLength}))){throw 'Existing tray is not a bounded approved ordinary file.'}
+     $oldTrayHash=Digest $trayExe
+     if($oldTrayHash -cne $approved.TraySha){
+       $oldMatches=@($oldReleases|Where-Object {$_.TraySha -ceq $oldTrayHash})
+       if($oldMatches.Count -ne 1){throw 'Existing tray is not an exact approved previous image.'}
+     }
+   }
+ }
+ if($oldMatches.Count -eq 1){$old=$oldMatches[0]}
+ elseif($oldMatches.Count -gt 1 -or $observed -cne $approved.AgentSha){throw 'Existing executable is not an exact approved previous or target image; nothing changed.'}
+ $observedTray=ObserveTray
+"""
+    text = replace_exact(text, " $observedTray=ObserveTray\n", old_select)
+    text = replace_exact(text, " $config=ReadLaunch $launch\n $journalPath=Join-Path $prefix '.upgrade.json'\n if(Test-Path -LiteralPath $journalPath){",
+                         " if(Test-Path -LiteralPath $journalPath){")
+    text = text.replace("not an approved v0.2.3 or target image", "not an exact approved previous or target image")
+    raw = text.encode()
+    return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
+
+
+def scripts(version, artifacts, source, old_linux, old_windows):
+    require(re.fullmatch("[a-f0-9]{40}", source), "bad source commit")
+    linux = render_linux(version, artifacts["linux"], old_linux)
+    win, repair = render_windows(version, artifacts["windows"], source, old_windows)
+    result = {f"versions/{version}/{name}": data for name, data in
+              (("linux.sh", linux), ("windows.ps1", win), ("windows-repair.ps1", repair))}
+    require(all(len(v) <= MAX_SCRIPT for v in result.values()), "installer exceeds client bound")
+    return result
+
+
+def historic_scripts(bundle, version):
+    result = {}
+    with tarfile.open(bundle, "r:gz") as tf:
+        def read(name, maximum):
+            entry = tf.getmember(name)
+            require(entry.isfile() and entry.size <= maximum, "bad historic bundle entry")
+            return tf.extractfile(entry).read()
+        raw = read("index.json", 512 * 1024)
+        verify_signature(raw, read("index.sig", 64), PUBLISHER, CHANNEL_DOMAIN)
+        index = json.loads(raw)
+        require(index["version"] == version and index["format"] == 1, "bad historic bundle version")
+        for name, info in index["files"].items():
+            match = re.fullmatch(r"versions/(v[0-9]+\.[0-9]+\.[0-9]+)/(linux\.sh|windows\.ps1|windows-repair\.ps1)", name)
+            if not match:
+                continue
+            require(numbers(match.group(1)) <= numbers(version), "future historic script")
+            data = read(name, MAX_SCRIPT)
+            require(pin(data) == info, "historic script identity mismatch")
+            result[name] = data
+    return result
+
+
+def write_tar(path, files):
+    with tarfile.open(path, "w:gz") as tf:
+        for name, data in sorted(files.items()):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            entry.mode = 0o444
+            entry.mtime = 0
+            tf.addfile(entry, io.BytesIO(data))
+
+
+def build(dist, history, version, key, source):
+    public = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")[-32:]
+    old_linux, old_windows = list(LINUX_LEGACY), list(WINDOWS_LEGACY)
+    historical = {}
+    previous = sorted((p for p in history.iterdir() if p.is_dir() and numbers(p.name) < numbers(version)),
+                      key=lambda x: numbers(x.name))
+    require(len(previous) <= 100, "release history exceeds 100 supported versions")
+    # Only the newest published bundle is downloaded. Its signed index
+    # carries the exact immutable installer snapshots from all prior releases.
+    if previous and numbers(previous[-1].name) >= numbers("v0.3.2"):
+        historical = historic_scripts(previous[-1]/"release-channel.tar.gz", previous[-1].name)
+    for prev in previous:
+        tag = prev.name
+        require(numbers(tag) >= numbers("v0.3.1"), "unexpected old version")
+        pins = parse_release((prev / "official-release.json").read_bytes(), PUBLISHER, tag)
+        meta = json.loads((prev / "release-manifest.json").read_text())
+        require(meta["version"] == tag, "history release metadata mismatch")
+        expected = {f"versions/{tag}/{name}" for name in ("linux.sh", "windows.ps1", "windows-repair.ps1")}
+        if not expected.issubset(historical):
+            require(tag == "v0.3.1" and not expected.intersection(historical), "missing immutable historical release channel: " + tag)
+            historical.update(scripts(tag, pins, meta["source_commit"], old_linux, old_windows))
+        old_linux.append(pins["linux"]["agent"]["sha256"])
+        w = pins["windows"]
+        old_windows.append((tag, w["agent"]["sha256"], w["agent"]["size"], w["tray"]["sha256"], w["tray"]["size"], True))
+    envelope = (dist / "official-release.json").read_bytes()
+    verified = parse_release(envelope, public, version)
+    files = dict(historical)
+    files.update(scripts(version, verified, source, old_linux, old_windows))
+    files["official-release.json"] = envelope
+    for platform, suffix in (("linux", "linux-x86_64-agent.tar.gz"), ("windows", "windows-x64-agent.zip")):
+        name = f"ai-commander-{version}-{suffix}"
+        data = (dist / name).read_bytes()
+        require(pin(data) == verified[platform]["archive"], "archive differs from signed pins")
+        files["packages/" + name] = data
+    require(sum(map(len, files.values())) <= MAX_TOTAL, "release channel memory bound exceeded")
+    index = json.dumps({"format": 1, "version": version, "files": {name: pin(data) for name, data in files.items()}},
+                       sort_keys=True, separators=(",", ":")).encode()
+    files["index.json"] = index
+    files["index.sig"] = sign(index, key, CHANNEL_DOMAIN)
+    verify_signature(index, files["index.sig"], public, CHANNEL_DOMAIN)
+    write_tar(dist / "release-channel.tar.gz", files)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dist", required=True, type=Path)
+    p.add_argument("--history", required=True, type=Path)
+    p.add_argument("--version", required=True)
+    p.add_argument("--key", required=True, type=Path)
+    p.add_argument("--source", required=True)
+    args = p.parse_args()
+    build(args.dist, args.history, args.version, args.key, args.source)

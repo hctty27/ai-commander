@@ -111,9 +111,42 @@ def fixture(tag):
         data=json.loads((dist/"release-manifest.json").read_text())
         assert data["version"]==tag and not data["published"] and not data["installer_channel_activated"] and len(data["packages"])==3
         cmd("sha256sum","-c","SHA256SUMS",cwd=dist)
+        if numbers(tag) > numbers("v0.3.0"):
+            from build_release_channel import CHANNEL_DOMAIN, PUBLISHER, verify_signature
+            history = Path(t) / "history"
+            history.mkdir()
+            channel_args = ["--dist",dist,"--history",history,"--version",tag,"--key",key,"--source",source]
+            py(".github/scripts/build_release_channel.py",*channel_args)
+            with tarfile.open(dist/"release-channel.tar.gz", "r:gz") as tf:
+                raw = tf.extractfile("index.json").read()
+                signature = tf.extractfile("index.sig").read()
+                verify_signature(raw, signature, record[-32:], CHANNEL_DOMAIN)
+                try:
+                    verify_signature(raw, signature, PUBLISHER, CHANNEL_DOMAIN)
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    raise AssertionError("synthetic publisher trusted")
+                for name, pin in json.loads(raw)["files"].items():
+                    content = tf.extractfile(name).read()
+                    assert len(content) == pin["size"] and hashlib.sha256(content).hexdigest() == pin["sha256"]
+                installer = tf.extractfile(f"versions/{tag}/linux.sh").read()
+                shell = dist / "generated-linux.sh"
+                shell.write_bytes(installer)
+                cmd("sh", "-n", shell)
+                assert f"version={tag}".encode() in installer
+                assert b"5df29d17b13633af1fce6412f0d661dfda7482d2673e3489f6fa2d2632fe7bcb" in installer
+                windows_script=tf.extractfile(f"versions/{tag}/windows.ps1").read()
+                assert b"Version='v0.3.0'" in windows_script
+                assert f"Version='{tag}'".encode() in windows_script
+            py(".github/scripts/release.py",*args)
+            assert json.loads((dist/"release-manifest.json").read_text())["installer_channel_bundled"]
+            cmd("sha256sum","-c","SHA256SUMS",cwd=dist)
         with linux.open("ab") as handle:
             handle.write(b"tampered")
         py(".github/scripts/release.py",*args,fail=True)
+        if numbers(tag) > numbers("v0.3.0"):
+            py(".github/scripts/build_release_channel.py",*channel_args,fail=True)
         print(f"PASS {tag}: three packages, provenance, signed pins, mismatches rejected")
 
 

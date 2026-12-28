@@ -2,7 +2,7 @@
 //! credentials never enter these handlers. Verification/reset GET serves the
 //! dashboard; only an explicit same-origin POST consumes the fragment token.
 use crate::{
-    account_auth::{EmailAddress, LoginProof, PasswordEngine, Purpose},
+    account_auth::{EmailAddress, LoginProof, PasswordEngine, Purpose, valid_password},
     account_mail::{self, Locale, MailRequest, ResendMailer},
     oauth_issuer::AuthorizationServer,
 };
@@ -334,10 +334,7 @@ async fn finish_password(
     if !crate::wire::canonical_device_secret(&p.token) {
         return problem(StatusCode::BAD_REQUEST, "invalid_or_expired_link");
     }
-    if !(15..=256).contains(&p.password.chars().count())
-        || p.password.len() > 1024
-        || p.password.contains('\0')
-    {
+    if !valid_password(&p.password) {
         return problem(StatusCode::BAD_REQUEST, "invalid_password");
     }
     let Some(db) = issuer.auth_db() else {

@@ -40,11 +40,18 @@ image. Routine product-only PRs do not trigger this release workflow.
 
 The old v0.3.0 release workflow remains available in the historical Git tag;
 its superseded main-branch definition has been removed. Immutable historical
-installer snapshots remain in the repository. The new workflow does **not** mutate
-production or change the published installation aliases; Cloud deployment and
-activation of the corresponding versioned installer snapshots and signed
-release policy remain separate operations. An artifact-only release is not proof
-of a reboot or production deployment.
+installer snapshots remain in the repository. Starting with v0.3.2, the workflow
+builds a separately signed `release-channel.tar.gz` from the final Agent
+archives and exact installer pins, retaining signed earlier release identifiers
+and immutable script snapshots. The image includes the matching channel. A
+non-publishing dry run uses an ephemeral signing key which the actual Cloud
+binary rejects; only the pinned publisher key activates the production channel.
+The workflow does **not** mutate production. Deploying a verified new Cloud image
+automatically selects its release for one-click installation, the localized
+aliases, versioned installer metadata, and signed web updates. Web update offers
+expire with the signed manifest and continue to require account authorization
+and existing local consent. Immutable installer metadata does not expire.
+An artifact-only release is not proof of a reboot or production deployment.
 
 ## Deploy Cloud separately
 
@@ -53,6 +60,11 @@ Compose configuration, persistent database/TLS volumes, network and environment.
 Remove the old local `build:` entry only when switching a deployment to the
 registry image. Preserve its service arguments and credentials. Pull the pinned
 image and recreate just the relay service during an approved maintenance window.
+For a binary-only deployment, extract the official `release-channel.tar.gz`
+at `/release-channel` with read-only, service-readable files. The binary
+checks the signed index, release identity and archive hashes before serving
+that channel. If no bundle is present, the legacy v0.3.0 routes are retained;
+an invalid bundle fails closed rather than advertising a false latest version.
 
 ## CI structure
 

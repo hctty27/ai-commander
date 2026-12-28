@@ -9,6 +9,8 @@ on:
       - '.github/workflows/compatibility.yml'
       - '.github/scripts/release.py'
       - '.github/scripts/test_release.py'
+      - '.github/scripts/build_release_channel.py'
+      - '.github/scripts/verify_channel_http.py'
       - 'agent/scripts/package_agent.py'
       - 'agent/scripts/sign_release.py'
       - 'cloud/scripts/package_cloud.py'
@@ -245,6 +247,44 @@ jobs:
           export SOURCE_TREE="$(git rev-parse HEAD:cloud)"
           python3 cloud/scripts/package_cloud.py verify --version "$VERSION" --root "$RUNNER_TEMP/cloud-export" --out "$dist" --record "$RUNNER_TEMP/linux-server.record.json"
           cmp "$dist/linux-server.record.json" "$RUNNER_TEMP/linux-server.record.json"
+      - name: Fetch signed previous release identification and immutable scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          history="$RUNNER_TEMP/history"
+          mkdir "$history"
+          gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/release-history.json"
+          python3 - "$VERSION" "$RUNNER_TEMP/release-history.json" > "$RUNNER_TEMP/release-history-tags" <<'PYCODE'
+          import json, sys
+          sys.path.insert(0, '.github/scripts')
+          from release import numbers
+          target = numbers(sys.argv[1])
+          history = []
+          for row in json.load(open(sys.argv[2])):
+              if row['isDraft'] or row['isPrerelease']:
+                  continue
+              try:
+                  ver = numbers(row['tagName'])
+              except ValueError:
+                  continue
+              if numbers('v0.3.1') <= ver < target:
+                  history.append((ver,row['tagName']))
+          assert len(history) <= 100
+          if target > numbers('v0.3.1'):
+              assert any(tag == 'v0.3.1' for _,tag in history), 'missing base history'
+          print('\n'.join(tag for _,tag in sorted(history)))
+          PYCODE
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            mkdir "$history/$tag"
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$history/$tag" -p official-release.json -p release-manifest.json
+          done < "$RUNNER_TEMP/release-history-tags"
+          latest="$(tail -1 "$RUNNER_TEMP/release-history-tags")"
+          if [ -n "$latest" ] && [ "$latest" != v0.3.1 ]; then
+            gh release download "$latest" -R "$GITHUB_REPOSITORY" -D "$history/$latest" -p release-channel.tar.gz
+          fi
       - name: Sign official release or isolated dry-run manifest
         shell: bash
         env:
@@ -266,8 +306,19 @@ jobs:
           python3 agent/scripts/sign_release.py sign --key "$key" --expected-key-id "$key_id" --version "$VERSION" --sequence "$SEQUENCE" --valid-days 30 --linux-archive "$dist/ai-commander-$VERSION-linux-x86_64-agent.tar.gz" --windows-archive "$dist/ai-commander-$VERSION-windows-x64-agent.zip" --output "$dist/official-release.json"
           args=()
           if [ "$GITHUB_EVENT_NAME" = push ]; then args+=(--published); fi
+          python3 .github/scripts/build_release_channel.py --dist "$dist" --history "$RUNNER_TEMP/history" --version "$VERSION" --key "$key" --source "$(git rev-parse HEAD)"
           python3 .github/scripts/release.py manifest --tag "$VERSION" --dist "$dist" --run-id "$GITHUB_RUN_ID" --key-id "$key_id" "${args[@]}"
           (cd "$dist" && sha256sum -c SHA256SUMS)
+          mkdir "$RUNNER_TEMP/check-channel"
+          tar -xzf "$dist/release-channel.tar.gz" -C "$RUNNER_TEMP/check-channel"
+          while IFS= read -r -d '' script; do sh -n "$script"; done < <(find "$RUNNER_TEMP/check-channel/versions" -name linux.sh -print0)
+          pwsh -NoProfile -NonInteractive -Command '
+            $ErrorActionPreference = "Stop"
+            Get-ChildItem -Recurse -Path "$env:RUNNER_TEMP/check-channel/versions" -Filter "*.ps1" | ForEach-Object {
+              $tokens = $null; $errors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors) | Out-Null
+              if ($errors.Count) { throw ($errors | Out-String) }
+            }'
       - uses: actions/upload-artifact@v4
         with:
           name: verified-release
@@ -300,7 +351,9 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/dist"
           sha256sum -c SHA256SUMS
-          mkdir "$RUNNER_TEMP/image"
+          mkdir -p "$RUNNER_TEMP/image/release-channel"
+          tar -xzf release-channel.tar.gz -C "$RUNNER_TEMP/image/release-channel"
+          chmod -R a+rX "$RUNNER_TEMP/image/release-channel"
           tar -xOf "ai-commander-$VERSION-linux-x86_64-server.tar.gz" server > "$RUNNER_TEMP/image/server"
           python3 - <<'PY'
           import hashlib, json, os, pathlib
@@ -315,16 +368,17 @@ jobs:
         run: |
           set -euo pipefail
           test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE:$VERSION")" = '65532:65532'
-          cid="$(docker run -d --network none --read-only -e "AIC_TEST_OWNER_TOKEN=$(openssl rand -hex 32)" "$IMAGE:$VERSION" 127.0.0.1:8765)"
+          cid="$(docker run -d --network host --read-only -e "AIC_TEST_OWNER_TOKEN=$(openssl rand -hex 32)" "$IMAGE:$VERSION" 127.0.0.1:18765)"
           trap 'docker rm -f "$cid" >/dev/null' EXIT
           for i in $(seq 1 20); do
-            if docker logs "$cid" 2>&1 | grep -q 'AI Commander isolated preview on 127.0.0.1:8765'; then break; fi
+            if docker logs "$cid" 2>&1 | grep -q 'AI Commander isolated preview on 127.0.0.1:18765'; then break; fi
             sleep 1
           done
-          docker logs "$cid" 2>&1 | grep -q 'AI Commander isolated preview on 127.0.0.1:8765'
+          docker logs "$cid" 2>&1 | grep -q 'AI Commander isolated preview on 127.0.0.1:18765'
           test "$(docker inspect --format '{{.State.Running}}' "$cid")" = true
           docker cp "$cid:/server" "$RUNNER_TEMP/container-server"
           cmp "$RUNNER_TEMP/container-server" "$RUNNER_TEMP/image/server"
+          python3 .github/scripts/verify_channel_http.py --origin http://127.0.0.1:18765 --bundle "$RUNNER_TEMP/image/release-channel" --mode "$([ "$GITHUB_EVENT_NAME" = push ] && echo published || echo dry-run)"
       - name: Push versioned Cloud image to GHCR
         id: push
         if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -343,7 +397,9 @@ jobs:
             trap 'docker rm "$prior" >/dev/null; docker logout ghcr.io >/dev/null' EXIT
             docker cp "$prior:/server" "$RUNNER_TEMP/prior-server"
             cmp "$RUNNER_TEMP/prior-server" "$RUNNER_TEMP/image/server"
-            echo "Existing version has matching source and release binary; reusing without overwriting"
+            docker cp "$prior:/release-channel" "$RUNNER_TEMP/prior-channel"
+            diff -qr "$RUNNER_TEMP/prior-channel" "$RUNNER_TEMP/image/release-channel"
+            echo "Existing version has matching source, release binary and signed channel; reusing without overwriting"
           else
             docker push "$IMAGE:$VERSION"
           fi
@@ -406,6 +462,6 @@ jobs:
           sums.write_text("\n".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  release-manifest.json" if line.endswith("  release-manifest.json") else line for line in lines) + "\n")
           PY
           sha256sum -c SHA256SUMS
-          printf '%s\n' "Cloud image: ghcr.io/$GITHUB_REPOSITORY@$CLOUD_IMAGE_DIGEST" "Verified build and integration run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "Published packages are immutable. The signed update manifest and package hashes are included. Deploy Cloud and activate the corresponding immutable installer/release policy separately." > notes.md
-          gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander $VERSION" --generate-notes --notes-file notes.md "ai-commander-$VERSION-linux-x86_64-agent.tar.gz" "ai-commander-$VERSION-windows-x64-agent.zip" "ai-commander-$VERSION-linux-x86_64-server.tar.gz" release-manifest.json official-release.json SHA256SUMS
+          printf '%s\n' "Cloud image: ghcr.io/$GITHUB_REPOSITORY@$CLOUD_IMAGE_DIGEST" "Verified build and integration run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "Published packages are immutable. The signed update manifest and package hashes are included. Deploy the Cloud image to activate its matching signed installation and update channel." > notes.md
+          gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander $VERSION" --generate-notes --notes-file notes.md "ai-commander-$VERSION-linux-x86_64-agent.tar.gz" "ai-commander-$VERSION-windows-x64-agent.zip" "ai-commander-$VERSION-linux-x86_64-server.tar.gz" release-manifest.json official-release.json release-channel.tar.gz SHA256SUMS
           gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" --draft=false --latest

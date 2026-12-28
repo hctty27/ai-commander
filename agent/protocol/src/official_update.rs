@@ -258,6 +258,23 @@ fn canonical_b64(raw: &str, max: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+/// Verify a detached release-channel index signature with a separately
+/// pinned publisher key. Its domain is distinct from the release manifest.
+pub fn verify_release_channel_index(
+    index: &[u8],
+    signature: &[u8],
+    pinned_public_key: &[u8; 32],
+) -> Result<()> {
+    if index.len() > 512 * 1024 || signature.len() != 64 {
+        return Err("invalid release channel index bounds");
+    }
+    let mut message = b"AI-COMMANDER/release-channel-index/v1\0".to_vec();
+    message.extend_from_slice(index);
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pinned_public_key)
+        .verify(&message, signature)
+        .map_err(|_| "invalid release channel index signature")
+}
+
 fn signing_message(payload: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + payload.len());
     message.extend_from_slice(SIGNING_DOMAIN);
