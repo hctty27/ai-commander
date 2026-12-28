@@ -3,6 +3,8 @@ loopback HTTPS. No release keys, live hosts, updater processes or installer.
 This modifies only the untracked archive under RUNNER_TEMP.
 """
 import base64
+import io
+import tarfile
 import hashlib
 import json
 import os
@@ -34,7 +36,15 @@ assert os.environ.get('GITHUB_ACTIONS')=='true'
 assert base.is_relative_to(Path(os.environ['RUNNER_TEMP']).resolve()) and not (base/'.git').exists()
 web=base/'public/install'
 web.mkdir(parents=True)
-archive=b'isolated non-executable acceptance fixture'
+parts={name:b'fixture' for name in ('agent','device-install.md','BUILD-INFO.txt','LICENSE','PREVIEW-NOTES.md','install-linux.sh')}
+parts['SHA256SUMS']=''.join(hashlib.sha256(v).hexdigest()+'  '+k+'\n' for k,v in parts.items()).encode()
+stream=io.BytesIO()
+with tarfile.open(fileobj=stream, mode='w:gz',format=tarfile.USTAR_FORMAT) as package:
+    for name, content in parts.items():
+        header=tarfile.TarInfo(name)
+        header.size=len(content)
+        package.addfile(header,io.BytesIO(content))
+archive=stream.getvalue()
 path=web/'v0.3.1/packages/ai-commander-v0.3.1-linux-x86_64-agent.tar.gz'
 path.parent.mkdir(parents=True)
 path.write_bytes(archive)
@@ -66,7 +76,7 @@ const POLICY: Option<Policy> = Some(Policy {
         (value==pair.device_id().to_string()).then_some(1)
     },
     handoff: |local,pair,permit,release,archive| {
-        ensure!(archive==b"isolated non-executable acceptance fixture", "wrong archive");
+        ensure!(archive.agent==b"fixture" && archive.boot_helper.is_none() && archive.tray.is_none(), "wrong archive");
         ensure!(permit.intent().device_id==pair.device_id() && release.sequence()==2,"wrong grant");
         let output=local.cwd().parent().unwrap().join("handoff");
         ensure!(!output.exists(),"duplicate delivery");

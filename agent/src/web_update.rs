@@ -1,6 +1,8 @@
 //! Separate, opt-in transport for official signed updates. The local
 //! platform supplies the consent verifier and the installer handoff.
 //! Neither is selected by the relay. The default build advertises nothing.
+#[path = "update_archive.rs"]
+mod update_archive;
 use super::{OsUserPairRecord, ValidatedOsUserLaunch};
 use ai_commander_protocol::official_update::{
     CommitPermit, MAX_SIGNED_MANIFEST, OFFICIAL_ORIGIN, ReleasePlatform, StableVersion,
@@ -13,14 +15,14 @@ pub(super) struct Policy {
     key: [u8; 32],
     // Highest accepted release sequence from local, durable state.
     consent: fn(&ValidatedOsUserLaunch, &OsUserPairRecord) -> Option<u64>,
-    // The OS-specific installer must verify each extracted member against
-    // the signed pins and own the restart transaction before returning.
+    // The OS-specific installer receives only verified components and
+    // must own the restart transaction before returning.
     handoff: fn(
         &ValidatedOsUserLaunch,
         &OsUserPairRecord,
         CommitPermit,
         VerifiedRelease,
-        Vec<u8>,
+        update_archive::Package,
     ) -> Result<()>,
 }
 
@@ -66,7 +68,7 @@ pub(super) struct Channel {
     platform: ReleasePlatform,
     installed: StableVersion,
     floor: u64,
-    pending: Option<(UpdateSession, VerifiedRelease, Vec<u8>)>,
+    pending: Option<(UpdateSession, VerifiedRelease, update_archive::Package)>,
 }
 
 impl Channel {
@@ -148,10 +150,14 @@ impl Channel {
         let archive = fetch(&path, usize::try_from(size)?).await?;
         let verified = verify_archive(&release, self.platform, archive.as_slice())
             .map_err(anyhow::Error::msg)?;
+        let components = update_archive::inspect(
+            release.artifact(self.platform).context("missing platform")?,
+            &archive,
+        )?;
         let prepared = session
             .prepared(&release, verified, now()?, Instant::now())
             .map_err(anyhow::Error::msg)?;
-        self.pending = Some((session, release, archive));
+        self.pending = Some((session, release, components));
         Ok(prepared)
     }
 
@@ -161,14 +167,14 @@ impl Channel {
         pair: &OsUserPairRecord,
         frame: &UpdateFrame,
     ) -> Result<()> {
-        let (mut session, release, archive) =
+        let (mut session, release, components) =
             self.pending.take().context("missing prepared update")?;
         self.check(local, pair)?;
         // Consume the same privately held bytes. Never re-open a caller path.
         let permit = session
             .commit(frame, now()?, Instant::now())
             .map_err(anyhow::Error::msg)?;
-        (self.policy.handoff)(local, pair, permit, release, archive)
+        (self.policy.handoff)(local, pair, permit, release, components)
     }
 
     pub(super) fn pending(&self) -> bool {
