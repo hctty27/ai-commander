@@ -169,6 +169,11 @@ try{
  $webPath=Join-Path $prefix 'web-update-consent'
  $webHash=Digest $webPath
  Assert (([IO.File]::ReadAllText($webPath) -cmatch '^v1 [0-9a-f]{64}\n\z')) 'explicit U saved a pairing-bound decision'
+ $webAcl=[IO.File]::GetAccessControl($webPath)
+ Assert ($webAcl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ceq $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -and $webAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $sid) 'permission has the same private ACL and owner as the native language preference'
+ $decisionTime=[IO.File]::GetLastWriteTimeUtc($webPath)
+ $result=@(& $installed remote --allow-web-updates --prefix $prefix)
+ Assert ($LASTEXITCODE -eq 0 -and $result -ccontains 'Web updates: enabled.' -and [IO.File]::GetLastWriteTimeUtc($webPath) -eq $decisionTime) 'duplicate approval is a no-op'
  $now=Get-Content -LiteralPath $launch -Raw|ConvertFrom-Json
  Assert ($now.sha256 -ceq $newHash -and ($now.os_user_grant|ConvertTo-Json -Depth 6 -Compress) -ceq $receipt -and $now.name -ceq $prior.name -and $now.relay -ceq $prior.relay -and $now.root -ceq $prior.root) 'exact local consent/device name retained'
  Assert ($failed -match '^(Exact startup task did not remain running|Scheduler demand-start rejected)' -and (TaskPreserved) -and -not(Test-Path -LiteralPath $linkPath) -and -not(Test-Path -LiteralPath $backup)) 'actual existing no-WTS startup task retained exact XML and ACL'
@@ -188,6 +193,8 @@ try{
  Assert ((Digest $webPath) -ceq $webHash) 'repeat, status fault and cancellation preserve permission'
  $result=@(& $installed remote --disable-web-updates --prefix $prefix)
  Assert ($LASTEXITCODE -eq 0 -and $result -ccontains 'Web updates: disabled.' -and [IO.File]::ReadAllText($webPath) -ceq "off`n" -and (Digest $pair) -ceq $newPairHash) 'local withdrawal leaves pairing unchanged'
+ $result=@(& $installed remote --web-update-status --prefix $prefix)
+ Assert ($LASTEXITCODE -eq 0 -and $result -ccontains 'Web updates: disabled.') 'separate process observes withdrawal'
  Write-Output 'PASS actual previous public package upgrade, explicit revoked repair consent, no unknown-state mutation, exact task retained'
 }finally{
  if(ExactTask){if(-not(TaskPreserved)){throw 'Unknown or active synthetic task retained; no force mutation'};$folder.DeleteTask($taskName,0)}

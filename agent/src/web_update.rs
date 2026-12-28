@@ -86,7 +86,9 @@ impl Channel {
             _ => return None,
         };
         let installed = StableVersion::parse(option_env!("AIC_RELEASE_VERSION")?).ok()?;
-        if !pair.web_updates_allowed(local.protected_paths().first()?) {return None;}
+        if !pair.web_updates_allowed(local.protected_paths().first()?) {
+            return None;
+        }
         let floor = (policy.sequence_floor)(local, pair)?;
         Some(Self {
             policy,
@@ -105,8 +107,11 @@ impl Channel {
         local.validate_current()?;
         pair.validate_local_binding(local.receipt())?;
         ensure!(
-            local.protected_paths().first().is_some_and(|prefix|pair.web_updates_allowed(prefix))
-             && (self.policy.sequence_floor)(local, pair) == Some(self.floor),
+            local
+                .protected_paths()
+                .first()
+                .is_some_and(|prefix| pair.web_updates_allowed(prefix))
+                && (self.policy.sequence_floor)(local, pair) == Some(self.floor),
             "update consent changed"
         );
         Ok(())

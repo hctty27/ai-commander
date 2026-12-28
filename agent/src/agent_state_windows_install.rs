@@ -1137,20 +1137,28 @@ impl WindowsInstallPrefix {
     }
 
     pub fn read_web_update_consent(&self) -> anyhow::Result<Vec<u8>> {
-        let record = self.record(crate::agent_state::WEB_UPDATE_CONSENT_FILE,68,false)?;
-        Ok(record.map(|r|r.bytes().to_vec()).unwrap_or_default())
+        let record = self.record(crate::agent_state::WEB_UPDATE_CONSENT_FILE, 68, false)?;
+        Ok(record.map(|r| r.bytes().to_vec()).unwrap_or_default())
     }
 
-    pub fn write_web_update_consent(&self, bytes:&[u8]) -> anyhow::Result<()> {
-        let name=crate::agent_state::WEB_UPDATE_CONSENT_FILE;
-        let old=self.record(name,68,true)?;
-        if old.as_ref().is_some_and(|r|r.bytes()==bytes){ return Ok(()); }
-        self.stage(name,false,old.map(|r|r.file),|temp|{
-            write_bytes(temp,bytes)?;
-            ensure!(read_bytes(temp,68)?==bytes,"web update permission copy changed");
+    pub fn write_web_update_consent(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let name = crate::agent_state::WEB_UPDATE_CONSENT_FILE;
+        let old = self.record(name, 68, true)?;
+        if old.as_ref().is_some_and(|r| r.bytes() == bytes) {
+            return Ok(());
+        }
+        self.stage(name, false, old.map(|r| r.file), |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(
+                read_bytes(temp, 68)? == bytes,
+                "web update permission copy changed"
+            );
             Ok(())
         })?;
-        ensure!(self.read_web_update_consent()?==bytes,"web update permission not saved");
+        ensure!(
+            self.read_web_update_consent()? == bytes,
+            "web update permission not saved"
+        );
         Ok(())
     }
 

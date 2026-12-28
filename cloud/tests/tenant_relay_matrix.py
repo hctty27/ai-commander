@@ -135,7 +135,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                       denied[0]==404 and denied==unknown and owner_rows(Aheaders)[a]['update']==offer)
                 check('owner update cannot be redirected to another device',
                       req('/device/update',obj={**payload,'device_id':b},headers=Aheaders)[0]==404)
-                check('withdrawn local consent rejects update without a handoff',
+                check('copied permission from another account rejects update without a handoff',
                       req('/device/update',obj=payload,headers=Aheaders)[0]==409 and
                       not (td/'handoff').exists() and owner_rows(Aheaders)[a]['status']=='online')
                 payload={'device_id':b,'offer_id':second['id']}

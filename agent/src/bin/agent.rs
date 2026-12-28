@@ -569,9 +569,15 @@ fn main() -> Result<()> {
             } {
                 let message = match operation {
                     OsUserOperation::Pair => "expected remote --pair-os-user --prefix ABS",
-                    OsUserOperation::WebUpdates(true) => "expected remote --allow-web-updates --prefix ABS",
-                    OsUserOperation::WebUpdates(false) => "expected remote --disable-web-updates --prefix ABS",
-                    OsUserOperation::WebUpdateStatus => "expected remote --web-update-status --prefix ABS",
+                    OsUserOperation::WebUpdates(true) => {
+                        "expected remote --allow-web-updates --prefix ABS"
+                    }
+                    OsUserOperation::WebUpdates(false) => {
+                        "expected remote --disable-web-updates --prefix ABS"
+                    }
+                    OsUserOperation::WebUpdateStatus => {
+                        "expected remote --web-update-status --prefix ABS"
+                    }
                     OsUserOperation::PairStatus => {
                         "expected remote --status-os-user-pair --prefix ABS"
                     }

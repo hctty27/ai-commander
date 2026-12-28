@@ -357,23 +357,32 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         operation != OsUserOperation::Pair
     };
     let lock = prefix.lock_dormant_pair(verify, &launch)?;
-    if matches!(operation,OsUserOperation::WebUpdates(_) | OsUserOperation::WebUpdateStatus) {
+    if matches!(
+        operation,
+        OsUserOperation::WebUpdates(_) | OsUserOperation::WebUpdateStatus
+    ) {
         let held = prefix.dormant_pair_record()?;
         let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
             .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
         paired.validate_local_binding(receipt)?;
         recheck_launch()?;
         prefix.recheck_dormant_pair(&held)?;
-        if let OsUserOperation::WebUpdates(enabled)=operation {
+        if let OsUserOperation::WebUpdates(enabled) = operation {
             prefix.write_web_update_consent(&paired.web_update_decision(enabled)?)?;
         }
-        let allowed=paired.web_updates_allowed(raw_prefix);
+        let allowed = paired.web_updates_allowed(raw_prefix);
         recheck_launch()?;
         prefix.recheck_dormant_pair(&held)?;
-        if let OsUserOperation::WebUpdates(enabled)=operation {
-            ensure!(allowed==enabled,"web update permission could not be verified");
+        if let OsUserOperation::WebUpdates(enabled) = operation {
+            ensure!(
+                allowed == enabled,
+                "web update permission could not be verified"
+            );
         }
-        println!("Web updates: {}.",if allowed {"enabled"}else{"disabled"});
+        println!(
+            "Web updates: {}.",
+            if allowed { "enabled" } else { "disabled" }
+        );
         return Ok(());
     }
     if logging_out {

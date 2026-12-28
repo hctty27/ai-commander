@@ -99,7 +99,9 @@ impl OsUserPairRecord {
 
     #[cfg(any(target_os = "linux", windows))]
     pub fn web_updates_allowed(&self, prefix: &std::path::Path) -> bool {
-        let Ok(expected) = self.web_update_decision(true) else {return false;};
+        let Ok(expected) = self.web_update_decision(true) else {
+            return false;
+        };
         read_web_update_consent(prefix).is_ok_and(|bytes| bytes == expected)
     }
 }
@@ -110,15 +112,22 @@ impl OsUserPairRecord {
 fn read_web_update_consent(prefix: &std::path::Path) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new().read(true)
+    let file = std::fs::OpenOptions::new()
+        .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(prefix.join(WEB_UPDATE_CONSENT_FILE))?;
     let m = file.metadata()?;
-    anyhow::ensure!(m.is_file() && m.uid() == unsafe {libc::geteuid()} && m.nlink()==1
-        && m.mode() & 0o7777 == 0o600 && m.len()==WEB_UPDATE_CONSENT_LIMIT,
-        "invalid private web update permission");
-    let mut bytes=Vec::new();
-    file.take(WEB_UPDATE_CONSENT_LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.nlink() == 1
+            && m.mode() & 0o7777 == 0o600
+            && m.len() == WEB_UPDATE_CONSENT_LIMIT,
+        "invalid private web update permission"
+    );
+    let mut bytes = Vec::new();
+    file.take(WEB_UPDATE_CONSENT_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

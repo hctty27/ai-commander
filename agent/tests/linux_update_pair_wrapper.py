@@ -272,6 +272,11 @@ esac
             rc,out=invoke(fix)
             check("same latest authenticated paired repeat retains image, receipt and process",rc==0 and "pairing retained" in out and snap(prefix)==before and verified_pid()==pid and len(codes)==1 and cli_stamp==(cli.lstat().st_ino,cli.readlink()))
             revoke(device_id);wait_offline(device_id)
+            def verified_permission(state):
+                result=subprocess.run([str(installed),"remote","--web-update-status","--prefix",str(prefix)],
+                                      capture_output=True,env=env,cwd=work,timeout=15)
+                return result.returncode==0 and result.stdout.strip()==f"Web updates: {state}.".encode()
+            check("same pairing retains opt-in on disk",verified_permission("enabled"))
             rc,out=invoke(fix,"n")
             check("revoked repair local cancellation preserves exact pairing and unit",rc!=0 and "revoked." in out and "Cancelled" in out and snap(prefix)==before and len(codes)==1 and not online(device_id))
             rc,out=invoke(fix,"y")
@@ -283,6 +288,7 @@ esac
             check("root never invokes sudo, ordinary uses isolated admin broker",(not (manager/"sudo.log").exists())==is_root)
             check("existing exact unit graceful main-only stop used once",(manager/"graceful-kill.log").read_text().splitlines()==[str(old_pid)])
             revoke(device_id);wait_offline(device_id)
+            check("old approval cannot follow a repaired pairing",sha(permission)==before[permission.name][0] and verified_permission("disabled"))
             assert CANDIDATE.read_text()==original and OLD_SCRIPT.read_text()==old_original
             assert prefix.is_dir() and not prefix.is_symlink() and prefix.stat().st_uid==uid
             assert all(x.name in {"agent","launch.json","os-user-pair.json","installer-locale","web-update-consent"} or (x.name.startswith(".revoked-pair-") and x.name.endswith(".json")) for x in prefix.iterdir())
@@ -318,7 +324,7 @@ esac
                 "signed_selected_read":bool(selected_read(device_id,str(marker))),
             }
             check("fresh fixture diagnostic "+mode+" "+json.dumps(fresh_checks,sort_keys=True),True)
-            check("actual one-click fresh y confirmation, signed pairing/ready and current-account launcher",all(fresh_checks.values()))
+            check("actual one-click fresh confirmation, signed pairing/ready and current-account launcher",all(fresh_checks.values()))
             verified_pid();revoke(device_id);wait_offline(device_id)
             shutil.rmtree(prefix);cli.unlink();cli_dir.rmdir()
             check("fresh fixture exact installation/launcher cleaned",not prefix.exists() and not cli.exists())

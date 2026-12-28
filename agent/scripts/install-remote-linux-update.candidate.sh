@@ -49,16 +49,6 @@ admin() {
 for cmd in curl tar sha256sum mktemp sort awk cmp stat grep iconv; do command -v "$cmd" >/dev/null 2>&1 || fail "Missing required command: $cmd"; done
 # Static future release pins remain disabled until actual package/repair proof.
 version=UNAPPROVED
-web_updates=0
-save_web_update_consent() {
-    [ "$web_updates" = 1 ] || return 0
-    if ! "$prefix/agent" remote --allow-web-updates --prefix "$prefix" >/dev/null; then
-        if [ "$chinese" = 1 ]; then fail '无法保存网页更新授权，请在本机检查配对和安装目录。'; fi
-        fail 'Could not save web update permission. Check the local pairing and installation directory.'
-    fi
-    if [ "$chinese" = 1 ]; then printf '%s\n' '已为当前配对保存网页更新授权。'
-    else printf '%s\n' 'Web update permission saved for this pairing.'; fi
-}
 archive_sha=UNAPPROVED
 agent_sha=UNAPPROVED
 native_scope=UNAPPROVED
@@ -480,6 +470,27 @@ stop_existing_gracefully() {
     done
     return 1
 }
+web_updates=0
+save_web_update_consent() {
+    [ "$web_updates" = 1 ] || return 0
+    if ! "$prefix/agent" remote --allow-web-updates --prefix "$prefix" >/dev/null; then
+        if [ "$chinese" = 1 ]; then fail '无法保存网页更新授权，请在本机检查配对和安装目录。'; fi
+        fail 'Could not save web update permission. Check the local pairing and installation directory.'
+    fi
+    if [ "$chinese" = 1 ]; then printf '%s\n' '已为当前配对保存网页更新授权。'
+    else printf '%s\n' 'Web update permission saved for this pairing.'; fi
+}
+confirm_local_operation() {
+    if [ "$chinese" = 1 ]; then
+        printf '%s\n' 'y 继续（保留原设置，新配对默认关闭）' 'u 继续并允许设备所有者今后通过网页安装官方签名更新并重启服务' >/dev/tty || fail 'Local terminal required.'
+        printf '回车取消 [y/u/N] ' >/dev/tty || fail 'Local terminal required.'
+    else
+        printf '%s\n' 'y  Continue (keep current setting, off for new pairs)' 'u  Also let the owner install official signed updates and restart the service from the web in future' >/dev/tty || fail 'Local terminal required.'
+        printf 'Enter to cancel [y/u/N] ' >/dev/tty || fail 'Local terminal required.'
+    fi
+    IFS= read -r answer </dev/tty || fail 'No local confirmation.'
+    case "$answer" in y|Y) web_updates=0;; u|U) web_updates=1;; *) fail "$1";; esac
+}
 start_existing_verified() {
     existing_stopped || return 1
     admin systemctl start ai-commander.service || return 1
@@ -512,12 +523,11 @@ if [ "$existing" = 1 ]; then
             existing_stopped || fail 'Existing service is not provably stopped; no changes made.'
         fi
         if [ "$chinese" = 1 ]; then
-            printf '\n更新到 %s（UID %s）。保留配对和权限；仅优雅停止并恢复当前已验证服务。\ny 继续（保留原设置，新配对默认关闭），u 继续并允许设备所有者今后通过网页安装官方签名更新并重启服务，回车取消 [y/u/N] ' "$version" "$uid" >/dev/tty || fail 'Local terminal required.'
+            printf '\n更新到 %s（UID %s）。保留配对和权限；仅优雅停止并恢复当前已验证服务。\n' "$version" "$uid" >/dev/tty || fail 'Local terminal required.'
         else
-            printf '\nUpdate to %s (UID %s). Keep pairing and permissions; gracefully restart only the verified running service. \ny: continue (keep preference, off for new pairs), u: also allow the owner to install signed official updates and restart the service from the web in future, Enter: cancel [y/u/N] ' "$version" "$uid" >/dev/tty || fail 'Local terminal required.'
+            printf '\nUpdate to %s (UID %s). Keep pairing and permissions; gracefully restart only the verified running service.\n' "$version" "$uid" >/dev/tty || fail 'Local terminal required.'
         fi
-        IFS= read -r answer </dev/tty || fail 'No local confirmation.'
-        case "$answer" in y|Y) web_updates=0;; u|U) web_updates=1;; *) fail 'Cancelled; no installed state or service changes.';; esac
+        confirm_local_operation 'Cancelled; no installed state or service changes.'
         [ "$before_hash" = "$(sha256sum "$receipt" | awk '{print $1}')" ] &&
         [ "$installed_sha" = "$(sha256sum "$installed" | awk '{print $1}')" ] &&
         [ "$before_receipt" = "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$receipt")" ] &&
@@ -563,12 +573,11 @@ if [ "$existing" = 1 ]; then
         'Verified OS-user pairing status: revoked.'|'Verified OS-user pairing status: unpaired.')
             printf '%s\n' "$status" >/dev/tty
             if [ "$chinese" = 1 ]; then
-                printf '\n通过浏览器重新配对，保留当前账户和权限，验证后启动服务。\ny 继续（保留原设置，新配对默认关闭），u 继续并允许设备所有者今后通过网页安装官方签名更新并重启服务，回车取消 [y/u/N] ' >/dev/tty || fail 'Local terminal required.'
+                printf '\n通过浏览器重新配对，保留当前账户和权限，验证后启动服务。\n' >/dev/tty || fail 'Local terminal required.'
             else
-                printf '\nPair again in the browser; keep current account and permissions, then start the verified service. \ny: continue (keep preference, off for new pairs), u: also allow the owner to install signed official updates and restart the service from the web in future, Enter: cancel [y/u/N] ' >/dev/tty || fail 'Local terminal required.'
+                printf '\nPair again in the browser; keep current account and permissions, then start the verified service.\n' >/dev/tty || fail 'Local terminal required.'
             fi
-            IFS= read -r answer </dev/tty || fail 'No local confirmation.'
-            case "$answer" in y|Y) web_updates=0;; u|U) web_updates=1;; *) fail 'Cancelled; existing local pairing retained.';; esac
+            confirm_local_operation 'Cancelled; existing local pairing retained.'
             # Explicit repair consent is required, and no uncertain service
             # can be stopped or replaced by this flow.
             stop_existing_gracefully || fail 'The verified service did not stop gracefully; no pairing repair performed.'
@@ -595,12 +604,11 @@ load=$(systemctl show -p LoadState ai-commander.service 2>/dev/null) || :
 # One explicit local consent. This records dormant intent, not an active
 # file/terminal permission grant; future active policy needs independent proof.
 if [ "$chinese" = 1 ]; then
-    printf '\n安装 AI Commander %s（UID %s）\n目录：%s\n权限：%s\n浏览器配对后，以当前用户后台运行并开机启动；ChatGPT 审批不变。\ny 继续（保留原设置，新配对默认关闭），u 继续并允许设备所有者今后通过网页安装官方签名更新并重启服务，回车取消 [y/u/N] ' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
+    printf '\n安装 AI Commander %s（UID %s）\n目录：%s\n权限：%s\n浏览器配对后，以当前用户后台运行并开机启动；ChatGPT 审批不变。\n' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
 else
-    printf '\nInstall AI Commander %s (UID %s)\nWorking directory: %s\nScope: %s\nAfter browser pairing, start in the background at boot as this account; ChatGPT approvals unchanged. \ny: continue (keep preference, off for new pairs), u: also allow the owner to install signed official updates and restart the service from the web in future, Enter: cancel [y/u/N] ' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
+    printf '\nInstall AI Commander %s (UID %s)\nWorking directory: %s\nScope: %s\nAfter browser pairing, start in the background at boot as this account; ChatGPT approvals unchanged.\n' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
 fi
-IFS= read -r answer </dev/tty || fail 'No local confirmation.'
-case "$answer" in y|Y) web_updates=0;; u|U) web_updates=1;; *) fail 'Cancelled; no installed state.';; esac
+confirm_local_operation 'Cancelled; no installed state.'
 # Only create ordinary-account parents after consent; native validates and
 # creates the fresh prefix itself with exact modes and no existing state.
 for dir in "$home/.local" "$home/.local/share"; do
