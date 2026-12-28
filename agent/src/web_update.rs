@@ -15,7 +15,13 @@ pub(super) struct Policy {
     consent: fn(&ValidatedOsUserLaunch, &OsUserPairRecord) -> Option<u64>,
     // The OS-specific installer must verify each extracted member against
     // the signed pins and own the restart transaction before returning.
-    handoff: fn(&ValidatedOsUserLaunch, &OsUserPairRecord, CommitPermit, VerifiedRelease, Vec<u8>) -> Result<()>,
+    handoff: fn(
+        &ValidatedOsUserLaunch,
+        &OsUserPairRecord,
+        CommitPermit,
+        VerifiedRelease,
+        Vec<u8>,
+    ) -> Result<()>,
 }
 
 const POLICY: Option<Policy> = None;
@@ -31,12 +37,24 @@ async fn fetch(path: &str, limit: usize) -> Result<Vec<u8>> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(55))
         .build()?;
-    let mut response = client.get(format!("{OFFICIAL_ORIGIN}{path}")).send().await?;
-    ensure!(response.status() == reqwest::StatusCode::OK, "release resource unavailable");
-    ensure!(response.content_length().is_none_or(|n| n <= limit as u64), "oversized release resource");
+    let mut response = client
+        .get(format!("{OFFICIAL_ORIGIN}{path}"))
+        .send()
+        .await?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "release resource unavailable"
+    );
+    ensure!(
+        response.content_length().is_none_or(|n| n <= limit as u64),
+        "oversized release resource"
+    );
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        ensure!(chunk.len() <= limit - bytes.len(), "oversized release resource");
+        ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "oversized release resource"
+        );
         bytes.try_reserve(chunk.len())?;
         bytes.extend_from_slice(&chunk);
     }
@@ -52,7 +70,10 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    pub(super) fn authorized(local: &ValidatedOsUserLaunch, pair: &OsUserPairRecord) -> Option<Self> {
+    pub(super) fn authorized(
+        local: &ValidatedOsUserLaunch,
+        pair: &OsUserPairRecord,
+    ) -> Option<Self> {
         let policy = POLICY?;
         if std::env::consts::ARCH != "x86_64" || local.relay_origin() != OFFICIAL_ORIGIN {
             return None;
@@ -64,40 +85,89 @@ impl Channel {
         };
         let installed = StableVersion::parse(option_env!("AIC_RELEASE_VERSION")?).ok()?;
         let floor = (policy.consent)(local, pair)?;
-        Some(Self { policy, platform, installed, floor, pending: None })
+        Some(Self {
+            policy,
+            platform,
+            installed,
+            floor,
+            pending: None,
+        })
     }
 
-    pub(super) fn check(&self, local: &ValidatedOsUserLaunch, pair: &OsUserPairRecord) -> Result<()> {
+    pub(super) fn check(
+        &self,
+        local: &ValidatedOsUserLaunch,
+        pair: &OsUserPairRecord,
+    ) -> Result<()> {
         local.validate_current()?;
         pair.validate_local_binding(local.receipt())?;
-        ensure!((self.policy.consent)(local, pair) == Some(self.floor), "update consent changed");
+        ensure!(
+            (self.policy.consent)(local, pair) == Some(self.floor),
+            "update consent changed"
+        );
         Ok(())
     }
 
-    pub(super) async fn prepare(&mut self, stamp: &crate::wire::FullRuntimeStamp, frame: &UpdateFrame) -> Result<UpdateFrame> {
+    pub(super) async fn prepare(
+        &mut self,
+        stamp: &crate::wire::FullRuntimeStamp,
+        frame: &UpdateFrame,
+    ) -> Result<UpdateFrame> {
         ensure!(self.pending.is_none(), "update already pending");
-        let mut session = UpdateSession::new(stamp.clone(), self.platform, self.installed, self.floor);
-        session.begin(frame, now()?, Instant::now()).map_err(anyhow::Error::msg)?;
-        let envelope = fetch("/install/official-release.json", MAX_SIGNED_MANIFEST).await?;
-        let release = verify_release(&envelope, &self.policy.key, now()?, self.installed, self.floor)
+        let mut session =
+            UpdateSession::new(stamp.clone(), self.platform, self.installed, self.floor);
+        session
+            .begin(frame, now()?, Instant::now())
             .map_err(anyhow::Error::msg)?;
-        let UpdateFrame::Prepare { intent } = frame else { anyhow::bail!("expected prepare"); };
-        ensure!(release.manifest_sha256() == intent.manifest_sha256 && release.sequence() == intent.sequence
-            && release.version() == intent.version, "unexpected signed release");
-        let path = release.artifact_path(self.platform).context("platform not released")?;
-        let size = release.artifact(self.platform).context("missing archive")?.archive().size();
+        let envelope = fetch("/install/official-release.json", MAX_SIGNED_MANIFEST).await?;
+        let release = verify_release(
+            &envelope,
+            &self.policy.key,
+            now()?,
+            self.installed,
+            self.floor,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let UpdateFrame::Prepare { intent } = frame else {
+            anyhow::bail!("expected prepare");
+        };
+        ensure!(
+            release.manifest_sha256() == intent.manifest_sha256
+                && release.sequence() == intent.sequence
+                && release.version() == intent.version,
+            "unexpected signed release"
+        );
+        let path = release
+            .artifact_path(self.platform)
+            .context("platform not released")?;
+        let size = release
+            .artifact(self.platform)
+            .context("missing archive")?
+            .archive()
+            .size();
         let archive = fetch(&path, usize::try_from(size)?).await?;
-        let verified = verify_archive(&release, self.platform, archive.as_slice()).map_err(anyhow::Error::msg)?;
-        let prepared = session.prepared(&release, verified, now()?, Instant::now()).map_err(anyhow::Error::msg)?;
+        let verified = verify_archive(&release, self.platform, archive.as_slice())
+            .map_err(anyhow::Error::msg)?;
+        let prepared = session
+            .prepared(&release, verified, now()?, Instant::now())
+            .map_err(anyhow::Error::msg)?;
         self.pending = Some((session, release, archive));
         Ok(prepared)
     }
 
-    pub(super) fn commit(mut self, local: &ValidatedOsUserLaunch, pair: &OsUserPairRecord, frame: &UpdateFrame) -> Result<()> {
-        let (mut session, release, archive) = self.pending.take().context("missing prepared update")?;
+    pub(super) fn commit(
+        mut self,
+        local: &ValidatedOsUserLaunch,
+        pair: &OsUserPairRecord,
+        frame: &UpdateFrame,
+    ) -> Result<()> {
+        let (mut session, release, archive) =
+            self.pending.take().context("missing prepared update")?;
         self.check(local, pair)?;
         // Consume the same privately held bytes. Never re-open a caller path.
-        let permit = session.commit(frame, now()?, Instant::now()).map_err(anyhow::Error::msg)?;
+        let permit = session
+            .commit(frame, now()?, Instant::now())
+            .map_err(anyhow::Error::msg)?;
         (self.policy.handoff)(local, pair, permit, release, archive)
     }
 

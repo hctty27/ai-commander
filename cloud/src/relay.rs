@@ -1,7 +1,7 @@
-#[path = "web_update.rs"]
-mod web_update;
 #[path = "dashboard_assets.rs"]
 mod dashboard_assets;
+#[path = "web_update.rs"]
+mod web_update;
 use crate::account_auth::AccountId;
 use crate::calls::RecordedCall;
 use crate::db::{Db, DevicePlatform};
@@ -802,7 +802,12 @@ impl Relay {
                         row["release_version"] = json!(version);
                     }
                     if d.wire_ready() {
-                        if let Some(update) = d.conn.as_ref().and_then(|c| c.update.as_ref()).and_then(web_update::Offer::summary) {
+                        if let Some(update) = d
+                            .conn
+                            .as_ref()
+                            .and_then(|c| c.update.as_ref())
+                            .and_then(web_update::Offer::summary)
+                        {
                             row["update"] = update;
                         }
                     }
@@ -3687,7 +3692,15 @@ async fn agent(State(s): State<Relay>, h: HeaderMap, ws: WebSocketUpgrade) -> Re
             .max_message_size(FULL_RUNTIME_MAX_FRAME)
             .max_frame_size(FULL_RUNTIME_MAX_FRAME)
             .on_upgrade(move |socket| {
-                full_runtime_handshake(s, id, sha, release_version, platform, web_update::negotiated(&h), socket)
+                full_runtime_handshake(
+                    s,
+                    id,
+                    sha,
+                    release_version,
+                    platform,
+                    web_update::negotiated(&h),
+                    socket,
+                )
             });
     }
     if wire == AgentWire::Verify {

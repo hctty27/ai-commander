@@ -216,4 +216,49 @@ jobs:
         run: |
           python -m pip install playwright==1.62.0
           python -m playwright install --with-deps chromium webkit
+          python cloud/tests/dashboard_update.py
           python cloud/tests/dashboard_installer_locale.py
+
+  signed-web-update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt
+      - name: Build isolated release and native Agent from a fresh export
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fixture"
+          mkdir "$work"
+          git archive HEAD agent cloud | tar -xf - -C "$work"
+          cd "$work"
+          python3 cloud/tests/stage_web_update_fixture.py
+          AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
+          cargo build --locked --manifest-path cloud/Cargo.toml --bin server --bin auth_server
+      - name: Test authenticated owner and signed device update through real TLS and WSS
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fixture"
+          mkdir -p agent/target/debug cloud/target/debug
+          cp "$work"/agent/target/debug/agent agent/target/debug/
+          cp "$work"/cloud/target/debug/{server,auth_server} cloud/target/debug/
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed" --bin agent --bin server --bin auth_server
+          cd "$work"
+          python3 -u - <<'PY' &
+          import ssl,http.server,os
+          ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain('tls-cert.pem','tls-key.pem')
+          os.chdir('public')
+          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),http.server.SimpleHTTPRequestHandler)
+          server.socket=ctx.wrap_socket(server.socket,server_side=True)
+          server.serve_forever()
+          PY
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          AIC_TEST_SIGNED_UPDATE=1 python3 -u "$RUNNER_TEMP/mixed/tests/oidc_login.py"
+
+          AIC_TEST_SIGNED_UPDATE=1 AIC_TENANT_RELAY_MATRIX=1 python3 -u "$RUNNER_TEMP/mixed/tests/tenant_account_http.py"

@@ -2,8 +2,8 @@
 //! supplies a path, command, package URL, version, or signing key.
 use super::*;
 use ai_commander_protocol::official_update::{
-    ReleasePlatform, StableVersion, UpdateFrame, UpdateIntent, VerifiedRelease,
-    UPDATE_HEADER, UPDATE_VERSION, parse_update_frame, verify_release,
+    ReleasePlatform, StableVersion, UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, UpdateIntent,
+    VerifiedRelease, parse_update_frame, verify_release,
 };
 
 // A release build pins the independently reviewed public key and exact
@@ -11,13 +11,15 @@ use ai_commander_protocol::official_update::{
 const RELEASE: Option<(&[u8; 32], &[u8])> = None;
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub(super) fn negotiated(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(UPDATE_HEADER).iter();
-    values.next().and_then(|v| v.to_str().ok()) == Some(UPDATE_VERSION)
-        && values.next().is_none()
+    values.next().and_then(|v| v.to_str().ok()) == Some(UPDATE_VERSION) && values.next().is_none()
 }
 
 #[derive(Clone)]
@@ -31,7 +33,7 @@ pub(super) struct Offer {
 pub(super) struct RequestUpdate {
     offer: Offer,
     headers: HeaderMap,
-    done: oneshot::Sender<()>,
+    done: oneshot::Sender<bool>,
 }
 
 pub(super) fn offer(
@@ -51,15 +53,22 @@ pub(super) fn offer(
     let version = StableVersion::parse(current?).ok()?;
     let release = verify_release(envelope, key, now(), version, 0).ok()?;
     release.artifact(platform)?;
-    Some(Offer { id: Uuid::new_v4(), release, platform, tx })
+    Some(Offer {
+        id: Uuid::new_v4(),
+        release,
+        platform,
+        tx,
+    })
 }
 
 impl Offer {
     pub(super) fn summary(&self) -> Option<Value> {
-        (!self.tx.is_closed() && now() < self.release.expires_at()).then(|| json!({
-            "id": self.id,
-            "version": self.release.version().canonical()
-        }))
+        (!self.tx.is_closed() && now() < self.release.expires_at()).then(|| {
+            json!({
+                "id": self.id,
+                "version": self.release.version().canonical()
+            })
+        })
     }
 }
 
@@ -77,12 +86,17 @@ pub(super) async fn request(
 ) -> Response {
     // Browser owner only. In particular a local fixture owner token or an
     // MCP bearer with access to this device cannot authorize an update.
-    let Some(scope) = s.admin_post(&headers).filter(|_| s.admin_session.is_some() || s.tenant) else {
+    let Some(scope) = s
+        .admin_post(&headers)
+        .filter(|_| s.admin_session.is_some() || s.tenant)
+    else {
         return status(StatusCode::UNAUTHORIZED, "owner session required");
     };
     let stamp = {
         let inner = s.inner.lock().unwrap();
-        inner.devices.get(&selection.device_id)
+        inner
+            .devices
+            .get(&selection.device_id)
             .filter(|d| d.scope == scope && !d.revoked)
             .and_then(|d| d.conn.as_ref()?.runtime.clone())
     };
@@ -101,8 +115,15 @@ pub(super) async fn request(
         let version = offer.release.version().canonical();
         let tx = offer.tx.clone();
         audit_for(i, scope, Some(id), "device_update", None, "requested");
-        if !i.healthy { return None; }
-        tx.try_send(RequestUpdate { offer, headers, done }).ok()?;
+        if !i.healthy {
+            return None;
+        }
+        tx.try_send(RequestUpdate {
+            offer,
+            headers,
+            done,
+        })
+        .ok()?;
         Some(version)
     });
     let Some(version) = result else {
@@ -111,7 +132,8 @@ pub(super) async fn request(
     // A sent commit is not an installation success. Only a subsequent
     // authenticated connection can report the new running version.
     match tokio::time::timeout(Duration::from_secs(85), rx).await {
-        Ok(Ok(())) => private_json(json!({"status":"requested","version":version})),
+        Ok(Ok(false)) => status(StatusCode::CONFLICT, "update declined"),
+        Ok(Ok(true)) => private_json(json!({"status":"requested","version":version})),
         _ => status(StatusCode::BAD_GATEWAY, "update not confirmed"),
     }
 }
@@ -141,14 +163,21 @@ pub(super) async fn exchange(
     scope: Scope,
     request: RequestUpdate,
 ) -> Option<()> {
-    let RequestUpdate { offer, headers, done } = request;
+    let RequestUpdate {
+        offer,
+        headers,
+        done,
+    } = request;
     let release = &offer.release;
     let authorized = || {
-        !done.is_closed() && now() < release.expires_at()
+        !done.is_closed()
+            && now() < release.expires_at()
             && s.admin_post(&headers) == Some(scope)
             && s.with_current_runtime(stamp, |_| Some(())).is_some()
     };
-    if !authorized() { return None; }
+    if !authorized() {
+        return None;
+    }
     let intent = UpdateIntent {
         device_id: stamp.device_id(),
         access_grant: stamp.access_grant().clone(),
@@ -160,15 +189,53 @@ pub(super) async fn exchange(
         platform: offer.platform,
         deadline_unix: (now() + 80).min(release.expires_at()),
     };
-    send(socket, UpdateFrame::Prepare { intent: intent.clone() }).await?;
-    let UpdateFrame::Prepared { intent: echoed, archive_sha256 } = response(socket).await? else {
-        return None;
+    send(
+        socket,
+        UpdateFrame::Prepare {
+            intent: intent.clone(),
+        },
+    )
+    .await?;
+    let archive_sha256 = match response(socket).await? {
+        UpdateFrame::Prepared {
+            intent: echoed,
+            archive_sha256,
+        } if echoed == intent => archive_sha256,
+        UpdateFrame::Final {
+            intent: echoed,
+            outcome: ai_commander_protocol::official_update::UpdateOutcome::Rejected,
+        } if echoed == intent => {
+            // An explicit negative reply does not damage the tool session.
+            s.with_current_runtime(stamp, |i| {
+                audit_for(
+                    i,
+                    scope,
+                    Some(stamp.device_id()),
+                    "device_update",
+                    None,
+                    "rejected",
+                );
+                Some(())
+            })?;
+            let _ = done.send(false);
+            return Some(());
+        }
+        _ => return None,
     };
-    if echoed != intent || archive_sha256 != release.artifact(offer.platform)?.archive().sha256()
-        || now() >= intent.deadline_unix || !authorized() {
+    if archive_sha256 != release.artifact(offer.platform)?.archive().sha256()
+        || now() >= intent.deadline_unix
+        || !authorized()
+    {
         return None;
     }
-    send(socket, UpdateFrame::Commit { intent, archive_sha256 }).await?;
-    let _ = done.send(());
+    send(
+        socket,
+        UpdateFrame::Commit {
+            intent,
+            archive_sha256,
+        },
+    )
+    .await?;
+    let _ = done.send(true);
     Some(())
 }

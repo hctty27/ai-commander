@@ -110,6 +110,8 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 launch=(prefix/'launch.json').read_bytes()
                 call_ok(installed,'remote','--verify-os-user','--prefix',prefix)
                 check('dormant verified '+label+' remains offline',owner_rows(owner)[id]['status']=='offline')
+                if os.environ.get('AIC_TEST_SIGNED_UPDATE')=='1':
+                    (td/'test-approval').write_text(id)
                 runtime=subprocess.Popen([str(installed),'remote','--run-os-user','--prefix',str(prefix)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 processes.append(runtime)
                 row=wait_ready(owner,id)
@@ -118,6 +120,29 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
             a,ar,sa,ap,ra=create('A',Aheaders,Bheaders,A2)
             b,br,sb,bp,rb=create('B',Bheaders,Aheaders,Btoken)
             check('two actual native online devices independently scoped despite same DCR',set(listing(A2))=={a} and set(listing(Btoken))=={b} and set(owner_rows(Aheaders))=={a} and set(owner_rows(Bheaders))=={b})
+            if os.environ.get('AIC_TEST_SIGNED_UPDATE')=='1':
+                offer=owner_rows(Aheaders)[a]['update']
+                second=owner_rows(Bheaders)[b]['update']
+                # Only B still has consent now. The first offer must be rejected
+                # without stopping its otherwise valid device connection.
+                payload={'device_id':a,'offer_id':offer['id']}
+                denied=req('/device/update',obj=payload,headers=Bheaders)[:2]
+                unknown=req('/device/update',obj={**payload,'device_id':str(uuid.uuid4())},headers=Bheaders)[:2]
+                check('other tenant with exact offer cannot update or infer device existence',
+                      denied[0]==404 and denied==unknown and owner_rows(Aheaders)[a]['update']==offer)
+                check('owner update cannot be redirected to another device',
+                      req('/device/update',obj={**payload,'device_id':b},headers=Aheaders)[0]==404)
+                check('withdrawn local consent rejects update without a handoff',
+                      req('/device/update',obj=payload,headers=Aheaders)[0]==409 and
+                      not (td/'handoff').exists() and owner_rows(Aheaders)[a]['status']=='online')
+                payload={'device_id':b,'offer_id':second['id']}
+                check('current tenant can claim own offer once',
+                      req('/device/update',obj=payload,headers=Bheaders)[:2]==(200,{'status':'requested','version':'v0.3.1'}))
+                deadline=time.monotonic()+5
+                while not (td/'handoff').exists() and time.monotonic()<deadline:time.sleep(.05)
+                check('local verification is bound to exact tenant offer',
+                      (td/'handoff').read_text()==second['id'] and
+                      req('/device/update',obj=payload,headers=Bheaders)[0]==409)
             if browser_check:browser_check()
             for token,own,other,root,sentinel in [(A2,a,b,ar,sa),(Btoken,b,a,br,sb)]:
                 result=complete(token,tool(token,'read_file',{'path':str(root/'proof.txt')}))

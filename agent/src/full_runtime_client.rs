@@ -3,9 +3,6 @@
 //! real native kernel. No legacy ready/Job fallback or review override.
 #[path = "web_update.rs"]
 mod web_update;
-use ai_commander_protocol::official_update::{
-    UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, parse_update_frame,
-};
 use crate::{
     agent_platform::LocalStop,
     agent_state::OsUserPairRecord,
@@ -19,6 +16,9 @@ use crate::{
         FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
         FullRuntimeTranscript, FullRuntimeWireError, fail, secret,
     },
+};
+use ai_commander_protocol::official_update::{
+    UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, parse_update_frame,
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -497,7 +497,9 @@ async fn run_session(
         web_update::Channel::authorized(local, paired)
     };
     if updates.is_some() {
-        request.headers_mut().insert(UPDATE_HEADER, HeaderValue::from_static(UPDATE_VERSION));
+        request
+            .headers_mut()
+            .insert(UPDATE_HEADER, HeaderValue::from_static(UPDATE_VERSION));
     }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
@@ -596,16 +598,33 @@ async fn run_session(
                     if let Some(channel) = updates.as_mut() {
                         if let Ok(frame) = parse_update_frame(text.as_bytes()) {
                             local_recheck()?;
-                            channel.check(local, paired)?;
                             match &frame {
-                                UpdateFrame::Prepare { .. } => {
-                                    let prepared = tokio::select! {
+                                UpdateFrame::Prepare { intent } => {
+                                    ensure!(!channel.pending(), "unexpected second update request");
+                                    let stage = async {
+                                        channel.check(local, paired)?;
+                                        let prepared = channel.prepare(&stamp, &frame).await?;
+                                        channel.check(local, paired)?;
+                                        Ok::<_, anyhow::Error>(prepared)
+                                    };
+                                    let result = tokio::select! {
                                         biased;
                                         _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
-                                        result=timeout(Duration::from_secs(70),channel.prepare(&stamp, &frame))=>result.context("update preparation timeout")??,
+                                        result=timeout(Duration::from_secs(70),stage)=>result,
                                     };
                                     local_recheck()?;
-                                    channel.check(local, paired)?;
+                                    let prepared = match result {
+                                        Ok(Ok(prepared)) => prepared,
+                                        _ => {
+                                            // Consent may have been withdrawn locally. Reject
+                                            // once, drop all staged bytes, keep tools available.
+                                            updates.take();
+                                            UpdateFrame::Final {
+                                                intent: intent.clone(),
+                                                outcome: ai_commander_protocol::official_update::UpdateOutcome::Rejected,
+                                            }
+                                        }
+                                    };
                                     let packet = Message::Text(serde_json::to_string(&prepared)?.into());
                                     timeout(CONNECT_TIMEOUT,socket.send(packet)).await
                                         .map_err(|_| interrupted(RuntimeExit::Retry))?
