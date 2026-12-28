@@ -33,9 +33,28 @@ ai-commander update
 The version command prints the exact installed release stamp without contacting
 the Cloud or changing any local state.
 
-If your shell does not include `~/.local/bin` in PATH, run:
+From v0.3.4, a confirmed local one-click installation or upgrade can append
+`~/.local/bin` to the current account's safe Bash startup files when the
+command is missing from PATH. Existing entries retain their priority; files
+that are unsafe, linked, read-only, or not owned by this account are left
+alone. No global launcher or extra privileges are used. Open a new Bash
+terminal to use its startup configuration. A child installer cannot alter
+the terminal from which it was launched. Web upgrades and same-version
+read-only checks do not modify shell startup files.
+
+If the command is missing in your current Bash/sh terminal:
 
 ```sh
+export PATH="${PATH:+$PATH:}$HOME/.local/bin"
+ai-commander version
+ai-commander update
+```
+
+For another shell, or an existing conflicting command, run the account-local
+launcher directly:
+
+```sh
+"$HOME/.local/bin/ai-commander" version
 "$HOME/.local/bin/ai-commander" update
 ```
 
