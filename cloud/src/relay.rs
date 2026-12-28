@@ -671,11 +671,11 @@ impl Relay {
             .route("/assets/theme-init.js", get(dashboard_theme_init))
             .route(
                 "/install/linux.sh",
-                get(install_linux_v023).head(reject_install_head),
+                get(install_linux_v030).head(reject_install_head),
             )
             .route(
                 "/install/windows.ps1",
-                get(install_windows_v023_pipe).head(reject_install_head),
+                get(install_windows_v030_pipe).head(reject_install_head),
             )
             .route("/install/v0.1.0-preview.1/linux.sh", get(install_linux))
             .route(
@@ -701,6 +701,10 @@ impl Relay {
             .route(
                 "/install/v0.2.3/linux.sh",
                 get(install_linux_v023).head(reject_install_head),
+            )
+            .route(
+                "/install/v0.3.0/linux.sh",
+                get(install_linux_v030).head(reject_install_head),
             )
             .route(
                 "/install/v0.2.0/windows.ps1",
@@ -731,8 +735,16 @@ impl Relay {
                 get(install_windows_v023_repair).head(reject_install_head),
             )
             .route(
+                "/install/v0.3.0/windows.ps1",
+                get(install_windows_v030_pipe).head(reject_install_head),
+            )
+            .route(
+                "/install/v0.3.0/windows-repair.ps1",
+                get(install_windows_v030_repair).head(reject_install_head),
+            )
+            .route(
                 "/install/windows-repair.ps1",
-                get(install_windows_v023_repair).head(reject_install_head),
+                get(install_windows_v030_repair).head(reject_install_head),
             )
             .route(
                 "/install/windows-release.json",
@@ -1818,7 +1830,30 @@ struct LocalizedInstallers {
     windows_zh: &'static str,
     windows_en: &'static str,
 }
-const LOCALIZED_INSTALLERS: Option<LocalizedInstallers> = None;
+const LINUX_V030_ZH_SCRIPT: &str = concat!(
+    "#!/bin/sh\nAIC_INSTALL_LOCALE=zh\n",
+    include_str!("../scripts/install-remote-linux-v0.3.0.sh"),
+);
+const LINUX_V030_EN_SCRIPT: &str = concat!(
+    "#!/bin/sh\nAIC_INSTALL_LOCALE=en\n",
+    include_str!("../scripts/install-remote-linux-v0.3.0.sh"),
+);
+const WINDOWS_V030_ZH_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows-v0.3.0.ps1"),
+    "\n} -Locale zh\n"
+);
+const WINDOWS_V030_EN_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows-v0.3.0.ps1"),
+    "\n} -Locale en\n"
+);
+const LOCALIZED_INSTALLERS: Option<LocalizedInstallers> = Some(LocalizedInstallers {
+    linux_zh: LINUX_V030_ZH_SCRIPT,
+    linux_en: LINUX_V030_EN_SCRIPT,
+    windows_zh: WINDOWS_V030_ZH_SCRIPT,
+    windows_en: WINDOWS_V030_EN_SCRIPT,
+});
 
 fn localized_script(script: &'static str) -> axum::routing::MethodRouter {
     get(move |uri: axum::http::Uri| async move {
@@ -2008,6 +2043,12 @@ async fn install_linux_v023() -> Response {
         include_str!("../scripts/install-remote-linux-v0.2.3.sh"),
     )
 }
+async fn install_linux_v030() -> Response {
+    web_asset(
+        "text/plain; charset=utf-8",
+        include_str!("../scripts/install-remote-linux-v0.3.0.sh"),
+    )
+}
 async fn install_windows() -> Response {
     web_asset(
         "text/plain; charset=utf-8",
@@ -2067,14 +2108,24 @@ const WINDOWS_V023_REPAIR_SCRIPT: &str = concat!(
     include_str!("../scripts/install-remote-windows-v0.2.3.ps1"),
     "\n} -RepairStartup\n"
 );
+const WINDOWS_V030_PIPE_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows-v0.3.0.ps1"),
+    "\n}\n"
+);
+const WINDOWS_V030_REPAIR_SCRIPT: &str = concat!(
+    "& {\n",
+    include_str!("../scripts/install-remote-windows-v0.3.0.ps1"),
+    "\n} -RepairStartup\n"
+);
 // Stable channel is independent of Cargo/package version. Advance these
 // pins only after the formal release and its immutable script are verified.
-const WINDOWS_RELEASE_VERSION: &str = "v0.2.3";
+const WINDOWS_RELEASE_VERSION: &str = "v0.3.0";
 const WINDOWS_RELEASE_INSTALLER_SHA256: &str =
-    "a3e96e6442d458b67c20ff0c593fc4168036fb98e468b4febbf51a78b8ab82c8";
-const LINUX_RELEASE_VERSION: &str = "v0.2.3";
+    "cb5a9e0d1d100d5b689c28816a2ff70c54f16569042c78ec844bc2de7ad3b2cd";
+const LINUX_RELEASE_VERSION: &str = "v0.3.0";
 const LINUX_RELEASE_INSTALLER_SHA256: &str =
-    "f74a2fa925fdea02b182f6fc8b0c0a92bb1ccb221181765f463c31eca33ea617";
+    "deb7e6c3323b1a985189e981b85629004849a350c63e618629c0911d8e698f0b";
 
 fn release_metadata(version: &'static str, pin: &'static str, script: &'static str) -> Response {
     use sha2::{Digest, Sha256};
@@ -2103,14 +2154,14 @@ async fn windows_release_metadata() -> Response {
     release_metadata(
         WINDOWS_RELEASE_VERSION,
         WINDOWS_RELEASE_INSTALLER_SHA256,
-        WINDOWS_V023_PIPE_SCRIPT,
+        WINDOWS_V030_PIPE_SCRIPT,
     )
 }
 async fn linux_release_metadata() -> Response {
     release_metadata(
         LINUX_RELEASE_VERSION,
         LINUX_RELEASE_INSTALLER_SHA256,
-        include_str!("../scripts/install-remote-linux-v0.2.3.sh"),
+        include_str!("../scripts/install-remote-linux-v0.3.0.sh"),
     )
 }
 async fn install_windows_v023_pipe() -> Response {
@@ -2118,6 +2169,12 @@ async fn install_windows_v023_pipe() -> Response {
 }
 async fn install_windows_v023_repair() -> Response {
     web_asset("text/plain; charset=utf-8", WINDOWS_V023_REPAIR_SCRIPT)
+}
+async fn install_windows_v030_pipe() -> Response {
+    web_asset("text/plain; charset=utf-8", WINDOWS_V030_PIPE_SCRIPT)
+}
+async fn install_windows_v030_repair() -> Response {
+    web_asset("text/plain; charset=utf-8", WINDOWS_V030_REPAIR_SCRIPT)
 }
 async fn install_linux_v010() -> Response {
     web_asset(
@@ -5171,9 +5228,16 @@ mod installer_routes_tests {
                 false,
             ),
             (
+                "/install/v0.3.0/linux.sh",
+                include_bytes!("../scripts/install-remote-linux-v0.3.0.sh").as_slice(),
+                "deb7e6c3323b1a985189e981b85629004849a350c63e618629c0911d8e698f0b",
+                false,
+                false,
+            ),
+            (
                 "/install/linux.sh",
-                include_bytes!("../scripts/install-remote-linux-v0.2.3.sh").as_slice(),
-                "f74a2fa925fdea02b182f6fc8b0c0a92bb1ccb221181765f463c31eca33ea617",
+                include_bytes!("../scripts/install-remote-linux-v0.3.0.sh").as_slice(),
+                "deb7e6c3323b1a985189e981b85629004849a350c63e618629c0911d8e698f0b",
                 true,
                 false,
             ),
@@ -5199,9 +5263,16 @@ mod installer_routes_tests {
                 true,
             ),
             (
+                "/install/v0.3.0/windows.ps1",
+                WINDOWS_V030_PIPE_SCRIPT.as_bytes(),
+                "7e5f4dd7f2b270e008586b3649c6a2fca2f7e0e72a42e00a15dcf7aa5210da9c",
+                false,
+                true,
+            ),
+            (
                 "/install/windows.ps1",
-                WINDOWS_V023_PIPE_SCRIPT.as_bytes(),
-                "aac04ef10ca79d0726bb4fb77d5dde6ee129e54cb80783791cb1212eeba3a446",
+                WINDOWS_V030_PIPE_SCRIPT.as_bytes(),
+                "7e5f4dd7f2b270e008586b3649c6a2fca2f7e0e72a42e00a15dcf7aa5210da9c",
                 true,
                 true,
             ),
@@ -5257,10 +5328,15 @@ mod installer_routes_tests {
                         include_bytes!("../scripts/install-remote-windows-v0.2.2.ps1").as_slice(),
                         "55a54e5988fbef00b5aaec57dcee7854c8df60ad5f353f933b9cb2b7dd68dcf3",
                     )
-                } else {
+                } else if path.starts_with("/install/v0.2.3/") {
                     (
                         include_bytes!("../scripts/install-remote-windows-v0.2.3.ps1").as_slice(),
                         "a3e96e6442d458b67c20ff0c593fc4168036fb98e468b4febbf51a78b8ab82c8",
+                    )
+                } else {
+                    (
+                        include_bytes!("../scripts/install-remote-windows-v0.3.0.ps1").as_slice(),
+                        "cb5a9e0d1d100d5b689c28816a2ff70c54f16569042c78ec844bc2de7ad3b2cd",
                     )
                 };
                 assert_eq!(script, raw);
@@ -5277,6 +5353,7 @@ mod installer_routes_tests {
                 || path.starts_with("/install/v0.2.1/")
                 || path.starts_with("/install/v0.2.2/")
                 || path.starts_with("/install/v0.2.3/")
+                || path.starts_with("/install/v0.3.0/")
             {
                 assert_eq!(
                     client.head(&url).send().await.unwrap().status(),
@@ -5289,18 +5366,34 @@ mod installer_routes_tests {
             );
         }
 
+        for (path, expected) in [
+            ("/install/zh/linux.sh", LINUX_V030_ZH_SCRIPT.as_bytes()),
+            ("/install/en/linux.sh", LINUX_V030_EN_SCRIPT.as_bytes()),
+            ("/install/zh/windows.ps1", WINDOWS_V030_ZH_SCRIPT.as_bytes()),
+            ("/install/en/windows.ps1", WINDOWS_V030_EN_SCRIPT.as_bytes()),
+        ] {
+            let url = format!("{origin}{path}");
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+            assert_eq!(
+                client.head(&url).send().await.unwrap().status(),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+        }
+
         // Stable metadata is publicly readable but contains only the
         // exact formal release version and immutable same-origin script hash.
         // Candidate source/package versions cannot silently advance the pin.
         for (channel, path, pin) in [
             (
                 "/install/windows-release.json",
-                "/install/v0.2.3/windows.ps1",
+                "/install/v0.3.0/windows.ps1",
                 WINDOWS_RELEASE_INSTALLER_SHA256,
             ),
             (
                 "/install/linux-release.json",
-                "/install/v0.2.3/linux.sh",
+                "/install/v0.3.0/linux.sh",
                 LINUX_RELEASE_INSTALLER_SHA256,
             ),
         ] {
@@ -5323,7 +5416,7 @@ mod installer_routes_tests {
             }
             assert_eq!(
                 response.json::<Value>().await.unwrap(),
-                json!({"version":"v0.2.3","installer_sha256":pin})
+                json!({"version":"v0.3.0","installer_sha256":pin})
             );
             let installer = client.get(format!("{origin}{path}")).send().await.unwrap();
             assert_eq!(installer.status(), StatusCode::OK);
@@ -5352,7 +5445,7 @@ mod installer_routes_tests {
         }
         assert_eq!(
             release_metadata(
-                "v0.2.3",
+                "v0.3.0",
                 WINDOWS_RELEASE_INSTALLER_SHA256,
                 "not the verified script"
             )
@@ -5383,10 +5476,16 @@ mod installer_routes_tests {
                 "eed6c9b956fed6b70eadd26f15f64dd96e573e6c0fab45bb5757430920b33420",
             ),
             (
+                "/install/v0.3.0/windows-repair.ps1",
+                WINDOWS_V030_REPAIR_SCRIPT.as_bytes(),
+                include_bytes!("../scripts/install-remote-windows-v0.3.0.ps1").as_slice(),
+                "05113093a93192b00ffe2de6f0273120fe1e93746994bdde3030c9e1339e5eac",
+            ),
+            (
                 "/install/windows-repair.ps1",
-                WINDOWS_V023_REPAIR_SCRIPT.as_bytes(),
-                include_bytes!("../scripts/install-remote-windows-v0.2.3.ps1").as_slice(),
-                "eed6c9b956fed6b70eadd26f15f64dd96e573e6c0fab45bb5757430920b33420",
+                WINDOWS_V030_REPAIR_SCRIPT.as_bytes(),
+                include_bytes!("../scripts/install-remote-windows-v0.3.0.ps1").as_slice(),
+                "05113093a93192b00ffe2de6f0273120fe1e93746994bdde3030c9e1339e5eac",
             ),
         ] {
             let repair_url = format!("{origin}{repair_path}");
@@ -5427,6 +5526,7 @@ mod installer_routes_tests {
         assert!(!WINDOWS_V021_PIPE_SCRIPT.ends_with("} -RepairStartup\n"));
         assert!(!WINDOWS_V022_PIPE_SCRIPT.ends_with("} -RepairStartup\n"));
         assert!(!WINDOWS_V023_PIPE_SCRIPT.ends_with("} -RepairStartup\n"));
+        assert!(!WINDOWS_V030_PIPE_SCRIPT.ends_with("} -RepairStartup\n"));
         for path in ["/devices", "/audit", "/review/pending"] {
             assert_eq!(
                 client
@@ -5472,6 +5572,7 @@ mod installer_routes_tests {
             "/install/linux.sh/extra",
             "/install/v0.2.2/linux.sh/extra",
             "/install/v0.2.3/linux.sh/extra",
+            "/install/v0.3.0/linux.sh/extra",
             "/install/windows.ps1/extra",
             "/install/windows-repair.ps1/extra",
             "/install/v0.2.1/windows-repair.ps1/extra",
@@ -5479,6 +5580,8 @@ mod installer_routes_tests {
             "/install/v0.2.2/windows-repair.ps1/extra",
             "/install/v0.2.3/windows.ps1/extra",
             "/install/v0.2.3/windows-repair.ps1/extra",
+            "/install/v0.3.0/windows.ps1/extra",
+            "/install/v0.3.0/windows-repair.ps1/extra",
             "/i/l",
             "/i/w",
         ] {
