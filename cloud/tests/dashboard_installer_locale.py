@@ -10,7 +10,8 @@ HTML=(ROOT/'web/index.html').read_text()
 ASSETS={'/assets/dashboard.css':('text/css',ROOT/'web/dashboard.css'),'/assets/dashboard.js':('text/javascript',ROOT/'web/dashboard.js'),'/assets/theme-init.js':('text/javascript',ROOT/'web/theme-init.js'),'/assets/commander-icon.svg':('image/svg+xml',ROOT/'assets/ai-commander.svg')}
 KEY='ai-commander.dashboard.locale'
 CANON='https://ai-commander.hcsi.cc'
-def scenario(browser,origin,width,preferred,language,stored,capability,want):
+def scenario(browser,origin,width,preferred,language,stored,capability,want,regional=None):
+    html=HTML if regional is None else HTML.replace('<html ',f'<html data-regional-language="{regional}" ',1)
     context=browser.new_context(viewport={'width':width,'height':900},is_mobile=width<400,has_touch=width<400)
     page=context.new_page();errors=[];calls=[]
     page.add_init_script(script=f"""(() => {{
@@ -26,7 +27,7 @@ def scenario(browser,origin,width,preferred,language,stored,capability,want):
         q=r.request
         if not q.url.startswith(origin+'/'):errors.append('unexpected external request');return r.abort()
         path=q.url[len(origin):]
-        if path=='/':return r.fulfill(content_type='text/html',body=HTML,headers={'Content-Security-Policy':CSP})
+        if path=='/':return r.fulfill(content_type='text/html',body=html,headers={'Content-Security-Policy':CSP})
         if path in ASSETS:
             mime,file=ASSETS[path];return r.fulfill(content_type=mime,body=file.read_text())
         calls.append(path)
@@ -76,6 +77,12 @@ if __name__=='__main__':
         for engine in engines:
             browser=getattr(p,engine).launch()
             try:
+                # An explicit choice survives a conflicting region. Automatic
+                # hints never become a saved preference without a user action.
+                scenario(browser,CANON,390,['en-US'],'en-US',None,True,'zh-CN','zh-CN')
+                scenario(browser,CANON,1440,['zh-CN'],'zh-CN',None,True,'en','en')
+                scenario(browser,CANON,390,['zh-CN'],'zh-CN','en',True,'en','zh-CN')
+                scenario(browser,CANON,390,['zh-HK'],'zh-HK',None,True,'zh-CN','unknown')
                 # First browser language and manual persistence; fixed routes and exact clipboard.
                 scenario(browser,CANON,390,['zh-TW','en'],'en-US',None,True,'zh-CN')
                 scenario(browser,CANON,320,['en-US','zh-CN'],'zh-CN',None,True,'en')

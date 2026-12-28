@@ -120,6 +120,8 @@ const installCommands=Object.freeze({linux:"curl -fsSL https://ai-commander.hcsi
 const LOCALE_KEY='ai-commander.dashboard.locale';
 function initialLocale(){
  try{const saved=localStorage.getItem(LOCALE_KEY);if(saved==='zh-CN'||saved==='en')return saved}catch{}
+ const regional=document.documentElement.dataset.regionalLanguage;
+ if(regional==='zh-CN'||regional==='en')return regional;
  const preferred=Array.from(navigator.languages||[]).find(value=>typeof value==='string'&&value.trim())||navigator.language||'';
  return /^zh(?:-|$)/i.test(preferred)?'zh-CN':'en';
 }

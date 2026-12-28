@@ -1726,7 +1726,7 @@ impl Relay {
     }
 }
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
-fn web_asset(mime: &'static str, body: &'static str) -> Response {
+fn web_asset(mime: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             ("content-type", mime),
@@ -1738,11 +1738,35 @@ fn web_asset(mime: &'static str, body: &'static str) -> Response {
     )
         .into_response()
 }
-pub(crate) async fn dashboard() -> Response {
-    web_asset(
-        "text/html; charset=utf-8",
-        include_str!("../web/index.html"),
-    )
+// The country code is only a presentation hint. It never selects an
+// account, an installer URL, or an access policy. Do not reflect the header.
+fn regional_language(headers: &HeaderMap) -> Option<&'static str> {
+    let mut values = headers.get_all("cf-ipcountry").iter();
+    let code = values.next()?.as_bytes();
+    if values.next().is_some() || code.len() != 2 || !code.iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    match code {
+        b"XX" => None,
+        b"CN" | b"HK" | b"MO" | b"TW" => Some("zh-CN"),
+        _ => Some("en"),
+    }
+}
+
+pub(crate) async fn dashboard(headers: HeaderMap) -> Response {
+    const HTML: &str = include_str!("../web/index.html");
+    const MIME: &str = "text/html; charset=utf-8";
+    match regional_language(&headers) {
+        Some(language) => web_asset(
+            MIME,
+            HTML.replacen(
+                "<html ",
+                &format!("<html data-regional-language=\"{language}\" "),
+                1,
+            ),
+        ),
+        None => web_asset(MIME, HTML),
+    }
 }
 async fn dashboard_css(headers: HeaderMap) -> Response {
     dashboard_assets::CSS.respond(&headers)
@@ -5046,6 +5070,30 @@ mod installer_routes_tests {
             .text()
             .await
             .unwrap();
+        assert!(!html.contains("data-regional-language"));
+        for (country, expected) in [
+            ("CN", Some("zh-CN")),
+            ("HK", Some("zh-CN")),
+            ("TW", Some("zh-CN")),
+            ("MO", Some("zh-CN")),
+            ("US", Some("en")),
+            ("XX", None),
+            ("T1", None),
+            ("CN,US", None),
+        ] {
+            let response = client
+                .get(&origin)
+                .header("cf-ipcountry", country)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = response.text().await.unwrap();
+            match expected {
+                Some(lang) => assert!(body.contains(&format!("data-regional-language=\"{lang}\""))),
+                None => assert_eq!(body, html),
+            }
+        }
         assert!(html.contains("href=\"/assets/commander-icon.svg\""));
         assert!(
             html.find("src=\"/assets/theme-init.js\"").unwrap()

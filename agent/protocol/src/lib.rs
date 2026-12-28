@@ -2,6 +2,8 @@
 //! The optional portable TLS client helper has no server/account/runtime dependencies.
 pub mod inventory;
 pub mod local_tool_catalog;
+#[cfg(feature = "official-update")]
+pub mod official_update;
 pub mod public_net;
 #[cfg(feature = "tls-client")]
 pub mod tls_client;
