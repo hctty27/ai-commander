@@ -858,6 +858,13 @@ impl Relay {
                             .and_then(web_update::Offer::summary)
                         {
                             row["update"] = update;
+                        } else if let Some(version) = d.conn.as_ref().and_then(|c| {
+                            web_update::legacy_windows_manual_version(
+                                c.release_version.as_deref(),
+                                d.platform,
+                            )
+                        }) {
+                            row["manual_update_version"] = json!(version);
                         }
                     }
                     if let Some(platform) = d.platform {

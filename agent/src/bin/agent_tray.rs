@@ -803,6 +803,7 @@ mod gui {
         control: Option<PairControl>,
         shown_pair: PairView,
         refresh_after_stop: bool,
+        update_handoff: Option<bool>,
     }
     impl Controller {
         fn launch(
@@ -828,6 +829,7 @@ mod gui {
                 control: None,
                 shown_pair: PairView::Idle(PairState::Unknown),
                 refresh_after_stop: false,
+                update_handoff: None,
             };
             if paired {
                 result.start_runtime()?;
@@ -1061,7 +1063,27 @@ mod gui {
                         self.child = None;
                         self.stop = None;
                         runtime_ended = true;
-                        self.refresh_after_stop = self.pending.is_none();
+                        use ai_commander::auto_update::{
+                            self, TRAY_RECOVER_EXIT_CODE, TRAY_UPDATE_EXIT_CODE,
+                        };
+                        if !self.exiting
+                            && matches!(
+                                code.code(),
+                                Some(TRAY_UPDATE_EXIT_CODE | TRAY_RECOVER_EXIT_CODE)
+                            )
+                            && auto_update::has_pending_update(self.prefix.path())
+                        {
+                            self.update_handoff = Some(code.code() == Some(TRAY_RECOVER_EXIT_CODE));
+                            self.confirm = None;
+                            self.pending = None;
+                            self.refresh_after_stop = false;
+                            if let Some(control) = self.control.as_mut() {
+                                control.cancel();
+                            }
+                            self.status.store(STOPPING, Ordering::Release);
+                        } else {
+                            self.refresh_after_stop = self.pending.is_none();
+                        }
                     }
                     Ok(None) => {}
                     Err(_) => self.status.store(FAILED, Ordering::Release),
@@ -1088,6 +1110,20 @@ mod gui {
                 }
             }
             if self.exiting {
+                return;
+            }
+            if let Some(recover) = self.update_handoff {
+                if self.idle() {
+                    self.update_handoff = None;
+                    match ai_commander::auto_update::spawn_apply_helper(
+                        self.prefix.path(),
+                        ai_commander::auto_update::WindowsRestart::Tray,
+                        recover,
+                    ) {
+                        Ok(()) => self.request_exit(),
+                        Err(_) => self.status.store(FAILED, Ordering::Release),
+                    }
+                }
                 return;
             }
             if self.child.is_none() && self.control.is_none() {
@@ -3320,6 +3356,99 @@ mod gui {
                 }
                 println!(
                     "PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused"
+                );
+                // Exercise the actual native executable, not a fake marker
+                // process. An inert PE overlay changes bytes without changing
+                // the executable's code or native authorization contract.
+                use ai_commander::auto_update::{self, ApplyResult, StagedPayload};
+                let agent = prefix_path.join("agent.exe");
+                let old_agent = std::fs::read(&agent).unwrap();
+                let old_tray = std::fs::read(&tray).unwrap();
+                let old_launch = std::fs::read(prefix_path.join("launch.json")).unwrap();
+                let mut next_agent = old_agent.clone();
+                next_agent.extend_from_slice(b"AIC NATIVE UPDATE FIXTURE 1");
+                let mut next_tray = old_tray.clone();
+                next_tray.extend_from_slice(b"AIC NATIVE UPDATE TRAY FIXTURE 1");
+                let next_hash = format!("{:x}", Sha256::digest(&next_agent));
+                let old_hash = format!("{:x}", Sha256::digest(&old_agent));
+                std::fs::write(mock.join("native-update-probe"), "probe").unwrap();
+                auto_update::stage_update(
+                    &prefix_path,
+                    StagedPayload {
+                        agent: &next_agent,
+                        tray: Some(&next_tray),
+                        boot_helper: None,
+                        new_sha256: &next_hash,
+                        new_version: "v0.3.3",
+                        new_sequence: 3,
+                        request_id: "native-real-probe",
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    auto_update::apply_update_with_probe(
+                        &prefix_path,
+                        auto_update::run_readiness_probe
+                    )
+                    .unwrap(),
+                    ApplyResult::Applied {
+                        version: "v0.3.3".into(),
+                        sequence: 3
+                    }
+                );
+                let next_launch = String::from_utf8(old_launch.clone())
+                    .unwrap()
+                    .replace(&old_hash, &next_hash);
+                assert_eq!(
+                    prefix.launch_record().unwrap().bytes(),
+                    next_launch.as_bytes()
+                );
+                assert_eq!(std::fs::read(&agent).unwrap(), next_agent);
+                assert_eq!(std::fs::read(&tray).unwrap(), next_tray);
+                assert_eq!(auto_update::read_sequence_floor(&prefix_path), Some(3));
+                assert!(!auto_update::has_pending_update(&prefix_path));
+                check_preserved();
+                assert_eq!(
+                    invoke(&prefix_path, &format!("{:x}", Sha256::digest(&next_tray))),
+                    Some(125)
+                );
+                std::fs::remove_file(mock.join("native-update-probe")).unwrap();
+                std::fs::write(mock.join("native-update-refuse"), "refuse").unwrap();
+                let mut rejected_agent = next_agent.clone();
+                rejected_agent.extend_from_slice(b"AIC NATIVE UPDATE FIXTURE 2");
+                let rejected_hash = format!("{:x}", Sha256::digest(&rejected_agent));
+                auto_update::stage_update(
+                    &prefix_path,
+                    StagedPayload {
+                        agent: &rejected_agent,
+                        tray: Some(&old_tray),
+                        boot_helper: None,
+                        new_sha256: &rejected_hash,
+                        new_version: "v0.3.4",
+                        new_sequence: 4,
+                        request_id: "native-real-refusal",
+                    },
+                )
+                .unwrap();
+                assert!(matches!(
+                    auto_update::apply_update_with_probe(
+                        &prefix_path,
+                        auto_update::run_readiness_probe
+                    )
+                    .unwrap(),
+                    ApplyResult::RolledBack { .. }
+                ));
+                assert_eq!(
+                    prefix.launch_record().unwrap().bytes(),
+                    next_launch.as_bytes()
+                );
+                assert_eq!(std::fs::read(&agent).unwrap(), next_agent);
+                assert_eq!(std::fs::read(&tray).unwrap(), next_tray);
+                assert_eq!(auto_update::read_sequence_floor(&prefix_path), Some(3));
+                assert!(!auto_update::has_pending_update(&prefix_path));
+                check_preserved();
+                println!(
+                    "PASS actual Windows native update probe and refusal rollback preserved ACL, launch bytes, pairing and sequence floor"
                 );
                 return;
             }

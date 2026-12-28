@@ -45,15 +45,7 @@ pub(super) struct RequestUpdate {
     done: oneshot::Sender<bool>,
 }
 
-pub(super) fn offer(
-    enabled: bool,
-    current: Option<&str>,
-    platform: Option<DevicePlatform>,
-    tx: mpsc::Sender<RequestUpdate>,
-) -> Option<Offer> {
-    if !enabled {
-        return None;
-    }
+fn release_envelope() -> Option<(&'static [u8; 32], &'static [u8])> {
     // RELEASE is retained only for the isolated integration fixture's source
     // substitution. Production uses the same signed image channel as install.
     let (key, envelope) = match RELEASE {
@@ -63,11 +55,47 @@ pub(super) fn offer(
             release_channel::active().ok()??.envelope(),
         ),
     };
+    Some((key, envelope))
+}
+
+pub(super) fn legacy_windows_manual_version(
+    current: Option<&str>,
+    platform: Option<DevicePlatform>,
+) -> Option<String> {
+    if !matches!(platform?, DevicePlatform::Windows) {
+        return None;
+    }
+    let version = StableVersion::parse(current?).ok()?;
+    if version >= StableVersion::parse("v0.3.3").ok()? {
+        return None;
+    }
+    let (key, envelope) = release_envelope()?;
+    let release = verify_release(envelope, key, now(), version, 0).ok()?;
+    release.artifact(ReleasePlatform::Windows)?;
+    Some(release.version().canonical())
+}
+
+pub(super) fn offer(
+    enabled: bool,
+    current: Option<&str>,
+    platform: Option<DevicePlatform>,
+    tx: mpsc::Sender<RequestUpdate>,
+) -> Option<Offer> {
+    if !enabled {
+        return None;
+    }
+    let (key, envelope) = release_envelope()?;
     let platform = match platform? {
         DevicePlatform::Linux => ReleasePlatform::Linux,
         DevicePlatform::Windows => ReleasePlatform::Windows,
     };
     let version = StableVersion::parse(current?).ok()?;
+    // Older Windows helpers did not coordinate tray shutdown and could leave
+    // the existing tray mapped while replacing it. Require the fixed local
+    // installer once before offering future web-triggered upgrades.
+    if platform == ReleasePlatform::Windows && version < StableVersion::parse("v0.3.3").ok()? {
+        return None;
+    }
     let release = verify_release(envelope, key, now(), version, 0).ok()?;
     release.artifact(platform)?;
     Some(Offer {

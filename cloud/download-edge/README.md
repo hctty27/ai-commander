@@ -1,0 +1,9 @@
+# AI Commander immutable release CDN
+
+Create a private Standard APAC R2 bucket named `ai-commander`. Do not enable r2.dev or a public custom domain. Bind it to the Worker as `RELEASES`. Configure exactly the route `ai-commander.hcsi.cc/install/v*` (script internally accepts only exact stable-version paths, GET, no query). Do not alter the DNS/Tunnel record. Current aliases and signed metadata stay on Cloud. Versioned files miss/future/rollback/error fall back to Cloud; for a current Agent package the bundled bytes are always available from Cloud. Disable/remove the route to roll back.
+
+Enable GitHub repository variable `AIC_R2_ENABLED=true` and `AIC_R2_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com`; use R2 Object Read & Write API credentials scoped *only* to this bucket, as GitHub Actions secrets `AIC_R2_ACCESS_KEY_ID` and `AIC_R2_SECRET_ACCESS_KEY`. Never commit credentials. The formal tag release publishes canonical GitHub assets before mirror. A failed copy does not modify those assets, and can be retried independently. Dry-runs do not publish to R2. Objects are written with atomic create-only conditions and downloaded again to compare exact bytes. A mismatched existing object cannot be replaced by the workflow.
+
+Objects are `<version>/linux.sh`, `windows.ps1`, `windows-repair.ps1`, `packages/<exact GitHub package name>`, `official-release.json`, `release-manifest.json`, `SHA256SUMS`. The last three are private archival records and do not replace live Cloud metadata. Agent packages and scripts are verified against the publisher's signed manifests and channel index; historical scripts are copied unchanged.
+
+Installation stays `curl -fsSL https://ai-commander.hcsi.cc/install/linux.sh | sh` / `irm https://ai-commander.hcsi.cc/install/windows.ps1 | iex`. The generated v0.3.3+ scripts fetch versioned same-origin packages rather than GitHub directly. Older signed scripts retain their original bytes and URLs.

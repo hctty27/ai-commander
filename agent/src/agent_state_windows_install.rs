@@ -15,6 +15,7 @@ const JOURNAL: &str = ".upgrade.json";
 const OS_USER_PAIR: &str = "os-user-pair.json";
 const OS_USER_PAIR_LOCK: &str = ".os-user-pair.lock";
 const TRAY: &str = "agent-tray.exe";
+const UPDATE_BOOT_HELPER: &str = "windows-os-user-boot-task.ps1";
 const TRAY_JOURNAL: &str = ".tray-upgrade.json";
 const TRAY_STATUS: &str = "tray-status.txt";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
@@ -899,12 +900,10 @@ impl WindowsInstallPrefix {
         write: impl FnOnce(&OwnedHandle) -> anyhow::Result<()>,
     ) -> anyhow::Result<FileIdInfo> {
         let expected = if let Some(old) = &old {
-            if executable {
-                if name == TRAY {
-                    owned_tray(old, &self.sid)?;
-                } else {
-                    private_executable(old, &self.sid)?;
-                }
+            if matches!(name, TRAY | UPDATE_BOOT_HELPER) {
+                owned_tray(old, &self.sid)?;
+            } else if executable {
+                private_executable(old, &self.sid)?;
             } else {
                 private(old, &self.sid, false, true)?;
             }
@@ -969,10 +968,10 @@ impl WindowsInstallPrefix {
                 // Reopen the exact destination while the original verified
                 // no-write/no-delete handle is still held. Basic native rename
                 // requires closing these destination handles before replacement.
-                let named_old = if executable && name == TRAY {
+                let named_old = if matches!(name, TRAY | UPDATE_BOOT_HELPER) {
                     let h = relative_raw(
                         self.parent(),
-                        OsStr::new(TRAY),
+                        OsStr::new(name),
                         GENERIC_READ | READ_CONTROL,
                         SHARE_READ | SHARE_WRITE | SHARE_DELETE,
                         false,
@@ -1024,6 +1023,51 @@ impl WindowsInstallPrefix {
         write: impl FnOnce(&OwnedHandle) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         self.stage(name, executable, None, write).map(|_| ())
+    }
+
+    /// Publish only exact self-update artifacts using the same native owner-only
+    /// DACL and relative identity checks as the normal installer. The updater
+    /// independently verifies all signed and rollback digests before calling.
+    pub(crate) fn publish_update_bytes(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let executable = match name {
+            "agent.exe" | "agent.exe.bak" | "agent.exe.new" | "agent-tray.exe"
+            | "agent-tray.exe.bak" | "agent-tray.exe.new" => true,
+            "launch.json"
+            | "launch.json.bak"
+            | "update-journal.json"
+            | "update-state.json"
+            | "update-result.json"
+            | "windows-os-user-boot-task.ps1"
+            | "windows-os-user-boot-task.ps1.bak"
+            | "windows-os-user-boot-task.ps1.new" => false,
+            _ => anyhow::bail!("unexpected self-update artifact"),
+        };
+        ensure!(
+            bytes.len() as u64 <= MAX_BINARY,
+            "update artifact exceeds size bound"
+        );
+        let old = match relative_raw(
+            self.parent(),
+            OsStr::new(name),
+            GENERIC_READ | READ_CONTROL,
+            SHARE_READ,
+            false,
+            None,
+        ) {
+            Ok(h) => Some(h),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        self.stage(name, executable, old, |temp| {
+            write_bytes(temp, bytes)?;
+            let expected = format!("{:x}", Sha256::digest(bytes));
+            ensure!(
+                hash_copy(temp, None)? == expected,
+                "update artifact copy changed"
+            );
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn publish_launch(&self, bytes: &[u8]) -> anyhow::Result<()> {

@@ -116,7 +116,11 @@ def render_linux(version, artifact, old_hashes):
     parts = old_check[1:].split(" || ")
     require(len(parts) == 2 and all(h in x for h, x in zip(LINUX_LEGACY[:2], parts)), "unexpected recovery guard")
     checks = " || ".join(parts[0].replace(LINUX_LEGACY[0], h) for h in old_hashes)
-    return replace_exact(text, old_check, "(" + checks).encode()
+    text = replace_exact(text, old_check, "(" + checks)
+    if numbers(version) >= numbers("v0.3.3"):
+        text = replace_exact(text, "https://github.com/hctty27/ai-commander/releases/download/$version/ai-commander-$version-linux-x86_64-agent.tar.gz",
+                             "https://ai-commander.hcsi.cc/install/$version/packages/ai-commander-$version-linux-x86_64-agent.tar.gz")
+    return text.encode()
 
 
 def render_windows(version, artifact, source, old):
@@ -170,6 +174,15 @@ def render_windows(version, artifact, source, old):
     text = replace_exact(text, " $config=ReadLaunch $launch\n $journalPath=Join-Path $prefix '.upgrade.json'\n if(Test-Path -LiteralPath $journalPath){",
                          " if(Test-Path -LiteralPath $journalPath){")
     text = text.replace("not an approved v0.2.3 or target image", "not an exact approved previous or target image")
+    if numbers(version) >= numbers("v0.3.3"):
+        text = replace_exact(text, f"https://github.com/hctty27/ai-commander/releases/download/{version}/ai-commander-{version}-windows-x64-agent.zip",
+                             f"https://ai-commander.hcsi.cc/install/{version}/packages/ai-commander-{version}-windows-x64-agent.zip")
+        text = replace_exact(text, "https://github.com/hctty27/ai-commander/releases/download/'+$approved.Version+'/ai-commander-",
+                             "https://ai-commander.hcsi.cc/install/'+$approved.Version+'/packages/ai-commander-")
+        # The independent privileged startup helper also validates the plan URL.
+        # Keep it pinned to the exact immutable package, not a broader host rule.
+        text = replace_exact(text, r"$plan.Url -cnotmatch '^https://github\.com/hctty27/ai-commander/releases/download/v[0-9A-Za-z.+-]+/ai-commander-v[0-9A-Za-z.+-]+-windows-x64-agent\.zip$'",
+                             f"$plan.Url -cne 'https://ai-commander.hcsi.cc/install/{version}/packages/ai-commander-{version}-windows-x64-agent.zip'")
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 
