@@ -1304,11 +1304,11 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 native_call(native_bin,['remote','--'+flag,'--prefix',str(native_prefix)],True,marker)
             local_decision('web-update-status',True)
             local_decision('disable-web-updates',False)
+            expected_files.add(consent.name)
             check('explicit opt-out disables updates and preserves pairing',consent.read_bytes()==b'off\n' and native_local_unchanged())
             consent.write_bytes(b'')
             local_decision('web-update-status',False)
             local_decision('allow-web-updates',True)
-            expected_files.add(consent.name)
             decision=consent.read_bytes()
             inode=consent.stat().st_ino
             local_decision('allow-web-updates',True)
