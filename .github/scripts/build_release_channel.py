@@ -120,6 +120,35 @@ def render_linux(version, artifact, old_hashes):
         text = replace_exact(text, "https://github.com/hctty27/ai-commander/releases/download/$version/ai-commander-$version-linux-x86_64-agent.tar.gz",
                              f"{RELEASE_ORIGIN}/install/$version/packages/ai-commander-$version-linux-x86_64-agent.tar.gz")
         text = replace_exact(text, "relay=https://ai-commander.hcsi.cc", f"relay={RELEASE_ORIGIN}")
+    if numbers(version) >= numbers("v0.3.4"):
+        # Only new signed scripts get PATH assistance. Historical scripts are
+        # copied from the existing signed index and remain byte-identical.
+        profile_helper = (ROOT / ".github/scripts/linux_cli_path_profiles.sh").read_text()
+        text = replace_exact(text, "report_cli_launcher() {", profile_helper + "\nreport_cli_launcher() {")
+        text = replace_exact(text, """        else
+            if [ "$chinese" = 1 ]; then printf '当前 PATH 未包含命令，使用："%s" update\\n' "$cli"
+            else printf 'PATH does not resolve the installed AI Commander launcher; use: "%s" update\\n' "$cli"; fi
+        fi""", """        else
+            report_cli_path_missing "$1" "$found"
+        fi""")
+        text = replace_exact(text, """            if [ "$chinese" = 1 ]; then printf '%s\\n' '以后更新：ai-commander update'
+            else printf '%s\\n' 'Update later: ai-commander update'; fi""",
+            """            if [ "$chinese" = 1 ]; then printf '%s\\n' '查看版本：ai-commander version' '以后更新：ai-commander update'
+            else printf '%s\\n' 'Version: ai-commander version' 'Update later: ai-commander update'; fi""")
+        text = replace_exact(text, """            printf 'Use the verified installed executable directly: %s update\\n' "$prefix/agent" >&2""",
+            """            printf '%s\\n' 'Use the verified current-account executable directly:' '"$HOME/.local/share/ai-commander/agent" version' '"$HOME/.local/share/ai-commander/agent" update' >&2""")
+        text = replace_exact(text, """        printf 'Use the verified installed executable directly: "%s" update\\n' "$prefix/agent" """.rstrip(),
+            """        printf '%s\\n' 'Use the verified current-account executable directly:' '"$HOME/.local/share/ai-commander/agent" version' '"$HOME/.local/share/ai-commander/agent" update'""")
+        text = replace_exact(text, '        if [ "$found" = "$cli" ]; then',
+                             '        if [ "$found" = "$cli" ]; then\n            configure_cli_path_profiles "$1"')
+        text = replace_exact(text, "confirm_local_operation() {", """confirm_local_operation() {
+    if [ "$existing" = 0 ] || [ "$upgrade_needed" = 1 ]; then
+        if [ "$chinese" = 1 ]; then
+            printf '%s\\n' '需要时会将命令路径追加到当前账户可安全更新的 Bash 启动配置；不覆盖其他命令。' >/dev/tty || fail 'Local terminal required.'
+        else
+            printf '%s\\n' 'If needed, append the CLI PATH to safe Bash startup files for this account only; existing commands are not overridden.' >/dev/tty || fail 'Local terminal required.'
+        fi
+    fi""")
     return text.encode()
 
 

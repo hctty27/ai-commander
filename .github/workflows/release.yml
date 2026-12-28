@@ -10,6 +10,8 @@ on:
       - '.github/scripts/release.py'
       - '.github/scripts/test_release.py'
       - '.github/scripts/build_release_channel.py'
+      - '.github/scripts/linux_cli_path_profiles.sh'
+      - '.github/scripts/test_linux_cli_path.py'
       - '.github/scripts/verify_channel_http.py'
       - '.github/scripts/mirror_release_r2.py'
       - 'cloud/download-edge/**'
@@ -55,6 +57,8 @@ jobs:
       - name: Package and signature regression fixtures
         run: |
           python3 .github/scripts/test_release.py
+          python3 .github/scripts/test_linux_cli_path.py
+          sudo -n "$(command -v python3)" .github/scripts/test_linux_cli_path.py
           node --test cloud/download-edge/worker.test.mjs
 
   integration:
