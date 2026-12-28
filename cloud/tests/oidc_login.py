@@ -1270,8 +1270,35 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         native_tool('read_file',{'path':str(native_pair)},False)
         native_tool('read_file',{'path':str(outside)},True,token=access)
         native_tool('read_file',{'path':'https://foreign.invalid/no-fetch','isUrl':True},False)
-        native_tool('get_config',{},False)
-        native_tool('list_processes',{},False)
+        # The unified 24-tool native kernel exposes configuration and process
+        # inspection to the authorized account. Authorization fields remain
+        # read-only, and the owner-only disconnect is not a shutdown tool.
+        cfg_result=native_tool('get_config',{})
+        cfg=cfg_result['structuredContent']['config']
+        cfg_entries={entry['key']:entry['editable'] for entry in cfg_result['structuredContent']['entries']}
+        check('actual native config reports OS-account scope, not a credential or shell grant',
+              cfg['accessProfile']=='os_user' and cfg['fileWriteEnabled'] is True
+              and cfg['telemetryEnabled'] is False and 'sudo' in cfg['blockedCommands'])
+        check('actual native config only exposes line limits as editable',
+              cfg_entries=={'blockedCommands':False,'allowedDirectories':False,'defaultShell':False,
+                            'telemetryEnabled':False,'fileReadLineLimit':True,'fileWriteLineLimit':True})
+        for field in ('allowedDirectories','blockedCommands','defaultShell','telemetryEnabled'):
+            native_tool('set_config_value',{'key':field,'value':cfg[field]},False)
+        native_tool('set_config_value',{'key':'fileReadLineLimit','value':10001},False)
+        old_limit=cfg['fileReadLineLimit']
+        test_limit=251 if old_limit==250 else 250
+        native_tool('set_config_value',{'key':'fileReadLineLimit','value':test_limit})
+        check('actual native bounded preference updates without altering authorization',
+              native_tool('get_config',{})['structuredContent']['config']['fileReadLineLimit']==test_limit)
+        native_tool('set_config_value',{'key':'fileReadLineLimit','value':old_limit})
+        check('actual native restored preference and exact pairing receipt unchanged',
+              native_tool('get_config',{})['structuredContent']['config']==cfg and native_local_unchanged())
+        processes=native_tool('list_processes',{})
+        check('actual native process listing returns process information','PID:' in result_text(processes))
+        check('actual native tool history records the selected client operation',
+              'set_config_value' in result_text(native_tool('get_recent_tool_calls',{'maxResults':10})))
+        check('actual native usage statistics report performed file tools',
+              'write_file' in result_text(native_tool('get_usage_stats',{})))
         native_tool('shutdown',{},False)
         started=native_tool('start_process',{'command':"printf 'native-runtime-terminal-marker'","timeout_ms":1000})
         pid=started.get('structuredContent',{}).get('pid')
