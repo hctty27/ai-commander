@@ -102,7 +102,9 @@ jobs:
           SOURCE_TREE="$(git rev-parse HEAD:agent)"
           export SOURCE SOURCE_TREE
           mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/dist"
-          git archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
+          git archive --format=tar -o "$RUNNER_TEMP/agent-export.tar" HEAD:agent
+          python -c "import sys, tarfile; tarfile.open(sys.argv[1], 'r').extractall(sys.argv[2], filter='data')" \
+            "$RUNNER_TEMP/agent-export.tar" "$RUNNER_TEMP/agent-export"
           python agent/scripts/package_agent.py pack \
             --platform windows \
             --root "$RUNNER_TEMP/agent-export" \
