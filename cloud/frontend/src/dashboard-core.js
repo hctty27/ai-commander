@@ -93,6 +93,13 @@ const zh={
   "Newer than the published stable version": "高于当前已发布稳定版",
   "No stable release listed": "暂无已列出的稳定版",
   "Manual upgrade only": "仅支持手动升级",
+  "Update to {version}": "更新至 {version}",
+  "Update device": "更新设备",
+  "Update": "更新",
+  "Update {name} to {version}? Remote access will pause while the device restarts.": "将 {name} 更新至 {version}？设备端程序重启时，远程连接会短暂中断。",
+  "Update requested. Check the version after reconnection.": "已请求更新，设备重新连接后请核对版本。",
+  "Update unavailable. Refresh the device list.": "更新已不可用，请刷新设备列表。",
+  "Update status unknown. Check the device before retrying.": "更新结果未确认，请先核对设备状态。",
   "Disconnect": "断开连接",
   "Revoke": "撤销授权",
   "Disconnect device": "断开设备连接",
@@ -235,7 +242,21 @@ function deviceRelease(d){
 async function deviceAction(kind,d){
  const epoch=sessionEpoch;
  try{
-  if(kind==='disconnect'){
+  if(kind==='update'){
+   if(!d.update || !devices.some(row=>row.id===d.id&&row.status==='online'&&row.update?.id===d.update.id)){
+    throw new UiError('Update unavailable. Refresh the device list.');
+   }
+   try{
+    const result=await request('/device/update','POST',{device_id:d.id,offer_id:d.update.id},undefined,epoch);
+    if(result?.status!=='requested'||result.version!==d.update.version)throw new UiError('Unexpected response');
+    message('Update requested. Check the version after reconnection.');
+   }catch(error){
+    ensureSession(epoch);
+    message(error instanceof UiError && [404,409].includes(error.values?.status)?
+     'Update unavailable. Refresh the device list.':'Update status unknown. Check the device before retrying.',true);
+   }
+   await refresh(undefined,epoch);
+  }else if(kind==='disconnect'){
    const result=await request('/device/disconnect','POST',{device_id:d.id},undefined,epoch);
    if(result.isError)throw new UiError('Device rejected disconnect');
    message('Disconnect requested');await refresh(undefined,epoch);

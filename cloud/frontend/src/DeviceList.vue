@@ -2,7 +2,7 @@
 import { nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
-type Device = { id: string; device_name: string; status: string; release_version?: string; platform?: string }
+type Device = { update?: { id: string; version: string }; id: string; device_name: string; status: string; release_version?: string; platform?: string }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 type Translate = (key: string, values?: Record<string, unknown>) => string
 const props = defineProps<{
@@ -10,7 +10,7 @@ const props = defineProps<{
   locale: string
   translate: Translate
   version: (device: Device) => VersionInfo
-  perform: (kind: 'disconnect' | 'revoke', device: Device) => Promise<void>
+  perform: (kind: 'disconnect' | 'revoke' | 'update', device: Device) => Promise<void>
 }>()
 const pending = reactive(new Set<string>())
 const key = (kind: string, id: string) => JSON.stringify([kind, id])
@@ -19,11 +19,25 @@ function label(text: string, values?: Record<string, unknown>) {
   void props.locale
   return props.translate(text, values)
 }
+function offer(device: Device) {
+  const target = device.update
+  if (device.status !== 'online' || !target || typeof target.id !== 'string' ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(target.id) ||
+      typeof target.version !== 'string' || !/^v\d{1,10}\.\d{1,10}\.\d{1,10}$/.test(target.version)) return
+  return target
+}
+function current(item: Selection) {
+  const device = props.devices.find(row => row.id === item.device.id)
+  if (!device) return false
+  if (item.kind !== 'update') return true
+  const next = offer(device)
+  return !!next && next.id === item.device.update?.id && next.version === item.device.update.version
+}
 function release(device: Device) {
   void props.locale
   return props.version(device)
 }
-type Selection = { kind: 'disconnect' | 'revoke'; device: Device }
+type Selection = { kind: 'disconnect' | 'revoke' | 'update'; device: Device }
 const selection = shallowRef<Selection|null>(null)
 const busy = ref(false)
 let returnTrigger: HTMLButtonElement|null = null
@@ -55,6 +69,7 @@ function dialogOpen(open: boolean) {
 async function execute() {
   const item=selection.value
   if(!item || busy.value)return
+  if(!current(item))return closeSelection()
   const k=key(item.kind,item.device.id)
   if(pending.has(k))return
   busy.value=true
@@ -68,9 +83,9 @@ async function execute() {
 }
 // If a refresh removes the selected device (including sign-out), close without
 // sending a new action. An already confirmed request retains its existing semantics.
-watch(()=>props.devices,devices=>{
+watch(()=>props.devices,()=>{
   const item=selection.value
-  if(item&&!devices.some(device=>device.id===item.device.id))closeSelection()
+  if(item&&!busy.value&&!current(item))closeSelection()
 })
 </script>
 <template>
@@ -102,6 +117,9 @@ watch(()=>props.devices,devices=>{
       <div class="row-version">
         <span class="version-label">{{ release(device).label }}</span>
         <a v-if="release(device).href" class="version-update" :href="release(device).href" target="_blank" rel="noreferrer">{{ release(device).link }}</a>
+        <button v-if="offer(device)" type="button" class="quiet device-update" :disabled="pending.has(key('update', device.id))" @click="ask('update',device,$event)">
+          {{ label('Update to {version}', {version:device.update?.version}) }}
+        </button>
         <span v-if="release(device).status" class="version-status">{{ release(device).status }}</span>
       </div>
       <div class="inline">
@@ -123,15 +141,16 @@ watch(()=>props.devices,devices=>{
         <div class="device-dialog-mark" :class="{ destructive: selection.kind==='revoke' }" aria-hidden="true">
           <svg viewBox="0 0 24 24" class="icon">
             <path v-if="selection.kind==='revoke'" d="M4 6h16M9 6V3h6v3M6 6l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13m-8 4v7m4-7v7"/>
+            <path v-else-if="selection.kind==='update'" d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
             <path v-else d="M12 2v10m-5-7a9 9 0 1 0 10 0"/>
           </svg>
         </div>
-        <AlertDialogTitle>{{ label(selection.kind==='revoke'?'Revoke device access':'Disconnect device') }}</AlertDialogTitle>
-        <AlertDialogDescription>{{ label(selection.kind==='revoke'?'Revoke access for {name}? A new pairing will be required.':'Stop remote access to {name}?',{name:selection.device.device_name}) }}</AlertDialogDescription>
+        <AlertDialogTitle>{{ label(selection.kind==='update'?'Update device':selection.kind==='revoke'?'Revoke device access':'Disconnect device') }}</AlertDialogTitle>
+        <AlertDialogDescription>{{ label(selection.kind==='update'?'Update {name} to {version}? Remote access will pause while the device restarts.':selection.kind==='revoke'?'Revoke access for {name}? A new pairing will be required.':'Stop remote access to {name}?',{name:selection.device.device_name,version:selection.device.update?.version}) }}</AlertDialogDescription>
         <div class="device-dialog-actions">
           <AlertDialogCancel id="device-action-cancel" class="ghost" type="button" :disabled="busy">{{ label('Cancel') }}</AlertDialogCancel>
           <button id="device-action-confirm" type="button" :class="selection.kind==='revoke'?'destructive-action':'primary'" :disabled="busy" @click="execute">
-            {{ label(selection.kind==='revoke'?'Revoke':'Disconnect') }}
+            {{ label(selection.kind==='update'?'Update':selection.kind==='revoke'?'Revoke':'Disconnect') }}
           </button>
         </div>
       </AlertDialogContent>
