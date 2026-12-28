@@ -7,28 +7,33 @@ tag, publishes a release, or downloads a package.
 """
 import argparse, gzip, hashlib, io, json, os, pathlib, re, stat, struct, tarfile, tomllib, zipfile
 
-TAG = "v0.3.0"
-VERSION = TAG[1:]
-SPECS = {
-    "linux": (
-        f"ai-commander-{TAG}-linux-x86_64-agent.tar.gz", "linux-x86_64-musl",
-        {"agent": None},
-        {"install-linux.sh": "scripts/install-linux.sh", "device-install.md": "docs/device-install.md", "LICENSE": "LICENSE"},
-    ),
-    "windows": (
-        f"ai-commander-{TAG}-windows-x64-agent.zip", "windows-x64",
-        {"agent.exe": 3, "agent-tray.exe": 2},
-        {"windows-boot-task.ps1": "scripts/windows-boot-task.ps1", "windows-os-user-boot-task.ps1": "scripts/windows-os-user-boot-task.ps1",
-         "windows-device-install.md": "docs/windows-device-install.md", "LICENSE": "LICENSE"},
-    ),
-}
-NOTES = (
-    "# AI Commander v0.3.0\n"
-    "Independent Rust Agent; not the official Desktop Commander hosted service.\n"
-    "Standalone local MCP stdio uses the current locally authorized OS account and the currently supported 24-tool native kernel, with no Cloud login or pairing. Remote mode remains separate.\n"
-    "Linux installed update command verifies a selected immutable installer and asks for explicit local confirmation; one-click install preserves the supported exact prior pairing/access scope.\n"
-    "Actual ordinary and root consent remain distinct. Root is actual machine authority, not a sandbox. Hosted isolated tests do not certify actual unattended Windows reboot or Linux full-system reboot.\n"
-).encode("utf-8")
+TAG = ""
+VERSION = ""
+def configure(tag):
+    global TAG, VERSION, SPECS, NOTES
+    assert re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag) and tag != "v0.0.0"
+    TAG, VERSION = tag, tag[1:]
+    SPECS = {
+        "linux": (
+            f"ai-commander-{TAG}-linux-x86_64-agent.tar.gz", "linux-x86_64-musl",
+            {"agent": None},
+            {"install-linux.sh": "scripts/install-linux.sh", "device-install.md": "docs/device-install.md", "LICENSE": "LICENSE"},
+        ),
+        "windows": (
+            f"ai-commander-{TAG}-windows-x64-agent.zip", "windows-x64",
+            {"agent.exe": 3, "agent-tray.exe": 2},
+            {"windows-boot-task.ps1": "scripts/windows-boot-task.ps1", "windows-os-user-boot-task.ps1": "scripts/windows-os-user-boot-task.ps1",
+             "windows-device-install.md": "docs/windows-device-install.md", "LICENSE": "LICENSE"},
+        ),
+    }
+    NOTES = (
+        f"# AI Commander {TAG}\n"
+        "Independent Rust Agent; not the official Desktop Commander hosted service.\n"
+        "Standalone local MCP stdio uses the current locally authorized OS account and the currently supported 24-tool native kernel, with no Cloud login or pairing. Remote mode remains separate.\n"
+        "Linux installed update command verifies a selected immutable installer and asks for explicit local confirmation; one-click install preserves the supported exact prior pairing/access scope.\n"
+        "Actual ordinary and root consent remain distinct. Root is actual machine authority, not a sandbox. Hosted isolated tests do not certify actual unattended Windows reboot or Linux full-system reboot.\n"
+    ).encode("utf-8")
+
 FORBIDDEN = {"rusqlite", "libsqlite3-sys", "axum", "axum-server", "rmcp", "oxide-auth", "oxide-auth-axum", "openidconnect"}
 
 def sha(raw):
@@ -137,12 +142,14 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("operation",choices=["pack","verify"])
     parser.add_argument("--platform",choices=["linux","windows"],required=True)
+    parser.add_argument("--version", help="Stable tag, defaults to the exported Cargo package version")
     parser.add_argument("--root",type=pathlib.Path,required=True)
     parser.add_argument("--bin-dir",type=pathlib.Path)
     parser.add_argument("--out",type=pathlib.Path,required=True)
     parser.add_argument("--extract",type=pathlib.Path)
     parser.add_argument("--record",type=pathlib.Path)
     args=parser.parse_args()
+    configure(args.version or "v" + tomllib.loads((args.root / "Cargo.toml").read_text())["package"]["version"])
     if args.operation=="pack":
         assert args.bin_dir is not None and args.extract is None and args.record is None
         pack(args.platform,args.root.resolve(strict=True),args.bin_dir,args.out)

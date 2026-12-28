@@ -1,0 +1,411 @@
+name: Release AI Commander
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/v030-integration.yml'
+      - '.github/scripts/**'
+      - 'agent/scripts/package_agent.py'
+      - 'agent/scripts/sign_release.py'
+      - 'cloud/scripts/package_cloud.py'
+      - 'cloud/Dockerfile.release'
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sequence: ${{ steps.version.outputs.sequence }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate version and source
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$GITHUB_REF_TYPE" = tag
+            git merge-base --is-ancestor HEAD origin/main
+            python3 .github/scripts/release.py validate --tag "$GITHUB_REF_NAME" --github-output "$GITHUB_OUTPUT"
+          else
+            python3 .github/scripts/release.py validate --github-output "$GITHUB_OUTPUT"
+          fi
+      - name: Package and signature regression fixtures
+        run: python3 .github/scripts/test_release.py
+
+  integration:
+    needs: prepare
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/v030-integration.yml
+
+  agent-linux:
+    needs: prepare
+    if: github.event_name != 'pull_request'
+    env:
+      AIC_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: release-agent-linux-musl
+      - name: Build static musl Agent
+        working-directory: agent
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -eu
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin agent
+          file target/x86_64-unknown-linux-musl/release/agent
+          ! readelf -l target/x86_64-unknown-linux-musl/release/agent | grep -q INTERP
+      - name: Pack and verify immutable Linux Agent archive
+        run: |
+          set -eu
+          SOURCE="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD:agent)"
+          export SOURCE SOURCE_TREE
+          mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/dist"
+          git archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
+          python3 agent/scripts/package_agent.py pack \
+            --version "$AIC_RELEASE_VERSION" --platform linux \
+            --root "$RUNNER_TEMP/agent-export" \
+            --bin-dir agent/target/x86_64-unknown-linux-musl/release \
+            --out "$RUNNER_TEMP/dist"
+          python3 agent/scripts/package_agent.py verify \
+            --version "$AIC_RELEASE_VERSION" --platform linux \
+            --root "$RUNNER_TEMP/agent-export" \
+            --out "$RUNNER_TEMP/dist" \
+            --record "$RUNNER_TEMP/dist/linux-agent.record.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-agent-linux
+          path: |
+            ${{ runner.temp }}/dist/ai-commander-${{ needs.prepare.outputs.version }}-linux-x86_64-agent.tar.gz
+            ${{ runner.temp }}/dist/linux-agent.record.json
+          retention-days: 30
+
+  agent-windows:
+    needs: prepare
+    if: github.event_name != 'pull_request'
+    env:
+      AIC_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: release-agent-windows
+      - name: Build Windows x64 Agent and Tray
+        working-directory: agent
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release --bin agent --bin agent-tray
+          if ($LASTEXITCODE) { throw 'Windows release build failed' }
+      - name: Pack and verify immutable Windows Agent archive
+        shell: bash
+        run: |
+          set -eu
+          SOURCE="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD:agent)"
+          export SOURCE SOURCE_TREE
+          mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/dist"
+          git archive --format=tar -o "$RUNNER_TEMP/agent-export.tar" HEAD:agent
+          python -c "import sys, tarfile; tarfile.open(sys.argv[1], 'r').extractall(sys.argv[2], filter='data')" \
+            "$RUNNER_TEMP/agent-export.tar" "$RUNNER_TEMP/agent-export"
+          python agent/scripts/package_agent.py pack \
+            --version "$AIC_RELEASE_VERSION" --platform windows \
+            --root "$RUNNER_TEMP/agent-export" \
+            --bin-dir agent/target/release \
+            --out "$RUNNER_TEMP/dist"
+          python agent/scripts/package_agent.py verify \
+            --version "$AIC_RELEASE_VERSION" --platform windows \
+            --root "$RUNNER_TEMP/agent-export" \
+            --out "$RUNNER_TEMP/dist" \
+            --record "$RUNNER_TEMP/dist/windows-agent.record.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-agent-windows
+          path: |
+            ${{ runner.temp }}/dist/ai-commander-${{ needs.prepare.outputs.version }}-windows-x64-agent.zip
+            ${{ runner.temp }}/dist/windows-agent.record.json
+          retention-days: 30
+
+  cloud-server:
+    needs: prepare
+    if: github.event_name != 'pull_request'
+    env:
+      AIC_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cloud
+          key: release-cloud-linux-musl
+      - name: Build static musl Cloud server
+        working-directory: cloud
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -eu
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin server
+          file target/x86_64-unknown-linux-musl/release/server
+          ! readelf -l target/x86_64-unknown-linux-musl/release/server | grep -q INTERP
+      - name: Pack and verify immutable Cloud server archive
+        run: |
+          set -eu
+          SOURCE="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          export SOURCE SOURCE_TREE
+          mkdir -p "$RUNNER_TEMP/cloud-export" "$RUNNER_TEMP/dist"
+          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/cloud-export"
+          python3 cloud/scripts/package_cloud.py pack --version "$AIC_RELEASE_VERSION" \
+            --root "$RUNNER_TEMP/cloud-export" \
+            --bin-dir cloud/target/x86_64-unknown-linux-musl/release \
+            --out "$RUNNER_TEMP/dist"
+          python3 cloud/scripts/package_cloud.py verify --version "$AIC_RELEASE_VERSION" \
+            --root "$RUNNER_TEMP/cloud-export" \
+            --out "$RUNNER_TEMP/dist" \
+            --record "$RUNNER_TEMP/dist/linux-server.record.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-cloud-server
+          path: |
+            ${{ runner.temp }}/dist/ai-commander-${{ needs.prepare.outputs.version }}-linux-x86_64-server.tar.gz
+            ${{ runner.temp }}/dist/linux-server.record.json
+          retention-days: 30
+
+  assemble:
+    needs: [prepare, agent-linux, agent-windows, cloud-server, integration]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SEQUENCE: ${{ needs.prepare.outputs.sequence }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: Re-verify all three exact artifacts against this source and run
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          export SOURCE="$(git rev-parse HEAD)"
+          mkdir -p "$RUNNER_TEMP/agent-export" "$RUNNER_TEMP/cloud-export"
+          git archive HEAD:agent | tar -xf - -C "$RUNNER_TEMP/agent-export"
+          git archive HEAD:cloud | tar -xf - -C "$RUNNER_TEMP/cloud-export"
+          export SOURCE_TREE="$(git rev-parse HEAD:agent)"
+          for platform in linux windows; do
+            python3 agent/scripts/package_agent.py verify --version "$VERSION" --platform "$platform" --root "$RUNNER_TEMP/agent-export" --out "$dist" --record "$RUNNER_TEMP/$platform-agent.record.json"
+            cmp "$dist/$platform-agent.record.json" "$RUNNER_TEMP/$platform-agent.record.json"
+          done
+          export SOURCE_TREE="$(git rev-parse HEAD:cloud)"
+          python3 cloud/scripts/package_cloud.py verify --version "$VERSION" --root "$RUNNER_TEMP/cloud-export" --out "$dist" --record "$RUNNER_TEMP/linux-server.record.json"
+          cmp "$dist/linux-server.record.json" "$RUNNER_TEMP/linux-server.record.json"
+      - name: Sign official release or isolated dry-run manifest
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY_PEM: ${{ github.event_name == 'push' && secrets.RELEASE_SIGNING_KEY_PEM || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dist="$RUNNER_TEMP/dist"
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test -n "$RELEASE_SIGNING_KEY_PEM" || { echo "::error::Missing RELEASE_SIGNING_KEY_PEM"; exit 1; }
+            printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$key"
+            key_id="4a08f93ef35adf60789b86663920bd0c76bd3def4f3adf747353eb3c93d13bef"
+          else
+            openssl genpkey -algorithm ED25519 -out "$key"
+            key_id="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | sha256sum | cut -d ' ' -f1)"
+          fi
+          python3 agent/scripts/sign_release.py sign --key "$key" --expected-key-id "$key_id" --version "$VERSION" --sequence "$SEQUENCE" --valid-days 30 --linux-archive "$dist/ai-commander-$VERSION-linux-x86_64-agent.tar.gz" --windows-archive "$dist/ai-commander-$VERSION-windows-x64-agent.zip" --output "$dist/official-release.json"
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then args+=(--published); fi
+          python3 .github/scripts/release.py manifest --tag "$VERSION" --dist "$dist" --run-id "$GITHUB_RUN_ID" --key-id "$key_id" "${args[@]}"
+          (cd "$dist" && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  cloud-image:
+    needs: [prepare, assemble]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: ${{ runner.temp }}/dist
+      - name: Build the Cloud image from verified release bytes
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c SHA256SUMS
+          mkdir "$RUNNER_TEMP/image"
+          tar -xOf "ai-commander-$VERSION-linux-x86_64-server.tar.gz" server > "$RUNNER_TEMP/image/server"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "image/server"
+          manifest = json.loads(pathlib.Path("release-manifest.json").read_text())
+          cloud = next(p for p in manifest["packages"] if p["name"].endswith("-server.tar.gz"))
+          assert hashlib.sha256(path.read_bytes()).hexdigest() == cloud["members"]["server"]
+          assert path.stat().st_size == cloud["member_sizes"]["server"]
+          PY
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" --label "org.opencontainers.image.version=$VERSION" -t "$IMAGE:$VERSION" -f "$GITHUB_WORKSPACE/cloud/Dockerfile.release" "$RUNNER_TEMP/image"
+      - name: Verify non-root image and isolated loopback startup
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE:$VERSION")" = '65532:65532'
+          cid="$(docker run -d --network none --read-only -e "AIC_TEST_OWNER_TOKEN=$(openssl rand -hex 32)" "$IMAGE:$VERSION" 127.0.0.1:8765)"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          for i in $(seq 1 20); do
+            if docker logs "$cid" 2>&1 | grep -q 'AI Commander isolated preview on 127.0.0.1:8765'; then break; fi
+            sleep 1
+          done
+          docker logs "$cid" 2>&1 | grep -q 'AI Commander isolated preview on 127.0.0.1:8765'
+          test "$(docker inspect --format '{{.State.Running}}' "$cid")" = true
+          docker cp "$cid:/server" "$RUNNER_TEMP/container-server"
+          cmp "$RUNNER_TEMP/container-server" "$RUNNER_TEMP/image/server"
+      - name: Push versioned Cloud image to GHCR
+        id: push
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            docker pull "$IMAGE:$VERSION"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:$VERSION")" = "$(git rev-parse HEAD)"
+            test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE:$VERSION")" = '65532:65532'
+            test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$IMAGE:$VERSION")" = '["/server"]'
+            prior="$(docker create "$IMAGE:$VERSION")"
+            trap 'docker rm "$prior" >/dev/null; docker logout ghcr.io >/dev/null' EXIT
+            docker cp "$prior:/server" "$RUNNER_TEMP/prior-server"
+            cmp "$RUNNER_TEMP/prior-server" "$RUNNER_TEMP/image/server"
+            echo "Existing version has matching source and release binary; reusing without overwriting"
+          else
+            docker push "$IMAGE:$VERSION"
+          fi
+          digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$VERSION" | grep "^$IMAGE@sha256:" | cut -d@ -f2)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [prepare, assemble, cloud-image]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publication
+      cancel-in-progress: false
+    env:
+      CLOUD_IMAGE_DIGEST: ${{ needs.cloud-image.outputs.digest }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SEQUENCE: ${{ needs.prepare.outputs.sequence }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: ${{ runner.temp }}/dist
+      - name: Publish the verified release exactly once
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c SHA256SUMS
+          if gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing to overwrite"
+            exit 1
+          fi
+          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          python3 - "$latest" "$VERSION" <<'PY'
+          import re, sys
+          def version(raw):
+              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", raw):
+                  raise SystemExit("latest tag must be a stable version")
+              return tuple(map(int, raw[1:].split(".")))
+          if version(sys.argv[2]) <= version(sys.argv[1]):
+              raise SystemExit("release version must advance the latest stable tag")
+          PY
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+          digest = os.environ["CLOUD_IMAGE_DIGEST"]
+          assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+          path = pathlib.Path("release-manifest.json")
+          data = json.loads(path.read_text())
+          data["cloud_image"] = f"ghcr.io/{os.environ['GITHUB_REPOSITORY']}@{digest}"
+          data["cloud_image_tag"] = f"ghcr.io/{os.environ['GITHUB_REPOSITORY']}:{os.environ['VERSION']}"
+          path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+          sums = pathlib.Path("SHA256SUMS")
+          lines = sums.read_text().splitlines()
+          sums.write_text("\n".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  release-manifest.json" if line.endswith("  release-manifest.json") else line for line in lines) + "\n")
+          PY
+          sha256sum -c SHA256SUMS
+          printf '%s\n' "Cloud image: ghcr.io/$GITHUB_REPOSITORY@$CLOUD_IMAGE_DIGEST" "Verified build and integration run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "Published packages are immutable. The signed update manifest and package hashes are included. Deploy Cloud and activate the corresponding immutable installer/release policy separately." > notes.md
+          gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander $VERSION" --generate-notes --notes-file notes.md "ai-commander-$VERSION-linux-x86_64-agent.tar.gz" "ai-commander-$VERSION-windows-x64-agent.zip" "ai-commander-$VERSION-linux-x86_64-server.tar.gz" release-manifest.json official-release.json SHA256SUMS
+          gh release edit "$VERSION" -R "$GITHUB_REPOSITORY" --draft=false --latest

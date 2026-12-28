@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Synthetic package/provenance regression; no production key or publication."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from release import ROOT, PINNED_KEY, numbers, sequence, validate
+
+
+def cmd(*args, env=None, cwd=None, fail=False):
+    result = subprocess.run(args, env=env, cwd=cwd, text=True, capture_output=True)
+    assert (result.returncode != 0) == fail, (args, result.stdout, result.stderr)
+    return result.stdout.strip()
+
+
+def py(path, *args, **kw):
+    return cmd(sys.executable, str(ROOT / path), *map(str, args), **kw)
+
+
+def write(root, path, text):
+    p = root / path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+def elf(tag):
+    data = bytearray(256)
+    data[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", data, 18, 0x3e)
+    data[128:128+len(tag)] = tag.encode()
+    return data
+
+
+def pe(tag, subsystem):
+    data = bytearray(512)
+    data[:2] = b"MZ"
+    off = 64
+    struct.pack_into("<I", data, 0x3c, off)
+    data[off:off+4] = b"PE\0\0"
+    struct.pack_into("<H", data, off+4, 0x8664)
+    struct.pack_into("<H", data, off+24, 0x20b)
+    struct.pack_into("<H", data, off+24+68, subsystem)
+    data[256:256+len(tag)] = tag.encode()
+    return data
+
+
+def fixture(tag):
+    version = tag[1:]
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t) / "source"
+        root.mkdir()
+        for path, name in (("agent/Cargo.toml","ai-commander"), ("agent/protocol/Cargo.toml","ai-commander-protocol"), ("cloud/Cargo.toml","ai-commander-cloud")):
+            write(root, path, f'[package]\nname="{name}"\nversion="{version}"\n')
+        for component, name in (("agent","ai-commander"),("cloud","ai-commander-cloud")):
+            write(root, f"{component}/Cargo.lock", "".join(f'[[package]]\nname="{n}"\nversion="{version}"\n' for n in (name,"ai-commander-protocol")))
+        for path in ("agent/scripts/install-linux.sh","agent/docs/device-install.md","agent/LICENSE","agent/scripts/windows-boot-task.ps1","agent/scripts/windows-os-user-boot-task.ps1","agent/docs/windows-device-install.md","cloud/README.md","cloud/docs/oauth-design.md","cloud/LICENSE"):
+            write(root,path,"synthetic fixture: "+path+"\n")
+        cmd("git","init","-q",cwd=root)
+        cmd("git","add",".",cwd=root)
+        cmd("git","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","fixture",cwd=root)
+        validate(root, tag)
+        other = "v8.9.0" if tag != "v8.9.0" else "v8.9.1"
+        py(".github/scripts/release.py","--root",root,"validate","--tag",other,fail=True)
+        dist = Path(t)/"dist"
+        bins = Path(t)/"bin"
+        bins.mkdir()
+        (bins/"agent").write_bytes(elf(tag))
+        (bins/"server").write_bytes(elf(tag))
+        (bins/"agent.exe").write_bytes(pe(tag,3))
+        (bins/"agent-tray.exe").write_bytes(pe(tag,2))
+        source = cmd("git","rev-parse","HEAD",cwd=root)
+        env = dict(os.environ, SOURCE=source, GITHUB_RUN_ID="123", AIC_PACKAGE_BUILD_RUN="123")
+        for component, platform, record in (("agent","linux","linux-agent"),("agent","windows","windows-agent"),("cloud",None,"linux-server")):
+            script = f"{component}/scripts/package_{component}.py"
+            env["SOURCE_TREE"] = cmd("git","rev-parse",f"HEAD:{component}",cwd=root)
+            options = ["--root",root/component,"--out",dist]
+            if platform is not None:
+                options += ["--platform",platform]
+            py(script,"pack",*options,"--bin-dir",bins,env=env)
+            py(script,"verify",*options,"--version",tag,"--record",dist/f"{record}.record.json",env=env)
+            py(script,"verify",*options,"--version",other,env=env,fail=True)
+        key=Path(t)/"ephemeral.pem"
+        key_id = None
+        cmd("openssl","genpkey","-algorithm","ED25519","-out",str(key))
+        record = subprocess.check_output(["openssl","pkey","-in",str(key),"-pubout","-outform","DER"])
+        key_id=hashlib.sha256(record[-32:]).hexdigest()
+        linux=dist/f"ai-commander-{tag}-linux-x86_64-agent.tar.gz"
+        windows=dist/f"ai-commander-{tag}-windows-x64-agent.zip"
+        sign_args=["sign","--key",key,"--version",tag,"--sequence",sequence(tag),"--linux-archive",linux,"--windows-archive",windows,"--output",dist/"official-release.json"]
+        py("agent/scripts/sign_release.py",*sign_args,"--expected-key-id",PINNED_KEY,fail=True)
+        py("agent/scripts/sign_release.py",*sign_args,"--expected-key-id",key_id)
+        args=["--root",root,"manifest","--tag",tag,"--run-id","123","--dist",dist,"--key-id",key_id]
+        py(".github/scripts/release.py",*args)
+        py(".github/scripts/release.py",*args,"--published",fail=True)
+        data=json.loads((dist/"release-manifest.json").read_text())
+        assert data["version"]==tag and not data["published"] and not data["installer_channel_activated"] and len(data["packages"])==3
+        cmd("sha256sum","-c","SHA256SUMS",cwd=dist)
+        with linux.open("ab") as handle:
+            handle.write(b"tampered")
+        py(".github/scripts/release.py",*args,fail=True)
+        print(f"PASS {tag}: three packages, provenance, signed pins, mismatches rejected")
+
+
+if __name__ == "__main__":
+    for bad in ("v0.0.0","0.3.1","v00.3.1","v0.3.1-preview","v0.3.1/evil"):
+        try:
+            numbers(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(bad)
+    assert sequence("v0.3.1") > sequence("v0.3.0")
+    assert sequence("v1.0.0") > sequence("v0.9.999")
+    fixture("v0.3.0")
+    fixture("v0.3.1")
+    fixture("v1.2.3")

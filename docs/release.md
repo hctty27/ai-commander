@@ -1,0 +1,54 @@
+# Release workflow
+
+The Agent and Cloud publish from the same stable tag. A normal PR or main
+push never publishes a package or changes production. A manual run of
+**Release AI Commander** is a full non-publishing dry run, including an isolated
+ephemeral signing key and a local Cloud Docker image.
+
+## Publish a stable version
+
+1. Update `agent/Cargo.toml`, `agent/protocol/Cargo.toml`, `cloud/Cargo.toml`
+   and their corresponding local-package entries in both lockfiles to the new
+   version. Run the normal PR CI and merge to main. Check version consistency:
+   `python3 .github/scripts/release.py validate --tag v0.3.1`.
+2. Once the desired commit is on main, create the stable tag and push it:
+   ```sh
+   git tag v0.3.1
+   git push origin v0.3.1
+   ```
+3. **Release AI Commander** validates that the tag matches all manifests and
+   lockfiles and points to main history. It builds Linux x86_64 musl Agent,
+   Windows x64 Agent/tray, and Linux x86_64 musl Cloud packages in parallel with
+   the full six-job integration workflow. It re-verifies the exact artifact
+   bytes and source/run provenance before signing.
+4. Configure the existing matching Ed25519 private key once as the repository
+   secret `RELEASE_SIGNING_KEY_PEM` (never commit it). The workflow requires the
+   pinned publisher key identity; an absent/mismatched key prevents publication.
+   The signed `official-release.json`, release manifest and SHA256SUMS accompany
+   the exact packages. Release sequences are derived monotonically from stable
+   version components (21 bits per component); do not use larger arbitrary
+   sequences when manually refreshing a signature.
+5. A Cloud Docker image is built from the exact verified server binary, runs
+   as UID/GID 65532 like the current deployment, and passes an isolated
+   startup/byte-identity check. The tag is pushed to
+   `ghcr.io/hctty27/ai-commander:v0.3.1`, and the OCI digest is recorded in the
+   GitHub Release. The package must be accessible by the deployment host
+   (configure GitHub Packages visibility or pull credentials once as required).
+6. The release is first created as a draft with all assets, then made latest
+   stable. Existing published versions are never overwritten. No manual
+   build-run IDs are required.
+
+The historical v0.3.0 release workflow and immutable historical installer
+snapshots are retained for provenance. The new workflow does **not** mutate
+production or change the published installation aliases; Cloud deployment and
+activation of the corresponding versioned installer snapshots and signed
+release policy remain separate operations. An artifact-only release is not proof
+of a reboot or production deployment.
+
+## Deploy Cloud separately
+
+Use the released OCI digest from `release-manifest.json`, with the existing
+Compose configuration, persistent database/TLS volumes, network and environment.
+Remove the old local `build:` entry only when switching a deployment to the
+registry image. Preserve its service arguments and credentials. Pull the pinned
+image and recreate just the relay service during an approved maintenance window.

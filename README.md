@@ -40,3 +40,5 @@ python3 agent/tests/local_stdio_prototype.py
 - Agent install & usage: [agent/README.md](agent/README.md), [agent/docs/device-install.md](agent/docs/device-install.md), [agent/docs/windows-device-install.md](agent/docs/windows-device-install.md)
 - Cloud deployment & OAuth: [cloud/README.md](cloud/README.md), [cloud/docs/oauth-design.md](cloud/docs/oauth-design.md)
 - Upstream parity & benchmarks: [agent/docs/upstream-parity.md](agent/docs/upstream-parity.md), [agent/docs/performance-benchmark.md](agent/docs/performance-benchmark.md)
+
+- Publishing stable releases and Cloud images: [Release workflow](docs/release.md).
