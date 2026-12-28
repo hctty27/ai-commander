@@ -26,8 +26,12 @@ Supported local tool inventory is the currently verified 24-tool native kernel (
 The one-click Linux installer installs a current-account command in `~/.local/bin/ai-commander` after successful setup. Its target is the actual private installed Agent, not another account or a separately elevated process.
 
 ```sh
+ai-commander version
 ai-commander update
 ```
+
+The version command prints the exact installed release stamp without contacting
+the Cloud or changing any local state.
 
 If your shell does not include `~/.local/bin` in PATH, run:
 

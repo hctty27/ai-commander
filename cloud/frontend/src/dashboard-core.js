@@ -93,6 +93,7 @@ const zh={
   "Newer than the published stable version": "高于当前已发布稳定版",
   "No stable release listed": "暂无已列出的稳定版",
   "Manual upgrade only": "仅支持手动升级",
+  "Use the tray to update once to {version}": "请先从托盘更新至 {version}",
   "Update to {version}": "更新至 {version}",
   "Update device": "更新设备",
   "Update": "更新",
@@ -222,7 +223,12 @@ function deviceRelease(d){
  // Stable releases differ by platform; the device wire reports only a version.
  // Never infer OS from a name, a version, or a browser/device request.
  if(tag.channel==='Stable'){
-  return {label:t('{version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
+  const stable={label:t('{version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
+  const manual=parseReleaseTag(d.manual_update_version);
+  if(d.platform==='windows'&&!d.update&&manual?.channel==='Stable'&&compareReleaseTags(tag,manual)<0){
+   stable.status=t('Use the tray to update once to {version}',{version:d.manual_update_version});
+  }
+  return stable;
  }
  // Preview notices remain advisory and compare only that same channel.
  const publishedRelease=publishedReleases[tag.channel];
