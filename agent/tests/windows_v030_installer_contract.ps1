@@ -1,4 +1,4 @@
-# Test-only exact candidate installer contract. Product pin remains disabled.
+﻿# Test-only exact candidate installer contract. Product pin remains disabled.
 param([string]$Path='scripts/install-remote-windows-v0.3.0-candidate.ps1')
 $ErrorActionPreference='Stop'
 $raw=[IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).Path,[Text.UTF8Encoding]::new($false,$true))

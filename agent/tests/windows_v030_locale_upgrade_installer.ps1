@@ -1,4 +1,4 @@
-# Actual v0.2.3 public installed receipt -> v0.3.0 synthetic future package.
+﻿# Actual v0.2.3 public installed receipt -> v0.3.0 synthetic future package.
 # Product startup task registration is real. Hosted synthetic account lacks
 # a WTS interactive sign-in, so exact rollback is the expected honest result.
 param([Parameter(Mandatory=$true)][string]$Agent,[Parameter(Mandatory=$true)][string]$Tray)

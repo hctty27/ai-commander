@@ -1187,7 +1187,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             assert st == 200
             return next(row for row in rows if row['id']==native_id).get('update')
         runtime_proc,runtime_output=start_native_runtime()
-        check('without local update consent the owner sees no offer', current_offer() is None)
+        if update_test:
+            default_offer = current_offer()
+            check('default-on device advertises signed stable update without a consent file',
+                  default_offer and set(default_offer)=={'id','version'} and default_offer['version']=='v0.3.1')
+        else:
+            check('without release policy the owner sees no offer', current_offer() is None)
         with RawFullWs(native_token,()) as w:
             check('activated exact bound token cannot downgrade to legacy wire',w.status==403)
         with RawFullWs(native_token,runtime_header) as w:
