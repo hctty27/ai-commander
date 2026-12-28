@@ -1,9 +1,9 @@
 # Release workflow
 
 The Agent and Cloud publish from the same stable tag. A normal PR or main
-push never publishes a package or changes production. A manual run of
-**Release AI Commander** is a full non-publishing dry run, including an isolated
-ephemeral signing key and a local Cloud Docker image.
+push never publishes a package or changes production. A manual run or a PR that changes the release pipeline is a full non-publishing
+dry run, including an isolated ephemeral signing key and a local Cloud Docker
+image. Routine product-only PRs do not trigger this release workflow.
 
 ## Publish a stable version
 

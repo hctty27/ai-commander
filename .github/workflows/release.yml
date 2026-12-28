@@ -48,12 +48,10 @@ jobs:
 
   integration:
     needs: prepare
-    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/v030-integration.yml
 
   agent-linux:
     needs: prepare
-    if: github.event_name != 'pull_request'
     env:
       AIC_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     runs-on: ubuntu-24.04
@@ -107,7 +105,6 @@ jobs:
 
   agent-windows:
     needs: prepare
-    if: github.event_name != 'pull_request'
     env:
       AIC_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     runs-on: windows-latest
@@ -162,7 +159,6 @@ jobs:
 
   cloud-server:
     needs: prepare
-    if: github.event_name != 'pull_request'
     env:
       AIC_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     runs-on: ubuntu-24.04
@@ -215,6 +211,7 @@ jobs:
   assemble:
     needs: [prepare, agent-linux, agent-windows, cloud-server, integration]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SEQUENCE: ${{ needs.prepare.outputs.sequence }}
@@ -280,6 +277,7 @@ jobs:
   cloud-image:
     needs: [prepare, assemble]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -356,6 +354,7 @@ jobs:
     needs: [prepare, assemble, cloud-image]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     concurrency:
