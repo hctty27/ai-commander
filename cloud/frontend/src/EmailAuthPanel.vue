@@ -53,7 +53,7 @@ async function perform(){
   const normalized=email.value.trim()
   if(fields.value.email&&(!normalized||emailField.value?.validity.typeMismatch)){await fieldError('email','Enter a valid email address.');return}
   if(fields.value.password&&!password.value){await fieldError('password',view.value==='login'?'Enter your password.':'Enter your new password.');return}
-  if(fields.value.confirm&&!validNewPassword(password.value)){await fieldError('password','Use 15–256 characters for your password.');return}
+  if(fields.value.confirm&&!validNewPassword(password.value)){await fieldError('password','Use 8–256 characters for your password.');return}
   if(fields.value.confirm&&confirmPassword.value!==password.value){await fieldError('confirm','Passwords must match.');return}
   const mode=view.value,rev=++generation
   const locale=props.locale==='zh-CN'?'zh-CN':'en'
@@ -67,7 +67,7 @@ async function perform(){
     const result=await props.submit(action)
     if(rev!==generation)return
     if(result.result==='error'){
-      const safe={invalid_credentials:'Email or password is incorrect.',invalid_link:'This link is invalid or has expired.',invalid_password:'Use 15–256 characters for your password.',account_switch_required:'Sign out before switching accounts.',rate_limited:'Too many attempts. Please try again later.',unavailable:'Request failed. Please try again.'}[result.reason]
+      const safe={invalid_credentials:'Email or password is incorrect.',invalid_link:'This link is invalid or has expired.',invalid_password:'Use 8–256 characters for your password.',account_switch_required:'Sign out before switching accounts.',rate_limited:'Too many attempts. Please try again later.',unavailable:'Request failed. Please try again.'}[result.reason]
       props.report(safe??'Request failed. Please try again.')
       return
     }

@@ -143,9 +143,9 @@ fn valid_time(now: i64) -> Result<()> {
     );
     Ok(())
 }
-fn valid_password(value: &str) -> bool {
+pub(crate) fn valid_password(value: &str) -> bool {
     let chars = value.chars().count();
-    (15..=256).contains(&chars) && value.len() <= 1024 && !value.contains('\0')
+    (8..=256).contains(&chars) && value.len() <= 1024 && !value.contains('\0')
 }
 
 // No Debug implementation for any value containing a raw secret or PHC hash.
@@ -166,7 +166,7 @@ fn engine() -> Argon2<'static> {
 fn hash_sync(value: &str) -> Result<PasswordDigest> {
     ensure!(
         valid_password(value),
-        "password must contain 15–256 characters"
+        "password must contain 8–256 characters"
     );
     let mut salt_bytes = Zeroizing::new([0u8; 16]);
     OsRng.fill_bytes(&mut *salt_bytes);
@@ -215,7 +215,7 @@ impl PasswordEngine {
         let password = Zeroizing::new(password);
         ensure!(
             valid_password(password.as_str()),
-            "password must contain 15–256 characters"
+            "password must contain 8–256 characters"
         );
         let permit = self
             .permits
@@ -778,7 +778,7 @@ mod tests {
     use std::{fs, path::PathBuf, time::Instant};
 
     const NOW: i64 = 2_000_000_000;
-    const A_PASS: &str = "correct horse battery staple A";
+    const A_PASS: &str = "abcdefgh";
     const B_PASS: &str = "正确的长密码还有更多字符以测试安全性";
     const RESET_PASS: &str = "another exact password after reset";
 
@@ -835,7 +835,12 @@ mod tests {
         assert!(!canonical_secret(&(token.to_string() + "=")));
         assert!(!canonical_secret("not-a-token"));
         assert_ne!(digest("signup", &token), digest("reset", &token));
-        assert!(!valid_password("too short"));
+        assert!(!valid_password("1234567"));
+        assert!(valid_password("abcdefgh"));
+        assert!(valid_password("一二三四五六七八"));
+        assert!(!valid_password("一二三四五六七"));
+        assert!(!valid_password("abcdefg\0"));
+        assert!(!valid_password(&"a".repeat(257)));
         assert!(valid_password(B_PASS));
     }
     #[tokio::test]

@@ -5,7 +5,7 @@ export function canonicalOpaque(value:unknown):value is string {
 }
 export function validNewPassword(value:string):boolean {
   const chars=Array.from(value)
-  return chars.length>=15&&chars.length<=256&&chars.every(c=>{const cp=c.codePointAt(0)!;return cp!==0&&(cp<0xD800||cp>0xDFFF)})&&new TextEncoder().encode(value).length<=1024
+  return chars.length>=8&&chars.length<=256&&chars.every(c=>{const cp=c.codePointAt(0)!;return cp!==0&&(cp<0xD800||cp>0xDFFF)})&&new TextEncoder().encode(value).length<=1024
 }
 export type AccountFlow={entry:EmailAuthEntry;token:string|null;consent:string|null;fromLink:boolean}
 export function captureAccountFlow(url:URL,replace:(path:string)=>void):AccountFlow {

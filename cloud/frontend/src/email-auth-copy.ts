@@ -23,7 +23,7 @@ const zh:Record<string,string>={
   'Google is linked':'已绑定 Google','Link Google account':'绑定 Google 账户',
   'Confirm your password, then sign in to Google to link it to this account.':'确认密码，然后登录 Google 以绑定到当前账户。',
   'Continue to Google':'继续前往 Google','Cancel':'取消','Waiting for Google sign-in…':'正在等待 Google 登录…',
-  'Use 15–256 characters for your password.':'密码长度应为 15–256 个字符。',
+  'Use 8–256 characters for your password.':'密码长度应为 8–256 个字符。',
   'Sign out before switching accounts.':'请先退出登录，再切换账户。',
   'Signed in':'已登录','Confirm your email and password, then sign in to Google to link it to this account.':'确认当前账户的邮箱与密码，然后登录 Google 完成绑定。',
   'Please wait…':'请稍候…','or':'或'
