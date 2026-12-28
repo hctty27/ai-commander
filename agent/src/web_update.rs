@@ -151,7 +151,9 @@ impl Channel {
         let verified = verify_archive(&release, self.platform, archive.as_slice())
             .map_err(anyhow::Error::msg)?;
         let components = update_archive::inspect(
-            release.artifact(self.platform).context("missing platform")?,
+            release
+                .artifact(self.platform)
+                .context("missing platform")?,
             &archive,
         )?;
         let prepared = session
