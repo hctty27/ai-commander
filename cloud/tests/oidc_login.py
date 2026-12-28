@@ -397,16 +397,29 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             return result,verifier
         no_grant,no_v=full_start('synthetic-full-no-authorized-client')
         st,opts,_=req(issuer+'/device/verify',obj={'user_code':no_grant['user_code']},headers=headers)
-        check('full owner pairing without OAuth grant displays zero eligible clients',st==200 and opts['requested_access']==mode and opts['eligible_clients']==[] and opts['selected_client_id'] is None)
-        check('no eligible client cannot be silently approved',req(issuer+'/device/approve',obj={'user_code':no_grant['user_code'],'selected_client_id':client},headers=headers)[0]==403)
+        check('full owner pairing without OAuth grant needs no client selection',st==200 and opts['requested_access']==mode and 'eligible_clients' not in opts and 'selected_client_id' not in opts)
+        check('full approve rejects client selection field',req(issuer+'/device/approve',obj={'user_code':no_grant['user_code'],'selected_client_id':client},headers=headers)[0]==400)
         check('unapproved full poll returns pending without credential',req(issuer+'/device/poll',obj={'device_code':no_grant['device_code'],'code_verifier':no_v,'requested_access':mode})[:2]==(409,{'error':'authorization_pending'}))
+        st,no_grant_approved,_=req(issuer+'/device/approve',obj={'user_code':no_grant['user_code']},headers=headers)
+        check('full owner pairing approves cleanly before any OAuth client exists',st==200 and no_grant_approved=={'approved':True,'requested_access':mode})
+        st,no_grant_ack,_=req(issuer+'/device/poll',obj={'device_code':no_grant['device_code'],'code_verifier':no_v,'requested_access':mode})
+        check('full poll completes without any OAuth client using account-wide binding',st==200 and no_grant_ack['access_grant']['client_id_digest']==hashlib.sha256(b'*').hexdigest())
+        check('revoke early no-client paired device',req(issuer+'/device/revoke',obj={'device_id':no_grant_ack['device_id']},headers=headers)[0]==200)
         check('full start rejects untrusted caller-supplied client id',req(issuer+'/device/start',obj={'name':'bad-full','code_challenge':pkce(no_v),'requested_access':mode,'client_id':client})[0]==400)
         v=secrets.token_urlsafe(32);p={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(v)}
         st,b,h=req(issuer+'/authorize?'+urllib.parse.urlencode(p),headers={'Cookie':sess,'Accept':'text/html'})
         consent=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
-        st,b,h=decide(consent,csrf,sess);q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
+        check('consent form offers customizable 1-90 day duration', 'name="grant_days"' in b['raw'] and 'max="90"' in b['raw'])
+        check('consent rejects out-of-range grant_days (0 and 91)',
+              req(issuer+'/authorize/browser-decision',form={'consent_id':consent,'csrf':csrf,'decision':'allow','grant_days':'0'},headers={'Cookie':sess,'Origin':issuer})[0]==400
+              and req(issuer+'/authorize/browser-decision',form={'consent_id':consent,'csrf':csrf,'decision':'allow','grant_days':'91'},headers={'Cookie':sess,'Origin':issuer})[0]==400)
+        st,b,h=req(issuer+'/authorize/browser-decision',form={'consent_id':consent,'csrf':csrf,'decision':'allow','grant_days':'45'},headers={'Cookie':sess,'Origin':issuer})
+        q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
         st,b,h=req(issuer+'/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
         access,owner_refresh=b['access_token'],b['refresh_token']
+        with sqlite3.connect(named_db) as con:
+            refresh_exp=con.execute('SELECT expires FROM oauth_tokens WHERE kind=? AND token_hash=?',('refresh',hashlib.sha256(owner_refresh.encode()).digest())).fetchone()[0]
+        check('custom 45-day grant duration persisted on refresh family',44*86400<=refresh_exp-int(time.time())<=46*86400)
         check('named actual issued token initializes MCP using pinned HTTPS introspection',st==200 and mcp(access)[0]==200)
         check('named issued token cannot use owner management',req(issuer+'/devices',headers={'Authorization':'Bearer '+access})[0]==401)
         req(resource,obj={'jsonrpc':'2.0','method':'notifications/initialized'},headers={'Authorization':'Bearer '+access,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
@@ -603,24 +616,23 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         fcode=full_pair['user_code']
         fbody={'device_code':full_pair['device_code'],'code_verifier':full_v,'requested_access':mode}
         st,opts,_=req(issuer+'/device/verify',obj={'user_code':fcode},headers=full_headers)
-        eligible={x['client_id']:x for x in opts['eligible_clients']}
-        check('verified owner full options are exact active grants, not registration or label',st==200 and set(eligible)=={client,dynamic} and other not in eligible and eligible[dynamic]['active_redirect_uris']==[web_cb] and set(eligible[dynamic])=={'client_id','client_name_unverified','active_redirect_uris'})
-        check('full verify and approval reject untrusted cookie or CSRF',req(issuer+'/device/verify',obj={'user_code':fcode},headers={'Cookie':sess})[0]==401 and req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':dynamic},headers={**full_headers,'X-AIC-CSRF':'invalid'})[0]==401)
-        check('OAuth MCP access token cannot select owner full device client',req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':dynamic},headers={'Authorization':'Bearer '+dyn2})[0]==401)
-        check('multiple clients require explicit selection',req(issuer+'/device/approve',obj={'user_code':fcode},headers=full_headers)[0]==400)
-        check('registered without owner grant cannot be selected',req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':other},headers=full_headers)[0]==403)
-        st,b,_=req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':dynamic},headers=full_headers)
-        check('existing signed owner approve selects one exact client',st==200 and b=={'approved':True,'requested_access':mode})
-        check('approved selection cannot be silently replaced',req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':client},headers=full_headers)[0]==409)
+        check('verified owner full options return typed scope without client selection',st==200 and set(opts)=={'device_name','user_code','requested_access'} and opts['requested_access']==mode)
+        check('full verify and approval reject untrusted cookie or CSRF',req(issuer+'/device/verify',obj={'user_code':fcode},headers={'Cookie':sess})[0]==401 and req(issuer+'/device/approve',obj={'user_code':fcode},headers={**full_headers,'X-AIC-CSRF':'invalid'})[0]==401)
+        check('OAuth MCP access token cannot approve owner full device pairing',req(issuer+'/device/approve',obj={'user_code':fcode},headers={'Authorization':'Bearer '+dyn2})[0]==401)
+        check('full approve rejects client selection field',req(issuer+'/device/approve',obj={'user_code':fcode,'selected_client_id':dynamic},headers=full_headers)[0]==400)
+        st,b,_=req(issuer+'/device/approve',obj={'user_code':fcode},headers=full_headers)
+        check('existing signed owner approve authorizes account-wide full pairing',st==200 and b=={'approved':True,'requested_access':mode})
+        check('repeat full approval is idempotent',req(issuer+'/device/approve',obj={'user_code':fcode},headers=full_headers)[:2]==(200,{'approved':True,'requested_access':mode}))
         check('wrong PKCE or legacy mode cannot consume approved full pairing',req(issuer+'/device/poll',obj={**fbody,'code_verifier':secrets.token_urlsafe(32)})[0]==403 and req(issuer+'/device/poll',obj={k:v for k,v in fbody.items() if k!='requested_access'})[0]==403)
         check('poll cannot supply a client identity',req(issuer+'/device/poll',obj={**fbody,'client_id':client})[0]==400)
         st,full_ack,_=req(issuer+'/device/poll',obj=fbody)
         full_id=full_ack['device_id'];full_token=full_ack['device_token'];grant=full_ack['access_grant']
-        check('full poll exact typed grant acknowledgement digest matches owner selection',st==200 and set(full_ack)=={'device_id','device_token','access_grant'} and set(grant)=={'mode','grant_id','epoch','client_id_digest'} and grant['mode']==mode and grant['epoch']==1 and grant['client_id_digest']==hashlib.sha256(dynamic.encode()).hexdigest())
+        account_wide_digest=hashlib.sha256(b'*').hexdigest()
+        check('full poll exact typed grant acknowledgement uses account-wide binding',st==200 and set(full_ack)=={'device_id','device_token','access_grant'} and set(grant)=={'mode','grant_id','epoch','client_id_digest'} and grant['mode']==mode and grant['epoch']==1 and grant['client_id_digest']==account_wide_digest)
         check('approved full pairing cannot issue twice',req(issuer+'/device/poll',obj=fbody)[0]==404)
         with sqlite3.connect(named_db) as con:
             row=con.execute('SELECT d.token_hash,d.revoked,b.client_id,b.grant_id,b.epoch,b.wire_pending FROM devices d JOIN device_bindings b ON d.id=b.device_id WHERE d.id=?',(full_id,)).fetchone()
-        check('durable selected client+grant+pending marker created; token only hashed',row==(hashlib.sha256(full_token.encode()).digest(),0,dynamic,grant['grant_id'],1,1))
+        check('durable account-wide binding+grant+pending marker created; token only hashed',row==(hashlib.sha256(full_token.encode()).digest(),0,'*',grant['grant_id'],1,1))
         def full_ws():
             import http.client
             origin=urllib.parse.urlparse(issuer)
@@ -637,21 +649,20 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             st,b,_=client_tool(token,'list_devices');assert st==200
             return {x['id'] for x in json.loads(b['result']['content'][0]['text'])}
         check('pending full grant refuses legacy WSS despite valid device token',full_ws()==403)
-        check('selected client sees pending full device, other existing client does not',full_id in ids_for(dyn2) and full_id not in ids_for(access))
+        check('all authorized clients on the same account see pending full device',full_id in ids_for(dyn2) and full_id in ids_for(access))
         st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
-        check('selected client cannot operate pending full device',st==200 and b['result']['isError'] is True)
+        check('authorized client cannot operate pending full device',st==200 and b['result']['isError'] is True)
         st,b,_=client_tool(access,'who_am_i')
-        check('unbound client usage aggregate also excludes pending bound device',st==200 and b['result']['structuredContent']['usage']['paired_devices']==len(ids_for(access)))
+        check('same-account client usage aggregate matches visible devices',st==200 and b['result']['structuredContent']['usage']['paired_devices']==len(ids_for(access)))
 
         def run_actual_wrapper():
             from linux_native_final_wrapper import execute as actual_wrapper_execute
             def wrapper_pair(code):
                 st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
-                eligible={row['client_id'] for row in opts.get('eligible_clients',[])}
-                check('actual wrapper browser signed owner verifies exact full request and eligible client',
-                      st==200 and opts['requested_access']==mode and opts['selected_client_id'] is None and dynamic in eligible)
-                st,approved,_=req(issuer+'/device/approve',obj={'user_code':code,'selected_client_id':dynamic},headers=full_headers)
-                check('actual wrapper signed owner selected exact OAuth client',
+                check('actual wrapper browser signed owner verifies exact full request',
+                      st==200 and opts['requested_access']==mode and 'eligible_clients' not in opts)
+                st,approved,_=req(issuer+'/device/approve',obj={'user_code':code},headers=full_headers)
+                check('actual wrapper signed owner approved account-wide pairing',
                       st==200 and approved=={'approved':True,'requested_access':mode})
             def wrapper_online(device_id):
                 st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
@@ -666,7 +677,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 result=b.get('result',{})
                 return (st==200 and result.get('isError') is not True
                         and 'ACTUAL NATIVE WRAPPER SENTINEL' in '\n'.join(item.get('text','') for item in result.get('content',[]) if item.get('type')=='text')
-                        and device_id in ids_for(dyn2) and device_id not in ids_for(access))
+                        and device_id in ids_for(dyn2) and device_id in ids_for(access))
             wrapper_id=actual_wrapper_execute(issuer,ca_cert,BIN/'agent',wrapper_pair,wrapper_online,wrapper_disconnect,wrapper_selected_read,check)
             check('actual wrapper fixture revoked after offline proof',req(issuer+'/device/revoke',obj={'device_id':wrapper_id},headers=full_headers)[0]==200 and wrapper_id not in ids_for(dyn2))
         if os.environ.get('AIC_TEST_LINUX_NATIVE_WRAPPER_ONLY')=='1':
@@ -851,11 +862,11 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             runtime_count=con.execute("SELECT count(*) FROM remote_calls WHERE json_extract(record_json,'$.device')=?",(full_id,)).fetchone()[0]
         check('raw partial transcripts persist no native contract, calls or online state',flag==(1,None) and runtime_count==0 and not any(row['event']=='full_runtime_handshake' and row['outcome']=='native_contract_confirmed' for row in observations) and not any(row['event']=='agent_connection' and row['outcome']=='online' for row in observations))
         rows=req(issuer+'/devices',headers={'Cookie':sess})[1]
-        check('runtime pending kernel remains offline for owner and invisible to unbound client',next(x for x in rows if x['id']==full_id)['status']=='offline' and full_id not in ids_for(access))
+        check('runtime pending kernel remains offline for owner',next(x for x in rows if x['id']==full_id)['status']=='offline')
         st,b,_=client_tool(dyn2,'read_file',{'deviceId':full_id,'path':'proof.txt'})
-        check('runtime pending kernel refuses selected client file dispatch',st==200 and b['result']['isError'] is True)
+        check('runtime pending kernel refuses client file dispatch',st==200 and b['result']['isError'] is True)
         runtime_mid,rv=full_start('synthetic-runtime-revoke-mid-handshake')
-        assert req(issuer+'/device/approve',obj={'user_code':runtime_mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
+        assert req(issuer+'/device/approve',obj={'user_code':runtime_mid['user_code']},headers=full_headers)[0]==200
         st,ra,_=req(issuer+'/device/poll',obj={'device_code':runtime_mid['device_code'],'code_verifier':rv,'requested_access':mode});assert st==200
         with RawFullWs(ra['device_token'],runtime_header) as w:
             ready=runtime_ready(w,runtime_hello(ra['device_id'],ra['access_grant']))
@@ -865,7 +876,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         with RawFullWs(ra['device_token'],runtime_header) as w:
             check('revoked runtime token cannot reconnect',w.status==401)
         runtime_confirm_mid,rcv=full_start('synthetic-runtime-revoke-before-confirm')
-        assert req(issuer+'/device/approve',obj={'user_code':runtime_confirm_mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
+        assert req(issuer+'/device/approve',obj={'user_code':runtime_confirm_mid['user_code']},headers=full_headers)[0]==200
         st,rca,_=req(issuer+'/device/poll',obj={'device_code':runtime_confirm_mid['device_code'],'code_verifier':rcv,'requested_access':mode});assert st==200
         with RawFullWs(rca['device_token'],runtime_header) as w:
             confirm=runtime_activated(w,runtime_ready(w,runtime_hello(rca['device_id'],rca['access_grant'])))
@@ -875,29 +886,29 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         with sqlite3.connect(named_db) as con:
             marker=con.execute('SELECT wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(rca['device_id'],)).fetchone()
         check('revoked pre-confirmation raw device never acquires runtime contract',marker==(1,None))
-        # Root-labelled protocol is tested with the actual signed owner and
-        # selected OAuth client. Raw fixtures never complete activation.
+        # Root-labelled protocol is tested with the actual signed owner.
+        # Raw fixtures never complete activation.
         root_mode='full_linux_root_v1'
         root_v=secrets.token_urlsafe(32)
         st,root_pair,_=req(issuer+'/device/start',obj={'name':'synthetic-linux-root-binding','code_challenge':pkce(root_v),'requested_access':root_mode})
         check('Linux root start exact explicit mode',st==200 and root_pair['requested_access']==root_mode)
         root_code=root_pair['user_code']
         root_poll={'device_code':root_pair['device_code'],'code_verifier':root_v,'requested_access':root_mode}
-        root_approval={'user_code':root_code,'selected_client_id':dynamic}
+        root_approval={'user_code':root_code}
         st,opts,_=req(issuer+'/device/verify',obj={'user_code':root_code},headers=full_headers)
-        check('owner verifies root scope and exact eligible clients',st==200 and opts['requested_access']==root_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
+        check('owner verifies root scope without client selection',st==200 and opts['requested_access']==root_mode and 'eligible_clients' not in opts)
         check('old approval UI or ordinary scope cannot approve root',req(issuer+'/device/approve',obj=root_approval,headers=full_headers)[0]==400 and req(issuer+'/device/approve',obj={**root_approval,'requested_access':mode},headers=full_headers)[0]==400)
-        check('root approval requires owner CSRF and an active registered client',req(issuer+'/device/approve',obj={**root_approval,'requested_access':root_mode},headers={**full_headers,'X-AIC-CSRF':'invalid'})[0]==401 and req(issuer+'/device/approve',obj={**root_approval,'selected_client_id':other,'requested_access':root_mode},headers=full_headers)[0]==403)
+        check('root approval requires owner CSRF and rejects client selection',req(issuer+'/device/approve',obj={**root_approval,'requested_access':root_mode},headers={**full_headers,'X-AIC-CSRF':'invalid'})[0]==401 and req(issuer+'/device/approve',obj={**root_approval,'selected_client_id':other,'requested_access':root_mode},headers=full_headers)[0]==400)
         st,b,_=req(issuer+'/device/approve',obj={**root_approval,'requested_access':root_mode},headers=full_headers)
-        check('explicit owner root scope confirmation selects exact client',st==200 and b=={'approved':True,'requested_access':root_mode})
+        check('explicit owner root scope confirmation succeeds',st==200 and b=={'approved':True,'requested_access':root_mode})
         check('ordinary poll cannot consume root approval',req(issuer+'/device/poll',obj={**root_poll,'requested_access':mode})[0]==403)
         st,root_ack,_=req(issuer+'/device/poll',obj=root_poll)
         root_id=root_ack['device_id'];root_token=root_ack['device_token'];root_grant=root_ack['access_grant']
-        check('root grant retains exact selected client and distinct mode',st==200 and root_grant['mode']==root_mode and root_grant['client_id_digest']==hashlib.sha256(dynamic.encode()).hexdigest())
+        check('root grant retains account-wide binding and distinct mode',st==200 and root_grant['mode']==root_mode and root_grant['client_id_digest']==account_wide_digest)
         with sqlite3.connect(named_db) as con:
             marker=con.execute('SELECT access_mode,wire_pending,runtime_contract FROM device_bindings WHERE device_id=?',(root_id,)).fetchone()
         check('root pending marker rejects prior relay downgrade',marker==(root_mode,1,'linux_root_pending_v1'))
-        check('root bound device visible to selected client only',root_id in ids_for(dyn2) and root_id not in ids_for(access))
+        check('root bound device visible to account authorized clients',root_id in ids_for(dyn2) and root_id in ids_for(access))
         with RawFullWs(root_token,()) as w:
             check('root token refuses legacy WSS',w.status==403)
         with RawFullWs(root_token,runtime_header) as w:
@@ -928,9 +939,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             def approve_native_root(code,requested_mode):
                 assert requested_mode=='full_linux_root_v1'
                 st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
-                check('actual native root pair requests distinct mode and selected client',st==200 and opts['device_name']=='synthetic-root-native' and opts['requested_access']==requested_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
-                check('actual native root cannot be approved with legacy scope',req(issuer+'/device/approve',obj={'user_code':code,'selected_client_id':dynamic},headers=full_headers)[0]==400)
-                st,response,_=req(issuer+'/device/approve',obj={'user_code':code,'selected_client_id':dynamic,'requested_access':requested_mode},headers=full_headers)
+                check('actual native root pair requests distinct mode',st==200 and opts['device_name']=='synthetic-root-native' and opts['requested_access']==requested_mode and 'eligible_clients' not in opts)
+                check('actual native root cannot be approved with legacy scope',req(issuer+'/device/approve',obj={'user_code':code},headers=full_headers)[0]==400)
+                st,response,_=req(issuer+'/device/approve',obj={'user_code':code,'requested_access':requested_mode},headers=full_headers)
                 check('actual signed owner explicitly approves native root scope',st==200 and response=={'approved':True,'requested_access':requested_mode})
             def root_native_online(device):
                 st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
@@ -939,7 +950,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             def revoke_native_root(device):
                 with sqlite3.connect(named_db) as con:
                     marker=con.execute('SELECT access_mode,wire_pending,runtime_contract,client_id FROM device_bindings WHERE device_id=?',(device,)).fetchone()
-                check('actual native root durable exact contract and selected client',marker==('full_linux_root_v1',0,'linux_root_native_v1',dynamic) and device in ids_for(dyn2) and device not in ids_for(access))
+                check('actual native root durable exact contract and account binding',marker==('full_linux_root_v1',0,'linux_root_native_v1','*') and device in ids_for(dyn2) and device in ids_for(access))
                 check('actual root owner revocation',req(issuer+'/device/revoke',obj={'device_id':device},headers=full_headers)[0]==200)
             root_native_execute(issuer,ca_cert,BIN/'agent',approve_native_root,root_native_online,
                                 lambda tool,args:client_tool(dyn2,tool,args),
@@ -950,8 +961,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             def approve_linux_repair(code,requested_mode,name):
                 assert requested_mode in (mode,root_mode)
                 st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
-                check('actual Linux repair owner sees exact account scope and device name',st==200 and opts['device_name']==name and opts['requested_access']==requested_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
-                approval={'user_code':code,'selected_client_id':dynamic}
+                check('actual Linux repair owner sees exact account scope and device name',st==200 and opts['device_name']==name and opts['requested_access']==requested_mode and 'eligible_clients' not in opts)
+                approval={'user_code':code}
                 if requested_mode==root_mode:
                     approval['requested_access']=requested_mode
                 st,response,_=req(issuer+'/device/approve',obj=approval,headers=full_headers)
@@ -977,8 +988,8 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             def approve_wrapper_repair(code,requested_mode):
                 assert requested_mode in (mode,root_mode)
                 st,opts,_=req(issuer+'/device/verify',obj={'user_code':code},headers=full_headers)
-                check('actual Linux wrapper repair owner sees exact requested account mode',st==200 and opts['device_name']==expected_hostname and opts['requested_access']==requested_mode and {x['client_id'] for x in opts['eligible_clients']}=={client,dynamic})
-                approval={'user_code':code,'selected_client_id':dynamic}
+                check('actual Linux wrapper repair owner sees exact requested account mode',st==200 and opts['device_name']==expected_hostname and opts['requested_access']==requested_mode and 'eligible_clients' not in opts)
+                approval={'user_code':code}
                 if requested_mode==root_mode:approval['requested_access']=requested_mode
                 st,response,_=req(issuer+'/device/approve',obj=approval,headers=full_headers)
                 check('actual Linux wrapper repair exact signed owner approval',st==200 and response=={'approved':True,'requested_access':requested_mode})
@@ -1065,13 +1076,12 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('signed owner verifies actual native pair code',
                   bool(native_code))
             st,native_opts,_=req(issuer+'/device/verify',obj={'user_code':native_code},headers=full_headers)
-            native_eligible={x['client_id']:x for x in native_opts.get('eligible_clients',[])}
-            check('native pair explicitly requested exact full mode with actual eligible clients',
+            check('native pair explicitly requested exact full mode without client selection',
                   st==200 and native_opts['device_name']==native_name and native_opts['requested_access']==mode
-                  and native_opts['selected_client_id'] is None and set(native_eligible)=={client,dynamic})
+                  and 'eligible_clients' not in native_opts and 'selected_client_id' not in native_opts)
             st,native_approval,_=req(issuer+'/device/approve',
-                                     obj={'user_code':native_code,'selected_client_id':dynamic},headers=full_headers)
-            check('signed owner selects actual OAuth client for installed native pair',
+                                     obj={'user_code':native_code},headers=full_headers)
+            check('signed owner approves account-wide installed native pair',
                   st==200 and native_approval=={'approved':True,'requested_access':mode})
             tail,_=native_proc.communicate(timeout=20)
             collected+=tail
@@ -1093,20 +1103,20 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
               set(native_saved)=={'version','local_receipt','device_id','device_token','access_grant'}
               and native_saved['version']==1 and native_saved['local_receipt']==expected_receipt
               and native_grant['mode']==mode and native_grant['epoch']==1
-              and native_grant['client_id_digest']==hashlib.sha256(dynamic.encode()).hexdigest()
+              and native_grant['client_id_digest']==account_wide_digest
               and native_token.encode() not in collected
               and native_stat.st_uid==os.geteuid() and native_stat.st_nlink==1
               and stat.S_IMODE(native_stat.st_mode)==0o600)
         def native_binding():
             with sqlite3.connect(named_db) as con:
                 return con.execute('SELECT d.token_hash,d.revoked,b.client_id,b.grant_id,b.epoch,b.wire_pending FROM devices d JOIN device_bindings b ON d.id=b.device_id WHERE d.id=?',(native_id,)).fetchone()
-        expected_native_binding=(hashlib.sha256(native_token.encode()).digest(),0,dynamic,native_grant['grant_id'],1,1)
+        expected_native_binding=(hashlib.sha256(native_token.encode()).digest(),0,'*',native_grant['grant_id'],1,1)
         def native_offline():
             st,rows,_=req(issuer+'/devices',headers={'Cookie':sess})
             return st==200 and any(row['id']==native_id and row['device_name']==native_name and row['status']=='offline' for row in rows)
-        check('actual native receipt matches durable exact selected OAuth grant and pending offline device',
+        check('actual native receipt matches durable account-wide grant and pending offline device',
               native_binding()==expected_native_binding and native_offline()
-              and native_id in ids_for(dyn2) and native_id not in ids_for(access))
+              and native_id in ids_for(dyn2) and native_id in ids_for(access))
         before_meta=(native_stat.st_dev,native_stat.st_ino,native_stat.st_uid,native_stat.st_mode,native_stat.st_mtime_ns,native_stat.st_nlink)
         expected_files={'agent','launch.json','os-user-pair.json'}
         def native_local_unchanged():
@@ -1120,7 +1130,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('actual installed native and real relay negotiated exact TLS WSS while pending offline',
               native_token.encode() not in verify_output and native_binding()==expected_native_binding
               and native_offline() and native_local_unchanged() and native_id in ids_for(dyn2)
-              and native_id not in ids_for(access))
+              and native_id in ids_for(access))
         # A second actual connection must use a fresh nonce and cannot turn
         # pending verification into an active device.
         repeat_output=native_call(native_bin,['remote','--verify-os-user','--prefix',str(native_prefix)],True,b'Dormant grant verified.')
@@ -1128,9 +1138,9 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
               native_token.encode() not in repeat_output and native_binding()==expected_native_binding
               and native_offline() and native_local_unchanged())
         st,b,_=client_tool(dyn2,'read_file',{'deviceId':native_id,'path':'proof.txt'})
-        check('actual negotiated pending device cannot serve selected-client file requests',st==200 and b['result']['isError'] is True and b['result']['content'][0]['text']=='device not paired, revoked or offline')
+        check('actual negotiated pending device cannot serve file requests',st==200 and b['result']['isError'] is True and b['result']['content'][0]['text']=='device not paired, revoked or offline')
         st,b,_=client_tool(dyn2,'start_process',{'deviceId':native_id,'command':'printf dormant-check','timeout_ms':1000})
-        check('actual negotiated pending device cannot serve selected-client terminal requests',st==200 and b['result']['isError'] is True and b['result']['content'][0]['text']=='device not paired, revoked or offline')
+        check('actual negotiated pending device cannot serve terminal requests',st==200 and b['result']['isError'] is True and b['result']['content'][0]['text']=='device not paired, revoked or offline')
         with sqlite3.connect(named_db) as con:
             observations=[json.loads(row[0]) for row in con.execute("SELECT event_json FROM audit WHERE json_extract(event_json,'$.device')=?",(native_id,))]
             call_count=con.execute("SELECT count(*) FROM remote_calls WHERE json_extract(record_json,'$.device')=?",(native_id,)).fetchone()[0]
@@ -1175,7 +1185,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             wait_status(native_online,'relay publishes actual native runtime online only after final handshake')
             check('native runtime contract CAS binds exact existing grant, no receipt or token mutation',
                   native_marker()==(0,'os_user_native_v1') and native_binding()==(*expected_native_binding[:-1],0)
-                  and native_local_unchanged() and native_id in ids_for(dyn2) and native_id not in ids_for(access))
+                  and native_local_unchanged() and native_id in ids_for(dyn2) and native_id in ids_for(access))
             return p,observed
         def stop_native_runtime(p,observed):
             tail,_=p.communicate(timeout=15)
@@ -1254,11 +1264,11 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         _file_sid,file_text=search_page({'path':str(other_root),'pattern':'*.txt','searchType':'files','earlyTermination':False})
         check('actual native guarded filename search includes disjoint ordinary files','outside.txt' in file_text and 'moved.txt' in file_text)
         native_tool('start_search',{'path':str(native_prefix),'pattern':'*','searchType':'files'},False)
-        native_tool('start_search',{'path':str(other_root),'pattern':'*','searchType':'files'},False,token=access)
+        native_tool('start_search',{'path':str(other_root),'pattern':'*','searchType':'files'},True,token=access)
         old_search_sid,protected_page=search_page({'path':str(native_root),'pattern':'*.json','searchType':'files','includeHidden':True,'earlyTermination':False})
         check('actual guarded traversal never returns private control file names','os-user-pair.json' not in protected_page and 'launch.json' not in protected_page)
         native_tool('read_file',{'path':str(native_pair)},False)
-        native_tool('read_file',{'path':str(outside)},False,token=access)
+        native_tool('read_file',{'path':str(outside)},True,token=access)
         native_tool('read_file',{'path':'https://foreign.invalid/no-fetch','isUrl':True},False)
         native_tool('get_config',{},False)
         native_tool('list_processes',{},False)
@@ -1422,10 +1432,10 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
         wait_status(lambda:resume_proc.poll() is None and resume_ready_count()==2 and native_online(),
                     'same actual persistent native process negotiates fresh generation after real relay restart')
-        check('real reconnect preserves selected grant, token, local bytes and runtime contract',
+        check('real reconnect preserves account-wide grant, token, local bytes and runtime contract',
               resume_proc.pid==resume_os_pid and native_binding()==(*expected_native_binding[:-1],0)
               and native_marker()==(0,'os_user_native_v1') and native_local_unchanged()
-              and native_id in ids_for(dyn2) and native_id not in ids_for(access))
+              and native_id in ids_for(dyn2) and native_id in ids_for(access))
         check('actual fresh runtime session still serves ordinary selected-client file',
               outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
         sessions=native_tool('list_sessions')
@@ -1447,7 +1457,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
                 st,b,_=req(issuer+'/device/disconnect',obj={'device_id':device_id},headers=full_headers)
                 assert st==200 and b.get('isError') is not True
             def systemd_selected_read(device_id):
-                return (device_id==native_id and native_id in ids_for(dyn2) and native_id not in ids_for(access)
+                return (device_id==native_id and native_id in ids_for(dyn2) and native_id in ids_for(access)
                         and outside.read_text() in result_text(native_tool('read_file',{'path':str(outside)})))
             actual_systemd_execute(native_prefix,issuer,ca_cert,native_id,systemd_online,systemd_disconnect,systemd_selected_read,check)
         else:
@@ -1468,7 +1478,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             run_actual_wrapper()
         # A different dormant device is revoked after challenge, before confirm.
         mid,mid_v=full_start('synthetic-full-revoke-mid-handshake')
-        assert req(issuer+'/device/approve',obj={'user_code':mid['user_code'],'selected_client_id':dynamic},headers=full_headers)[0]==200
+        assert req(issuer+'/device/approve',obj={'user_code':mid['user_code']},headers=full_headers)[0]==200
         st,mid_ack,_=req(issuer+'/device/poll',obj={'device_code':mid['device_code'],'code_verifier':mid_v,'requested_access':mode});assert st==200
         with RawFullWs(mid_ack['device_token']) as w:
             mid_confirm=challenge_for(w,hello_for(mid_ack['device_id'],mid_ack['access_grant']))
@@ -1477,33 +1487,21 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
             check('revocation between challenge and confirm prevents verified ack',w.recv()==('close',1008))
         with RawFullWs(mid_ack['device_token']) as w:
             check('revoked device token cannot reconnect',w.status==401)
-        # Separate verified client revoked between approval and poll.
+        # Revoking one OAuth client immediately revokes its MCP access without
+        # breaking account-wide device pairing or existing device connections.
         temp_cb='http://localhost:'+str(port())+'/callback'
         st,b,_=register(temp_cb,application_type='native');assert st==201
         temp_client=b['client_id'];temp_access,temp_refresh=dynamic_issue(temp_client,temp_cb)
-        pending,pend_v=full_start('synthetic-full-revoked-before-poll')
-        check('temporary client selected with actual owner grant',req(issuer+'/device/approve',obj={'user_code':pending['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200)
-        temp_pair,temp_v=full_start('synthetic-full-client-revoke-mid-handshake')
-        assert req(issuer+'/device/approve',obj={'user_code':temp_pair['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200
-        st,temp_ack,_=req(issuer+'/device/poll',obj={'device_code':temp_pair['device_code'],'code_verifier':temp_v,'requested_access':mode});assert st==200
-        rt_pair,rt_v=full_start('synthetic-runtime-client-revoke-mid-handshake')
-        assert req(issuer+'/device/approve',obj={'user_code':rt_pair['user_code'],'selected_client_id':temp_client},headers=full_headers)[0]==200
-        st,rt_ack,_=req(issuer+'/device/poll',obj={'device_code':rt_pair['device_code'],'code_verifier':rt_v,'requested_access':mode});assert st==200
-        with RawFullWs(temp_ack['device_token']) as w, RawFullWs(rt_ack['device_token'],runtime_header) as rw:
-            temp_confirm=challenge_for(w,hello_for(temp_ack['device_id'],temp_ack['access_grant']))
-            rt_ready=runtime_ready(rw,runtime_hello(rt_ack['device_id'],rt_ack['access_grant']))
-            check('actual issuer revokes selected client family',req(issuer+'/revoke',form={'client_id':temp_client,'token':temp_access})[0]==200)
-            w.send(temp_confirm)
-            check('selected OAuth grant revoked mid-handshake refuses verified ack',w.recv()==('close',1008))
-            rw.send(rt_ready)
-            check('selected OAuth grant revoked mid-runtime refuses readiness',rw.recv()==('close',1008) and 'authorization changed' in rw.close_reason)
-        with RawFullWs(rt_ack['device_token'],runtime_header) as w:
-            check('revoked selected OAuth grant blocks new runtime handshake',w.status==403)
-        assert req(issuer+'/device/revoke',obj={'device_id':rt_ack['device_id']},headers=full_headers)[0]==200
-        with RawFullWs(temp_ack['device_token']) as w:
-            check('revoked selected OAuth grant blocks new dormant handshake',w.status==403)
-        assert req(issuer+'/device/revoke',obj={'device_id':temp_ack['device_id']},headers=full_headers)[0]==200
-        check('poll revalidates selected client authorization and refuses revoked grant',req(issuer+'/device/poll',obj={'device_code':pending['device_code'],'code_verifier':pend_v,'requested_access':mode})[0]==403)
+        pending,pend_v=full_start('synthetic-full-independent-of-client')
+        check('account-wide full pairing approved independently of temporary client',req(issuer+'/device/approve',obj={'user_code':pending['user_code']},headers=full_headers)[0]==200)
+        check('actual issuer revokes temporary client family',req(issuer+'/revoke',form={'client_id':temp_client,'token':temp_access})[0]==200)
+        check('revoked client token loses MCP access immediately',mcp(temp_access)[0]==401)
+        st,pend_ack,_=req(issuer+'/device/poll',obj={'device_code':pending['device_code'],'code_verifier':pend_v,'requested_access':mode})
+        check('device pairing completes even after a client is revoked',st==200 and pend_ack['access_grant']['client_id_digest']==account_wide_digest)
+        with RawFullWs(pend_ack['device_token']) as w:
+            pend_confirm=challenge_for(w,hello_for(pend_ack['device_id'],pend_ack['access_grant']))
+            verified(w,pend_confirm,'device handshake succeeds independently of revoked OAuth client')
+        assert req(issuer+'/device/revoke',obj={'device_id':pend_ack['device_id']},headers=full_headers)[0]==200
         cid=provider+'/client.json';count=len(cimd_hits)
         p,v=dynamic_params(provider+'/unlisted.json',redirect);st,b,h=prepare(p)
         check('named CIMD unknown document denied before network request',st==400 and len(cimd_hits)==count and 'Location' not in h)
@@ -1516,7 +1514,7 @@ with tempfile.TemporaryDirectory(prefix='aic-oidc-') as td:
         check('named runtime cannot silently reuse registration DB when policies disabled',rejected(named_env,part=b'registered dynamic clients require'))
         named_proc=launch('server',[named_addr,str(named_db)],dynamic_env,'named HTTPS loopback candidate')
         check('named DCR and CIMD grants survive restart with exact registration policies',mcp(dyn2)[0]==200 and mcp(ca_access)[0]==200)
-        check('pending full selection and WSS refusal survive real relay restart',full_ws()==403 and full_id in ids_for(dyn2) and full_id not in ids_for(access))
+        check('pending full binding and WSS refusal survive real relay restart',full_ws()==403 and full_id in ids_for(dyn2) and full_id in ids_for(access))
         with RawFullWs(full_token,runtime_header) as w:
             ready=runtime_ready(w,runtime_hello(full_id,grant))
             runtime_pending(w,ready,'raw runtime remains pending after actual persisted relay restart')

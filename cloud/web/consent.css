@@ -41,7 +41,7 @@ dt { color: var(--muted); }
 dd { margin: 0; font-weight: 550; unicode-bidi: isolate; }
 .notice { background: var(--tint); border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; padding: 12px 15px; margin-bottom: 20px; font-size: 14px; }
 label { font-weight: 600; font-size: 14px; display: block; margin-bottom: 8px; }
-input[type=password] { width: 100%; padding: 12px; font: inherit; font-size: 16px; background: var(--paper); color: inherit; border: 1px solid var(--rule); border-radius: 9px; }
+input[type=password], input[type=number] { width: 100%; padding: 12px; font: inherit; font-size: 16px; background: var(--paper); color: inherit; border: 1px solid var(--rule); border-radius: 9px; margin-bottom: 12px; }
 .actions { display: flex; gap: 12px; margin-top: 20px; flex-wrap: wrap; }
 button, .sign-in { display: block; border-radius: 9px; min-height: 44px; font: inherit; font-weight: 600; text-decoration: none; border: 1px solid var(--rule); color: inherit; text-align: center; background: transparent; padding: 10px 20px; cursor: pointer; flex: 1; }
 button:hover { background: var(--bg); }

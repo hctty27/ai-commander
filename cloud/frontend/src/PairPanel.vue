@@ -8,7 +8,7 @@ const props = defineProps<{
   locale:string; resetNonce:number; translate:(key:string)=>string
   commands:Readonly<Record<OS,string>>
   verify:(code:string)=>Promise<unknown>
-  approve:(code:string,selectedClientId?:string,access?:FullAccess)=>Promise<void>
+  approve:(code:string,access?:FullAccess)=>Promise<void>
   copy:(command:string)=>Promise<boolean>
   onError:(error:unknown)=>void
   onValidationError:(key:string|null)=>void
@@ -17,15 +17,13 @@ const os=ref<OS>('linux'), code=ref(''), verified=ref<Verified|null>(null)
 const {copied,copyValue,resetCopy}=useCopyFeedback(value=>props.copy(value))
 watch(os,resetCopy)
 watch(()=>props.commands[os.value],resetCopy)
-const pending=ref(false), selectedClientId=ref<string|null>(null), codeError=ref('')
+const pending=ref(false), codeError=ref('')
 const confirmation=ref<HTMLElement|null>(null)
 const codeInput=ref<HTMLInputElement|null>(null)
 let generation=0
 const full=computed(()=>verified.value?.requested_access?verified.value:null)
-const locked=computed(()=>full.value?.selected_client_id!==null&&full.value?.selected_client_id!==undefined)
-const visibleClients=computed(()=>full.value?(locked.value?full.value.eligible_clients.filter(c=>c.client_id===full.value?.selected_client_id):full.value.eligible_clients):[])
-const canApprove=computed(()=>Boolean(verified.value&&!pending.value&&(!full.value||(selectedClientId.value!==null&&visibleClients.value.some(c=>c.client_id===selectedClientId.value)))))
-watch(()=>props.resetNonce,()=>{resetCopy();generation++;code.value='';codeError.value='';verified.value=null;selectedClientId.value=null;pending.value=false})
+const canApprove=computed(()=>Boolean(verified.value&&!pending.value))
+watch(()=>props.resetNonce,()=>{resetCopy();generation++;code.value='';codeError.value='';verified.value=null;pending.value=false})
 const text=(key:string)=>{void props.locale;return props.translate(key)}
 function editingCode(){
   if(codeError.value)props.onValidationError(null)
@@ -46,12 +44,9 @@ async function verify() {
   try {
     const value=readVerification(await props.verify(normalized))
     if(value.user_code!==normalized)throw new Error('Mismatched pair verification')
-    if(revision===generation){
-      verified.value=value
-      selectedClientId.value=value.requested_access?(value.selected_client_id??(value.eligible_clients.length===1?value.eligible_clients[0].client_id:null)):null
-    }
+    if(revision===generation)verified.value=value
   } catch(error) {
-    if(revision===generation){verified.value=null;selectedClientId.value=null;props.onError(error)}
+    if(revision===generation){verified.value=null;props.onError(error)}
   } finally {if(revision===generation)pending.value=false}
   await nextTick()
   if(revision!==generation)return
@@ -60,14 +55,13 @@ async function verify() {
     confirmation.value?.scrollIntoView({block:'nearest'})
   }else codeInput.value?.focus()
 }
-function cancel(){generation++; verified.value=null;selectedClientId.value=null;pending.value=false}
+function cancel(){generation++; verified.value=null;pending.value=false}
 async function approve(){
   if(!verified.value||!canApprove.value)return
   const value=verified.value.user_code, revision=++generation
   const access=verified.value.requested_access
-  const client=full.value?selectedClientId.value??undefined:undefined
-  verified.value=null;selectedClientId.value=null;pending.value=true
-  try{await props.approve(value,client,access);if(revision===generation)code.value=''}
+  verified.value=null;pending.value=true
+  try{await props.approve(value,access);if(revision===generation)code.value=''}
   catch(error){if(revision===generation)props.onError(error)}
   finally{if(revision===generation)pending.value=false}
 }
@@ -113,30 +107,8 @@ async function approve(){
       <div v-if="full" id="pair-full-scope" class="full-scope">
         <div class="scope-note">
           <strong>{{ text(full.requested_access===FULL_ROOT?'Machine-wide Linux root access':'Current OS account access') }}</strong>
-          <p>{{ text(full.requested_access===FULL_ROOT?'This device has locally authorized machine-wide root access. Choose which authorized MCP client may use it.':'The device has authorized access within its current operating-system account. Choose which authorized MCP client may use this device.') }}</p>
+          <p>{{ text(full.requested_access===FULL_ROOT?'This device has locally authorized machine-wide root access. Authorized MCP clients on your account may use it.':'The device has authorized access within its current operating-system account. Authorized MCP clients on your account may use this device.') }}</p>
         </div>
-        <fieldset class="client-picker">
-          <legend>{{ text('Authorized MCP client') }}</legend>
-          <p v-if="!visibleClients.length" class="client-empty">
-            {{ text(locked?'The previously selected client is no longer eligible. Verify again or reconnect that client.':'Connect and authorize an MCP client first, then verify again.') }}
-          </p>
-          <p v-if="locked" class="subtle">{{ text('Previously selected client (locked)') }}</p>
-          <code v-if="locked&&!visibleClients.length" class="client-id">{{ full.selected_client_id }}</code>
-          <div v-for="client in visibleClients" :key="client.client_id" class="client-choice" :class="{selected:selectedClientId===client.client_id}">
-            <component :is="visibleClients.length>1&&!locked?'label':'div'" class="client-select">
-              <input v-if="visibleClients.length>1&&!locked" type="radio" name="pair-client" :value="client.client_id" v-model="selectedClientId">
-              <span class="client-meta"><strong>{{ client.client_name_unverified||text('Unnamed client') }}</strong><span class="subtle">{{ text('Unverified client name') }}</span></span>
-              <span v-if="selectedClientId===client.client_id" class="client-selected">{{ text('Selected') }}</span>
-            </component>
-            <details class="client-details">
-              <summary>{{ text('Client identity and callbacks') }}</summary>
-              <span class="subtle">{{ text('Client ID') }}</span>
-              <code class="client-id">{{ client.client_id }}</code>
-              <span class="subtle">{{ text('Active callbacks') }}</span>
-              <code v-for="uri in client.active_redirect_uris" :key="uri" class="client-id">{{ uri }}</code>
-            </details>
-          </div>
-        </fieldset>
       </div>
       <div class="inline"><button type="button" id="pair-approve" class="primary" :disabled="!canApprove" @click="approve">{{ text('Authorize device') }}</button><button type="button" id="pair-cancel" class="ghost" @click="cancel(); codeInput?.focus()">{{ text('Cancel') }}</button></div>
     </div>

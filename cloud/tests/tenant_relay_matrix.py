@@ -93,13 +93,13 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 processes.append(p)
                 code=read_line_code(p)
                 st,opts,_=req('/device/verify',obj={'user_code':code},headers=owner)
-                check('actual native '+label+' pair immutable account claim',st==200 and opts['requested_access']==mode and shared in {c['client_id'] for c in opts['eligible_clients']})
+                check('actual native '+label+' pair immutable account claim',st==200 and opts['requested_access']==mode and 'eligible_clients' not in opts and 'selected_client_id' not in opts)
                 unknown='FFFF00000000' if code!='FFFF00000000' else 'EEEE00000000'
                 foreign_verify=req('/device/verify',obj={'user_code':code},headers=foreign)[:2]
                 check('other account same DCR cannot view claimed '+label+' pair code',foreign_verify==req('/device/verify',obj={'user_code':unknown},headers=foreign)[:2] and foreign_verify[0]==404)
-                foreign_approve=req('/device/approve',obj={'user_code':code,'selected_client_id':shared},headers=foreign)[:2]
-                check('other account cannot approve claimed '+label+' pair',foreign_approve==req('/device/approve',obj={'user_code':unknown,'selected_client_id':shared},headers=foreign)[:2] and foreign_approve[0]==404)
-                st,body,_=req('/device/approve',obj={'user_code':code,'selected_client_id':shared},headers=owner)
+                foreign_approve=req('/device/approve',obj={'user_code':code},headers=foreign)[:2]
+                check('other account cannot approve claimed '+label+' pair',foreign_approve==req('/device/approve',obj={'user_code':unknown},headers=foreign)[:2] and foreign_approve[0]==404)
+                st,body,_=req('/device/approve',obj={'user_code':code},headers=owner)
                 assert st==200 and body=={'approved':True,'requested_access':mode}
                 p.communicate(timeout=20);assert p.returncode==0
                 receipt=json.loads((prefix/'os-user-pair.json').read_text())

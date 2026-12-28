@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) const ACCOUNT_WIDE_CLIENT_ID: &str = "*";
+
 pub(crate) fn valid_client_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 2048 && !id.chars().any(char::is_control)
 }
@@ -35,6 +37,18 @@ fn is_ordinary_mode(mode: &AccessMode) -> bool {
 impl DeviceBinding {
     pub(crate) fn new(client_id: String, grant_id: Uuid, epoch: u64) -> Result<Self> {
         Self::new_mode(client_id, grant_id, epoch, ordinary_mode())
+    }
+    pub(crate) fn new_account_mode(
+        grant_id: Uuid,
+        epoch: u64,
+        access_mode: AccessMode,
+    ) -> Result<Self> {
+        Self::new_mode(
+            ACCOUNT_WIDE_CLIENT_ID.to_owned(),
+            grant_id,
+            epoch,
+            access_mode,
+        )
     }
     pub(crate) fn new_mode(
         client_id: String,
@@ -148,8 +162,15 @@ impl DeviceBinding {
         )
         .ok()
     }
+    pub(crate) fn is_account_wide(&self) -> bool {
+        self.client_id == ACCOUNT_WIDE_CLIENT_ID
+    }
     pub(crate) fn allows(&self, client_id: Option<&str>) -> bool {
-        client_id.is_some_and(|id| id == self.client_id)
+        if self.is_account_wide() {
+            client_id.is_some()
+        } else {
+            client_id.is_some_and(|id| id == self.client_id)
+        }
     }
     pub(crate) fn stamp(&self) -> BindingStamp {
         BindingStamp {
@@ -169,6 +190,12 @@ mod tests {
         let grant = Uuid::new_v4();
         let a = DeviceBinding::new("client-A".into(), grant, 1).unwrap();
         assert!(a.allows(Some("client-A")));
+        let account =
+            DeviceBinding::new_account_mode(grant, 1, AccessMode::FullCurrentAccountV1).unwrap();
+        assert!(account.is_account_wide());
+        assert!(account.allows(Some("client-A")));
+        assert!(account.allows(Some("client-B")));
+        assert!(!account.allows(None));
         let root =
             DeviceBinding::new_mode("client-A".into(), grant, 1, AccessMode::FullLinuxRootV1)
                 .unwrap();

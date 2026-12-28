@@ -58,9 +58,9 @@ const zh={
   "Check this device": "确认此设备",
   "Authorize device": "授权设备",
   "Machine-wide Linux root access": "Linux 整机 root 权限",
-  "This device has locally authorized machine-wide root access. Choose which authorized MCP client may use it.": "设备已在本机授权整机 root 权限。请选择可使用该设备的已授权 MCP 客户端。",
+  "This device has locally authorized machine-wide root access. Authorized MCP clients on your account may use it.": "设备已在本机授权整机 root 权限。你账号下已授权的 MCP 客户端均可使用该设备。",
   "Current OS account access": "当前操作系统账户访问范围",
-  "The device has authorized access within its current operating-system account. Choose which authorized MCP client may use this device.": "设备已在本机确认当前操作系统账户的访问范围。请选择可使用该设备的已授权 MCP 客户端。",
+  "The device has authorized access within its current operating-system account. Authorized MCP clients on your account may use this device.": "设备已在本机确认当前操作系统账户的访问范围。你账号下已授权的 MCP 客户端均可使用该设备。",
   "Authorized MCP client": "已授权的 MCP 客户端",
   "Connect and authorize an MCP client first, then verify again.": "请先连接并授权 MCP 客户端，再重新验证。",
   "The previously selected client is no longer eligible. Verify again or reconnect that client.": "此前选定的客户端已不再符合授权条件。请重新验证，或重新连接该客户端。",
@@ -469,7 +469,7 @@ function emailViewChanged(view){
 $('retry').onclick=initAuth;
 const pairView=mountPairPanel(locale,t,installCommands,
  code=>request('/device/verify','POST',{user_code:code}),
- async (code,selectedClientId,access)=>{const epoch=sessionEpoch;const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(full!==Boolean(selectedClientId)||(!full&&access!==undefined))throw new UiError('Unexpected response');const body=full?{user_code:code,selected_client_id:selectedClientId}:{user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body,undefined,epoch);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh(undefined,epoch)},
+ async (code,access)=>{const epoch=sessionEpoch;const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(!full&&access!==undefined)throw new UiError('Unexpected response');const body={user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body,undefined,epoch);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh(undefined,epoch)},
  async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
  showError,
  key=>{if(key)message(key,true);else {clearMatchingMessage('Enter the verification code.');clearMatchingMessage('Use the 12-character code (0–9, A–F).')}});

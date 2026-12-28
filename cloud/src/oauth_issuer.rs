@@ -52,28 +52,56 @@ const MAX: usize = 2048;
 const MAX_CLIENTS: usize = 64;
 type Hash = [u8; 32];
 const ACCESS_SECONDS: i64 = 300;
-const FAMILY_HOURS: i64 = 24;
+const DEFAULT_FAMILY_DAYS: u32 = 30;
+const MIN_FAMILY_DAYS: u32 = 1;
+const MAX_FAMILY_DAYS: u32 = 90;
+
+fn parse_grant_days(raw: Option<&str>) -> Option<u32> {
+    match raw {
+        None => Some(DEFAULT_FAMILY_DAYS),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let days: u32 = trimmed.parse().ok()?;
+            (MIN_FAMILY_DAYS..=MAX_FAMILY_DAYS)
+                .contains(&days)
+                .then_some(days)
+        }
+    }
+}
 
 #[derive(Default)]
 struct CodeStore {
     entries: HashMap<Hash, Grant>,
+    days: HashMap<Hash, u32>,
+    next_days: Option<u32>,
 }
 impl Authorizer for CodeStore {
     fn authorize(&mut self, mut grant: Grant) -> Result<String, ()> {
-        self.entries.retain(|_, g| g.until > Utc::now());
+        let now = Utc::now();
+        self.entries.retain(|_, g| g.until > now);
+        self.days.retain(|h, _| self.entries.contains_key(h));
         if self.entries.len() >= MAX {
             return Err(());
         }
-        grant.until = Utc::now() + Duration::minutes(5);
+        grant.until = now + Duration::minutes(5);
         let code = secret();
-        self.entries.insert(digest(&code), grant);
+        let h = digest(&code);
+        let days = self
+            .next_days
+            .take()
+            .unwrap_or(DEFAULT_FAMILY_DAYS)
+            .clamp(MIN_FAMILY_DAYS, MAX_FAMILY_DAYS);
+        self.entries.insert(h, grant);
+        self.days.insert(h, days);
         Ok(code)
     }
     fn extract(&mut self, code: &str) -> Result<Option<Grant>, ()> {
-        Ok(self
-            .entries
-            .remove(&digest(code))
-            .filter(|g| g.until > Utc::now()))
+        let h = digest(code);
+        self.days.remove(&h);
+        Ok(self.entries.remove(&h).filter(|g| g.until > Utc::now()))
     }
 }
 #[derive(Clone)]
@@ -87,6 +115,7 @@ struct TokenStore {
     spent: HashMap<Hash, Stored>,
     db: Option<Arc<Mutex<AuthDb>>>,
     healthy: bool,
+    next_family_days: Option<u32>,
 }
 impl Default for TokenStore {
     fn default() -> Self {
@@ -96,6 +125,7 @@ impl Default for TokenStore {
             spent: HashMap::new(),
             db: None,
             healthy: true,
+            next_family_days: None,
         }
     }
 }
@@ -333,10 +363,15 @@ impl Issuer for TokenStore {
             return Err(());
         }
         self.prune();
+        let days = self
+            .next_family_days
+            .take()
+            .unwrap_or(DEFAULT_FAMILY_DAYS)
+            .clamp(MIN_FAMILY_DAYS, MAX_FAMILY_DAYS);
         let result = self.mint(
             grant,
             Uuid::new_v4(),
-            Utc::now() + Duration::hours(FAMILY_HOURS),
+            Utc::now() + Duration::days(i64::from(days)),
         );
         self.persist()?;
         result
@@ -1179,7 +1214,9 @@ impl AuthorizationServer {
         i.tokens.refresh.retain(|_, v| !matches(&v.grant));
         // Keep spent hashes for replay defense, but remove any approved
         // unredeemed code and this account's outstanding consent for the client.
-        i.codes.entries.retain(|_, g| !matches(g));
+        let codes = &mut i.codes;
+        codes.entries.retain(|_, g| !matches(g));
+        codes.days.retain(|h, _| codes.entries.contains_key(h));
         i.pending.retain(|_, p| {
             p.client_id != client
                 || !p
@@ -1914,7 +1951,7 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
         };
         if let Some(csrf) = csrf {
             format!(
-                r#"<div class="notice">Verified owner account. Review the exact requested permissions.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><div class="actions"><button name="decision" value="deny" class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">Sign out</button></form>"#,
+                r#"<div class="notice">Verified owner account. Review the exact requested permissions.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><label for="grant-days">Authorization duration (days, 1–90)</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form><form method="post" action="/signin/logout"><input type="hidden" name="consent_id" value="{id}"><input type="hidden" name="csrf" value="{csrf}"><button class="secondary" type="submit">Sign out</button></form>"#,
                 id = html_escape(id),
                 csrf = html_escape(&csrf)
             )
@@ -1939,7 +1976,7 @@ fn consent_page(s: &AuthorizationServer, id: &str, headers: &HeaderMap) -> Respo
         }
     } else {
         format!(
-            r#"<div class="notice">This is an isolated local test. Use only the generated test owner credential. Google or email login is not enabled.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{}"><label for="credential">Local test owner credential</label><input id="credential" name="credential" type="password" autocomplete="off" required><div class="actions"><button name="decision" value="deny" class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form>"#,
+            r#"<div class="notice">This is an isolated local test. Use only the generated test owner credential. Google or email login is not enabled.</div><form method="post" action="/authorize/browser-decision"><input type="hidden" name="consent_id" value="{}"><label for="credential">Local test owner credential</label><input id="credential" name="credential" type="password" autocomplete="off" required><label for="grant-days">Authorization duration (days, 1–90)</label><input id="grant-days" name="grant_days" type="number" min="1" max="90" step="1" value="30" required><div class="actions"><button name="decision" value="deny" formnovalidate class="secondary">Deny</button><button name="decision" value="allow" class="primary">Authorize</button></div></form>"#,
             html_escape(id)
         )
     };
@@ -2000,8 +2037,9 @@ async fn browser_decide(
     if !matches!(getp(&p, "decision"), "allow" | "deny") {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    let allow = getp(&p, "decision") == "allow";
     let tenant = if s.tenant_mode {
-        if !exactly(&p, &["consent_id", "csrf", "decision"]) {
+        if !exactly(&p, &["consent_id", "csrf", "decision", "grant_days"]) {
             return error(StatusCode::FORBIDDEN, "invalid_session");
         }
         let Some(auth) = s.browser_auth(&h) else {
@@ -2012,14 +2050,14 @@ async fn browser_decide(
         }
         Some((auth.binding, h.clone()))
     } else if let Some(oidc) = &s.oidc {
-        if !exactly(&p, &["consent_id", "csrf", "decision"])
+        if !exactly(&p, &["consent_id", "csrf", "decision", "grant_days"])
             || !oidc.valid_csrf(&h, getp(&p, "csrf"))
         {
             return error(StatusCode::FORBIDDEN, "invalid_session");
         }
         None
     } else {
-        if !exactly(&p, &["consent_id", "credential", "decision"]) {
+        if !exactly(&p, &["consent_id", "credential", "decision", "grant_days"]) {
             return error(StatusCode::BAD_REQUEST, "invalid_request");
         }
         let presented = digest(&format!("Bearer {}", getp(&p, "credential")));
@@ -2032,11 +2070,20 @@ async fn browser_decide(
         }
         None
     };
+    let grant_days = if allow {
+        let Some(days) = parse_grant_days(p.get("grant_days").map(String::as_str)) else {
+            return error(StatusCode::BAD_REQUEST, "invalid_grant_days");
+        };
+        Some(days)
+    } else {
+        None
+    };
     decide_inner(
         s,
         Consent {
             consent_id: getp(&p, "consent_id").into(),
-            allow: getp(&p, "decision") == "allow",
+            allow,
+            grant_days,
         },
         tenant,
     )
@@ -2046,6 +2093,8 @@ async fn browser_decide(
 struct Consent {
     consent_id: String,
     allow: bool,
+    #[serde(default)]
+    grant_days: Option<u32>,
 }
 async fn decide(
     State(s): State<AuthorizationServer>,
@@ -2062,6 +2111,11 @@ async fn decide_inner(
     p: Consent,
     tenant: Option<(TenantConsentBinding, HeaderMap)>,
 ) -> Response {
+    let grant_days = match p.grant_days {
+        None => DEFAULT_FAMILY_DAYS,
+        Some(days) if (MIN_FAMILY_DAYS..=MAX_FAMILY_DAYS).contains(&days) => days,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "invalid_grant_days"),
+    };
     let pending = {
         let mut i = s.inner.lock().unwrap();
         if s.tenant_mode {
@@ -2148,6 +2202,7 @@ async fn decide_inner(
     let Inner {
         registrar, codes, ..
     } = &mut *i;
+    codes.next_days = Some(grant_days);
     let solicitor = FnSolicitor(move |_: &mut OAuthRequest, _: Solicitation<'_>| {
         if p.allow {
             OwnerConsent::Authorized(owner.clone())
@@ -2166,7 +2221,9 @@ async fn decide_inner(
         },
         addons(),
     );
-    match AuthorizationFlow::prepare(endpoint).and_then(|mut flow| flow.execute(request)) {
+    let outcome = AuthorizationFlow::prepare(endpoint).and_then(|mut flow| flow.execute(request));
+    i.codes.next_days = None;
+    match outcome {
         Ok(r) => {
             let mut response = r.into_response();
             if let Some(location) = response
@@ -2300,17 +2357,21 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
             Err(_) => error(StatusCode::BAD_REQUEST, "invalid_grant"),
         }
     } else {
-        if codes
-            .entries
-            .get(&digest(getp(&p, "code")))
-            .is_none_or(|g| {
-                g.client_id != client.id
-                    || g.redirect_uri.as_str() != getp(&p, "redirect_uri")
-                    || g.until <= Utc::now()
-            })
-        {
+        let code_hash = digest(getp(&p, "code"));
+        if codes.entries.get(&code_hash).is_none_or(|g| {
+            g.client_id != client.id
+                || g.redirect_uri.as_str() != getp(&p, "redirect_uri")
+                || g.until <= Utc::now()
+        }) {
             return error(StatusCode::BAD_REQUEST, "invalid_grant");
         }
+        tokens.next_family_days = Some(
+            codes
+                .days
+                .get(&code_hash)
+                .copied()
+                .unwrap_or(DEFAULT_FAMILY_DAYS),
+        );
         let ep = Extended::extend_with(
             Generic {
                 registrar: &*registrar,
@@ -2322,7 +2383,9 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
             },
             addons(),
         );
-        match AccessTokenFlow::prepare(ep).and_then(|mut flow| flow.execute(request)) {
+        let outcome = AccessTokenFlow::prepare(ep).and_then(|mut flow| flow.execute(request));
+        tokens.next_family_days = None;
+        match outcome {
             Ok(r) => secure(r.into_response()),
             Err(_) => error(StatusCode::BAD_REQUEST, "invalid_grant"),
         }
@@ -2513,5 +2576,49 @@ mod tests {
             .until = Utc::now() - Duration::seconds(1);
         assert!(tokens.recover_refresh(&refresh).unwrap().is_none());
         assert!(tokens.refresh(&refresh, grant()).is_err());
+    }
+    #[test]
+    fn custom_grant_days_bounded_and_applied() {
+        assert_eq!(parse_grant_days(None), Some(30));
+        assert_eq!(parse_grant_days(Some("1")), Some(1));
+        assert_eq!(parse_grant_days(Some("30")), Some(30));
+        assert_eq!(parse_grant_days(Some("90")), Some(90));
+        assert_eq!(parse_grant_days(Some(" 45 ")), Some(45));
+        assert_eq!(parse_grant_days(Some("")), None);
+        assert_eq!(parse_grant_days(Some("0")), None);
+        assert_eq!(parse_grant_days(Some("91")), None);
+        assert_eq!(parse_grant_days(Some("-5")), None);
+        assert_eq!(parse_grant_days(Some("abc")), None);
+
+        let mut tokens = TokenStore::default();
+        let before = Utc::now();
+        let default_pair = tokens.issue(grant()).unwrap();
+        let default_until = tokens
+            .recover_refresh(default_pair.refresh.as_deref().unwrap())
+            .unwrap()
+            .unwrap()
+            .until;
+        assert!(default_until >= before + Duration::days(29));
+        assert!(default_until <= Utc::now() + Duration::days(31));
+
+        tokens.next_family_days = Some(90);
+        let max_pair = tokens.issue(grant()).unwrap();
+        let max_until = tokens
+            .recover_refresh(max_pair.refresh.as_deref().unwrap())
+            .unwrap()
+            .unwrap()
+            .until;
+        assert!(max_until >= before + Duration::days(89));
+        assert!(max_until <= Utc::now() + Duration::days(91));
+
+        tokens.next_family_days = Some(1);
+        let min_pair = tokens.issue(grant()).unwrap();
+        let min_until = tokens
+            .recover_refresh(min_pair.refresh.as_deref().unwrap())
+            .unwrap()
+            .unwrap()
+            .until;
+        assert!(min_until >= before + Duration::hours(23));
+        assert!(min_until <= Utc::now() + Duration::hours(25));
     }
 }
