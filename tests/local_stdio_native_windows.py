@@ -201,13 +201,18 @@ try:
                 client.tool("stop_search",{"sessionId":session})
                 client.tool("start_process",{"command":"runas /?","timeout_ms":1000},False)
                 check("same native blocked-command policy",True)
-                proc=client.tool("start_process",{"command":"whoami.exe /user","timeout_ms":1000})
+                # Query the actual child process token directly, avoiding
+                # whoami.exe's locale/account-name and sanitized-env dependencies.
+                command="[Console]::WriteLine('AIC_CHILD_SID=' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+                proc=client.tool("start_process",{"command":command,"shell":"powershell.exe","timeout_ms":1000})
                 pid=proc["structuredContent"]["pid"]
                 output=result_text(proc)
                 until=time.monotonic()+15
-                while sid not in output and time.monotonic()<until:
-                    output+=result_text(client.tool("read_process_output",{"pid":pid,"offset":0,"length":100,"timeout_ms":1000}))
-                check("native local shell runs as exact ordinary Windows SID",sid in output)
+                expected_sid="AIC_CHILD_SID="+sid
+                while expected_sid not in output.splitlines() and time.monotonic()<until:
+                    output+="\n"+result_text(client.tool("read_process_output",{"pid":pid,"offset":0,"length":100,"timeout_ms":1000}))
+                assert expected_sid in output.splitlines(), (proc["structuredContent"], output[-2048:])
+                check("native local shell runs as exact ordinary Windows SID",True)
                 sleeper=client.tool("start_process",{"command":"Start-Sleep -Seconds 120","timeout_ms":1000})
                 child=sleeper["structuredContent"]["pid"]
                 held=HeldProcess(child)
