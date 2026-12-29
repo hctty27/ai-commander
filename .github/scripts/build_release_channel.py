@@ -356,6 +356,12 @@ def build(dist, history, version, key, source):
         old_linux.append(pins["linux"]["agent"]["sha256"])
         w = pins["windows"]
         old_windows.append((tag, w["agent"]["sha256"], w["agent"]["size"], w["tray"]["sha256"], w["tray"]["size"], True))
+    # The signed wrapper and native stopped-upgrade executable must agree.
+    # Fail the release instead of advertising an upgrade source the native
+    # installer will reject. New published pins require a source update.
+    native_source = (ROOT / "agent/src/bin/agent/install.rs").read_text()
+    native_pins = set(re.findall(r'const LINUX_V[0-9]+_AGENT_SHA256: &str =\s*"([a-f0-9]{64})";', native_source))
+    require(set(old_linux).issubset(native_pins), "Linux native stopped-upgrade pins missing a verified historical release")
     envelope = (dist / "official-release.json").read_bytes()
     verified = parse_release(envelope, public, version)
     files = dict(historical)

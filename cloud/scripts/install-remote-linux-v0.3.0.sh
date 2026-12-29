@@ -170,8 +170,64 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
     [ "$journal_present" = 0 ] || upgrade_needed=1
     before_hash=$(sha256sum "$receipt" | awk '{print $1}')
     iconv -f UTF-8 -t UTF-8 "$receipt" >/dev/null || fail 'Existing receipt is invalid; no changes made.'
-    # Strict canonical fresh v3 layout; never interpret shell escapes.
-    bytes=$(LC_ALL=C AIC_UID="$uid" AIC_SHA="$installed_sha" AIC_RELAY="$relay" AIC_PROFILE="$access_mode" AIC_SCHEMA="$receipt_version" AIC_JOURNAL="$journal_present" AIC_TARGET="$agent_sha" awk '
+    # Accept any order of the exact canonical pretty-printed fields (including
+    # serde_json Value's sorted layout written by the web updater). Do not
+    # interpret escapes, accept duplicate/unknown keys, or change the receipt.
+    # The independent second pass validates every value and the original size.
+    bytes=$(LC_ALL=C awk '
+      function bad(){failed=1;exit 1}
+      function field(line,indent,allowed,seen,values,  pos,key,value){
+        if(index(line,indent "\"")!=1)bad()
+        pos=index(substr(line,length(indent)+2),"\"")
+        if(!pos)bad()
+        key=substr(line,length(indent)+2,pos-1)
+        if(!(key in allowed)||key in seen)bad()
+        if(substr(line,length(indent)+pos+2,2)!=": ")bad()
+        value=substr(line,length(indent)+pos+4)
+        if(value=="")bad()
+        seen[key]=1
+        values[key]=value
+        return key
+      }
+      BEGIN{
+        split("version relay root name sha256 allow_write allow_remote_https commands os_user_grant",top_order," ")
+        split("access_mode consent_version consent_subject cwd relay_origin",grant_order," ")
+        for(i=1;i<=9;i++)top_allowed[top_order[i]]=1
+        for(i=1;i<=5;i++)grant_allowed[grant_order[i]]=1
+        top_more=1;grant_more=1
+      }
+      NR==1{if($0!="{")bad();next}
+      in_grant{
+        if($0=="  }"||$0=="  },"){
+          if(grant_count!=5||grant_more)bad()
+          in_grant=0;top_more=($0=="  },");next
+        }
+        if(!grant_more)bad()
+        k=field($0,"    ",grant_allowed,grant_seen,grant_values)
+        grant_more=(substr(grant_values[k],length(grant_values[k]),1)==",")
+        if(grant_more)grant_values[k]=substr(grant_values[k],1,length(grant_values[k])-1)
+        grant_count++;next
+      }
+      $0=="}"{if(top_more||top_count!=9||closed)bad();closed=1;next}
+      {
+        if(closed||!top_more)bad()
+        k=field($0,"  ",top_allowed,top_seen,top_values);top_count++
+        if(k=="os_user_grant"){
+          if(top_values[k]!="{")bad()
+          in_grant=1;next
+        }
+        top_more=(substr(top_values[k],length(top_values[k]),1)==",")
+        if(top_more)top_values[k]=substr(top_values[k],1,length(top_values[k])-1)
+      }
+      END{
+        if(failed||NR!=17||!closed||in_grant||top_count!=9||grant_count!=5)exit 1
+        print "{"
+        for(i=1;i<=8;i++){k=top_order[i];print "  \"" k "\": " top_values[k] ","}
+        print "  \"os_user_grant\": {"
+        for(i=1;i<=5;i++){k=grant_order[i];print "    \"" k "\": " grant_values[k] (i<5?",":"")}
+        print "  }";print "}"
+      }
+    ' "$receipt" | LC_ALL=C AIC_UID="$uid" AIC_SHA="$installed_sha" AIC_RELAY="$relay" AIC_PROFILE="$access_mode" AIC_SCHEMA="$receipt_version" AIC_JOURNAL="$journal_present" AIC_TARGET="$agent_sha" awk '
       function quoted(q, d,i,c){if(length(q)<2||substr(q,1,1)!="\""||substr(q,length(q),1)!="\"") return 0;d="";for(i=2;i<length(q);i++){c=substr(q,i,1);if(c=="\\"){i++;if(i>=length(q))return 0;c=substr(q,i,1);if(c!="\\"&&c!="\"")return 0}else if(c=="\""||c~/[[:cntrl:]]/)return 0;d=d c}if(d~/\302[\200-\237]/)return 0;decoded=d;return 1}
       function bad(){failed=1;exit 1}
       {n+=length($0)}
@@ -193,7 +249,7 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
       NR==16 {if($0!="  }")bad()}
       NR==17 {if($0!="}")bad()}
       END{if(failed||NR!=17)exit 1;print n+16}
-    ' "$receipt") || fail 'Existing receipt could not be independently verified; no changes made.'
+    ') || fail 'Existing receipt could not be independently verified; no changes made.'
     [ "$bytes" = "$(stat -c %s "$receipt")" ] &&
     [ "$before_hash" = "$(sha256sum "$receipt" | awk '{print $1}')" ] &&
     [ "$installed_sha" = "$(sha256sum "$installed" | awk '{print $1}')" ] &&
