@@ -17,21 +17,32 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     pub fn local_json(&self) -> Value {
+        self.local_json_with_url_read(false)
+    }
+
+    pub fn local_json_with_url_read(&self, allow_url_read: bool) -> Value {
         let mut properties = self.properties.clone();
-        // Local file-server transport never performs agent-side URL fetches.
-        // Keep the existing optional capability argument as a false-only
-        // compatibility spelling; the local dispatcher also refuses true.
+        let mut description = self.local_description;
+        let mut open_world = matches!(self.name, "start_process" | "interact_with_process");
+        // Local file-server transport refuses agent-side URL fetches unless the
+        // operator explicitly enables `--allow-url-read`.
         if self.name == "read_file" {
-            properties["isUrl"] = json!({"type":"boolean","const":false});
+            if allow_url_read {
+                properties["isUrl"] = json!({"type":"boolean"});
+                description = "Read an authorized local file or fetch a public HTTP(S) URL when isUrl is true";
+                open_world = true;
+            } else {
+                properties["isUrl"] = json!({"type":"boolean","const":false});
+            }
         }
         json!({
             "name": self.name,
-            "description": self.local_description,
+            "description": description,
             "inputSchema": {"type":"object","properties":properties,"required":self.required},
             "annotations": {
                 "readOnlyHint":self.read_only,
                 "destructiveHint":self.destructive,
-                "openWorldHint": matches!(self.name, "start_process" | "interact_with_process")
+                "openWorldHint": open_world
             }
         })
     }
@@ -357,7 +368,7 @@ pub fn native_tool_catalog() -> Vec<ToolSpec> {
         ),
         spec(
             "set_config_value",
-            "Update supported non-security local settings (fileReadLineLimit, fileWriteLineLimit)",
+            "Update supported local settings (defaultShell, blockedCommands, fileReadLineLimit, fileWriteLineLimit); cannot weaken the default blockedCommands floor or widen authorization",
             "Update supported non-security local settings; cannot widen agent authorization",
             json!({"key":{"type":"string"},"value":{}}),
             &["key", "value"],
@@ -414,7 +425,23 @@ mod tests {
             read.local_json()["inputSchema"]["properties"]["isUrl"]["const"],
             false
         );
+        assert_eq!(read.local_json()["annotations"]["openWorldHint"], false);
+        let read_url_enabled = read.local_json_with_url_read(true);
+        assert_eq!(
+            read_url_enabled["inputSchema"]["properties"]["isUrl"]["type"],
+            "boolean"
+        );
+        assert!(
+            read_url_enabled["inputSchema"]["properties"]["isUrl"]
+                .get("const")
+                .is_none()
+        );
+        assert_eq!(read_url_enabled["annotations"]["openWorldHint"], true);
         assert!(read.remote_properties()["isUrl"].get("const").is_none());
+        let set_cfg = list.iter().find(|t| t.name == "set_config_value").unwrap();
+        let set_cfg_json = set_cfg.local_json();
+        let set_cfg_desc = set_cfg_json["description"].as_str().unwrap();
+        assert!(set_cfg_desc.contains("defaultShell") && set_cfg_desc.contains("blockedCommands"));
         let edit = list.iter().find(|t| t.name == "edit_block").unwrap();
         assert!(
             edit.local_json()["inputSchema"]["properties"]

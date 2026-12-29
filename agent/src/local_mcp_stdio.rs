@@ -115,7 +115,7 @@ impl<'a, E: LocalEngine> Session<'a, E> {
         let tools: Vec<_> = specs
             .iter()
             .filter(|spec| caps.contains(&spec.name))
-            .map(|spec| spec.local_json())
+            .map(|spec| spec.local_json_with_url_read(options.allow_url_read))
             .collect();
         ensure!(
             !caps.is_empty() && tools.len() == caps.len(),
@@ -903,6 +903,7 @@ mod tests {
         let lines = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"http://127.0.0.1/secret","isUrl":true}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"https://example.invalid/","isUrl":"yes"}}}),
         ];
@@ -935,6 +936,23 @@ mod tests {
                 (v["id"].as_i64().unwrap(), v)
             })
             .collect();
+        // Opt-in tools/list advertises isUrl as an unconstrained boolean and openWorldHint=true.
+        let read_tool = responses[&10]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "read_file")
+            .unwrap();
+        assert_eq!(
+            read_tool["inputSchema"]["properties"]["isUrl"]["type"],
+            "boolean"
+        );
+        assert!(
+            read_tool["inputSchema"]["properties"]["isUrl"]
+                .get("const")
+                .is_none()
+        );
+        assert_eq!(read_tool["annotations"]["openWorldHint"], json!(true));
         // Loopback IP reaches url_read's SSRF policy rather than static disable error.
         let r2 = responses[&2]["result"]["content"][0]["text"]
             .as_str()

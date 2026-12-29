@@ -67,7 +67,12 @@ impl Executor {
 
     // Dormant: intentionally no public/remote call site. The synthetic
     // proof validates the local receipt before calling this method.
-    fn invoke_held_os_user_file(&self, ctx: &OsUserPathContext, name: &str, args: &Value) -> Value {
+    pub(super) fn invoke_held_os_user_file(
+        &self,
+        ctx: &OsUserPathContext,
+        name: &str,
+        args: &Value,
+    ) -> Value {
         self.held_os_user_file(ctx, name, args)
             .unwrap_or_else(|e| fail(format!("{e:#}")))
     }

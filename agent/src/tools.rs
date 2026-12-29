@@ -3491,13 +3491,37 @@ mod tests {
             }
         }
         let cleanup = Cleanup(root);
-        let ex = Executor::new(&cleanup.0).unwrap().with_write(true);
+        let work = cleanup.0.join("work");
+        std::fs::create_dir(&work).unwrap();
+
+        #[cfg(windows)]
+        let (ctx, ex) = {
+            let protected = cleanup.0.join("protected");
+            std::fs::create_dir(&protected).unwrap();
+            let ctx =
+                crate::os_user_path::OsUserPathContext::new(&work, &work, &[protected]).unwrap();
+            let ex = Executor::for_os_user(ctx.cwd(), ctx.home(), false).unwrap();
+            (ctx, ex)
+        };
+        #[cfg(not(windows))]
+        let ex = Executor::new(&work).unwrap().with_write(true);
+
+        let invoke = |name: &str, args: &Value| -> Value {
+            #[cfg(windows)]
+            {
+                ex.invoke_held_os_user_file(&ctx, name, args)
+            }
+            #[cfg(not(windows))]
+            {
+                ex.invoke(name, args)
+            }
+        };
 
         // 1. Write a 1.5 MiB multi-line text file (exceeds old 1 MiB preview cap).
         let line = "x".repeat(99) + "\n";
         let mut initial = line.repeat(15_000);
         initial.push_str("TARGET_LINE_BEFORE\n");
-        let write_res = ex.invoke(
+        let write_res = invoke(
             "write_file",
             &json!({"path": "big.txt", "content": initial, "mode": "rewrite"}),
         );
@@ -3505,16 +3529,16 @@ mod tests {
 
         // 2. Append another 600 KiB -> > 2.1 MiB total.
         let append_chunk = ("y".repeat(99) + "\n").repeat(6_000);
-        let append_res = ex.invoke(
+        let append_res = invoke(
             "write_file",
             &json!({"path": "big.txt", "content": append_chunk, "mode": "append"}),
         );
         assert!(append_res["isError"] != true, "append_res={append_res}");
-        let len_after_append = std::fs::metadata(cleanup.0.join("big.txt")).unwrap().len();
+        let len_after_append = std::fs::metadata(work.join("big.txt")).unwrap().len();
         assert!(len_after_append > 2_100_000);
 
         // 3. Edit block inside the 2.1 MiB text file.
-        let edit_res = ex.invoke(
+        let edit_res = invoke(
             "edit_block",
             &json!({
                 "file_path": "big.txt",
@@ -3523,17 +3547,17 @@ mod tests {
             }),
         );
         assert!(edit_res["isError"] != true, "edit_res={edit_res}");
-        let after = std::fs::read_to_string(cleanup.0.join("big.txt")).unwrap();
+        let after = std::fs::read_to_string(work.join("big.txt")).unwrap();
         assert!(after.contains("TARGET_LINE_AFTER") && !after.contains("TARGET_LINE_BEFORE"));
 
         // 4. Files exceeding 10 MiB are still refused cleanly.
         let oversized = "z".repeat(MAX_TEXT_BYTES as usize + 1);
-        let reject_res = ex.invoke(
+        let reject_res = invoke(
             "write_file",
             &json!({"path": "too_big.txt", "content": oversized, "mode": "rewrite"}),
         );
         assert_eq!(reject_res["isError"], true);
-        assert!(!cleanup.0.join("too_big.txt").exists());
+        assert!(!work.join("too_big.txt").exists());
     }
 }
 
