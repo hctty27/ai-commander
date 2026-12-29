@@ -28,10 +28,10 @@ impl LocalEngine for FixtureEngine {
             "move_file",
         ]
     }
-    fn invoke(&mut self, name: &str, args: &Value) -> Value {
+    fn invoke(&self, name: &str, args: &Value) -> Value {
         self.0.invoke(name, args)
     }
-    fn disconnect(&mut self) -> Result<()> {
+    fn disconnect(&self) -> Result<()> {
         self.0.disconnect()
     }
 }
@@ -58,10 +58,10 @@ fn main() -> Result<()> {
         root.is_dir() && root.parent().is_some(),
         "synthetic fixture directory required"
     );
-    let mut engine = FixtureEngine(Executor::new(&root)?.with_write(true));
+    let engine = FixtureEngine(Executor::new(&root)?.with_write(true));
     let stdin = io::stdin();
     let stdout = io::stdout();
-    local_mcp_stdio::serve(stdin.lock(), stdout.lock(), &mut engine)
+    local_mcp_stdio::serve(stdin.lock(), stdout.lock(), &engine)
 }
 
 #[cfg(test)]

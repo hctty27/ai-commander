@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 pub use crate::local_execution_authority::LocalAccessMode;
 
@@ -16,10 +16,10 @@ impl LocalEngine for LocalOsUserKernel {
     fn capabilities(&self) -> &[&str] {
         LocalOsUserKernel::capabilities(self)
     }
-    fn invoke(&mut self, tool: &str, args: &Value) -> Value {
+    fn invoke(&self, tool: &str, args: &Value) -> Value {
         LocalOsUserKernel::invoke(self, tool, args)
     }
-    fn disconnect(&mut self) -> Result<()> {
+    fn disconnect(&self) -> Result<()> {
         LocalOsUserKernel::disconnect(self)
     }
 }
@@ -29,7 +29,7 @@ impl LocalEngine for LocalOsUserKernel {
 #[tokio::main]
 pub async fn run_local_mcp(mode: LocalAccessMode, cwd: Option<&Path>) -> Result<()> {
     let authority = LocalExecutionAuthority::from_confirmed_launcher(mode, cwd)?;
-    let mut kernel = LocalOsUserKernel::initialize(authority)?;
+    let kernel = Arc::new(LocalOsUserKernel::initialize(authority)?);
     #[cfg(target_os = "linux")]
     let mut stop = Some(LocalStop::new()?);
     // Windows GUI-launched MCP subprocesses may not have an attached
@@ -53,5 +53,5 @@ pub async fn run_local_mcp(mode: LocalAccessMode, cwd: Option<&Path>) -> Result<
             "AI Commander local MCP: explicitly confirmed current ordinary OS account. No cloud pairing."
         );
     }
-    serve_local_stdio(&mut kernel, stop_signal).await
+    serve_local_stdio(kernel, stop_signal).await
 }

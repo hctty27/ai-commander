@@ -13,13 +13,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 const MAX_FILE: usize = 1024 * 1024;
 const MAX_ROWS: usize = 25000;
-const MAX_VISITED: usize = 20000;
+const MAX_VISITED: usize = 200_000;
 const MAX_MATCHES: usize = 10000;
 const MAX_SESSION_AGE: Duration = Duration::from_secs(300);
 const MAX_SESSIONS: usize = 32;
@@ -1777,12 +1777,22 @@ struct FileTask {
     known_regular: bool,
 }
 
+struct DirTask {
+    path: PathBuf,
+    hidden_parent: bool,
+    rules: Arc<IgnoreRules>,
+    depth: usize,
+    repository: bool,
+}
+
 struct FileBatch {
     dir: Option<Arc<Dir>>,
     files: Vec<FileTask>,
 }
 
 struct SharedQueue {
+    dirs: Vec<DirTask>,
+    active_dirs: usize,
     batches: VecDeque<FileBatch>,
     closed: bool,
 }
@@ -1790,22 +1800,26 @@ struct SharedQueue {
 struct ParallelState {
     queue: Mutex<SharedQueue>,
     ready: Condvar,
-    space: Condvar,
     abort: AtomicBool,
+    discovered: AtomicUsize,
+    ignore_count: AtomicUsize,
     fatal: Mutex<Option<(&'static str, Option<String>)>>,
     partial: Mutex<Option<String>>,
 }
 
 impl ParallelState {
-    fn new() -> Self {
+    fn new(initial_discovered: usize, initial_ignores: usize) -> Self {
         Self {
             queue: Mutex::new(SharedQueue {
+                dirs: Vec::new(),
+                active_dirs: 0,
                 batches: VecDeque::new(),
                 closed: false,
             }),
             ready: Condvar::new(),
-            space: Condvar::new(),
             abort: AtomicBool::new(false),
+            discovered: AtomicUsize::new(initial_discovered),
+            ignore_count: AtomicUsize::new(initial_ignores),
             fatal: Mutex::new(None),
             partial: Mutex::new(None),
         }
@@ -1817,7 +1831,6 @@ impl ParallelState {
         }
         self.abort.store(true, Ordering::Release);
         self.ready.notify_all();
-        self.space.notify_all();
     }
     fn set_partial(&self, message: String) {
         let mut slot = self.partial.lock().unwrap();
@@ -1918,6 +1931,13 @@ fn commit_rows(s: &Session, rows: impl IntoIterator<Item = (String, bool)>) -> F
     let mut v = s.state.lock().unwrap();
     let mut pushed = false;
     for (row, is_match) in rows {
+        if is_match && v.matches >= s.max {
+            if pushed {
+                s.changed.notify_all();
+            }
+            let (o, e) = max_outcome(s);
+            return FileScanOutcome::Stop(o, e);
+        }
         if v.rows.len() >= MAX_ROWS || v.bytes + row.len() > MAX_RESULT_BYTES {
             if pushed {
                 s.changed.notify_all();
@@ -2141,8 +2161,344 @@ fn scan_content_file(
     }
 }
 
-fn worker_loop(io: &SearchIo<'_>, s: &Session, q: &Query, shared: &ParallelState) {
+fn extend_rules_present_shared(
+    io: &SearchIo<'_>,
+    p: &Path,
+    repository: bool,
+    present: [bool; 3],
+    rules: &mut IgnoreRules,
+    shared: &ParallelState,
+) {
+    for (idx, (priority, name)) in [(0, ".gitignore"), (1, ".ignore"), (2, ".rgignore")]
+        .into_iter()
+        .enumerate()
+    {
+        if !present[idx] || (priority == 0 && !repository) {
+            continue;
+        }
+        if shared.ignore_count.load(Ordering::Relaxed) >= 128 {
+            shared.set_partial("internal ignore file limit reached".into());
+            return;
+        }
+        match load_ignore_io(io, p, name) {
+            Ok(Some(r)) => {
+                if shared.ignore_count.fetch_add(1, Ordering::Relaxed) >= 128 {
+                    shared.set_partial("internal ignore file limit reached".into());
+                    return;
+                }
+                rules.push((priority, Arc::new(r)));
+            }
+            Ok(None) => {}
+            Err(e) => shared.set_partial(format!("ignore file could not be read: {e}")),
+        }
+    }
+}
+
+fn process_dir_task(
+    io: &SearchIo<'_>,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+    shared: &ParallelState,
+    task: DirTask,
+    out_dirs: &mut Vec<DirTask>,
+    out_files: &mut Vec<FileTask>,
+) -> Result<Option<Arc<Dir>>> {
+    let DirTask {
+        path: p,
+        hidden_parent,
+        rules,
+        depth,
+        mut repository,
+    } = task;
+    if shared.aborted() {
+        return Ok(None);
+    }
+    if let Some(o) = stop(s) {
+        shared.set_fatal(o, None);
+        return Ok(None);
+    }
+    let operand = match io.operand(&p) {
+        Ok(value) => value,
+        Err(e) => {
+            shared.set_partial(format!("inaccessible file: {e}"));
+            return Ok(None);
+        }
+    };
+    let meta = match operand.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            shared.set_partial(format!("inaccessible file: {e}"));
+            return Ok(None);
+        }
+    };
+    if operand.is_reparse(&meta)? || !meta.is_dir() {
+        return Ok(None);
+    }
+    let rel = relative_to(root, &p);
+    let hidden = hidden_parent
+        || p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    let is_root = p == root;
+    if !is_root
+        && (q.prune_dir(&rel)
+            || (!q.overrides_dir(&rel) && (ignored(&rules, &p, true) || (hidden && !q.hidden))))
+    {
+        return Ok(None);
+    }
+    if depth >= 64 {
+        shared.set_partial("internal directory depth limit reached".into());
+        return Ok(None);
+    }
+    let sub_dir = if !io.is_held() && q.filename.is_none() {
+        match io.open_legacy_dir(&p) {
+            Ok(v) => v,
+            Err(e) => {
+                shared.set_partial(format!("inaccessible directory: {e}"));
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
+    let entries = if let Some(ref d) = sub_dir {
+        match d.read_dir(".") {
+            Ok(v) => v,
+            Err(e) => {
+                shared.set_partial(format!("inaccessible directory: {e}"));
+                return Ok(None);
+            }
+        }
+    } else {
+        match operand.read_dir() {
+            Ok(v) => v,
+            Err(e) => {
+                shared.set_partial(format!("inaccessible directory: {e}"));
+                return Ok(None);
+            }
+        }
+    };
+
+    let mut raw_entries: Vec<(OsString, Option<cap_std::fs::FileType>)> = Vec::new();
+    let mut has_git = false;
+    let mut present_ignores = [false; 3];
+    for entry in entries {
+        if shared.aborted() {
+            return Ok(None);
+        }
+        if let Some(o) = stop(s) {
+            shared.set_fatal(o, None);
+            return Ok(None);
+        }
+        match entry {
+            Ok(e) => {
+                if shared.discovered.fetch_add(1, Ordering::Relaxed) >= MAX_VISITED {
+                    shared.set_fatal("partial", Some("internal traversal limit reached".into()));
+                    return Ok(None);
+                }
+                let name = e.file_name();
+                if name == ".git" {
+                    has_git = true;
+                } else if name == ".gitignore" {
+                    present_ignores[0] = true;
+                } else if name == ".ignore" {
+                    present_ignores[1] = true;
+                } else if name == ".rgignore" {
+                    present_ignores[2] = true;
+                }
+                let ft = e.file_type().ok();
+                raw_entries.push((name, ft));
+            }
+            Err(e) => shared.set_partial(format!("inaccessible entry: {e}")),
+        }
+    }
+    operand.verify()?;
+
+    // Copy-on-write rules: skip cloning and stat syscalls whenever no
+    // .git or ignore files appear in this directory.
+    let need_ignore_load =
+        has_git || (repository && present_ignores[0]) || present_ignores[1] || present_ignores[2];
+    let rules = if need_ignore_load {
+        let mut rules_mut = (*rules).clone();
+        if has_git {
+            repository |= repo_marker(io, &p, &mut rules_mut);
+        }
+        if (repository && present_ignores[0]) || present_ignores[1] || present_ignores[2] {
+            extend_rules_present_shared(
+                io,
+                &p,
+                repository,
+                present_ignores,
+                &mut rules_mut,
+                shared,
+            );
+        }
+        Arc::new(rules_mut)
+    } else {
+        rules
+    };
+
+    let child_hidden_parent = !is_root && hidden;
+    let mut filename_rows: Vec<(String, bool)> = Vec::new();
+    for (name, ft) in raw_entries {
+        if shared.aborted() {
+            return Ok(None);
+        }
+        if let Some(o) = stop(s) {
+            shared.set_fatal(o, None);
+            return Ok(None);
+        }
+        if let Some(t) = ft {
+            if t.is_symlink() {
+                continue;
+            }
+        }
+        let child_path = p.join(&name);
+        let child_hidden = child_hidden_parent || name.to_string_lossy().starts_with('.');
+        let child_rel = relative_to(root, &child_path);
+
+        let kind = match ft {
+            Some(t) if t.is_dir() => Some(true),
+            Some(t) if t.is_file() => Some(false),
+            Some(_) => continue,
+            None => {
+                // Fallback for filesystems where DirEntry::file_type() is unavailable.
+                let op = match io.operand(&child_path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        shared.set_partial(format!("inaccessible file: {e}"));
+                        continue;
+                    }
+                };
+                let m = match op.metadata() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        shared.set_partial(format!("inaccessible file: {e}"));
+                        continue;
+                    }
+                };
+                if op.is_reparse(&m)? {
+                    continue;
+                }
+                if m.is_dir() {
+                    Some(true)
+                } else if m.is_file() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        };
+
+        match kind {
+            Some(true) => {
+                // Prune excluded/ignored/hidden directories before descending.
+                if q.prune_dir(&child_rel)
+                    || (!q.overrides_dir(&child_rel)
+                        && (ignored(&rules, &child_path, true) || (child_hidden && !q.hidden)))
+                {
+                    continue;
+                }
+                out_dirs.push(DirTask {
+                    path: child_path,
+                    hidden_parent: child_hidden_parent,
+                    rules: Arc::clone(&rules),
+                    depth: depth + 1,
+                    repository,
+                });
+            }
+            Some(false) => {
+                if !q.select(
+                    &child_rel,
+                    ignored(&rules, &child_path, false),
+                    child_hidden && !q.hidden,
+                ) {
+                    continue;
+                }
+                if q.filename.is_some() {
+                    if io.is_held() || !cfg!(unix) || ft.is_none() {
+                        let op = match io.operand(&child_path) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                shared.set_partial(format!("inaccessible file: {e}"));
+                                continue;
+                            }
+                        };
+                        let m = match op.metadata() {
+                            Ok(m) => m,
+                            Err(e) => {
+                                shared.set_partial(format!("inaccessible file: {e}"));
+                                continue;
+                            }
+                        };
+                        if op.is_reparse(&m)? || !m.is_file() {
+                            continue;
+                        }
+                        op.verify()?;
+                    }
+                    let display = display_path(io.base, &child_path);
+                    let row = format!("📁 {}", display.to_string_lossy());
+                    if q.exact && q.early {
+                        let outcome = {
+                            let mut v = s.state.lock().unwrap();
+                            if v.matches > 0 {
+                                ("completed", None)
+                            } else if v.rows.len() >= MAX_ROWS
+                                || v.bytes + row.len() > MAX_RESULT_BYTES
+                            {
+                                ("partial", Some("internal result size limit reached".into()))
+                            } else {
+                                v.bytes += row.len();
+                                v.rows.push(row);
+                                v.matches += 1;
+                                s.changed.notify_all();
+                                if v.matches >= s.max {
+                                    max_outcome(s)
+                                } else {
+                                    ("completed", None)
+                                }
+                            }
+                        };
+                        shared.set_fatal(outcome.0, outcome.1);
+                        return Ok(None);
+                    }
+                    filename_rows.push((row, true));
+                } else {
+                    out_files.push(FileTask {
+                        path: child_path,
+                        leaf: name,
+                        known_regular: ft.is_some(),
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+
+    if !filename_rows.is_empty() {
+        if let FileScanOutcome::Stop(o, e) = commit_rows(s, filename_rows) {
+            shared.set_fatal(o, e);
+            return Ok(None);
+        }
+    }
+    Ok(sub_dir)
+}
+
+enum WorkItem {
+    Dir(DirTask),
+    Files(FileBatch),
+}
+
+fn unified_worker_loop(
+    io: &SearchIo<'_>,
+    root: &Path,
+    s: &Session,
+    q: &Query,
+    shared: &ParallelState,
+) {
     let mut buf = Vec::new();
+    let mut child_dirs = Vec::new();
+    let mut batch_files = Vec::new();
     let mut record_partial = |msg: String| shared.set_partial(msg);
     loop {
         if shared.aborted() {
@@ -2152,17 +2508,29 @@ fn worker_loop(io: &SearchIo<'_>, s: &Session, q: &Query, shared: &ParallelState
             shared.set_fatal(o, None);
             return;
         }
-        let batch = {
+        let item = {
             let mut guard = shared.queue.lock().unwrap();
             loop {
                 if shared.aborted() {
                     return;
                 }
-                if let Some(batch) = guard.batches.pop_front() {
-                    shared.space.notify_one();
-                    break Some(batch);
+                // Drain content batches first when the backlog builds up so
+                // pending FileBatch memory stays bounded without deadlocking.
+                if guard.batches.len() >= 16 {
+                    if let Some(batch) = guard.batches.pop_front() {
+                        break Some(WorkItem::Files(batch));
+                    }
                 }
-                if guard.closed {
+                if let Some(dir) = guard.dirs.pop() {
+                    guard.active_dirs += 1;
+                    break Some(WorkItem::Dir(dir));
+                }
+                if let Some(batch) = guard.batches.pop_front() {
+                    break Some(WorkItem::Files(batch));
+                }
+                if guard.active_dirs == 0 {
+                    guard.closed = true;
+                    shared.ready.notify_all();
                     break None;
                 }
                 let (next, _) = shared
@@ -2176,23 +2544,79 @@ fn worker_loop(io: &SearchIo<'_>, s: &Session, q: &Query, shared: &ParallelState
                 }
             }
         };
-        let Some(batch) = batch else {
+        let Some(item) = item else {
             return;
         };
-        let sub_dir = batch.dir.as_deref();
-        for task in &batch.files {
-            if shared.aborted() {
-                return;
-            }
-            match scan_content_file(io, sub_dir, task, s, q, &mut buf, &mut record_partial) {
-                Ok(FileScanOutcome::Continue) => {}
-                Ok(FileScanOutcome::Stop(o, e)) => {
-                    shared.set_fatal(o, e);
-                    return;
+        match item {
+            WorkItem::Files(batch) => {
+                let sub_dir = batch.dir.as_deref();
+                for task in &batch.files {
+                    if shared.aborted() {
+                        return;
+                    }
+                    match scan_content_file(io, sub_dir, task, s, q, &mut buf, &mut record_partial)
+                    {
+                        Ok(FileScanOutcome::Continue) => {}
+                        Ok(FileScanOutcome::Stop(o, e)) => {
+                            shared.set_fatal(o, e);
+                            return;
+                        }
+                        Err(e) => {
+                            shared.set_fatal("failed", Some(e.to_string()));
+                            return;
+                        }
+                    }
                 }
-                Err(e) => {
-                    shared.set_fatal("failed", Some(e.to_string()));
-                    return;
+            }
+            WorkItem::Dir(dir_task) => {
+                child_dirs.clear();
+                batch_files.clear();
+                let res = process_dir_task(
+                    io,
+                    root,
+                    s,
+                    q,
+                    shared,
+                    dir_task,
+                    &mut child_dirs,
+                    &mut batch_files,
+                );
+                let mut guard = shared.queue.lock().unwrap();
+                guard.active_dirs = guard.active_dirs.saturating_sub(1);
+                match res {
+                    Ok(sub_dir) => {
+                        if !shared.aborted() {
+                            let added_dirs = !child_dirs.is_empty();
+                            guard.dirs.append(&mut child_dirs);
+                            let mut added_batches = false;
+                            if !batch_files.is_empty() {
+                                let mut iter = batch_files.drain(..);
+                                loop {
+                                    let chunk: Vec<FileTask> = iter.by_ref().take(16).collect();
+                                    if chunk.is_empty() {
+                                        break;
+                                    }
+                                    guard.batches.push_back(FileBatch {
+                                        dir: sub_dir.as_ref().map(Arc::clone),
+                                        files: chunk,
+                                    });
+                                    added_batches = true;
+                                }
+                            }
+                            if added_dirs || added_batches {
+                                shared.ready.notify_all();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        shared.set_fatal("failed", Some(e.to_string()));
+                        return;
+                    }
+                }
+                if guard.dirs.is_empty() && guard.batches.is_empty() && guard.active_dirs == 0 {
+                    guard.closed = true;
+                    shared.ready.notify_all();
                 }
             }
         }
@@ -2304,381 +2728,91 @@ fn scan_io(
         .map_or(2, |n| n.get())
         .clamp(2, 8)
         - 1;
-    let shared = ParallelState::new();
-    let mut discovered = 1usize;
-    let mut dir_stack = vec![(
-        root.to_owned(),
-        false,
-        Arc::new(parent_rules),
-        0usize,
+    let shared = ParallelState::new(1, ignore_count);
+    let root_task = DirTask {
+        path: root.to_owned(),
+        hidden_parent: false,
+        rules: Arc::new(parent_rules),
+        depth: 0,
         repository,
-    )];
+    };
 
-    let walk_result: Option<(&'static str, Option<String>)> =
-        std::thread::scope(|scope| -> Result<_> {
-            let mut spawned = false;
+    // Process the root directory inline first: tiny single-directory searches
+    // finish with zero thread spawns, while multi-directory trees fan out both
+    // directory traversal (files + content) and content scanning across cores.
+    let mut root_dirs = Vec::new();
+    let mut root_files = Vec::new();
+    let root_sub_dir = process_dir_task(
+        io,
+        root,
+        s,
+        q,
+        &shared,
+        root_task,
+        &mut root_dirs,
+        &mut root_files,
+    )?;
+
+    if !shared.aborted() {
+        if root_dirs.is_empty() && root_files.len() < 8 {
             let mut inline_buf = Vec::new();
-            let mut early_return: Option<(&'static str, Option<String>)> = None;
-
-            'walk: while let Some((p, hidden_parent, rules, depth, mut repository)) =
-                dir_stack.pop()
+            let mut record_partial = |msg: String| shared.set_partial(msg);
+            let dir_ref = root_sub_dir.as_deref();
+            for task in &root_files {
+                match scan_content_file(
+                    io,
+                    dir_ref,
+                    task,
+                    s,
+                    q,
+                    &mut inline_buf,
+                    &mut record_partial,
+                )? {
+                    FileScanOutcome::Continue => {}
+                    FileScanOutcome::Stop(o, e) => {
+                        shared.set_fatal(o, e);
+                        break;
+                    }
+                }
+            }
+        } else {
             {
-                if shared.aborted() {
-                    break;
-                }
-                if let Some(o) = stop(s) {
-                    shared.set_fatal(o, None);
-                    early_return = Some((o, None));
-                    break;
-                }
-                let operand = match io.operand(&p) {
-                    Ok(value) => value,
-                    Err(e) => {
-                        partial = Some(format!("inaccessible file: {e}"));
-                        continue;
-                    }
-                };
-                let meta = match operand.metadata() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        partial = Some(format!("inaccessible file: {e}"));
-                        continue;
-                    }
-                };
-                if operand.is_reparse(&meta)? || !meta.is_dir() {
-                    continue;
-                }
-                let rel = relative_to(root, &p);
-                let hidden = hidden_parent
-                    || p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-                let is_root = p == root;
-                if !is_root
-                    && (q.prune_dir(&rel)
-                        || (!q.overrides_dir(&rel)
-                            && (ignored(&rules, &p, true) || (hidden && !q.hidden))))
-                {
-                    continue;
-                }
-                if depth >= 64 {
-                    partial = Some("internal directory depth limit reached".into());
-                    continue;
-                }
-                let sub_dir = if !io.is_held() && q.filename.is_none() {
-                    match io.open_legacy_dir(&p) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            partial = Some(format!("inaccessible directory: {e}"));
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let entries = if let Some(ref d) = sub_dir {
-                    match d.read_dir(".") {
-                        Ok(v) => v,
-                        Err(e) => {
-                            partial = Some(format!("inaccessible directory: {e}"));
-                            continue;
-                        }
-                    }
-                } else {
-                    match operand.read_dir() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            partial = Some(format!("inaccessible directory: {e}"));
-                            continue;
-                        }
-                    }
-                };
-
-                let mut raw_entries: Vec<(OsString, Option<cap_std::fs::FileType>)> = Vec::new();
-                let mut has_git = false;
-                let mut present_ignores = [false; 3];
-                for entry in entries {
-                    if shared.aborted() {
-                        break 'walk;
-                    }
-                    if let Some(o) = stop(s) {
-                        shared.set_fatal(o, None);
-                        early_return = Some((o, None));
-                        break 'walk;
-                    }
-                    if discovered >= MAX_VISITED {
-                        shared
-                            .set_fatal("partial", Some("internal traversal limit reached".into()));
-                        early_return =
-                            Some(("partial", Some("internal traversal limit reached".into())));
-                        break 'walk;
-                    }
-                    match entry {
-                        Ok(e) => {
-                            discovered += 1;
-                            let name = e.file_name();
-                            if name == ".git" {
-                                has_git = true;
-                            } else if name == ".gitignore" {
-                                present_ignores[0] = true;
-                            } else if name == ".ignore" {
-                                present_ignores[1] = true;
-                            } else if name == ".rgignore" {
-                                present_ignores[2] = true;
-                            }
-                            let ft = e.file_type().ok();
-                            raw_entries.push((name, ft));
-                        }
-                        Err(e) => partial = Some(format!("inaccessible entry: {e}")),
-                    }
-                }
-                operand.verify()?;
-
-                // Copy-on-write rules: skip cloning and 4 stat syscalls whenever no
-                // .git or ignore files appear in this directory.
-                let need_ignore_load = has_git
-                    || (repository && present_ignores[0])
-                    || present_ignores[1]
-                    || present_ignores[2];
-                let rules = if need_ignore_load {
-                    let mut rules_mut = (*rules).clone();
-                    if has_git {
-                        repository |= repo_marker(io, &p, &mut rules_mut);
-                    }
-                    if (repository && present_ignores[0])
-                        || present_ignores[1]
-                        || present_ignores[2]
-                    {
-                        extend_rules_present(
-                            io,
-                            &p,
-                            repository,
-                            present_ignores,
-                            &mut rules_mut,
-                            &mut partial,
-                            &mut ignore_count,
-                        );
-                    }
-                    Arc::new(rules_mut)
-                } else {
-                    rules
-                };
-
-                let child_hidden_parent = !is_root && hidden;
-                let mut batch_files: Vec<FileTask> = Vec::new();
-                for (name, ft) in raw_entries {
-                    if shared.aborted() {
-                        break 'walk;
-                    }
-                    if let Some(o) = stop(s) {
-                        shared.set_fatal(o, None);
-                        early_return = Some((o, None));
-                        break 'walk;
-                    }
-                    if let Some(t) = ft {
-                        if t.is_symlink() {
-                            continue;
-                        }
-                    }
-                    let child_path = p.join(&name);
-                    let child_hidden =
-                        child_hidden_parent || name.to_string_lossy().starts_with('.');
-                    let child_rel = relative_to(root, &child_path);
-
-                    let kind = match ft {
-                        Some(t) if t.is_dir() => Some(true),
-                        Some(t) if t.is_file() => Some(false),
-                        Some(_) => continue,
-                        None => {
-                            // Fallback for filesystems where DirEntry::file_type() is unavailable.
-                            let op = match io.operand(&child_path) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    partial = Some(format!("inaccessible file: {e}"));
-                                    continue;
-                                }
-                            };
-                            let m = match op.metadata() {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    partial = Some(format!("inaccessible file: {e}"));
-                                    continue;
-                                }
-                            };
-                            if op.is_reparse(&m)? {
-                                continue;
-                            }
-                            if m.is_dir() {
-                                Some(true)
-                            } else if m.is_file() {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        }
-                    };
-
-                    match kind {
-                        Some(true) => {
-                            // Prune excluded/ignored/hidden directories before descending.
-                            if q.prune_dir(&child_rel)
-                                || (!q.overrides_dir(&child_rel)
-                                    && (ignored(&rules, &child_path, true)
-                                        || (child_hidden && !q.hidden)))
-                            {
-                                continue;
-                            }
-                            dir_stack.push((
-                                child_path,
-                                child_hidden_parent,
-                                Arc::clone(&rules),
-                                depth + 1,
-                                repository,
-                            ));
-                        }
-                        Some(false) => {
-                            if !q.select(
-                                &child_rel,
-                                ignored(&rules, &child_path, false),
-                                child_hidden && !q.hidden,
-                            ) {
-                                continue;
-                            }
-                            if q.filename.is_some() {
-                                if io.is_held() || !cfg!(unix) || ft.is_none() {
-                                    let op = match io.operand(&child_path) {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            partial = Some(format!("inaccessible file: {e}"));
-                                            continue;
-                                        }
-                                    };
-                                    let m = match op.metadata() {
-                                        Ok(m) => m,
-                                        Err(e) => {
-                                            partial = Some(format!("inaccessible file: {e}"));
-                                            continue;
-                                        }
-                                    };
-                                    if op.is_reparse(&m)? || !m.is_file() {
-                                        continue;
-                                    }
-                                    op.verify()?;
-                                }
-                                let display = display_path(io.base, &child_path);
-                                if !push(s, format!("📁 {}", display.to_string_lossy()), true) {
-                                    early_return = Some((
-                                        "partial",
-                                        Some("internal result size limit reached".into()),
-                                    ));
-                                    break 'walk;
-                                }
-                                if capped(s) {
-                                    early_return = Some(max_outcome(s));
-                                    break 'walk;
-                                }
-                                if q.exact && q.early {
-                                    early_return = Some(("completed", None));
-                                    break 'walk;
-                                }
-                            } else {
-                                batch_files.push(FileTask {
-                                    path: child_path,
-                                    leaf: name,
-                                    known_regular: ft.is_some(),
-                                });
-                            }
-                        }
-                        None => {}
-                    }
-                }
-
-                if batch_files.is_empty() {
-                    continue;
-                }
-                if !spawned && dir_stack.is_empty() && batch_files.len() < 8 {
-                    let mut record_partial = |msg: String| partial = Some(msg);
-                    let dir_ref = sub_dir.as_deref();
-                    for task in &batch_files {
-                        match scan_content_file(
-                            io,
-                            dir_ref,
-                            task,
-                            s,
-                            q,
-                            &mut inline_buf,
-                            &mut record_partial,
-                        )? {
-                            FileScanOutcome::Continue => {}
-                            FileScanOutcome::Stop(o, e) => {
-                                early_return = Some((o, e));
-                                break 'walk;
-                            }
-                        }
-                    }
-                } else {
-                    if !spawned {
-                        spawned = true;
-                        for _ in 0..worker_count {
-                            let shared_ref = &shared;
-                            scope.spawn(move || worker_loop(io, s, q, shared_ref));
-                        }
-                    }
-                    let chunk_size = if dir_stack.is_empty() {
-                        batch_files.len().div_ceil(worker_count + 1).clamp(1, 16)
+                let mut guard = shared.queue.lock().unwrap();
+                guard.dirs = root_dirs;
+                if !root_files.is_empty() {
+                    let chunk_size = if guard.dirs.is_empty() {
+                        root_files.len().div_ceil(worker_count + 1).clamp(1, 16)
                     } else {
                         16
                     };
-                    let mut iter = batch_files.into_iter();
+                    let mut iter = root_files.into_iter();
                     loop {
                         let chunk: Vec<FileTask> = iter.by_ref().take(chunk_size).collect();
                         if chunk.is_empty() {
                             break;
                         }
-                        let mut guard = shared.queue.lock().unwrap();
-                        while guard.batches.len() >= 32 && !shared.aborted() {
-                            if let Some(o) = stop(s) {
-                                shared.set_fatal(o, None);
-                                early_return = Some((o, None));
-                                break;
-                            }
-                            let (next, _) = shared
-                                .space
-                                .wait_timeout(guard, Duration::from_millis(5))
-                                .unwrap();
-                            guard = next;
-                        }
-                        if shared.aborted() {
-                            break 'walk;
-                        }
                         guard.batches.push_back(FileBatch {
-                            dir: sub_dir.as_ref().map(Arc::clone),
+                            dir: root_sub_dir.as_ref().map(Arc::clone),
                             files: chunk,
                         });
-                        shared.ready.notify_one();
                     }
                 }
             }
-
-            {
-                let mut guard = shared.queue.lock().unwrap();
-                guard.closed = true;
-                shared.ready.notify_all();
-            }
-            if spawned && !shared.aborted() {
-                // Coordinator participates in draining remaining work across all cores.
-                worker_loop(io, s, q, &shared);
-            }
-            Ok(early_return)
-        })?;
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let shared_ref = &shared;
+                    scope.spawn(move || unified_worker_loop(io, root, s, q, shared_ref));
+                }
+                unified_worker_loop(io, root, s, q, &shared);
+            });
+        }
+    }
 
     if let Some(o) = stop(s) {
         return Ok((o, None));
     }
     if let Some(fatal) = shared.fatal.into_inner().unwrap() {
         return Ok(fatal);
-    }
-    if let Some(early) = walk_result {
-        return Ok(early);
     }
     if let Some(worker_partial) = shared.partial.into_inner().unwrap() {
         partial = Some(worker_partial);
@@ -4086,5 +4220,40 @@ mod tests {
             ("max_results", None)
         );
         assert_eq!(capped_session.state.lock().unwrap().matches, 7);
+
+        // Parallel filename search across subdirectories honors ignores, exact
+        // early termination, and maxResults cap.
+        let fq = Query::parse(&json!({}), "f_00.txt", "files").unwrap();
+        let mut f_full = session(Duration::ZERO);
+        f_full.time_ms = 5000;
+        f_full.max = 1000;
+        f_full.requested_max = 0;
+        let fq_all =
+            Query::parse(&json!({"earlyTermination": false}), "f_00.txt", "files").unwrap();
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &f_full, &fq_all).unwrap(),
+            ("completed", None)
+        );
+        assert_eq!(f_full.state.lock().unwrap().matches, 6);
+
+        let mut f_early = session(Duration::ZERO);
+        f_early.time_ms = 5000;
+        f_early.max = 1000;
+        f_early.requested_max = 0;
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &f_early, &fq).unwrap(),
+            ("completed", None)
+        );
+        assert_eq!(f_early.state.lock().unwrap().matches, 1);
+
+        let mut f_cap = session(Duration::ZERO);
+        f_cap.time_ms = 5000;
+        f_cap.max = 3;
+        f_cap.requested_max = 3;
+        assert_eq!(
+            scan(&dir, &root.0, Path::new("."), &f_cap, &fq_all).unwrap(),
+            ("max_results", None)
+        );
+        assert_eq!(f_cap.state.lock().unwrap().matches, 3);
     }
 }

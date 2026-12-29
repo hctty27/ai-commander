@@ -23,18 +23,24 @@ use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::SECURITY_ATTRIBUTES,
     System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-            UpdateProcThreadAttribute, WaitForSingleObject,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
     },
 };
@@ -617,13 +623,153 @@ fn spawn_fixed_mode(root: &Path, arg: &str, mode: &'static str) -> Result<Spawne
         stderr,
     })
 }
+const MAX_PERSISTENT_AST_REQUESTS: usize = 500;
+const MAX_PERSISTENT_AST_BUFFER: usize = 512 * 1024;
+const MAX_AST_RESPONSE_BYTES: u64 = 262_144;
+
+struct PersistentAstWorker {
+    root: PathBuf,
+    child: OwnedChild,
+    output: Arc<Output>,
+    cursor: super::Snapshot,
+    requests: usize,
+}
+
+impl PersistentAstWorker {
+    fn spawn(root: &Path, shell_root: PathBuf) -> Result<Self> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let script = include_str!("../command_policy/windows_ast_worker.ps1");
+        let encoded = STANDARD.encode(
+            script
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let Spawned {
+            child,
+            stdout,
+            stderr,
+            ..
+        } = spawn_fixed_mode(root, &encoded, "-EncodedCommand")?;
+        let output = Arc::new(Output::new());
+        spawn_reader(stdout, output.clone(), 0);
+        spawn_reader(stderr, output.clone(), 1);
+        Ok(Self {
+            root: shell_root,
+            child,
+            output,
+            cursor: super::Snapshot {
+                bytes: 0,
+                streams: [0, 0],
+            },
+            requests: 0,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.poll_end(), Ok(None))
+            && self
+                .output
+                .buffer
+                .lock()
+                .is_ok_and(|b| b.streams[1].bytes == 0 && !b.read_error)
+    }
+
+    fn parse(&mut self, source: &str) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let payload = format!("{}\n", json!({"inputs":[source]}));
+        let before = self.cursor;
+        let base_stdout = self.output.buffer.lock().unwrap().streams[0].bytes;
+        self.child.send(payload.as_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut guard = self.output.buffer.lock().unwrap();
+        loop {
+            ensure!(
+                guard.streams[1].bytes == 0
+                    && !guard.read_error
+                    && guard.split_lines == 0
+                    && guard.evicted_lines == 0,
+                "fixed Windows command parser failed or output was incomplete"
+            );
+            let grown = guard.streams[0].bytes.saturating_sub(base_stdout);
+            ensure!(
+                grown <= MAX_AST_RESPONSE_BYTES,
+                "Windows command parser output exceeded bound"
+            );
+            let (delta, evicted) = guard.since(before);
+            ensure!(
+                !evicted,
+                "Windows command parser output exceeded buffer bound"
+            );
+            if let Some((line, rest)) = delta.split_once('\n') {
+                ensure!(
+                    rest.trim().is_empty(),
+                    "fixed Windows command parser returned unexpected trailing data"
+                );
+                let trimmed = line.trim().to_owned();
+                self.cursor = guard.snapshot();
+                self.requests += 1;
+                drop(guard);
+                let value: serde_json::Value = serde_json::from_str(&trimmed)?;
+                ensure!(
+                    value.is_object(),
+                    "fixed Windows command parser returned invalid data"
+                );
+                return Ok(value);
+            }
+            if guard.readers == 0 {
+                bail!("fixed Windows command parser exited before returning a response");
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                bail!("fixed Windows command parser timed out");
+            };
+            let wait_for = remaining.min(Duration::from_millis(50));
+            let (next, _) = self.output.changed.wait_timeout(guard, wait_for).unwrap();
+            guard = next;
+            if guard.streams[0].bytes == base_stdout && self.child.poll_end()?.is_some() {
+                if guard.readers == 0 {
+                    bail!("fixed Windows command parser exited before returning a response");
+                }
+            }
+        }
+    }
+
+    fn should_recycle(&self) -> bool {
+        self.requests >= MAX_PERSISTENT_AST_REQUESTS
+            || self
+                .output
+                .buffer
+                .lock()
+                .is_ok_and(|b| b.bytes >= MAX_PERSISTENT_AST_BUFFER)
+    }
+}
+
+impl Drop for PersistentAstWorker {
+    fn drop(&mut self) {
+        self.output.closing.store(true, Ordering::Release);
+        let _ = self.child.request_stop(false);
+    }
+}
+
+fn ast_worker_slot() -> &'static std::sync::Mutex<Option<PersistentAstWorker>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<PersistentAstWorker>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(super) fn shutdown_ast_worker() {
+    if let Ok(mut guard) = ast_worker_slot().lock() {
+        guard.take();
+    }
+}
+
 // Parse command text in a fixed trusted System32 PowerShell process.
 // The embedded script is the exact proven parser worker and never evaluates
 // input; the request crosses stdin only as bounded JSON, never as code or a
-// selected executable. Use the same owned Job and exact pipe handles.
+// selected executable. Reuses a single owned Job-bound persistent worker per
+// root to avoid paying ~250ms PowerShell cold-start latency on every command,
+// failing closed and respawning cleanly on any error or bound violation.
 pub(super) fn parse_os_user_command(root: &Path, source: &str) -> Result<serde_json::Value> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use serde_json::json;
     ensure!(
         !source.trim().is_empty()
             && source.len() <= 32 * 1024
@@ -632,72 +778,54 @@ pub(super) fn parse_os_user_command(root: &Path, source: &str) -> Result<serde_j
                 .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')),
         "command outside verified Windows parser bounds"
     );
-    let script = include_str!("../command_policy/windows_ast_worker.ps1");
-    let encoded = STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let Spawned {
-        mut child,
-        stdout,
-        stderr,
-        ..
-    } = spawn_fixed_mode(root, &encoded, "-EncodedCommand")?;
-    let output = Arc::new(Output::new());
-    spawn_reader(stdout, output.clone(), 0);
-    spawn_reader(stderr, output.clone(), 1);
-    let payload = format!("{}\n", json!({"inputs":[source]}));
-    let result = (|| -> Result<serde_json::Value> {
-        child.send(payload.as_bytes())?;
-        let deadline = Instant::now() + Duration::from_secs(6);
-        loop {
-            let ended = child.poll_end()?;
-            let buffer = output.buffer.lock().unwrap();
-            ensure!(
-                buffer.streams[0].bytes <= 262144 && buffer.streams[1].bytes <= 262144,
-                "Windows command parser output exceeded bound"
-            );
-            if let Some(status) = ended {
-                if buffer.readers == 0 {
-                    ensure!(
-                        status.success()
-                            && buffer.streams[1].bytes == 0
-                            && !buffer.read_error
-                            && buffer.split_lines == 0
-                            && buffer.evicted_lines == 0,
-                        "fixed Windows command parser failed or output was incomplete"
-                    );
-                    let text = buffer
-                        .since(super::Snapshot {
-                            bytes: 0,
-                            streams: [0, 0],
-                        })
-                        .0;
-                    let value: serde_json::Value = serde_json::from_str(text.trim())?;
-                    ensure!(
-                        value.is_object(),
-                        "fixed Windows command parser returned invalid data"
-                    );
-                    return Ok(value);
-                }
+    let shell_root = powershell_cwd(root)?;
+    let mut guard = ast_worker_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut reused = false;
+    let needs_spawn = match guard.as_mut() {
+        Some(worker) => {
+            if worker.root == shell_root && worker.is_alive() {
+                reused = true;
+                false
+            } else {
+                guard.take();
+                true
             }
-            drop(buffer);
-            ensure!(
-                Instant::now() < deadline,
-                "fixed Windows command parser timed out"
-            );
-            thread::sleep(Duration::from_millis(20));
         }
-    })();
-    if result.is_err() {
-        output.closing.store(true, Ordering::Release);
-        let _ = child.request_stop(false);
+        None => true,
+    };
+    if needs_spawn {
+        *guard = Some(PersistentAstWorker::spawn(root, shell_root.clone())?);
     }
-    // The owned Job is kill-on-close; no parser child is a public session.
-    drop(child);
-    result
+    let attempt = guard.as_mut().unwrap().parse(source);
+    match attempt {
+        Ok(value) => {
+            if guard
+                .as_ref()
+                .is_some_and(PersistentAstWorker::should_recycle)
+            {
+                guard.take();
+            }
+            Ok(value)
+        }
+        Err(err) => {
+            // Always destroy the failed worker's owned Job immediately.
+            guard.take();
+            if reused {
+                // Retry once on a fresh worker in case the reused worker exited
+                // or hit a pipe tear between calls.
+                let mut fresh = PersistentAstWorker::spawn(root, shell_root)?;
+                let value = fresh.parse(source)?;
+                if !fresh.should_recycle() {
+                    *guard = Some(fresh);
+                }
+                Ok(value)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 impl OwnedChild {
@@ -740,6 +868,70 @@ impl OwnedChild {
         pipe::send(&self.stdin, &mut self.pending, bytes)
     }
 }
+pub(super) fn system_list_os_user() -> Result<serde_json::Value> {
+    let snap = handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
+        .context("create Windows process snapshot")?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    let mut items = Vec::new();
+    if unsafe { Process32FirstW(raw(&snap), &mut entry) } != 0 {
+        loop {
+            let pid = entry.th32ProcessID;
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+            let mem_mb = query_process_memory_mb(pid);
+            let mem_display = match mem_mb {
+                Some(mb) => format!("{mb:.1}MB"),
+                None => "N/A".to_owned(),
+            };
+            rows.push(format!(
+                "PID: {pid}, Command: {name}, CPU: N/A, Memory: {mem_display}"
+            ));
+            items.push(serde_json::json!({
+                "pid": pid,
+                "command": name,
+                "memoryMb": mem_mb.map(|mb| (mb * 10.0).round() / 10.0),
+            }));
+            if rows.len() >= 1000 {
+                break;
+            }
+            if unsafe { Process32NextW(raw(&snap), &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "content": [{"type": "text", "text": rows.join("\n")}],
+        "structuredContent": {"scope": "system", "processes": items},
+    }))
+}
+
+fn query_process_memory_mb(pid: u32) -> Option<f64> {
+    if pid == 0 {
+        return None;
+    }
+    let proc = handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            raw(&proc),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    (ok != 0).then_some(counters.WorkingSetSize as f64 / (1024.0 * 1024.0))
+}
+
 pub(super) fn ending(status: ExitStatus) -> String {
     // Win32 exit status is a DWORD; avoid signed truncation for NTSTATUS.
     format!("exit code {}", status.code().unwrap_or(0) as u32)
@@ -1019,5 +1211,41 @@ mod tests {
         println!(
             "PASS actual process tools: review, prompt, blocked input, bounded output, owned disconnect and unowned sentinel"
         );
+    }
+
+    #[test]
+    fn native_windows_system_list_and_persistent_ast_worker() {
+        let listed = system_list_os_user().unwrap();
+        assert_eq!(listed["structuredContent"]["scope"], "system");
+        let self_pid = std::process::id();
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("PID: {self_pid},")),
+            "expected current PID {self_pid} in system process list"
+        );
+
+        let temp = Temp::new();
+        // First parse warms the persistent worker; subsequent parses reuse it
+        // without spawning a new PowerShell process each time.
+        let t0 = Instant::now();
+        let first = parse_os_user_command(&temp.0, "Write-Output 'hello'").unwrap();
+        let cold_ms = t0.elapsed().as_millis();
+        assert_eq!(first["errors"].as_u64(), Some(0));
+
+        let t1 = Instant::now();
+        for i in 0..10 {
+            let cmd = format!("Write-Output 'item_{i}'");
+            let parsed = parse_os_user_command(&temp.0, &cmd).unwrap();
+            assert_eq!(parsed["errors"].as_u64(), Some(0));
+        }
+        let warm_avg_ms = t1.elapsed().as_secs_f64() * 1000.0 / 10.0;
+        println!(
+            "PASS persistent Windows AST worker: cold={cold_ms}ms, warm_avg={warm_avg_ms:.2}ms"
+        );
+        // Malformed/oversized input fails closed without breaking subsequent calls.
+        assert!(parse_os_user_command(&temp.0, "Write-Output \x07").is_err());
+        let after = parse_os_user_command(&temp.0, "Get-ChildItem").unwrap();
+        assert_eq!(after["errors"].as_u64(), Some(0));
+        shutdown_ast_worker();
     }
 }

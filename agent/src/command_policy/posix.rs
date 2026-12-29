@@ -96,9 +96,8 @@ impl Inspection<'_> {
         if !self.charge(depth) {
             return;
         }
-        if pipe.timed.is_some() || pipe.bang {
-            self.unsupported = true;
-        }
+        // `!` only negates exit status and the `time` keyword only measures the
+        // pipeline; neither introduces an uninspected executable.
         for command in &pipe.seq {
             self.command(command, depth + 1);
         }
@@ -194,6 +193,42 @@ impl Inspection<'_> {
                         self.possible_functions = outer;
                     }
                     ast::CompoundCommand::BraceGroup(group) => self.list(&group.list, depth + 1),
+                    ast::CompoundCommand::IfClause(clause) => {
+                        self.list(&clause.condition, depth + 1);
+                        self.list(&clause.then, depth + 1);
+                        if let Some(elses) = &clause.elses {
+                            for branch in elses {
+                                if let Some(cond) = &branch.condition {
+                                    self.list(cond, depth + 1);
+                                }
+                                self.list(&branch.body, depth + 1);
+                            }
+                        }
+                    }
+                    ast::CompoundCommand::ForClause(clause) => {
+                        if let Some(values) = &clause.values {
+                            for word in values {
+                                self.word(word, depth + 1, false);
+                            }
+                        }
+                        self.list(&clause.body.list, depth + 1);
+                    }
+                    ast::CompoundCommand::WhileClause(clause)
+                    | ast::CompoundCommand::UntilClause(clause) => {
+                        self.list(&clause.0, depth + 1);
+                        self.list(&clause.1.list, depth + 1);
+                    }
+                    ast::CompoundCommand::CaseClause(clause) => {
+                        self.word(&clause.value, depth + 1, false);
+                        for item in &clause.cases {
+                            for pattern in &item.patterns {
+                                self.word(pattern, depth + 1, false);
+                            }
+                            if let Some(cmd) = &item.cmd {
+                                self.list(cmd, depth + 1);
+                            }
+                        }
+                    }
                     _ => self.unsupported = true,
                 }
             }
@@ -391,11 +426,15 @@ impl Inspection<'_> {
         }
         match redirect {
             ast::IoRedirect::File(_, _, ast::IoFileRedirectTarget::Filename(word))
+            | ast::IoRedirect::File(_, _, ast::IoFileRedirectTarget::Duplicate(word))
+            | ast::IoRedirect::HereString(_, word)
             | ast::IoRedirect::OutputAndError(word, _) => {
                 self.word(word, depth + 1, false);
             }
-            // Here-documents, descriptors and process substitution are
-            // separate grammar segments, not silent data-only assumptions.
+            ast::IoRedirect::File(_, _, ast::IoFileRedirectTarget::Fd(_)) => {}
+            ast::IoRedirect::HereDocument(_, doc) if !doc.requires_expansion => {}
+            // Unquoted here-documents (with command substitution) and process
+            // substitution remain outside the bounded static subset.
             _ => self.unsupported = true,
         }
     }

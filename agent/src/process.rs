@@ -892,6 +892,8 @@ impl Processes {
             return Err(e.context("owned process termination unconfirmed; reconnect refused"));
         }
         self.sessions.lock().unwrap().clear();
+        #[cfg(windows)]
+        platform::shutdown_ast_worker();
         Ok(())
     }
     pub fn is_allowed(&self) -> bool {
@@ -990,7 +992,16 @@ impl Processes {
                 }
                 "read_process_output" => self.read(a, limit),
                 "list_sessions" => self.list(),
-                "list_processes" => self.system_list(),
+                "list_processes" => {
+                    #[cfg(windows)]
+                    {
+                        platform::system_list_os_user()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.system_list()
+                    }
+                }
                 "force_terminate" | "kill_process" => self.terminate(a, name),
                 _ => bail!("OS-account process tool not supported by verified native kernel"),
             }
@@ -1533,6 +1544,8 @@ impl Drop for Processes {
                 let _ = s.stop(false);
             }
         }
+        #[cfg(windows)]
+        platform::shutdown_ast_worker();
     }
 }
 
@@ -1761,6 +1774,36 @@ mod tests {
             ),
             os_user_posix::Verdict::Unsupported
         );
+        // Control-flow constructs and common redirects inspect inner commands.
+        for allowed in [
+            "if test -f foo; then cat foo; elif test -d bar; then ls bar; else echo none; fi",
+            "for f in a b c; do echo \"$f\"; done",
+            "while test -f lock; do sleep 1; done",
+            "until test -f ready; do sleep 1; done",
+            "case \"$x\" in a) echo a;; *) echo other;; esac",
+            "! grep -q needle file.txt 2>&1",
+            "cat <<< 'hello'",
+            "cat <<'EOF'\nliteral body\nEOF",
+        ] {
+            assert_eq!(
+                os_user_posix::inspect_posix(allowed, FROZEN_DEFAULT_BLOCKED_COMMANDS),
+                os_user_posix::Verdict::Allowed,
+                "expected allowed: {allowed}"
+            );
+        }
+        for (cmd, rule) in [
+            ("if true; then sudo id; fi", "sudo"),
+            ("for x in $(sudo ls); do echo \"$x\"; done", "sudo"),
+            ("while true; do reboot; done", "reboot"),
+            ("case \"$x\" in a) shutdown -h now;; esac", "shutdown"),
+            ("! sudo id 2>&1", "sudo"),
+        ] {
+            assert_eq!(
+                os_user_posix::inspect_posix(cmd, FROZEN_DEFAULT_BLOCKED_COMMANDS),
+                os_user_posix::Verdict::Blocked(rule.into()),
+                "expected blocked: {cmd}"
+            );
+        }
     }
     #[cfg(target_os = "linux")]
     #[test]
