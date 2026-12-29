@@ -52,11 +52,17 @@ impl TransferProgress {
         self.epoch.elapsed().as_nanos().min((UNSET - 1) as u128) as u64
     }
     fn max_bytes(&self) -> u64 {
-        if self.extended { EXTENDED_MAX_BYTES } else { MAX_BYTES }
+        if self.extended {
+            EXTENDED_MAX_BYTES
+        } else {
+            MAX_BYTES
+        }
     }
     fn start_legacy(&self, start: Instant) {
         if !self.extended {
-            let tick = start.saturating_duration_since(self.epoch).as_nanos()
+            let tick = start
+                .saturating_duration_since(self.epoch)
+                .as_nanos()
                 .min((UNSET - 1) as u128) as u64;
             self.legacy_start.store(tick, Ordering::Release);
         }
@@ -150,7 +156,10 @@ fn hash_file(
     deadline: Option<Instant>,
     progress: &TransferProgress,
 ) -> Result<String> {
-    ensure!(size <= SHA256_MAX_BYTES, "transfer exceeds intrinsic SHA-256 message length");
+    ensure!(
+        size <= SHA256_MAX_BYTES,
+        "transfer exceeds intrinsic SHA-256 message length"
+    );
     ensure!(
         size <= progress.max_bytes() && file.metadata()?.len() == size,
         "transfer size changed or exceeds limit"
@@ -275,10 +284,7 @@ impl TransferKernel {
             !self.cancelled.load(Ordering::Acquire),
             "transfer cancelled"
         );
-        ensure!(
-            !self.expired(),
-            "transfer lifetime exceeded"
-        );
+        ensure!(!self.expired(), "transfer lifetime exceeded");
         Ok(())
     }
     pub(crate) fn open_read(&mut self, path: &str) -> Result<TransferMetadata> {
@@ -294,7 +300,10 @@ impl TransferKernel {
             source_version.length <= self.progress.max_bytes(),
             "transfer source exceeds limit"
         );
-        ensure!(source_version.length <= SHA256_MAX_BYTES, "transfer exceeds intrinsic SHA-256 message length");
+        ensure!(
+            source_version.length <= SHA256_MAX_BYTES,
+            "transfer exceeds intrinsic SHA-256 message length"
+        );
         let start = Instant::now();
         self.progress.start_legacy(start);
         let deadline = (!self.progress.extended).then_some(start + LIFETIME);
@@ -347,7 +356,10 @@ impl TransferKernel {
             size <= self.progress.max_bytes() && valid_hash(sha256),
             "invalid transfer size or digest"
         );
-        ensure!(size <= SHA256_MAX_BYTES, "transfer exceeds intrinsic SHA-256 message length");
+        ensure!(
+            size <= SHA256_MAX_BYTES,
+            "transfer exceeds intrinsic SHA-256 message length"
+        );
         // Conditional atomic replacement of an exact destination identity is
         // not verified. Never weaken to check-then-replace or delete first.
         ensure!(
@@ -416,7 +428,9 @@ impl TransferKernel {
         if self.progress.extended {
             ensure!(!self.progress.expired(), "transfer inactive during read");
         }
-        let end = offset.checked_add(bytes.len() as u64).context("transfer chunk offset overflow")?;
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .context("transfer chunk offset overflow")?;
         let advanced = end.saturating_sub(meta.offset);
         meta.offset = meta.offset.max(end);
         self.progress.note_bytes(advanced);
@@ -497,7 +511,8 @@ impl TransferKernel {
                     "transfer source changed"
                 );
                 ensure!(
-                    hash_file(file, meta.size, &self.cancelled, deadline, &self.progress)? == meta.sha256,
+                    hash_file(file, meta.size, &self.cancelled, deadline, &self.progress)?
+                        == meta.sha256,
                     "transfer source digest changed"
                 );
                 self.context.verify_transfer_source(resolved, file)?;
@@ -515,13 +530,20 @@ impl TransferKernel {
                 ensure!(meta.offset == meta.size, "transfer destination incomplete");
                 self.context.revalidate(resolved)?;
                 ensure!(
-                    hash_file(&mut temp.file, meta.size, &self.cancelled, deadline, &self.progress)? == meta.sha256,
+                    hash_file(
+                        &mut temp.file,
+                        meta.size,
+                        &self.cancelled,
+                        deadline,
+                        &self.progress
+                    )? == meta.sha256,
                     "transfer destination digest mismatch"
                 );
                 temp.file.sync_all()?;
                 self.local.validate_current()?;
                 ensure!(
-                    !self.cancelled.load(Ordering::Acquire) && !self.progress.operation_expired(deadline),
+                    !self.cancelled.load(Ordering::Acquire)
+                        && !self.progress.operation_expired(deadline),
                     "transfer cancelled or expired before publication"
                 );
                 self.context.publish_transfer_temp(resolved, temp)?;
@@ -804,14 +826,34 @@ mod tests {
         let f = Fixture::new()?;
         let expected = format!("{:x}", Sha256::digest(b"abc"));
         let mut sink = TransferKernel::new_with_capacity(&f.local, true)?;
-        assert!(sink.open_write("beyond-signed.bin", EXTENDED_MAX_BYTES + 1, &expected, false).is_err());
-        assert!(sink.open_write("protected/new", 3, &expected, false).is_err());
+        assert!(
+            sink.open_write(
+                "beyond-signed.bin",
+                EXTENDED_MAX_BYTES + 1,
+                &expected,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            sink.open_write("protected/new", 3, &expected, false)
+                .is_err()
+        );
         assert!(sink.open_read("protected/secret").is_err());
-        assert!(sink.open_write("overwrite.bin", 3, &expected, true).is_err());
+        assert!(
+            sink.open_write("overwrite.bin", 3, &expected, true)
+                .is_err()
+        );
         // SHA-256's intrinsic maximum accepted without giant allocation;
         // metadata above digest limit is refused, including signed offset max.
-        assert!(sink.open_write("beyond-digest.bin", SHA256_MAX_BYTES + 1, &expected, false).is_err());
-        assert!(sink.open_write("signed-max.bin", EXTENDED_MAX_BYTES, &expected, false).is_err());
+        assert!(
+            sink.open_write("beyond-digest.bin", SHA256_MAX_BYTES + 1, &expected, false)
+                .is_err()
+        );
+        assert!(
+            sink.open_write("signed-max.bin", EXTENDED_MAX_BYTES, &expected, false)
+                .is_err()
+        );
         let meta = sink.open_write("large-declared.bin", SHA256_MAX_BYTES, &expected, false)?;
         assert_eq!(meta.size, SHA256_MAX_BYTES);
         assert!(sink.write(u64::MAX - 1, b"abc").is_err());
@@ -874,10 +916,18 @@ mod tests {
             remaining -= n as u64;
         }
         expected.update(b"END");
-        let expected = expected.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let expected = expected
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let mut old = f.kernel()?;
         assert!(old.open_read("large.source").is_err());
-        assert!(old.open_write("legacy.sink", size, &expected, false).is_err());
+        assert!(
+            old.open_write("legacy.sink", size, &expected, false)
+                .is_err()
+        );
         let mut source = TransferKernel::new_with_capacity(&f.local, true)?;
         let opened = source.open_read("large.source")?;
         assert_eq!(opened.size, size);
@@ -906,7 +956,10 @@ mod tests {
         actual.read_exact(&mut marker)?;
         assert_eq!(&marker, b"END");
         assert_eq!(f.partials()?, 0);
-        println!("V2_CAPACITY bytes={size} transfer_seconds={:.3} verified=true sparse_source=true", start.elapsed().as_secs_f64());
+        println!(
+            "V2_CAPACITY bytes={size} transfer_seconds={:.3} verified=true logical_zero_source=true",
+            start.elapsed().as_secs_f64()
+        );
         Ok(())
     }
 

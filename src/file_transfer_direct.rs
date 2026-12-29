@@ -177,7 +177,10 @@ impl WorkerControl {
             !self.cancel.load(Ordering::Acquire),
             "direct transfer cancelled"
         );
-        ensure!(Instant::now() < self.clock.deadline()?, "direct transfer timed out");
+        ensure!(
+            Instant::now() < self.clock.deadline()?,
+            "direct transfer timed out"
+        );
         Ok(())
     }
     fn mark_progress(&self) -> Result<()> {
@@ -305,7 +308,11 @@ fn valid_meta(meta: &Metadata, extended: bool) -> Result<()> {
     );
     Ok(())
 }
-fn lock_meta<T: TransferIo>(kernel: &Arc<Mutex<T>>, source: bool, extended: bool) -> Result<Metadata> {
+fn lock_meta<T: TransferIo>(
+    kernel: &Arc<Mutex<T>>,
+    source: bool,
+    extended: bool,
+) -> Result<Metadata> {
     let k = kernel
         .lock()
         .map_err(|_| anyhow!("direct transfer kernel lock failed"))?;
@@ -362,7 +369,9 @@ impl TimedSocket {
             return Err(io::Error::new(io::ErrorKind::Other, "direct cancel"));
         }
         let deadline = self.clock.deadline()?;
-        let deadline = self.handshake_deadline.map_or(deadline, |handshake| deadline.min(handshake));
+        let deadline = self
+            .handshake_deadline
+            .map_or(deadline, |handshake| deadline.min(handshake));
         let left = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "direct deadline"))?;
@@ -502,7 +511,9 @@ fn source_loop<T: TransferIo>(
         header[8..].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
         stream.write_all(&header)?;
         write_packet(&mut stream, &chunk)?;
-        offset = offset.checked_add(chunk.len() as u64).context("direct source offset overflow")?;
+        offset = offset
+            .checked_add(chunk.len() as u64)
+            .context("direct source offset overflow")?;
         control.mark_progress()?;
         pending += 1;
         if pending == ACK_WINDOW || offset == source.size {
@@ -565,7 +576,9 @@ fn destination_loop<T: TransferIo>(
             control.check()?;
             k.write(offset, &buffer[..len])?
         };
-        offset = offset.checked_add(len as u64).context("direct destination offset overflow")?;
+        offset = offset
+            .checked_add(len as u64)
+            .context("direct destination offset overflow")?;
         ensure!(ack == offset, "direct staged write not acknowledged");
         control.mark_progress()?;
         pending += 1;
@@ -702,7 +715,15 @@ pub fn listen(
     secret: &str,
     kernel: Arc<Mutex<TransferKernel>>,
 ) -> Result<(DirectEndpoint, DirectTask)> {
-    listen_with_capacity(local_ip, transfer_id, source_id, dest_id, secret, kernel, false)
+    listen_with_capacity(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        false,
+    )
 }
 pub fn listen_with_capacity(
     local_ip: IpAddr,
@@ -713,7 +734,15 @@ pub fn listen_with_capacity(
     kernel: Arc<Mutex<TransferKernel>>,
     extended: bool,
 ) -> Result<(DirectEndpoint, DirectTask)> {
-    listen_with(local_ip, transfer_id, source_id, dest_id, secret, kernel, extended)
+    listen_with(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        extended,
+    )
 }
 pub fn connect(
     local_ip: IpAddr,
@@ -724,7 +753,16 @@ pub fn connect(
     secret: &str,
     kernel: Arc<Mutex<TransferKernel>>,
 ) -> Result<DirectTask> {
-    connect_with_capacity(local_ip, transfer_id, source_id, dest_id, endpoint, secret, kernel, false)
+    connect_with_capacity(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        endpoint,
+        secret,
+        kernel,
+        false,
+    )
 }
 pub fn connect_with_capacity(
     local_ip: IpAddr,
@@ -736,7 +774,16 @@ pub fn connect_with_capacity(
     kernel: Arc<Mutex<TransferKernel>>,
     extended: bool,
 ) -> Result<DirectTask> {
-    connect_with(local_ip, transfer_id, source_id, dest_id, endpoint, secret, kernel, extended)
+    connect_with(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        endpoint,
+        secret,
+        kernel,
+        extended,
+    )
 }
 
 #[cfg(test)]
@@ -1027,8 +1074,10 @@ mod tests {
         assert_eq!(legacy.deadline()?, absolute);
 
         let idle = TransferClock::new(true, now);
-        assert!(idle.mark_progress_at(now + SESSION_TIMEOUT).is_err(),
-            "expired transfer must not revive");
+        assert!(
+            idle.mark_progress_at(now + SESSION_TIMEOUT).is_err(),
+            "expired transfer must not revive"
+        );
         let active = TransferClock::new(true, now);
         let first = active.deadline()?;
         active.mark_progress_at(now + Duration::from_secs(300))?;
@@ -1046,8 +1095,23 @@ mod tests {
         valid_meta(&meta, true)?;
         assert!(decode_meta(encode_meta(&meta), false).is_err());
         assert_eq!(decode_meta(encode_meta(&meta), true)?.size, meta.size);
-        valid_meta(&Metadata { size: V2_MAX_BYTES, ..meta.clone() }, true)?;
-        assert!(valid_meta(&Metadata { size: V2_MAX_BYTES + 1, ..meta }, true).is_err());
+        valid_meta(
+            &Metadata {
+                size: V2_MAX_BYTES,
+                ..meta.clone()
+            },
+            true,
+        )?;
+        assert!(
+            valid_meta(
+                &Metadata {
+                    size: V2_MAX_BYTES + 1,
+                    ..meta
+                },
+                true
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1075,14 +1139,36 @@ mod tests {
         let sink = Arc::new(Mutex::new(sink));
 
         let (transfer_id, source_id, dest_id, secret) = identity();
-        assert!(listen(
-            loopback(), transfer_id, source_id, dest_id, &secret, Arc::clone(&source),
-        ).is_err(), "legacy direct must refuse an extended-size transfer");
+        assert!(
+            listen(
+                loopback(),
+                transfer_id,
+                source_id,
+                dest_id,
+                &secret,
+                Arc::clone(&source),
+            )
+            .is_err(),
+            "legacy direct must refuse an extended-size transfer"
+        );
         let (endpoint, mut source_task) = listen_with_capacity(
-            loopback(), transfer_id, source_id, dest_id, &secret, Arc::clone(&source), true,
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            &secret,
+            Arc::clone(&source),
+            true,
         )?;
         let mut dest_task = connect_with_capacity(
-            loopback(), transfer_id, source_id, dest_id, endpoint, &secret, Arc::clone(&sink), true,
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            endpoint,
+            &secret,
+            Arc::clone(&sink),
+            true,
         )?;
         // Actual >1GiB TLS transfer: no shortened data, no mock sink, no
         // memory-sized fixture allocation. A sparse source still transfers
@@ -1091,7 +1177,10 @@ mod tests {
         assert_eq!(wait(&source_task)?, DirectStatus::Complete);
         source_task.cancel()?;
         dest_task.cancel()?;
-        assert!(!lab.root.join("sink.bin").exists(), "direct channel must not publish sink");
+        assert!(
+            !lab.root.join("sink.bin").exists(),
+            "direct channel must not publish sink"
+        );
         assert_eq!(sink.lock().unwrap().status().unwrap().offset, size);
         assert_eq!(source.lock().unwrap().finish()?.sha256, metadata.sha256);
         assert_eq!(sink.lock().unwrap().finish()?.sha256, metadata.sha256);

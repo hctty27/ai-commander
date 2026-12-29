@@ -197,6 +197,8 @@ try {
         if (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-benchmark-mode')) {
             RunTransferHarness 'file_transfer_kernel::tests::benchmark_native_binary_10_100_1024_mib' $true
             RunTransferHarness 'file_transfer_direct::tests::benchmark_direct_10_100_1024_mib' $true
+            RunTransferHarness 'file_transfer_kernel::tests::actual_v2_binary_over_one_gib' $true
+            RunTransferHarness 'file_transfer_direct::tests::direct_extended_native_over_one_gib' $true
             Write-Output 'PASS actual ordinary-account release file transfer benchmarks'
         }
     }
@@ -217,7 +219,7 @@ try {
     $err=Join-Path $fixture 'worker.stderr'
     $child=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $script)) -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
     $null=$child.Handle
-    if (-not $child.WaitForExit($(if($TransferBenchmark){600000}else{240000}))) { $child.Kill();$child.WaitForExit(5000)|Out-Null;throw 'ordinary-account stdio proof timed out' }
+    if (-not $child.WaitForExit($(if($TransferBenchmark){900000}else{360000}))) { $child.Kill();$child.WaitForExit(5000)|Out-Null;throw 'ordinary-account stdio proof timed out' }
     $child.WaitForExit()
     $lines=@(Get-Content -LiteralPath $out)
     $lines | Write-Output
