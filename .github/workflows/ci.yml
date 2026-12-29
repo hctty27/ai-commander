@@ -101,6 +101,8 @@ jobs:
           python-version: "3.12"
       - name: Run local stdio prototype suite
         run: python3 tests/local_stdio_prototype.py
+      - name: Actual isolated cross-subnet public TLS native transfer
+        run: python3 tests/public_direct_network.py
 
       - name: Actual disposable ordinary and root local stdio
         shell: bash

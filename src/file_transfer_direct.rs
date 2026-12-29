@@ -1098,34 +1098,73 @@ mod tests {
         assert!(source.admits_peer(dst.parse().unwrap()));
         assert!(!source.admits_peer("12.12.2.3".parse().unwrap()));
         for bad in [
-            "0.0.0.0", "127.0.0.1", "169.254.169.254", "10.1.2.3",
-            "172.16.1.2", "192.168.1.2", "100.64.1.2", "192.0.2.1",
-            "198.51.100.1", "203.0.113.1", "198.18.1.2", "224.1.2.3",
-            "255.255.255.255", "168.63.129.16", "12.12.2.0", "12.12.2.255",
-            "::1", "fe80::1", "fd42::1", "::ffff:11.11.1.2", "2600:100::",
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.1.2.3",
+            "172.16.1.2",
+            "192.168.1.2",
+            "100.64.1.2",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "198.18.1.2",
+            "224.1.2.3",
+            "255.255.255.255",
+            "168.63.129.16",
+            "12.12.2.0",
+            "12.12.2.255",
+            "::1",
+            "fe80::1",
+            "fd42::1",
+            "::ffff:11.11.1.2",
+            "2600:100::",
         ] {
-            assert!(public_route(src.parse().unwrap(), src, bad, true).is_err(), "{bad}");
-            assert!(public_route(dst.parse().unwrap(), bad, dst, false).is_err(), "{bad}");
+            assert!(
+                public_route(src.parse().unwrap(), src, bad, true).is_err(),
+                "{bad}"
+            );
+            assert!(
+                public_route(dst.parse().unwrap(), bad, dst, false).is_err(),
+                "{bad}"
+            );
         }
         assert!(public_route("11.11.1.3".parse().unwrap(), src, dst, true).is_err());
         assert!(public_route("10.1.2.3".parse().unwrap(), src, dst, true).is_err());
         assert!(public_route(dst.parse().unwrap(), src, src, false).is_err());
         assert!(public_route(dst.parse().unwrap(), "011.11.1.2", dst, false).is_err());
-        for local in [dst, "10.2.1.2", "192.168.99.3", "172.16.2.3", "100.64.0.2", "100.127.255.254"] {
-            let route = public_route(local.parse().unwrap(),src,dst,false).unwrap();
+        for local in [
+            dst,
+            "10.2.1.2",
+            "192.168.99.3",
+            "172.16.2.3",
+            "100.64.0.2",
+            "100.127.255.254",
+        ] {
+            let route = public_route(local.parse().unwrap(), src, dst, false).unwrap();
             assert!(route.admits_peer(src.parse().unwrap()));
             assert!(!route.admits_peer("11.11.1.3".parse().unwrap()));
-            assert_eq!(route.local(),local.parse::<IpAddr>().unwrap());
+            assert_eq!(route.local(), local.parse::<IpAddr>().unwrap());
         }
-        for local in ["12.12.2.3", "127.0.0.1", "169.254.2.3", "100.63.1.2", "100.128.1.2", "fd42::1"] {
-            assert!(public_route(local.parse().unwrap(),src,dst,false).is_err(),"{local}");
+        for local in [
+            "12.12.2.3",
+            "127.0.0.1",
+            "169.254.2.3",
+            "100.63.1.2",
+            "100.128.1.2",
+            "fd42::1",
+        ] {
+            assert!(
+                public_route(local.parse().unwrap(), src, dst, false).is_err(),
+                "{local}"
+            );
         }
         let src6 = "2600:100::1";
         let dst6 = "2601:200::2";
-        assert!(public_route(src6.parse().unwrap(),src6,dst6,true).is_ok());
-        assert!(public_route("fd42::9".parse().unwrap(),src6,dst6,false).is_ok());
-        assert!(public_route("10.1.2.3".parse().unwrap(),src6,dst6,false).is_err());
-        assert!(public_route(dst6.parse().unwrap(),"2600:0100::1",dst6,false).is_err());
+        assert!(public_route(src6.parse().unwrap(), src6, dst6, true).is_ok());
+        assert!(public_route("fd42::9".parse().unwrap(), src6, dst6, false).is_ok());
+        assert!(public_route("10.1.2.3".parse().unwrap(), src6, dst6, false).is_err());
+        assert!(public_route(dst6.parse().unwrap(), "2600:0100::1", dst6, false).is_err());
     }
 
     // The driver creates isolated namespaces with only host routes to each
@@ -1141,134 +1180,215 @@ mod tests {
         const SRC: &str = "11.11.1.2";
         const DST: &str = "12.12.2.2";
         const BYTES: usize = CHUNK * 12 + 127;
-        ensure!(std::env::var("GITHUB_ACTIONS")?.as_str() == "true", "isolated GitHub fixture required");
+        ensure!(
+            std::env::var("GITHUB_ACTIONS")?.as_str() == "true",
+            "isolated GitHub fixture required"
+        );
         actual_subject(false).context("ordinary fixture account required")?;
-        ensure!(unsafe { libc::geteuid() } != 0, "fixture must not run as root");
+        ensure!(
+            unsafe { libc::geteuid() } != 0,
+            "fixture must not run as root"
+        );
         let namespace = fs::read_link("/proc/self/ns/net")?;
-        ensure!(namespace == PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_NAMESPACE")?),
-            "fixture network namespace mismatch");
-        ensure!(namespace != PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_HOST_NAMESPACE")?),
-            "fixture must not run in host namespace");
+        ensure!(
+            namespace == PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_NAMESPACE")?),
+            "fixture network namespace mismatch"
+        );
+        ensure!(
+            namespace != PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_HOST_NAMESPACE")?),
+            "fixture must not run in host namespace"
+        );
         let routes = fs::read_to_string("/proc/net/route")?;
-        ensure!(!routes.lines().skip(1).any(|line| line.split_whitespace().nth(1) == Some("00000000")),
-            "fixture network has a default route");
+        ensure!(
+            !routes
+                .lines()
+                .skip(1)
+                .any(|line| line.split_whitespace().nth(1) == Some("00000000")),
+            "fixture network has a default route"
+        );
         let role = std::env::var("AIC_PUBLIC_DIRECT_ROLE")?;
         let case = std::env::var("AIC_PUBLIC_DIRECT_CASE")?;
-        ensure!(matches!(case.as_str(),"success"|"resume"|"wrong_cert"|"wrong_secret"|"wrong_identity"|"wrong_peer"|"cancel"|"timeout"|"no_clobber"),
-            "unknown fixture case");
+        ensure!(
+            matches!(
+                case.as_str(),
+                "success"
+                    | "resume"
+                    | "wrong_cert"
+                    | "wrong_secret"
+                    | "wrong_identity"
+                    | "wrong_peer"
+                    | "cancel"
+                    | "timeout"
+                    | "no_clobber"
+            ),
+            "unknown fixture case"
+        );
         let coord = PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_COORD")?).canonicalize()?;
         let offer_path = coord.join("offer.json");
         let cancel_path = coord.join("cancelled");
-        let wait_for = |path:&Path| -> Result<()> {
-            let until=Instant::now()+Duration::from_secs(10);
+        let wait_for = |path: &Path| -> Result<()> {
+            let until = Instant::now() + Duration::from_secs(10);
             while !path.exists() {
-                ensure!(Instant::now()<until,"fixture coordination timeout");
+                ensure!(Instant::now() < until, "fixture coordination timeout");
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(())
         };
-        let data:Vec<u8>=(0..BYTES).map(|i| ((i * 37 + i / 127)%256) as u8).collect();
-        let sha = format!("{:x}",Sha256::digest(&data));
+        let data: Vec<u8> = (0..BYTES)
+            .map(|i| ((i * 37 + i / 127) % 256) as u8)
+            .collect();
+        let sha = format!("{:x}", Sha256::digest(&data));
         let lab = Lab::new()?;
-        let positive = matches!(case.as_str(),"success"|"resume"|"no_clobber");
+        let positive = matches!(case.as_str(), "success" | "resume" | "no_clobber");
         if role == "source" {
             fs::write(lab.root.join("source.bin"), &data)?;
-            let mut source=TransferKernel::new_with_capacity(&lab.local,true)?;
-            let m=source.open_read("source.bin")?;
-            assert_eq!(m.size,BYTES as u64);
-            assert_eq!(m.sha256,sha);
+            let mut source = TransferKernel::new_with_capacity(&lab.local, true)?;
+            let m = source.open_read("source.bin")?;
+            assert_eq!(m.size, BYTES as u64);
+            assert_eq!(m.sha256, sha);
             if case == "resume" {
-                assert_eq!(source.read(0,CHUNK as u32)?,data[..CHUNK]);
+                assert_eq!(source.read(0, CHUNK as u32)?, data[..CHUNK]);
             }
-            let source=Arc::new(Mutex::new(source));
-            let (transfer_id,source_id,dest_id,secret)=identity();
+            let source = Arc::new(Mutex::new(source));
+            let (transfer_id, source_id, dest_id, secret) = identity();
             // The wrong-peer case leaves the actual only available peer at
             // DST, but attests a different global-shaped address. Listener
             // must reject its TCP connection before any TLS/data.
-            let expected_dest=if case=="wrong_peer" {"12.12.2.3"} else {DST};
-            let (endpoint,mut task)=listen_public_with_capacity(SRC.parse()?,transfer_id,source_id,dest_id,
-                SRC,expected_dest,&secret,Arc::clone(&source),true)?;
-            let temporary=coord.join("offer.tmp");
-            fs::write(&temporary,serde_json::to_vec(&serde_json::json!({
-                "transfer":transfer_id,"source":source_id,"destination":dest_id,
-                "endpoint":endpoint,"secret":secret,"size":m.size,"sha256":m.sha256
-            }))?)?;
-            fs::rename(temporary,&offer_path)?;
+            let expected_dest = if case == "wrong_peer" {
+                "12.12.2.3"
+            } else {
+                DST
+            };
+            let (endpoint, mut task) = listen_public_with_capacity(
+                SRC.parse()?,
+                transfer_id,
+                source_id,
+                dest_id,
+                SRC,
+                expected_dest,
+                &secret,
+                Arc::clone(&source),
+                true,
+            )?;
+            let temporary = coord.join("offer.tmp");
+            fs::write(
+                &temporary,
+                serde_json::to_vec(&serde_json::json!({
+                    "transfer":transfer_id,"source":source_id,"destination":dest_id,
+                    "endpoint":endpoint,"secret":secret,"size":m.size,"sha256":m.sha256
+                }))?,
+            )?;
+            fs::rename(temporary, &offer_path)?;
             if case == "cancel" {
                 task.cancel()?;
-                assert_eq!(task.status(),DirectStatus::Cancelled);
-                fs::write(&cancel_path,b"cancelled")?;
-                assert_eq!(source.lock().unwrap().status().unwrap().offset,0);
+                assert_eq!(task.status(), DirectStatus::Cancelled);
+                fs::write(&cancel_path, b"cancelled")?;
+                assert_eq!(source.lock().unwrap().status().unwrap().offset, 0);
                 source.lock().unwrap().cancel()?;
                 return Ok(());
             }
-            let result=wait(&task)?;
+            let result = wait(&task)?;
             task.cancel()?;
             if positive {
-                assert_eq!(result,DirectStatus::Complete);
-                let m=source.lock().unwrap().finish()?;
-                assert_eq!(m.sha256,sha);
-                assert_eq!(m.size,BYTES as u64);
+                assert_eq!(result, DirectStatus::Complete);
+                let m = source.lock().unwrap().finish()?;
+                assert_eq!(m.sha256, sha);
+                assert_eq!(m.size, BYTES as u64);
             } else {
-                assert_eq!(result,DirectStatus::Failed);
-                assert_eq!(source.lock().unwrap().status().unwrap().offset,0);
+                assert_eq!(result, DirectStatus::Failed);
+                assert_eq!(source.lock().unwrap().status().unwrap().offset, 0);
                 source.lock().unwrap().cancel()?;
             }
         } else if role == "destination" {
-            ensure!(case!="timeout","timeout case has no destination actor");
+            ensure!(case != "timeout", "timeout case has no destination actor");
             wait_for(&offer_path)?;
-            if case == "cancel" { wait_for(&cancel_path)?; }
-            let offer:serde_json::Value=serde_json::from_slice(&fs::read(&offer_path)?)?;
-            let transfer_id:Uuid=serde_json::from_value(offer["transfer"].clone())?;
-            let source_id:Uuid=serde_json::from_value(offer["source"].clone())?;
-            let mut dest_id:Uuid=serde_json::from_value(offer["destination"].clone())?;
-            let mut endpoint:PublicDirectEndpoint=serde_json::from_value(offer["endpoint"].clone())?;
-            let mut secret=offer["secret"].as_str().context("fixture offer credential missing")?.to_owned();
-            assert_eq!(offer["size"],BYTES as u64);
-            assert_eq!(offer["sha256"].as_str(),Some(sha.as_str()));
-            let mut sink=TransferKernel::new_with_capacity(&lab.local,true)?;
-            sink.open_write("sink.bin",BYTES as u64,&sha,false)?;
-            if case=="resume" { assert_eq!(sink.write(0,&data[..CHUNK])?,CHUNK as u64); }
-            let sink=Arc::new(Mutex::new(sink));
-            if case=="wrong_cert" { endpoint.certificate_der_base64=STANDARD.encode(server_tls()?.1); }
-            if case=="wrong_secret" { secret=URL_SAFE_NO_PAD.encode([0x99;SECRET_BYTES]); }
-            if case=="wrong_identity" { dest_id=Uuid::new_v4(); }
-            let start=Instant::now();
-            let mut task=connect_public_with_capacity(DST.parse()?,transfer_id,source_id,dest_id,
-                SRC,DST,endpoint,&secret,Arc::clone(&sink),true)?;
-            let result=wait(&task)?;
-            let elapsed=start.elapsed();
+            if case == "cancel" {
+                wait_for(&cancel_path)?;
+            }
+            let offer: serde_json::Value = serde_json::from_slice(&fs::read(&offer_path)?)?;
+            let transfer_id: Uuid = serde_json::from_value(offer["transfer"].clone())?;
+            let source_id: Uuid = serde_json::from_value(offer["source"].clone())?;
+            let mut dest_id: Uuid = serde_json::from_value(offer["destination"].clone())?;
+            let mut endpoint: PublicDirectEndpoint =
+                serde_json::from_value(offer["endpoint"].clone())?;
+            let mut secret = offer["secret"]
+                .as_str()
+                .context("fixture offer credential missing")?
+                .to_owned();
+            assert_eq!(offer["size"], BYTES as u64);
+            assert_eq!(offer["sha256"].as_str(), Some(sha.as_str()));
+            let mut sink = TransferKernel::new_with_capacity(&lab.local, true)?;
+            sink.open_write("sink.bin", BYTES as u64, &sha, false)?;
+            if case == "resume" {
+                assert_eq!(sink.write(0, &data[..CHUNK])?, CHUNK as u64);
+            }
+            let sink = Arc::new(Mutex::new(sink));
+            if case == "wrong_cert" {
+                endpoint.certificate_der_base64 = STANDARD.encode(server_tls()?.1);
+            }
+            if case == "wrong_secret" {
+                secret = URL_SAFE_NO_PAD.encode([0x99; SECRET_BYTES]);
+            }
+            if case == "wrong_identity" {
+                dest_id = Uuid::new_v4();
+            }
+            let start = Instant::now();
+            let mut task = connect_public_with_capacity(
+                DST.parse()?,
+                transfer_id,
+                source_id,
+                dest_id,
+                SRC,
+                DST,
+                endpoint,
+                &secret,
+                Arc::clone(&sink),
+                true,
+            )?;
+            let result = wait(&task)?;
+            let elapsed = start.elapsed();
             task.cancel()?;
-            assert!(!lab.root.join("sink.bin").exists(),"direct worker must only stage");
+            assert!(
+                !lab.root.join("sink.bin").exists(),
+                "direct worker must only stage"
+            );
             if positive {
-                assert_eq!(result,DirectStatus::Complete);
-                assert_eq!(sink.lock().unwrap().status().unwrap().offset,BYTES as u64);
-                let transferred=BYTES-if case=="resume" {CHUNK} else {0};
-                eprintln!("PUBLIC_DIRECT_TRANSFER case={case} bytes={transferred} elapsed_ms={:.3} throughput_mib_s={:.3}",
-                    elapsed.as_secs_f64()*1000.0, transferred as f64/(1024.0*1024.0)/elapsed.as_secs_f64());
-                if case=="no_clobber" {
-                    fs::write(lab.root.join("sink.bin"),b"existing destination")?;
+                assert_eq!(result, DirectStatus::Complete);
+                assert_eq!(sink.lock().unwrap().status().unwrap().offset, BYTES as u64);
+                let transferred = BYTES - if case == "resume" { CHUNK } else { 0 };
+                eprintln!(
+                    "PUBLIC_DIRECT_TRANSFER case={case} bytes={transferred} elapsed_ms={:.3} throughput_mib_s={:.3}",
+                    elapsed.as_secs_f64() * 1000.0,
+                    transferred as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64()
+                );
+                if case == "no_clobber" {
+                    fs::write(lab.root.join("sink.bin"), b"existing destination")?;
                     assert!(sink.lock().unwrap().finish().is_err());
-                    assert_eq!(fs::read(lab.root.join("sink.bin"))?,b"existing destination");
+                    assert_eq!(
+                        fs::read(lab.root.join("sink.bin"))?,
+                        b"existing destination"
+                    );
                     sink.lock().unwrap().cancel()?;
                 } else {
-                    let m=sink.lock().unwrap().finish()?;
-                    assert_eq!(m.sha256,sha);
-                    assert_eq!(m.size,BYTES as u64);
-                    assert_eq!(fs::read(lab.root.join("sink.bin"))?,data);
+                    let m = sink.lock().unwrap().finish()?;
+                    assert_eq!(m.sha256, sha);
+                    assert_eq!(m.size, BYTES as u64);
+                    assert_eq!(fs::read(lab.root.join("sink.bin"))?, data);
                 }
             } else {
-                assert_eq!(result,DirectStatus::Failed);
-                assert_eq!(sink.lock().unwrap().status().unwrap().offset,0);
-                if case=="wrong_secret" {
+                assert_eq!(result, DirectStatus::Failed);
+                assert_eq!(sink.lock().unwrap().status().unwrap().offset, 0);
+                if case == "wrong_secret" {
                     // Model the coordinator falling back to authenticated
                     // relay chunks on this same staged kernel after join.
-                    let mut k=sink.lock().unwrap();
-                    let mut offset=0;
-                    for chunk in data.chunks(CHUNK) { offset=k.write(offset,chunk)?; }
-                    assert_eq!(offset,BYTES as u64);
-                    assert_eq!(k.finish()?.sha256,sha);
-                    assert_eq!(fs::read(lab.root.join("sink.bin"))?,data);
+                    let mut k = sink.lock().unwrap();
+                    let mut offset = 0;
+                    for chunk in data.chunks(CHUNK) {
+                        offset = k.write(offset, chunk)?;
+                    }
+                    assert_eq!(offset, BYTES as u64);
+                    assert_eq!(k.finish()?.sha256, sha);
+                    assert_eq!(fs::read(lab.root.join("sink.bin"))?, data);
                 } else {
                     sink.lock().unwrap().cancel()?;
                 }
