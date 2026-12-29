@@ -1,5 +1,5 @@
 """Actual generated dashboard, exact synthetic account-scoped authorized client HTTP."""
-import json,sys
+import json,sys,time,copy
 from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1]
@@ -8,11 +8,14 @@ PASSWORD='Synthetic-password-123'
 A={'client_id':'client-a-'+'a'*70,'client_name_unverified':'Declared A client','active_redirect_uris':['https://example.invalid/callback/'+('a'*80)],'authorized_at':None}
 A2={'client_id':'client-a-second','client_name_unverified':'<img src=x onerror=alert(1)>','active_redirect_uris':['https://example.invalid/<script>alert(1)</script>'],'authorized_at':None}
 B={'client_id':'client-b','client_name_unverified':'Declared B client','active_redirect_uris':['https://example.invalid/other'],'authorized_at':None}
+# Realistic expiry and opaque selector, never token material.
+A['expires_at']=int(time.time())+10*86400
+A['grant_families']=[{'id':'A'*43+'=','redirect_uri':A['active_redirect_uris'][0],'expires_at':A['expires_at']}]
 HTML=(ROOT/'web/index.html').read_text()
 ASSETS={'/assets/dashboard.css':('text/css',ROOT/'web/dashboard.css'),'/assets/dashboard.js':('text/javascript',ROOT/'web/dashboard.js'),'/assets/theme-init.js':('text/javascript',ROOT/'web/theme-init.js'),'/assets/commander-icon.svg':('image/svg+xml',ROOT/'assets/ai-commander.svg')}
 CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 def fixture(page,enabled=True):
-    state={'account':'A','enabled':enabled,'rows':{'A':[A,A2],'B':[B]},'calls':[],'errors':[],'hold':False,'held':None,'list_error':False,'malformed':False,'revoke_error':False}
+    state={'account':'A','enabled':enabled,'rows':{'A':copy.deepcopy([A,A2]),'B':copy.deepcopy([B])},'calls':[],'errors':[],'hold':False,'held':None,'list_error':False,'malformed':False,'revoke_error':False}
     def route(r):
         q=r.request;url=q.url
         if not url.startswith(ORIGIN+'/'):
@@ -42,6 +45,14 @@ def fixture(page,enabled=True):
             rows=state['rows'][state['account']]
             if state['malformed']:return reply({'clients':[rows[0],rows[0]]})
             return reply({'clients':rows})
+        if path=='/account/clients/extend':
+            assert q.method=='POST' and q.headers.get('origin')==ORIGIN and csrf=='csrf-'+state['account']
+            assert set(body)=={'client_id','family_id','expected_expires_at','days'}
+            row=next(c for c in state['rows'][state['account']] if c['client_id']==body['client_id'])
+            grant=next(g for g in row['grant_families'] if g['id']==body['family_id'])
+            assert grant['expires_at']==body['expected_expires_at'] and body['days'] in (7,30,90)
+            grant['expires_at']=min(grant['expires_at']+body['days']*86400,int(time.time())+90*86400);row['expires_at']=grant['expires_at']
+            return reply({'expires_at':grant['expires_at']})
         if path=='/account/clients/revoke':
             assert state['enabled'] and state['account'] and q.method=='POST'
             assert q.headers.get('origin')==ORIGIN and csrf=='csrf-'+state['account'] and set(body)=={'client_id'}
@@ -101,6 +112,19 @@ def check(page,locale,width,engine):
         expect(rows.nth(i).locator('.client-id').first).to_have_text(row['client_id'])
         expect(rows.nth(i).locator('.client-id').nth(1)).to_have_text(row['active_redirect_uris'][0])
     layout()
+    assert rows.nth(0).locator('.client-expiry').is_visible()
+    extend=rows.nth(0).locator('.client-extend')
+    act(extend);dialog=page.get_by_role('alertdialog');expect(dialog).to_be_visible()
+    page.locator('#client-extension-days').select_option('30')
+    assert ('新的到期时间' if zh else 'New expiration') in dialog.inner_text()
+    act(page.locator('#client-action-cancel'));expect(dialog).to_be_hidden()
+    assert not [r for r in state['calls'] if r[0]=='/account/clients/extend']
+    act(extend);page.locator('#client-extension-days').select_option('7')
+    act(page.locator('#client-action-confirm'));expect(dialog).to_be_hidden()
+    expect(message).to_have_text('已延长授权' if zh else 'Authorization extended')
+    ready([A['client_name_unverified'],A2['client_name_unverified']])
+    assert state['rows']['A'][0]['expires_at']==A['expires_at']+7*86400
+    if not rows.nth(0).locator('details').get_attribute('open')=='':act(rows.nth(0).locator('summary'))
     revoke=rows.nth(0).locator('.client-revoke')
     act(revoke)
     modal=page.get_by_role('alertdialog')
@@ -120,6 +144,7 @@ def check(page,locale,width,engine):
     ready([A['client_name_unverified'],A2['client_name_unverified']])
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A['client_id']},'csrf-A')
     state['revoke_error']=False
+    if not rows.nth(0).locator('.client-revoke').is_visible():act(rows.nth(0).locator('summary'))
     act(rows.nth(0).locator('.client-revoke'));act(page.locator('#client-action-confirm'))
     expect(modal).to_be_hidden();ready([A2['client_name_unverified']])
     expect(message).to_have_text('已撤销客户端授权' if zh else 'Client authorization revoked')
@@ -156,7 +181,7 @@ def check(page,locale,width,engine):
         page.wait_for_timeout(80);expect(app).to_be_visible();ready(names)
         assert message.text_content()==''
     # Revoke the remaining own authorization, real empty; B never changed.
-    act(rows.nth(0).locator('.client-revoke'));act(page.locator('#client-action-confirm'))
+    act(rows.nth(0).locator('summary'));act(rows.nth(0).locator('.client-revoke'));act(page.locator('#client-action-confirm'))
     expect(card.locator('.client-state')).to_have_text('暂无已授权客户端。' if zh else 'No authorized clients yet.')
     assert state['rows']['A']==[] and state['rows']['B']==[B] and rows.count()==0
     assert calls()[-1]==('/account/clients/revoke','POST',{'client_id':A2['client_id']},'csrf-A')

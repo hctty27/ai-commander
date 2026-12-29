@@ -63,7 +63,10 @@ def check(page,locale,w,engine):
     full=page.locator('#pair-full-scope')
     def activate(locator):
         return locator.tap() if w<400 else locator.click()
+    def ensure_open():
+        if code.count()==0: activate(page.locator('#pair-open'))
     def verify(value):
+        ensure_open()
         code.fill(value.lower())
         activate(page.locator('#pair-form button'))
         panel.wait_for(state='visible')
@@ -73,7 +76,7 @@ def check(page,locale,w,engine):
     def accept():
         expect(approve).to_be_enabled()
         activate(approve);expect(panel).to_be_hidden()
-        expect(code).to_have_value('')
+        expect(page.locator('.pair-dialog')).to_be_hidden()
     def layout():
         assert page.evaluate("""() => {
           let width=document.documentElement.clientWidth;
@@ -96,11 +99,11 @@ def check(page,locale,w,engine):
         verify(value)
         activate(approve)
         expect(panel).to_be_hidden()
-        expect(page.locator('#message')).to_have_text(f'请求失败（HTTP {status}）' if zh else f'Request failed: {status}')
+        expect(page.locator('.pair-local-error')).to_have_text(f'请求失败（HTTP {status}）' if zh else f'Request failed: {status}')
         assert 'UNTRUSTED SERVER DETAIL' not in page.locator('body').inner_text()
         last_approve({'user_code':value})
-    code.fill('00000000000a');activate(page.locator('#pair-form button'))
-    expect(page.locator('#message')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
+    ensure_open();code.fill('00000000000a');activate(page.locator('#pair-form button'))
+    expect(page.locator('.pair-local-error')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
     expect(panel).to_be_hidden()
     prior_approvals=len([x for x in calls if x[0]=='/device/approve'])
     verify('00000000000B')
@@ -116,12 +119,12 @@ def check(page,locale,w,engine):
     last_approve({'user_code':'00000000000C','requested_access':ROOT_ACCESS})
     verify('00000000000D')
     activate(approve);expect(panel).to_be_hidden()
-    expect(page.locator('#message')).to_have_text('服务器返回了非预期响应' if zh else 'Unexpected response')
+    expect(page.locator('.pair-local-error')).to_have_text('服务器返回了非预期响应' if zh else 'Unexpected response')
     expect(code).to_have_value('00000000000d')
     last_approve({'user_code':'00000000000D','requested_access':ROOT_ACCESS})
     for malformed in ['00000000000E','00000000000F','000000000011']:
         code.fill(malformed);activate(page.locator('#pair-form button'))
-        expect(page.locator('#message')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
+        expect(page.locator('.pair-local-error')).to_have_text('操作失败，请重试。' if zh else 'Request failed. Please try again.')
         expect(panel).to_be_hidden()
         expect(page.locator('#pair-form button')).to_be_enabled()
     assert [x[2] for x in calls if x[0]=='/device/approve']==[

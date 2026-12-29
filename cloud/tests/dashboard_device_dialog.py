@@ -94,6 +94,7 @@ def check(browser,engine,w,locale,scheme):
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
     row=page.locator(".row").nth(0)
+    act(row.locator(".device-menu summary"),touch)
     disconnect=row.get_by_role("button",name="断开连接" if zh else "Disconnect",exact=True)
     act(disconnect,touch)
     dialog=check_dialog(page,"断开设备连接" if zh else "Disconnect device",("确定停止对 "+NAME+" 的远程访问？") if zh else ("Stop remote access to "+NAME+"?"),scheme,w)
@@ -120,6 +121,7 @@ def check(browser,engine,w,locale,scheme):
     expect(dialog).to_be_hidden()
     expect(disconnect).to_be_hidden()
     expect(page.locator("#reload")).to_be_focused(timeout=3000)
+    act(page.locator(".row").nth(1).locator(".device-menu summary"),touch)
     revoke=page.locator(".row").nth(1).get_by_role("button",name="撤销授权" if zh else "Revoke",exact=True)
     act(revoke,touch)
     desc="确定撤销 Fixture offline 的访问权限？此设备需要重新配对。" if zh else "Revoke access for Fixture offline? A new pairing will be required."
@@ -159,6 +161,7 @@ def check_rename(browser,engine,w,locale,scheme):
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
     row=page.locator(".row").nth(0)
+    act(row.locator(".device-menu summary"),touch)
     rename=row.locator(".device-rename")
     if touch:
         box=rename.bounding_box();assert box["height"]>=43.5 and box["width"]>=39,box

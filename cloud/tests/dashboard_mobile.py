@@ -161,9 +161,11 @@ def mobile_matrix(browser, engine, device):
                     assert page.locator("#message").text_content()==""
                     assert page.evaluate("window.__installerCopied")==command
                     assert_layout(page,(engine,w,h,expected,platform))
+                page.locator("#pair-open").tap()
                 assert page.locator("#pair-code").evaluate("e=>parseFloat(getComputedStyle(e).fontSize)")>=16
                 assert page.locator("#pair-code").get_attribute("autocapitalize")=="characters"
                 assert page.locator("#pair-code").get_attribute("spellcheck")=="false"
+                page.locator(".pair-dialog button:visible").filter(has_text="取消" if expected=="zh-CN" else "Cancel").tap()
                 assert page.locator("#endpoint").evaluate("e=>e.readOnly && e.value")==ORIGIN+"/mcp"
                 # Real touch tap on language control followed by reload persistence.
                 alternate="en" if expected=="zh-CN" else "zh-CN"
@@ -225,6 +227,7 @@ def interaction(browser, engine, device, lang):
     page.locator("#app").wait_for(state="visible")
     # Touch tap, input focus, and a shrunk viewport approximate the geometry of a keyboard;
     # an actual virtual keyboard cannot be launched by desktop Playwright emulation.
+    page.locator("#pair-open").tap()
     pair=page.locator("#pair-code")
     pair.tap()
     assert pair.evaluate("e=>e===document.activeElement")
@@ -233,8 +236,8 @@ def interaction(browser, engine, device, lang):
     assert_layout(page,(engine,lang,"reduced-height"))
     pair.fill("badbadbadbad")
     page.locator("#pair-form button").tap()
-    page.locator("#message").filter(has_text="400").wait_for()
-    assert "fixture-private" not in page.locator("#message").inner_text()
+    page.locator(".pair-local-error").filter(has_text="400").wait_for()
+    assert "fixture-private" not in page.locator(".pair-local-error").inner_text()
     pair.fill(" abcdef123456 ")
     page.locator("#pair-form button").tap()
     page.locator("#pair-confirm").wait_for(state="visible")
@@ -247,12 +250,13 @@ def interaction(browser, engine, device, lang):
     page.locator("#pair-approve").tap()
     assert page.locator("#pair-confirm").is_hidden()
     page.locator("#message").filter(has_text="设备已授权" if lang=="zh-CN" else "Authorized.").wait_for()
-    expect(page.locator("#pair-code")).to_have_value("")
+    expect(page.locator(".pair-dialog")).to_be_hidden()
     page.set_viewport_size({"width":844,"height":390})
     assert_layout(page,(engine,lang,"orientation changed"))
     # The app's accessible confirmation is not a browser-native dialog.
     native_dialogs=[]
     page.on("dialog",lambda d:(native_dialogs.append(d.message),d.dismiss()))
+    page.locator(".row").filter(has=page.locator(".badge.online")).locator(".device-menu summary").tap()
     disconnect=page.get_by_role("button",name="断开连接" if lang=="zh-CN" else "Disconnect",exact=True)
     disconnect.tap()
     expect(page.get_by_role("alertdialog")).to_be_visible()
@@ -266,7 +270,8 @@ def interaction(browser, engine, device, lang):
     page.locator("#device-action-confirm").tap()
     expect(page.get_by_role("alertdialog")).to_be_hidden()
     disconnect.wait_for(state="hidden")
-    revoke=page.get_by_role("button",name="撤销授权" if lang=="zh-CN" else "Revoke",exact=True)
+    page.locator(".row").nth(1).locator(".device-menu summary").tap()
+    revoke=page.locator(".row").nth(1).get_by_role("button",name="撤销授权" if lang=="zh-CN" else "Revoke",exact=True)
     revoke.nth(1).tap()
     expect(page.get_by_role("alertdialog")).to_be_visible()
     page.locator("#device-action-confirm").tap()

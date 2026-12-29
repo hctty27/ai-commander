@@ -492,6 +492,41 @@ async fn revoke_client(
         Err(_) => unavailable(),
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtendClientForm {
+    client_id: String,
+    family_id: String,
+    expected_expires_at: i64,
+    days: u32,
+}
+async fn extend_client(
+    State(issuer): State<AuthorizationServer>,
+    h: HeaderMap,
+    Json(p): Json<ExtendClientForm>,
+) -> Response {
+    if let Err(r) = ready(&issuer, &h) {
+        return r;
+    }
+    if issuer.browser_principal(&h).is_none() {
+        return problem(StatusCode::UNAUTHORIZED, "browser_session_required");
+    }
+    if !matches!(p.days, 7 | 30 | 90) {
+        return problem(StatusCode::BAD_REQUEST, "invalid_extension_days");
+    }
+    match issuer.extend_account_client(
+        &h,
+        &p.client_id,
+        &p.family_id,
+        p.expected_expires_at,
+        p.days,
+    ) {
+        Ok(Some(Some(expires))) => response(StatusCode::OK, json!({"expires_at":expires})),
+        Ok(Some(None)) => problem(StatusCode::CONFLICT, "client_authorization_changed"),
+        Ok(None) => problem(StatusCode::FORBIDDEN, "invalid_session"),
+        Err(_) => unavailable(),
+    }
+}
 pub(crate) fn routes() -> Router<AuthorizationServer> {
     Router::new()
         .route("/account/register", post(register))
@@ -502,4 +537,5 @@ pub(crate) fn routes() -> Router<AuthorizationServer> {
         .route("/account/link/google", post(link_google))
         .route("/account/clients", get(authorized_clients))
         .route("/account/clients/revoke", post(revoke_client))
+        .route("/account/clients/extend", post(extend_client))
 }

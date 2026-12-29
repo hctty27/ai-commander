@@ -2,7 +2,7 @@
 import { nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
-type Device = { update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; release_version?: string; manual_update_version?: string; platform?: string }
+type Device = { update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; release_version?: string; manual_update_version?: string; platform?: string; last_connection_event_at_unix_seconds?:number|null }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 type Translate = (key: string, values?: Record<string, unknown>) => string
 const props = defineProps<{
@@ -34,6 +34,11 @@ function current(item: Selection) {
   const next = offer(device)
   return !!next && next.id === item.device.update?.id && next.version === item.device.update.version
 }
+function lastConnection(device:Device) {
+  const value=device.last_connection_event_at_unix_seconds
+  if(typeof value!=='number'||!Number.isSafeInteger(value)||value<0||value>8640000000000)return label('Last connection event unknown')
+  return label('Last connection event: {time}',{time:new Intl.DateTimeFormat(props.locale,{dateStyle:'medium',timeStyle:'short'}).format(new Date(value*1000))})
+}
 function release(device: Device) {
   void props.locale
   return props.version(device)
@@ -44,7 +49,7 @@ const busy = ref(false)
 const aliasInput = ref('')
 const aliasError = ref('')
 const aliasValid = () => [...aliasInput.value.trim()].length <= 64
-let returnTrigger: HTMLButtonElement|null = null
+let returnTrigger: HTMLElement|null = null
 function ask(kind: Selection['kind'], device: Device, event: MouseEvent) {
   if (selection.value || busy.value || pending.has(key(kind,device.id))) return
   returnTrigger = event.currentTarget as HTMLButtonElement
@@ -61,7 +66,7 @@ function closeSelection() {
   // disconnect/revoke may remove the original button, so use the visible refresh.
   void nextTick(()=>setTimeout(()=>{
     if(selection.value)return
-    if(trigger?.isConnected&&!trigger.disabled&&trigger.getClientRects().length)trigger.focus()
+    if(trigger?.isConnected&&!trigger.hasAttribute('disabled')&&trigger.getClientRects().length)trigger.focus()
     else {
       const fallback=document.getElementById('reload')
       if(fallback?.getClientRects().length)fallback.focus()
@@ -123,43 +128,32 @@ watch(()=>props.devices,()=>{
     <p>{{ label('No devices yet. Pair a device to get started.') }}</p>
   </div>
   <template v-else>
-    <div class="columns row-head" aria-hidden="true">
-      <span>{{ label('Device') }}</span><span>{{ label('Status') }}</span>
-      <span>{{ label('Client version') }}</span><span>{{ label('Actions') }}</span>
-    </div>
-    <div v-for="device in devices" :key="device.id" class="row columns">
+    <div v-for="device in devices" :key="device.id" class="row device-card">
       <div class="row-info">
         <PlatformIcon :platform="device.platform" class="computer"/>
         <div>
-          <div class="row-name-line">
-            <span class="row-name">{{ device.device_name }}</span>
-            <button type="button" class="quiet device-rename" :aria-label="label('Rename {name}', {name:device.device_name})" :title="label('Rename device')" :disabled="pending.has(key('rename',device.id))" @click="ask('rename',device,$event)">
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 5 5M4 20l5-1 12-12-5-5L4 14z"/></svg>
-            </button>
-          </div>
-          <div v-if="device.original_device_name && device.original_device_name !== device.device_name" class="row-original">{{ label('Original name: {name}', {name:device.original_device_name}) }}</div>
-          <div class="row-id">{{ device.id }}</div>
+          <div class="row-name-line"><span class="row-name">{{ device.device_name }}</span></div>
+          <div class="row-version"><span class="device-platform-name">{{ device.platform==='windows'?'Windows':device.platform==='linux'?'Linux':label('OS not reported') }} · </span><span class="version-label">{{ release(device).label }}</span></div>
+          <div v-if="device.status !== 'online'" class="subtle">{{ lastConnection(device) }}</div>
+          <span v-if="offer(device)" class="version-status">{{ label('Update to {version}', {version:device.update?.version}) }}</span>
+          <span v-if="release(device).status" class="version-status">{{ release(device).status }}</span>
         </div>
       </div>
       <span class="badge" :class="{ online: device.status === 'online' }">{{ label(device.status === 'online' ? 'Online' : 'Offline') }}</span>
-      <div class="row-version">
-        <span class="version-label">{{ release(device).label }}</span>
-        <a v-if="release(device).href" class="version-update" :href="release(device).href" target="_blank" rel="noreferrer">{{ release(device).link }}</a>
-        <button v-if="offer(device)" type="button" class="quiet device-update" :disabled="pending.has(key('update', device.id))" @click="ask('update',device,$event)">
-          {{ label('Update to {version}', {version:device.update?.version}) }}
-        </button>
-        <span v-if="release(device).status" class="version-status">{{ release(device).status }}</span>
-      </div>
-      <div class="inline">
-        <button v-if="device.status === 'online'" type="button" class="quiet" :disabled="pending.has(key('disconnect', device.id))" @click="ask('disconnect',device,$event)">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10m-5-7a9 9 0 1 0 10 0"/></svg>
-          {{ label('Disconnect') }}
-        </button>
-        <button type="button" class="quiet danger" :disabled="pending.has(key('revoke', device.id))" @click="ask('revoke',device,$event)">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M9 6V3h6v3M6 6l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13m-8 4v7m4-7v7"/></svg>
-          {{ label('Revoke') }}
-        </button>
-      </div>
+      <details class="compact-menu device-menu">
+        <summary :aria-label="label('Device details')" :title="label('Device details')">⋯</summary>
+        <div class="compact-menu-content">
+          <div class="row-original">{{ label('Original name: {name}', {name:device.original_device_name || device.device_name}) }}</div>
+          <div class="row-id">{{ device.id }}</div>
+          <a v-if="release(device).href" class="version-update" :href="release(device).href" target="_blank" rel="noreferrer">{{ release(device).link }}</a>
+          <div class="device-menu-actions">
+            <button type="button" class="quiet device-rename" :aria-label="label('Rename {name}',{name:device.device_name})" :disabled="pending.has(key('rename',device.id))" @click="ask('rename',device,$event)">{{ label('Rename device') }}</button>
+            <button v-if="offer(device)" type="button" class="quiet device-update" :disabled="pending.has(key('update',device.id))" @click="ask('update',device,$event)">{{ label('Update to {version}',{version:device.update?.version}) }}</button>
+            <button v-if="device.status === 'online'" type="button" class="quiet" :disabled="pending.has(key('disconnect',device.id))" @click="ask('disconnect',device,$event)">{{ label('Disconnect') }}</button>
+            <button type="button" class="quiet danger" :disabled="pending.has(key('revoke',device.id))" @click="ask('revoke',device,$event)">{{ label('Revoke') }}</button>
+          </div>
+        </div>
+      </details>
     </div>
   </template>
   <AlertDialogRoot :open="selection!==null" @update:open="dialogOpen">
