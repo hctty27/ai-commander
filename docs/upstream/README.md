@@ -1,0 +1,11 @@
+# Frozen upstream references
+
+These files are reference-only snapshots of the upstream documentation, schemas, and license notices used for parity research. They do not describe the current AI Commander product. The original snapshot bytes are intentionally unchanged.
+
+- [Remote README snapshot](remote-README.md) — [original Remote Desktop Commander README](https://github.com/desktop-commander/remote-desktop-commander/blob/5e82f45f26433ecc9071ac048cd27b20d70bb2b7/README.md), pinned to `5e82f45f26433ecc9071ac048cd27b20d70bb2b7`; [original license](LICENSE-remote).
+- [Local device README snapshot](device-README.md) — [original DesktopCommanderMCP device README](https://github.com/wonderwhy-er/DesktopCommanderMCP/blob/f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4/src/remote-device/README.md), pinned to `f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4`; [original license](LICENSE-local).
+- [Frozen schemas](schemas.ts).
+
+The copied README files retain upstream relative references, which may not resolve correctly in this smaller snapshot directory. Read the pinned originals above to follow them in context. In particular, the remote README's referenced [logo](https://github.com/desktop-commander/remote-desktop-commander/blob/5e82f45f26433ecc9071ac048cd27b20d70bb2b7/assets/logo-small.png), [setup guide](https://github.com/desktop-commander/remote-desktop-commander/blob/5e82f45f26433ecc9071ac048cd27b20d70bb2b7/docs/SETUP.md), [security model](https://github.com/desktop-commander/remote-desktop-commander/blob/5e82f45f26433ecc9071ac048cd27b20d70bb2b7/SECURITY.md), [contribution guide](https://github.com/desktop-commander/remote-desktop-commander/blob/5e82f45f26433ecc9071ac048cd27b20d70bb2b7/CONTRIBUTING.md), and [upstream license](https://github.com/desktop-commander/remote-desktop-commander/blob/5e82f45f26433ecc9071ac048cd27b20d70bb2b7/LICENSE) are available in that exact upstream commit. The local device README's relative links refer to the [original DesktopCommanderMCP README](https://github.com/wonderwhy-er/DesktopCommanderMCP/blob/f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4/README.md), not the AI Commander README.
+
+See [parity baseline](../upstream-parity.md) for our own implementation and verification notes.
