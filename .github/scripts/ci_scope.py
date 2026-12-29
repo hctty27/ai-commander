@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-ALL = frozenset({"agent", "cloud", "frontend"})
+ALL = frozenset({"agent-linux", "agent-windows", "cloud", "frontend"})
 
 
 def scope(paths):
@@ -14,9 +14,26 @@ def scope(paths):
         if path.startswith(("agent/docs/", "cloud/docs/")) or path in ("agent/README.md", "cloud/README.md", "agent/LICENSE", "cloud/LICENSE"):
             continue
         if path.startswith("agent/protocol/"):
-            result.update(("agent", "cloud"))
+            result.update(("agent-linux", "agent-windows", "cloud"))
+        elif path == "agent/releases/linux.version":
+            result.add("agent-linux")
+        elif path == "agent/releases/windows.version":
+            result.add("agent-windows")
         elif path.startswith("agent/"):
-            result.add("agent")
+            # Only explicitly target-gated modules/fixtures and the platform
+            # version files are scoped to one OS; all unknown/shared native
+            # code, manifests and dependencies run both Agent jobs.
+            name = path.rsplit("/", 1)[-1]
+            if path.startswith("agent/src/bin/agent_tray/") or name in (
+                "agent_tray.rs", "agent_state_windows.rs", "agent_state_windows_case_rename.rs",
+                "agent_state_windows_install.rs", "agent_state_windows_text.rs", "os_user_path_windows.rs",
+                "os_user_windows_write.rs",
+            ) or path.startswith(("agent/tests/windows_", "agent/scripts/windows-")):
+                result.add("agent-windows")
+            elif name in ("linux_update.rs", "agent_state_unix.rs", "os_user_path_unix.rs") or path.startswith("agent/tests/linux_"):
+                result.add("agent-linux")
+            else:
+                result.update(("agent-linux", "agent-windows"))
         elif path.startswith("cloud/"):
             result.add("cloud")
             if path.startswith(("cloud/frontend/", "cloud/web/", "cloud/assets/", "cloud/tests/dashboard_")):
@@ -32,18 +49,22 @@ def self_test():
     cases = [
         ([], set()),
         (["README.md","agent/docs/install.md","cloud/docs/design.md"], set()),
-        (["agent/src/lib.rs","agent/Cargo.lock"], {"agent"}),
+        (["agent/src/lib.rs","agent/Cargo.lock"], {"agent-linux", "agent-windows"}),
         (["cloud/src/relay.rs"], {"cloud"}),
         (["cloud/frontend/src/main.ts"], {"cloud","frontend"}),
         (["cloud/web/index.html"], {"cloud","frontend"}),
-        (["agent/protocol/src/wire.rs"], {"agent","cloud"}),
+        (["agent/protocol/src/wire.rs"], {"agent-linux","agent-windows","cloud"}),
         (["agent/src/lib.rs","cloud/frontend/src/main.ts"], ALL),
         ([".github/workflows/ci.yml"], ALL),
         (["unrecognized-path"], ALL),
+        (["agent/releases/linux.version"], {"agent-linux"}),
+        (["agent/releases/windows.version"], {"agent-windows"}),
+        (["agent/src/bin/agent_tray/update.rs"], {"agent-windows"}),
+        (["agent/src/linux_update.rs"], {"agent-linux"}),
     ]
     for paths, expected in cases:
         assert scope(paths)==expected,(paths,scope(paths),expected)
-    print("PASS component selection (10 cases)")
+    print("PASS component selection (14 cases)")
 
 
 def main():
@@ -51,6 +72,7 @@ def main():
     mode=p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--paths",type=Path)
     mode.add_argument("--all",action="store_true")
+    mode.add_argument("--component",choices=["linux-agent","windows-agent","cloud"])
     mode.add_argument("--self-test",action="store_true")
     p.add_argument("--output",type=Path)
     a=p.parse_args()
@@ -59,6 +81,8 @@ def main():
         return
     if a.all:
         selected=ALL
+    elif a.component:
+        selected={"linux-agent":{"agent-linux"},"windows-agent":{"agent-windows"},"cloud":{"cloud","frontend"}}[a.component]
     else:
         raw=a.paths.read_bytes()
         if raw and not raw.endswith(b"\0"):

@@ -1,0 +1,400 @@
+name: Component releases
+on:
+  push:
+    tags: ['cloud-v*', 'linux-agent-v*', 'windows-agent-v*']
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Component release rehearsal (never publishes)
+        type: choice
+        options: [all, cloud, linux-agent, windows-agent]
+        default: all
+  pull_request:
+    paths:
+      - '.github/workflows/component-release.yml'
+      - '.github/workflows/compatibility.yml'
+      - '.github/workflows/ci.yml'
+      - 'cloud/tests/stage_web_update_fixture.py'
+      - 'cloud/tests/tenant_relay_matrix.py'
+      - '.github/scripts/component_release.py'
+      - '.github/scripts/test_component_release.py'
+      - '.github/scripts/build_release_channel.py'
+      - '.github/scripts/mirror_release_r2.py'
+      - 'agent/releases/**'
+      - 'agent/scripts/package_agent.py'
+      - 'cloud/release.version'
+      - 'cloud/scripts/package_cloud.py'
+      - 'cloud/src/release_channel.rs'
+      - 'cloud/src/web_update.rs'
+      - 'agent/src/web_update.rs'
+      - 'agent/protocol/src/official_update.rs'
+      - 'cloud/download-edge/**'
+      - 'cloud/Dockerfile.release'
+permissions:
+  contents: read
+concurrency:
+  group: component-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  AIC_RELEASE_ORIGIN: ${{ vars.AIC_RELEASE_ORIGIN || 'https://ai-commander.hcsi.cc' }}
+  AIC_RELEASE_PUBLIC_KEY_HEX: ${{ vars.AIC_RELEASE_PUBLIC_KEY_HEX || '0a1c5a79a734eb7561e4a7a33bea45919e2aa92dcd82f1eb2d381712f3dc3ea1' }}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      component: ${{ steps.plan.outputs.component }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - id: plan
+        env:
+          REQUESTED: ${{ inputs.component || 'all' }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$GITHUB_REF_TYPE" = tag
+            git merge-base --is-ancestor HEAD origin/main
+            args+=(--tag "$GITHUB_REF_NAME")
+          elif [ "$REQUESTED" != all ]; then args+=(--component "$REQUESTED"); fi
+          python3 .github/scripts/component_release.py plan "${args[@]}" --github-output "$GITHUB_OUTPUT"
+      - name: Regression fixtures
+        run: |
+          python3 .github/scripts/test_release.py
+          python3 .github/scripts/test_component_release.py
+          python3 .github/scripts/ci_scope.py --self-test
+          python3 .github/scripts/test_linux_cli_path.py
+          sudo -n "$(command -v python3)" .github/scripts/test_linux_cli_path.py
+          node --test cloud/download-edge/worker.test.mjs
+
+  compatibility:
+    needs: prepare
+    uses: ./.github/workflows/compatibility.yml
+    with:
+      component: ${{ needs.prepare.outputs.component }}
+
+  package:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      COMPONENT: ${{ matrix.component }}
+      AIC_RELEASE_VERSION: ${{ matrix.version }}
+      AIC_LEGACY_RELEASE_VERSION: v0.3.9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          targets: ${{ matrix.component != 'windows-agent' && 'x86_64-unknown-linux-musl' || '' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - if: matrix.component != 'windows-agent'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.component == 'cloud' && 'cloud' || 'agent' }}
+          key: release-${{ matrix.component }}
+      - name: Build and package just this component
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          export SOURCE="$(git rev-parse HEAD)"
+          workspace=agent
+          if [ "$COMPONENT" = cloud ]; then workspace=cloud; fi
+          export SOURCE_TREE="$(git rev-parse "HEAD:$workspace")"
+          mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/dist"
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o "$RUNNER_TEMP/source.tar" "HEAD:$workspace"
+          python -c "import sys,tarfile;tarfile.open(sys.argv[1]).extractall(sys.argv[2],filter='data')" "$RUNNER_TEMP/source.tar" "$RUNNER_TEMP/source"
+          args=(--component-release --version "$AIC_RELEASE_VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist")
+          if [ "$COMPONENT" = windows-agent ]; then
+            cargo build --manifest-path agent/Cargo.toml --locked --release --bin agent --bin agent-tray
+            agent/target/release/agent.exe version | grep -Fx "AI Commander $AIC_RELEASE_VERSION"
+            python agent/scripts/package_agent.py pack --platform windows "${args[@]}" --bin-dir agent/target/release
+            python agent/scripts/package_agent.py verify --platform windows "${args[@]}" --record "$RUNNER_TEMP/dist/windows-agent.record.json"
+          elif [ "$COMPONENT" = linux-agent ]; then
+            cargo build --manifest-path agent/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent
+            b=agent/target/x86_64-unknown-linux-musl/release/agent
+            ! readelf -l "$b" | grep -q INTERP
+            "$b" version | grep -Fx "AI Commander $AIC_RELEASE_VERSION"
+            python agent/scripts/package_agent.py pack --platform linux "${args[@]}" --bin-dir "$(dirname "$b")"
+            python agent/scripts/package_agent.py verify --platform linux "${args[@]}" --record "$RUNNER_TEMP/dist/linux-agent.record.json"
+          elif [ "$COMPONENT" = cloud ]; then
+            cargo build --manifest-path cloud/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin server
+            b=cloud/target/x86_64-unknown-linux-musl/release/server
+            ! readelf -l "$b" | grep -q INTERP
+            "$b" version | grep -Fx "AI Commander Cloud $AIC_RELEASE_VERSION"
+            python cloud/scripts/package_cloud.py pack "${args[@]}" --bin-dir "$(dirname "$b")"
+            python cloud/scripts/package_cloud.py verify "${args[@]}" --record "$RUNNER_TEMP/dist/linux-server.record.json"
+          else exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: component-package-${{ matrix.component }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  assemble:
+    needs: [prepare, compatibility, package]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      COMPONENT: ${{ matrix.component }}
+      VERSION: ${{ matrix.version }}
+      IMAGE: ghcr.io/${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: component-package-${{ matrix.component }}
+          path: ${{ runner.temp }}/dist
+      - name: Independently re-verify exact archive and build provenance
+        run: |
+          set -euo pipefail
+          workspace=agent
+          if [ "$COMPONENT" = cloud ]; then workspace=cloud; fi
+          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse "HEAD:$workspace")"
+          mkdir "$RUNNER_TEMP/source"
+          git -c core.autocrlf=false -c core.eol=lf archive "HEAD:$workspace" | tar -xf - -C "$RUNNER_TEMP/source"
+          args=(--component-release --version "$VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist")
+          if [ "$COMPONENT" = cloud ]; then
+            record=linux-server.record.json
+            python3 cloud/scripts/package_cloud.py verify "${args[@]}" --record "$RUNNER_TEMP/$record"
+          else
+            platform="${COMPONENT%-agent}"; record="$platform-agent.record.json"
+            python3 agent/scripts/package_agent.py verify --platform "$platform" "${args[@]}" --record "$RUNNER_TEMP/$record"
+          fi
+          cmp "$RUNNER_TEMP/$record" "$RUNNER_TEMP/dist/$record"
+      - name: Retrieve exact published Agent history (no rebuild)
+        if: matrix.component != 'cloud'
+        run: |
+          set -euo pipefail
+          gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/releases.json"
+          python3 - "$RUNNER_TEMP/releases.json" "$COMPONENT" "$VERSION" > "$RUNNER_TEMP/history-tags" <<'PYCODE'
+          import sys,json
+          sys.path.insert(0,'.github/scripts')
+          from component_release import LEGACY_VERSION
+          from release import numbers
+          target=numbers(sys.argv[3]); prefix=sys.argv[2]+'-'
+          rows=[]
+          for row in json.load(open(sys.argv[1])):
+              if row['isDraft'] or row['isPrerelease']:continue
+              tag=row['tagName']
+              try:
+                  if tag.startswith('v') and numbers('v0.3.1')<=numbers(tag)<=numbers(LEGACY_VERSION):
+                      rows.append((numbers(tag),tag))
+                  elif tag.startswith(prefix) and numbers(LEGACY_VERSION)<numbers(tag.removeprefix(prefix))<target:
+                      rows.append((numbers(tag.removeprefix(prefix)),tag))
+              except ValueError: continue
+          assert len(rows)<=100
+          print('\n'.join(tag for _,tag in sorted(rows)))
+          PYCODE
+          mkdir "$RUNNER_TEMP/history"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            mkdir "$RUNNER_TEMP/history/$tag"
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/history/$tag" -p official-release.json
+          done < "$RUNNER_TEMP/history-tags"
+      - name: Sign and verify one-platform Agent channel
+        if: matrix.component != 'cloud'
+        env:
+          RELEASE_SIGNING_KEY_PEM: ${{ github.event_name == 'push' && secrets.RELEASE_SIGNING_KEY_PEM || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dist="$RUNNER_TEMP/dist"
+          key="$(mktemp)"; trap 'rm -f "$key"' EXIT
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test -n "$RELEASE_SIGNING_KEY_PEM"
+            printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$key"
+            keyid="$(PYTHONPATH=.github/scripts python3 -c 'from release import PINNED_KEY; print(PINNED_KEY)')"
+            args+=(--published)
+          else
+            openssl genpkey -algorithm ED25519 -out "$key"
+            keyid="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | sha256sum | cut -d ' ' -f1)"
+          fi
+          sequence="$(PYTHONPATH=.github/scripts python3 -c 'import sys;from release import sequence;print(sequence(sys.argv[1]))' "$VERSION")"
+          if [ "$COMPONENT" = linux-agent ]; then
+            archive=(--linux-archive "$dist/ai-commander-$VERSION-linux-x86_64-agent.tar.gz")
+          else
+            archive=(--windows-archive "$dist/ai-commander-$VERSION-windows-x64-agent.zip")
+          fi
+          python3 agent/scripts/sign_release.py sign --key "$key" --expected-key-id "$keyid" --version "$VERSION" --sequence "$sequence" --valid-days 30 "${archive[@]}" --output "$dist/official-release.json"
+          python3 .github/scripts/component_release.py assemble --component "$COMPONENT" --dist "$dist" --history "$RUNNER_TEMP/history" --run "$GITHUB_RUN_ID" --key "$key" "${args[@]}"
+          mkdir "$RUNNER_TEMP/check-channel"
+          tar -xzf "$dist/component-channel.tar.gz" -C "$RUNNER_TEMP/check-channel"
+          while IFS= read -r -d '' script; do sh -n "$script"; done < <(find "$RUNNER_TEMP/check-channel/versions" -name linux.sh -print0)
+          pwsh -NoProfile -NonInteractive -Command '
+            $ErrorActionPreference = "Stop"
+            Get-ChildItem -Recurse -Path "$env:RUNNER_TEMP/check-channel/versions" -Filter "*.ps1" | ForEach-Object {
+              $tokens=$null;$errors=$null
+              [System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors)|Out-Null
+              if($errors.Count){throw ($errors | Out-String)}
+            }'
+      - name: Build Cloud from only its verified binary and frozen legacy signed channel
+        if: matrix.component == 'cloud'
+        env:
+          RELEASE_SIGNING_KEY_PEM: ${{ github.event_name == 'push' && secrets.RELEASE_SIGNING_KEY_PEM || '' }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/image" "$RUNNER_TEMP/image/release-channel" "$RUNNER_TEMP/legacy"
+          gh release download v0.3.9 -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/legacy" -p release-channel.tar.gz
+          echo "f3a88a59f271ec6f97848a91c9d581a6a218a5d7febbf30f0201cbbae3de1dea  $RUNNER_TEMP/legacy/release-channel.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/legacy/release-channel.tar.gz" -C "$RUNNER_TEMP/image/release-channel"
+          chmod -R a+rX "$RUNNER_TEMP/image/release-channel"
+          tar -xOf "$RUNNER_TEMP/dist/ai-commander-$VERSION-linux-x86_64-server.tar.gz" server > "$RUNNER_TEMP/image/server"
+          python3 - <<'PYCODE'
+          import os,hashlib,json,pathlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          record=json.loads((root/"dist/linux-server.record.json").read_text())
+          assert hashlib.sha256((root/"image/server").read_bytes()).hexdigest()==record["members"]["server"]
+          PYCODE
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" --label "org.opencontainers.image.version=$VERSION" -t "$IMAGE:cloud-$VERSION" -f cloud/Dockerfile.release "$RUNNER_TEMP/image"
+          test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE:cloud-$VERSION")" = '65532:65532'
+          cid="$(docker run -d --network host --read-only -e "AIC_TEST_OWNER_TOKEN=$(openssl rand -hex 32)" "$IMAGE:cloud-$VERSION" 127.0.0.1:18765)"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18765/install/cloud-release.json > "$RUNNER_TEMP/version.json"; then break; fi
+            sleep 1
+          done
+          python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))=={"version":sys.argv[2]}' "$RUNNER_TEMP/version.json" "$VERSION"
+          python3 .github/scripts/verify_channel_http.py --origin http://127.0.0.1:18765 --bundle "$RUNNER_TEMP/image/release-channel" --mode published
+          docker cp "$cid:/server" "$RUNNER_TEMP/container-server"
+          cmp "$RUNNER_TEMP/container-server" "$RUNNER_TEMP/image/server"
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            if docker manifest inspect "$IMAGE:cloud-$VERSION" >/dev/null 2>&1; then
+              docker pull "$IMAGE:cloud-$VERSION"
+              test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:cloud-$VERSION")" = "$(git rev-parse HEAD)"
+              prior="$(docker create "$IMAGE:cloud-$VERSION")"
+              docker cp "$prior:/server" "$RUNNER_TEMP/prior-server"
+              docker cp "$prior:/release-channel" "$RUNNER_TEMP/prior-channel"
+              docker rm "$prior"
+              cmp "$RUNNER_TEMP/prior-server" "$RUNNER_TEMP/image/server"
+              diff -qr "$RUNNER_TEMP/prior-channel" "$RUNNER_TEMP/image/release-channel"
+            else docker push "$IMAGE:cloud-$VERSION"; fi
+            digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:cloud-$VERSION" | grep "^$IMAGE@sha256:" | head -1)"
+            test -n "$digest"
+            args+=(--published --image "$digest")
+            docker logout ghcr.io
+          fi
+          umask 077
+          key="$(mktemp)"
+          trap 'docker rm -f "$cid" >/dev/null; rm -f "$key"' EXIT
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test -n "$RELEASE_SIGNING_KEY_PEM"
+            printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$key"
+          else openssl genpkey -algorithm ED25519 -out "$key"; fi
+          python3 .github/scripts/component_release.py assemble --component cloud --dist "$RUNNER_TEMP/dist" --run "$GITHUB_RUN_ID" --key "$key" "${args[@]}"
+      - name: Verify exact checksums and retain verified artifacts only
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c SHA256SUMS
+          rm -f -- *.record.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-component-${{ matrix.component }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [prepare, assemble]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: component-publication-${{ needs.prepare.outputs.component }}
+      cancel-in-progress: false
+    env:
+      COMPONENT: ${{ needs.prepare.outputs.component }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-component-${{ needs.prepare.outputs.component }}
+          path: ${{ runner.temp }}/dist
+      - name: Publish just the selected immutable component
+        run: |
+          set -euo pipefail
+          tag="$COMPONENT-$VERSION"
+          test "$tag" = "$GITHUB_REF_NAME"
+          python3 .github/scripts/component_release.py mirror --verify-only --component "$COMPONENT" --version "$VERSION" --dist "$RUNNER_TEMP/dist"
+          ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1
+          gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/prior.json"
+          PYTHONPATH=.github/scripts python3 - "$RUNNER_TEMP/prior.json" "$COMPONENT" "$VERSION" <<'PYCODE'
+          import sys,json
+          from component_release import LEGACY_VERSION
+          from release import numbers
+          target=numbers(sys.argv[3]); prefix=sys.argv[2]+'-'
+          assert target>numbers(LEGACY_VERSION)
+          for row in json.load(open(sys.argv[1])):
+              if row['isDraft'] or row['isPrerelease'] or not row['tagName'].startswith(prefix): continue
+              assert numbers(row['tagName'].removeprefix(prefix))<target,'component version must advance'
+          PYCODE
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c SHA256SUMS
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander $COMPONENT $VERSION" --notes "Independent component release. Activation is separate; existing releases and pairings are unchanged." ./*
+          gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --latest=false
+
+  mirror-r2:
+    needs: [prepare,publish]
+    if: github.event_name == 'push' && vars.AIC_R2_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      COMPONENT: ${{ needs.prepare.outputs.component }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      AIC_R2_ENDPOINT: ${{ vars.AIC_R2_ENDPOINT }}
+      AIC_R2_BUCKET: ${{ vars.AIC_R2_BUCKET || 'ai-commander' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AIC_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AIC_R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test -n "$AIC_R2_ENDPOINT" && test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY"
+          tag="$COMPONENT-$VERSION"
+          mkdir "$RUNNER_TEMP/mirror"
+          test "$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/mirror"
+          python3 .github/scripts/component_release.py mirror --component "$COMPONENT" --version "$VERSION" --dist "$RUNNER_TEMP/mirror"

@@ -8,11 +8,13 @@ import argparse, gzip, hashlib, io, json, os, pathlib, re, struct, tarfile, toml
 
 TAG = ""
 VERSION = ""
+COMPONENT_RELEASE = False
 PLATFORM = "linux-x86_64-musl"
 FILES = {
     "README.md": "README.md",
     "oauth-design.md": "docs/oauth-design.md",
     "database.md": "docs/database.md",
+    "component-releases.md": "docs/component-releases.md",
     "LICENSE": "LICENSE",
 }
 def configure(tag):
@@ -42,12 +44,19 @@ def provenance(root):
     run = os.environ.get("AIC_PACKAGE_BUILD_RUN") or os.environ["GITHUB_RUN_ID"]
     assert re.fullmatch("[0-9a-f]{40}", source) and re.fullmatch("[0-9a-f]{40}", tree) and run.isdecimal()
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
-    assert manifest["package"]["name"] == "ai-commander-cloud" and manifest["package"]["version"] == VERSION
+    assert manifest["package"]["name"] == "ai-commander-cloud"
+    cloud_version = manifest["package"]["version"]
+    if COMPONENT_RELEASE:
+        assert (root / "release.version").read_text() == TAG + "\n"
+    else:
+        assert cloud_version == VERSION
     lock = tomllib.loads((root / "Cargo.lock").read_text())
     packages = lock["package"]
-    assert {
-        (p["name"], p["version"]) for p in packages if "source" not in p
-    } == {("ai-commander-cloud", VERSION), ("ai-commander-protocol", VERSION)}
+    local = {p["name"]: p["version"] for p in packages if "source" not in p}
+    assert set(local) == {"ai-commander-cloud", "ai-commander-protocol"}
+    assert local["ai-commander-cloud"] == cloud_version
+    if not COMPONENT_RELEASE:
+        assert local["ai-commander-protocol"] == VERSION
     return source, tree, run
 
 
@@ -82,6 +91,8 @@ def pack(root, bin_dir, out):
     assert server.is_file() and not server.is_symlink()
     data["server"] = server.read_bytes()
     verify_elf(data["server"])
+    if COMPONENT_RELEASE:
+        assert TAG.encode() in data["server"]
     assert all(0 < len(b) <= 512 * 1024 * 1024 for b in data.values())
     data["SHA256SUMS"] = checksums(data)
     dst = out / ARCHIVE
@@ -124,6 +135,8 @@ def verify(root, out, record=None):
     for leaf, raw in expected.items():
         assert data[leaf] == raw, leaf
     verify_elf(data["server"])
+    if COMPONENT_RELEASE:
+        assert TAG.encode() in data["server"]
     result = {
         "name": archive.name,
         "size": archive.stat().st_size,
@@ -146,14 +159,17 @@ def verify(root, out, record=None):
 
 
 def main():
+    global COMPONENT_RELEASE
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["pack", "verify"])
+    parser.add_argument("--component-release", action="store_true")
     parser.add_argument("--version", help="Stable tag, defaults to the exported Cargo package version")
     parser.add_argument("--root", type=pathlib.Path, required=True)
     parser.add_argument("--bin-dir", type=pathlib.Path)
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--record", type=pathlib.Path)
     args = parser.parse_args()
+    COMPONENT_RELEASE = args.component_release
     configure(args.version or "v" + tomllib.loads((args.root / "Cargo.toml").read_text())["package"]["version"])
     if args.operation == "pack":
         assert args.bin_dir is not None and args.record is None

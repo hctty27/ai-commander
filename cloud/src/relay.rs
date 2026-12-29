@@ -771,6 +771,10 @@ impl Relay {
                 get(release_channel::windows_metadata).head(reject_install_head),
             )
             .route(
+                "/install/cloud-release.json",
+                get(release_channel::cloud_metadata).head(reject_install_head),
+            )
+            .route(
                 "/install/linux-release.json",
                 get(release_channel::linux_metadata).head(reject_install_head),
             )
@@ -803,6 +807,10 @@ impl Relay {
                 .route(
                     "/install/official-release.json",
                     get(release_channel::envelope).head(reject_install_head),
+                )
+                .route(
+                    "/install/{version}/manifest/{platform}",
+                    get(release_channel::component_envelope).head(reject_install_head),
                 )
                 .route(
                     "/install/{version}/packages/{name}",

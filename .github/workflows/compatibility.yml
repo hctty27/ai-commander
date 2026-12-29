@@ -9,6 +9,9 @@ on:
         default: false
   workflow_call:
     inputs:
+      component:
+        type: string
+        default: all
       real_systemd:
         type: boolean
         default: false
@@ -23,13 +26,14 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       all_components: true
+      component: ${{ inputs.component || 'all' }}
 
   integration-windows:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-latest
     timeout-minutes: 35
     defaults:
@@ -80,7 +84,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'cloud' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -105,7 +109,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -171,7 +175,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -232,7 +236,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'cloud' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -306,11 +310,58 @@ jobs:
 
           AIC_TEST_SIGNED_UPDATE=1 AIC_TENANT_RELAY_MATRIX=1 python3 -u "$RUNNER_TEMP/mixed/tests/tenant_account_http.py"
 
+  integration-component-web-update:
+    # Real cross-version signed TLS/WSS update through the new per-platform
+    # manifest path, using ephemeral keys and disposable native test agents.
+    if: ${{ !inputs.real_systemd }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - name: Isolated independently versioned signed update fixture
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fixture-component"
+          mkdir "$work"
+          git archive HEAD agent cloud | tar -xf - -C "$work"
+          cd "$work"
+          AIC_COMPONENT_RELEASE_FIXTURE=1 python3 cloud/tests/stage_web_update_fixture.py
+          AIC_RELEASE_VERSION=v0.3.10 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
+          cargo build --locked --manifest-path cloud/Cargo.toml --bin server --bin auth_server
+      - name: Real TLS, owner and tenant-isolated component handoff
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fixture-component"
+          mkdir -p agent/target/debug cloud/target/debug
+          cp "$work"/agent/target/debug/agent agent/target/debug/
+          cp "$work"/cloud/target/debug/{server,auth_server} cloud/target/debug/
+          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed-component" --bin agent --bin server --bin auth_server
+          cd "$work"
+          python3 -u - <<'PYWEB' &
+          import ssl,http.server,os
+          ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain('tls-cert.pem','tls-key.pem')
+          os.chdir('public')
+          server=http.server.ThreadingHTTPServer(('127.0.0.1',18443),http.server.SimpleHTTPRequestHandler)
+          server.socket=ctx.wrap_socket(server.socket,server_side=True)
+          server.serve_forever()
+          PYWEB
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          AIC_TEST_SIGNED_UPDATE=1 AIC_TEST_SIGNED_UPDATE_VERSION=v0.3.11 AIC_TENANT_RELAY_MATRIX=1 python3 -u "$RUNNER_TEMP/mixed-component/tests/tenant_account_http.py"
+
   dashboard-browser:
     defaults:
       run:
         working-directory: cloud
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'cloud' || inputs.component == 'all' || inputs.component == '') }}
     strategy:
       fail-fast: false
       matrix:
@@ -332,8 +383,10 @@ jobs:
         run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
       - name: Connector, inline copy/refresh feedback, top errors and platform icons
         run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
-      - name: Actual device confirmation dialogs
-        run: python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
+      - name: Actual device confirmation dialogs and authorized clients
+        run: |
+          python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
+          python3 -u tests/dashboard_authorized_clients.py ${{ matrix.engine }}
       - name: Full and legacy owner pairing contract (synthetic API)
         run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
       - name: Actual dashboard screenshots, 1440/390/320, both languages and system themes
@@ -375,7 +428,7 @@ jobs:
           if-no-files-found: warn
 
   linux-installer-v2-synthetic-v2:
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 24
     defaults:
@@ -412,7 +465,7 @@ jobs:
         run: sudo python3 -u tests/online_install_linux_v2.py target/debug/agent
 
   linux-installer-synthetic-installer:
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -459,11 +512,11 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && inputs.component != 'cloud' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2022]
+        os: ${{ fromJSON(inputs.component == 'linux-agent' && '["ubuntu-latest"]' || inputs.component == 'windows-agent' && '["windows-2022"]' || '["ubuntu-latest","windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -570,11 +623,11 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && inputs.component != 'cloud' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2022]
+        os: ${{ fromJSON(inputs.component == 'linux-agent' && '["ubuntu-latest"]' || inputs.component == 'windows-agent' && '["windows-2022"]' || '["ubuntu-latest","windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -679,7 +732,7 @@ jobs:
           if-no-files-found: error
 
   windows-installer-windows:
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 12
     steps:
@@ -751,7 +804,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -780,7 +833,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 35
     env:
@@ -809,7 +862,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -902,7 +955,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:

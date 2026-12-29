@@ -2,6 +2,14 @@ use ai_commander_cloud::relay::Relay;
 use anyhow::{Context, Result, ensure};
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("version") {
+        ensure!(std::env::args_os().count() == 2, "usage: server version");
+        println!(
+            "AI Commander Cloud {}",
+            option_env!("AIC_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("migrate-sqlite-to-postgres") {
         let args: Vec<_> = std::env::args_os().collect();
         ensure!(

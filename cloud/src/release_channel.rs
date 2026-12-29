@@ -13,6 +13,9 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::Path as FsPath, sync:
 
 const ROOT: &str = "/release-channel";
 const BASE: &str = "v0.3.0";
+// Last unified release, retained for legacy clients and rollback-safe installs.
+pub(super) const LEGACY_UNIFIED: &str = "v0.3.9";
+const COMPONENT_ROOT: &str = "/data/release-components";
 const MAX_INDEX: usize = 512 * 1024;
 const MAX_INSTALLER: usize = 256 * 1024;
 // Cache once, clone Bytes without copying for concurrent requests.
@@ -37,6 +40,28 @@ pub(super) struct Channel {
     files: BTreeMap<String, Bytes>,
 }
 static CHANNEL: OnceLock<Result<Option<Channel>, ()>> = OnceLock::new();
+static LINUX_CHANNEL: OnceLock<Result<Option<Channel>, ()>> = OnceLock::new();
+static WINDOWS_CHANNEL: OnceLock<Result<Option<Channel>, ()>> = OnceLock::new();
+
+fn platform_name(platform: ReleasePlatform) -> &'static str {
+    match platform {
+        ReleasePlatform::Linux => "linux",
+        ReleasePlatform::Windows => "windows",
+    }
+}
+fn script_platform(name: &str) -> Option<ReleasePlatform> {
+    match name {
+        "linux.sh" => Some(ReleasePlatform::Linux),
+        "windows.ps1" | "windows-repair.ps1" => Some(ReleasePlatform::Windows),
+        _ => None,
+    }
+}
+fn platform_scripts(platform: ReleasePlatform) -> &'static [&'static str] {
+    match platform {
+        ReleasePlatform::Linux => &["linux.sh"],
+        ReleasePlatform::Windows => &["windows.ps1", "windows-repair.ps1"],
+    }
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -73,6 +98,16 @@ fn archive_name(version: &str, platform: ReleasePlatform) -> String {
 
 impl Channel {
     fn load(root: &FsPath, key: &[u8; 32], actual_now: u64, expected: &str) -> Result<Self> {
+        Self::load_for(root, key, actual_now, expected, None)
+    }
+
+    fn load_for(
+        root: &FsPath,
+        key: &[u8; 32],
+        actual_now: u64,
+        expected: &str,
+        component: Option<ReleasePlatform>,
+    ) -> Result<Self> {
         let raw = bounded_read(&root.join("index.json"), MAX_INDEX)?;
         let signature = bounded_read(&root.join("index.sig"), 64)?;
         verify_release_channel_index(&raw, &signature, key).map_err(anyhow::Error::msg)?;
@@ -83,7 +118,10 @@ impl Channel {
             index.format == 1
                 && version > base
                 && index.version == expected
-                && index.files.len() <= 306,
+                && index.files.len() <= 306
+                && component.is_none_or(
+                    |_| StableVersion::parse(LEGACY_UNIFIED).is_ok_and(|last| version > last)
+                ),
             "release index identity mismatch"
         );
         let linux = archive_name(&index.version, ReleasePlatform::Linux);
@@ -93,7 +131,11 @@ impl Channel {
         for (name, pin) in &index.files {
             let maximum = match name.as_str() {
                 "official-release.json" => MAX_SIGNED_MANIFEST,
-                x if x == linux || x == windows => MAX_TOTAL,
+                x if x == linux && component != Some(ReleasePlatform::Windows)
+                    || x == windows && component != Some(ReleasePlatform::Linux) =>
+                {
+                    MAX_TOTAL
+                }
                 x => {
                     let parts = x.split('/').collect::<Vec<_>>();
                     ensure!(
@@ -101,10 +143,9 @@ impl Channel {
                             && parts[0] == "versions"
                             && StableVersion::parse(parts[1])
                                 .is_ok_and(|v| v > base && v <= version)
-                            && matches!(
-                                parts[2],
-                                "linux.sh" | "windows.ps1" | "windows-repair.ps1"
-                            ),
+                            && script_platform(parts[2])
+                                .is_some_and(|p| component.is_none_or(|c| p == c))
+                            && component.is_none_or(|_| parts[1] == index.version),
                         "unexpected release path"
                     );
                     MAX_INSTALLER
@@ -153,6 +194,13 @@ impl Channel {
             (ReleasePlatform::Linux, linux),
             (ReleasePlatform::Windows, windows),
         ] {
+            if component.is_some_and(|c| c != platform) {
+                ensure!(
+                    release.artifact(platform).is_none(),
+                    "foreign platform in component release"
+                );
+                continue;
+            }
             let artifact = release
                 .artifact(platform)
                 .ok_or_else(|| anyhow::anyhow!("missing platform"))?;
@@ -164,7 +212,9 @@ impl Channel {
                 .verify_reader(bytes.as_ref())
                 .map_err(anyhow::Error::msg)?;
         }
-        for file in ["linux.sh", "windows.ps1", "windows-repair.ps1"] {
+        const ALL_SCRIPTS: &[&str] = &["linux.sh", "windows.ps1", "windows-repair.ps1"];
+        let required = component.map_or(ALL_SCRIPTS, platform_scripts);
+        for file in required {
             ensure!(
                 files.contains_key(&format!("versions/{}/{file}", index.version)),
                 "missing release installer"
@@ -175,8 +225,9 @@ impl Channel {
             files,
         };
         for locale in ["zh", "en"] {
-            channel.localized("linux.sh", locale)?;
-            channel.localized("windows.ps1", locale)?;
+            for name in required.iter().filter(|n| **n != "windows-repair.ps1") {
+                channel.localized(name, locale)?;
+            }
         }
         Ok(channel)
     }
@@ -223,13 +274,120 @@ pub(super) fn active() -> Result<Option<&'static Channel>, ()> {
             Ok(meta) if !meta.is_dir() => return Err(()),
             Ok(_) => {}
         }
-        let expected = option_env!("AIC_RELEASE_VERSION").ok_or(())?;
+        let expected = option_env!("AIC_LEGACY_RELEASE_VERSION")
+            .or(option_env!("AIC_RELEASE_VERSION"))
+            .ok_or(())?;
         Channel::load(path, &web_update::PUBLISHER_PUBLIC_KEY, now(), expected)
             .map(Some)
             .map_err(|_| ())
     }) {
         Ok(v) => Ok(v.as_ref()),
         Err(()) => Err(()),
+    }
+}
+
+/// Optional independently activated, immutable signed component bundles.
+/// An operator atomically changes the current pointer and restarts the Cloud
+/// process to reload its signed channel. No new Cloud binary/tag is required.
+fn component_root() -> std::path::PathBuf {
+    std::env::var_os("AIC_COMPONENT_RELEASE_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| COMPONENT_ROOT.into())
+}
+fn load_component(platform: ReleasePlatform) -> Result<Option<Channel>, ()> {
+    let base = component_root().join(platform_name(platform));
+    let path = base.join("active");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+        Ok(_) => {}
+    }
+    let raw = bounded_read(&path, 40).map_err(|_| ())?;
+    let text = std::str::from_utf8(&raw).map_err(|_| ())?;
+    let version = text.strip_suffix('\n').ok_or(())?;
+    StableVersion::parse(version).map_err(|_| ())?;
+    Channel::load_for(
+        &base.join(version),
+        &web_update::PUBLISHER_PUBLIC_KEY,
+        now(),
+        version,
+        Some(platform),
+    )
+    .map(Some)
+    .map_err(|_| ())
+}
+
+pub(super) fn component(platform: ReleasePlatform) -> Result<Option<&'static Channel>, ()> {
+    let slot = match platform {
+        ReleasePlatform::Linux => &LINUX_CHANNEL,
+        ReleasePlatform::Windows => &WINDOWS_CHANNEL,
+    };
+    match slot.get_or_init(|| load_component(platform)) {
+        Ok(value) => Ok(value.as_ref()),
+        Err(()) => Err(()),
+    }
+}
+
+fn selected(platform: ReleasePlatform) -> Result<Option<&'static Channel>, ()> {
+    match component(platform)? {
+        Some(channel) => Ok(Some(channel)),
+        None => active(),
+    }
+}
+
+fn selected_script(name: &str) -> Result<Option<&'static Channel>, ()> {
+    selected(script_platform(name).ok_or(())?)
+}
+
+/// Only the signed, currently active component release may supply a newer
+/// component-specific envelope. Legacy unified endpoint stays unchanged.
+pub(super) async fn component_envelope(
+    Path((version, platform)): Path<(String, String)>,
+    uri: Uri,
+) -> Response {
+    if uri.query().is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let platform = match platform.as_str() {
+        "linux" => ReleasePlatform::Linux,
+        "windows" => ReleasePlatform::Windows,
+        _ => return missing(),
+    };
+    match component(platform) {
+        Ok(Some(c)) if version == c.version => {
+            web_asset("application/json", c.files["official-release.json"].clone())
+        }
+        Ok(_) => missing(),
+        Err(()) => unavailable(),
+    }
+}
+
+fn versioned_channel(version: &str, platform: ReleasePlatform) -> Result<Option<Channel>, ()> {
+    // Older component versions are immutable and remain available for an
+    // in-flight local installer after activation changes. Never serve a
+    // future or unsigned unpublished bundle.
+    let requested = StableVersion::parse(version).map_err(|_| ())?;
+    let Some(active) = component(platform)? else {
+        return Ok(None);
+    };
+    let latest = StableVersion::parse(&active.version).map_err(|_| ())?;
+    let legacy = StableVersion::parse(LEGACY_UNIFIED).map_err(|_| ())?;
+    if requested >= latest || requested <= legacy {
+        return Ok(None);
+    }
+    let root = component_root().join(platform_name(platform)).join(version);
+    match root.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) if meta.is_dir() => Channel::load_for(
+            &root,
+            &web_update::PUBLISHER_PUBLIC_KEY,
+            now(),
+            version,
+            Some(platform),
+        )
+        .map(Some)
+        .map_err(|_| ()),
+        _ => Err(()),
     }
 }
 
@@ -247,7 +405,7 @@ fn unavailable() -> Response {
 }
 
 fn current(name: &str) -> Result<Option<Response>, ()> {
-    Ok(active()?.map(|c| {
+    Ok(selected_script(name)?.map(|c| {
         c.script(&c.version, name)
             .map_or_else(missing, |b| web_asset(SCRIPT, b.clone()))
     }))
@@ -275,7 +433,7 @@ pub(super) async fn repair() -> Response {
 }
 
 fn metadata(name: &str) -> Result<Option<Response>, ()> {
-    Ok(active()?.map(|c| {
+    Ok(selected_script(name)?.map(|c| {
         let Some(script) = c.script(&c.version, name) else {
             return unavailable();
         };
@@ -284,6 +442,12 @@ fn metadata(name: &str) -> Result<Option<Response>, ()> {
             Json(json!({"version":c.version, "installer_sha256":sha(script)})),
         )
     }))
+}
+pub(super) async fn cloud_metadata() -> Response {
+    match option_env!("AIC_RELEASE_VERSION").filter(|v| StableVersion::parse(v).is_ok()) {
+        Some(version) => web_asset("application/json", Json(json!({"version":version}))),
+        None => missing(),
+    }
 }
 pub(super) async fn linux_metadata() -> Response {
     match metadata("linux.sh") {
@@ -314,6 +478,27 @@ pub(super) async fn script(Path((version, name)): Path<(String, String)>, uri: U
     if uri.query().is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let Some(platform) = script_platform(&name) else {
+        return missing();
+    };
+    match selected(platform) {
+        Ok(Some(c)) if c.version == version => {
+            return c
+                .script(&version, &name)
+                .map_or_else(missing, |b| web_asset(SCRIPT, b.clone()));
+        }
+        Err(()) => return unavailable(),
+        _ => {}
+    }
+    match versioned_channel(&version, platform) {
+        Ok(Some(c)) => {
+            return c
+                .script(&version, &name)
+                .map_or_else(missing, |b| web_asset(SCRIPT, b.clone()));
+        }
+        Err(()) => return missing(),
+        _ => {}
+    }
     match active() {
         Ok(Some(c)) => c
             .script(&version, &name)
@@ -326,13 +511,32 @@ pub(super) async fn archive(Path((version, name)): Path<(String, String)>, uri: 
     if uri.query().is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match active() {
-        Ok(Some(c)) if version == c.version => c
-            .files
+    let platform = if name == format!("ai-commander-{version}-linux-x86_64-agent.tar.gz") {
+        ReleasePlatform::Linux
+    } else if name == format!("ai-commander-{version}-windows-x64-agent.zip") {
+        ReleasePlatform::Windows
+    } else {
+        return missing();
+    };
+    let serve = |c: &Channel| {
+        c.files
             .get(&format!("packages/{name}"))
             .map_or_else(missing, |b| {
                 web_asset("application/octet-stream", b.clone())
-            }),
+            })
+    };
+    match selected(platform) {
+        Ok(Some(c)) if c.version == version => return serve(c),
+        Err(()) => return unavailable(),
+        _ => {}
+    }
+    match versioned_channel(&version, platform) {
+        Ok(Some(c)) => return serve(&c),
+        Err(()) => return missing(),
+        _ => {}
+    }
+    match active() {
+        Ok(Some(c)) if version == c.version => serve(c),
         Ok(_) => missing(),
         Err(()) => unavailable(),
     }
@@ -347,7 +551,7 @@ pub(super) fn localized_script(
         if uri.query().is_some() {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        match active() {
+        match selected_script(name) {
             Ok(Some(c)) => c
                 .localized(name, locale)
                 .map_or_else(|_| unavailable(), |b| web_asset(SCRIPT, b)),
@@ -494,6 +698,125 @@ mod tests {
         )
         .unwrap();
         assert!(Channel::load(&root, &public, expires + 1, version).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn independent_components_preserve_exact_platform_and_versions() {
+        let root = std::env::temp_dir().join(format!("aic-component-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let key = root.join("key");
+        openssl(&[
+            "genpkey",
+            "-algorithm",
+            "ED25519",
+            "-out",
+            key.to_str().unwrap(),
+        ]);
+        let der = openssl(&[
+            "pkey",
+            "-in",
+            key.to_str().unwrap(),
+            "-pubout",
+            "-outform",
+            "DER",
+        ]);
+        let public: [u8; 32] = der[der.len() - 32..].try_into().unwrap();
+        let make = |platform: ReleasePlatform, version: &str, sequence: u64| {
+            let base = root.join(platform_name(platform));
+            fs::create_dir_all(&base).unwrap();
+            fs::copy(&key, base.join("key")).unwrap();
+            let package = b"component test package";
+            let artifact = match platform {
+                ReleasePlatform::Linux => {
+                    json!({"platform":"linux","arch":"x86_64","archive":pin(package),"agent":pin(b"agent"),"tray":null,"boot_helper":null})
+                }
+                ReleasePlatform::Windows => {
+                    json!({"platform":"windows","arch":"x86_64","archive":pin(package),"agent":pin(b"agent.exe"),"tray":pin(b"tray"),"boot_helper":pin(b"helper")})
+                }
+            };
+            let payload=serde_json::to_vec(&json!({"manifest_version":1,"publisher_key_id":sha(&public),"version":version,"sequence":sequence,"published_at":100,"expires_at":200,"artifacts":[artifact]})).unwrap();
+            let envelope=serde_json::to_vec(&json!({"payload":URL_SAFE_NO_PAD.encode(&payload),"signature":URL_SAFE_NO_PAD.encode(signed(&base,b"AI-COMMANDER/official-release-manifest/v1\0",&payload))})).unwrap();
+            let mut entries = BTreeMap::new();
+            entries.insert(archive_name(version, platform), package.to_vec());
+            entries.insert("official-release.json".to_owned(), envelope);
+            for name in platform_scripts(platform) {
+                let body = match *name {
+                    "linux.sh" => b"#!/bin/sh\ntrue\n".as_slice(),
+                    "windows.ps1" => b"& {\nWrite-Host Test\n}\n".as_slice(),
+                    _ => b"& {\nWrite-Host Test\n} -RepairStartup\n".as_slice(),
+                };
+                entries.insert(format!("versions/{version}/{name}"), body.to_vec());
+            }
+            let mut files = BTreeMap::new();
+            for (name, body) in entries {
+                let path = base.join(&name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, &body).unwrap();
+                files.insert(name, pin(&body));
+            }
+            let index =
+                serde_json::to_vec(&json!({"format":1,"version":version,"files":files})).unwrap();
+            fs::write(base.join("index.json"), &index).unwrap();
+            fs::write(
+                base.join("index.sig"),
+                signed(&base, b"AI-COMMANDER/release-channel-index/v1\0", &index),
+            )
+            .unwrap();
+            base
+        };
+        let linux = make(ReleasePlatform::Linux, "v0.3.10", 6291466);
+        let windows = make(ReleasePlatform::Windows, "v0.3.11", 6291467);
+        let l = Channel::load_for(
+            &linux,
+            &public,
+            125,
+            "v0.3.10",
+            Some(ReleasePlatform::Linux),
+        )
+        .unwrap();
+        let w = Channel::load_for(
+            &windows,
+            &public,
+            125,
+            "v0.3.11",
+            Some(ReleasePlatform::Windows),
+        )
+        .unwrap();
+        assert_eq!(l.version, "v0.3.10");
+        assert_eq!(w.version, "v0.3.11");
+        assert!(l.script("v0.3.10", "windows.ps1").is_none());
+        assert!(w.script("v0.3.11", "linux.sh").is_none());
+        assert!(
+            Channel::load_for(
+                &linux,
+                &public,
+                125,
+                "v0.3.10",
+                Some(ReleasePlatform::Windows)
+            )
+            .is_err()
+        );
+        assert!(Channel::load(&linux, &public, 125, "v0.3.10").is_err());
+        assert!(
+            Channel::load_for(
+                &windows,
+                &public,
+                125,
+                "v0.3.10",
+                Some(ReleasePlatform::Windows)
+            )
+            .is_err()
+        );
+        assert!(
+            Channel::load_for(
+                &linux,
+                &[0; 32],
+                125,
+                "v0.3.10",
+                Some(ReleasePlatform::Linux)
+            )
+            .is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -146,7 +146,7 @@ impl NativeExecutionCore {
             )
         };
         json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": option_env!("AIC_RELEASE_VERSION").and_then(|v| v.strip_prefix('v')).unwrap_or(env!("CARGO_PKG_VERSION")),
             "blockedCommands": blocked,
             "allowedDirectories": allowed_dirs,
             "defaultShell": default_shell,
