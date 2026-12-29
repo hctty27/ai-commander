@@ -48,7 +48,7 @@ jobs:
           workspaces: agent
       - name: Installer locale and confirmation contract
         run: ./tests/windows_v030_installer_contract.ps1
-      - name: Native tray and installed worker
+      - name: Native tray, stale Windows update backup and installed worker
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --locked --bin agent --bin agent-tray

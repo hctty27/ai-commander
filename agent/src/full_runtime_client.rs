@@ -633,7 +633,26 @@ async fn run_session(
                                         .map_err(transport_error)?;
                                 }
                                 UpdateFrame::Commit { .. } => {
-                                    updates.take().context("update already consumed")?.commit(local, paired, &frame)?;
+                                    let result = updates.take().context("update already consumed")?.commit(local, paired, &frame);
+                                    if let Err(error) = result {
+                                        if error.downcast_ref::<web_update::StagingFailed>().is_some()
+                                            && let Some(prefix) = local.protected_paths().first()
+                                            && !crate::auto_update::has_pending_update(prefix)
+                                        {
+                                            // Staging publishes backups only. Revalidate the
+                                            // live installed runtime; never proceed if its
+                                            // authorization or pair is no longer valid.
+                                            local.validate_current()?;
+                                            paired.validate_local_binding(local.receipt())?;
+                                            local_recheck()?;
+                                            let _ = crate::auto_update::record_staging_failure(prefix);
+                                            // The relay considers a sent commit requested, not
+                                            // installed. End this generation and reconnect;
+                                            // never replay the update or an interrupted job.
+                                            return Err(interrupted(RuntimeExit::Retry));
+                                        }
+                                        return Err(error);
+                                    }
                                     if local
                                         .protected_paths()
                                         .first()

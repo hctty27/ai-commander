@@ -1070,8 +1070,15 @@ impl WindowsInstallPrefix {
         mut old: Option<OwnedHandle>,
         write: impl FnOnce(&OwnedHandle) -> anyhow::Result<()>,
     ) -> anyhow::Result<FileIdInfo> {
+        // A pre-v0.3.3 updater could leave an obsolete agent backup with
+        // the token/default ACL. Only before a new transaction exists may
+        // its exact name be replaced by freshly verified private bytes.
+        // Never tighten, execute, or restore that obsolete file.
+        let stale_backup = name == "agent.exe.bak" && self.absent("update-journal.json")?;
         let expected = if let Some(old) = &old {
-            if matches!(name, TRAY | UPDATE_BOOT_HELPER) {
+            if stale_backup {
+                legacy_upgrade_acl(old, &self.sid, true)?;
+            } else if matches!(name, TRAY | UPDATE_BOOT_HELPER) {
                 owned_tray(old, &self.sid)?;
             } else if executable {
                 private_executable(old, &self.sid)?;
@@ -1139,7 +1146,22 @@ impl WindowsInstallPrefix {
                 // Reopen the exact destination while the original verified
                 // no-write/no-delete handle is still held. Basic native rename
                 // requires closing these destination handles before replacement.
-                let named_old = if matches!(name, TRAY | UPDATE_BOOT_HELPER) {
+                let named_old = if stale_backup {
+                    ensure!(
+                        self.absent("update-journal.json")?,
+                        "stale backup replacement refuses a pending update"
+                    );
+                    let h = relative_raw(
+                        self.parent(),
+                        OsStr::new(name),
+                        GENERIC_READ | READ_CONTROL,
+                        SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+                        false,
+                        None,
+                    )?;
+                    legacy_upgrade_acl(&h, &self.sid, true)?;
+                    h
+                } else if matches!(name, TRAY | UPDATE_BOOT_HELPER) {
                     let h = relative_raw(
                         self.parent(),
                         OsStr::new(name),
@@ -1952,5 +1974,81 @@ impl WindowsInstallPrefix {
         // NTFS visibility checked; directory metadata power-loss durability
         // is not established by this operation.
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod stale_web_backup_tests {
+    use super::*;
+
+    fn legacy_backup(prefix: &WindowsInstallPrefix, full_owner: bool) {
+        let sd = descriptor(&prefix.sid, full_owner, false).unwrap();
+        let file = relative_raw(
+            prefix.parent(),
+            OsStr::new("agent.exe.bak"),
+            GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+            SHARE_READ,
+            false,
+            Some(&sd),
+        )
+        .unwrap();
+        write_bytes(&file, b"obsolete backup").unwrap();
+        assert!(private_executable(&file, &prefix.sid).is_err());
+        assert_eq!(
+            legacy_upgrade_acl(&file, &prefix.sid, true).is_ok(),
+            full_owner
+        );
+    }
+
+    #[test]
+    fn obsolete_backup_replaced_only_before_transaction_and_with_known_acl() {
+        let path = std::env::temp_dir().join(format!("aic-stale-backup-{}", uuid::Uuid::new_v4()));
+        let root = path.with_extension("working");
+        std::fs::create_dir(&root).unwrap();
+        {
+            let prefix = WindowsInstallPrefix::create(&path, &root).unwrap();
+            legacy_backup(&prefix, true);
+            prefix
+                .publish_update_bytes("agent.exe.bak", b"verified current image")
+                .unwrap();
+            let file = open_executable(
+                prefix.parent(),
+                "agent.exe.bak",
+                &prefix.sid,
+                GENERIC_READ,
+                SHARE_READ,
+            )
+            .unwrap();
+            assert_eq!(read_bytes(&file, 128).unwrap(), b"verified current image");
+            drop(file);
+            std::fs::remove_file(path.join("agent.exe.bak")).unwrap();
+            legacy_backup(&prefix, true);
+            prefix
+                .publish_update_bytes("update-journal.json", b"pending")
+                .unwrap();
+            assert!(
+                prefix
+                    .publish_update_bytes("agent.exe.bak", b"replacement")
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(path.join("agent.exe.bak")).unwrap(),
+                b"obsolete backup"
+            );
+            std::fs::remove_file(path.join("update-journal.json")).unwrap();
+            std::fs::remove_file(path.join("agent.exe.bak")).unwrap();
+            legacy_backup(&prefix, false);
+            assert!(
+                prefix
+                    .publish_update_bytes("agent.exe.bak", b"replacement")
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(path.join("agent.exe.bak")).unwrap(),
+                b"obsolete backup"
+            );
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::remove_dir(&root).unwrap();
     }
 }

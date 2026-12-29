@@ -3363,6 +3363,12 @@ mod gui {
                 use ai_commander::auto_update::{self, ApplyResult, StagedPayload};
                 let agent = prefix_path.join("agent.exe");
                 let old_agent = std::fs::read(&agent).unwrap();
+                let backup = prefix_path.join("agent.exe.bak");
+                assert_eq!(
+                    std::fs::read(&backup).unwrap(),
+                    b"obsolete legacy backup fixture"
+                );
+                assert!(!auto_update::has_pending_update(&prefix_path));
                 let old_tray = std::fs::read(&tray).unwrap();
                 let old_launch = std::fs::read(prefix_path.join("launch.json")).unwrap();
                 let mut next_agent = old_agent.clone();
@@ -3385,6 +3391,10 @@ mod gui {
                     },
                 )
                 .unwrap();
+                assert_eq!(std::fs::read(&backup).unwrap(), old_agent);
+                println!(
+                    "PASS obsolete legacy backup replaced by the verified installed Windows image"
+                );
                 assert_eq!(
                     auto_update::apply_update_with_probe(
                         &prefix_path,
