@@ -1440,6 +1440,26 @@ fn stream_read_line(reader: &mut impl BufRead, encoding: StreamEncoding) -> Resu
 
 fn open_stream_file(operand: &SearchOperand<'_>) -> Result<std::fs::File> {
     operand.verify()?;
+    // The streaming worker can wait for page acknowledgements for a long
+    // time. Bind the opened handle to the retained native authorization,
+    // not merely a pre/post check of its mutable pathname.
+    #[cfg(target_os = "linux")]
+    if let Some((context, guard)) = &operand.held {
+        return Ok(context.open_regular_read(guard.resolved())?.into_std());
+    }
+    #[cfg(windows)]
+    if let Some((context, guard)) = &operand.held {
+        let resolved = guard.resolved();
+        if let Some(file) = resolved.guard.read_file()? {
+            operand.verify()?;
+            return Ok(file.into_std());
+        }
+        // No retained readable pin: the exact transfer-source open binds
+        // the actual Windows handle to the guarded identity. It may refuse
+        // aliases/hardlinks; the streaming caller reports this as partial
+        // instead of widening native authority. Legacy search is unchanged.
+        return context.open_transfer_source(resolved);
+    }
     let (dir, path) = operand.io();
     #[cfg(windows)]
     let file = {
@@ -1468,6 +1488,15 @@ fn open_stream_file(operand: &SearchOperand<'_>) -> Result<std::fs::File> {
 
 fn verify_stream_file(operand: &SearchOperand<'_>, file: &std::fs::File, initial: &std::fs::Metadata) -> Result<()> {
     operand.verify()?;
+    #[cfg(windows)]
+    if let Some((context, guard)) = &operand.held {
+        // A direct readable pin is cloned, never reopened, so revalidation
+        // checks the same native identity. Fallback source opens additionally
+        // recheck exact handle identity and link count.
+        if !guard.resolved().guard.is_direct_read() {
+            context.verify_transfer_source(guard.resolved(), file)?;
+        }
+    }
     let current = file.metadata()?;
     ensure!(current.is_file() && current.len() == initial.len()
         && current.modified().ok() == initial.modified().ok(), "streaming search file changed during read");
