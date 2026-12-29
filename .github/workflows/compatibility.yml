@@ -332,6 +332,8 @@ jobs:
         run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
       - name: Connector, inline copy/refresh feedback, top errors and platform icons
         run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
+      - name: Actual authorized-client cards, expiry, extension and revoke
+        run: python3 -u tests/dashboard_authorized_clients.py ${{ matrix.engine }}
       - name: Actual device confirmation dialogs
         run: python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
       - name: Full and legacy owner pairing contract (synthetic API)

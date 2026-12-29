@@ -85,6 +85,13 @@ def check(page,locale,w,engine):
         }"""),(engine,locale,w)
     def last_approve(expected):
         assert [entry[2] for entry in calls if entry[0]=='/device/approve'][-1]==expected
+    activate(page.locator('#pair-open'))
+    expect(page.get_by_role('dialog')).to_be_visible()
+    expect(code).to_be_focused()
+    page.keyboard.press('Escape')
+    expect(page.get_by_role('dialog')).to_be_hidden()
+    expect(page.locator('#pair-open')).to_be_focused()
+    assert not calls
     verify('000000000001')
     assert full.count()==0
     accept();last_approve({'user_code':'000000000001'})

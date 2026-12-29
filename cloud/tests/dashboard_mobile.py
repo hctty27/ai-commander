@@ -272,7 +272,7 @@ def interaction(browser, engine, device, lang):
     disconnect.wait_for(state="hidden")
     page.locator(".row").nth(1).locator(".device-menu summary").tap()
     revoke=page.locator(".row").nth(1).get_by_role("button",name="撤销授权" if lang=="zh-CN" else "Revoke",exact=True)
-    revoke.nth(1).tap()
+    revoke.tap()
     expect(page.get_by_role("alertdialog")).to_be_visible()
     page.locator("#device-action-confirm").tap()
     expect(page.get_by_role("alertdialog")).to_be_hidden()

@@ -108,6 +108,7 @@ def check(page,locale,width,engine):
     assert rows.locator('img,script').count()==0
     assert rows.locator('a').count()==0
     for i,row in enumerate((A,A2)):
+        expect(rows.nth(i).locator('.client-id').first).to_be_hidden()
         act(rows.nth(i).locator('summary'))
         expect(rows.nth(i).locator('.client-id').first).to_have_text(row['client_id'])
         expect(rows.nth(i).locator('.client-id').nth(1)).to_have_text(row['active_redirect_uris'][0])
@@ -124,7 +125,7 @@ def check(page,locale,width,engine):
     expect(message).to_have_text('已延长授权' if zh else 'Authorization extended')
     ready([A['client_name_unverified'],A2['client_name_unverified']])
     assert state['rows']['A'][0]['expires_at']==A['expires_at']+7*86400
-    if not rows.nth(0).locator('details').get_attribute('open')=='':act(rows.nth(0).locator('summary'))
+    if not rows.nth(0).locator('.client-revoke').is_visible():act(rows.nth(0).locator('summary'))
     revoke=rows.nth(0).locator('.client-revoke')
     act(revoke)
     modal=page.get_by_role('alertdialog')

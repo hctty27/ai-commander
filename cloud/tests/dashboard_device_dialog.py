@@ -94,6 +94,7 @@ def check(browser,engine,w,locale,scheme):
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
     row=page.locator(".row").nth(0)
+    expect(row.locator(".row-id")).to_be_hidden()
     act(row.locator(".device-menu summary"),touch)
     disconnect=row.get_by_role("button",name="断开连接" if zh else "Disconnect",exact=True)
     act(disconnect,touch)
@@ -161,6 +162,7 @@ def check_rename(browser,engine,w,locale,scheme):
     page=context.new_page();f=Fixture(page)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
     row=page.locator(".row").nth(0)
+    expect(row.locator(".row-id")).to_be_hidden()
     act(row.locator(".device-menu summary"),touch)
     rename=row.locator(".device-rename")
     if touch:
