@@ -2,7 +2,7 @@
 """Actual installed ordinary-account Agent, synthetic authenticated TLS relay.
 No production credentials or paths. Binary file traffic is never JSON/base64.
 """
-import argparse, base64, hashlib, http.server, json, os, pathlib, secrets, ssl, struct, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, hashlib, http.server, json, os, pathlib, secrets, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from tls_fixture import ca,leaf
 CHUNK=1024*1024
@@ -23,11 +23,142 @@ def decode(frame,ctx,kind,offset):
     assert len(frame)>144 and len(frame)<=144+CHUNK
     assert frame[:144]==encode(ctx,kind,offset,frame[144:])[:144],'raw binary header stamp mismatch'
     return frame[144:]
+
+class HeldProcess:
+    """Exact OS process identity, never a best-effort PID reuse guess."""
+    def __init__(self,pid):
+        self.pid=pid;self.handle=None
+        if os.name=='nt':
+            import ctypes
+            from ctypes import wintypes
+            self.kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+            self.kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+            self.kernel.OpenProcess.restype=wintypes.HANDLE
+            self.kernel.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+            self.kernel.WaitForSingleObject.restype=wintypes.DWORD
+            self.kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+            self.handle=self.kernel.OpenProcess(0x00100000,False,pid)
+            assert self.handle,'could not hold exact ordinary process'
+        else:
+            import select
+            self.fd=os.pidfd_open(pid)
+            self.poll=select.poll();self.poll.register(self.fd,select.POLLIN)
+        assert self.alive()
+    def alive(self):
+        if os.name=='nt':
+            state=self.kernel.WaitForSingleObject(self.handle,0)
+            assert state in (0,258)
+            return state==258
+        return not self.poll.poll(0)
+    def stopped(self,seconds=5):
+        until=time.monotonic()+seconds
+        while time.monotonic()<until:
+            if not self.alive():return True
+            time.sleep(.035)
+        return not self.alive()
+    def close(self):
+        if os.name=='nt':
+            if self.handle:self.kernel.CloseHandle(self.handle);self.handle=None
+        elif self.fd is not None:os.close(self.fd);self.fd=None
+
+def family_session(handler,proof,stamp):
+    # Exact synthetic TLS owner transport. Actual OS process/cursor operations
+    # use installed native Agent, not a model of kernel state.
+    phase=proof.family_phase
+    offer=handler.recv_json()
+    assert offer['type']=='runtime_family_resume_offer_v1' and offer['stamp']==stamp and offer['batch_sequence']==1 and offer['last'] is True
+    offers=offer['offers'];accepted=[]
+    if phase==1:
+        assert len(offers)==1,offers
+        entry=offers[0];old=proof.family_leases['B']
+        assert entry['previous']==old and entry['last_job_sequence']==proof.family_sequences['B'] and entry['last_renewal_sequence']==1
+        assert entry['next_nonce']!=old['retention_nonce']
+        accepted=[entry]
+        proof.family_leases['B']=dict(old,stamp=stamp,retention_nonce=entry['next_nonce'])
+    else:assert not offers,offers
+    decision=dict(type='runtime_family_resume_decision_v1',stamp=stamp,batch_sequence=1,last=True,accepted=accepted)
+    handler.send(decision);assert handler.recv_json()==dict(decision,type='runtime_family_resume_ready_v1')
+    def open_family(name,sequence):
+        authority=dict(account_id=proof.family_account,client_id_digest=list(hashlib.sha256(b'aic-runtime-family-client-v1\0'+name.encode()).digest()),oauth_family_id=new_id())
+        op=dict(type='runtime_family_open_v1',stamp=stamp,authority=authority,lease_id=new_id(),open_sequence=sequence)
+        handler.send(op);reply=handler.recv_json();assert reply['type']=='runtime_family_opened_v1' and reply['open_sequence']==sequence,reply
+        l=reply['lease'];assert all(l[k]==op[k] for k in ('stamp','authority','lease_id'))
+        assert len(base64.urlsafe_b64decode(l['retention_nonce']+'='))==32
+        proof.family_leases[name]=l;proof.family_sequences[name]=0
+        return l
+    def call(name,tool,args,success=True,sequence=None,unavailable=False):
+        l=proof.family_leases[name]
+        if sequence is None:
+            proof.family_sequences[name]+=1;sequence=proof.family_sequences[name]
+        j=dict(stamp,id=new_id(),tool=tool,args=args)
+        handler.send(dict(type='runtime_family_job_v1',lease=l,job_sequence=sequence,job=j))
+        reply=handler.recv_json()
+        if unavailable:
+            assert reply==dict(type='runtime_family_unavailable_v1',lease=l,operation='job',sequence=sequence),reply
+            return
+        assert reply['type']=='runtime_family_reply_v1' and reply['lease']==l and reply['job_sequence']==sequence,reply
+        r=reply['reply'];assert r['id']==j['id'] and all(r[k]==v for k,v in stamp.items())
+        assert (not r['result'].get('isError'))==success,(tool,r['result'])
+        return r['result']
+    def renew(name,sequence):
+        l=proof.family_leases[name]
+        renew=dict(type='runtime_family_renew_v1',lease=l,renewal_sequence=sequence)
+        handler.send(renew);assert handler.recv_json()==dict(renew,type='runtime_family_renewed_v1')
+    def withdraw(name):
+        op=dict(type='runtime_family_withdraw_v1',lease=proof.family_leases[name])
+        handler.send(op);assert handler.recv_json()==dict(op,type='runtime_family_withdrawn_v1')
+    def start(name):
+        command='Start-Sleep -Seconds 120' if os.name=='nt' else 'sleep 120'
+        p=call(name,'start_process',{'command':command,'timeout_ms':1000})['structuredContent']['pid']
+        held=HeldProcess(p);proof.family_held.append(held);return held
+    def sessions(name):return {v['pid'] for v in call(name,'list_sessions',{})['structuredContent']['sessions']}
+    if phase==0:
+        open_family('A',1);open_family('B',2)
+        a=start('A');b=start('B')
+        assert sessions('A')=={a.pid} and sessions('B')=={b.pid}
+        # Neither a family-scoped native handle nor automatic revoke may
+        # terminate the sibling process by claiming its native PID.
+        call('A','force_terminate',{'pid':b.pid});assert b.alive()
+        renew('A',1);renew('B',1)
+        withdraw('A');assert a.stopped() and b.alive() and sessions('B')=={b.pid}
+        call('A','list_sessions',{},unavailable=True)
+        path=proof.root/'cwd'/'family-text.txt';path.write_text('family cursor content '*10000)
+        page=call('B','read_file',{'path':str(path),'streaming':True,'byteLength':32})['structuredContent']
+        proof.family_cursor=page['nextCursor'];assert proof.family_cursor
+        proof.family_b=b
+        proof.family_phase=1
+        proof.results.append('two exact family cores: own PID only, revoked A cleaned, sibling B and cursor remain')
+        handler.connection.shutdown(socket.SHUT_RDWR);return
+    if phase==1:
+        b=proof.family_b;assert b.alive() and sessions('B')=={b.pid}
+        path=proof.root/'cwd'/'family-text.txt'
+        page=call('B','read_file',{'path':str(path),'streaming':True,'cursor':proof.family_cursor,'byteLength':32})['structuredContent']
+        assert page['nextCursor'] and page['nextCursor']!=proof.family_cursor
+        replay=proof.root/'cwd'/'family-replayed.txt'
+        call('B','write_file',{'path':str(replay),'content':'not allowed'},success=False,sequence=1)
+        assert not replay.exists() and b.alive()
+        renew('B',2)
+        proof.results.append('actual transport loss/resume: exact same PID and cursor, nonce rotated, replay refused')
+        proof.family_phase=2;proof.family_block_until=time.monotonic()+31.5
+        handler.connection.shutdown(socket.SHUT_RDWR);return
+    assert phase==2 and proof.family_b.stopped(1),'offline lease failed to terminate exact retained child'
+    # Restored old lease was not accepted merely because pairing remained;
+    # a fresh owner-approved synthetic family can act normally.
+    open_family('C',1);c=start('C')
+    assert sessions('C')=={c.pid}
+    proof.family_c=c
+    wrong=dict(proof.family_leases['C'],retention_nonce=secret())
+    handler.send(dict(type='runtime_family_renew_v1',lease=wrong,renewal_sequence=1))
+    opcode,_=handler.recv();assert opcode in (None,8),'mismatched family nonce did not close generation'
+    proof.results.append('offline lease expired and exact child stopped; stale family absent; wrong nonce fails closed')
+    proof.family_phase=3
+
 class Proof:
     def __init__(self,root,cert,key,denied_source=None,update_manifest=None):
         self.root=root;self.denied_source=denied_source;self.update_manifest=update_manifest;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
         self.grant={'mode':'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
         self.scenario=None;self.errors=[];self.results=[];self.pairs=0;self.sockets=0
+        self.family_phase=0;self.family_block_until=0;self.family_account=new_id();self.family_leases={};self.family_sequences={};self.family_held=[]
         self.data=(bytes(range(256))*4096)*2+b'\x00\xff\x80\x00tail'
         self.path=root/'cwd'/'source.bin';self.path.write_bytes(self.data)
         proof=self
@@ -77,6 +208,8 @@ class Proof:
                     if proof.update_manifest is not None:
                         assert self.headers.get_all('x-aic-update-protocol')==['signed_update_v1']
                         assert self.headers.get_all('x-aic-official-update-busy')==['official_update_busy_v1']
+                    if proof.scenario=='families' and time.monotonic()<proof.family_block_until:
+                        self.post_reply(503,{'error':'synthetic transient network outage'});return
                     proof.sockets+=1
                     accept=base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
                     self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept)
@@ -89,6 +222,10 @@ class Proof:
                             self.send_header('x-aic-file-transfer-public-direct','file_transfer_public_direct_v1')
                         if proof.update_manifest is not None:
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
+                        if proof.scenario=='families':
+                            assert self.headers.get_all('x-aic-runtime-family-lease')==['runtime_family_lease_v1']
+                            self.send_header('x-aic-runtime-family-lease','runtime_family_lease_v1')
+                            self.send_header('x-aic-resource-streaming','resource_streaming_v1')
                         if proof.scenario=='update-busy-negotiated':
                             self.send_header('x-aic-official-update-busy','official_update_busy_v1')
                     self.end_headers();self.close_connection=True;self.connection.settimeout(40)
@@ -98,6 +235,7 @@ class Proof:
                     self.send(dict(challenge,type='full_runtime_activated_v1'));assert self.recv_json()==dict(challenge,type='full_runtime_confirm_active_v1')
                     self.send(dict(challenge,type='full_runtime_ready_ack_v1'))
                     stamp={'device_id':proof.device,'access_grant':proof.grant,'session_generation':generation}
+                    if proof.scenario=='families':family_session(self,proof,stamp);return
                     request_n=0;transfer_n=0
                     def next_transfer():
                         nonlocal transfer_n
@@ -363,7 +501,19 @@ def main():
             for scenario in scenarios:
                 proof.scenario=scenario;run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp');assert not proof.errors,proof.errors;assert pair.read_bytes()==original
                 check(bool(proof.results),proof.results.pop(0))
-            check(proof.pairs==1 and proof.sockets==len(scenarios),'original pairing retained, exact signed busy legacy/negotiated TLS sessions' if update_manifest is not None else 'original pairing retained, exact legacy and v2 native TLS sessions')
-        finally:proof.close()
+            if update_manifest is None:
+                proof.scenario='families'
+                # The final exact wrong-nonce frame intentionally terminates
+                # this native session; original pairing must be unchanged.
+                run([agent,'remote','--resume-os-user','--prefix',prefix],False)
+                assert not proof.errors,proof.errors
+                assert proof.family_phase==3 and proof.family_c.stopped() and pair.read_bytes()==original
+                for result in proof.results:check(True,result)
+                proof.results.clear()
+                check(proof.sockets==len(scenarios)+3,'actual native exact OAuth-family lease/reconnect/expiry and mismatch refusal')
+            check(proof.pairs==1 and proof.sockets==len(scenarios)+(3 if update_manifest is None else 0),'original pairing retained, exact signed busy legacy/negotiated TLS sessions' if update_manifest is not None else 'original pairing retained, exact legacy and v2 native TLS sessions')
+        finally:
+            proof.close()
+            for held in proof.family_held:held.close()
     print('PASS actual installed ordinary-account binary file transfer proof',flush=True)
 if __name__=='__main__':main()

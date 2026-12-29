@@ -906,6 +906,14 @@ impl Searches {
     /// bounded completion; no stale search IDs can cross a reconnect.
     pub(crate) fn close_family_admission(&self) {
         self.family_closed.store(true, Ordering::Release);
+        // Send cancellation to every already-admitted worker immediately;
+        // confirmed bounded joins are performed in disconnect_family.
+        if let Ok(sessions) = self.sessions.try_lock() {
+            for s in sessions.values() {
+                s.cancel.store(true, Ordering::Release);
+                s.changed.notify_all();
+            }
+        }
     }
     pub(crate) fn disconnect_family(&self) -> Result<()> {
         self.close_family_admission();

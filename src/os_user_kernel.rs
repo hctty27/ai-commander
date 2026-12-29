@@ -355,17 +355,20 @@ impl NativeExecutionCore {
             self.resources.active_count(),
         ]
     }
-    fn disconnect_family(&self) -> Result<()> {
+    fn close_family_admission(&self) {
         self.family_closed
             .store(true, std::sync::atomic::Ordering::Release);
-        // Close every admission gate before waiting for any one cleanup.
         self.executor.processes.close_family_admission();
         self.executor.searches.close_family_admission();
         self.resources.close_family_admission();
-        self.resources.clear();
-        let search = self.executor.searches.disconnect_family();
+    }
+    fn disconnect_family(&self) -> Result<()> {
+        // Close every admission gate before waiting for any one cleanup.
+        self.close_family_admission();
         let process = self.executor.processes.disconnect_family();
-        search.and(process)
+        let search = self.executor.searches.disconnect_family();
+        self.resources.clear_family();
+        process.and(search)
     }
 }
 
@@ -448,6 +451,12 @@ impl OsUserKernel {
             crate::search::MAX_SESSIONS,
             resource_stream::ACTIVE_PAGE_SLOTS,
         ]
+    }
+    pub(crate) fn close_family_admission(&self) {
+        self.core.close_family_admission();
+    }
+    pub(crate) fn prune_family_resources(&self) {
+        let _ = self.core.resources.active_count();
     }
     pub(crate) fn disconnect_family(&self) -> Result<()> {
         self.core.disconnect_family()

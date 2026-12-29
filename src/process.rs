@@ -989,10 +989,16 @@ impl Processes {
         self.disconnect_owned(false)
     }
     pub(crate) fn active_count(&self) -> usize {
-        self.sessions_snapshot()
-            .iter()
-            .filter(|s| !matches!(s.refresh(), Ok(Some(_))))
-            .count()
+        match self.sessions.try_lock() {
+            Ok(sessions) => sessions
+                .values()
+                .filter(|s| match s.child.try_lock() {
+                    Ok(child) => child.end.is_none(),
+                    Err(_) => true,
+                })
+                .count(),
+            Err(_) => MAX_ACTIVE,
+        }
     }
     fn disconnect_owned(&self, shutdown_global: bool) -> Result<()> {
         let sessions = self

@@ -434,6 +434,15 @@ impl Resources {
             Err(_) => true,
         }
     }
+    pub(super) fn clear_family(&self) {
+        self.close_family_admission();
+        // An already-admitted slow page may hold this lock. Its result is
+        // never disclosed after withdrawal, and its worker repeats cleanup
+        // on completion; do not delay sibling lease expiry on slow I/O.
+        if let Ok(mut slots) = self.slots.try_lock() {
+            slots.clear();
+        }
+    }
     pub(super) fn clear(&self) {
         if let Ok(mut slots) = self.slots.lock() {
             slots.clear();
