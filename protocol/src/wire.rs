@@ -269,6 +269,10 @@ impl FullGrantFrame {
 mod full_runtime;
 pub use full_runtime::*;
 
+#[path = "wire_workspace.rs"]
+mod workspace;
+pub use workspace::*;
+
 // Authenticated device-owned status is advisory and never mutates state.
 // The fresh request ID binds the response to this particular request.
 #[derive(Serialize, Deserialize)]
