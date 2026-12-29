@@ -269,6 +269,10 @@ impl FullGrantFrame {
 mod full_runtime;
 pub use full_runtime::*;
 
+#[path = "wire_file_transfer.rs"]
+mod file_transfer;
+pub use file_transfer::*;
+
 // Authenticated device-owned status is advisory and never mutates state.
 // The fresh request ID binds the response to this particular request.
 #[derive(Serialize, Deserialize)]
