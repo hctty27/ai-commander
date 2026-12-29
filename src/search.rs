@@ -3016,6 +3016,32 @@ fn scan_io(
     let mut parent_rules = IgnoreRules::new();
     if root != Path::new(".") {
         for p in parents {
+            // A held root is a single leaf relative to its parent, which may be outside --allow-dir.
+            #[cfg(any(target_os = "linux", windows))]
+            if let Some(held) = &io.held
+                && held
+                    .context
+                    .check_allowed(&held.resolved.parent_path)
+                    .is_err()
+            {
+                continue;
+            }
+            // Only the canonical, pinned Windows root has a known direct parent.
+            // Presence or an ambiguous lookup still requires the normal guarded read.
+            #[cfg(windows)]
+            if let Some(held) = &io.held
+                && held.resolved.guard.is_direct_read()
+                && [".git", ".gitignore", ".ignore", ".rgignore"]
+                    .iter()
+                    .all(|name| {
+                        held.resolved
+                            .parent
+                            .symlink_metadata(name)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    })
+            {
+                continue;
+            }
             repository |= repo_marker(io, &p, &mut parent_rules);
             extend_rules(
                 io,

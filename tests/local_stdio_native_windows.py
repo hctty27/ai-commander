@@ -31,11 +31,42 @@ kernel32.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
 kernel32.WaitForSingleObject.restype=wintypes.DWORD
 kernel32.CloseHandle.argtypes=[wintypes.HANDLE]
 kernel32.CloseHandle.restype=wintypes.BOOL
+kernel32.LocalFree.argtypes=[wintypes.HLOCAL]
+kernel32.LocalFree.restype=wintypes.HLOCAL
+advapi=ctypes.WinDLL("advapi32",use_last_error=True)
+advapi.OpenProcessToken.argtypes=[wintypes.HANDLE,wintypes.DWORD,ctypes.POINTER(wintypes.HANDLE)]
+advapi.OpenProcessToken.restype=wintypes.BOOL
+advapi.GetTokenInformation.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPVOID,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD)]
+advapi.GetTokenInformation.restype=wintypes.BOOL
+advapi.ConvertSidToStringSidW.argtypes=[wintypes.LPVOID,ctypes.POINTER(wintypes.LPWSTR)]
+advapi.ConvertSidToStringSidW.restype=wintypes.BOOL
+
+class SidAndAttributes(ctypes.Structure):
+    _fields_=[("sid",wintypes.LPVOID),("attributes",wintypes.DWORD)]
 
 class HeldProcess:
     def __init__(self,pid):
-        self.handle=kernel32.OpenProcess(0x00100000,False,pid) # SYNCHRONIZE only
+        # Same held child handle used for its exact process token and cleanup.
+        self.handle=kernel32.OpenProcess(0x00101000,False,pid) # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
         assert self.handle and kernel32.WaitForSingleObject(self.handle,0)==258,"owned process not live"
+    def sid(self):
+        token=wintypes.HANDLE()
+        if not advapi.OpenProcessToken(self.handle,0x0008,ctypes.byref(token)): # TOKEN_QUERY
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            required=wintypes.DWORD()
+            assert not advapi.GetTokenInformation(token,1,None,0,ctypes.byref(required)) # TokenUser
+            assert ctypes.get_last_error()==122 and ctypes.sizeof(SidAndAttributes)<=required.value<=65536
+            data=ctypes.create_string_buffer(required.value)
+            if not advapi.GetTokenInformation(token,1,data,len(data),ctypes.byref(required)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            user=ctypes.cast(data,ctypes.POINTER(SidAndAttributes)).contents
+            value=wintypes.LPWSTR()
+            if not advapi.ConvertSidToStringSidW(user.sid,ctypes.byref(value)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:return value.value
+            finally:assert not kernel32.LocalFree(ctypes.cast(value,wintypes.HLOCAL))
+        finally:assert kernel32.CloseHandle(token)
     def stopped(self):
         return kernel32.WaitForSingleObject(self.handle,5000)==0
     def close(self):
@@ -163,6 +194,30 @@ try:
                 check("native directory creation",(sibling/"newdir").is_dir())
                 client.tool("get_file_info",{"path":str(moved)})
                 client.tool("read_multiple_files",{"paths":[str(ordinary),str(moved)]})
+                batch_paths=[]
+                for n in range(32):
+                    file=sibling/f"batch-{n:02}.txt"
+                    file.write_text(f"batch sentinel {n}")
+                    batch_paths.append(str(file))
+                batch=client.tool("read_multiple_files",{"paths":batch_paths})
+                assert len(batch["content"])==33
+                for n,item in enumerate(batch["content"][1:]):
+                    assert item["text"].endswith(f"batch sentinel {n}")
+                client.tool("read_multiple_files",{"paths":batch_paths+[str(ordinary)]},False)
+                mixed=client.tool("read_multiple_files",{"paths":batch_paths[:10]+[str(control)]})
+                check("native 32-path batch, exact order, overflow and protected path refusal",
+                      "SYNTHETIC PRIVATE CONTROL" not in result_text(mixed) and "Error -" in result_text(mixed))
+                tree=sibling/"dir-tree";tree.mkdir()
+                leaf=tree/"Readme.txt";leaf.write_text("CASE SENTINEL")
+                dest=cwd/"dir-moved"
+                client.tool("move_file",{"source":str(tree),"destination":str(tree/"own-child")},False)
+                client.tool("move_file",{"source":str(tree),"destination":str(dest)})
+                check("directory moved atomically to free same-volume destination",not tree.exists() and (dest/"Readme.txt").read_text()=="CASE SENTINEL")
+                client.tool("move_file",{"source":str(dest),"destination":str(sibling)},False)
+                client.tool("move_file",{"source":str(prefix.parent),"destination":str(cwd/"forbidden")},False)
+                target=dest/"README.txt"
+                client.tool("move_file",{"source":str(dest/"Readme.txt"),"destination":str(target)})
+                check("native case-only same-entry rename uses exact disk spelling", [p.name for p in dest.iterdir()]==["README.txt"] and target.read_text()=="CASE SENTINEL")
                 listing=client.tool("list_directory",{"path":str(sibling)})
                 check("native metadata multiple reads and listing","sentinel.txt" in result_text(listing))
                 search=client.tool("start_search",{"path":str(sibling),"pattern":"sentinel.txt","searchType":"files","timeout_ms":1000})
@@ -177,16 +232,12 @@ try:
                 client.tool("stop_search",{"sessionId":session})
                 client.tool("start_process",{"command":"runas /?","timeout_ms":1000},False)
                 check("same native blocked-command policy",True)
-                proc=client.tool("start_process",{"command":"whoami.exe /user","timeout_ms":1000})
-                pid=proc["structuredContent"]["pid"]
-                output=result_text(proc)
-                until=time.monotonic()+15
-                while sid not in output and time.monotonic()<until:
-                    output+=result_text(client.tool("read_process_output",{"pid":pid,"offset":0,"length":100,"timeout_ms":1000}))
-                check("native local shell runs as exact ordinary Windows SID",sid in output)
+                # Independently inspect the exact live child token rather than
+                # inferring identity from shell text or command policy output.
                 sleeper=client.tool("start_process",{"command":"Start-Sleep -Seconds 120","timeout_ms":1000})
                 child=sleeper["structuredContent"]["pid"]
                 held=HeldProcess(child)
+                check("native local shell runs as exact ordinary Windows SID",held.sid()==sid)
                 client.send(call(1000,"read_process_output",{"pid":child,"timeout_ms":3000}),
                             call(1001,"write_file",{"path":str(cwd/"cancelled.txt"),"content":"must-not-run"}),
                             req(None,"notifications/cancelled",{"requestId":1001}))

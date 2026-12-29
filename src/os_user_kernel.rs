@@ -221,17 +221,14 @@ impl NativeExecutionCore {
         let value = args.get("value").context("missing config value")?;
         let applied = if let Some(cfg) = &self.local_config {
             let applied = cfg.update(key, value)?;
-            if matches!(key, "fileReadLineLimit" | "fileWriteLineLimit") {
-                let snap = cfg.snapshot();
-                let _ = self
-                    .executor
-                    .config
-                    .update("fileReadLineLimit", &json!(snap.file_read_line_limit));
-                let _ = self
-                    .executor
-                    .config
-                    .update("fileWriteLineLimit", &json!(snap.file_write_line_limit));
-            }
+            // A save merges other clients' changes, including both line limits.
+            let snap = cfg.snapshot();
+            self.executor
+                .config
+                .update("fileReadLineLimit", &json!(snap.file_read_line_limit))?;
+            self.executor
+                .config
+                .update("fileWriteLineLimit", &json!(snap.file_write_line_limit))?;
             applied
         } else {
             self.executor.config.update(key, value)?
@@ -252,9 +249,15 @@ impl NativeExecutionCore {
                 "OS-account tool not yet supported by the verified native kernel"
             );
             #[cfg(windows)]
-            if held_read_tool(call.tool()) {
-                // The read scope checks the pinned cwd together with the control inventory.
-                return Ok(());
+            {
+                // File reads and search starts open their own checked read scope.
+                if held_read_tool(call.tool()) || call.tool() == "start_search" {
+                    return Ok(());
+                }
+                if SEARCH_TOOLS.contains(&call.tool()) {
+                    self.context.begin_read()?;
+                    return Ok(());
+                }
             }
             let cwd = self
                 .context

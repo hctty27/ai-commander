@@ -60,6 +60,9 @@ impl Executor {
             ensure!(SEARCH_TOOLS.contains(&name), "not a search operation");
             let resolved = if name == "start_search" {
                 let input = args["path"].as_str().context("missing search path")?;
+                #[cfg(windows)]
+                let root = ctx.begin_read()?.resolve(Path::new(input))?;
+                #[cfg(not(windows))]
                 let root = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
                 ctx.revalidate(&root)?;
                 Some(root)
@@ -104,15 +107,20 @@ impl Executor {
         #[cfg(not(windows))]
         let resolve = |path: &str| ctx.resolve(Path::new(path), OsUserPathIntent::Target);
         if name == "read_multiple_files" {
-            return self.read_multi_with(args, |path, read_args, allow_shrink| {
-                // The view remains bound to one operand even when siblings share pins.
-                let resolved = resolve(path)?;
-                ctx.revalidate(&resolved)?;
-                let view = self.held_os_user_view(&resolved, path)?;
-                let result = held_read_local_typed(ctx, &resolved, &view, read_args, allow_shrink)?;
-                ctx.revalidate(&resolved)?;
-                Ok(result)
-            });
+            return self.read_multi_with(
+                args,
+                crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES,
+                |path, read_args, allow_shrink| {
+                    // The view remains bound to one operand even when siblings share pins.
+                    let resolved = resolve(path)?;
+                    ctx.revalidate(&resolved)?;
+                    let view = self.held_os_user_view(&resolved, path)?;
+                    let result =
+                        held_read_local_typed(ctx, &resolved, &view, read_args, allow_shrink)?;
+                    ctx.revalidate(&resolved)?;
+                    Ok(result)
+                },
+            );
         }
         if name == "move_file" {
             return self.held_os_user_move(ctx, args);
@@ -404,6 +412,42 @@ impl Executor {
         );
         match target.parent.symlink_metadata(&target.relative) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            #[cfg(windows)]
+            Ok(existing)
+                if metadata.is_file()
+                    && existing.is_file()
+                    && source.parent_path == target.parent_path
+                    && ctx.same_existing_entry(&source, &target)? =>
+            {
+                // Keep ambiguous separators and dot segments visible to checked_names.
+                let cwd = ctx
+                    .cwd()
+                    .to_str()
+                    .context("invalid cwd spelling")?
+                    .trim_end_matches('\\');
+                let spelling = |raw: &str| {
+                    if Path::new(raw).is_absolute() {
+                        raw.to_owned()
+                    } else {
+                        format!("{cwd}\\{raw}")
+                    }
+                };
+                let rename = crate::agent_state::WindowsCaseRename::prepare(
+                    &source.parent_path,
+                    &source.parent,
+                    &spelling(from),
+                    &spelling(to),
+                    &source.relative,
+                    &target.relative,
+                )?;
+                ctx.revalidate(&source)?;
+                ctx.revalidate(&target)?;
+                rename.commit()?;
+                // Both spellings still resolve on case-insensitive volumes. The
+                // rename primitive checks the exact on-disk name before returning.
+                ctx.revalidate(&target)?;
+                return Ok(ok(format!("Successfully moved {from} to {to}")));
+            }
             Ok(_) => bail!("destination exists; held move does not overwrite"),
             Err(e) => return Err(e.into()),
         }
@@ -627,7 +671,8 @@ fn held_list(ctx: &OsUserPathContext, root: &ResolvedOsUserPath, depth: u64) -> 
         return file_view::list(&root.parent, &root.relative, depth);
     }
     let mut rows = Vec::new();
-    held_walk(ctx, root, Path::new(""), depth.min(5), true, &mut rows)?;
+    let depth = file_view::listing_depth(depth, &mut rows);
+    held_walk(ctx, root, Path::new(""), depth, true, &mut rows)?;
     Ok(rows.join("\n"))
 }
 fn held_walk(
@@ -761,6 +806,213 @@ mod tests {
             }
         }
     }
+    fn allowed_workdir() -> Result<(Fixture, OsUserPathContext, Executor)> {
+        let fixture = Fixture {
+            base: std::env::temp_dir().join(format!("aic-local-{}", uuid::Uuid::new_v4())),
+            owned: true,
+        };
+        let work = fixture.base.join("work");
+        let private = fixture.base.join("control");
+        fs::create_dir_all(&work)?;
+        fs::create_dir(&private)?;
+        let ctx = OsUserPathContext::new(&work, &fixture.base, &[private])?
+            .with_allowed_roots(&[work])?;
+        let exec = Executor::for_os_user(ctx.cwd(), ctx.home(), false)?;
+        Ok((fixture, ctx, exec))
+    }
+
+    #[test]
+    fn local_regression_search_stops_inheriting_at_allowed_root() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let ctx = Arc::new(ctx);
+        let work = fixture.base.join("work");
+        let sub = work.join("sub");
+        fs::create_dir(&sub)?;
+        fs::write(fixture.base.join(".ignore"), "*.txt\n")?;
+        fs::write(work.join(".ignore"), "skip.txt\n")?;
+        fs::write(sub.join("keep.txt"), "needle")?;
+        fs::write(sub.join("skip.txt"), "needle")?;
+        let search = |path: &Path, kind, pattern| -> Result<Value> {
+            let call = |name, args| exec.invoke_held_os_user_search(ctx.clone(), name, &args);
+            let start = call(
+                "start_search",
+                json!({
+                    "path": path, "searchType": kind, "pattern": pattern,
+                    "literalSearch": true, "earlyTermination": false, "contextLines": 0
+                }),
+            );
+            let id = &start["structuredContent"]["sessionId"];
+            ensure!(id.is_string(), "{start}");
+            for _ in 0..500 {
+                let page = call("get_more_search_results", json!({"sessionId":id}));
+                if page["structuredContent"]["isComplete"] == true {
+                    return Ok(page);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            bail!("search never finished")
+        };
+        for path in [&work, &sub] {
+            for (kind, pattern) in [("files", "keep.txt"), ("content", "needle")] {
+                let page = search(path, kind, pattern)?;
+                assert_eq!(page["structuredContent"]["outcome"], "completed", "{page}");
+                assert_eq!(page["structuredContent"]["totalMatches"], 1, "{page}");
+                assert!(
+                    page["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("keep.txt")
+                );
+            }
+        }
+        fs::write(work.join(".ignore"), [0xff])?;
+        let page = search(&work, "content", "needle")?;
+        assert_eq!(page["structuredContent"]["outcome"], "partial", "{page}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_regression_directory_depth_is_not_silently_clamped() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let work = fixture.base.join("work");
+        let deep = work.join("a/b/c/d/e");
+        fs::create_dir_all(&deep)?;
+        fs::write(deep.join("six.txt"), "six")?;
+        let limit = deep.join("f/g/h/i/j/k/l/m/n/o");
+        fs::create_dir_all(limit.join("p"))?;
+        fs::write(limit.join("sixteen.txt"), "16")?;
+        fs::write(limit.join("p/seventeen.txt"), "17")?;
+        let root = ctx.resolve(&work, OsUserPathIntent::Target)?;
+        for depth in [0, 5, 6, 16, u64::MAX] {
+            let result = exec.invoke_held_os_user_file(
+                &ctx,
+                "list_directory",
+                &json!({"path":work,"depth":depth}),
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, file_view::list(&root.parent, &root.relative, depth)?);
+            assert_eq!(text.contains("six.txt"), depth >= 6, "{text}");
+            assert_eq!(text.contains("sixteen.txt"), depth >= 16, "{text}");
+            assert!(!text.contains("seventeen.txt"), "{text}");
+            assert_eq!(text.contains("[WARNING]"), depth > 16, "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_batch_beyond_ten_keeps_order_authorization_and_size_limit() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let work = fixture.base.join("work");
+        let mut paths = Vec::new();
+        for n in 0..32 {
+            let name = format!("file{n}.txt");
+            fs::write(work.join(&name), format!("value={n}"))?;
+            paths.push(name);
+        }
+        let batch = |paths: &[String]| {
+            exec.invoke_held_os_user_file(&ctx, "read_multiple_files", &json!({"paths":paths}))
+        };
+        let result = batch(&paths);
+        assert_ne!(result["isError"], true, "{result}");
+        let items = result["content"].as_array().unwrap();
+        assert_eq!(items.len(), 33);
+        for (n, item) in items[1..].iter().enumerate() {
+            assert!(
+                item["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("value={n}"))
+            );
+        }
+        paths.push("overflow.txt".into());
+        assert_eq!(batch(&paths)["isError"], true);
+        fs::write(fixture.base.join("outside.txt"), "private data")?;
+        paths[10] = "../outside.txt".into();
+        let mixed = batch(&paths[..12]);
+        assert_eq!(mixed["content"].as_array().unwrap().len(), 12);
+        assert!(
+            mixed["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Error -")
+        );
+        assert!(!mixed.to_string().contains("private data"));
+        fs::write(work.join("big.txt"), "x".repeat(80_000))?;
+        let oversized = batch(&vec!["big.txt".into(); 11]);
+        assert_eq!(oversized["isError"], true);
+        assert_eq!(
+            oversized["content"][0]["text"],
+            "aggregate file response exceeds preview limit"
+        );
+        let legacy = exec.invoke("read_multiple_files", &json!({"paths": &paths[..11]}));
+        assert_eq!(legacy["content"][0]["text"], "preview limit 10 files");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_held_move_directory_and_case_without_clobber() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let work = fixture.base.join("work");
+        fs::create_dir_all(work.join("tree/sub"))?;
+        fs::create_dir(work.join("out"))?;
+        fs::write(work.join("tree/sub/Readme.txt"), "original")?;
+        fs::write(work.join("other.txt"), "other")?;
+        let mv = |from, to| {
+            exec.invoke_held_os_user_file(
+                &ctx,
+                "move_file",
+                &json!({"source":from,"destination":to}),
+            )
+        };
+        for to in ["tree/sub/child", "out", "other.txt", "../outside"] {
+            assert_eq!(mv("tree", to)["isError"], true);
+        }
+        let moved = mv("tree", "out/new");
+        assert_ne!(moved["isError"], true, "{moved}");
+        assert!(!work.join("tree").exists());
+        let dir = work.join("out/new/sub");
+        let source = "out/new/sub/Readme.txt";
+        let target = "out/new/sub/README.txt";
+        for to in [source, "other.txt", "../outside.txt"] {
+            assert_eq!(mv(source, to)["isError"], true);
+        }
+        for ambiguous in ["out/new/./sub/Readme.txt", "out/new//sub/Readme.txt"] {
+            assert_eq!(mv(ambiguous, target)["isError"], true);
+        }
+        fs::hard_link(dir.join("Readme.txt"), work.join("alias.txt"))?;
+        assert_eq!(mv(source, target)["isError"], true);
+        fs::remove_file(work.join("alias.txt"))?;
+        let renamed = mv(source, target);
+        assert_ne!(renamed["isError"], true, "{renamed}");
+        assert_eq!(
+            fs::read_dir(&dir)?.next().unwrap()?.file_name(),
+            "README.txt"
+        );
+        assert_eq!(fs::read(work.join(target))?, b"original");
+        assert_eq!(fs::read(work.join("other.txt"))?, b"other");
+        assert!(!fixture.base.join("outside").exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_revalidation_rejects_replacement_and_new_protected_link() -> Result<()> {
+        let (fixture, ctx, _exec) = allowed_workdir()?;
+        let path = fixture.base.join("work/target.txt");
+        fs::write(&path, "first")?;
+        let held = ctx.resolve(&path, OsUserPathIntent::Target)?;
+        ctx.revalidate(&held)?;
+        fs::rename(&path, path.with_extension("old"))?;
+        fs::write(&path, "second")?;
+        assert!(ctx.revalidate(&held).is_err());
+        let replaced = ctx.resolve(&path, OsUserPathIntent::Entry)?;
+        ctx.revalidate(&replaced)?;
+        fs::hard_link(&path, fixture.base.join("control/protected.txt"))?;
+        assert!(ctx.revalidate(&replaced).is_err());
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_read_scope_rechecks_links_history_and_replacements() -> Result<()> {
@@ -1101,7 +1353,7 @@ mod tests {
         }
         let count_cap = invoke(
             "read_multiple_files",
-            json!({"paths":vec!["sentinel.txt";11]}),
+            json!({"paths":vec!["sentinel.txt";crate::local_tool_catalog::MAX_NATIVE_BATCH_FILES + 1]}),
         );
         assert_eq!(count_cap["isError"], true);
         let long = "a".repeat(120_000);

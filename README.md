@@ -18,6 +18,10 @@ agent mcp --confirm-local-os-user-access
 
 An optional absolute `--cwd` selects the starting directory. Linux root is an explicit separate local consent profile: `agent mcp --confirm-local-linux-root-access`. It requires an actual root effective and real account; neither command elevates or switches accounts. Root has machine-wide OS privileges. Local mode has no Cloud pairing, device routing, cloud login or URL-fetch tool. The user-approved OS commands still have that account's normal OS network permissions.
 
+Local `set_config_value` saves merge the selected key with the latest on-disk preferences. Other running clients refresh their snapshot on their next save or restart. With `--allow-dir`, searches do not inherit ignore rules from outside the allowed root. `list_directory` defaults to two levels; requests above 16 levels return a warning and use 16.
+
+The native OS-account kernel accepts up to 32 paths per `read_multiple_files` call, subject to the existing aggregate response size limits. The legacy restricted mode still accepts 10. Windows `move_file` supports ordinary same-volume directory moves to a free name and ASCII case-only renames of single-link writable files in the same case-insensitive NTFS directory. Neither operation replaces another entry.
+
 The existing remote mode remains a separate choice, with its existing signed pairing, scoped identity, lifecycle/authorization, and immutable versioned installer routes. See [device installation](docs/device-install.md) and [Windows device installation](docs/windows-device-install.md).
 
 The [protocol crate](protocol/) is the public independently usable Agent/Cloud transport and tool catalog, with an optional portable TLS client feature. It never grants native OS access by itself.

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -170,11 +170,78 @@ fn sanitize_extra_blocked(items: &[String]) -> Result<Vec<String>> {
     Ok(extras)
 }
 
-fn write_atomic_json(path: &Path, data: &StoredLocalConfig) -> Result<()> {
+fn config_options() -> fs::OpenOptions {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts
+}
+
+fn check_config_file(file: &fs::File) -> Result<()> {
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "expected a regular local config file");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "local config reparse point refused"
+        );
+    }
+    Ok(())
+}
+
+fn read_config(path: &Path) -> Result<StoredLocalConfig> {
+    let file = match config_options().open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StoredLocalConfig::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    check_config_file(&file)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_CONFIG_FILE_BYTES,
+        "local config too large"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn lock_config(path: &Path) -> Result<fs::File> {
     let parent = path
         .parent()
         .context("local config path missing parent directory")?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    // Atomic replacement changes the JSON file's identity. Keep a stable sibling lock.
+    let lock = config_options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    check_config_file(&lock)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn write_atomic_json(path: &Path, data: &StoredLocalConfig) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("local config path missing parent directory")?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         ensure!(
             !meta.file_type().is_symlink() && meta.is_file(),
@@ -182,6 +249,10 @@ fn write_atomic_json(path: &Path, data: &StoredLocalConfig) -> Result<()> {
         );
     }
     let serialized = serde_json::to_vec_pretty(data)?;
+    ensure!(
+        (serialized.len() as u64) < MAX_CONFIG_FILE_BYTES,
+        "local config too large to reload after saving"
+    );
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -231,48 +302,30 @@ impl LocalUserConfig {
     }
 
     pub(crate) fn load_from_path(path: PathBuf) -> Result<Self> {
-        let stored = match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || !meta.is_file()
-                    || meta.len() > MAX_CONFIG_FILE_BYTES
-                {
-                    StoredLocalConfig::default()
-                } else {
-                    match fs::read(&path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<StoredLocalConfig>(&bytes).ok())
-                    {
-                        Some(mut parsed) => {
-                            let prefs = Preferences {
-                                file_read_line_limit: parsed.file_read_line_limit,
-                                file_write_line_limit: parsed.file_write_line_limit,
-                            };
-                            if prefs.validate().is_err() {
-                                parsed.file_read_line_limit = DEFAULT_READ;
-                                parsed.file_write_line_limit = DEFAULT_WRITE;
-                            }
-                            parsed.default_shell = parsed
-                                .default_shell
-                                .as_deref()
-                                .and_then(resolve_os_user_shell)
-                                .map(str::to_owned);
-                            parsed.extra_blocked_commands =
-                                sanitize_extra_blocked(&parsed.extra_blocked_commands)
-                                    .unwrap_or_default();
-                            parsed
-                        }
-                        None => StoredLocalConfig::default(),
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoredLocalConfig::default(),
-            Err(_) => StoredLocalConfig::default(),
-        };
+        let stored = read_config(&path).unwrap_or_default();
         Ok(Self {
             path,
-            state: Mutex::new(stored),
+            state: Mutex::new(Self::normalized(stored)),
         })
+    }
+
+    fn normalized(mut stored: StoredLocalConfig) -> StoredLocalConfig {
+        let prefs = Preferences {
+            file_read_line_limit: stored.file_read_line_limit,
+            file_write_line_limit: stored.file_write_line_limit,
+        };
+        if prefs.validate().is_err() {
+            stored.file_read_line_limit = DEFAULT_READ;
+            stored.file_write_line_limit = DEFAULT_WRITE;
+        }
+        stored.default_shell = stored
+            .default_shell
+            .as_deref()
+            .and_then(resolve_os_user_shell)
+            .map(str::to_owned);
+        stored.extra_blocked_commands =
+            sanitize_extra_blocked(&stored.extra_blocked_commands).unwrap_or_default();
+        stored
     }
 
     pub(crate) fn snapshot(&self) -> LocalConfigSnapshot {
@@ -290,7 +343,9 @@ impl LocalUserConfig {
 
     pub(crate) fn update(&self, key: &str, value: &Value) -> Result<Value> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let mut next = guard.clone();
+        let _lock = lock_config(&self.path).context("could not lock local preferences")?;
+        let mut next =
+            read_config(&self.path).context("could not reload local preferences; nothing saved")?;
         let applied = match key {
             "fileReadLineLimit" | "fileWriteLineLimit" => {
                 let mut prefs = Preferences {
@@ -360,7 +415,7 @@ impl LocalUserConfig {
         };
         write_atomic_json(&self.path, &next)
             .context("local preference was not saved; inspect local config permissions")?;
-        *guard = next;
+        *guard = Self::normalized(next);
         Ok(applied)
     }
 }
@@ -368,6 +423,31 @@ impl LocalUserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_regression_independent_clients_merge_saved_preferences() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("aic-local-cfg-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("local-mcp-config.json");
+        let a = LocalUserConfig::load_from_path(path.clone())?;
+        let b = LocalUserConfig::load_from_path(path.clone())?;
+        a.update("fileReadLineLimit", &json!(101))?;
+        b.update("fileWriteLineLimit", &json!(35))?;
+        assert_eq!(b.snapshot().file_read_line_limit, 101);
+        a.update("blockedCommands", &json!(["test-command"]))?;
+        let saved = LocalUserConfig::load_from_path(path.clone())?.snapshot();
+        assert_eq!(
+            (saved.file_read_line_limit, saved.file_write_line_limit),
+            (101, 35)
+        );
+        assert_eq!(saved.extra_blocked_commands, ["test-command"]);
+
+        fs::write(&path, b"{broken")?;
+        assert!(b.update("fileReadLineLimit", &json!(20)).is_err());
+        assert_eq!(fs::read(&path)?, b"{broken");
+        assert_eq!(b.snapshot().file_read_line_limit, 101);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn local_user_config_persists_shell_blocklist_and_limits() -> Result<()> {

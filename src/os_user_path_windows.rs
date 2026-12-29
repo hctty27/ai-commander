@@ -854,6 +854,10 @@ impl ReadScope<'_> {
 }
 
 impl PathGuard {
+    pub(crate) fn is_direct_read(&self) -> bool {
+        self.read_pin.is_some()
+    }
+
     pub(crate) fn read_file(&self) -> Result<Option<cap_std::fs::File>> {
         match &self.read_pin {
             Some(pin) if pin.attributes & DIRECTORY == 0 => {
@@ -989,7 +993,7 @@ impl OsUserPathContext {
         &self.allowed_roots
     }
 
-    fn check_allowed(&self, path: &Path) -> Result<()> {
+    pub(crate) fn check_allowed(&self, path: &Path) -> Result<()> {
         if self.allowed_roots.is_empty() {
             return Ok(());
         }
@@ -1292,7 +1296,7 @@ impl OsUserPathContext {
             )),
             "unsafe parent-relative path"
         );
-        let parent_pins = pin_chain(&parent_path)?;
+        let parent_pins = pin_chain_with_prefix(&parent_path, &self.cwd_pins)?;
         for pin in &parent_pins {
             ensure!(
                 !protected_ids.contains(&pin.id),
@@ -1343,10 +1347,8 @@ impl OsUserPathContext {
         Ok(reparse)
     }
 
-    /// Narrow same-volume ordinary single-link file move to an unoccupied
-    /// destination. Source DELETE handle pins the exact entry; target parent
-    /// handle provides the relative destination. Existing directory/link,
-    /// case-only, cross-volume, occupied or uncertain operations refuse.
+    /// Move an ordinary file or directory by its DELETE handle, relative to
+    /// the held destination parent. Never copy across volumes or replace.
     pub(crate) fn move_existing_entry(
         &self,
         source: &ResolvedOsUserPath,
@@ -1380,14 +1382,25 @@ impl OsUserPathContext {
             DELETE_ACCESS | FILE_READ_ATTRIBUTES,
         )?;
         ensure!(
-            pin.id == expected && pin.attributes & (DIRECTORY | REPARSE | READONLY) == 0,
-            "move requires exact ordinary writable file"
+            pin.id == expected && pin.attributes & (REPARSE | READONLY) == 0,
+            "move requires exact ordinary writable file or directory"
         );
-        let mut info = ByHandleInfo::default();
-        if unsafe { GetFileInformationByHandle(pin.file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error().into());
+        if pin.attributes & DIRECTORY != 0 {
+            pin.check_final_name()?;
+            ensure!(
+                !contains(&source.effective, &target.effective)
+                    && !self
+                        .allowed_roots
+                        .iter()
+                        .any(|root| contains(&source.effective, root)),
+                "cannot move a directory into itself or relocate an allowed root"
+            );
+        } else {
+            ensure!(
+                pin.single_link()?,
+                "move source hardlink identity ambiguous"
+            );
         }
-        ensure!(info.links == 1, "move source hardlink identity ambiguous");
         self.revalidate(source)?;
         self.revalidate(target)?;
         ensure!(
@@ -1477,8 +1490,20 @@ impl OsUserPathContext {
             pin.check_final_name()?;
             return self.check_read_ids(pin, pins);
         }
-        self.revalidate_parent(resolved)?;
+        // resolve already rechecks cwd, home, protected IDs and every named
+        // ancestor. Compare the retained handles against that same snapshot.
         let current = self.resolve(&resolved.requested, resolved.guard.intent)?;
+        let held = &resolved.guard.parent_pins;
+        let named = &current.guard.parent_pins;
+        ensure!(held.len() == named.len(), "OS-user parent chain changed");
+        for (before, after) in held.iter().zip(named.iter()) {
+            ensure!(
+                before.path == after.path
+                    && before.id == after.id
+                    && file_id(before.file.as_raw_handle())? == after.id,
+                "OS-user ancestor identity changed"
+            );
+        }
         ensure!(
             current.effective == resolved.effective
                 && current.parent_path == resolved.parent_path
