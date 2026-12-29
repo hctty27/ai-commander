@@ -355,7 +355,7 @@ def main():
             def run(args,success=True):
                 result=subprocess.run(list(map(str,args)),env=env,capture_output=True,text=True,timeout=240)
                 assert (result.returncode==0)==success,(args[1],result.returncode,result.stderr[:200]);return result
-            run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','os-user','--confirm-os-user-access'])
+            run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','os-user','--confirm-os-user-access']+(['--allow-remote-https'] if update_manifest is not None else []))
             agent=prefix/('agent.exe' if os.name=='nt' else 'agent');run([agent,'remote','--pair-os-user','--prefix',prefix]);pair=prefix/'os-user-pair.json'
             if update_manifest is not None:run([agent,'remote','--allow-web-updates','--prefix',prefix])
             original=pair.read_bytes()
@@ -363,7 +363,7 @@ def main():
             for scenario in scenarios:
                 proof.scenario=scenario;run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp');assert not proof.errors,proof.errors;assert pair.read_bytes()==original
                 check(bool(proof.results),proof.results.pop(0))
-            check(proof.pairs==1 and proof.sockets==len(scenarios),'original pairing retained, exact native TLS sessions')
+            check(proof.pairs==1 and proof.sockets==len(scenarios),'original pairing retained, exact signed busy legacy/negotiated TLS sessions' if update_manifest is not None else 'original pairing retained, exact legacy and v2 native TLS sessions')
         finally:proof.close()
     print('PASS actual installed ordinary-account binary file transfer proof',flush=True)
 if __name__=='__main__':main()
