@@ -239,7 +239,7 @@ impl OsUserPathContext {
         &self.allowed_roots
     }
 
-    fn check_allowed(&self, path: &Path) -> Result<()> {
+    pub(crate) fn check_allowed(&self, path: &Path) -> Result<()> {
         if self.allowed_roots.is_empty() {
             return Ok(());
         }

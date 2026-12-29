@@ -3016,6 +3016,16 @@ fn scan_io(
     let mut parent_rules = IgnoreRules::new();
     if root != Path::new(".") {
         for p in parents {
+            // A held root is a single leaf relative to its parent, which may be outside --allow-dir.
+            #[cfg(any(target_os = "linux", windows))]
+            if let Some(held) = &io.held
+                && held
+                    .context
+                    .check_allowed(&held.resolved.parent_path)
+                    .is_err()
+            {
+                continue;
+            }
             repository |= repo_marker(io, &p, &mut parent_rules);
             extend_rules(
                 io,

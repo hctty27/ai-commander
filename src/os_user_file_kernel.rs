@@ -627,7 +627,8 @@ fn held_list(ctx: &OsUserPathContext, root: &ResolvedOsUserPath, depth: u64) -> 
         return file_view::list(&root.parent, &root.relative, depth);
     }
     let mut rows = Vec::new();
-    held_walk(ctx, root, Path::new(""), depth.min(5), true, &mut rows)?;
+    let depth = file_view::listing_depth(depth, &mut rows);
+    held_walk(ctx, root, Path::new(""), depth, true, &mut rows)?;
     Ok(rows.join("\n"))
 }
 fn held_walk(
@@ -761,6 +762,99 @@ mod tests {
             }
         }
     }
+    fn allowed_workdir() -> Result<(Fixture, OsUserPathContext, Executor)> {
+        let fixture = Fixture {
+            base: std::env::temp_dir().join(format!("aic-local-{}", uuid::Uuid::new_v4())),
+            owned: true,
+        };
+        let work = fixture.base.join("work");
+        let private = fixture.base.join("control");
+        fs::create_dir_all(&work)?;
+        fs::create_dir(&private)?;
+        let ctx = OsUserPathContext::new(&work, &fixture.base, &[private])?
+            .with_allowed_roots(&[work])?;
+        let exec = Executor::for_os_user(ctx.cwd(), ctx.home(), false)?;
+        Ok((fixture, ctx, exec))
+    }
+
+    #[test]
+    fn local_regression_search_stops_inheriting_at_allowed_root() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let ctx = Arc::new(ctx);
+        let work = fixture.base.join("work");
+        let sub = work.join("sub");
+        fs::create_dir(&sub)?;
+        fs::write(fixture.base.join(".ignore"), "*.txt\n")?;
+        fs::write(work.join(".ignore"), "skip.txt\n")?;
+        fs::write(sub.join("keep.txt"), "needle")?;
+        fs::write(sub.join("skip.txt"), "needle")?;
+        let search = |path: &Path, kind, pattern| -> Result<Value> {
+            let call = |name, args| exec.invoke_held_os_user_search(ctx.clone(), name, &args);
+            let start = call(
+                "start_search",
+                json!({
+                    "path": path, "searchType": kind, "pattern": pattern,
+                    "literalSearch": true, "earlyTermination": false, "contextLines": 0
+                }),
+            );
+            let id = &start["structuredContent"]["sessionId"];
+            ensure!(id.is_string(), "{start}");
+            for _ in 0..500 {
+                let page = call("get_more_search_results", json!({"sessionId":id}));
+                if page["structuredContent"]["isComplete"] == true {
+                    return Ok(page);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            bail!("search never finished")
+        };
+        for path in [&work, &sub] {
+            for (kind, pattern) in [("files", "keep.txt"), ("content", "needle")] {
+                let page = search(path, kind, pattern)?;
+                assert_eq!(page["structuredContent"]["outcome"], "completed", "{page}");
+                assert_eq!(page["structuredContent"]["totalMatches"], 1, "{page}");
+                assert!(
+                    page["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("keep.txt")
+                );
+            }
+        }
+        fs::write(work.join(".ignore"), [0xff])?;
+        let page = search(&work, "content", "needle")?;
+        assert_eq!(page["structuredContent"]["outcome"], "partial", "{page}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_regression_directory_depth_is_not_silently_clamped() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let work = fixture.base.join("work");
+        let deep = work.join("a/b/c/d/e");
+        fs::create_dir_all(&deep)?;
+        fs::write(deep.join("six.txt"), "six")?;
+        let limit = deep.join("f/g/h/i/j/k/l/m/n/o");
+        fs::create_dir_all(limit.join("p"))?;
+        fs::write(limit.join("sixteen.txt"), "16")?;
+        fs::write(limit.join("p/seventeen.txt"), "17")?;
+        let root = ctx.resolve(&work, OsUserPathIntent::Target)?;
+        for depth in [0, 5, 6, 16, u64::MAX] {
+            let result = exec.invoke_held_os_user_file(
+                &ctx,
+                "list_directory",
+                &json!({"path":work,"depth":depth}),
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, file_view::list(&root.parent, &root.relative, depth)?);
+            assert_eq!(text.contains("six.txt"), depth >= 6, "{text}");
+            assert_eq!(text.contains("sixteen.txt"), depth >= 16, "{text}");
+            assert!(!text.contains("seventeen.txt"), "{text}");
+            assert_eq!(text.contains("[WARNING]"), depth > 16, "{text}");
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_read_scope_rechecks_links_history_and_replacements() -> Result<()> {

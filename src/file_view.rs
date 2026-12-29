@@ -1094,6 +1094,17 @@ fn direct_file_label(dir: &Dir, p: &Path, initial: &Metadata) -> Result<String> 
     let basename = actual.file_name().unwrap_or_default();
     Ok(basename.to_string_lossy().into_owned())
 }
+pub(crate) fn listing_depth(requested: u64, rows: &mut Vec<String>) -> u64 {
+    // Bound recursion independently of the caller's requested depth and the row budget.
+    const MAX_DEPTH: u64 = 16;
+    if requested > MAX_DEPTH {
+        rows.push(format!(
+            "[WARNING] directory listing depth limited to {MAX_DEPTH} (requested {requested})"
+        ));
+    }
+    requested.min(MAX_DEPTH)
+}
+
 pub(crate) fn list(dir: &Dir, p: &Path, depth: u64) -> Result<String> {
     if let Ok(m) = dir.metadata(p) {
         if m.is_file() {
@@ -1105,7 +1116,8 @@ pub(crate) fn list(dir: &Dir, p: &Path, depth: u64) -> Result<String> {
         }
     }
     let mut rows = Vec::new();
-    walk(dir, p, Path::new(""), depth.min(5), true, &mut rows)?;
+    let depth = listing_depth(depth, &mut rows);
+    walk(dir, p, Path::new(""), depth, true, &mut rows)?;
     Ok(rows.join("\n"))
 }
 fn walk(

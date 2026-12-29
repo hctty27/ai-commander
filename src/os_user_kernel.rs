@@ -221,17 +221,14 @@ impl NativeExecutionCore {
         let value = args.get("value").context("missing config value")?;
         let applied = if let Some(cfg) = &self.local_config {
             let applied = cfg.update(key, value)?;
-            if matches!(key, "fileReadLineLimit" | "fileWriteLineLimit") {
-                let snap = cfg.snapshot();
-                let _ = self
-                    .executor
-                    .config
-                    .update("fileReadLineLimit", &json!(snap.file_read_line_limit));
-                let _ = self
-                    .executor
-                    .config
-                    .update("fileWriteLineLimit", &json!(snap.file_write_line_limit));
-            }
+            // A save merges other clients' changes, including both line limits.
+            let snap = cfg.snapshot();
+            self.executor
+                .config
+                .update("fileReadLineLimit", &json!(snap.file_read_line_limit))?;
+            self.executor
+                .config
+                .update("fileWriteLineLimit", &json!(snap.file_write_line_limit))?;
             applied
         } else {
             self.executor.config.update(key, value)?
