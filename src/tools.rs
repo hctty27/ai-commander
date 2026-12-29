@@ -2290,7 +2290,7 @@ impl Executor {
         Ok((result, ext, prior, example))
     }
     fn read_multi(&self, a: &Value) -> Result<Value> {
-        self.read_multi_with(a, |path, args, allow_shrink| {
+        self.read_multi_with(a, 10, |path, args, allow_shrink| {
             self.scope_for(Path::new(path), Access::Read)
                 .and_then(|scope| match scope {
                     Some(scope) => scope.read_local_typed(args, allow_shrink),
@@ -2304,6 +2304,7 @@ impl Executor {
     fn read_multi_with(
         &self,
         a: &Value,
+        max_files: usize,
         mut read_one: impl FnMut(
             &str,
             &Value,
@@ -2316,7 +2317,7 @@ impl Executor {
         )>,
     ) -> Result<Value> {
         let paths = a["paths"].as_array().context("paths must be an array")?;
-        ensure!(paths.len() <= 10, "preview limit 10 files");
+        ensure!(paths.len() <= max_files, "preview limit {max_files} files");
         let _pdf_batch = crate::pdf_worker::enter_batch();
         let mut summary = vec![];
         let mut items = vec![];
