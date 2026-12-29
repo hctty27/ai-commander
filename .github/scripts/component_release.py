@@ -22,8 +22,8 @@ from mirror_release_r2 import upload
 
 LEGACY_VERSION = "v0.3.9"
 COMPONENTS = {
-    "linux-agent": ("agent/releases/linux.version", "agent", "linux", "linux-agent.record.json", "linux-x86_64-agent.tar.gz", "linux-x86_64-musl"),
-    "windows-agent": ("agent/releases/windows.version", "agent", "windows", "windows-agent.record.json", "windows-x64-agent.zip", "windows-x64"),
+    "linux-agent": ("releases/linux.version", ".", "linux", "linux-agent.record.json", "linux-x86_64-agent.tar.gz", "linux-x86_64-musl"),
+    "windows-agent": ("releases/windows.version", ".", "windows", "windows-agent.record.json", "windows-x64-agent.zip", "windows-x64"),
 }
 SCRIPTS = {"linux": ("linux.sh",), "windows": ("windows.ps1", "windows-repair.ps1")}
 
@@ -64,7 +64,7 @@ def source_record(root, dist, component, version, run):
     name = f"ai-commander-{version}-{suffix}"
     path = dist / name
     require((record["version"], record["name"], record["platform"]) == (version, name, arch), "component package identity mismatch")
-    require(record["source_commit"] == git(root, "rev-parse", "HEAD") and record["source_tree"] == git(root, "rev-parse", "HEAD:" + workspace), "component package source mismatch")
+    require(record["source_commit"] == git(root, "rev-parse", "HEAD") and record["source_tree"] == git(root, "rev-parse", "HEAD^{tree}"), "component package source mismatch")
     require(record["validated_ci_run"] == int(run), "artifact belongs to a different CI run")
     require(path.is_file() and not path.is_symlink() and pin(path.read_bytes()) == {"size":record["size"], "sha256":record["sha256"]}, "archive differs from verified record")
     return record
@@ -100,7 +100,7 @@ def historic_pins(history, platform, target):
     if platform == "linux":
         # The actual stopped native updater must recognise the exact historic
         # bytes, not merely trust an installer-supplied path or hash.
-        native = (ROOT/"agent/src/bin/agent/install.rs").read_text()
+        native = (ROOT/"src/bin/agent/install.rs").read_text()
         allowed = set(re.findall(r'const LINUX_V[0-9]+_AGENT_SHA256: &str =\s*"([a-f0-9]{64})";', native))
         require(set(linux) <= allowed, "native stopped-upgrade pins missing a verified release")
     return linux, windows
@@ -161,7 +161,7 @@ def write_manifest(root,dist,component,version,record,run,published,key_id):
     body = {
         "component":component, "version":version, "tag":component+"-"+version,
         "source_commit": record["source_commit"], "source_tree":record["source_tree"],
-        "protocol_source_tree":git(root,"rev-parse","HEAD:agent/protocol"),
+        "protocol_source_tree":git(root,"rev-parse","HEAD:protocol"),
         "build_ci_run":int(run), "integration_ci_run":int(run),
         "sequence":sequence(version), "published":published, "publisher_public_key_id":key_id,
         "installer_channel_activated":False,

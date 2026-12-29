@@ -2,7 +2,7 @@
 
 # Historical and mixed-workspace compatibility fixtures
 
-The native Agent and Cloud have independent Cargo workspaces. All earlier parity
+The native Agent and Cloud have independent repositories and root Cargo workspaces. All earlier parity
 fixtures and original-reference data are retained here with their historical
 relative paths. The machine-readable exact relocation list is
 `workspace-relocation.json` in this directory.
@@ -10,8 +10,8 @@ relative paths. The machine-readable exact relocation list is
 For new native-only tests, build the Agent with:
 
 ```sh
-cargo build --manifest-path agent/Cargo.toml --locked --bins --examples
-cargo test --manifest-path agent/Cargo.toml --locked --lib
+cargo build --manifest-path Cargo.toml --locked --bins --examples
+cargo test --manifest-path Cargo.toml --locked --lib
 ```
 
 Run an individual historical fixture from its intended working directory and
@@ -31,11 +31,11 @@ For a mixed *current* regression, build Agent and Cloud independently and
 stage exact compiled binaries into a disposable legacy-shaped test directory:
 
 ```sh
-cargo build --manifest-path agent/Cargo.toml --locked --bin agent
-cargo build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --locked --bin server --bin auth_server
+cargo build --manifest-path Cargo.toml --locked --bin agent
+cargo build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/Cargo.toml" --locked --bin server --bin auth_server
 stage="$(mktemp -d)"
 rmdir "$stage"
-python3 agent/tests/stage_mixed_workspace.py --output "$stage" --bin agent --bin server --bin auth_server
+python3 tests/stage_mixed_workspace.py --output "$stage" --bin agent --bin server --bin auth_server
 python3 "$stage/tests/device_metadata_parity.py"
 AIC_TENANT_RELAY_MATRIX=1 python3 "$stage/tests/tenant_account_http.py"
 ```

@@ -19,11 +19,11 @@ if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[1-9][0-9]{0,4
 TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 MAX_COMPONENT = (1 << 21) - 1
 MANIFESTS = {
-    "agent/Cargo.toml": "ai-commander",
-    "agent/protocol/Cargo.toml": "ai-commander-protocol",
+    "Cargo.toml": "ai-commander",
+    "protocol/Cargo.toml": "ai-commander-protocol",
 }
 LOCKS = {
-    "agent/Cargo.lock": {"ai-commander", "ai-commander-protocol"},
+    "Cargo.lock": {"ai-commander", "ai-commander-protocol"},
 }
 
 

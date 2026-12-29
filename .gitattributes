@@ -2,3 +2,8 @@
 /scripts/install-remote-windows.ps1 text eol=lf
 /scripts/install-remote-linux-current.sh text eol=lf
 /scripts/install-remote-windows-current.ps1 text eol=lf
+
+# Canonical immutable historical installer snapshots, including on Windows.
+/scripts/install-remote-linux*.sh text eol=lf
+/scripts/install-remote-windows*.ps1 text eol=lf
+/scripts/release-templates/** text eol=lf

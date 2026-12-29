@@ -23,11 +23,11 @@ jobs:
           mkdir -p boot-evidence
           git rev-parse HEAD > boot-evidence/commit.txt
           git rev-parse HEAD^{tree} > boot-evidence/tree.txt
-          for path in agent/tests/systemd_boot_guest.py agent/tests/systemd_boot_vm.sh agent/scripts/install-linux.sh agent/src/bin/agent.rs agent/src/bin/agent/install.rs; do
+          for path in tests/systemd_boot_guest.py tests/systemd_boot_vm.sh scripts/install-linux.sh src/bin/agent.rs src/bin/agent/install.rs; do
             printf '%s %s\n' "$(git rev-parse "HEAD:$path")" "$path"
           done > boot-evidence/source-blobs.txt
           printf "%s %s\n" "$AIC_CLOUD_FIXTURE_COMMIT" cloud-peer >> boot-evidence/source-blobs.txt
-          printf "%s %s\n" "$(git -C "$AIC_CLOUD_FIXTURE_ROOT" rev-parse "HEAD:cloud/src/bin/server.rs")" cloud-peer/cloud/src/bin/server.rs >> boot-evidence/source-blobs.txt
+          printf "%s %s\n" "$(git -C "$AIC_CLOUD_FIXTURE_ROOT" rev-parse "HEAD:src/bin/server.rs")" cloud-peer/src/bin/server.rs >> boot-evidence/source-blobs.txt
       - run: rustup toolchain install 1.91.1 --profile minimal
       - run: rustup target add --toolchain 1.91.1 x86_64-unknown-linux-musl
       - name: Install disposable VM and static build prerequisites
@@ -37,9 +37,9 @@ jobs:
       - name: Build exact static pair from locked source
         run: |
           set -euo pipefail
-          cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent
-          cargo +1.91.1 build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --locked --release --target x86_64-unknown-linux-musl --bin server --example legacy_smoke
-          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-systemd" --profile release --triple x86_64-unknown-linux-musl --bin agent --bin server --bin examples/legacy_smoke
+          cargo +1.91.1 build --manifest-path Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent
+          cargo +1.91.1 build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/Cargo.toml" --locked --release --target x86_64-unknown-linux-musl --bin server --example legacy_smoke
+          python3 tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-systemd" --profile release --triple x86_64-unknown-linux-musl --bin agent --bin server --bin examples/legacy_smoke
           for f in agent server; do
             path="$RUNNER_TEMP/aic-mixed-systemd/target/x86_64-unknown-linux-musl/release/$f"
             file "$path"

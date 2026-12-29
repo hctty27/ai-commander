@@ -20,7 +20,7 @@ runs:
         python "$GITHUB_ACTION_PATH/prepare.py" --version "$CANDIDATE_VERSION" --output "$RUNNER_TEMP/windows-perf-baseline"
     - name: Actual same-host ordinary-account paired benchmark
       shell: powershell
-      working-directory: agent
+      working-directory: .
       env:
         CANDIDATE_VERSION: ${{ inputs.version }}
       run: |

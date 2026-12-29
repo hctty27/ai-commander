@@ -14,7 +14,7 @@ import shutil
 import stat
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_COMMIT = "f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4"
 # Every staged name has exactly one canonical build workspace.
 BINARIES = {
@@ -61,6 +61,33 @@ def copy(source, target, base):
     assert digest(source) == digest(target)
 
 
+def blob_id(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+
+
+def copy_tracked(source, target, checkout, oid, mode):
+    # Git for Windows may materialize CRLF for tracked text while the
+    # independent peer intentionally uses LF. Copy canonical committed bytes,
+    # not the checkout's automatic EOL conversion. Actual tracked edits are
+    # separately refused below, and canonical blob identity is verified.
+    regular(source, checkout)
+    raw = source.read_bytes()
+    if blob_id(raw) != oid:
+        canonical = git("cat-file", "blob", oid, cwd=checkout)
+        assert b"\0" not in raw and b"\0" not in canonical and (
+            (b"\r\n" not in canonical and raw == canonical.replace(b"\n", b"\r\n")) or
+            (b"\r\n" not in raw and canonical == raw.replace(b"\n", b"\r\n"))
+        ), f"unexpected working-tree bytes (not an exact LF/CRLF conversion): {source}"
+        raw = canonical
+    assert blob_id(raw) == oid, f"canonical Git blob mismatch: {source}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    assert not target.exists()
+    target.write_bytes(raw)
+    if os.name != "nt":
+        target.chmod(0o755 if mode == "100755" else 0o644)
+    assert target.read_bytes() == raw
+
+
 def stage(output, profile, triple, requested, upstream):
     root = ROOT.resolve(strict=True)
     assert output.is_absolute() and not output.exists()
@@ -70,7 +97,9 @@ def stage(output, profile, triple, requested, upstream):
     output.mkdir(mode=0o700)
     # The old fixtures sometimes read the package version, but this is not
     # a buildable combined Cargo workspace. Never run cargo in this stage.
-    copy(root / "agent/Cargo.toml", output / "Cargo.toml", root)
+    assert not git("diff", "--name-only", "HEAD", "--", "Cargo.toml").strip()
+    copy_tracked(root / "Cargo.toml", output / "Cargo.toml", root,
+                 git("rev-parse", "HEAD:Cargo.toml").decode().strip(), "100644")
     peer = None
     peer_commit = None
     if os.environ.get("AIC_CLOUD_FIXTURE_ROOT"):
@@ -80,32 +109,42 @@ def stage(output, profile, triple, requested, upstream):
         assert git("rev-parse", "HEAD", cwd=peer).decode().strip() == peer_commit
         assert not output.is_relative_to(peer)
     assert peer or all(BINARIES[name] != "cloud" for name in requested), "cross-component fixture requires pinned peer"
-    groups = [(root, ["agent/tests", "agent/docs", "agent/scripts", "agent/assets"])]
+    # Root layout for both repos. The frozen, already-published pre-flatten
+    # Cloud commit remains a supported explicit compatibility fixture.
+    old_peer = "453ef13168dfd985a48bbbfa1cc0703972f2c7fe"
+    cloud_base = PurePosixPath("cloud") if peer_commit == old_peer else PurePosixPath(".")
+    groups = [(root, PurePosixPath("."), ["tests", "docs", "scripts", "assets"])]
     if peer:
-        groups.append((peer, ["cloud/tests", "cloud/docs", "cloud/scripts", "cloud/assets",
-                              "cloud/web", "cloud/frontend"]))
+        groups.append((peer, cloud_base, ["tests", "docs", "scripts", "assets", "web", "frontend"]))
+    # These top-level Agent project docs were never part of the previous
+    # mixed runtime fixture. Preserve Cloud's own help and project docs.
+    project_docs = {"docs/release.md", "docs/ci-component-scope.md", "docs/v0.3.0.md",
+                    "docs/技术评估与版本路线图.md"}
     sources = {}
-    for checkout, prefixes in groups:
+    for checkout, layout, directories in groups:
+        prefixes = [(layout / d).as_posix() for d in directories]
         assert not git("diff", "--name-only", "HEAD", "--", *prefixes, cwd=checkout).strip(), "tracked fixture source changed"
-        tracked = git("ls-files", "-z", "--", *prefixes, cwd=checkout).decode("utf-8").split("\0")
-        for name in sorted(filter(None, tracked)):
+        tracked = git("ls-tree", "-r", "-z", "HEAD", "--", *prefixes, cwd=checkout).decode("utf-8").split("\0")
+        for entry in sorted(filter(None, tracked)):
+            metadata, name = entry.split("\t", 1)
+            mode, kind, oid = metadata.split()
+            assert kind == "blob" and mode in ("100644", "100755") and re.fullmatch(r"[a-f0-9]{40}", oid)
             rel = PurePosixPath(name)
             assert not rel.is_absolute() and ".." not in rel.parts
-            owner, *rest = rel.parts
-            destination = PurePosixPath(*rest).as_posix()
-            if destination == "tests/workspace-relocation.json":
+            destination = rel.relative_to(layout).as_posix()
+            if destination == "tests/workspace-relocation.json" or (checkout == root and destination in project_docs):
                 continue
             original = checkout / rel
             regular(original, checkout)
             if destination in sources:
-                prior, _ = sources[destination]
-                if digest(prior) != digest(original):
+                prior, prior_checkout, prior_oid, prior_mode = sources[destination]
+                if prior_oid != oid or prior_mode != mode:
                     assert destination in AGENT_DOCS, f"divergent duplicate fixture: {destination}"
-                    assert prior.is_relative_to(root / "agent"), f"unexpected docs owner: {destination}"
+                    assert prior_checkout == root, f"unexpected docs owner: {destination}"
                 continue
-            sources[destination] = (original, checkout)
-    for name, (original, checkout) in sources.items():
-        copy(original, output / name, checkout)
+            sources[destination] = (original, checkout, oid, mode)
+    for name, (original, checkout, oid, mode) in sources.items():
+        copy_tracked(original, output / name, checkout, oid, mode)
     target = Path("target") / (triple or "") / profile
     evidence = {}
     suffix = ".exe" if os.name == "nt" else ""
@@ -113,12 +152,13 @@ def stage(output, profile, triple, requested, upstream):
         owner = BINARIES[name]
         binary = Path(name + suffix)
         checkout = peer if owner == "cloud" else root
-        source = checkout / owner / target / binary
+        layout = cloud_base if owner == "cloud" else PurePosixPath(".")
+        source = checkout / layout / target / binary
         destination = output / target / binary
         copy(source, destination, checkout)
         evidence[name] = {
             "workspace": owner,
-            "source": (Path(owner) / target / binary).as_posix(),
+            "source": (Path(layout) / target / binary).as_posix(),
             "sha256": digest(destination),
             "size": destination.stat().st_size,
         }

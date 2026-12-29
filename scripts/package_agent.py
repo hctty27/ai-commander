@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and independently verify immutable Agent-only release artifacts.
 
-The caller supplies the exact exported agent/ tree and source provenance
+The caller supplies the exact exported repository tree and source provenance
 from the release workflow; this script never reads Cloud source, creates a
 tag, publishes a release, or downloads a package.
 """

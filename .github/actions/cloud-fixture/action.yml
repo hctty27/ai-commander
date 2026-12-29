@@ -1,21 +1,22 @@
 name: Pinned public Cloud compatibility fixture
-description: Check out an immutable Cloud source peer only in explicitly cross-component tests.
+description: Fetch an immutable Cloud source peer outside the Agent workspace only in explicit cross-component tests.
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v4
-      with:
-        repository: hctty27/ai-commander-cloud
-        ref: 453ef13168dfd985a48bbbfa1cc0703972f2c7fe
-        path: cloud-peer
-        persist-credentials: false
-    - name: Verify exact fixture source and record its identity
+    - name: Fetch and verify the exact public Cloud source in an independent directory
       shell: bash
       run: |
         set -euo pipefail
-        peer="$GITHUB_WORKSPACE/cloud-peer"
-        expected=453ef13168dfd985a48bbbfa1cc0703972f2c7fe
+        peer="$RUNNER_TEMP/aic-cloud-peer"
+        expected=c8ce0603735c5a9283310054e787ccbffe6c2617
+        test ! -e "$peer"
+        git init --quiet "$peer"
+        git -C "$peer" config core.autocrlf false
+        git -C "$peer" config core.eol lf
+        git -C "$peer" fetch --no-tags --depth=1 https://github.com/hctty27/ai-commander-cloud.git "$expected"
+        test "$(git -C "$peer" rev-parse FETCH_HEAD)" = "$expected"
+        git -C "$peer" checkout --quiet --detach FETCH_HEAD
         test "$(git -C "$peer" rev-parse HEAD)" = "$expected"
-        git -C "$peer" diff --exit-code HEAD -- cloud/
-        test -f "$peer/cloud/Cargo.toml"
+        git -C "$peer" diff --exit-code HEAD --
+        test -f "$peer/Cargo.toml"
         printf 'AIC_CLOUD_FIXTURE_ROOT=%s\nAIC_CLOUD_FIXTURE_COMMIT=%s\n' "$peer" "$expected" >> "$GITHUB_ENV"

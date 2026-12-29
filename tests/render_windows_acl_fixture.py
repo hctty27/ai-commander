@@ -5,7 +5,7 @@ import pathlib
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / ".github/scripts"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / ".github/scripts"))
 import build_release_channel as channel
 
 zip_path, package, source, origin, output = sys.argv[1:]
