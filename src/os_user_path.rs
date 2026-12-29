@@ -9,9 +9,9 @@ mod platform;
 #[cfg(windows)]
 #[path = "os_user_path_windows.rs"]
 mod platform;
-pub(crate) use platform::OsUserPathContext;
 #[cfg(windows)]
 pub(crate) use platform::WindowsOsUserTextOrigin;
+pub(crate) use platform::{OsUserPathContext, TransferTemp};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OsUserPathIntent {

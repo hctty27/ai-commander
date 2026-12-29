@@ -106,7 +106,7 @@ jobs:
           trap 'rm -rf "$d"' EXIT
           cat > "$d/Dockerfile" <<'DOCKER'
           FROM ubuntu:24.04
-          RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl ca-certificates && rm -rf /var/lib/apt/lists/*
           RUN useradd -m -u 1001 aic-proof
           DOCKER
           docker build -t aic-agent-native-proof "$d"
@@ -115,6 +115,7 @@ jobs:
             printf "%s\n" "$nonce" > /run/aic-disposable-root-proof
             chmod 0644 /run/aic-disposable-root-proof
             runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/file_transfer_runtime.py /proof/target/debug/agent
             env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
             rm /run/aic-disposable-root-proof
           '
@@ -148,6 +149,24 @@ jobs:
           cargo build --locked --bins --example file_view_reference
           cargo test --locked --workspace --lib -- --skip actual_os_user_held_file_kernel
           cargo test --locked --test windows_state_runtime_probe --test windows_state_history_probe -- --nocapture
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate disposable file transfer runtime TLS fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B tests/file_transfer_runtime.py target/debug/agent.exe --generate-tls --tls-dir "$RUNNER_TEMP/transfer-tls"
+      - name: Actual ordinary Windows binary file transfer runtime
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $messages = @(cargo test --locked --lib --no-run --message-format json)
+          if ($LASTEXITCODE) { throw 'native transfer harness build failed' }
+          $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+          if ($harness.Count -ne 1) { throw 'expected exact transfer harness' }
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls" -TransferHarness $harness[0]
 
   ci-result:
     if: always()

@@ -15,6 +15,12 @@ mod edit;
 mod excel_edit;
 #[cfg(feature = "device-runtime")]
 mod excel_read;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod file_transfer_direct;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod file_transfer_kernel;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod file_transfer_runtime;
 #[cfg(feature = "device-runtime")]
 mod file_view;
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]

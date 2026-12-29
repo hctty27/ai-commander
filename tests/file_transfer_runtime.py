@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Actual installed ordinary-account Agent, synthetic authenticated TLS relay.
+No production credentials or paths. Binary file traffic is never JSON/base64.
+"""
+import argparse, base64, hashlib, http.server, json, os, pathlib, secrets, ssl, struct, subprocess, sys, tempfile, threading, uuid
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
+from tls_fixture import ca,leaf
+CHUNK=1024*1024
+MAGIC=b'AICFTB1\0'
+def new_id():return str(uuid.uuid4())
+def secret():return secrets.token_urlsafe(32)
+def digest(data):return hashlib.sha256(data).hexdigest()
+def check(value,label):
+    assert value,label
+    print('PASS '+label,flush=True)
+def tls(path):
+    path.mkdir(parents=True,exist_ok=True)
+    c,k=ca(path,'transfer-ca');cert,key=leaf(path,c,k,'transfer-leaf');return c,cert,key
+def encode(ctx,kind,offset,payload):
+    g=ctx['access_grant'];mode=1 if g['mode']=='full_current_account_v1' else 2
+    return MAGIC+bytes((kind,mode,0,0))+b''.join(uuid.UUID(v).bytes for v in (ctx['device_id'],ctx['session_generation'],ctx['transfer_id'],ctx['request_id'],g['grant_id']))+struct.pack('!Q',g['epoch'])+bytes.fromhex(g['client_id_digest'])+struct.pack('!QI',offset,len(payload))+payload
+def decode(frame,ctx,kind,offset):
+    assert len(frame)>144 and len(frame)<=144+CHUNK
+    assert frame[:144]==encode(ctx,kind,offset,frame[144:])[:144],'raw binary header stamp mismatch'
+    return frame[144:]
+class Proof:
+    def __init__(self,root,cert,key):
+        self.root=root;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
+        self.grant={'mode':'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
+        self.scenario=None;self.errors=[];self.results=[];self.pairs=0;self.sockets=0
+        self.data=(bytes(range(256))*4096)*2+b'\x00\xff\x80\x00tail'
+        self.path=root/'cwd'/'source.bin';self.path.write_bytes(self.data)
+        proof=self
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version='HTTP/1.1'
+            def log_message(self,*args):pass
+            def post_reply(self,status,body):
+                data=json.dumps(body).encode();self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.send_header('Connection','close');self.end_headers();self.wfile.write(data);self.close_connection=True
+            def do_POST(self):
+                try:
+                    n=int(self.headers['Content-Length']);assert 0<n<4096
+                    body=json.loads(self.rfile.read(n))
+                    if self.path=='/device/start':
+                        assert set(body)=={'name','code_challenge','requested_access'} and body['requested_access']=='full_current_account_v1'
+                        proof.challenge=body['code_challenge'];self.post_reply(200,{'device_code':proof.code,'user_code':'A0123456789B','expires_in':300,'interval':2,'requested_access':'full_current_account_v1'})
+                    elif self.path=='/device/poll':
+                        assert body['device_code']==proof.code and body['requested_access']=='full_current_account_v1'
+                        assert base64.urlsafe_b64encode(hashlib.sha256(body['code_verifier'].encode()).digest()).decode().rstrip('=')==proof.challenge
+                        proof.pairs+=1;self.post_reply(200,{'device_id':proof.device,'device_token':proof.token,'access_grant':proof.grant})
+                    else:raise AssertionError('unrecognized fixture route')
+                except Exception as e:proof.errors.append(str(e));self.post_reply(400,{'error':'fixture refused'})
+            def send_frame(self,opcode,raw):
+                n=len(raw);head=bytes([128|opcode,n]) if n<126 else bytes([128|opcode,126])+struct.pack('!H',n) if n<=65535 else bytes([128|opcode,127])+struct.pack('!Q',n)
+                self.wfile.write(head+raw);self.wfile.flush()
+            def send(self,value):self.send_frame(1,json.dumps(value,separators=(',',':')).encode())
+            def recv(self):
+                h=self.rfile.read(2)
+                if not h:return None,None
+                assert len(h)==2 and h[0]&128 and h[1]&128
+                n=h[1]&127
+                if n==126:n=struct.unpack('!H',self.rfile.read(2))[0]
+                if n==127:n=struct.unpack('!Q',self.rfile.read(8))[0]
+                assert n<=2*1024*1024
+                mask=self.rfile.read(4);raw=self.rfile.read(n);assert len(raw)==n
+                return h[0]&15,bytes(b^mask[i%4] for i,b in enumerate(raw))
+            def recv_json(self):
+                op,data=self.recv();assert op==1;return json.loads(data)
+            def do_GET(self):
+                try:
+                    assert self.path=='/agent' and self.headers.get_all('Authorization')==['Bearer '+proof.token]
+                    assert self.headers.get_all('x-aic-handshake')==['full_grant_runtime_v1']
+                    assert self.headers.get_all('x-aic-file-transfer')==['file_transfer_v1']
+                    assert self.headers.get_all('x-aic-file-transfer-binary')==['file_transfer_binary_v1']
+                    proof.sockets+=1
+                    accept=base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                    self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept)
+                    if proof.scenario!='old':
+                        self.send_header('x-aic-file-transfer','file_transfer_v1');self.send_header('x-aic-file-transfer-binary','file_transfer_binary_v1')
+                    self.end_headers();self.close_connection=True;self.connection.settimeout(40)
+                    hello=self.recv_json();assert hello['type']=='full_runtime_hello_v1' and hello['device_id']==proof.device and hello['access_grant']==proof.grant
+                    generation=new_id();challenge=dict(hello,type='full_runtime_challenge_v1',server_nonce=secret(),session_generation=generation)
+                    self.send(challenge);assert self.recv_json()==dict(challenge,type='full_runtime_ready_v1')
+                    self.send(dict(challenge,type='full_runtime_activated_v1'));assert self.recv_json()==dict(challenge,type='full_runtime_confirm_active_v1')
+                    self.send(dict(challenge,type='full_runtime_ready_ack_v1'))
+                    stamp={'device_id':proof.device,'access_grant':proof.grant,'session_generation':generation}
+                    def ctx(tid,rid=None):return dict(stamp,transfer_id=tid,request_id=rid or new_id())
+                    def reply(c,kind):
+                        envelope=self.recv_json();assert envelope['type']=='file_transfer_response_v1' and envelope['context']==c
+                        r=envelope['result'];assert r['kind']==kind,(r,kind);return r
+                    def control(tid,op,kind='status',**args):
+                        c=ctx(tid);self.send({'type':'file_transfer_request_v1','context':c,'operation':{'kind':op,**args}});return reply(c,kind)
+                    def raw_read(tid,offset,limit):
+                        c=ctx(tid);self.send({'type':'file_transfer_request_v1','context':c,'operation':{'kind':'read','offset':offset,'limit':limit}})
+                        op,data=self.recv();assert op==2,'source data must be raw binary WSS, not JSON';return decode(data,c,1,offset)
+                    def raw_write(tid,offset,payload,kind='ack',rid=None):
+                        c=ctx(tid,rid);self.send_frame(2,encode(c,2,offset,payload));return reply(c,kind)
+                    def personal():
+                        j=dict(stamp,id=new_id(),tool='read_file',args={'path':str(proof.root/'cwd'/'sentinel.txt')});self.send(j);r=self.recv_json();assert r['id']==j['id'] and 'PERSONAL SENTINEL' in str(r['result'])
+                    personal()
+                    if proof.scenario=='old':proof.results.append('old Cloud without transfer negotiation personal unchanged');self.send_frame(8,struct.pack('!H',1000));return
+                    payload=proof.data;size=len(payload);sha=digest(payload)
+                    if proof.scenario=='bad-stamp':
+                        tid=new_id();target=proof.root/'cwd'/'bad-stamp.bin';control(tid,'open_write','opened',path=str(target),size=size,sha256=sha,overwrite=False)
+                        c=ctx(tid);c['session_generation']=new_id();self.send_frame(2,encode(c,2,0,payload[:100]));op,_=self.recv();assert op is None or op==8;assert not target.exists();proof.results.append('wrong binary session stamp refused and no published file');return
+                    tid=new_id();opened=control(tid,'open_read','opened',path=str(proof.path));assert opened=={'kind':'opened','role':'source','size':size,'sha256':sha,'offset':0}
+                    offset=0
+                    while offset<size:
+                        block=raw_read(tid,offset,CHUNK);assert block==payload[offset:offset+len(block)] and 0<len(block)<=CHUNK;offset+=len(block)
+                    assert raw_read(tid,0,31)==payload[:31]
+                    done=control(tid,'finish','finished');assert done=={'kind':'finished','size':size,'sha256':sha,'committed':False}
+                    tid=new_id();target=proof.root/'cwd'/'dest.bin';opened=control(tid,'open_write','opened',path=str(target),size=size,sha256=sha,overwrite=False);assert opened['offset']==0 and not target.exists()
+                    rid=new_id();assert raw_write(tid,0,payload[:CHUNK],rid=rid)['offset']==CHUNK
+                    assert raw_write(tid,0,payload[:CHUNK],kind='error',rid=rid)['code']=='stale'
+                    assert raw_write(tid,0,payload[:CHUNK])['offset']==CHUNK
+                    assert raw_write(tid,0,b'wrong',kind='error')['code'] in ('offset_mismatch','io_failure','permission_denied')
+                    assert control(tid,'status')['offset']==CHUNK and not target.exists()
+                    assert control(tid,'direct_status','error')['code']=='unsupported'
+                    offset=CHUNK
+                    while offset<size:
+                        block=payload[offset:offset+CHUNK];offset=raw_write(tid,offset,block)['offset'];assert not target.exists()
+                    done=control(tid,'finish','finished');assert done['committed'] and done['sha256']==sha and target.read_bytes()==payload
+                    assert control(tid,'finish','finished')==done
+                    tid=new_id();assert control(tid,'open_write','error',path=str(target),size=size,sha256=sha,overwrite=True)['code']=='unsupported'
+                    tid=new_id();control(tid,'open_write','error',path=str(target),size=size,sha256=sha,overwrite=False);assert target.read_bytes()==payload
+                    tid=new_id();partial=proof.root/'cwd'/'cancel.bin';control(tid,'open_write','opened',path=str(partial),size=size,sha256=sha,overwrite=False);raw_write(tid,0,payload[:CHUNK]);control(tid,'cancel','cancelled');assert not partial.exists()
+                    tid=new_id();bad=proof.root/'cwd'/'bad-hash.bin';control(tid,'open_write','opened',path=str(bad),size=3,sha256=digest(b'yes'),overwrite=False);raw_write(tid,0,b'bad');control(tid,'finish','error');assert not bad.exists();control(tid,'cancel','cancelled')
+                    tid=new_id();empty=proof.root/'cwd'/'empty.bin';control(tid,'open_write','opened',path=str(empty),size=0,sha256=digest(b''),overwrite=False);assert control(tid,'finish','finished')['committed'] and empty.read_bytes()==b''
+                    tid=new_id();control(tid,'open_read','error',path=str(proof.root/'install'/'os-user-pair.json'))
+                    personal();proof.results.append('binary 1MiB chunks, exact retry/offset, SHA, no-clobber, cancel/zero, protected path and legacy tool unchanged');self.send_frame(8,struct.pack('!H',1000))
+                except Exception as e:proof.errors.append(f'{proof.scenario}: {e or type(e).__name__}')
+        self.server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(cert,key);self.server.socket=context.wrap_socket(self.server.socket,server_side=True)
+        self.origin=f'https://127.0.0.1:{self.server.server_address[1]}';self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+    def close(self):self.server.shutdown();self.server.server_close();self.thread.join(5)
+def main():
+    p=argparse.ArgumentParser();p.add_argument('agent',type=pathlib.Path);p.add_argument('--tls-dir',type=pathlib.Path);p.add_argument('--generate-tls',action='store_true');a=p.parse_args()
+    if a.generate_tls:assert a.tls_dir is not None;tls(a.tls_dir);return
+    if os.name!='nt':assert os.geteuid()!=0,'ordinary Linux account required'
+    binary=a.agent.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix='aic-file-transfer-test-') as temp:
+        root=pathlib.Path(temp).resolve();cwd=root/'cwd';cwd.mkdir();(cwd/'sentinel.txt').write_text('PERSONAL SENTINEL\n',encoding='utf-8')
+        if a.tls_dir:c,cert,key=(a.tls_dir/'transfer-ca.pem',a.tls_dir/'transfer-leaf.pem',a.tls_dir/'transfer-leaf.key')
+        else:c,cert,key=tls(root/'tls')
+        proof=Proof(root,cert,key)
+        try:
+            prefix=root/'install';env=dict(os.environ,AIC_TLS_CA=str(c.resolve()))
+            def run(args,success=True):
+                result=subprocess.run(list(map(str,args)),env=env,capture_output=True,text=True,timeout=120)
+                assert (result.returncode==0)==success,(args[1],result.returncode,result.stderr[:200]);return result
+            run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','os-user','--confirm-os-user-access'])
+            agent=prefix/('agent.exe' if os.name=='nt' else 'agent');run([agent,'remote','--pair-os-user','--prefix',prefix]);pair=prefix/'os-user-pair.json';original=pair.read_bytes()
+            for scenario in ('old','binary','bad-stamp'):
+                proof.scenario=scenario;run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp');assert not proof.errors,proof.errors;assert pair.read_bytes()==original
+                check(bool(proof.results),proof.results.pop(0))
+            check(proof.pairs==1 and proof.sockets==3,'original pairing retained, exact legacy and native TLS sessions')
+        finally:proof.close()
+    print('PASS actual installed ordinary-account binary file transfer proof',flush=True)
+if __name__=='__main__':main()
