@@ -930,7 +930,21 @@ mod tests {
         let lab = Lab::new()?;
         for mib in [10u64, 100, 1024] {
             let size = mib * 1024 * 1024;
-            File::create(lab.root.join("source.bin"))?.set_len(size)?;
+            // Same non-sparse deterministic binary fixture as kernel benchmark.
+            {
+                use rand::{RngCore, SeedableRng};
+                let mut rng = rand::rngs::StdRng::seed_from_u64(mib);
+                let mut file = File::create(lab.root.join("source.bin"))?;
+                let mut buf = vec![0; CHUNK];
+                let mut remaining = size;
+                while remaining != 0 {
+                    let n = remaining.min(buf.len() as u64) as usize;
+                    rng.fill_bytes(&mut buf[..n]);
+                    file.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                }
+                file.sync_all()?;
+            }
             let total = Instant::now();
             let (source, sink) = lab.prepare()?;
             let (transfer_id, source_id, dest_id, secret) = identity();

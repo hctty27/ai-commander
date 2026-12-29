@@ -160,7 +160,13 @@ jobs:
           python -B tests/file_transfer_runtime.py target/debug/agent.exe --generate-tls --tls-dir "$RUNNER_TEMP/transfer-tls"
       - name: Actual ordinary Windows binary file transfer runtime
         shell: powershell
-        run: ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $messages = @(cargo test --locked --lib --no-run --message-format json)
+          if ($LASTEXITCODE) { throw 'native transfer harness build failed' }
+          $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+          if ($harness.Count -ne 1) { throw 'expected exact transfer harness' }
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls" -TransferHarness $harness[0]
 
   ci-result:
     if: always()

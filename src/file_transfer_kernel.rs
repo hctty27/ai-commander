@@ -606,22 +606,44 @@ mod tests {
         for mib in [10u64, 100, 1024] {
             let size = mib * 1024 * 1024;
             let input = f.root.join("bench.source");
-            File::create(&input)?.set_len(size)?;
+            // Real allocated regular file, deterministic non-sparse binary.
+            // Generate outside the measured interval with bounded memory.
+            {
+                use rand::{RngCore, SeedableRng};
+                let mut rng = rand::rngs::StdRng::seed_from_u64(mib);
+                let mut file = File::create(&input)?;
+                let mut buf = vec![0; CHUNK_BYTES];
+                let mut remaining = size;
+                while remaining != 0 {
+                    let n = remaining.min(buf.len() as u64) as usize;
+                    rng.fill_bytes(&mut buf[..n]);
+                    file.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                }
+                file.sync_all()?;
+            }
             let start = Instant::now();
             let mut source = f.kernel()?;
             let metadata = source.open_read("bench.source")?;
+            let open_ms = start.elapsed().as_secs_f64() * 1000.0;
             let mut sink = f.kernel()?;
             sink.open_write("bench.sink", size, &metadata.sha256, false)?;
             let mut offset = 0;
+            let mut chunk_ms = Vec::new();
             while offset < size {
+                let chunk_start = Instant::now();
                 let bytes = source.read(offset, CHUNK_BYTES as u32)?;
                 offset = sink.write(offset, &bytes)?;
+                chunk_ms.push(chunk_start.elapsed().as_secs_f64() * 1000.0);
             }
+            chunk_ms.sort_by(f64::total_cmp);
+            let p50 = chunk_ms[(chunk_ms.len() - 1) / 2];
+            let p95 = chunk_ms[((chunk_ms.len() - 1) * 95) / 100];
             source.finish()?;
             sink.finish()?;
             assert_eq!(fs::metadata(f.root.join("bench.sink"))?.len(), size);
             println!(
-                "NATIVE_BENCH {mib}MiB {:.3}s {:.2}MiB/s",
+                "NATIVE_BENCH {mib}MiB {:.3}s {:.2}MiB/s open_ms={open_ms:.3} chunk_p50_ms={p50:.3} chunk_p95_ms={p95:.3}",
                 start.elapsed().as_secs_f64(),
                 mib as f64 / start.elapsed().as_secs_f64()
             );
