@@ -107,7 +107,7 @@ def cmd_keygen(args: argparse.Namespace) -> None:
     print("  1. Store the private key PEM as GitHub secret RELEASE_SIGNING_KEY_PEM")
     print("     (keep an offline backup and do NOT commit the PEM file).")
     print("  2. Paste the public key array into agent/src/web_update.rs (POLICY)")
-    print("     and cloud/src/web_update.rs (RELEASE).")
+    print("     and ai-commander-cloud cloud/src/web_update.rs (RELEASE).")
 
 
 def cmd_sign(args: argparse.Namespace) -> None:

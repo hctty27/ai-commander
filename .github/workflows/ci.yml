@@ -24,8 +24,6 @@ jobs:
     outputs:
       agent-linux: ${{ steps.paths.outputs.agent-linux }}
       agent-windows: ${{ steps.paths.outputs.agent-windows }}
-      cloud: ${{ steps.paths.outputs.cloud }}
-      frontend: ${{ steps.paths.outputs.frontend }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -121,75 +119,6 @@ jobs:
             rm /run/aic-disposable-root-proof
           '
 
-  cloud-linux:
-    needs: scope
-    if: needs.scope.outputs.cloud == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:19
-        env:
-          POSTGRES_USER: aic_ci
-          POSTGRES_PASSWORD: aic_disposable_ci
-          POSTGRES_DB: aic_migrate
-        ports:
-          - 5432/tcp
-        options: >-
-          --health-cmd "pg_isready -U aic_ci -d aic_migrate"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 20
-    defaults:
-      run:
-        working-directory: cloud
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.91.1
-        with:
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: cloud
-      - name: Check formatting and run Cloud tests
-        run: |
-          cargo fmt --all -- --check
-          cargo test --locked --lib
-          cargo build --locked --bins
-
-      - name: Test fresh PostgreSQL and offline SQLite migration
-        env:
-          AIC_POSTGRES_TLS: disable
-          AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
-          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_migrate
-        run: |
-          set -euo pipefail
-          docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
-          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
-          cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
-          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
-          AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
-          # The existing published Agent is intentionally unchanged. Pin and
-          # verify the official v0.3.8 executable for actual relay/MCP testing.
-          curl -fsSL --retry 3 https://github.com/hctty27/ai-commander/releases/download/v0.3.8/ai-commander-v0.3.8-linux-x86_64-agent.tar.gz -o "$RUNNER_TEMP/aic-pg-agent.tar.gz"
-          echo "c4950c496e848b927658946fbb7bf7a9d8d8685028e688c3ef801a82d89e24d3  $RUNNER_TEMP/aic-pg-agent.tar.gz" | sha256sum -c -
-          python3 - "$RUNNER_TEMP/aic-pg-agent.tar.gz" <<'PY_AGENT'
-          import hashlib,pathlib,sys,tarfile
-          with tarfile.open(sys.argv[1],"r:gz") as t:
-              rows=[m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="agent"]
-              assert len(rows)==1
-              b=t.extractfile(rows[0]).read()
-          assert hashlib.sha256(b).hexdigest()=="c7ae067e0e6d991c639ffd19399c4eb620b0b75a5fcf044277940798d199d5aa"
-          p=pathlib.Path("target/debug/agent")
-          p.write_bytes(b);p.chmod(0o755)
-          PY_AGENT
-          AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
-
   agent-windows:
     needs: scope
     if: needs.scope.outputs.agent-windows == 'true'
@@ -220,39 +149,17 @@ jobs:
           cargo test --locked --workspace --lib -- --skip actual_os_user_held_file_kernel
           cargo test --locked --test windows_state_runtime_probe --test windows_state_history_probe -- --nocapture
 
-  frontend:
-    needs: scope
-    if: needs.scope.outputs.frontend == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.24.0'
-          cache: npm
-          cache-dependency-path: cloud/frontend/package-lock.json
-      - working-directory: cloud/frontend
-        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
-      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
-
   ci-result:
     if: always()
-    needs: [scope, agent-linux, agent-windows, cloud-linux, frontend]
+    needs: [scope, agent-linux, agent-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       SCOPE_RESULT: ${{ needs.scope.result }}
       AGENT_LINUX: ${{ needs.scope.outputs.agent-linux }}
       AGENT_WINDOWS: ${{ needs.scope.outputs.agent-windows }}
-      CLOUD: ${{ needs.scope.outputs.cloud }}
-      FRONTEND: ${{ needs.scope.outputs.frontend }}
       LINUX_RESULT: ${{ needs.agent-linux.result }}
       WINDOWS_RESULT: ${{ needs.agent-windows.result }}
-      CLOUD_RESULT: ${{ needs.cloud-linux.result }}
-      FRONTEND_RESULT: ${{ needs.frontend.result }}
     steps:
       - name: Assert selected jobs passed
         shell: bash
@@ -267,5 +174,3 @@ jobs:
           }
           check "$AGENT_LINUX" "$LINUX_RESULT"
           check "$AGENT_WINDOWS" "$WINDOWS_RESULT"
-          check "$CLOUD" "$CLOUD_RESULT"
-          check "$FRONTEND" "$FRONTEND_RESULT"

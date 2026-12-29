@@ -93,31 +93,6 @@ jobs:
         run: ./tests/windows_component_update_standard_account.ps1 -Agent "$env:RUNNER_TEMP/windows-component/test-agent.exe" -Fixture "$env:RUNNER_TEMP/windows-component"
       - run: cargo fmt --all -- --check
 
-  integration-cloud:
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd && (inputs.component == 'cloud' || inputs.component == 'all' || inputs.component == '') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: cloud
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.91.1
-        with:
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: cloud
-      - run: cargo test --locked --lib
-      - run: cargo fmt --all -- --check
-        if: always()
-
   integration-cli:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -196,16 +171,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/cloud-fixture
       - uses: dtolnay/rust-toolchain@1.91.1
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             agent
-            cloud
+            cloud-peer/cloud
       - name: Build both independent workspaces and stage immutable fixtures
         run: |
           AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
-          cargo build --locked --manifest-path cloud/Cargo.toml --bin server --bin auth_server
+          cargo build --locked --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --bin server --bin auth_server
           python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed" --bin agent --bin server --bin auth_server
           chmod 0755 "$RUNNER_TEMP/mixed"
       - name: Verify both accounts and native device isolation
@@ -245,36 +221,6 @@ jobs:
             rm /run/aic-disposable-root-proof
           '
 
-  integration-dashboard:
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd && (inputs.component == 'cloud' || inputs.component == 'all' || inputs.component == '') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.24.0'
-          cache: npm
-          cache-dependency-path: cloud/frontend/package-lock.json
-      - working-directory: cloud/frontend
-        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
-      - run: git diff --exit-code -- cloud/web/dashboard.js cloud/web/dashboard.css cloud/web/dashboard.js.gz cloud/web/dashboard.js.br cloud/web/dashboard.css.gz cloud/web/dashboard.css.br cloud/web/dashboard_etags.rs
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Browser language, preference and exact clipboard commands
-        run: |
-          python -m pip install playwright==1.62.0
-          python -m playwright install --with-deps chromium webkit
-          python cloud/tests/dashboard_update.py
-          python cloud/tests/dashboard_installer_locale.py
-
   integration-signed-web-update:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -287,6 +233,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/cloud-fixture
       - uses: dtolnay/rust-toolchain@1.91.1
         with:
           components: rustfmt
@@ -295,7 +242,8 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/fixture"
           mkdir "$work"
-          git archive HEAD agent cloud | tar -xf - -C "$work"
+          git archive HEAD agent | tar -xf - -C "$work"
+          git -C "$AIC_CLOUD_FIXTURE_ROOT" archive "$AIC_CLOUD_FIXTURE_COMMIT" cloud | tar -xf - -C "$work"
           cd "$work"
           python3 cloud/tests/stage_web_update_fixture.py
           AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
@@ -304,9 +252,9 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fixture"
-          mkdir -p agent/target/debug cloud/target/debug
+          mkdir -p agent/target/debug "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug"
           cp "$work"/agent/target/debug/agent agent/target/debug/
-          cp "$work"/cloud/target/debug/{server,auth_server} cloud/target/debug/
+          cp "$work"/cloud/target/debug/{server,auth_server} "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug/"
           python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed" --bin agent --bin server --bin auth_server
           cd "$work"
           python3 -u - <<'PY' &
@@ -338,13 +286,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/cloud-fixture
       - uses: dtolnay/rust-toolchain@1.91.1
       - name: Isolated independently versioned signed update fixture
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fixture-component"
           mkdir "$work"
-          git archive HEAD agent cloud | tar -xf - -C "$work"
+          git archive HEAD agent | tar -xf - -C "$work"
+          git -C "$AIC_CLOUD_FIXTURE_ROOT" archive "$AIC_CLOUD_FIXTURE_COMMIT" cloud | tar -xf - -C "$work"
           cd "$work"
           AIC_COMPONENT_RELEASE_FIXTURE=1 python3 cloud/tests/stage_web_update_fixture.py
           AIC_RELEASE_VERSION=v0.3.10 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
@@ -353,9 +303,9 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fixture-component"
-          mkdir -p agent/target/debug cloud/target/debug
+          mkdir -p agent/target/debug "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug"
           cp "$work"/agent/target/debug/agent agent/target/debug/
-          cp "$work"/cloud/target/debug/{server,auth_server} cloud/target/debug/
+          cp "$work"/cloud/target/debug/{server,auth_server} "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug/"
           python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed-component" --bin agent --bin server --bin auth_server
           cd "$work"
           python3 -u - <<'PYWEB' &
@@ -370,76 +320,6 @@ jobs:
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true' EXIT
           AIC_TEST_SIGNED_UPDATE=1 AIC_TEST_SIGNED_UPDATE_VERSION=v0.3.11 AIC_TENANT_RELAY_MATRIX=1 python3 -u "$RUNNER_TEMP/mixed-component/tests/tenant_account_http.py"
-
-  dashboard-browser:
-    defaults:
-      run:
-        working-directory: cloud
-    if: ${{ !inputs.real_systemd && (inputs.component == 'cloud' || inputs.component == 'all' || inputs.component == '') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        engine: [chromium, webkit]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python3 -m pip install mcp==1.29.0 playwright==1.62.0
-      - run: python3 -m playwright install --with-deps ${{ matrix.engine }}
-      - name: Slow session, early theme and accessible theme controls
-        run: python3 -u tests/dashboard_session_theme.py ${{ matrix.engine }}
-      - name: App-owned field validation and actual pairing code format
-        run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
-      - name: Connector, inline copy/refresh feedback, top errors and platform icons
-        run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
-      - name: Actual authorized-client cards, expiry, extension and revoke
-        run: python3 -u tests/dashboard_authorized_clients.py ${{ matrix.engine }}
-      - name: Actual device confirmation dialogs
-        run: python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
-      - name: Full and legacy owner pairing contract (synthetic API)
-        run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
-      - name: Actual dashboard screenshots, 1440/390/320, both languages and system themes
-        run: python3 -u tests/dashboard_apple_preview.py ${{ matrix.engine }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: apple-dashboard-${{ matrix.engine }}-simulated-preview
-          path: cloud/apple-dashboard-preview/*.png
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
-        if: always() && matrix.engine == 'chromium'
-        with:
-          name: apple-dashboard-review-simulated
-          path: |
-            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-dashboard.png
-            cloud/apple-dashboard-preview/chromium-1440-zh-CN-dark-dashboard.png
-            cloud/apple-dashboard-preview/chromium-390-zh-CN-light-dashboard.png
-            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-dashboard.png
-            cloud/apple-dashboard-preview/chromium-1440-zh-CN-light-signin.png
-            cloud/apple-dashboard-preview/chromium-390-zh-CN-dark-signin.png
-          if-no-files-found: warn
-      - name: Actual rendered dashboard version notices in both locales and 320/390/desktop
-        run: python3 -u tests/dashboard_release_notice.py ${{ matrix.engine }}
-      - name: Existing desktop locale and session/copy behavior
-        if: matrix.engine == 'chromium'
-        run: python3 -u tests/dashboard_i18n.py
-      - name: Existing full mobile matrix and interactions
-        if: always()
-        run: python3 -u tests/dashboard_mobile.py ${{ matrix.engine }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: apple-dashboard-${{ matrix.engine }}-regression-screenshots
-          path: |
-            cloud/device-dialog-preview/*.png
-            cloud/dashboard-mobile-screenshots/*.png
-            cloud/aic-dashboard-*.png
-          if-no-files-found: warn
 
   linux-installer-v2-synthetic-v2:
     if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
@@ -526,7 +406,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd && inputs.component != 'cloud' }}
+    if: ${{ !inputs.real_systemd }}
     strategy:
       fail-fast: false
       matrix:
@@ -637,7 +517,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd && inputs.component != 'cloud' }}
+    if: ${{ !inputs.real_systemd }}
     strategy:
       fail-fast: false
       matrix:
@@ -773,6 +653,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/cloud-fixture
       - run: rustup toolchain install 1.91.1 --profile minimal --component rustfmt
       - uses: actions/cache@v4
         with:
@@ -781,8 +662,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             agent/target/debug
-            cloud/target/debug
-          key: aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock','agent/Cargo.toml','agent/protocol/Cargo.toml','cloud/Cargo.lock','cloud/Cargo.toml') }}
+            cloud-peer/cloud/target/debug
+          key: aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('agent/Cargo.lock','agent/Cargo.toml','agent/protocol/Cargo.toml','cloud-peer/cloud/Cargo.lock','cloud-peer/cloud/Cargo.toml') }}
           restore-keys: |
             aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
@@ -790,7 +671,7 @@ jobs:
         id: formatting
         shell: bash
         run: |
-          if cargo +1.91.1 fmt --manifest-path agent/Cargo.toml --all -- --check && cargo +1.91.1 fmt --manifest-path cloud/Cargo.toml --all -- --check; then
+          if cargo +1.91.1 fmt --manifest-path agent/Cargo.toml --all -- --check && cargo +1.91.1 fmt --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --all -- --check; then
             echo "passed=true" >> "$GITHUB_OUTPUT"
           else
             echo "passed=false" >> "$GITHUB_OUTPUT"
@@ -798,11 +679,11 @@ jobs:
       - name: Real authenticated WebSocket and REST metadata boundary
         run: |
           cargo +1.91.1 test --manifest-path agent/Cargo.toml -p ai-commander-protocol --locked --lib release_version_tests -- --nocapture
-          cargo +1.91.1 test --manifest-path cloud/Cargo.toml --locked --lib device_release_notice_tests -- --nocapture
+          cargo +1.91.1 test --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --locked --lib device_release_notice_tests -- --nocapture
       - name: Existing untagged client and MCP compatibility
         run: |
           env -u AIC_RELEASE_VERSION cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
-          cargo +1.91.1 build --manifest-path cloud/Cargo.toml --locked --bin server
+          cargo +1.91.1 build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --locked --bin server
           python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-untagged" --bin agent --bin server
           python3 -u "$RUNNER_TEMP/aic-mixed-untagged/tests/device_metadata_parity.py"
       - name: Actual explicit build stamp through real client pairing and connection

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise actual component renderer, signature validation and activation."""
 import base64
+import io
+import tarfile
 import json
 from pathlib import Path
 import tempfile
@@ -13,7 +15,7 @@ import sys
 import component_release as c
 from release import sequence, numbers, ROOT
 from build_release_channel import sign, pin, digest, MANIFEST_DOMAIN, openssl, write_tar, CHANNEL_DOMAIN
-from test_release import elf, pe, write, cmd, py
+from test_release import elf, pe, write, cmd, py, test_linux_receipt_order
 
 
 def envelope(key, public, version, artifacts):
@@ -40,22 +42,29 @@ def prove_independent_package_versions(root,key,public):
     source=root/"source";source.mkdir()
     # Workspace implementation versions intentionally differ from all public
     # component releases. The root validator still checks each Cargo lock.
-    versions={"ai-commander":"0.3.9","ai-commander-protocol":"0.3.8","ai-commander-cloud":"0.3.7"}
+    versions={"ai-commander":"0.3.9","ai-commander-protocol":"0.3.8"}
     for p,name in c.MANIFESTS.items():
         write(source,p,f'[package]\nname="{name}"\nversion="{versions[name]}"\n')
     for p,names in c.LOCKS.items():
         write(source,p,"".join(f'[[package]]\nname="{name}"\nversion="{versions[name]}"\n' for name in sorted(names)))
-    releases={"linux-agent":"v0.3.10","windows-agent":"v0.3.11","cloud":"v0.3.12"}
+    releases={"linux-agent":"v0.3.10","windows-agent":"v0.3.11"}
     for component,version in releases.items():
         write(source,c.COMPONENTS[component][0],version+"\n")
         assert c.validate(source,component,component+"-"+version)==version
         rejected(lambda:c.validate(source,component,component+"-v1.0.0"))
     for path in ("agent/scripts/install-linux.sh","agent/docs/device-install.md","agent/LICENSE",
-                 "agent/scripts/windows-boot-task.ps1","agent/scripts/windows-os-user-boot-task.ps1","agent/docs/windows-device-install.md",
-                 "cloud/README.md","cloud/docs/oauth-design.md","cloud/docs/database.md","cloud/docs/component-releases.md","cloud/LICENSE"):
+                 "agent/scripts/windows-boot-task.ps1","agent/scripts/windows-os-user-boot-task.ps1","agent/docs/windows-device-install.md"):
         write(source,path,"synthetic fixture: "+path+"\n")
     cmd("git","init","-q",cwd=source);cmd("git","add",".",cwd=source)
     cmd("git","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","fixture",cwd=source)
+    # Keep canonical Git blob bytes identical across Windows and Linux verification.
+    def archive_script(*options):
+        raw = subprocess.check_output(["git", *options, "archive", "HEAD:agent"], cwd=source)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+            return archive.extractfile("scripts/windows-boot-task.ps1").read()
+    exact=(source/"agent/scripts/windows-boot-task.ps1").read_bytes()
+    assert archive_script("-c","core.autocrlf=false","-c","core.eol=lf")==exact
+    assert archive_script("-c","core.autocrlf=true")!=exact
     commit=cmd("git","rev-parse","HEAD",cwd=source)
     for component,version in releases.items():
         dist=root/("package-"+component)
@@ -64,7 +73,6 @@ def prove_independent_package_versions(root,key,public):
         if component=="linux-agent": (bins/"agent").write_bytes(elf(version))
         elif component=="windows-agent":
             (bins/"agent.exe").write_bytes(pe(version,3));(bins/"agent-tray.exe").write_bytes(pe(version,2))
-        else: (bins/"server").write_bytes(elf(version))
         source_tree=cmd("git","rev-parse","HEAD:"+workspace,cwd=source)
         env=dict(os.environ,SOURCE=commit,SOURCE_TREE=source_tree,GITHUB_RUN_ID="123",AIC_PACKAGE_BUILD_RUN="123")
         args=["--component-release","--version",version,"--root",source/workspace,"--out",dist]
@@ -74,25 +82,18 @@ def prove_independent_package_versions(root,key,public):
         py(script,"verify",*args,"--record",dist/record_name,env=env)
         record=c.source_record(source,dist,component,version,123)
         assert record["version"]==version and len(list(dist.glob("*.tar.gz")))+len(list(dist.glob("*.zip")))==1
-        if component=="cloud":
-            c.write_manifest(source,dist,component,version,record,123,False,digest(public),key=key)
-            files=c.verify_dist(dist,component,version,public,False)
-            assert set(files)=={"packages/"+record["name"]}
-            signed=dist/"release-manifest.json"
-            data=json.loads(signed.read_text());data["source_commit"]="f"*40
-            signed.write_text(json.dumps(data))
-            # Updating checksums cannot forge the independent publisher signature.
-            sums=dist/"SHA256SUMS";sums.write_text("\n".join(
-                f"{c.sha(signed)}  release-manifest.json" if line.endswith("  release-manifest.json") else line
-                for line in sums.read_text().splitlines())+"\n")
-            rejected(lambda:c.verify_dist(dist,component,version,public,False))
+        py(script,"verify",*args,"--version","v9.0.1",fail=True,env=env)
+        archive=dist/record["name"]
+        contents=archive.read_bytes()
+        archive.write_bytes(contents+b"tampered")
+        rejected(lambda:c.source_record(source,dist,component,version,123))
+        archive.write_bytes(contents)
 
 
 def main():
     assert c.selected_from_tag("linux-agent-v1.0.0")=="linux-agent"
     assert c.selected_from_tag("windows-agent-v2.0.1")=="windows-agent"
-    assert c.selected_from_tag("cloud-v0.4.1")=="cloud"
-    for t in ("v0.4.1","cloud-v01.0.1","windows-agent-v0.3.10-preview.0","cloud-v0.0.0"):
+    for t in ("cloud-v0.4.1","v0.4.1","cloud-v01.0.1","windows-agent-v0.3.10-preview.0","cloud-v0.0.0"):
         rejected(lambda:c.selected_from_tag(t))
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp);key=root/"key"
@@ -111,11 +112,10 @@ def main():
             ("agent/tests/windows_local_stdio_native_standard_account.ps1","windows-agent",1),
             ("agent/src/os_user_path_windows.rs","windows-agent",1),
             ("agent/src/os_user_file_kernel.rs","agents",2),
-            (".github/actions/unknown/action.yml","all",3),
-            (".github/workflows/component-release.yml","all",3),
-            (".github/scripts/component_release.py","all",3),
-            ("cloud/release.version","cloud",1),
-            ("agent/protocol/src/wire.rs","all",3),
+            (".github/actions/unknown/action.yml","agents",2),
+            (".github/workflows/component-release.yml","agents",2),
+            (".github/scripts/component_release.py","agents",2),
+            ("agent/protocol/src/wire.rs","agents",2),
         ):
             paths=root/"paths";output=root/"scope-output";output.unlink(missing_ok=True)
             paths.write_bytes(path.encode()+b"\0")
@@ -131,14 +131,14 @@ def main():
             l["agent"]["sha256"]=re.search(r'const LINUX_V'+constant+r'_AGENT_SHA256: &str =\s*"([a-f0-9]{64})";',source)[1]
             w=artifact("windows",b"historic")
             (d/"official-release.json").write_bytes(envelope(key,public,ver,[l,w]))
-        deployment=root/"deployment";deployment.mkdir()
         def build(platform,version):
             dist=root/(platform+version);dist.mkdir()
             component=platform+"-agent"; name="ai-commander-"+version+"-"+c.COMPONENTS[component][4]
             archive=b"bounded fake native package "+platform.encode()+version.encode()
             (dist/name).write_bytes(archive)
             a=artifact(platform,archive)
-            record={"name":name,"source_commit":"a"*40,"members":{},"member_sizes":{}}
+            record={"name":name,"source_commit":"a"*40,"source_tree":"b"*40,
+                    "size":len(archive),"sha256":digest(archive),"members":{},"member_sizes":{}}
             for field,member in ({"agent":"agent"} if platform=="linux" else {"agent":"agent.exe","tray":"agent-tray.exe","boot_helper":"windows-os-user-boot-task.ps1"}).items():
                 record["members"][member]=a[field]["sha256"];record["member_sizes"][member]=a[field]["size"]
             (dist/"official-release.json").write_bytes(envelope(key,public,version,[a]))
@@ -162,17 +162,26 @@ def main():
             altered=dict(verified);altered["versions/"+version+"/foreign.ps1"]=b"bad"
             write_tar(bad,altered)
             rejected(lambda:c.verify_channel(bad,platform,version,public))
-            c.activate(bundle,platform,version,deployment,public)
+            c.write_manifest(ROOT,dist,component,version,record,123,False,digest(public))
+            assert c.verify_dist(dist,component,version,public,False)["packages/"+name]==archive
+            rejected(lambda:c.verify_dist(dist,component,version,public,True))
+            metadata=dist/"release-manifest.json"
+            original=metadata.read_bytes()
+            m=json.loads(original);m["version"]="v9.9.9";metadata.write_text(json.dumps(m))
+            sums=dist/"SHA256SUMS";text=sums.read_text()
+            sums.write_text("\n".join(
+                f"{c.sha(metadata)}  release-manifest.json" if line.endswith("  release-manifest.json") else line
+                for line in text.splitlines())+"\n")
+            rejected(lambda:c.verify_dist(dist,component,version,public,False))
+            metadata.write_bytes(original);sums.write_text(text)
             return bundle
         linux=build("linux","v0.3.10");windows=build("windows","v0.3.10")
-        c.activate(linux,"linux","v0.3.10",deployment,public)
+        original=windows.read_bytes()
         build("linux","v0.3.11")
-        assert (deployment/"linux/active").read_text()=="v0.3.11\n"
-        assert (deployment/"windows/active").read_text()=="v0.3.10\n"
-        assert (deployment/"linux/v0.3.10/index.json").is_file()
-        rejected(lambda:c.activate(linux,"linux","v0.3.10",deployment,public))
-        rejected(lambda:c.activate(windows,"linux","v0.3.10",deployment,public))
-    print("PASS independent signed platform releases, invalid signatures, immutable activation and no cross-platform overwrite")
+        assert windows.read_bytes()==original
+        generated=c.verify_channel(linux,"linux","v0.3.10",public)["versions/v0.3.10/linux.sh"]
+        test_linux_receipt_order(generated,root)
+    print("PASS independent Agent packages, signed platform channels, tamper rejection and unchanged other platform")
 
 
 if __name__=="__main__": main()

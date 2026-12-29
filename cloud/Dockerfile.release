@@ -1,9 +1,0 @@
-# Build context contains verified release binary and signed release channel.
-FROM debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0755 server /server
-COPY release-channel/ /release-channel/
-ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-USER 65532:65532
-ENTRYPOINT ["/server"]

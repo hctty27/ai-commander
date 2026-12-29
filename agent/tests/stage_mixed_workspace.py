@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
@@ -70,41 +71,51 @@ def stage(output, profile, triple, requested, upstream):
     # The old fixtures sometimes read the package version, but this is not
     # a buildable combined Cargo workspace. Never run cargo in this stage.
     copy(root / "agent/Cargo.toml", output / "Cargo.toml", root)
-    prefixes = [
-        "agent/tests", "agent/docs", "agent/scripts", "agent/assets",
-        "cloud/tests", "cloud/docs", "cloud/scripts", "cloud/assets",
-        "cloud/web", "cloud/frontend",
-    ]
-    assert not git("diff", "--name-only", "HEAD", "--", *prefixes).strip(), "tracked fixture source changed"
-    tracked = git("ls-files", "-z", "--", *prefixes).decode("utf-8").split("\0")
+    peer = None
+    peer_commit = None
+    if os.environ.get("AIC_CLOUD_FIXTURE_ROOT"):
+        peer = Path(os.environ["AIC_CLOUD_FIXTURE_ROOT"]).resolve(strict=True)
+        peer_commit = os.environ["AIC_CLOUD_FIXTURE_COMMIT"]
+        assert peer != root and re.fullmatch(r"[a-f0-9]{40}", peer_commit)
+        assert git("rev-parse", "HEAD", cwd=peer).decode().strip() == peer_commit
+        assert not output.is_relative_to(peer)
+    assert peer or all(BINARIES[name] != "cloud" for name in requested), "cross-component fixture requires pinned peer"
+    groups = [(root, ["agent/tests", "agent/docs", "agent/scripts", "agent/assets"])]
+    if peer:
+        groups.append((peer, ["cloud/tests", "cloud/docs", "cloud/scripts", "cloud/assets",
+                              "cloud/web", "cloud/frontend"]))
     sources = {}
-    for name in sorted(filter(None, tracked)):
-        rel = PurePosixPath(name)
-        assert not rel.is_absolute() and ".." not in rel.parts
-        owner, *rest = rel.parts
-        destination = PurePosixPath(*rest).as_posix()
-        if destination == "tests/workspace-relocation.json":
-            continue
-        original = root / rel
-        regular(original, root)
-        if destination in sources:
-            prior = sources[destination]
-            if digest(prior) != digest(original):
-                assert destination in AGENT_DOCS, f"divergent duplicate fixture: {destination}"
-                assert prior.is_relative_to(root / "agent"), f"unexpected docs owner: {destination}"
-            continue
-        sources[destination] = original
-    for name, original in sources.items():
-        copy(original, output / name, root)
+    for checkout, prefixes in groups:
+        assert not git("diff", "--name-only", "HEAD", "--", *prefixes, cwd=checkout).strip(), "tracked fixture source changed"
+        tracked = git("ls-files", "-z", "--", *prefixes, cwd=checkout).decode("utf-8").split("\0")
+        for name in sorted(filter(None, tracked)):
+            rel = PurePosixPath(name)
+            assert not rel.is_absolute() and ".." not in rel.parts
+            owner, *rest = rel.parts
+            destination = PurePosixPath(*rest).as_posix()
+            if destination == "tests/workspace-relocation.json":
+                continue
+            original = checkout / rel
+            regular(original, checkout)
+            if destination in sources:
+                prior, _ = sources[destination]
+                if digest(prior) != digest(original):
+                    assert destination in AGENT_DOCS, f"divergent duplicate fixture: {destination}"
+                    assert prior.is_relative_to(root / "agent"), f"unexpected docs owner: {destination}"
+                continue
+            sources[destination] = (original, checkout)
+    for name, (original, checkout) in sources.items():
+        copy(original, output / name, checkout)
     target = Path("target") / (triple or "") / profile
     evidence = {}
     suffix = ".exe" if os.name == "nt" else ""
     for name in requested:
         owner = BINARIES[name]
         binary = Path(name + suffix)
-        source = root / owner / target / binary
+        checkout = peer if owner == "cloud" else root
+        source = checkout / owner / target / binary
         destination = output / target / binary
-        copy(source, destination, root)
+        copy(source, destination, checkout)
         evidence[name] = {
             "workspace": owner,
             "source": (Path(owner) / target / binary).as_posix(),
@@ -122,6 +133,7 @@ def stage(output, profile, triple, requested, upstream):
         (output / "frozen-upstream").symlink_to(frozen, target_is_directory=True)
     record = {
         "source_commit": git("rev-parse", "HEAD").decode().strip(),
+        "cloud_fixture_commit": peer_commit,
         "target": target.as_posix(),
         "fixture_files": len(sources),
         "binaries": evidence,
