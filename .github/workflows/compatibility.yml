@@ -77,6 +77,20 @@ jobs:
           if ($LASTEXITCODE) { throw 'versioned native migration build failed' }
           ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -LegacyAclV030
           ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -LegacyAclV030 -LegacyLaunchAlreadyPrivate
+      - name: Compile isolated signed Windows component runtime fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/windows-component"
+          mkdir "$work"
+          git -C "$GITHUB_WORKSPACE" archive --format=tar -o "$work/source.tar" HEAD agent
+          python -c "import tarfile,sys;tarfile.open(sys.argv[1]).extractall(sys.argv[2],filter='data')" "$work/source.tar" "$work"
+          python tests/stage_windows_component_update.py stage "$work"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/agent/target"
+          AIC_RELEASE_VERSION=v0.3.10 cargo build --locked --manifest-path "$work/agent/Cargo.toml" --bin agent
+          cp "$CARGO_TARGET_DIR/debug/agent.exe" "$work/test-agent.exe"
+      - name: Actual Windows ordinary-account independent signed HTTPS handoff
+        run: ./tests/windows_component_update_standard_account.ps1 -Agent "$env:RUNNER_TEMP/windows-component/test-agent.exe" -Fixture "$env:RUNNER_TEMP/windows-component"
       - run: cargo fmt --all -- --check
 
   integration-cloud:
