@@ -383,10 +383,10 @@ jobs:
         run: python3 -u tests/dashboard_form_validation.py ${{ matrix.engine }}
       - name: Connector, inline copy/refresh feedback, top errors and platform icons
         run: python3 -u tests/dashboard_connector_copy.py ${{ matrix.engine }}
-      - name: Actual device confirmation dialogs and authorized clients
-        run: |
-          python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
-          python3 -u tests/dashboard_authorized_clients.py ${{ matrix.engine }}
+      - name: Actual authorized-client cards, expiry, extension and revoke
+        run: python3 -u tests/dashboard_authorized_clients.py ${{ matrix.engine }}
+      - name: Actual device confirmation dialogs
+        run: python3 -u tests/dashboard_device_dialog.py ${{ matrix.engine }}
       - name: Full and legacy owner pairing contract (synthetic API)
         run: python3 -u tests/dashboard_pair_scope.py ${{ matrix.engine }}
       - name: Actual dashboard screenshots, 1440/390/320, both languages and system themes
@@ -796,6 +796,26 @@ jobs:
           AIC_RELEASE_VERSION=v0.1.0-preview.0 cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
           python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-stamped" --bin agent --bin server
           python3 -u "$RUNNER_TEMP/aic-mixed-stamped/tests/device_release_notice.py"
+      - name: Actual new Linux Agent with frozen published v0.3.9 Cloud
+        if: inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == ''
+        run: |
+          set -euo pipefail
+          # Use the previous release's own tests (new account UI contracts
+          # may be additive and intentionally absent in older Cloud).
+          git fetch --no-tags --depth=1 origin dbbe6d462b1740fa71d8e4072be7903fedb4b771
+          test "$(git rev-parse FETCH_HEAD)" = dbbe6d462b1740fa71d8e4072be7903fedb4b771
+          old="$RUNNER_TEMP/legacy-cloud-proof"
+          mkdir -p "$old/target/debug"
+          mkdir "$old/tests"
+          git archive FETCH_HEAD:cloud/tests | tar -xf - -C "$old/tests"
+          curl -fsSL --retry 3 https://github.com/hctty27/ai-commander/releases/download/v0.3.9/ai-commander-v0.3.9-linux-x86_64-server.tar.gz -o "$old/legacy-server.tar.gz"
+          echo "b7ee137f6cab48ba676faf1d868f920e42b7fbaeaed35e4231ec72471f1566cd  $old/legacy-server.tar.gz" | sha256sum -c -
+          tar -xOf "$old/legacy-server.tar.gz" server > "$old/target/debug/server"
+          echo "edf72a5ea2a129f41d1fa9a08ae82c94dfbda18cd4ca9720cf5581f11d93e842  $old/target/debug/server" | sha256sum -c -
+          chmod 0755 "$old/target/debug/server"
+          AIC_RELEASE_VERSION="$(cat agent/releases/linux.version)" cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --bin agent
+          cp agent/target/debug/agent "$old/target/debug/agent"
+          AIC_TENANT_RELAY_MATRIX=1 python3 -u "$old/tests/tenant_account_http.py"
       - name: Enforce recorded rustfmt
         if: always()
         run: test "${{ steps.formatting.outputs.passed }}" = true

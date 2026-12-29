@@ -102,6 +102,17 @@ def main():
         # disposable publisher and synthetic rows carrying the existing
         # exact Linux native pins, not the production private key.
         c.PUBLISHER=public
+        for path,component,count in (
+            ("agent/releases/linux.version","linux-agent",1),
+            ("agent/releases/windows.version","windows-agent",1),
+            ("cloud/release.version","cloud",1),
+            ("agent/protocol/src/wire.rs","all",3),
+        ):
+            paths=root/"paths";output=root/"scope-output";output.unlink(missing_ok=True)
+            paths.write_bytes(path.encode()+b"\0")
+            py(".github/scripts/component_release.py","plan","--paths",paths,"--github-output",output)
+            result=dict(line.split("=",1) for line in output.read_text().splitlines())
+            assert result["component"]==component and len(json.loads(result["matrix"])["include"])==count
         prove_independent_package_versions(root,key,public)
         history=root/"history";history.mkdir()
         source=(ROOT/"agent/src/bin/agent/install.rs").read_text()

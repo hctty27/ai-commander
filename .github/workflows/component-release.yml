@@ -56,6 +56,7 @@ jobs:
       - id: plan
         env:
           REQUESTED: ${{ inputs.component || 'all' }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           args=()
@@ -63,7 +64,10 @@ jobs:
             test "$GITHUB_REF_TYPE" = tag
             git merge-base --is-ancestor HEAD origin/main
             args+=(--tag "$GITHUB_REF_NAME")
-          elif [ "$REQUESTED" != all ]; then args+=(--component "$REQUESTED"); fi
+          elif [ "$REQUESTED" != all ]; then args+=(--component "$REQUESTED")
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ] && [[ "$PR_BASE" =~ ^[a-f0-9]{40}$ ]] && git cat-file -e "$PR_BASE^{commit}" && git diff --no-renames --name-only -z "$PR_BASE" HEAD > "$RUNNER_TEMP/release-paths"; then
+            args+=(--paths "$RUNNER_TEMP/release-paths")
+          fi
           python3 .github/scripts/component_release.py plan "${args[@]}" --github-output "$GITHUB_OUTPUT"
       - name: Regression fixtures
         run: |

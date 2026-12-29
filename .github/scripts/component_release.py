@@ -273,7 +273,7 @@ def _activate_locked(base,files,version):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest="cmd",required=True)
-    v=sub.add_parser("plan");v.add_argument("--tag");v.add_argument("--component",choices=COMPONENTS);v.add_argument("--github-output",type=Path)
+    v=sub.add_parser("plan");v.add_argument("--tag");v.add_argument("--component",choices=COMPONENTS);v.add_argument("--paths",type=Path);v.add_argument("--github-output",type=Path)
     b=sub.add_parser("assemble");b.add_argument("--component",choices=COMPONENTS,required=True);b.add_argument("--dist",type=Path,required=True);b.add_argument("--history",type=Path);b.add_argument("--run",required=True);b.add_argument("--key",type=Path);b.add_argument("--published",action="store_true");b.add_argument("--image")
     x=sub.add_parser("mirror");x.add_argument("--component",choices=COMPONENTS,required=True);x.add_argument("--version",required=True);x.add_argument("--dist",type=Path,required=True);x.add_argument("--verify-only",action="store_true")
     a=sub.add_parser("activate");a.add_argument("--platform",choices=SCRIPTS,required=True);a.add_argument("--version",required=True);a.add_argument("--bundle",type=Path,required=True);a.add_argument("--root",type=Path,required=True)
@@ -281,6 +281,16 @@ def main():
     if args.cmd=="plan":
         selected=selected_from_tag(args.tag) if args.tag else args.component
         components=[selected] if selected else list(COMPONENTS)
+        if args.paths and not selected:
+            from ci_scope import scope, ALL
+            raw=args.paths.read_bytes()
+            if raw and not raw.endswith(b"\0"): paths=ALL
+            else:
+                try: paths=scope([s.decode("utf-8") for s in raw.split(b"\0") if s])
+                except UnicodeDecodeError: paths=ALL
+            mapping={"linux-agent":"agent-linux","windows-agent":"agent-windows","cloud":"cloud"}
+            components=[c for c in COMPONENTS if mapping[c] in paths] or list(COMPONENTS)
+            if len(components)==1: selected=components[0]
         matrix={"include":[{"component":c,"version":validate(ROOT,c,args.tag),"runner":"windows-latest" if c=="windows-agent" else "ubuntu-24.04"} for c in components]}
         output={"matrix":json.dumps(matrix,separators=(",",":")),"component":selected or "all"}
         if selected: output.update(version=matrix["include"][0]["version"],sequence=sequence(matrix["include"][0]["version"]))
