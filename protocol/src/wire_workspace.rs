@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 pub const WORKSPACE_RUNTIME_HEADER: &str = "x-aic-workspace-runtime";
 pub const WORKSPACE_RUNTIME_VERSION: &str = "workspace_runtime_v1";
+pub const OWNER_SHARING_RUNTIME_VERSION: &str = "owner_managed_workspace_runtime_v2";
+pub const WORKSPACE_MAX_PROJECTIONS: usize = 16;
 pub const WORKSPACE_STATUS: u8 = 1;
 pub const WORKSPACE_READ: u8 = 2;
 pub const WORKSPACE_WRITE: u8 = 4;
@@ -60,6 +62,159 @@ pub fn workspace_native_permission(tool: &str, args: &Value) -> Option<u8> {
         | "list_sessions"
         | "force_terminate" => Some(WORKSPACE_READ | WORKSPACE_WRITE | WORKSPACE_TERMINAL),
         _ => None,
+    }
+}
+
+/// Local standing permission is a cap, not a projection, membership or tool
+/// authorization. An absent absolute expiry means the standing permission is
+/// locally revocable; each explicit owner web grant still expires separately.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerSharingPolicy {
+    pub policy_id: Uuid,
+    pub policy_epoch: u64,
+    pub physical_owner_account_id: Uuid,
+    pub relay_origin: String,
+    pub permission_mask: u8,
+    pub max_lease_seconds: u64,
+    pub expires_at: Option<u64>,
+}
+impl OwnerSharingPolicy {
+    pub fn valid(&self, now: u64) -> bool {
+        !self.policy_id.is_nil()
+            && (1..=i64::MAX as u64).contains(&self.policy_epoch)
+            && !self.physical_owner_account_id.is_nil()
+            && valid_origin(&self.relay_origin)
+            && workspace_permission_mask(self.permission_mask)
+            && (1..=WORKSPACE_MAX_CONSENT_SECS).contains(&self.max_lease_seconds)
+            && self
+                .expires_at
+                .is_none_or(|expiry| expiry > now && expiry <= i64::MAX as u64)
+    }
+    pub fn accepts(&self, consent: &WorkspaceConsent, now: u64) -> bool {
+        self.valid(now)
+            && consent.valid(now)
+            && consent.physical_owner_account_id == self.physical_owner_account_id
+            && consent.relay_origin == self.relay_origin
+            && consent.permission_mask & !self.permission_mask == 0
+            && consent.expires_at.saturating_sub(now) <= self.max_lease_seconds
+            && self
+                .expires_at
+                .is_none_or(|expiry| consent.expires_at <= expiry)
+    }
+}
+
+/// Enrollment uses the *existing* authenticated, durable pairing, never an
+/// owner UUID supplied from a CLI or unverified browser input. This response
+/// cannot itself enable sharing; explicit local confirmation is independent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharingPolicyOwnerRequest {
+    pub device_id: Uuid,
+    pub access_grant: AccessGrant,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharingPolicyOwnerResponse {
+    pub device_id: Uuid,
+    pub access_grant: AccessGrant,
+    pub physical_owner_account_id: Uuid,
+    pub relay_origin: String,
+}
+impl SharingPolicyOwnerResponse {
+    pub fn matches(&self, request: &SharingPolicyOwnerRequest, relay_origin: &str) -> bool {
+        !request.device_id.is_nil()
+            && self.device_id == request.device_id
+            && self.access_grant == request.access_grant
+            && !self.physical_owner_account_id.is_nil()
+            && valid_origin(&self.relay_origin)
+            && self.relay_origin == relay_origin
+    }
+}
+
+/// Only the exact v2 negotiation permits the policy-first handshake and
+/// subsequent Cloud->Agent per-projection consent proposals. Legacy runtime
+/// frames are unchanged; no v2 policy can be inferred from an old receipt.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum OwnerSharingPolicyFrame {
+    #[serde(rename = "owner_sharing_policy_none_v2")]
+    NoPolicy {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+    },
+    #[serde(rename = "owner_sharing_policy_none_ack_v2")]
+    NoPolicyAck {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+    },
+    #[serde(rename = "owner_sharing_policy_offer_v2")]
+    Offer {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+        policy: OwnerSharingPolicy,
+    },
+    #[serde(rename = "owner_sharing_policy_ack_v2")]
+    Ack {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+        policy: OwnerSharingPolicy,
+        accepted: bool,
+    },
+}
+impl OwnerSharingPolicyFrame {
+    pub fn no_policy(stamp: &FullRuntimeStamp) -> Self {
+        Self::NoPolicy {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+        }
+    }
+    pub fn no_policy_ack(stamp: &FullRuntimeStamp) -> Self {
+        Self::NoPolicyAck {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+        }
+    }
+    pub fn matches_no_policy(&self, stamp: &FullRuntimeStamp) -> bool {
+        self == &Self::no_policy(stamp)
+    }
+    pub fn matches_no_policy_ack(&self, stamp: &FullRuntimeStamp) -> bool {
+        self == &Self::no_policy_ack(stamp)
+    }
+    pub fn offer(stamp: &FullRuntimeStamp, policy: OwnerSharingPolicy) -> Self {
+        Self::Offer {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            policy,
+        }
+    }
+    pub fn ack(stamp: &FullRuntimeStamp, policy: OwnerSharingPolicy, accepted: bool) -> Self {
+        Self::Ack {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            policy,
+            accepted,
+        }
+    }
+    pub fn matches_offer(&self, stamp: &FullRuntimeStamp, now: u64) -> bool {
+        matches!(self,Self::Offer{device_id,access_grant,session_generation,policy} if *device_id==stamp.device_id() && access_grant==stamp.access_grant() && *session_generation==stamp.session_generation() && policy.valid(now))
+    }
+    pub fn matches_ack(
+        &self,
+        stamp: &FullRuntimeStamp,
+        expected: &OwnerSharingPolicy,
+        now: u64,
+    ) -> bool {
+        expected.valid(now)
+            && matches!(self,Self::Ack{device_id,access_grant,session_generation,policy,..} if *device_id==stamp.device_id() && access_grant==stamp.access_grant() && *session_generation==stamp.session_generation() && policy==expected)
     }
 }
 
@@ -283,7 +438,8 @@ pub struct WorkspaceAuthority {
 
 /// Session-local isolation key: never omit a real authorization generation
 /// or OAuth family. Permission changes must rotate the Cloud grant epoch.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceActorKey {
     pub workspace_id: Uuid,
     pub physical_owner_account_id: Uuid,
@@ -297,6 +453,153 @@ pub struct WorkspaceActorKey {
     pub device_epoch: Uuid,
     pub grant_epoch: Uuid,
     pub permission_mask: u8,
+}
+
+/// Authenticated scoped cleanup within a v2 session. Projection withdrawal
+/// must work even after expiry; exact current cached receipt/key and stamp
+/// are independently checked by the runtime. Ack is only after native cleanup.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum WorkspaceInvalidationFrame {
+    #[serde(rename = "workspace_projection_withdraw_v2")]
+    ProjectionWithdraw {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+        withdrawal_id: Uuid,
+        consent: WorkspaceConsent,
+    },
+    #[serde(rename = "workspace_projection_withdraw_ack_v2")]
+    ProjectionWithdrawAck {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+        withdrawal_id: Uuid,
+        consent: WorkspaceConsent,
+    },
+    #[serde(rename = "workspace_actor_withdraw_v2")]
+    ActorWithdraw {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+        withdrawal_id: Uuid,
+        actor_key: WorkspaceActorKey,
+    },
+    #[serde(rename = "workspace_actor_withdraw_ack_v2")]
+    ActorWithdrawAck {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+        withdrawal_id: Uuid,
+        actor_key: WorkspaceActorKey,
+    },
+}
+impl WorkspaceInvalidationFrame {
+    pub fn projection_withdraw(
+        stamp: &FullRuntimeStamp,
+        id: Uuid,
+        consent: WorkspaceConsent,
+    ) -> Self {
+        Self::ProjectionWithdraw {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            withdrawal_id: id,
+            consent,
+        }
+    }
+    pub fn projection_withdraw_ack(
+        stamp: &FullRuntimeStamp,
+        id: Uuid,
+        consent: WorkspaceConsent,
+    ) -> Self {
+        Self::ProjectionWithdrawAck {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            withdrawal_id: id,
+            consent,
+        }
+    }
+    pub fn actor_withdraw(
+        stamp: &FullRuntimeStamp,
+        id: Uuid,
+        actor_key: WorkspaceActorKey,
+    ) -> Self {
+        Self::ActorWithdraw {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            withdrawal_id: id,
+            actor_key,
+        }
+    }
+    pub fn actor_withdraw_ack(
+        stamp: &FullRuntimeStamp,
+        id: Uuid,
+        actor_key: WorkspaceActorKey,
+    ) -> Self {
+        Self::ActorWithdrawAck {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            withdrawal_id: id,
+            actor_key,
+        }
+    }
+    pub fn matches_stamp(&self, stamp: &FullRuntimeStamp) -> bool {
+        let (device, grant, generation, id) = match self {
+            Self::ProjectionWithdraw {
+                device_id,
+                access_grant,
+                session_generation,
+                withdrawal_id,
+                ..
+            }
+            | Self::ProjectionWithdrawAck {
+                device_id,
+                access_grant,
+                session_generation,
+                withdrawal_id,
+                ..
+            }
+            | Self::ActorWithdraw {
+                device_id,
+                access_grant,
+                session_generation,
+                withdrawal_id,
+                ..
+            }
+            | Self::ActorWithdrawAck {
+                device_id,
+                access_grant,
+                session_generation,
+                withdrawal_id,
+                ..
+            } => (device_id, access_grant, session_generation, withdrawal_id),
+        };
+        !id.is_nil()
+            && *device == stamp.device_id()
+            && grant == stamp.access_grant()
+            && *generation == stamp.session_generation()
+    }
+    pub fn matches_projection_withdraw_ack(
+        &self,
+        stamp: &FullRuntimeStamp,
+        id: Uuid,
+        consent: &WorkspaceConsent,
+    ) -> bool {
+        self.matches_stamp(stamp)
+            && self == &Self::projection_withdraw_ack(stamp, id, consent.clone())
+    }
+    pub fn matches_actor_withdraw_ack(
+        &self,
+        stamp: &FullRuntimeStamp,
+        id: Uuid,
+        key: &WorkspaceActorKey,
+    ) -> bool {
+        self.matches_stamp(stamp) && self == &Self::actor_withdraw_ack(stamp, id, key.clone())
+    }
 }
 
 impl WorkspaceAuthority {
@@ -455,6 +758,65 @@ mod tests {
             expires_at: 950,
         };
         (consent, auth)
+    }
+
+    #[test]
+    fn standing_policy_cap_owner_issuer_and_finite_projection_lease() {
+        let (consent, _) = fixture();
+        let mut policy = OwnerSharingPolicy {
+            policy_id: Uuid::new_v4(),
+            policy_epoch: 1,
+            physical_owner_account_id: consent.physical_owner_account_id,
+            relay_origin: consent.relay_origin.clone(),
+            permission_mask: consent.permission_mask,
+            max_lease_seconds: 120,
+            expires_at: None,
+        };
+        assert!(policy.accepts(&consent, 900));
+        let mut other = consent.clone();
+        other.workspace_id = Uuid::new_v4();
+        other.device_epoch = Uuid::new_v4();
+        assert!(policy.accepts(&other, 900));
+        other.physical_owner_account_id = Uuid::new_v4();
+        assert!(!policy.accepts(&other, 900));
+        let mut other = consent.clone();
+        other.relay_origin = "https://another.example".into();
+        assert!(!policy.accepts(&other, 900));
+        policy.max_lease_seconds = 99;
+        assert!(!policy.accepts(&consent, 900));
+        policy.max_lease_seconds = 120;
+        policy.expires_at = Some(999);
+        assert!(!policy.accepts(&consent, 900));
+        policy.expires_at = Some(1000);
+        assert!(policy.accepts(&consent, 900));
+        policy.permission_mask = WORKSPACE_TERMINAL;
+        assert!(!policy.valid(900));
+    }
+    #[test]
+    fn owner_enrollment_response_binds_exact_device_pair_and_origin() {
+        let request = SharingPolicyOwnerRequest {
+            device_id: Uuid::new_v4(),
+            access_grant: AccessGrant::new(
+                super::super::AccessMode::FullCurrentAccountV1,
+                Uuid::new_v4(),
+                1,
+                "a".repeat(64),
+            )
+            .unwrap(),
+        };
+        let mut response = SharingPolicyOwnerResponse {
+            device_id: request.device_id,
+            access_grant: request.access_grant.clone(),
+            physical_owner_account_id: Uuid::new_v4(),
+            relay_origin: "https://relay.example".into(),
+        };
+        assert!(response.matches(&request, "https://relay.example"));
+        assert!(!response.matches(&request, "https://other.example"));
+        response.device_id = Uuid::new_v4();
+        assert!(!response.matches(&request, "https://relay.example"));
+        response.device_id = request.device_id;
+        response.physical_owner_account_id = Uuid::nil();
+        assert!(!response.matches(&request, "https://relay.example"));
     }
 
     #[test]
