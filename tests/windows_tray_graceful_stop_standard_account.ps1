@@ -90,7 +90,7 @@ Write-Output $output
 Get-Content -LiteralPath (Join-Path $lab 'gui.err')
 if($code -ne 0 -or $output -notmatch 'test result: ok\. 1 passed;' -or $output -notmatch 'PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused' -or $output -notmatch 'PASS obsolete legacy backup replaced by the verified installed Windows image' -or $output -notmatch 'PASS actual Windows native update probe and refusal rollback'){throw 'Actual native controller pairing failed'}
 $stats=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw|ConvertFrom-Json
-if($stats.start -ne 1 -or @($stats.approved).Count -ne 1 -or $stats.self_revoke -ne 0 -or $stats.unexpected -ne 0 -or @($stats.scenarios).Count -ne 2 -or !$stats.scenarios[0].local_stop -or $stats.scenarios[0].jobs -ne 2 -or !$stats.scenarios[1].native_update_probe -or $stats.scenarios[1].jobs -ne 0 -or $stats.native_update_refused -ne 1){throw 'Unexpected native pair/revoke/runtime count'}
+if($stats.start -ne 1 -or @($stats.approved).Count -ne 1 -or $stats.self_revoke -ne 0 -or $stats.unexpected -ne 0 -or @($stats.scenarios).Count -ne 3 -or !$stats.scenarios[0].local_stop -or $stats.scenarios[0].jobs -ne 2 -or !$stats.scenarios[1].idle_stop -or $stats.scenarios[1].jobs -ne 1 -or !$stats.scenarios[2].native_update_probe -or $stats.scenarios[2].jobs -ne 0 -or $stats.native_update_refused -ne 1){throw 'Unexpected native pair/revoke/runtime count'}
 if(-not(Test-Path -LiteralPath (Join-Path $prefix 'os-user-pair.json'))){throw 'Pair record unexpectedly changed or removed after graceful stop'}
 Write-Output 'PASS exact native controller named stop, owned worker cleanup and pairing retained; no fake Explorer registration'
 }finally{

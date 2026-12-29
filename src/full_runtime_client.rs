@@ -5,6 +5,7 @@
 mod web_update;
 use crate::{
     agent_platform::LocalStop,
+    tray_idle_control::IdleControl,
     agent_state::OsUserPairRecord,
     file_transfer_runtime::{TransferInput, TransferPacket, TransferRuntime},
     local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject},
@@ -181,6 +182,8 @@ pub enum RuntimeMode {
     Resume,
     #[cfg(windows)]
     ResumeStdin,
+    #[cfg(windows)]
+    ResumeIdlePipe,
     Probe,
 }
 
@@ -655,6 +658,7 @@ async fn run_session(
     paired: &OsUserPairRecord,
     local_recheck: &mut impl FnMut() -> Result<()>,
     signals: &mut LocalStop,
+    idle: &mut Option<IdleControl>,
     mode: RuntimeMode,
     reached_ready: &mut bool,
 ) -> Result<()> {
@@ -900,9 +904,37 @@ async fn run_session(
         println!("Verified native OS-user runtime ready (foreground session).");
         loop {
             if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
+            // The runtime owns the only admission point. A queued transfer
+            // is already active work, and pending signed update state cannot
+            // be interrupted by idle-only Exit. Recheck the durable receipt
+            // immediately before the decision; no future stop is scheduled.
+            if let Some(request)=IdleControl::poll(idle) {
+                let busy = !queued.is_empty()
+                    || updates.as_ref().is_some_and(|u|u.pending())
+                    || local.protected_paths().first().is_some_and(|p|crate::auto_update::has_pending_update(p))
+                    || transfers.as_ref().is_some_and(|t|t.busy_for_update())
+                    || kernel.busy_for_update();
+                local.validate_current()?;
+                local_recheck()?;
+                if idle.as_mut().unwrap().decide(request,busy) {
+                    return Err(interrupted(RuntimeExit::LocalStop));
+                }
+            }
             let next=if let Some(message)=queued.pop_front(){Some(Ok(message))}else{tokio::select! {
                 biased;
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                request=IdleControl::next(idle)=>{
+                    local.validate_current()?;
+                    local_recheck()?;
+                    let busy = updates.as_ref().is_some_and(|u|u.pending())
+                        || local.protected_paths().first().is_some_and(|p|crate::auto_update::has_pending_update(p))
+                        || transfers.as_ref().is_some_and(|t|t.busy_for_update())
+                        || kernel.busy_for_update();
+                    if idle.as_mut().unwrap().decide(request,busy){
+                        return Err(interrupted(RuntimeExit::LocalStop));
+                    }
+                    continue;
+                },
                 result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
             }};
             match next {
@@ -1082,13 +1114,16 @@ pub async fn run(
     mode: RuntimeMode,
 ) -> Result<()> {
     #[cfg(windows)]
-    let (mut signals, mode) = if mode == RuntimeMode::ResumeStdin {
-        (LocalStop::stdin_pipe()?, RuntimeMode::Resume)
-    } else {
-        (LocalStop::new()?, mode)
+    let (mut signals, mode, mut idle) = match mode {
+        RuntimeMode::ResumeStdin => (LocalStop::stdin_pipe()?, RuntimeMode::Resume, None),
+        RuntimeMode::ResumeIdlePipe => {
+            let (signals,idle)=IdleControl::from_inherited()?;
+            (signals,RuntimeMode::Resume,Some(idle))
+        }
+        _=>(LocalStop::new()?,mode,None)
     };
     #[cfg(not(windows))]
-    let mut signals = LocalStop::new()?;
+    let (mut signals,mut idle) = (LocalStop::new()?,None);
     let mut delay = Duration::from_secs(1);
     let mut conflicts_since: Option<Instant> = None;
     loop {
@@ -1099,6 +1134,7 @@ pub async fn run(
             paired,
             &mut local_recheck,
             &mut signals,
+            &mut idle,
             mode,
             &mut reached_ready,
         )
