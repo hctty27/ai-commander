@@ -101,6 +101,17 @@ const zh={
   "Update requested. Check the version after reconnection.": "已请求更新，设备重新连接后请核对版本。",
   "Update unavailable. Refresh the device list.": "更新已不可用，请刷新设备列表。",
   "Update status unknown. Check the device before retrying.": "更新结果未确认，请先核对设备状态。",
+  "Rename device": "重命名设备",
+  "Rename {name}": "重命名 {name}",
+  "Device name": "设备名称",
+  "Original name: {name}": "原始名称：{name}",
+  "Only the display name changes. The original device name and permissions stay the same.": "仅修改显示名称，不改变设备原始名称和权限。",
+  "Restore original name": "恢复原始名称",
+  "Use at most 64 characters.": "名称最多 64 个字符。",
+  "Device name updated": "设备名称已更新",
+  "This name is already used by another device": "此名称已被其他设备使用",
+  "Invalid device name": "设备名称无效",
+  "Save": "保存",
   "Disconnect": "断开连接",
   "Revoke": "撤销授权",
   "Disconnect device": "断开设备连接",
@@ -279,7 +290,22 @@ async function deviceAction(kind,d){
   }
  }catch(e){showError(e)}
 }
-const deviceView=mountDevices(t,deviceRelease,deviceAction);
+async function renameDevice(device,alias){
+ const epoch=sessionEpoch;
+ try {
+  const result=await request('/device/rename','POST',{device_id:device.id,alias},undefined,epoch);
+  if(result?.renamed!==true||result.device_id!==device.id)throw new UiError('Unexpected response');
+  await refresh(undefined,epoch);
+  message('Device name updated');
+  return null;
+ } catch(error) {
+  if(error instanceof UiError && error.values?.status===409)return 'This name is already used by another device';
+  if(error instanceof UiError && error.values?.status===400)return 'Invalid device name';
+  if(error instanceof StaleSession)return 'Sign in first';
+  return 'Request failed. Please try again.';
+ }
+}
+const deviceView=mountDevices(t,deviceRelease,deviceAction,renameDevice);
 function renderDevices(){const d=devices;$('device-count').textContent=t(d.length===1?'{count} device':'{count} devices',{count:d.length});deviceView.update(d,locale)}
 async function refresh(signal,epoch=sessionEpoch){ensureSession(epoch);if(!loggedIn())return;const d=await request('/devices','GET',undefined,signal,epoch);ensureSession(epoch);if(!loggedIn())return;devices=d;renderDevices()}
 async function refreshAuthorizedClients(epoch=sessionEpoch){

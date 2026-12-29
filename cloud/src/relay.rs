@@ -150,6 +150,7 @@ struct Pending {
 struct Device {
     scope: Scope,
     name: String,
+    alias: Option<String>,
     token_hash: [u8; 32],
     revoked: bool,
     conn: Option<Connection>,
@@ -158,6 +159,22 @@ struct Device {
     platform: Option<DevicePlatform>,
 }
 impl Device {
+    fn display_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+    fn matches_name(&self, key: &str) -> bool {
+        device_name_key(&self.name) == key
+            || self
+                .alias
+                .as_ref()
+                .is_some_and(|alias| device_name_key(alias) == key)
+    }
+    fn display_metadata(&self, row: &mut Value) {
+        if let Some(alias) = &self.alias {
+            row["device_alias"] = json!(alias);
+            row["original_device_name"] = json!(self.name);
+        }
+    }
     fn allows(&self, access: &Access) -> bool {
         self.scope == access.scope
             && self
@@ -473,6 +490,7 @@ impl Relay {
                     Device {
                         scope,
                         name: d.name,
+                        alias: d.alias,
                         token_hash: d.hash,
                         revoked: d.revoked,
                         conn: None,
@@ -764,6 +782,7 @@ impl Relay {
             .route("/.well-known/oauth-protected-resource", get(oauth_metadata))
             .route("/device/verify", post(verify_pair))
             .route("/device/disconnect", post(disconnect_device))
+            .route("/device/rename", post(rename_device))
             .route("/review/pending", get(pending_reviews))
             .route("/device/start", post(start))
             .route("/device/approve", post(approve))
@@ -817,10 +836,25 @@ impl Relay {
     fn select_device_scoped(&self, arg: Option<&Value>, access: &Access) -> Option<Uuid> {
         let i = self.inner.lock().unwrap();
         if let Some(v) = arg {
-            let id: Uuid = v.as_str()?.parse().ok()?;
-            // Explicit IDs flow to the dispatch/review gate, which treats
-            // nonexistent and unauthorized IDs the same. Legacy behavior stays.
-            return Some(id);
+            let selector = v.as_str()?;
+            if let Ok(id) = selector.parse::<Uuid>() {
+                // Keep the existing exact UUID dispatch/review authorization gate.
+                return Some(id);
+            }
+            let selector = checked_alias(selector)?;
+            let key = device_name_key(&selector);
+            // Count matches across the account, including offline devices and
+            // devices bound to another client, before checking client access.
+            // Ambiguity must never silently select a different online device.
+            let mut matching = i
+                .devices
+                .iter()
+                .filter(|(_, d)| d.scope == access.scope && !d.revoked && d.matches_name(&key));
+            let (id, d) = matching.next()?;
+            if matching.next().is_some() || !d.allows(access) {
+                return None;
+            }
+            return Some(*id);
         }
         let mut online = i
             .devices
@@ -843,7 +877,7 @@ impl Relay {
                 .map(|(id, d)| {
                     let mut row = json!({
                         "id": id,
-                        "device_name": d.name,
+                        "device_name": d.display_name(),
                         "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"}
                     });
                     if let Some(version) = d.conn.as_ref().and_then(|c| c.release_version.as_ref())
@@ -867,6 +901,7 @@ impl Relay {
                             row["manual_update_version"] = json!(version);
                         }
                     }
+                    d.display_metadata(&mut row);
                     if let Some(platform) = d.platform {
                         row["platform"] = json!(platform.as_str());
                     }
@@ -900,12 +935,13 @@ impl Relay {
                     let event = latest.get(id);
                     let mut row = json!({
                         "id": id,
-                        "device_name": d.name,
+                        "device_name": d.display_name(),
                         "status": if d.wire_ready() && d.conn.is_some() {"online"} else {"offline"},
                         "last_connection_event_at_unix_seconds": event.map(|e| e.time),
                         "last_connection_event": event.map(|e| e.outcome.as_str()),
                         "app_version": Value::Null,
                     });
+                    d.display_metadata(&mut row);
                     if let Some(platform) = d.platform {
                         row["platform"] = json!(platform.as_str());
                     }
@@ -2336,8 +2372,93 @@ async fn pending_reviews(State(s): State<Relay>, h: HeaderMap) -> Response {
         if r.scope != scope {return None}
         let d=i.devices.get(&r.device)?;
         if d.scope!=scope||d.revoked||r.deadline<=Instant::now()||r.generation.is_some_and(|generation|d.conn.as_ref().is_none_or(|c|c.scope!=scope||c.generation!=generation)){return None}
-        Some(json!({"review_id":id,"device_name":d.name,"device_id":r.device,"tool_name":r.tool,"arguments":r.args,"summary":r.summary}))
+        Some(json!({"review_id":id,"device_name":d.display_name(),"device_id":r.device,"tool_name":r.tool,"arguments":r.args,"summary":r.summary}))
     }).collect::<Vec<_>>())).into_response()
+}
+// Match names deterministically without changing their display spelling.
+fn device_name_key(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+fn checked_alias(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.chars().count() > 64
+        || raw.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        || raw.parse::<Uuid>().is_ok()
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameDevice {
+    device_id: Uuid,
+    alias: Value,
+}
+async fn rename_device(
+    State(s): State<Relay>,
+    h: HeaderMap,
+    Json(p): Json<RenameDevice>,
+) -> Response {
+    let Some(scope) = s.admin_post(&h) else {
+        return status(StatusCode::UNAUTHORIZED, "owner authentication required");
+    };
+    let alias = match &p.alias {
+        Value::Null => None,
+        Value::String(raw) => match checked_alias(raw) {
+            Some(alias) => Some(alias),
+            None => return status(StatusCode::BAD_REQUEST, "invalid device alias"),
+        },
+        _ => return status(StatusCode::BAD_REQUEST, "invalid device alias"),
+    };
+    let mut i = s.inner.lock().unwrap();
+    let Some(device) = i
+        .devices
+        .get(&p.device_id)
+        .filter(|d| d.scope == scope && !d.revoked)
+    else {
+        return status(StatusCode::NOT_FOUND, "unknown device");
+    };
+    if !i.healthy {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "state unavailable");
+    }
+    if device.alias == alias {
+        return private_json(json!({"renamed": true, "device_id": p.device_id}));
+    }
+    if let Some(alias) = &alias {
+        let key = device_name_key(alias);
+        if i.devices.iter().any(|(id, d)| {
+            *id != p.device_id && d.scope == scope && !d.revoked && d.matches_name(&key)
+        }) {
+            return status(StatusCode::CONFLICT, "device name already in use");
+        }
+    }
+    if let Some(db) = &i.db {
+        let account = match scope {
+            Scope::Fixture => None,
+            Scope::Tenant(account) => Some(account),
+        };
+        if !matches!(
+            db.save_device_alias(account, p.device_id, alias.as_deref()),
+            Ok(true)
+        ) {
+            return status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not persist device alias",
+            );
+        }
+    } else if s.tenant {
+        return status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persistent state unavailable",
+        );
+    }
+    i.devices
+        .get_mut(&p.device_id)
+        .expect("validated device")
+        .alias = alias;
+    private_json(json!({"renamed":true,"device_id":p.device_id}))
 }
 async fn disconnect_device(
     State(s): State<Relay>,
@@ -2693,6 +2814,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
             Device {
                 scope,
                 name,
+                alias: None,
                 token_hash: digest(&tok),
                 revoked: false,
                 conn: None,
@@ -2749,6 +2871,7 @@ async fn poll(State(s): State<Relay>, Json(p): Json<Poll>) -> Response {
         Device {
             scope,
             name: pair.name,
+            alias: None,
             token_hash: digest(&tok),
             revoked: false,
             conn: None,
@@ -4207,7 +4330,7 @@ fn list_tools() -> Vec<Tool> {
         native("move_file"),
         tool(
             "list_devices",
-            "List paired devices and online/offline status. Use the id for device selection; manage connections and pairing in the owner dashboard. Retained connection event is not last-seen heartbeat; unknown app version is null.",
+            "List paired devices and online/offline status. Use the id or unique device_name in deviceId for device selection; manage connections and pairing in the owner dashboard. Retained connection event is not last-seen heartbeat; unknown app version is null.",
             json!({}),
             vec![],
         ),
@@ -4582,10 +4705,28 @@ fn shared_catalog_preserves_exact_remote_schema() {
     let old = legacy_remote_tool_schema();
     let current = list_tools();
     assert_eq!(current.len(), old.len());
-    assert_eq!(
-        serde_json::to_vec(&current).unwrap(),
-        serde_json::to_vec(&old).unwrap(),
+    let mut current = serde_json::to_value(&current).unwrap();
+    let old = serde_json::to_value(&old).unwrap();
+    let changed = current
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tool| tool["name"] == "list_devices")
+        .unwrap();
+    let previous = old
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "list_devices")
+        .unwrap();
+    assert!(
+        changed["description"]
+            .as_str()
+            .unwrap()
+            .contains("unique device_name")
     );
+    changed["description"] = previous["description"].clone();
+    assert_eq!(current, old);
 }
 // Presentation-only advice for a closed set of ordinary read-tool typos.
 // The strings are copied from static public field names, never caller values
@@ -4811,7 +4952,7 @@ impl ServerHandler for Mcp {
                     result
                 } else {
                     fail(
-                        "deviceId is required when no or multiple devices are online, or provided ID is invalid",
+                        "deviceId is required when no or multiple devices are online, or the provided ID/name is invalid or ambiguous",
                     )
                 }
             }
@@ -5852,6 +5993,132 @@ mod device_release_notice_tests {
     }
 
     #[tokio::test]
+    async fn display_alias_persists_and_never_changes_device_identity() {
+        use crate::device_binding::DeviceBinding;
+        use std::os::unix::fs::DirBuilderExt;
+        let owner = secret();
+        let temp = std::env::temp_dir().join(format!("aic-alias-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&temp)
+            .unwrap();
+        let path = temp.join("relay.sqlite");
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let token = digest(&secret());
+        {
+            let db = Db::open(&path).unwrap();
+            db.upsert(a, "alpha", &token, false).unwrap();
+            db.upsert(b, "beta", &digest(&secret()), false).unwrap();
+        }
+        let relay = Relay::persistent(&owner, &path).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {owner}").parse().unwrap());
+        let rename = |id, alias| {
+            rename_device(
+                State(relay.clone()),
+                headers.clone(),
+                Json(RenameDevice {
+                    device_id: id,
+                    alias,
+                }),
+            )
+        };
+        assert_eq!(
+            rename(a, json!(" 华为 Server ")).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            rename(b, json!("华为 server")).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            rename(a, json!("beta")).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            rename(a, json!(b.to_string())).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            rename(a, json!("a\nb")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            rename(a, json!("x".repeat(65))).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            rename(Uuid::new_v4(), json!("other")).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            relay.select_device(Some(&json!("华为 server")), None),
+            Some(a)
+        );
+        assert_eq!(relay.select_device(Some(&json!(a)), None), Some(a));
+        assert_eq!(relay.select_device(Some(&json!("alpha")), None), Some(a));
+        assert_eq!(relay.select_device(Some(&json!("missing")), None), None);
+        let list = relay.list();
+        let mcp = relay.list_mcp_for(None);
+        for rows in [list, mcp] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == json!(a))
+                .unwrap();
+            assert_eq!(row["device_name"], "华为 Server");
+            assert_eq!(row["original_device_name"], "alpha");
+            assert_eq!(row["device_alias"], "华为 Server");
+        }
+        // A future pairing could report a raw name equal to an existing alias.
+        // Fail ambiguous names even when one device is bound to another client.
+        {
+            let mut i = relay.inner.lock().unwrap();
+            let d = i.devices.get_mut(&b).unwrap();
+            d.name = "华为 server".into();
+            d.binding = Some(DeviceBinding::new("other".into(), Uuid::new_v4(), 1).unwrap());
+            assert_eq!(i.devices.get(&a).unwrap().token_hash, token);
+        }
+        assert_eq!(relay.select_device(Some(&json!("华为 server")), None), None);
+        drop(relay);
+        let restored = Relay::persistent(&owner, &path).unwrap();
+        assert_eq!(
+            restored.select_device(Some(&json!("华为 Server")), None),
+            Some(a)
+        );
+        let result = rename_device(
+            State(restored.clone()),
+            headers,
+            Json(RenameDevice {
+                device_id: a,
+                alias: Value::Null,
+            }),
+        )
+        .await;
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(
+            restored.select_device(Some(&json!("华为 Server")), None),
+            None
+        );
+        assert_eq!(restored.select_device(Some(&json!("alpha")), None), Some(a));
+        drop(restored);
+        let db = Db::open(&path).unwrap();
+        let row = db
+            .devices()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == a)
+            .unwrap();
+        assert_eq!(row.name, "alpha");
+        assert_eq!(row.hash, token);
+        assert_eq!(row.alias, None);
+        drop(db);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
     async fn authenticated_release_claim_is_connection_local_and_advisory() {
         let owner = secret();
         let relay = Relay::new(&owner).unwrap();
@@ -5867,6 +6134,7 @@ mod device_release_notice_tests {
                     Device {
                         scope: Scope::Fixture,
                         name: format!("fixture-{id}"),
+                        alias: None,
                         token_hash: digest(token),
                         revoked: false,
                         conn: None,
@@ -6059,6 +6327,7 @@ mod dormant_client_binding_tests {
                 Device {
                     scope: Scope::Fixture,
                     name: "synthetic".into(),
+                    alias: None,
                     token_hash: digest(&secret()),
                     revoked: false,
                     conn: Some(Connection {
@@ -6260,6 +6529,7 @@ mod stale_wire_pending_tests {
                     Device {
                         scope: Scope::Fixture,
                         name: "synthetic".into(),
+                        alias: None,
                         token_hash: digest(&secret()),
                         revoked: false,
                         conn: Some(Connection {

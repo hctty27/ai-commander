@@ -34,6 +34,21 @@ class Fixture:
             r.fulfill(content_type="application/json",body=json.dumps({"mode":"oidc","authenticated":True,"csrf":"fixture-csrf","mock":False}))
         elif path=="/devices":
             r.fulfill(content_type="application/json",body=json.dumps(self.devices))
+        elif path=="/device/rename":
+            assert q.method=="POST" and q.headers.get("x-aic-csrf")=="fixture-csrf"
+            self.calls.append((path,q.post_data_json))
+            data=q.post_data_json
+            row=next(d for d in self.devices if d["id"]==data["device_id"])
+            if data["alias"]=="Fixture offline":
+                r.fulfill(status=409,content_type="application/json",body='{"error":"device name already in use"}')
+                return
+            original=row.get("original_device_name",row["device_name"])
+            if data["alias"] is None:
+                row["device_name"]=original
+                row.pop("device_alias",None);row.pop("original_device_name",None)
+            else:
+                row.update(device_name=data["alias"],device_alias=data["alias"],original_device_name=original)
+            r.fulfill(content_type="application/json",body=json.dumps({"renamed":True,"device_id":data["device_id"]}))
         elif path in ("/device/disconnect","/device/revoke"):
             assert q.method=="POST" and q.headers.get("x-aic-csrf")=="fixture-csrf"
             assert "authorization" not in q.headers
@@ -138,10 +153,50 @@ def check(browser,engine,w,locale,scheme):
     print("PASS custom confirmation cancel/Esc, focus, explicit confirm, duplicate refusal, exact POST/CSRF and failure",engine,w,locale,scheme,flush=True)
     context.close()
 
+def check_rename(browser,engine,w,locale,scheme):
+    zh=locale=="zh-CN";touch=w<400
+    context=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":w,"height":844},has_touch=touch,is_mobile=touch)
+    page=context.new_page();f=Fixture(page)
+    page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
+    row=page.locator(".row").nth(0)
+    rename=row.locator(".device-rename")
+    if touch:
+        box=rename.bounding_box();assert box["height"]>=43.5 and box["width"]>=39,box
+    act(rename,touch)
+    dialog=page.get_by_role("alertdialog",name="重命名设备" if zh else "Rename device",exact=True)
+    expect(dialog).to_be_visible()
+    field=dialog.locator("#device-alias-input")
+    expect(field).to_have_value(NAME)
+    field.fill("Fixture offline")
+    act(dialog.locator("#device-action-confirm"),touch)
+    expect(dialog.get_by_role("alert")).to_contain_text("此名称已被其他设备使用" if zh else "This name is already used by another device")
+    assert f.calls[-1]==("/device/rename",{"device_id":"fixture-1","alias":"Fixture offline"})
+    field.fill("华为服务器")
+    act(dialog.locator("#device-action-confirm"),touch)
+    expect(dialog).to_be_hidden()
+    expect(row.locator(".row-name")).to_have_text("华为服务器")
+    expect(row.locator(".row-original")).to_contain_text(NAME)
+    expect(row.locator(".row-id")).to_have_text("fixture-1")
+    expect(row.locator(".badge")).to_contain_text("在线" if zh else "Online")
+    assert f.calls[-1]==("/device/rename",{"device_id":"fixture-1","alias":"华为服务器"})
+    act(rename,touch);expect(field).to_have_value("华为服务器")
+    restore=dialog.get_by_role("button",name="恢复原始名称" if zh else "Restore original name")
+    if touch:
+        box=restore.bounding_box();assert box["height"]>=43.5 and box["width"]>=39,box
+    act(restore,touch)
+    expect(field).to_have_value("")
+    act(dialog.locator("#device-action-confirm"),touch)
+    expect(dialog).to_be_hidden();expect(row.locator(".row-name")).to_have_text(NAME)
+    assert f.calls[-1]==("/device/rename",{"device_id":"fixture-1","alias":None})
+    assert not f.native and not f.errors
+    context.close()
+    print("PASS alias dialog, exact UUID request, duplicate refusal, save/reset and retained original name",engine,w,locale,scheme,flush=True)
+
 engine=sys.argv[1]
 assert engine in ("chromium","webkit")
 with sync_playwright() as p:
     browser=getattr(p,engine).launch()
     for w,locale,scheme in [(320,"en","light"),(320,"zh-CN","dark"),(390,"en","dark"),(390,"zh-CN","light"),(1440,"en","light"),(1440,"zh-CN","dark")]:
         check(browser,engine,w,locale,scheme)
+        check_rename(browser,engine,w,locale,scheme)
     browser.close()

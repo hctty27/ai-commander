@@ -159,6 +159,28 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                 check('usage counts only own device and retained actual calls',usage['paired_devices']==1 and usage['online_devices']==1 and usage['retained_remote_calls']==2)
                 unknown=tool(token,'get_tool_result',{'call_id':str(uuid.uuid4())})
                 check('unknown retained result is generic denial',unknown.get('isError') is True)
+            # A cloud alias is presentation metadata only, never a new grant.
+            launch_before=(ar/'installed'/'launch.json').read_bytes()
+            pair_before=(ar/'installed'/'os-user-pair.json').read_bytes()
+            payload={'device_id':a,'alias':'华为 服务器 A'}
+            check('foreign owner cannot rename existing or unknown device',req('/device/rename',obj=payload,headers=Bheaders)[0]==404 and req('/device/rename',obj={**payload,'device_id':str(uuid.uuid4())},headers=Bheaders)[0]==404)
+            check('rename requires browser CSRF',req('/device/rename',obj=payload,headers={'Cookie':A,'Origin':issuer})[0] in (401,403))
+            check('rename rejects UUID-shaped aliases',req('/device/rename',obj={**payload,'alias':b},headers=Aheaders)[0]==400)
+            check('rename exact owner device',req('/device/rename',obj=payload,headers=Aheaders)[:2]==(200,{'renamed':True,'device_id':a}))
+            row=owner_rows(Aheaders)[a]
+            mcp=listing(A2)[a]
+            check('owner dashboard and MCP aliases are identical with original preserved',all(x['device_name']=='华为 服务器 A' and x['device_alias']=='华为 服务器 A' and x['original_device_name']=='tenant-A' for x in (row,mcp)))
+            result=complete(A2,tool(A2,'read_file',{'deviceId':'华为 服务器 a','path':str(ar/'proof.txt')}))
+            check('actual MCP by case-insensitive Chinese alias reads only the exact owned device',not result.get('isError',False) and sa in message(result))
+            wrong=tool(Btoken,'read_file',{'deviceId':'华为 服务器 A','path':str(br/'proof.txt')})
+            missing=tool(Btoken,'read_file',{'deviceId':'nonexistent-alias','path':str(br/'proof.txt')})
+            check('foreign alias generic MCP denial',wrong.get('isError') is True and message(wrong)==message(missing))
+            check('same display alias allowed in independent account',req('/device/rename',obj={'device_id':b,'alias':'华为 服务器 A'},headers=Bheaders)[0]==200)
+            result=complete(Btoken,tool(Btoken,'read_file',{'deviceId':'华为 服务器 A','path':str(br/'proof.txt')}))
+            check('same alias resolves to B account only',not result.get('isError',False) and sb in message(result))
+            check('rename never modifies local agent launch or paired credential',launch_before==(ar/'installed'/'launch.json').read_bytes() and pair_before==(ar/'installed'/'os-user-pair.json').read_bytes() and ap.poll() is None)
+            check('restore default name and retain id',req('/device/rename',obj={'device_id':a,'alias':None},headers=Aheaders)[0]==200 and listing(A2)[a]['device_name']=='tenant-A' and 'device_alias' not in listing(A2)[a])
+            check('restore B original name',req('/device/rename',obj={'device_id':b,'alias':None},headers=Bheaders)[0]==200 and listing(Btoken)[b]['device_name']=='tenant-B')
             # Actual owned one-second process crosses the fixed 500ms relay
             # boundary; result id is real, not fabricated or guessed.
             late=tool(A2,'start_process',{'deviceId':a,'command':'sleep 1','timeout_ms':2000})
