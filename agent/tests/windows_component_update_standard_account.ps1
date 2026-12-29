@@ -9,7 +9,7 @@ try{
  $bytes=New-Object byte[] 32;$rng=[Security.Cryptography.RandomNumberGenerator]::Create()
  try{$rng.GetBytes($bytes)}finally{$rng.Dispose()}
  $pw=ConvertTo-SecureString ([Convert]::ToBase64String($bytes)+'!aA1') -AsPlainText -Force
- $account=New-LocalUser -Name $user -Password $pw -AccountNeverExpires -Description 'Disposable independent signed Windows runtime proof'
+ $account=New-LocalUser -Name $user -Password $pw -AccountNeverExpires -Description 'Disposable signed Windows runtime proof'
  $sid=$account.SID.Value
  $users=Get-LocalGroup -SID 'S-1-5-32-545'
  if(-not(Get-LocalGroupMember -Group $users.Name|Where-Object {$_.SID.Value -ceq $sid})){Add-LocalGroupMember -Group $users.Name -Member $account}
