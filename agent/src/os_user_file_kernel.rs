@@ -1217,6 +1217,7 @@ mod tests {
             &[protected, exe],
             false,
             true,
+            None,
         )?;
         assert_eq!(core.capabilities().len(), 24);
         let call = |tool: &str, args: Value| -> Value {

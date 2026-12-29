@@ -45,6 +45,7 @@ pub(super) struct NativeExecutionCore {
     context: Arc<OsUserPathContext>,
     executor: Executor,
     history: std::sync::Mutex<crate::history::History>,
+    local_config: Option<crate::local_user_config::LocalUserConfig>,
     linux_root: bool,
 }
 impl NativeExecutionCore {
@@ -54,6 +55,7 @@ impl NativeExecutionCore {
         protected: &[PathBuf],
         linux_root: bool,
         local_wait_cap: bool,
+        local_config: Option<crate::local_user_config::LocalUserConfig>,
     ) -> Result<Self> {
         ensure!(
             !protected.is_empty(),
@@ -80,11 +82,21 @@ impl NativeExecutionCore {
             "OS-account cwd identity not ready"
         );
         let executor = Executor::for_os_user(context.cwd(), context.home(), local_wait_cap)?;
+        if let Some(cfg) = &local_config {
+            let snap = cfg.snapshot();
+            let _ = executor
+                .config
+                .update("fileReadLineLimit", &json!(snap.file_read_line_limit));
+            let _ = executor
+                .config
+                .update("fileWriteLineLimit", &json!(snap.file_write_line_limit));
+        }
         let history = std::sync::Mutex::new(crate::history::History::open_for_store(None)?);
         Ok(Self {
             context,
             executor,
             history,
+            local_config,
             linux_root,
         })
     }
@@ -95,14 +107,31 @@ impl NativeExecutionCore {
 
     fn os_user_config_base(&self) -> Value {
         use crate::local_policy::os_user::FROZEN_DEFAULT_BLOCKED_COMMANDS;
+        let (blocked, default_shell, read_limit, write_limit) = match &self.local_config {
+            Some(cfg) => {
+                let snap = cfg.snapshot();
+                (
+                    json!(snap.effective_blocked_commands()),
+                    snap.default_shell,
+                    snap.file_read_line_limit,
+                    snap.file_write_line_limit,
+                )
+            }
+            None => (
+                json!(FROZEN_DEFAULT_BLOCKED_COMMANDS),
+                crate::process::DEFAULT_SHELL.to_owned(),
+                self.executor.config.read_limit(),
+                self.executor.config.write_limit(),
+            ),
+        };
         json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "blockedCommands": FROZEN_DEFAULT_BLOCKED_COMMANDS,
+            "blockedCommands": blocked,
             "allowedDirectories": [self.context.cwd(), self.context.home()],
-            "defaultShell": crate::process::DEFAULT_SHELL,
+            "defaultShell": default_shell,
             "telemetryEnabled": false,
-            "fileReadLineLimit": self.executor.config.read_limit(),
-            "fileWriteLineLimit": self.executor.config.write_limit(),
+            "fileReadLineLimit": read_limit,
+            "fileWriteLineLimit": write_limit,
             "fileWriteEnabled": true,
             "processAllowlistEnabled": false,
             "accessProfile": if self.linux_root { "linux_root" } else { "os_user" },
@@ -119,12 +148,16 @@ impl NativeExecutionCore {
             other => other,
         };
         let shells = crate::process::os_user_available_shells();
+        let default_shell = config["defaultShell"]
+            .as_str()
+            .unwrap_or(crate::process::DEFAULT_SHELL)
+            .to_owned();
         config["currentClient"] = Value::Null;
         config["featureFlags"] = json!({});
         config["systemInfo"] = json!({
             "platform": platform,
             "platformName": if platform == "linux" { "Linux" } else { platform },
-            "defaultShell": crate::process::DEFAULT_SHELL,
+            "defaultShell": default_shell,
             "pathSeparator": std::path::MAIN_SEPARATOR.to_string(),
             "isLinux": platform == "linux",
             "isMacOS": platform == "macos",
@@ -135,14 +168,17 @@ impl NativeExecutionCore {
                 "accessible": [self.context.cwd(), self.context.home()],
             },
         });
+        let local_editable = self.local_config.is_some();
         let entries = crate::device_config::FIELDS
             .iter()
             .map(|(key, value_type, editable)| {
+                let is_editable = *editable
+                    || (local_editable && matches!(*key, "defaultShell" | "blockedCommands"));
                 json!({
                     "key": key,
                     "value": config[*key],
                     "valueType": value_type,
-                    "editable": editable,
+                    "editable": is_editable,
                 })
             })
             .collect::<Vec<_>>();
@@ -162,7 +198,23 @@ impl NativeExecutionCore {
     fn set_os_user_config(&self, args: &Value) -> Result<Value> {
         let key = args["key"].as_str().context("missing config key")?;
         let value = args.get("value").context("missing config value")?;
-        let applied = self.executor.config.update(key, value)?;
+        let applied = if let Some(cfg) = &self.local_config {
+            let applied = cfg.update(key, value)?;
+            if matches!(key, "fileReadLineLimit" | "fileWriteLineLimit") {
+                let snap = cfg.snapshot();
+                let _ = self
+                    .executor
+                    .config
+                    .update("fileReadLineLimit", &json!(snap.file_read_line_limit));
+                let _ = self
+                    .executor
+                    .config
+                    .update("fileWriteLineLimit", &json!(snap.file_write_line_limit));
+            }
+            applied
+        } else {
+            self.executor.config.update(key, value)?
+        };
         let config = self.os_user_config_base();
         Ok(ok(format!(
             "Successfully set {key} to {}\n\nUpdated configuration:\n{}",
@@ -211,9 +263,19 @@ impl NativeExecutionCore {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     history.call(call.tool(), call.arguments())
                 } else {
-                    self.executor
-                        .processes
-                        .invoke_os_user_core(call, self.executor.config.read_limit())
+                    let (default_shell, extra_blocked) = match &self.local_config {
+                        Some(cfg) => {
+                            let snap = cfg.snapshot();
+                            (snap.default_shell, snap.extra_blocked_commands)
+                        }
+                        None => (crate::process::DEFAULT_SHELL.to_owned(), Vec::new()),
+                    };
+                    self.executor.processes.invoke_os_user_core(
+                        call,
+                        self.executor.config.read_limit(),
+                        &default_shell,
+                        &extra_blocked,
+                    )
                 }
             }
             Err(error) => fail(format!("{error:#}")),
@@ -263,6 +325,7 @@ impl OsUserKernel {
             local.protected_paths(),
             local.receipt().is_linux_root(),
             false,
+            None,
         )?;
         Ok(Self {
             local: local.clone(),
@@ -307,12 +370,17 @@ pub(crate) struct LocalOsUserKernel {
 impl LocalOsUserKernel {
     pub(crate) fn initialize(local: LocalExecutionAuthority) -> Result<Self> {
         local.validate_current()?;
+        let local_config = crate::local_user_config::LocalUserConfig::load_for_home(
+            local.home(),
+            local.protected_paths(),
+        )?;
         let core = NativeExecutionCore::initialize(
             local.cwd(),
             local.home(),
             local.protected_paths(),
             local.linux_root(),
             true,
+            Some(local_config),
         )?;
         Ok(Self { local, core })
     }

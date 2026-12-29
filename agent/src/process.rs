@@ -38,6 +38,10 @@ pub const LOCAL_MAX_WAIT_MS: u64 = 50_000;
 pub fn os_user_available_shells() -> Vec<&'static str> {
     platform::os_user_available_shells()
 }
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn resolve_os_user_shell(shell: &str) -> Option<&'static str> {
+    platform::resolve_os_user_shell(shell)
+}
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_LINES: usize = 32768;
@@ -930,12 +934,32 @@ impl Processes {
         &self,
         call: &crate::tools::CheckedNativeCall<'_>,
         default_limit: u64,
+        default_shell: &str,
+        extra_blocked: &[String],
     ) -> Value {
-        self.invoke_os_user_checked(call.tool(), call.arguments(), default_limit)
+        self.invoke_os_user_checked_with_prefs(
+            call.tool(),
+            call.arguments(),
+            default_limit,
+            default_shell,
+            extra_blocked,
+        )
+    }
+
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    fn invoke_os_user_checked(&self, name: &str, a: &Value, limit: u64) -> Value {
+        self.invoke_os_user_checked_with_prefs(name, a, limit, platform::SHELL, &[])
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    fn invoke_os_user_checked(&self, name: &str, a: &Value, limit: u64) -> Value {
+    fn invoke_os_user_checked_with_prefs(
+        &self,
+        name: &str,
+        a: &Value,
+        limit: u64,
+        default_shell: &str,
+        extra_blocked: &[String],
+    ) -> Value {
         (|| -> Result<Value> {
             ensure!(
                 self.allowed.is_empty() && self.review_commands.is_empty(),
@@ -950,12 +974,16 @@ impl Processes {
                         command.trim() != "node:local",
                         "node:local is not supported by this native kernel"
                     );
-                    let requested_shell = a["shell"].as_str().unwrap_or(platform::SHELL);
+                    let requested_shell = a["shell"].as_str().unwrap_or(default_shell);
                     let resolved_shell = platform::resolve_os_user_shell(requested_shell)
                         .context(platform::OS_USER_SHELL_ERROR)?;
                     let timeout = integer(a, "timeout_ms", 1000, u64::MAX)?;
                     let verbose = boolean(a, "verbose_timing", false)?;
-                    let unseen = self.os_user_command_check_for_shell(resolved_shell, command)?;
+                    let unseen = self.os_user_command_check_for_shell(
+                        resolved_shell,
+                        command,
+                        extra_blocked,
+                    )?;
                     let result = self.start_admitted(
                         command,
                         resolved_shell,
@@ -983,7 +1011,7 @@ impl Processes {
                     let unseen = if input.trim().is_empty() {
                         Vec::new()
                     } else {
-                        self.os_user_command_check(input)?
+                        self.os_user_command_check_for_shell(default_shell, input, extra_blocked)?
                     };
                     Ok(Self::append_os_user_unseen(
                         self.interact(a, limit)?,
@@ -1010,15 +1038,11 @@ impl Processes {
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    fn os_user_command_check(&self, command: &str) -> Result<Vec<OsUserUnseen>> {
-        self.os_user_command_check_for_shell(platform::SHELL, command)
-    }
-
-    #[cfg(any(target_os = "linux", windows))]
     fn os_user_command_check_for_shell(
         &self,
         shell: &str,
         command: &str,
+        extra_blocked: &[String],
     ) -> Result<Vec<OsUserUnseen>> {
         use crate::local_policy::os_user::FROZEN_DEFAULT_BLOCKED_COMMANDS;
         #[cfg(target_os = "linux")]
@@ -1027,14 +1051,23 @@ impl Processes {
         use os_user_posix::Verdict;
         #[cfg(windows)]
         use os_user_windows::Verdict;
+        let mut combined: Vec<&str> = Vec::new();
+        let blocks: &[&str] = if extra_blocked.is_empty() {
+            FROZEN_DEFAULT_BLOCKED_COMMANDS
+        } else {
+            combined.reserve(FROZEN_DEFAULT_BLOCKED_COMMANDS.len() + extra_blocked.len());
+            combined.extend_from_slice(FROZEN_DEFAULT_BLOCKED_COMMANDS);
+            combined.extend(extra_blocked.iter().map(String::as_str));
+            &combined
+        };
         #[cfg(target_os = "linux")]
-        let verdict = os_user_posix::inspect_posix(command, FROZEN_DEFAULT_BLOCKED_COMMANDS);
+        let verdict = os_user_posix::inspect_posix(command, blocks);
         #[cfg(windows)]
         let verdict = if shell.eq_ignore_ascii_case("cmd.exe") {
-            os_user_windows::inspect_cmd(command, FROZEN_DEFAULT_BLOCKED_COMMANDS)
+            os_user_windows::inspect_cmd(command, blocks)
         } else {
             let ast = platform::parse_os_user_command(&self.root, command)?;
-            os_user_windows::inspect_powershell(command, &ast, FROZEN_DEFAULT_BLOCKED_COMMANDS)
+            os_user_windows::inspect_powershell(command, &ast, blocks)
         };
         match verdict {
             Verdict::Allowed => Ok(Vec::new()),

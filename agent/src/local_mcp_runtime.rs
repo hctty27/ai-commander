@@ -3,7 +3,7 @@
 use crate::{
     agent_platform::LocalStop,
     local_execution_authority::LocalExecutionAuthority,
-    local_mcp_stdio::{LocalEngine, serve_local_stdio},
+    local_mcp_stdio::{LocalEngine, LocalStdioOptions, serve_local_stdio_with_options},
     tools::LocalOsUserKernel,
 };
 use anyhow::Result;
@@ -27,7 +27,11 @@ impl LocalEngine for LocalOsUserKernel {
 /// Called only by the explicit local Agent command. The CLI flags are
 /// local consent; stdin is reserved exclusively for MCP protocol messages.
 #[tokio::main]
-pub async fn run_local_mcp(mode: LocalAccessMode, cwd: Option<&Path>) -> Result<()> {
+pub async fn run_local_mcp(
+    mode: LocalAccessMode,
+    cwd: Option<&Path>,
+    allow_url_read: bool,
+) -> Result<()> {
     let authority = LocalExecutionAuthority::from_confirmed_launcher(mode, cwd)?;
     let kernel = Arc::new(LocalOsUserKernel::initialize(authority)?);
     #[cfg(target_os = "linux")]
@@ -53,5 +57,10 @@ pub async fn run_local_mcp(mode: LocalAccessMode, cwd: Option<&Path>) -> Result<
             "AI Commander local MCP: explicitly confirmed current ordinary OS account. No cloud pairing."
         );
     }
-    serve_local_stdio(kernel, stop_signal).await
+    if allow_url_read {
+        eprintln!(
+            "AI Commander local MCP: public HTTP(S) URL reads enabled (SSRF-protected, no private/loopback targets)."
+        );
+    }
+    serve_local_stdio_with_options(kernel, stop_signal, LocalStdioOptions { allow_url_read }).await
 }

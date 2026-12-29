@@ -39,6 +39,11 @@ fn is_mutating_tool(name: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalStdioOptions {
+    pub allow_url_read: bool,
+}
+
 struct ValidatedCall {
     id: Value,
     name: String,
@@ -49,6 +54,7 @@ struct ValidatedCall {
 enum HandleAction {
     Response(Option<Value>),
     Dispatch(ValidatedCall),
+    FetchUrl(ValidatedCall),
 }
 
 fn finalize_tool_result(id: Value, version: &'static str, mut result: Value) -> Value {
@@ -76,6 +82,7 @@ enum Phase {
 
 struct Session<'a, E> {
     engine: &'a E,
+    options: LocalStdioOptions,
     phase: Phase,
     version: &'static str,
     tools: Vec<Value>,
@@ -99,6 +106,10 @@ fn tool_error(message: &str) -> Value {
 
 impl<'a, E: LocalEngine> Session<'a, E> {
     fn new(engine: &'a E) -> Result<Self> {
+        Self::new_with_options(engine, LocalStdioOptions::default())
+    }
+
+    fn new_with_options(engine: &'a E, options: LocalStdioOptions) -> Result<Self> {
         let specs = native_tool_catalog();
         let caps = engine.capabilities();
         let tools: Vec<_> = specs
@@ -112,6 +123,7 @@ impl<'a, E: LocalEngine> Session<'a, E> {
         );
         Ok(Self {
             engine,
+            options,
             phase: Phase::New,
             version: VERSIONS[0],
             tools,
@@ -139,6 +151,10 @@ impl<'a, E: LocalEngine> Session<'a, E> {
                 let result = self.engine.invoke(&call.name, &call.arguments);
                 Some(finalize_tool_result(call.id, call.version, result))
             }
+            HandleAction::FetchUrl(call) => Some(rpc_result(
+                call.id,
+                tool_error("Local stdio does not fetch network URLs."),
+            )),
         }
     }
 
@@ -283,10 +299,24 @@ impl<'a, E: LocalEngine> Session<'a, E> {
                     )));
                 }
                 if name == "read_file" && actual.get("isUrl").is_some_and(|v| v != &json!(false)) {
-                    return HandleAction::Response(Some(rpc_result(
+                    if !self.options.allow_url_read {
+                        return HandleAction::Response(Some(rpc_result(
+                            id,
+                            tool_error("Local stdio does not fetch network URLs."),
+                        )));
+                    }
+                    if actual.get("isUrl") != Some(&json!(true)) {
+                        return HandleAction::Response(Some(rpc_result(
+                            id,
+                            tool_error("isUrl must be boolean"),
+                        )));
+                    }
+                    return HandleAction::FetchUrl(ValidatedCall {
                         id,
-                        tool_error("Local stdio does not fetch network URLs."),
-                    )));
+                        name: name.to_owned(),
+                        arguments: actual.clone(),
+                        version: self.version,
+                    });
                 }
                 HandleAction::Dispatch(ValidatedCall {
                     id,
@@ -480,12 +510,16 @@ where
 /// concurrent inspection or termination, while mutating writes wait for an
 /// exclusive barrier so queued write cancellation stays deterministic.
 /// No cloud/network listener or cloud credential is involved.
-pub async fn serve_local_stdio<E, S>(engine: Arc<E>, stop: S) -> Result<()>
+pub async fn serve_local_stdio_with_options<E, S>(
+    engine: Arc<E>,
+    stop: S,
+    options: LocalStdioOptions,
+) -> Result<()>
 where
     E: LocalEngine + Send + Sync + 'static,
     S: std::future::Future<Output = ()>,
 {
-    serve_local_stdio_with_io(engine, stop, std::io::stdin(), std::io::stdout()).await
+    serve_local_stdio_with_io(engine, stop, std::io::stdin(), std::io::stdout(), options).await
 }
 
 async fn serve_local_stdio_with_io<E, S, R, W>(
@@ -493,6 +527,7 @@ async fn serve_local_stdio_with_io<E, S, R, W>(
     stop: S,
     reader: R,
     writer: W,
+    options: LocalStdioOptions,
 ) -> Result<()>
 where
     E: LocalEngine + Send + Sync + 'static,
@@ -501,7 +536,7 @@ where
     W: Write + Send + 'static,
 {
     let outcome = async {
-        let mut session = Session::new(engine.as_ref())?;
+        let mut session = Session::new_with_options(engine.as_ref(), options)?;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<QueuedInput>(64);
         let pending: PendingCalls = Arc::new(Mutex::new(HashMap::new()));
         let reader_pending = Arc::clone(&pending);
@@ -639,6 +674,38 @@ where
                                 });
                                 dispatched_async = true;
                             }
+                        }
+                        HandleAction::FetchUrl(validated) => {
+                            let permit = tokio::select! {
+                                biased;
+                                _ = &mut stop => return Ok(()),
+                                p = Arc::clone(&semaphore).acquire_owned() => {
+                                    p.context("local concurrency semaphore closed")?
+                                }
+                            };
+                            let out_ref = Arc::clone(&output);
+                            let pending_ref = Arc::clone(&pending);
+                            let queued_call = queued
+                                .call
+                                .as_ref()
+                                .map(|c| (c.key.clone(), Arc::clone(&c.state)));
+                            in_flight.spawn(async move {
+                                let _permit = permit;
+                                let result = crate::url_read::read(&validated.arguments).await;
+                                let response =
+                                    finalize_tool_result(validated.id, validated.version, result);
+                                let written = (|| -> Result<()> {
+                                    let mut guard = out_ref.lock().map_err(|_| {
+                                        anyhow::anyhow!("local stdout lock poisoned")
+                                    })?;
+                                    write_frame(&mut *guard, &response)
+                                })();
+                                if let Some((key, state)) = queued_call {
+                                    let _ = finish_queued(&pending_ref, &key, &state);
+                                }
+                                written
+                            });
+                            dispatched_async = true;
                         }
                     },
                     Err(_) => write_sync(&rpc_error(Value::Null, -32700, "Invalid JSON frame"))?,
@@ -790,6 +857,7 @@ mod tests {
                 std::future::pending::<()>(),
                 std::io::Cursor::new(input.into_bytes()),
                 SharedBuf(Arc::clone(&out_buf)),
+                LocalStdioOptions::default(),
             ),
         )
         .await
@@ -804,5 +872,87 @@ mod tests {
         assert_eq!(ids, HashSet::from([1, 10, 11]));
         assert_eq!(engine.writes.load(Ordering::SeqCst), 0);
         assert_eq!(engine.cleaned.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn allow_url_read_option_routes_to_ssrf_protected_url_reader() {
+        struct NoInvokeFake(AtomicUsize);
+        impl LocalEngine for NoInvokeFake {
+            fn capabilities(&self) -> &[&str] {
+                &["read_file"]
+            }
+            fn invoke(&self, _name: &str, _args: &Value) -> Value {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                json!({"content":[{"type":"text","text":"unexpected"}]})
+            }
+            fn disconnect(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let lines = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"http://127.0.0.1/secret","isUrl":true}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"https://example.invalid/","isUrl":"yes"}}}),
+        ];
+        let input = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let engine = Arc::new(NoInvokeFake(AtomicUsize::new(0)));
+        let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        serve_local_stdio_with_io(
+            Arc::clone(&engine),
+            std::future::pending::<()>(),
+            std::io::Cursor::new(input.into_bytes()),
+            SharedBuf(Arc::clone(&out_buf)),
+            LocalStdioOptions {
+                allow_url_read: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let raw = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        let responses: HashMap<i64, Value> = raw
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                (v["id"].as_i64().unwrap(), v)
+            })
+            .collect();
+        // Loopback IP reaches url_read's SSRF policy rather than static disable error.
+        let r2 = responses[&2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(responses[&2]["result"]["isError"], json!(true));
+        assert!(
+            r2.contains("IP-literal") || r2.contains("nonpublic"),
+            "expected SSRF rejection from url_read, got: {r2}"
+        );
+        // Non-boolean isUrl is rejected cleanly.
+        assert_eq!(responses[&3]["result"]["isError"], json!(true));
+        assert!(
+            responses[&3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("boolean")
+        );
+        // LocalEngine::invoke must never be called for URL reads.
+        assert_eq!(engine.0.load(Ordering::SeqCst), 0);
     }
 }

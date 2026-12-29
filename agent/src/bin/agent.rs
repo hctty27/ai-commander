@@ -474,13 +474,14 @@ fn installed_remote_args(args: &[String]) -> Result<(Vec<String>, RemoteMode)> {
         _ => anyhow::bail!("expected remote [--resume-only | --logout] [--prefix ABS]"),
     }
 }
-const LOCAL_MCP_USAGE: &str = "Local stdio MCP (no cloud account or pairing):\n  agent mcp --confirm-local-os-user-access [--cwd ABS]\n  agent mcp --confirm-local-linux-root-access [--cwd ABS] (actual Linux root only; machine-wide OS privileges)\nThe explicit flag authorizes the current local OS account for this subprocess. No privilege elevation, user switching or cloud credentials. Stdout is reserved for MCP JSON-RPC.";
+const LOCAL_MCP_USAGE: &str = "Local stdio MCP (no cloud account or pairing):\n  agent mcp --confirm-local-os-user-access [--cwd ABS] [--allow-url-read]\n  agent mcp --confirm-local-linux-root-access [--cwd ABS] [--allow-url-read] (actual Linux root only; machine-wide OS privileges)\n  agent setup --client <claude|claude-code|cursor|windsurf|vscode|codex> [--remove] [--print] [--cwd ABS] [--allow-url-read]\nThe explicit flag authorizes the current local OS account for this subprocess. No privilege elevation, user switching or cloud credentials. Stdout is reserved for MCP JSON-RPC.";
 
 #[cfg(any(target_os = "linux", windows))]
 fn run_local_mcp_cli(args: &[String]) -> Result<()> {
     use ai_commander::local_mcp_runtime::{LocalAccessMode, run_local_mcp};
     let mut mode = None;
     let mut cwd = None;
+    let mut allow_url_read = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -506,10 +507,18 @@ fn run_local_mcp_cli(args: &[String]) -> Result<()> {
                 ensure!(path.is_absolute(), "local MCP cwd must be absolute");
                 cwd = Some(path);
             }
+            "--allow-url-read" => {
+                ensure!(!allow_url_read, "duplicate --allow-url-read");
+                allow_url_read = true;
+            }
             _ => anyhow::bail!("unknown local MCP option; {LOCAL_MCP_USAGE}"),
         }
     }
-    run_local_mcp(mode.context(LOCAL_MCP_USAGE)?, cwd.as_deref())
+    run_local_mcp(
+        mode.context(LOCAL_MCP_USAGE)?,
+        cwd.as_deref(),
+        allow_url_read,
+    )
 }
 
 fn main() -> Result<()> {
@@ -548,6 +557,10 @@ fn main() -> Result<()> {
         }
         #[cfg(any(target_os = "linux", windows))]
         Some("mcp") => run_local_mcp_cli(&args[2..]),
+        #[cfg(any(target_os = "linux", windows))]
+        Some("setup") => ai_commander::local_mcp_setup::run_setup_cli(&args[2..]),
+        #[cfg(not(any(target_os = "linux", windows)))]
+        Some("setup") => anyhow::bail!("local MCP setup unsupported on this platform"),
         #[cfg(target_os = "linux")]
         Some("update") => ai_commander::linux_update::run_installed_update(&args[2..]),
         #[cfg(not(target_os = "linux"))]

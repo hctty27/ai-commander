@@ -56,7 +56,11 @@ mod local_execution_authority;
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
 pub mod local_mcp_runtime;
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+pub mod local_mcp_setup;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
 mod local_mcp_stdio;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod local_user_config;
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
 mod os_user_identity;
 

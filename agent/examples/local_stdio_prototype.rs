@@ -7,6 +7,7 @@ mod agent_platform;
 #[path = "../src/local_mcp_stdio.rs"]
 mod local_mcp_stdio;
 pub use ai_commander::local_tool_catalog;
+pub use ai_commander::url_read;
 
 use ai_commander::tools::Executor;
 use anyhow::{Result, ensure};
