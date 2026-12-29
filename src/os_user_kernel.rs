@@ -8,6 +8,8 @@ use crate::full_runtime_client::{
 };
 use crate::local_execution_authority::LocalExecutionAuthority;
 use crate::wire::FullRuntimeStamp;
+#[path = "resource_stream.rs"]
+mod resource_stream;
 
 const FILE_CAPABILITIES: &[&str] = &[
     "read_file",
@@ -44,6 +46,7 @@ impl<'a> CheckedNativeCall<'a> {
 pub(super) struct NativeExecutionCore {
     context: Arc<OsUserPathContext>,
     executor: Executor,
+    resources: resource_stream::Resources,
     history: std::sync::Mutex<crate::history::History>,
     local_config: Option<crate::local_user_config::LocalUserConfig>,
     linux_root: bool,
@@ -105,6 +108,7 @@ impl NativeExecutionCore {
         Ok(Self {
             context,
             executor,
+            resources: resource_stream::Resources::new(),
             history,
             local_config,
             linux_root,
@@ -267,7 +271,14 @@ impl NativeExecutionCore {
         })();
         let result = match checked {
             Ok(()) => {
-                if FILE_CAPABILITIES.contains(&call.tool()) {
+                if let Some(result) = self.resources.invoke(
+                    &self.context,
+                    &self.executor,
+                    call.tool(),
+                    call.arguments(),
+                ) {
+                    result
+                } else if FILE_CAPABILITIES.contains(&call.tool()) {
                     self.executor.invoke_held_os_user_file(
                         &self.context,
                         call.tool(),
@@ -320,6 +331,7 @@ impl NativeExecutionCore {
     }
 
     pub(super) fn disconnect(&self) -> Result<()> {
+        self.resources.clear();
         self.executor.disconnect()
     }
 }
@@ -327,12 +339,14 @@ impl NativeExecutionCore {
 pub(crate) struct OsUserKernel {
     local: ValidatedOsUserLaunch,
     stamp: FullRuntimeStamp,
+    resource_streaming: bool,
     core: NativeExecutionCore,
 }
 impl OsUserKernel {
     pub(crate) fn initialize(
         local: &ValidatedOsUserLaunch,
         binding: &VerifiedCurrentAccessGrant,
+        resource_streaming: bool,
     ) -> Result<Self> {
         // Unchanged remote authority boundary: actual current token and
         // locally validated receipt plus exact authenticated grant.
@@ -361,6 +375,7 @@ impl OsUserKernel {
         Ok(Self {
             local: local.clone(),
             stamp: binding.stamp().clone(),
+            resource_streaming,
             core,
         })
     }
@@ -376,6 +391,14 @@ impl OsUserKernel {
                 "OS-account job generation or grant mismatch"
             );
             self.local.validate_current()?;
+            ensure!(
+                self.resource_streaming
+                    || !crate::local_tool_catalog::requires_resource_streaming(
+                        job.tool(),
+                        job.arguments()
+                    ),
+                "resource streaming not negotiated for this device session"
+            );
             Ok(())
         })();
         match checked {

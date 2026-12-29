@@ -622,9 +622,17 @@ impl OsUserPathContext {
             !resolved.guard.entry && resolved.relative.components().count() == 1,
             "read requires one resolved regular file leaf"
         );
-        let expected = resolved.guard.leaf.as_ref().context("read source missing")?;
+        let expected = resolved
+            .guard
+            .leaf
+            .as_ref()
+            .context("read source missing")?;
         ensure!(expected.metadata()?.is_file(), "not an ordinary file");
-        let parent = resolved.guard.handles.last().context("missing held ancestor")?;
+        let parent = resolved
+            .guard
+            .handles
+            .last()
+            .context("missing held ancestor")?;
         let name = CString::new(resolved.relative.as_os_str().as_bytes())?;
         // Follow no final link: resolve already followed permitted links and
         // bound their effective ordinary target. Nonblocking avoids hanging

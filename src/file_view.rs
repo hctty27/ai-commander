@@ -1,6 +1,6 @@
 // Frozen upstream local read/list/get_file_info view semantics, with bounded
 // capability-relative file access. No external processes or ambient paths.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use serde_json::{Value, json};
 use std::{
@@ -230,7 +230,7 @@ pub(crate) fn existing_image_signature(dir: &Dir, p: &Path, ext: &str) -> Result
 }
 
 #[derive(Clone, Copy)]
-enum Encoding {
+pub(crate) enum Encoding {
     Utf8,
     Utf16Le,
 }
@@ -493,6 +493,91 @@ pub(crate) fn text_read_held(
         }
     };
     Ok(format!("{status}\n\n{text}"))
+}
+
+/// Explicit native text byte streaming. Legacy line/negative-tail behavior
+/// is untouched. A single page retains only bounded raw/decode buffers, and
+/// the returned next offset is an actual UTF-8/UTF-16 character boundary.
+pub(crate) const STREAM_TEXT_PAGE_BYTES: u64 = 32 * 1024;
+pub(crate) fn stream_text_encoding(f: &mut File) -> Result<Encoding> {
+    let head = sample(f)?;
+    ensure!(
+        !binary(&head),
+        "binary file is not a text stream; use file transfer"
+    );
+    Ok(encoding(&head))
+}
+pub(crate) fn stream_text_page(
+    f: &mut File,
+    size: u64,
+    enc: Encoding,
+    offset: u64,
+    budget: u64,
+) -> Result<(String, u64)> {
+    ensure!(offset <= size && budget > 0, "invalid text byte range");
+    if offset == size {
+        return Ok((String::new(), offset));
+    }
+    if matches!(enc, Encoding::Utf16Le) {
+        ensure!(
+            offset.is_multiple_of(2),
+            "UTF-16 byte offset must be aligned"
+        );
+        if offset >= 2 && offset + 1 < size {
+            let pair = read_exact_range(f, offset - 2, 4)?;
+            ensure!(pair.len() == 4, "file changed while checking UTF-16 offset");
+            let previous = u16::from_le_bytes([pair[0], pair[1]]);
+            let next = u16::from_le_bytes([pair[2], pair[3]]);
+            ensure!(
+                !(0xd800..=0xdbff).contains(&previous) || !(0xdc00..=0xdfff).contains(&next),
+                "byte offset splits a UTF-16 surrogate pair"
+            );
+        }
+    } else if offset > 0 {
+        let head = read_exact_range(f, offset, 1)?;
+        ensure!(
+            head.len() == 1 && (head[0] & 0xc0) != 0x80,
+            "byte offset splits a UTF-8 character"
+        );
+    }
+    let count = (size - offset).min(budget.clamp(4, STREAM_TEXT_PAGE_BYTES)) as usize;
+    let mut raw = read_exact_range(f, offset, count)?;
+    ensure!(raw.len() == count, "file changed during streamed text read");
+    if offset + (count as u64) < size {
+        match enc {
+            Encoding::Utf8 => {
+                // Trim only a trailing incomplete multibyte prefix; malformed
+                // complete sequences retain legacy lossy text behavior.
+                let mut start = raw.len() - 1;
+                while start > 0 && raw[start] & 0xc0 == 0x80 && raw.len() - start < 4 {
+                    start -= 1;
+                }
+                let width = match raw[start] {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 1,
+                };
+                if width > raw.len() - start && raw[start + 1..].iter().all(|b| b & 0xc0 == 0x80) {
+                    raw.truncate(start);
+                }
+            }
+            Encoding::Utf16Le => {
+                raw.truncate(raw.len() & !1);
+                if raw.len() >= 2 {
+                    let n = raw.len();
+                    if (0xd800..=0xdbff).contains(&u16::from_le_bytes([raw[n - 2], raw[n - 1]])) {
+                        raw.truncate(n - 2);
+                    }
+                }
+            }
+        }
+    }
+    ensure!(!raw.is_empty(), "text character boundary made no progress");
+    let next = offset
+        .checked_add(raw.len() as u64)
+        .context("text byte offset overflow")?;
+    Ok((decode(&raw, enc, offset == 0).into_owned(), next))
 }
 
 fn count_raw_breaks(chunk: &[u8], enc: Encoding) -> usize {

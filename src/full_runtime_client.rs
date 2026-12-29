@@ -22,6 +22,9 @@ use crate::{
         FullRuntimeTranscript, FullRuntimeWireError, fail, file_transfer_sequence, secret,
     },
 };
+use ai_commander_protocol::local_tool_catalog::{
+    RESOURCE_STREAMING_HEADER, RESOURCE_STREAMING_VERSION,
+};
 use ai_commander_protocol::official_update::{
     UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, parse_update_frame,
 };
@@ -681,6 +684,12 @@ async fn run_session(
         HeaderValue::from_static(FULL_RUNTIME_HANDSHAKE_VERSION),
     );
     let transfer_advertised = mode != RuntimeMode::Probe && base.scheme() == "https";
+    if transfer_advertised {
+        request.headers_mut().insert(
+            RESOURCE_STREAMING_HEADER,
+            HeaderValue::from_static(RESOURCE_STREAMING_VERSION),
+        );
+    }
     // Synthetic debug fixture only; release binaries ignore this environment variable.
     let direct_advertised = transfer_advertised
         && !(cfg!(debug_assertions)
@@ -748,6 +757,15 @@ async fn run_session(
     let (mut socket, response) = connected
         .map_err(|_| interrupted(RuntimeExit::Retry))?
         .map_err(transport_error)?;
+    let resource_echo = exact_capability(
+        response.headers(),
+        RESOURCE_STREAMING_HEADER,
+        RESOURCE_STREAMING_VERSION,
+    )?;
+    ensure!(
+        transfer_advertised || !resource_echo,
+        "unsolicited resource streaming capability"
+    );
     let core_echo = exact_capability(
         response.headers(),
         FILE_TRANSFER_HEADER,
@@ -822,7 +840,7 @@ async fn run_session(
     };
     local.validate_current()?;
     local_recheck()?;
-    let kernel = OsUserKernel::initialize(local, &binding)?;
+    let kernel = OsUserKernel::initialize(local, &binding, resource_echo)?;
     // After construction every exit (including malformed/mismatched frames)
     // performs the exact owned process/search cleanup.
     let outcome: Result<()> = async {
