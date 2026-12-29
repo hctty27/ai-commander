@@ -629,6 +629,9 @@ def main():
                 else:run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp')
                 assert not proof.errors,proof.errors;assert pair.read_bytes()==original
                 check(bool(proof.results),proof.results.pop(0))
+            if a.local_idle:
+                for result in proof.results:check(True,result)
+                proof.results.clear()
             if update_manifest is None and not a.local_idle:
                 proof.scenario='families'
                 # The final exact wrong-nonce frame intentionally terminates

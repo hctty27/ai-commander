@@ -172,8 +172,32 @@ sleep() { return 0; }
     print("PASS future generated Linux idle-stop: Busy/old/invalid decision retain active task, exact accepted/already-stopped only, no service signal fallback")
 
 
+def test_windows_active_task_warning():
+    from build_release_channel import pin, render_windows
+    artifact={name:pin(("fixture "+name).encode()) for name in ("archive","agent","tray","boot_helper")}
+    old=[("v0.3.0","11"*32,1024,"22"*32,1024,True)]
+    historical,_=render_windows("v0.4.2",artifact,"ab"*20,old)
+    current,repair=render_windows("v0.4.3",artifact,"ab"*20,old)
+    for raw in (current,repair):
+        text=raw.decode()
+        confirm=text.split("function ConfirmLocalOperation",1)[1].split("$approved = @{",1)[0]
+        assert confirm.count("Read-Host")==1
+        assert "Existing active tasks may be interrupted" in confirm
+        assert "可能中断正在执行的任务" in confirm
+        assert "$operation -ceq 'INSTALL'){''}" in confirm
+        assert "$answer -cnotin @('y','Y')" in confirm
+        assert "Manual setup cannot independently verify that tasks are idle" in text
+        assert "Use tray Exit first" in text
+        assert text.index("Manual setup cannot independently verify")<text.rindex("ConfirmLocalOperation $operation")<text.rindex("StopApprovedTrayAfterConsent")
+        assert "Exact compatible tray stops safely only after confirmation" not in text
+    assert b"Manual setup cannot independently verify" not in historical
+    assert b"Existing active tasks may be interrupted" not in historical
+    print("PASS future Windows manual installer active-task warning and one explicit local confirmation; historical rendering unchanged")
+
+
 def main():
     from build_release_channel import LINUX_LEGACY, pin, render_linux
+    test_windows_active_task_warning()
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
         artifact={"archive":pin(b"fixture archive"),"agent":pin(b"fixture agent")}

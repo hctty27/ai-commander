@@ -331,6 +331,18 @@ def render_windows(version, artifact, source, old):
         text = replace_exact(text, "Relay='https://ai-commander.hcsi.cc'", f"Relay='{RELEASE_ORIGIN}'")
     if numbers(version) >= numbers("v0.3.4"):
         text = add_windows_legacy_acl_migration(text)
+    if numbers(version) >= numbers("v0.4.3"):
+        # The legacy named tray-stop helper is NOT an idle acknowledgement.
+        # Keep a single explicit local confirmation; never label this path
+        # a task-safe stop or silently force unattended execution.
+        text = replace_exact(text,
+            """ Say 'Existing device name, local consent and authorization scope are retained. Exact compatible tray stops safely only after confirmation; no forced stop or automatic revocation.' '保留原设备名称、本机同意及授权范围。仅在确认后安全停止兼容托盘，不强制结束进程或自动撤销配对。'""",
+            """ Say 'Existing device name, local consent and authorization are retained. Manual setup cannot independently verify that tasks are idle. Use tray Exit first (new tray refuses while busy). Continuing explicitly allows the compatible tray to stop and may interrupt active work; no automatic revocation.' '保留原设备名称、本机同意及授权范围。手动安装无法独立确认任务是否空闲，建议先在托盘选择退出（新版有任务时会拒绝退出）。继续即明确允许停止兼容托盘，可能中断正在执行的任务；不会自动撤销配对。'""")
+        text = replace_exact(text,
+            """ $answer=Read-Host (L "Continue $operation? Official signed web updates are on by default (keeps existing setting). Enter cancels [y/N]" "继续${operationZh}？默认允许官方签名网页更新（保留已有设置），回车取消 [y/N]")""",
+            """ $stopWarningEn=if($operation -ceq 'INSTALL'){''}else{' Existing active tasks may be interrupted; choose y only if you accept stopping them.'}
+ $stopWarningZh=if($operation -ceq 'INSTALL'){''}else{' 可能中断正在执行的任务；仅在同意停止时输入 y。'}
+ $answer=Read-Host (L "Continue $operation?${stopWarningEn} Official signed web updates are on by default (keeps existing setting). Enter cancels [y/N]" "继续${operationZh}？${stopWarningZh}默认允许官方签名网页更新（保留已有设置），回车取消 [y/N]")""")
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 
