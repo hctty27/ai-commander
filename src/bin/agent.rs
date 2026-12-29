@@ -429,6 +429,8 @@ enum OsUserOperation {
     Resume,
     #[cfg(windows)]
     ResumeStdin,
+    #[cfg(windows)]
+    ResumeIdlePipe,
     Probe,
 }
 #[cfg(any(target_os = "linux", windows))]
@@ -440,6 +442,8 @@ impl OsUserOperation {
             Self::Resume => Some(RuntimeMode::Resume),
             #[cfg(windows)]
             Self::ResumeStdin => Some(RuntimeMode::ResumeStdin),
+            #[cfg(windows)]
+            Self::ResumeIdlePipe => Some(RuntimeMode::ResumeIdlePipe),
             Self::Probe => Some(RuntimeMode::Probe),
             _ => None,
         }
@@ -648,7 +652,9 @@ fn main() -> Result<()> {
                     OsUserOperation::Runtime => "expected remote --run-os-user --prefix ABS",
                     OsUserOperation::Resume => "expected remote --resume-os-user --prefix ABS",
                     #[cfg(windows)]
-                    OsUserOperation::ResumeStdin => unreachable!(),
+                    OsUserOperation::ResumeStdin | OsUserOperation::ResumeIdlePipe => {
+                        unreachable!()
+                    }
                     OsUserOperation::Probe => "expected remote --probe-os-user-ready --prefix ABS",
                 };
                 #[cfg(windows)]
@@ -664,6 +670,11 @@ fn main() -> Result<()> {
                         OsUserOperation::RepairPairStdin
                     };
                     (op, &args[3..5])
+                } else if operation == OsUserOperation::Resume
+                    && args.len() == 6
+                    && args[5] == "--idle-control-pipe"
+                {
+                    (OsUserOperation::ResumeIdlePipe, &args[3..5])
                 } else {
                     (operation, &args[3..])
                 };

@@ -12,6 +12,7 @@ PREFIX = ROOT / "good"
 MODE = "full_current_account_v1"
 SCENARIOS = ["old", "new"]
 GRACEFUL_STOP = len(sys.argv)==3 and sys.argv[2]=="--tray-graceful-stop"
+if GRACEFUL_STOP: SCENARIOS=["old","idle","new"]
 TRAY_CONTROLLER = GRACEFUL_STOP or (len(sys.argv)==3 and sys.argv[2]=="--tray-controller")
 COMPONENT_UPDATE = len(sys.argv)==3 and sys.argv[2]=="--component-update"
 assert len(sys.argv)==2 or TRAY_CONTROLLER or COMPONENT_UPDATE
@@ -185,8 +186,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return result,identifier
             result,_=job("read_file",{"path":"sentinel.txt"})
             assert "UPGRADE-SENTINEL" in "\n".join(x.get("text","") for x in result.get("content",[]))
-            if GRACEFUL_STOP:
-                assert name=="old","no extra runtime generation permitted"
+            if GRACEFUL_STOP and name=="old":
                 owned,_=job("start_process",{"command":"Start-Sleep -Seconds 60","timeout_ms":1000})
                 pid=owned["structuredContent"]["pid"]
                 assert isinstance(pid,int) and pid>0
@@ -233,8 +233,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 check(True,"actual Windows runtime remains functional after inert exact signed handoff")
             elif GRACEFUL_STOP:
                 assert recv() is None
-                phase["local_stop"]=True;save()
-                check(True,"actual exact named-stop helper closed the native runtime")
+                if name=="idle":
+                    phase["idle_stop"]=True;save()
+                    check(True,"actual idle-only private control closed the idle native session")
+                else:
+                    assert name=="old"
+                    phase["local_stop"]=True;save()
+                    check(True,"actual exact named-stop helper closed the native runtime")
             elif TRAY_CONTROLLER:
                 if name=="old":
                     until=time.monotonic()+20

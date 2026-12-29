@@ -10,6 +10,7 @@ use crate::{
     local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject},
     os_user_identity::{actual_home, actual_subject},
     tools::OsUserKernel,
+    tray_idle_control::IdleControl,
     wire::{
         CLOSE_REVOKED, CLOSE_SHUTDOWN, DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION,
         FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
@@ -190,6 +191,8 @@ pub enum RuntimeMode {
     Resume,
     #[cfg(windows)]
     ResumeStdin,
+    #[cfg(windows)]
+    ResumeIdlePipe,
     Probe,
 }
 
@@ -878,6 +881,7 @@ async fn run_session(
     paired: &OsUserPairRecord,
     local_recheck: &mut impl FnMut() -> Result<()>,
     signals: &mut LocalStop,
+    idle: &mut Option<IdleControl>,
     mode: RuntimeMode,
     reached_ready: &mut bool,
     families: &mut RuntimeFamilies,
@@ -1153,9 +1157,32 @@ async fn run_session(
         loop {
             if family_negotiated{families.check()?;}
             if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
+            // Private local idle stop is an atomic decision at this only
+            // native admission point. Include independent family cores,
+            // pending async invocation, and queued transfer frames.
+            if let Some(request)=IdleControl::poll(idle) {
+                local.validate_current()?;local_recheck()?;
+                let busy=!queued.is_empty()
+                    || updates.as_ref().is_some_and(|u|u.pending())
+                    || local.protected_paths().first().is_some_and(|p|crate::auto_update::has_pending_update(p))
+                    || transfers.as_ref().is_some_and(|t|t.busy_for_update())
+                    || kernel.busy_for_update()
+                    || (family_negotiated&&(families.busy()||pending_job.is_some()));
+                if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
+            }
             let next=if let Some(message)=queued.pop_front(){Some(Ok(message))}else{tokio::select! {
                 biased;
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                request=IdleControl::next(idle)=>{
+                    local.validate_current()?;local_recheck()?;
+                    let busy=updates.as_ref().is_some_and(|u|u.pending())
+                        || local.protected_paths().first().is_some_and(|p|crate::auto_update::has_pending_update(p))
+                        || transfers.as_ref().is_some_and(|t|t.busy_for_update())
+                        || kernel.busy_for_update()
+                        || (family_negotiated&&(families.busy()||pending_job.is_some()));
+                    if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
+                    continue;
+                },
                 result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
                     pending_job.take();
                     local.validate_current()?;local_recheck()?;
@@ -1416,13 +1443,16 @@ pub async fn run(
     mode: RuntimeMode,
 ) -> Result<()> {
     #[cfg(windows)]
-    let (mut signals, mode) = if mode == RuntimeMode::ResumeStdin {
-        (LocalStop::stdin_pipe()?, RuntimeMode::Resume)
-    } else {
-        (LocalStop::new()?, mode)
+    let (mut signals, mode, mut idle) = match mode {
+        RuntimeMode::ResumeStdin => (LocalStop::stdin_pipe()?, RuntimeMode::Resume, None),
+        RuntimeMode::ResumeIdlePipe => {
+            let (signals, idle) = IdleControl::from_inherited()?;
+            (signals, RuntimeMode::Resume, Some(idle))
+        }
+        _ => (LocalStop::new()?, mode, None),
     };
     #[cfg(not(windows))]
-    let mut signals = LocalStop::new()?;
+    let (mut signals, mut idle) = (LocalStop::new()?, None);
     let mut families = RuntimeFamilies::new()?;
     let mut delay = Duration::from_secs(1);
     let mut conflicts_since: Option<Instant> = None;
@@ -1434,6 +1464,7 @@ pub async fn run(
             paired,
             &mut local_recheck,
             &mut signals,
+            &mut idle,
             mode,
             &mut reached_ready,
             &mut families,
