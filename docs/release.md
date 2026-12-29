@@ -1,7 +1,7 @@
 # Agent component releases
 
 Linux and Windows public release versions are independent:
-`agent/releases/linux.version` and `agent/releases/windows.version`. Update only
+`releases/linux.version` and `releases/windows.version`. Update only
 the intended platform; shared implementation and protocol changes still test
 both affected Agent platforms. The Cargo crate versions are implementation
 metadata and do not force the other public component version to change.

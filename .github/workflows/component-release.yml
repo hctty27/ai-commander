@@ -18,26 +18,26 @@ on:
       - '.github/scripts/test_component_release.py'
       - '.github/scripts/build_release_channel.py'
       - '.github/scripts/mirror_release_r2.py'
-      - 'agent/releases/**'
-      - 'agent/scripts/package_agent.py'
-      - 'agent/src/web_update.rs'
-      - 'agent/tests/stage_windows_component_update.py'
-      - 'agent/tests/windows_component_update_standard_account.ps1'
-      - 'agent/tests/windows_os_user_repair_mock.py'
+      - 'releases/**'
+      - 'scripts/package_agent.py'
+      - 'src/web_update.rs'
+      - 'tests/stage_windows_component_update.py'
+      - 'tests/windows_component_update_standard_account.ps1'
+      - 'tests/windows_os_user_repair_mock.py'
       - '.github/actions/windows-read-benchmark/**'
       - '.github/actions/cloud-fixture/**'
-      - 'agent/scripts/release-templates/**'
-      - 'agent/tests/stage_mixed_workspace.py'
-      - 'agent/tests/windows_mcp_benchmark.py'
-      - 'agent/tests/windows_local_stdio_native_standard_account.ps1'
-      - 'agent/src/os_user_path_windows.rs'
-      - 'agent/src/os_user_file_kernel.rs'
-      - 'agent/src/os_user_kernel.rs'
-      - 'agent/src/local_execution_authority.rs'
-      - 'agent/src/tools.rs'
-      - 'agent/src/file_view.rs'
-      - 'agent/protocol/**'
-      - 'agent/scripts/sign_release.py'
+      - 'scripts/release-templates/**'
+      - 'tests/stage_mixed_workspace.py'
+      - 'tests/windows_mcp_benchmark.py'
+      - 'tests/windows_local_stdio_native_standard_account.ps1'
+      - 'src/os_user_path_windows.rs'
+      - 'src/os_user_file_kernel.rs'
+      - 'src/os_user_kernel.rs'
+      - 'src/local_execution_authority.rs'
+      - 'src/tools.rs'
+      - 'src/file_view.rs'
+      - 'protocol/**'
+      - 'scripts/sign_release.py'
       - '.github/scripts/release.py'
 permissions:
   contents: read
@@ -117,7 +117,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: agent
+          workspaces: .
           key: release-${{ matrix.component }}
       - name: Build and package just this component
         shell: bash
@@ -126,24 +126,23 @@ jobs:
         run: |
           set -euo pipefail
           export SOURCE="$(git rev-parse HEAD)"
-          workspace=agent
-          export SOURCE_TREE="$(git rev-parse "HEAD:$workspace")"
+          export SOURCE_TREE="$(git rev-parse "HEAD^{tree}")"
           mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/dist"
-          git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o "$RUNNER_TEMP/source.tar" "HEAD:$workspace"
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o "$RUNNER_TEMP/source.tar" HEAD
           python -c "import sys,tarfile;tarfile.open(sys.argv[1]).extractall(sys.argv[2],filter='data')" "$RUNNER_TEMP/source.tar" "$RUNNER_TEMP/source"
           args=(--component-release --version "$AIC_RELEASE_VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist")
           if [ "$COMPONENT" = windows-agent ]; then
-            cargo build --manifest-path agent/Cargo.toml --locked --release --bin agent --bin agent-tray
-            agent/target/release/agent.exe version | grep -Fx "AI Commander $AIC_RELEASE_VERSION"
-            python agent/scripts/package_agent.py pack --platform windows "${args[@]}" --bin-dir agent/target/release
-            python agent/scripts/package_agent.py verify --platform windows "${args[@]}" --record "$RUNNER_TEMP/dist/windows-agent.record.json"
+            cargo build --manifest-path Cargo.toml --locked --release --bin agent --bin agent-tray
+            target/release/agent.exe version | grep -Fx "AI Commander $AIC_RELEASE_VERSION"
+            python scripts/package_agent.py pack --platform windows "${args[@]}" --bin-dir target/release
+            python scripts/package_agent.py verify --platform windows "${args[@]}" --record "$RUNNER_TEMP/dist/windows-agent.record.json"
           elif [ "$COMPONENT" = linux-agent ]; then
-            cargo build --manifest-path agent/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent
-            b=agent/target/x86_64-unknown-linux-musl/release/agent
+            cargo build --manifest-path Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent
+            b=target/x86_64-unknown-linux-musl/release/agent
             ! readelf -l "$b" | grep -q INTERP
             "$b" version | grep -Fx "AI Commander $AIC_RELEASE_VERSION"
-            python agent/scripts/package_agent.py pack --platform linux "${args[@]}" --bin-dir "$(dirname "$b")"
-            python agent/scripts/package_agent.py verify --platform linux "${args[@]}" --record "$RUNNER_TEMP/dist/linux-agent.record.json"
+            python scripts/package_agent.py pack --platform linux "${args[@]}" --bin-dir "$(dirname "$b")"
+            python scripts/package_agent.py verify --platform linux "${args[@]}" --record "$RUNNER_TEMP/dist/linux-agent.record.json"
           else exit 1; fi
       - name: Same-host Windows read benchmark against signed published baseline
         if: matrix.component == 'windows-agent'
@@ -191,13 +190,12 @@ jobs:
       - name: Independently re-verify exact archive and build provenance
         run: |
           set -euo pipefail
-          workspace=agent
-          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse "HEAD:$workspace")"
+          export SOURCE="$(git rev-parse HEAD)" SOURCE_TREE="$(git rev-parse "HEAD^{tree}")"
           mkdir "$RUNNER_TEMP/source"
-          git -c core.autocrlf=false -c core.eol=lf archive "HEAD:$workspace" | tar -xf - -C "$RUNNER_TEMP/source"
+          git -c core.autocrlf=false -c core.eol=lf archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
           args=(--component-release --version "$VERSION" --root "$RUNNER_TEMP/source" --out "$RUNNER_TEMP/dist")
           platform="${COMPONENT%-agent}"; record="$platform-agent.record.json"
-          python3 agent/scripts/package_agent.py verify --platform "$platform" "${args[@]}" --record "$RUNNER_TEMP/$record"
+          python3 scripts/package_agent.py verify --platform "$platform" "${args[@]}" --record "$RUNNER_TEMP/$record"
           cmp "$RUNNER_TEMP/$record" "$RUNNER_TEMP/dist/$record"
       - name: Retrieve exact published Agent history (no rebuild)
         run: |
@@ -252,7 +250,7 @@ jobs:
           else
             archive=(--windows-archive "$dist/ai-commander-$VERSION-windows-x64-agent.zip")
           fi
-          python3 agent/scripts/sign_release.py sign --key "$key" --expected-key-id "$keyid" --version "$VERSION" --sequence "$sequence" --valid-days 30 "${archive[@]}" --output "$dist/official-release.json"
+          python3 scripts/sign_release.py sign --key "$key" --expected-key-id "$keyid" --version "$VERSION" --sequence "$sequence" --valid-days 30 "${archive[@]}" --output "$dist/official-release.json"
           python3 .github/scripts/component_release.py assemble --component "$COMPONENT" --dist "$dist" --history "$RUNNER_TEMP/history" --run "$GITHUB_RUN_ID" --key "$key" "${args[@]}"
           mkdir "$RUNNER_TEMP/check-channel"
           tar -xzf "$dist/component-channel.tar.gz" -C "$RUNNER_TEMP/check-channel"

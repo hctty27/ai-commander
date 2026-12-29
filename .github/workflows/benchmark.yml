@@ -40,14 +40,14 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            agent/target/x86_64-unknown-linux-musl/release
+            target/x86_64-unknown-linux-musl/release
             cloud-peer/cloud/target/x86_64-unknown-linux-musl/release
-          key: aic-benchmark-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('agent/Cargo.lock','agent/Cargo.toml','cloud-peer/cloud/Cargo.lock','cloud-peer/cloud/Cargo.toml','agent/protocol/Cargo.toml') }}
+          key: aic-benchmark-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml','cloud-peer/cloud/Cargo.lock','cloud-peer/cloud/Cargo.toml','protocol/Cargo.toml') }}
           restore-keys: |
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
       - name: Compile production-profile Rust binaries and the synthetic driver
         run: |
-          cargo +1.91.1 build --manifest-path agent/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent --example performance_driver
+          cargo +1.91.1 build --manifest-path Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin agent --example performance_driver
           cargo +1.91.1 build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --locked --release --target x86_64-unknown-linux-musl --bin server
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -77,7 +77,7 @@ jobs:
           rg --version
       - name: Stage exact independent binaries and frozen original for legacy-shaped fixtures
         run: |
-          python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-bench" --profile release --triple x86_64-unknown-linux-musl --bin agent --bin server --bin examples/performance_driver --frozen-upstream
+          python3 tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-bench" --profile release --triple x86_64-unknown-linux-musl --bin agent --bin server --bin examples/performance_driver --frozen-upstream
       - name: Benchmark direct and local transport paths separately
         shell: bash
         run: |

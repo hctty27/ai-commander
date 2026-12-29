@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate an Ed25519 release signing key or sign official-release.json.
 
-Format matches agent/protocol/src/official_update.rs exactly:
+Format matches protocol/src/official_update.rs exactly:
   - Signing domain: b"AI-COMMANDER/official-release-manifest/v1\\0"
   - Envelope JSON: {"payload": "<base64url-nopad>", "signature": "<base64url-nopad>"}
   - Validated locally with openssl immediately after signing.
@@ -106,8 +106,8 @@ def cmd_keygen(args: argparse.Namespace) -> None:
     print("Next steps:")
     print("  1. Store the private key PEM as GitHub secret RELEASE_SIGNING_KEY_PEM")
     print("     (keep an offline backup and do NOT commit the PEM file).")
-    print("  2. Paste the public key array into agent/src/web_update.rs (POLICY)")
-    print("     and ai-commander-cloud cloud/src/web_update.rs (RELEASE).")
+    print("  2. Paste the public key array into src/web_update.rs (POLICY)")
+    print("     and ai-commander-cloud src/web_update.rs (RELEASE).")
 
 
 def cmd_sign(args: argparse.Namespace) -> None:

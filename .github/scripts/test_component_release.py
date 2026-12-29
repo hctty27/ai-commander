@@ -56,17 +56,17 @@ def prove_independent_package_versions(root,key,public):
         write(source,c.COMPONENTS[component][0],version+"\n")
         assert c.validate(source,component,component+"-"+version)==version
         rejected(lambda:c.validate(source,component,component+"-v1.0.0"))
-    for path in ("agent/scripts/install-linux.sh","agent/docs/device-install.md","agent/LICENSE",
-                 "agent/scripts/windows-boot-task.ps1","agent/scripts/windows-os-user-boot-task.ps1","agent/docs/windows-device-install.md"):
+    for path in ("scripts/install-linux.sh","docs/device-install.md","LICENSE",
+                 "scripts/windows-boot-task.ps1","scripts/windows-os-user-boot-task.ps1","docs/windows-device-install.md"):
         write(source,path,"synthetic fixture: "+path+"\n")
     cmd("git","init","-q",cwd=source);cmd("git","add",".",cwd=source)
     cmd("git","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","fixture",cwd=source)
     # Keep canonical Git blob bytes identical across Windows and Linux verification.
     def archive_script(*options):
-        raw = subprocess.check_output(["git", *options, "archive", "HEAD:agent"], cwd=source)
+        raw = subprocess.check_output(["git", *options, "archive", "HEAD"], cwd=source)
         with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
             return archive.extractfile("scripts/windows-boot-task.ps1").read()
-    exact=(source/"agent/scripts/windows-boot-task.ps1").read_bytes()
+    exact=(source/"scripts/windows-boot-task.ps1").read_bytes()
     assert archive_script("-c","core.autocrlf=false","-c","core.eol=lf")==exact
     assert archive_script("-c","core.autocrlf=true")!=exact
     commit=cmd("git","rev-parse","HEAD",cwd=source)
@@ -77,11 +77,11 @@ def prove_independent_package_versions(root,key,public):
         if component=="linux-agent": (bins/"agent").write_bytes(elf(version))
         elif component=="windows-agent":
             (bins/"agent.exe").write_bytes(pe(version,3));(bins/"agent-tray.exe").write_bytes(pe(version,2))
-        source_tree=cmd("git","rev-parse","HEAD:"+workspace,cwd=source)
+        source_tree=cmd("git","rev-parse","HEAD^{tree}",cwd=source)
         env=dict(os.environ,SOURCE=commit,SOURCE_TREE=source_tree,GITHUB_RUN_ID="123",AIC_PACKAGE_BUILD_RUN="123")
         args=["--component-release","--version",version,"--root",source/workspace,"--out",dist]
         if platform: args += ["--platform",platform]
-        script=f'{workspace}/scripts/package_{workspace}.py'
+        script="scripts/package_agent.py"
         py(script,"pack",*args,"--bin-dir",bins,env=env)
         py(script,"verify",*args,"--record",dist/record_name,env=env)
         record=c.source_record(source,dist,component,version,123)
@@ -167,18 +167,18 @@ def main():
         # exact Linux native pins, not the production private key.
         c.PUBLISHER=public
         for path,component,count in (
-            ("agent/releases/linux.version","linux-agent",1),
-            ("agent/releases/windows.version","windows-agent",1),
+            ("releases/linux.version","linux-agent",1),
+            ("releases/windows.version","windows-agent",1),
             (".github/actions/windows-read-benchmark/action.yml","windows-agent",1),
             (".github/actions/windows-read-benchmark/prepare.py","windows-agent",1),
-            ("agent/tests/windows_mcp_benchmark.py","windows-agent",1),
-            ("agent/tests/windows_local_stdio_native_standard_account.ps1","windows-agent",1),
-            ("agent/src/os_user_path_windows.rs","windows-agent",1),
-            ("agent/src/os_user_file_kernel.rs","agents",2),
+            ("tests/windows_mcp_benchmark.py","windows-agent",1),
+            ("tests/windows_local_stdio_native_standard_account.ps1","windows-agent",1),
+            ("src/os_user_path_windows.rs","windows-agent",1),
+            ("src/os_user_file_kernel.rs","agents",2),
             (".github/actions/unknown/action.yml","agents",2),
             (".github/workflows/component-release.yml","agents",2),
             (".github/scripts/component_release.py","agents",2),
-            ("agent/protocol/src/wire.rs","agents",2),
+            ("protocol/src/wire.rs","agents",2),
         ):
             paths=root/"paths";output=root/"scope-output";output.unlink(missing_ok=True)
             paths.write_bytes(path.encode()+b"\0")
@@ -187,7 +187,7 @@ def main():
             assert result["component"]==component and len(json.loads(result["matrix"])["include"])==count
         prove_independent_package_versions(root,key,public)
         history=root/"history";history.mkdir()
-        source=(ROOT/"agent/src/bin/agent/install.rs").read_text()
+        source=(ROOT/"src/bin/agent/install.rs").read_text()
         for ver,constant in (("v0.3.1","031"),("v0.3.9","039")):
             d=history/ver;d.mkdir()
             l=artifact("linux",b"historic")

@@ -103,7 +103,7 @@ def replace_exact(text, old, new):
 
 
 def render_linux(version, artifact, old_hashes):
-    text = (ROOT / "agent/scripts/release-templates/install-remote-linux-v0.3.0.sh").read_text()
+    text = (ROOT / "scripts/release-templates/install-remote-linux-v0.3.0.sh").read_text()
     text = replace_exact(text, "version=v0.3.0", f"version={version}")
     text = replace_exact(text, "archive_sha=b32b5a503386c0c11e1004a81a74f5e31106d356a44a642396e88bf5ddf20040", "archive_sha=" + artifact["archive"]["sha256"])
     text = replace_exact(text, "agent_sha=" + LINUX_LEGACY[-1], "agent_sha=" + artifact["agent"]["sha256"])
@@ -240,7 +240,7 @@ $stage=$null""")
 
 
 def render_windows(version, artifact, source, old):
-    text = (ROOT / "agent/scripts/release-templates/install-remote-windows-v0.3.0.ps1").read_text(encoding="utf-8")
+    text = (ROOT / "scripts/release-templates/install-remote-windows-v0.3.0.ps1").read_text(encoding="utf-8")
     values = {
         "Version": f"'{version}'", "Source": f"'{source}'",
         "PackageUrl": f"'https://github.com/hctty27/ai-commander/releases/download/{version}/ai-commander-{version}-windows-x64-agent.zip'",

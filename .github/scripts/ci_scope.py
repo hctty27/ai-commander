@@ -11,30 +11,28 @@ def scope(paths):
     for path in paths:
         if path in ("README.md", "LICENSE") or path.startswith("docs/"):
             continue
-        if path.startswith("agent/docs/") or path in ("agent/README.md", "agent/LICENSE"):
-            continue
-        if path.startswith("agent/protocol/"):
+        if path.startswith("protocol/"):
             result.update(ALL)
-        elif path == "agent/releases/linux.version":
+        elif path == "releases/linux.version":
             result.add("agent-linux")
-        elif path == "agent/releases/windows.version":
+        elif path == "releases/windows.version":
             result.add("agent-windows")
         elif path.startswith(".github/actions/windows-read-benchmark/"):
             # This explicitly isolated action only builds/tests the Windows
             # candidate against a signed published Windows release.
             result.add("agent-windows")
-        elif path.startswith("agent/"):
+        elif path.startswith(("src/", "tests/", "scripts/", "protocol/", "releases/", "assets/", "examples/")):
             # Only explicitly target-gated modules/fixtures and the platform
             # version files are scoped to one OS; all unknown/shared native
             # code, manifests and dependencies run both Agent jobs.
             name = path.rsplit("/", 1)[-1]
-            if path.startswith("agent/src/bin/agent_tray/") or name in (
+            if path.startswith("src/bin/agent_tray/") or name in (
                 "agent_tray.rs", "agent_state_windows.rs", "agent_state_windows_case_rename.rs",
                 "agent_state_windows_install.rs", "agent_state_windows_text.rs", "os_user_path_windows.rs",
                 "os_user_windows_write.rs",
-            ) or path.startswith(("agent/tests/windows_", "agent/scripts/windows-", "agent/scripts/release-templates/install-remote-windows-")):
+            ) or path.startswith(("tests/windows_", "scripts/windows-", "scripts/release-templates/install-remote-windows-")):
                 result.add("agent-windows")
-            elif name in ("linux_update.rs", "agent_state_unix.rs", "os_user_path_unix.rs") or path.startswith(("agent/tests/linux_", "agent/scripts/release-templates/install-remote-linux-")):
+            elif name in ("linux_update.rs", "agent_state_unix.rs", "os_user_path_unix.rs") or path.startswith(("tests/linux_", "scripts/release-templates/install-remote-linux-")):
                 result.add("agent-linux")
             else:
                 result.update(("agent-linux", "agent-windows"))
@@ -48,24 +46,24 @@ def scope(paths):
 def self_test():
     cases = [
         ([], set()),
-        (["README.md","agent/docs/install.md"], set()),
-        (["agent/src/lib.rs","agent/Cargo.lock"], {"agent-linux", "agent-windows"}),
-        (["agent/protocol/src/wire.rs"], ALL),
+        (["README.md","docs/install.md"], set()),
+        (["src/lib.rs","Cargo.lock"], {"agent-linux", "agent-windows"}),
+        (["protocol/src/wire.rs"], ALL),
         ([".github/workflows/ci.yml"], ALL),
         (["unrecognized-path"], ALL),
-        (["agent/releases/linux.version"], {"agent-linux"}),
-        (["agent/releases/windows.version"], {"agent-windows"}),
+        (["releases/linux.version"], {"agent-linux"}),
+        (["releases/windows.version"], {"agent-windows"}),
         ([".github/actions/windows-read-benchmark/action.yml"], {"agent-windows"}),
         ([".github/actions/windows-read-benchmark/prepare.py"], {"agent-windows"}),
-        (["agent/tests/windows_mcp_benchmark.py"], {"agent-windows"}),
-        (["agent/tests/windows_local_stdio_native_standard_account.ps1"], {"agent-windows"}),
-        (["agent/src/os_user_path_windows.rs"], {"agent-windows"}),
-        (["agent/src/os_user_file_kernel.rs"], {"agent-linux", "agent-windows"}),
+        (["tests/windows_mcp_benchmark.py"], {"agent-windows"}),
+        (["tests/windows_local_stdio_native_standard_account.ps1"], {"agent-windows"}),
+        (["src/os_user_path_windows.rs"], {"agent-windows"}),
+        (["src/os_user_file_kernel.rs"], {"agent-linux", "agent-windows"}),
         ([".github/actions/unknown/action.yml"], ALL),
-        ([".github/actions/windows-read-benchmark/action.yml", "agent/protocol/src/wire.rs"], ALL),
+        ([".github/actions/windows-read-benchmark/action.yml", "protocol/src/wire.rs"], ALL),
         ([".github/scripts/component_release.py"], ALL),
-        (["agent/src/bin/agent_tray/update.rs"], {"agent-windows"}),
-        (["agent/src/linux_update.rs"], {"agent-linux"}),
+        (["src/bin/agent_tray/update.rs"], {"agent-windows"}),
+        (["src/linux_update.rs"], {"agent-linux"}),
     ]
     for paths, expected in cases:
         assert scope(paths)==expected,(paths,scope(paths),expected)

@@ -8,7 +8,7 @@ $installerPath=(Resolve-Path -LiteralPath $Installer).Path
 $workspace=Split-Path -Parent $PSScriptRoot
 $dashboardPath=Join-Path $workspace 'frontend\src\dashboard-core.js'
 if(-not(Test-Path -LiteralPath $dashboardPath -PathType Leaf)){
-    $dashboardPath=Join-Path (Split-Path -Parent $workspace) 'cloud\frontend\src\dashboard-core.js'
+    $dashboardPath=Join-Path (Split-Path -Parent $workspace) 'cloud-peer\frontend\src\dashboard-core.js'
 }
 if(-not(Test-Path -LiteralPath $dashboardPath -PathType Leaf)){throw 'Exact dashboard source not found'}
 $dashboard=[IO.File]::ReadAllText($dashboardPath)
