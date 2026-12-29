@@ -1,8 +1,12 @@
-//! A single authenticated private-LAN transfer. No internet listener, probing,
-//! persistent socket, path negotiation, or destination commit happens here.
+//! A single authenticated direct transfer. Private LAN and separately
+//! negotiated attested public route; no persistent listener or generic dial.
+//! Destination commit remains solely in the native transfer kernel.
 use crate::{
     file_transfer_kernel::TransferKernel,
-    wire::{DirectEndpoint, DirectStatus},
+    wire::{
+        DirectEndpoint, DirectStatus, PublicDirectEndpoint, public_direct_addresses,
+        public_direct_ip,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{
@@ -271,6 +275,67 @@ fn same_lan(local: IpAddr, peer: IpAddr) -> bool {
         _ => false,
     }
 }
+#[derive(Clone, Copy)]
+enum Route {
+    Lan(IpAddr),
+    Public {
+        local: IpAddr,
+        expected_peer: IpAddr,
+    },
+}
+impl Route {
+    fn local(self) -> IpAddr {
+        match self {
+            Self::Lan(ip) | Self::Public { local: ip, .. } => ip,
+        }
+    }
+    fn admits_peer(self, peer: IpAddr) -> bool {
+        match self {
+            Self::Lan(local) => same_lan(local, peer),
+            Self::Public { expected_peer, .. } => peer == expected_peer,
+        }
+    }
+    fn is_public(self) -> bool {
+        matches!(self, Self::Public { .. })
+    }
+}
+// Public source must actually own the exact independently attested global IP.
+// Destination may bind the ordinary local outbound WSS interface behind NAT;
+// exact attested public egress is enforced by the source, not guessed here.
+fn public_route(local: IpAddr, source: &str, destination: &str, is_source: bool) -> Result<Route> {
+    let (src, dst) = public_direct_addresses(source, destination)
+        .context("public direct peer identity refused")?;
+    if is_source {
+        ensure!(
+            local == src,
+            "public listener must own attested source interface"
+        );
+        return Ok(Route::Public {
+            local,
+            expected_peer: dst,
+        });
+    }
+    ensure!(
+        local.is_ipv4() == src.is_ipv4(),
+        "public direct local address family changed"
+    );
+    let private_outbound = match local {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            ip.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    };
+    ensure!(
+        local == dst || private_outbound,
+        "public destination local interface not eligible"
+    );
+    ensure!(local != src, "public direct cannot dial own interface");
+    Ok(Route::Public {
+        local,
+        expected_peer: src,
+    })
+}
 fn decode_secret(secret: &str) -> Result<[u8; SECRET_BYTES]> {
     ensure!(secret.len() == 43, "invalid direct credential");
     let bytes = URL_SAFE_NO_PAD
@@ -428,21 +493,30 @@ fn receive<const N: usize>(stream: &mut impl Read) -> Result<[u8; N]> {
     stream.read_exact(&mut buf)?;
     Ok(buf)
 }
-fn accept_peer(
-    listener: &TcpListener,
-    local_ip: IpAddr,
-    control: &WorkerControl,
-) -> Result<TcpStream> {
+fn accept_peer(listener: &TcpListener, route: Route, control: &WorkerControl) -> Result<TcpStream> {
     let deadline = Instant::now() + ACCEPT_TIMEOUT;
+    let mut rejected = 0u8;
     loop {
         control.check()?;
         ensure!(Instant::now() < deadline, "direct connection unavailable");
         match listener.accept() {
             Ok((stream, addr)) => {
-                ensure!(
-                    same_lan(local_ip, addr.ip()),
-                    "direct peer outside local subnet"
-                );
+                if route.is_public() {
+                    if !route.admits_peer(addr.ip()) || stream.local_addr()?.ip() != route.local() {
+                        // An unrelated connect cannot consume the authenticated
+                        // slot or get TLS/data. Bound even invalid accepts.
+                        drop(stream);
+                        rejected = rejected.saturating_add(1);
+                        ensure!(rejected < 8, "public direct peer refused");
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                } else {
+                    ensure!(
+                        route.admits_peer(addr.ip()),
+                        "direct peer outside local subnet"
+                    );
+                }
                 configure_socket(&stream)?;
                 return Ok(stream);
             }
@@ -609,6 +683,26 @@ fn listen_with<T: TransferIo>(
         same_lan(local_ip, local_ip),
         "direct transfer requires private local interface"
     );
+    listen_route(
+        Route::Lan(local_ip),
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        extended,
+    )
+}
+fn listen_route<T: TransferIo>(
+    route: Route,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    secret: &str,
+    kernel: Arc<Mutex<T>>,
+    extended: bool,
+) -> Result<(DirectEndpoint, DirectTask)> {
+    let local_ip = route.local();
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
     lock_meta(&kernel, true, extended)?;
@@ -627,7 +721,7 @@ fn listen_with<T: TransferIo>(
         certificate_der_base64: STANDARD.encode(&der),
     };
     let task = spawn(extended, move |control| {
-        let tcp = accept_peer(&listener, local_ip, control)?;
+        let tcp = accept_peer(&listener, route, control)?;
         let mut tcp = TimedSocket::handshake(tcp, control);
         drop(listener); // exactly one connection, no further listening
         let mut tls = ServerConnection::new(config)?;
@@ -660,6 +754,35 @@ fn connect_with<T: TransferIo>(
             && endpoint.port >= 32768,
         "direct peer outside local subnet"
     );
+    connect_route(
+        Route::Lan(local_ip),
+        transfer_id,
+        source_id,
+        dest_id,
+        endpoint,
+        secret,
+        kernel,
+        extended,
+    )
+}
+fn connect_route<T: TransferIo>(
+    route: Route,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    endpoint: DirectEndpoint,
+    secret: &str,
+    kernel: Arc<Mutex<T>>,
+    extended: bool,
+) -> Result<DirectTask> {
+    let local_ip = route.local();
+    let peer_ip: IpAddr = endpoint.address.parse()?;
+    ensure!(
+        route.admits_peer(peer_ip)
+            && endpoint.address == peer_ip.to_string()
+            && endpoint.port >= 32768,
+        "direct endpoint identity refused"
+    );
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
     lock_meta(&kernel, false, extended)?;
@@ -680,7 +803,22 @@ fn connect_with<T: TransferIo>(
     let addr = SocketAddr::new(peer_ip, endpoint.port);
     spawn(extended, move |control| {
         control.check()?;
-        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+        let tcp = if route.is_public() {
+            use socket2::{Domain, Protocol, Socket, Type};
+            let domain = if addr.is_ipv4() {
+                Domain::IPV4
+            } else {
+                Domain::IPV6
+            };
+            let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+            // Bind the exact local address before emitting any packet; no
+            // DNS, wildcard dial, route probing or alternative peer.
+            socket.bind(&SocketAddr::new(local_ip, 0).into())?;
+            socket.connect_timeout(&addr.into(), CONNECT_TIMEOUT)?;
+            TcpStream::from(socket)
+        } else {
+            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?
+        };
         ensure!(
             tcp.peer_addr()? == addr && tcp.local_addr()?.ip() == local_ip,
             "direct peer interface changed"
@@ -780,6 +918,73 @@ pub fn connect_with_capacity(
         source_id,
         dest_id,
         endpoint,
+        secret,
+        kernel,
+        extended,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn listen_public_with_capacity(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    source_address: &str,
+    destination_address: &str,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+    extended: bool,
+) -> Result<(PublicDirectEndpoint, DirectTask)> {
+    let route = public_route(local_ip, source_address, destination_address, true)?;
+    let (endpoint, task) = listen_route(
+        route,
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        extended,
+    )?;
+    let endpoint = PublicDirectEndpoint {
+        address: endpoint.address,
+        port: endpoint.port,
+        certificate_der_base64: endpoint.certificate_der_base64,
+    };
+    ensure!(
+        endpoint.valid() && public_direct_ip(&endpoint.address) == Some(local_ip),
+        "public offered endpoint refused"
+    );
+    Ok((endpoint, task))
+}
+#[allow(clippy::too_many_arguments)]
+pub fn connect_public_with_capacity(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    source_address: &str,
+    destination_address: &str,
+    endpoint: PublicDirectEndpoint,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+    extended: bool,
+) -> Result<DirectTask> {
+    let route = public_route(local_ip, source_address, destination_address, false)?;
+    ensure!(
+        endpoint.valid() && endpoint.address == source_address,
+        "public offered endpoint changed"
+    );
+    connect_route(
+        route,
+        transfer_id,
+        source_id,
+        dest_id,
+        DirectEndpoint {
+            address: endpoint.address,
+            port: endpoint.port,
+            certificate_der_base64: endpoint.certificate_der_base64,
+        },
         secret,
         kernel,
         extended,

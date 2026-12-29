@@ -19,7 +19,8 @@ use crate::{
         FULL_RUNTIME_HANDSHAKE_VERSION, FULL_RUNTIME_MAX_FRAME, FileTransferErrorCode,
         FileTransferOperation, FileTransferProgress, FileTransferRequest, FullRuntimeContract,
         FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
-        FullRuntimeTranscript, FullRuntimeWireError, fail, file_transfer_sequence, secret,
+        FullRuntimeTranscript, FullRuntimeWireError, PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+        PUBLIC_DIRECT_FILE_TRANSFER_VERSION, fail, file_transfer_sequence, secret,
     },
 };
 use ai_commander_protocol::local_tool_catalog::{
@@ -716,6 +717,10 @@ async fn run_session(
                 DIRECT_FILE_TRANSFER_HEADER,
                 HeaderValue::from_static(DIRECT_FILE_TRANSFER_VERSION),
             );
+            request.headers_mut().insert(
+                PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+                HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION),
+            );
         }
     }
     if matches!(std::env::consts::OS, "linux" | "windows") {
@@ -781,13 +786,19 @@ async fn run_session(
         DIRECT_FILE_TRANSFER_HEADER,
         DIRECT_FILE_TRANSFER_VERSION,
     )?;
+    let public_direct_echo = exact_capability(
+        response.headers(),
+        PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+        PUBLIC_DIRECT_FILE_TRANSFER_VERSION,
+    )?;
     let capacity_echo = exact_capability(
         response.headers(),
         FILE_TRANSFER_CAPACITY_HEADER,
         FILE_TRANSFER_CAPACITY_VERSION,
     )?;
     ensure!(
-        transfer_advertised || !(core_echo || binary_echo || direct_echo || capacity_echo),
+        transfer_advertised
+            || !(core_echo || binary_echo || direct_echo || capacity_echo || public_direct_echo),
         "unsolicited file transfer capability"
     );
     // Both exact headers are mandatory for transfer: never silently fall back to a text/base64 data plane.
@@ -797,6 +808,10 @@ async fn run_session(
     );
     let transfer_negotiated = transfer_advertised && core_echo && binary_echo;
     ensure!(
+        !public_direct_echo || (direct_advertised && direct_echo && transfer_negotiated),
+        "unsolicited public direct transfer capability"
+    );
+    ensure!(
         !capacity_echo || transfer_negotiated,
         "unsolicited transfer capacity capability"
     );
@@ -805,6 +820,7 @@ async fn run_session(
             local,
             transfer_local_ip(&socket),
             direct_echo,
+            public_direct_echo,
             capacity_echo,
         )
     });

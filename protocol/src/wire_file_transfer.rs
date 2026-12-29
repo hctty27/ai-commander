@@ -284,39 +284,16 @@ pub fn public_direct_ip(value: &str) -> Option<IpAddr> {
     if value != ip.to_string() {
         return None;
     }
-    let allowed = match ip {
-        IpAddr::V4(a) => {
-            let [x, y, z, w] = a.octets();
-            // Refuse special-use, documentation, private/shared, multicast,
-            // loopback, link-local, cloud metadata/control, and broadcast.
-            !matches!(x, 0 | 10 | 127 | 224..=255)
-                && !matches!(w, 0 | 255)
-                && !(x == 100 && (64..=127).contains(&y))
-                && !(x == 169 && y == 254)
-                && !(x == 172 && (16..=31).contains(&y))
-                && !(x == 192
-                    && (y == 168
-                        || (y == 0 && matches!(z, 0 | 2))
-                        || (y == 88 && z == 99)
-                        || (y == 31 && z == 196)
-                        || (y == 52 && z == 193)
-                        || (y == 175 && z == 48)))
-                && !(x == 198 && (matches!(y, 18 | 19) || (y == 51 && z == 100)))
-                && !(x == 203 && y == 0 && z == 113)
-                && [x, y, z, w] != [168, 63, 129, 16]
-        }
-        IpAddr::V6(a) => {
-            let g = a.segments();
-            // Restrict to global-unicast space, minus special protocol,
-            // transition, documentation, and AS112 ranges.
-            (g[0] & 0xe000) == 0x2000
-                && !(g[0] == 0x2001 && ((g[1] & 0xfe00) == 0 || g[1] == 0xdb8))
-                && g[0] != 0x2002
-                && !(g[0] == 0x3fff && (g[1] & 0xf000) == 0)
-                && g[..3] != [0x2620, 0x004f, 0x8000]
-                && g[4..].iter().any(|n| *n != 0)
-        }
-    };
+    let allowed = crate::public_net::public(ip)
+        && match ip {
+            IpAddr::V4(a) => {
+                let [x, y, z, w] = a.octets();
+                // Require a host and exclude the Azure platform control IP,
+                // despite its globally-shaped public address.
+                !matches!(w, 0 | 255) && [x, y, z, w] != [168, 63, 129, 16]
+            }
+            IpAddr::V6(a) => a.segments()[4..].iter().any(|n| *n != 0),
+        };
     allowed.then_some(ip)
 }
 pub fn public_direct_addresses(source: &str, destination: &str) -> Option<(IpAddr, IpAddr)> {
