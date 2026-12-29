@@ -30,7 +30,7 @@ const SE_DACL_PRESENT: u16 = 4;
 const SE_SELF_RELATIVE: u16 = 0x8000;
 const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
 const MAX_SD_BYTES: usize = 65_535;
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 10 * 1024 * 1024;
 const ORDINARY_ATTRIBUTES: u32 = 0x20 | 0x80; // archive or normal only
 
 #[repr(C)]

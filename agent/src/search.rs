@@ -730,11 +730,14 @@ impl<'a> SearchIo<'a> {
             false
         }
     }
-    fn open_legacy_dir(&self, path: &Path) -> Result<Option<Arc<Dir>>> {
-        if self.is_held() {
-            return Ok(None);
+    fn verify_held_root(&self) -> Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(held) = &self.held {
+            held.context
+                .revalidate(held.resolved)
+                .map_err(|_| anyhow::anyhow!("held search root changed or protected"))?;
         }
-        Ok(Some(Arc::new(self.dir.open_dir(path)?)))
+        Ok(())
     }
     fn operand<'b>(&'b self, path: &'b Path) -> Result<SearchOperand<'b>> {
         #[cfg(any(target_os = "linux", windows))]
@@ -803,6 +806,20 @@ impl SearchOperand<'_> {
             return context.is_reparse_entry(guard.resolved());
         }
         Ok(metadata.is_symlink())
+    }
+    fn open_fast_dir(&self) -> Result<Option<Arc<Dir>>> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some((context, guard)) = &self.held {
+            let resolved = guard.resolved();
+            if !context.is_disjoint_from_protected(&resolved.effective) {
+                return Ok(None);
+            }
+            self.verify()?;
+            let opened = resolved.parent.open_dir(&resolved.relative)?;
+            self.verify()?;
+            return Ok(Some(Arc::new(opened)));
+        }
+        Ok(Some(Arc::new(self.dir.open_dir(self.path)?)))
     }
     fn read_dir(&self) -> Result<cap_std::fs::ReadDir> {
         self.verify()?;
@@ -1219,6 +1236,199 @@ fn max_outcome(s: &Session) -> (&'static str, Option<String>) {
         ("partial", Some("internal match limit reached".into()))
     }
 }
+enum SingleLinkOutcome {
+    Ok,
+    Skip,
+    Fallback,
+}
+
+#[cfg(windows)]
+fn inspect_windows_handle(
+    file: &std::fs::File,
+) -> Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn open_windows_no_reparse(dir: &Dir, leaf: &Path) -> std::io::Result<std::fs::File> {
+    use cap_std::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    Ok(dir.open_with(leaf, &opts)?.into_std())
+}
+
+/// Fast, handle-pinned read for a direct ordinary leaf inside a verified
+/// directory disjoint from all protected control paths:
+/// - Never follows symlinks or Windows reparse points (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`).
+/// - Accepts only single-link ordinary files (`nlink == 1`), so a hardlink to a
+///   protected control file (`nlink >= 2`) always falls back to full `io.operand()`
+///   identity verification.
+fn bounded_single_link_file_into(
+    dir: &Dir,
+    leaf: &Path,
+    max: usize,
+    buf: &mut Vec<u8>,
+) -> Result<SingleLinkOutcome> {
+    buf.clear();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let mut f = open_windows_no_reparse(dir, leaf)?;
+        let info = inspect_windows_handle(&f)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(SingleLinkOutcome::Skip);
+        }
+        if info.nNumberOfLinks != 1 {
+            return Ok(SingleLinkOutcome::Fallback);
+        }
+        let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+        ensure!(
+            size <= max as u64,
+            "file exceeds search limit or is not regular"
+        );
+        let capacity = (size as usize).saturating_add(1).min(max + 1);
+        if buf.capacity() < capacity {
+            buf.reserve(capacity - buf.capacity());
+        }
+        (&mut f).take(max as u64 + 1).read_to_end(buf)?;
+        ensure!(buf.len() <= max, "file exceeds search limit");
+        Ok(SingleLinkOutcome::Ok)
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        use std::os::unix::fs::MetadataExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        let f = match dir.open_with(leaf, &opts) {
+            Ok(f) => f.into_std(),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(SingleLinkOutcome::Skip),
+            Err(e) => return Err(e.into()),
+        };
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Ok(SingleLinkOutcome::Skip);
+        }
+        if m.nlink() != 1 {
+            return Ok(SingleLinkOutcome::Fallback);
+        }
+        ensure!(
+            m.len() <= max as u64,
+            "file exceeds search limit or is not regular"
+        );
+        let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
+        if buf.capacity() < capacity {
+            buf.reserve(capacity - buf.capacity());
+        }
+        f.take(max as u64 + 1).read_to_end(buf)?;
+        ensure!(buf.len() <= max, "file exceeds search limit");
+        Ok(SingleLinkOutcome::Ok)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dir, leaf, max);
+        Ok(SingleLinkOutcome::Fallback)
+    }
+}
+
+#[cfg(windows)]
+fn open_disjoint_child_dir(parent_dir: &Dir, leaf: &Path) -> Result<Option<Arc<Dir>>> {
+    use cap_std::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let f = parent_dir.open_with(leaf, &opts)?.into_std();
+    let info = inspect_windows_handle(&f)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(Dir::from_std_file(f))))
+}
+
+#[cfg(unix)]
+fn open_disjoint_child_dir(parent_dir: &Dir, leaf: &Path) -> Result<Option<Arc<Dir>>> {
+    use cap_std::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let f = match parent_dir.open_with(leaf, &opts) {
+        Ok(f) => f.into_std(),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(Arc::new(Dir::from_std_file(f))))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_disjoint_child_dir(_parent_dir: &Dir, _leaf: &Path) -> Result<Option<Arc<Dir>>> {
+    Ok(None)
+}
+
+fn check_single_link_file(dir: &Dir, leaf: &Path) -> Result<SingleLinkOutcome> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let f = open_windows_no_reparse(dir, leaf)?;
+        let info = inspect_windows_handle(&f)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(SingleLinkOutcome::Skip);
+        }
+        if info.nNumberOfLinks != 1 {
+            return Ok(SingleLinkOutcome::Fallback);
+        }
+        Ok(SingleLinkOutcome::Ok)
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        use std::os::unix::fs::MetadataExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        let f = match dir.open_with(leaf, &opts) {
+            Ok(f) => f.into_std(),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(SingleLinkOutcome::Skip),
+            Err(e) => return Err(e.into()),
+        };
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Ok(SingleLinkOutcome::Skip);
+        }
+        if m.nlink() != 1 {
+            return Ok(SingleLinkOutcome::Fallback);
+        }
+        Ok(SingleLinkOutcome::Ok)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dir, leaf);
+        Ok(SingleLinkOutcome::Fallback)
+    }
+}
+
 fn bounded_file_into(dir: &Dir, p: &Path, max: usize, buf: &mut Vec<u8>) -> Result<()> {
     buf.clear();
     let mut opts = OpenOptions::new();
@@ -1470,6 +1680,7 @@ fn scan_office(
         return Ok(("completed", None));
     }
     let root_file = io.operand(root)?.metadata()?.is_file();
+    let _pdf_batch = crate::pdf_worker::enter_batch();
     let mut todo = vec![(root.to_owned(), 0usize)];
     let mut visited = 0usize;
     let mut office_files = 0usize;
@@ -1779,6 +1990,7 @@ struct FileTask {
 
 struct DirTask {
     path: PathBuf,
+    pinned_parent: Option<(Arc<Dir>, OsString)>,
     hidden_parent: bool,
     rules: Arc<IgnoreRules>,
     depth: usize,
@@ -1802,6 +2014,7 @@ struct ParallelState {
     ready: Condvar,
     abort: AtomicBool,
     discovered: AtomicUsize,
+    dirs_visited: AtomicUsize,
     ignore_count: AtomicUsize,
     fatal: Mutex<Option<(&'static str, Option<String>)>>,
     partial: Mutex<Option<String>>,
@@ -1819,6 +2032,7 @@ impl ParallelState {
             ready: Condvar::new(),
             abort: AtomicBool::new(false),
             discovered: AtomicUsize::new(initial_discovered),
+            dirs_visited: AtomicUsize::new(0),
             ignore_count: AtomicUsize::new(initial_ignores),
             fatal: Mutex::new(None),
             partial: Mutex::new(None),
@@ -1974,15 +2188,52 @@ fn scan_content_file(
     if let Some(o) = stop(s) {
         return Ok(FileScanOutcome::Stop(o, None));
     }
-    let held_operand = if cfg!(unix) && task.known_regular && sub_dir.is_some() && !io.is_held() {
+    let held_operand = if task.known_regular && sub_dir.is_some() {
         let dir = sub_dir.unwrap();
-        if let Err(e) = bounded_file_into(dir, Path::new(&task.leaf), MAX_FILE, buf) {
-            if !is_eloop(&e) {
-                record_partial(format!("file could not be searched: {e}"));
+        if cfg!(unix) && !io.is_held() {
+            if let Err(e) = bounded_file_into(dir, Path::new(&task.leaf), MAX_FILE, buf) {
+                if !is_eloop(&e) {
+                    record_partial(format!("file could not be searched: {e}"));
+                }
+                return Ok(FileScanOutcome::Continue);
             }
-            return Ok(FileScanOutcome::Continue);
+            None
+        } else {
+            match bounded_single_link_file_into(dir, Path::new(&task.leaf), MAX_FILE, buf) {
+                Ok(SingleLinkOutcome::Ok) => None,
+                Ok(SingleLinkOutcome::Skip) => return Ok(FileScanOutcome::Continue),
+                Ok(SingleLinkOutcome::Fallback) => {
+                    let operand = match io.operand(&task.path) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            record_partial(format!("inaccessible file: {e}"));
+                            return Ok(FileScanOutcome::Continue);
+                        }
+                    };
+                    let meta = match operand.metadata() {
+                        Ok(m) => m,
+                        Err(e) => {
+                            record_partial(format!("inaccessible file: {e}"));
+                            return Ok(FileScanOutcome::Continue);
+                        }
+                    };
+                    if operand.is_reparse(&meta)? || !meta.is_file() {
+                        return Ok(FileScanOutcome::Continue);
+                    }
+                    if let Err(e) = operand.bounded_file_into(MAX_FILE, buf) {
+                        record_partial(format!("file could not be searched: {e}"));
+                        return Ok(FileScanOutcome::Continue);
+                    }
+                    Some(operand)
+                }
+                Err(e) => {
+                    if !is_eloop(&e) {
+                        record_partial(format!("file could not be searched: {e}"));
+                    }
+                    return Ok(FileScanOutcome::Continue);
+                }
+            }
         }
-        None
     } else {
         let operand = match io.operand(&task.path) {
             Ok(v) => v,
@@ -2206,6 +2457,7 @@ fn process_dir_task(
 ) -> Result<Option<Arc<Dir>>> {
     let DirTask {
         path: p,
+        pinned_parent,
         hidden_parent,
         rules,
         depth,
@@ -2216,23 +2468,6 @@ fn process_dir_task(
     }
     if let Some(o) = stop(s) {
         shared.set_fatal(o, None);
-        return Ok(None);
-    }
-    let operand = match io.operand(&p) {
-        Ok(value) => value,
-        Err(e) => {
-            shared.set_partial(format!("inaccessible file: {e}"));
-            return Ok(None);
-        }
-    };
-    let meta = match operand.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            shared.set_partial(format!("inaccessible file: {e}"));
-            return Ok(None);
-        }
-    };
-    if operand.is_reparse(&meta)? || !meta.is_dir() {
         return Ok(None);
     }
     let rel = relative_to(root, &p);
@@ -2250,16 +2485,52 @@ fn process_dir_task(
         shared.set_partial("internal directory depth limit reached".into());
         return Ok(None);
     }
-    let sub_dir = if !io.is_held() && q.filename.is_none() {
-        match io.open_legacy_dir(&p) {
-            Ok(v) => v,
+
+    let (held_operand, sub_dir) = if let Some((parent_dir, leaf)) = pinned_parent {
+        if shared
+            .dirs_visited
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(64)
+        {
+            if let Err(e) = io.verify_held_root() {
+                shared.set_fatal("failed", Some(e.to_string()));
+                return Ok(None);
+            }
+        }
+        match open_disjoint_child_dir(&parent_dir, Path::new(&leaf)) {
+            Ok(Some(opened)) => (None, Some(opened)),
+            Ok(None) => return Ok(None),
             Err(e) => {
                 shared.set_partial(format!("inaccessible directory: {e}"));
                 return Ok(None);
             }
         }
     } else {
-        None
+        let operand = match io.operand(&p) {
+            Ok(value) => value,
+            Err(e) => {
+                shared.set_partial(format!("inaccessible file: {e}"));
+                return Ok(None);
+            }
+        };
+        let meta = match operand.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                shared.set_partial(format!("inaccessible file: {e}"));
+                return Ok(None);
+            }
+        };
+        if operand.is_reparse(&meta)? || !meta.is_dir() {
+            return Ok(None);
+        }
+        let sub_dir = match operand.open_fast_dir() {
+            Ok(v) => v,
+            Err(e) => {
+                shared.set_partial(format!("inaccessible directory: {e}"));
+                return Ok(None);
+            }
+        };
+        (Some(operand), sub_dir)
     };
     let entries = if let Some(ref d) = sub_dir {
         match d.read_dir(".") {
@@ -2269,7 +2540,7 @@ fn process_dir_task(
                 return Ok(None);
             }
         }
-    } else {
+    } else if let Some(ref operand) = held_operand {
         match operand.read_dir() {
             Ok(v) => v,
             Err(e) => {
@@ -2277,6 +2548,8 @@ fn process_dir_task(
                 return Ok(None);
             }
         }
+    } else {
+        return Ok(None);
     };
 
     let mut raw_entries: Vec<(OsString, Option<cap_std::fs::FileType>)> = Vec::new();
@@ -2312,7 +2585,9 @@ fn process_dir_task(
             Err(e) => shared.set_partial(format!("inaccessible entry: {e}")),
         }
     }
-    operand.verify()?;
+    if let Some(ref operand) = held_operand {
+        operand.verify()?;
+    }
 
     // Copy-on-write rules: skip cloning and stat syscalls whenever no
     // .git or ignore files appear in this directory.
@@ -2401,6 +2676,7 @@ fn process_dir_task(
                 }
                 out_dirs.push(DirTask {
                     path: child_path,
+                    pinned_parent: sub_dir.as_ref().map(|d| (Arc::clone(d), name.clone())),
                     hidden_parent: child_hidden_parent,
                     rules: Arc::clone(&rules),
                     depth: depth + 1,
@@ -2417,24 +2693,35 @@ fn process_dir_task(
                 }
                 if q.filename.is_some() {
                     if io.is_held() || !cfg!(unix) || ft.is_none() {
-                        let op = match io.operand(&child_path) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                shared.set_partial(format!("inaccessible file: {e}"));
+                        let need_full_verify = if let Some(ref d) = sub_dir {
+                            match check_single_link_file(d, Path::new(&name)) {
+                                Ok(SingleLinkOutcome::Ok) => false,
+                                Ok(SingleLinkOutcome::Skip) => continue,
+                                Ok(SingleLinkOutcome::Fallback) | Err(_) => true,
+                            }
+                        } else {
+                            true
+                        };
+                        if need_full_verify {
+                            let op = match io.operand(&child_path) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    shared.set_partial(format!("inaccessible file: {e}"));
+                                    continue;
+                                }
+                            };
+                            let m = match op.metadata() {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    shared.set_partial(format!("inaccessible file: {e}"));
+                                    continue;
+                                }
+                            };
+                            if op.is_reparse(&m)? || !m.is_file() {
                                 continue;
                             }
-                        };
-                        let m = match op.metadata() {
-                            Ok(m) => m,
-                            Err(e) => {
-                                shared.set_partial(format!("inaccessible file: {e}"));
-                                continue;
-                            }
-                        };
-                        if op.is_reparse(&m)? || !m.is_file() {
-                            continue;
+                            op.verify()?;
                         }
-                        op.verify()?;
                     }
                     let display = display_path(io.base, &child_path);
                     let row = format!("📁 {}", display.to_string_lossy());
@@ -2731,6 +3018,7 @@ fn scan_io(
     let shared = ParallelState::new(1, ignore_count);
     let root_task = DirTask {
         path: root.to_owned(),
+        pinned_parent: None,
         hidden_parent: false,
         rules: Arc::new(parent_rules),
         depth: 0,
@@ -2829,6 +3117,7 @@ fn scan_io(
             e
         })
     }
+    root_operand.verify()?;
     Ok(if let Some(e) = partial {
         ("partial", Some(e))
     } else {

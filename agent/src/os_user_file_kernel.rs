@@ -268,7 +268,8 @@ impl Executor {
                             // token; preserve owner/group/DACL and inode rather
                             // than replacing another owner's file. Native held
                             // origin validates identity, exact snapshot and ACL.
-                            let origin = ctx.open_existing_text(&resolved, MAX_BYTES as usize)?;
+                            let origin =
+                                ctx.open_existing_text(&resolved, MAX_TEXT_BYTES as usize)?;
                             let result = view.write_tool_inner(name, args, Some(origin))?;
                             view.write_tool_response(name, args, result)
                         }

@@ -219,6 +219,15 @@ impl OsUserPathContext {
     pub(crate) fn home(&self) -> &Path {
         &self.home
     }
+    /// True only when `dir_effective` is neither inside any protected control
+    /// path nor an ancestor of one. Used by read-only search traversal to avoid
+    /// repeating full ancestor checks on verified single-link ordinary files
+    /// inside a pinned directory handle.
+    pub(crate) fn is_disjoint_from_protected(&self, dir_effective: &Path) -> bool {
+        self.protected.iter().all(|control| {
+            !dir_effective.starts_with(&control.path) && !control.path.starts_with(dir_effective)
+        })
+    }
     fn revalidate_context(&self) -> Result<()> {
         if self.root_profile {
             crate::local_policy::os_user::OsUserSubject::linux_root_current()?;

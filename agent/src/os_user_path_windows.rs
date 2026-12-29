@@ -566,6 +566,16 @@ impl OsUserPathContext {
         &self.home
     }
 
+    /// True only when `dir_effective` is neither inside any protected control
+    /// path nor an ancestor of one. Used by read-only search traversal to avoid
+    /// repeating full ancestor/control-tree snapshots on verified single-link
+    /// ordinary files inside a pinned directory handle.
+    pub(crate) fn is_disjoint_from_protected(&self, dir_effective: &Path) -> bool {
+        self.protected.iter().all(|control| {
+            !contains(&control.path, dir_effective) && !contains(dir_effective, &control.path)
+        })
+    }
+
     fn protected_ids(&self) -> Result<HashSet<FileId>> {
         let mut seen = self
             .seen_protected_ids

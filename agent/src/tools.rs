@@ -20,6 +20,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_TEXT_BYTES: u64 = 10 * 1024 * 1024;
 
 // Ordinary mutation preserves valid BOM-marked UTF-16LE on append/edit.
 // Explicit rewrite and all existing UTF-8 paths retain their old semantics.
@@ -52,7 +53,7 @@ impl MutationText {
             .collect::<Vec<_>>();
         let text = String::from_utf16(&units).context("invalid UTF-16LE text")?;
         ensure!(
-            !text.contains('\0') && text.len() <= MAX_BYTES as usize,
+            !text.contains('\0') && text.len() <= MAX_TEXT_BYTES as usize,
             "UTF-16LE text contains NUL or exceeds the text working limit"
         );
         Ok(Self {
@@ -66,7 +67,7 @@ impl MutationText {
             return Ok(self.text.into_bytes());
         }
         ensure!(
-            !self.text.contains('\0') && self.text.len() <= MAX_BYTES as usize,
+            !self.text.contains('\0') && self.text.len() <= MAX_TEXT_BYTES as usize,
             "UTF-16LE text contains NUL or exceeds the text working limit"
         );
         let size = self
@@ -77,8 +78,8 @@ impl MutationText {
             .and_then(|n| n.checked_add(2))
             .context("UTF-16LE encoded size overflow")?;
         ensure!(
-            size <= MAX_BYTES as usize,
-            "file exceeds 1 MiB preview limit"
+            size <= MAX_TEXT_BYTES as usize,
+            "file exceeds 10 MiB text limit"
         );
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(&[0xff, 0xfe]);
@@ -132,9 +133,9 @@ impl WindowsMutationOrigin<'_> {
 #[cfg(windows)]
 fn windows_mutation_text(origin: &WindowsMutationOrigin<'_>) -> Result<MutationText> {
     if origin.sample(2)?.starts_with(&[0xff, 0xfe]) {
-        MutationText::utf16le(&origin.bytes(MAX_BYTES as usize)?)
+        MutationText::utf16le(&origin.bytes(MAX_TEXT_BYTES as usize)?)
     } else {
-        Ok(MutationText::utf8(origin.text(MAX_BYTES as usize)?))
+        Ok(MutationText::utf8(origin.text(MAX_TEXT_BYTES as usize)?))
     }
 }
 
@@ -805,7 +806,7 @@ impl Executor {
         })
     }
     fn raw_text(&self, path: &str) -> Result<MutationText> {
-        let bytes = self.raw_bytes(path)?;
+        let bytes = file_view::bytes(&self.dir, &self.relative(path)?, MAX_TEXT_BYTES)?;
         if bytes.starts_with(&[0xff, 0xfe]) {
             MutationText::utf16le(&bytes)
         } else {
@@ -899,7 +900,16 @@ impl Executor {
         content: &[u8],
         permissions: Option<cap_std::fs::Permissions>,
     ) -> Result<()> {
-        self.replace_bytes_inner(path, content, permissions, None)
+        self.replace_bytes_inner(path, content, permissions, None, MAX_BYTES)
+    }
+    #[cfg(unix)]
+    fn replace_text_bytes_with_permissions(
+        &self,
+        path: &Path,
+        content: &[u8],
+        permissions: Option<cap_std::fs::Permissions>,
+    ) -> Result<()> {
+        self.replace_bytes_inner(path, content, permissions, None, MAX_TEXT_BYTES)
     }
     #[cfg(unix)]
     fn check_text_origin(&self, path: &Path, original: &cap_std::fs::Metadata) -> Result<()> {
@@ -923,8 +933,17 @@ impl Executor {
         content: &[u8],
         permissions: Option<cap_std::fs::Permissions>,
         text_origin: Option<&cap_std::fs::Metadata>,
+        max_bytes: u64,
     ) -> Result<()> {
-        self.replace_bytes_checked(path, content, permissions, text_origin, None, false)
+        self.replace_bytes_checked(
+            path,
+            content,
+            permissions,
+            text_origin,
+            None,
+            false,
+            max_bytes,
+        )
     }
     fn replace_bytes_checked(
         &self,
@@ -934,10 +953,15 @@ impl Executor {
         checked_origin: Option<&cap_std::fs::Metadata>,
         image_ext: Option<&str>,
         create_only: bool,
+        max_bytes: u64,
     ) -> Result<()> {
         ensure!(
-            content.len() as u64 <= MAX_BYTES,
-            "file exceeds 1 MiB preview limit"
+            content.len() as u64 <= max_bytes,
+            if max_bytes == MAX_BYTES {
+                "file exceeds 1 MiB preview limit"
+            } else {
+                "file exceeds 10 MiB text limit"
+            }
         );
         ensure!(path.file_name().is_some(), "path must identify a file");
         let parent = path
@@ -1341,8 +1365,8 @@ impl Executor {
             "cross-filesystem move requires a singly linked ordinary regular file"
         );
         ensure!(
-            original.len() <= MAX_BYTES,
-            "file exceeds 1 MiB preview limit"
+            original.len() <= MAX_TEXT_BYTES,
+            "file exceeds 10 MiB cross-filesystem move limit"
         );
         let mut opts = OpenOptions::new();
         opts.read(true)
@@ -1354,7 +1378,9 @@ impl Executor {
         );
         no_attrs(&input)?;
         let mut bytes = Vec::new();
-        (&mut input).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        (&mut input)
+            .take(MAX_TEXT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() as u64 == original.len() && same(&original, &input.metadata()?, true),
             "source changed during copying"
@@ -1392,7 +1418,7 @@ impl Executor {
             output.seek(SeekFrom::Start(0))?;
             let mut verified = Vec::new();
             (&mut output)
-                .take(MAX_BYTES + 1)
+                .take(MAX_TEXT_BYTES + 1)
                 .read_to_end(&mut verified)?;
             ensure!(verified == bytes, "staged copy verification failed");
             // Reading back can advance atime; restore it before publication.
@@ -1451,7 +1477,7 @@ impl Executor {
                 input.seek(SeekFrom::Start(0))?;
                 let mut captured = Vec::new();
                 (&mut input)
-                    .take(MAX_BYTES + 1)
+                    .take(MAX_TEXT_BYTES + 1)
                     .read_to_end(&mut captured)?;
                 ensure!(
                     captured == bytes && same(&held, &input.metadata()?, true),
@@ -1655,6 +1681,7 @@ impl Executor {
                         original.as_ref(),
                         Some(&ext),
                         original.is_none(),
+                        MAX_BYTES,
                     )?;
                     return Ok(format!("Successfully wrote to {path}"));
                 }
@@ -1733,7 +1760,9 @@ impl Executor {
                         if let Some(guard) = origin {
                             guard.publish(&bytes, MAX_BYTES as usize)?;
                         } else {
-                            self.replace_bytes_checked(&p, &bytes, None, None, None, true)?;
+                            self.replace_bytes_checked(
+                                &p, &bytes, None, None, None, true, MAX_BYTES,
+                            )?;
                         }
                     }
                     #[cfg(not(windows))]
@@ -1786,7 +1815,9 @@ impl Executor {
                         if let Some(guard) = origin {
                             guard.publish(&bytes, MAX_BYTES as usize)?;
                         } else {
-                            self.replace_bytes_checked(&p, &bytes, None, None, None, true)?;
+                            self.replace_bytes_checked(
+                                &p, &bytes, None, None, None, true, MAX_BYTES,
+                            )?;
                         }
                     }
                     #[cfg(not(windows))]
@@ -1838,7 +1869,7 @@ impl Executor {
                     } else {
                         content.as_bytes().to_vec()
                     };
-                    origin.publish(&bytes, MAX_BYTES as usize)?;
+                    origin.publish(&bytes, MAX_TEXT_BYTES as usize)?;
                     return Ok(format!("Successfully wrote to {path}"));
                 }
                 if original.is_some() {
@@ -1855,9 +1886,9 @@ impl Executor {
                     content.as_bytes().to_vec()
                 };
                 #[cfg(unix)]
-                self.replace_bytes_inner(&p, &bytes, None, original.as_ref())?;
+                self.replace_bytes_inner(&p, &bytes, None, original.as_ref(), MAX_TEXT_BYTES)?;
                 #[cfg(windows)]
-                self.replace_bytes_checked(&p, &bytes, None, None, None, true)?;
+                self.replace_bytes_checked(&p, &bytes, None, None, None, true, MAX_TEXT_BYTES)?;
                 Ok(format!("Successfully wrote to {path}"))
             }
             "create_directory" => {
@@ -2032,18 +2063,18 @@ impl Executor {
                     };
                     let mut text = windows_mutation_text(&origin)?;
                     let (updated, preview) =
-                        crate::edit::plan(&text.text, old, new, expect, MAX_BYTES as usize)?;
+                        crate::edit::plan(&text.text, old, new, expect, MAX_TEXT_BYTES as usize)?;
                     text.text = updated;
-                    origin.publish(&text.into_bytes()?, MAX_BYTES as usize)?;
+                    origin.publish(&text.into_bytes()?, MAX_TEXT_BYTES as usize)?;
                     Ok(preview)
                 }
                 #[cfg(unix)]
                 {
                     let mut text = self.raw_text(path)?;
                     let (updated, preview) =
-                        crate::edit::plan(&text.text, old, new, expect, MAX_BYTES as usize)?;
+                        crate::edit::plan(&text.text, old, new, expect, MAX_TEXT_BYTES as usize)?;
                     text.text = updated;
-                    self.replace_bytes_with_permissions(
+                    self.replace_text_bytes_with_permissions(
                         &p,
                         &text.into_bytes()?,
                         Some(m.permissions()),
@@ -2255,6 +2286,7 @@ impl Executor {
     ) -> Result<Value> {
         let paths = a["paths"].as_array().context("paths must be an array")?;
         ensure!(paths.len() <= 10, "preview limit 10 files");
+        let _pdf_batch = crate::pdf_worker::enter_batch();
         let mut summary = vec![];
         let mut items = vec![];
         let mut size = JsonArraySize::new();
@@ -3246,7 +3278,13 @@ mod tests {
         assert!(!file_view::existing_binary(&ex.dir, Path::new("source.dat")).unwrap());
         // Same inode and mode, but the bytes change before publication.
         std::fs::write(&file, b"\0binary").unwrap();
-        let result = ex.replace_bytes_inner(Path::new("source.dat"), b"new", None, Some(&original));
+        let result = ex.replace_bytes_inner(
+            Path::new("source.dat"),
+            b"new",
+            None,
+            Some(&original),
+            MAX_TEXT_BYTES,
+        );
         assert!(
             result
                 .unwrap_err()
@@ -3280,6 +3318,7 @@ mod tests {
             None,
             Some("png"),
             true,
+            MAX_BYTES,
         );
         assert!(result.is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"raced destination");
@@ -3380,8 +3419,14 @@ mod tests {
         std::fs::write(&race, "replacement").unwrap();
         std::fs::set_permissions(&race, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(
-            ex.replace_bytes_inner(Path::new("race.txt"), b"bad", None, Some(&stale))
-                .is_err()
+            ex.replace_bytes_inner(
+                Path::new("race.txt"),
+                b"bad",
+                None,
+                Some(&stale),
+                MAX_TEXT_BYTES,
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&race).unwrap(), "replacement");
         assert_eq!(mode("race.txt"), 0o600);
@@ -3389,8 +3434,14 @@ mod tests {
         let stale = ex.dir.symlink_metadata("previous.txt").unwrap();
         std::fs::set_permissions(&prior, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(
-            ex.replace_bytes_inner(Path::new("previous.txt"), b"bad", None, Some(&stale))
-                .is_err()
+            ex.replace_bytes_inner(
+                Path::new("previous.txt"),
+                b"bad",
+                None,
+                Some(&stale),
+                MAX_TEXT_BYTES,
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&prior).unwrap(), "old");
         assert_eq!(mode("previous.txt"), 0o600);
@@ -3413,7 +3464,7 @@ mod tests {
         let dest = Path::new("no-clobber-existing.txt");
         std::fs::write(root.join(dest), b"stable").unwrap();
         assert!(
-            ex.replace_bytes_checked(dest, b"never", None, None, None, true)
+            ex.replace_bytes_checked(dest, b"never", None, None, None, true, MAX_TEXT_BYTES)
                 .is_err()
         );
         assert_eq!(std::fs::read(root.join(dest)).unwrap(), b"stable");
@@ -3427,6 +3478,62 @@ mod tests {
         println!(
             "PASS actual native new-file publication refuses raced destination and cleans stage"
         );
+    }
+
+    #[test]
+    fn large_text_file_supports_write_append_and_edit_above_one_mib() {
+        let root = std::env::temp_dir().join(format!("aic-large-text-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cleanup = Cleanup(root);
+        let ex = Executor::new(&cleanup.0).unwrap().with_write(true);
+
+        // 1. Write a 1.5 MiB multi-line text file (exceeds old 1 MiB preview cap).
+        let line = "x".repeat(99) + "\n";
+        let mut initial = line.repeat(15_000);
+        initial.push_str("TARGET_LINE_BEFORE\n");
+        let write_res = ex.invoke(
+            "write_file",
+            &json!({"path": "big.txt", "content": initial, "mode": "rewrite"}),
+        );
+        assert!(write_res["isError"] != true, "write_res={write_res}");
+
+        // 2. Append another 600 KiB -> > 2.1 MiB total.
+        let append_chunk = ("y".repeat(99) + "\n").repeat(6_000);
+        let append_res = ex.invoke(
+            "write_file",
+            &json!({"path": "big.txt", "content": append_chunk, "mode": "append"}),
+        );
+        assert!(append_res["isError"] != true, "append_res={append_res}");
+        let len_after_append = std::fs::metadata(cleanup.0.join("big.txt")).unwrap().len();
+        assert!(len_after_append > 2_100_000);
+
+        // 3. Edit block inside the 2.1 MiB text file.
+        let edit_res = ex.invoke(
+            "edit_block",
+            &json!({
+                "file_path": "big.txt",
+                "old_string": "TARGET_LINE_BEFORE",
+                "new_string": "TARGET_LINE_AFTER"
+            }),
+        );
+        assert!(edit_res["isError"] != true, "edit_res={edit_res}");
+        let after = std::fs::read_to_string(cleanup.0.join("big.txt")).unwrap();
+        assert!(after.contains("TARGET_LINE_AFTER") && !after.contains("TARGET_LINE_BEFORE"));
+
+        // 4. Files exceeding 10 MiB are still refused cleanly.
+        let oversized = "z".repeat(MAX_TEXT_BYTES as usize + 1);
+        let reject_res = ex.invoke(
+            "write_file",
+            &json!({"path": "too_big.txt", "content": oversized, "mode": "rewrite"}),
+        );
+        assert_eq!(reject_res["isError"], true);
+        assert!(!cleanup.0.join("too_big.txt").exists());
     }
 }
 

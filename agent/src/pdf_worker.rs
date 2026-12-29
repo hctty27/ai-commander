@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 const MIB: usize = 1024 * 1024;
 const MAX_INPUT: usize = 7 * MIB;
 const MAX_OUTPUT: usize = 2 * MIB;
+const BATCH_MAGIC: &[u8; 4] = b"PB01";
+const MAX_BATCH_REQUESTS: usize = 64;
 pub const MODE: &str = "--internal-pdf-worker";
 
 // The local public tool matches the frozen adapter. Other callers,
@@ -123,34 +125,43 @@ fn decode(encoded: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-fn limits() -> std::io::Result<()> {
+fn set_rlimit_capped(
+    resource: libc::__rlimit_resource_t,
+    current: u64,
+    max: u64,
+) -> std::io::Result<()> {
+    // Preserve an already stricter inherited limit.
+    let mut inherited = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let max = inherited.rlim_max.min(max as libc::rlim_t);
+    let current = inherited.rlim_cur.min(current as libc::rlim_t).min(max);
+    let r = libc::rlimit {
+        rlim_cur: current,
+        rlim_max: max,
+    };
+    if unsafe { libc::setrlimit(resource, &r) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn limits_non_cpu() -> std::io::Result<()> {
     // Applied in the child before exec, then again before reading input when
     // directly invoked. No ambient privilege elevation, dumps or file output.
     for (resource, current, max) in [
         (libc::RLIMIT_AS, 256 * MIB as u64, 256 * MIB as u64),
-        (libc::RLIMIT_CPU, 3, 4),
         (libc::RLIMIT_CORE, 0, 0),
         (libc::RLIMIT_FSIZE, 0, 0),
         (libc::RLIMIT_NOFILE, 32, 32),
         (libc::RLIMIT_NPROC, 0, 0),
     ] {
-        // Preserve an already stricter inherited limit.
-        let mut inherited = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let max = inherited.rlim_max.min(max as libc::rlim_t);
-        let current = inherited.rlim_cur.min(current as libc::rlim_t).min(max);
-        let r = libc::rlimit {
-            rlim_cur: current,
-            rlim_max: max,
-        };
-        if unsafe { libc::setrlimit(resource, &r) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        set_rlimit_capped(resource, current, max)?;
     }
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -158,34 +169,63 @@ fn limits() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
 fn limits() -> std::io::Result<()> {
+    limits_non_cpu()?;
+    set_rlimit_capped(libc::RLIMIT_CPU, 3, 4)
+}
+
+#[cfg(target_os = "linux")]
+fn limits_batch() -> std::io::Result<()> {
+    limits_non_cpu()?;
+    set_rlimit_capped(libc::RLIMIT_CPU, 12, 16)
+}
+
+#[cfg(target_os = "macos")]
+fn set_rlimit_capped(resource: libc::c_int, current: u64, max: u64) -> std::io::Result<()> {
+    let mut inherited = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let max = inherited.rlim_max.min(max as libc::rlim_t);
+    let current = inherited.rlim_cur.min(current as libc::rlim_t).min(max);
+    let r = libc::rlimit {
+        rlim_cur: current,
+        rlim_max: max,
+    };
+    if unsafe { libc::setrlimit(resource, &r) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn limits_non_cpu() -> std::io::Result<()> {
     // Apply POSIX resource bounds safe with macOS dyld shared cache (avoiding
     // 256 MiB RLIMIT_AS which breaks dyld virtual address mapping on arm64).
     for (resource, current, max) in [
-        (libc::RLIMIT_CPU, 3u64, 4u64),
         (libc::RLIMIT_CORE, 0, 0),
         (libc::RLIMIT_FSIZE, 0, 0),
         (libc::RLIMIT_NOFILE, 64, 64),
     ] {
-        let mut inherited = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let max = inherited.rlim_max.min(max as libc::rlim_t);
-        let current = inherited.rlim_cur.min(current as libc::rlim_t).min(max);
-        let r = libc::rlimit {
-            rlim_cur: current,
-            rlim_max: max,
-        };
-        if unsafe { libc::setrlimit(resource, &r) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        set_rlimit_capped(resource, current, max)?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn limits() -> std::io::Result<()> {
+    limits_non_cpu()?;
+    set_rlimit_capped(libc::RLIMIT_CPU, 3, 4)
+}
+
+#[cfg(target_os = "macos")]
+fn limits_batch() -> std::io::Result<()> {
+    limits_non_cpu()?;
+    set_rlimit_capped(libc::RLIMIT_CPU, 12, 16)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -286,57 +326,101 @@ fn execute(request: Request) -> Result<Value> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn execute_encoded(input: &[u8]) -> Result<Vec<u8>> {
+    let response = match serde_json::from_slice::<Request>(input)
+        .context("invalid PDF worker request")
+        .and_then(execute)
+    {
+        Ok(result) => Response::Ok { result },
+        Err(e) => Response::Error {
+            message: format!("{e:#}").chars().take(1024).collect(),
+        },
+    };
+    let encoded = serde_json::to_vec(&response)?;
+    ensure!(encoded.len() <= MAX_OUTPUT, "PDF worker output limit");
+    Ok(encoded)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn entry_io<R: Read, W: Write>(
+    mut stdin: R,
+    mut stdout: W,
+    apply_cpu_limit: impl FnOnce(bool) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut prefix = [0u8; 4];
+    let n = read_up_to(&mut stdin, &mut prefix)?;
+    if n == 4 && &prefix == BATCH_MAGIC {
+        apply_cpu_limit(true)?;
+        let mut input = Vec::new();
+        for _ in 0..MAX_BATCH_REQUESTS {
+            let mut len_buf = [0u8; 4];
+            let got = read_up_to(&mut stdin, &mut len_buf)?;
+            if got == 0 {
+                return Ok(());
+            }
+            ensure!(got == 4, "truncated PDF worker batch header");
+            let len = u32::from_be_bytes(len_buf) as usize;
+            ensure!(len > 0 && len <= MAX_INPUT, "PDF worker input limit");
+            input.resize(len, 0);
+            stdin.read_exact(&mut input)?;
+            let encoded = execute_encoded(&input)?;
+            stdout.write_all(&(encoded.len() as u32).to_be_bytes())?;
+            stdout.write_all(&encoded)?;
+            stdout.flush()?;
+        }
+        return Ok(());
+    }
+    apply_cpu_limit(false)?;
+    let mut input = Vec::with_capacity(n);
+    input.extend_from_slice(&prefix[..n]);
+    stdin
+        .take((MAX_INPUT + 1 - n) as u64)
+        .read_to_end(&mut input)?;
+    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
+    let encoded = execute_encoded(&input)?;
+    stdout.write_all(&encoded)?;
+    stdout.flush()?;
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn entry() -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
         "PDF worker must be non-root"
     );
-    limits()?;
-    let mut input = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take((MAX_INPUT + 1) as u64)
-        .read_to_end(&mut input)?;
-    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
-    let response = match serde_json::from_slice::<Request>(&input)
-        .context("invalid PDF worker request")
-        .and_then(execute)
-    {
-        Ok(result) => Response::Ok { result },
-        Err(e) => Response::Error {
-            message: format!("{e:#}").chars().take(1024).collect(),
-        },
-    };
-    let encoded = serde_json::to_vec(&response)?;
-    ensure!(encoded.len() <= MAX_OUTPUT, "PDF worker output limit");
-    std::io::stdout().lock().write_all(&encoded)?;
-    Ok(())
+    limits_non_cpu()?;
+    entry_io(std::io::stdin().lock(), std::io::stdout().lock(), |batch| {
+        if batch {
+            set_rlimit_capped(libc::RLIMIT_CPU, 12, 16)
+        } else {
+            set_rlimit_capped(libc::RLIMIT_CPU, 3, 4)
+        }
+    })
 }
 
 #[cfg(windows)]
 pub fn entry() -> Result<()> {
-    let mut input = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take((MAX_INPUT + 1) as u64)
-        .read_to_end(&mut input)?;
-    ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
-    let response = match serde_json::from_slice::<Request>(&input)
-        .context("invalid PDF worker request")
-        .and_then(execute)
-    {
-        Ok(result) => Response::Ok { result },
-        Err(e) => Response::Error {
-            message: format!("{e:#}").chars().take(1024).collect(),
-        },
-    };
-    let encoded = serde_json::to_vec(&response)?;
-    ensure!(encoded.len() <= MAX_OUTPUT, "PDF worker output limit");
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(&encoded)?;
-    stdout.flush()?;
-    Ok(())
+    entry_io(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        |_| Ok(()),
+    )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -345,8 +429,268 @@ pub fn entry() -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod batch {
+    use std::{cell::RefCell, marker::PhantomData};
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::PersistentUnixWorker as PlatformWorker;
+    #[cfg(windows)]
+    use super::PersistentWindowsWorker as PlatformWorker;
+
+    struct BatchSlot {
+        depth: usize,
+        worker: Option<PlatformWorker>,
+    }
+
+    thread_local! {
+        static SLOT: RefCell<BatchSlot> = const {
+            RefCell::new(BatchSlot {
+                depth: 0,
+                worker: None,
+            })
+        };
+    }
+
+    pub(crate) struct BatchGuard {
+        _not_send: PhantomData<*const ()>,
+    }
+
+    impl Drop for BatchGuard {
+        fn drop(&mut self) {
+            SLOT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                slot.depth = slot.depth.saturating_sub(1);
+                if slot.depth == 0 {
+                    slot.worker.take();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn enter() -> BatchGuard {
+        SLOT.with(|slot| slot.borrow_mut().depth += 1);
+        BatchGuard {
+            _not_send: PhantomData,
+        }
+    }
+
+    pub(super) fn is_active() -> bool {
+        SLOT.with(|slot| slot.borrow().depth > 0)
+    }
+
+    pub(super) fn take_worker() -> Option<PlatformWorker> {
+        SLOT.with(|slot| slot.borrow_mut().worker.take())
+    }
+
+    pub(super) fn put_worker(worker: PlatformWorker) {
+        SLOT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.depth > 0 {
+                slot.worker = Some(worker);
+            }
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod batch {
+    pub(crate) struct BatchGuard;
+    pub(crate) fn enter() -> BatchGuard {
+        BatchGuard
+    }
+}
+
+pub(crate) fn enter_batch() -> batch::BatchGuard {
+    batch::enter()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run(request: Request) -> Result<Value> {
     run_controlled(request, std::time::Duration::from_secs(6), &|| false)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct PersistentUnixWorker {
+    child: WorkerChild,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::process::ChildStdout,
+    header_sent: bool,
+    requests: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl PersistentUnixWorker {
+    fn spawn() -> Result<Self> {
+        use std::{
+            os::{fd::AsRawFd, unix::process::CommandExt},
+            process::{Command, Stdio},
+        };
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(MODE)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(limits_batch);
+        }
+        let mut child = WorkerChild(cmd.spawn().context("start bounded PDF worker")?);
+        let stdin = child.0.stdin.take().context("PDF worker stdin")?;
+        let stdout = child.0.stdout.take().context("PDF worker stdout")?;
+        for fd in [stdin.as_raw_fd(), stdout.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            ensure!(
+                flags >= 0
+                    && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+                "configure PDF worker pipes"
+            );
+        }
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            header_sent: false,
+            requests: 0,
+        })
+    }
+
+    fn is_reusable(&mut self) -> bool {
+        self.requests < MAX_BATCH_REQUESTS
+            && self.stdin.is_some()
+            && matches!(self.child.0.try_wait(), Ok(None))
+    }
+
+    fn exchange(
+        &mut self,
+        input: &[u8],
+        until: std::time::Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        use std::{
+            os::fd::AsRawFd,
+            time::{Duration, Instant},
+        };
+        let prefix_len = if self.header_sent {
+            0
+        } else {
+            BATCH_MAGIC.len()
+        };
+        let mut frame = Vec::with_capacity(prefix_len + 4 + input.len());
+        if !self.header_sent {
+            frame.extend_from_slice(BATCH_MAGIC);
+            self.header_sent = true;
+        }
+        frame.extend_from_slice(&(input.len() as u32).to_be_bytes());
+        frame.extend_from_slice(input);
+
+        let mut sent = 0usize;
+        let mut len_buf = [0u8; 4];
+        let mut len_got = 0usize;
+        let mut expected_len: Option<usize> = None;
+        let mut response = Vec::new();
+        let mut block = [0u8; 32 * 1024];
+
+        let stdin_fd = self.stdin.as_ref().context("PDF worker stdin")?.as_raw_fd();
+        let stdout_fd = self.stdout.as_raw_fd();
+
+        while Instant::now() < until {
+            ensure!(!cancelled(), "document worker cancelled");
+            if sent < frame.len() {
+                if let Some(w) = self.stdin.as_mut() {
+                    match w.write(&frame[sent..(sent + block.len()).min(frame.len())]) {
+                        Ok(0) => bail!("PDF worker terminated (invalid PDF or resource limit)"),
+                        Ok(n) => sent += n,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => {
+                            bail!("PDF worker terminated (invalid PDF or resource limit)");
+                        }
+                    }
+                }
+            }
+            if len_got < 4 {
+                match self.stdout.read(&mut len_buf[len_got..]) {
+                    Ok(0) => bail!("PDF worker terminated (invalid PDF or resource limit)"),
+                    Ok(n) => {
+                        len_got += n;
+                        if len_got == 4 {
+                            let resp_len = u32::from_be_bytes(len_buf) as usize;
+                            ensure!(resp_len <= MAX_OUTPUT, "PDF worker output limit");
+                            response.reserve_exact(resp_len);
+                            expected_len = Some(resp_len);
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if let Some(resp_len) = expected_len {
+                if response.len() < resp_len {
+                    let want = (resp_len - response.len()).min(block.len());
+                    match self.stdout.read(&mut block[..want]) {
+                        Ok(0) => bail!("PDF worker terminated (invalid PDF or resource limit)"),
+                        Ok(n) => response.extend_from_slice(&block[..n]),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if response.len() == resp_len && sent == frame.len() {
+                    self.requests += 1;
+                    return Ok(response);
+                }
+            }
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            let wait_ms = (until - now)
+                .min(Duration::from_millis(15))
+                .as_millis()
+                .max(1)
+                .min(i32::MAX as u128) as i32;
+            let mut fds = [
+                libc::pollfd {
+                    fd: stdout_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if sent < frame.len() { stdin_fd } else { -1 },
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+            ];
+            let _ = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
+        }
+        bail!("PDF worker exceeded wall time limit")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for PersistentUnixWorker {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+        while std::time::Instant::now() < deadline {
+            if !matches!(self.child.0.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // WorkerChild::drop kills and reaps any remaining child.
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -366,26 +710,45 @@ fn run_controlled(
     );
     let input = serde_json::to_vec(&request)?;
     ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
-    // Only the same installed executable is launched, not user-supplied paths.
-    // The child does not inherit the relay token, environment or working directory.
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg(MODE)
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // setrlimit/prctl are async-signal-safe syscalls; no allocation in pre_exec.
-    unsafe {
-        cmd.pre_exec(limits);
-    }
     let until = Instant::now() + duration.min(Duration::from_secs(6));
-    let output = transfer_child(
-        WorkerChild(cmd.spawn().context("start bounded PDF worker")?),
-        &input,
-        until,
-        cancelled,
-    )?;
+    let output = if batch::is_active() {
+        let mut worker = match batch::take_worker() {
+            Some(mut existing) => {
+                if existing.is_reusable() {
+                    existing
+                } else {
+                    drop(existing);
+                    PersistentUnixWorker::spawn()?
+                }
+            }
+            None => PersistentUnixWorker::spawn()?,
+        };
+        let output = worker.exchange(&input, until, cancelled)?;
+        if worker.is_reusable() {
+            batch::put_worker(worker);
+        }
+        output
+    } else {
+        // Only the same installed executable is launched, not user-supplied paths.
+        // The child does not inherit the relay token, environment or working directory.
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(MODE)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // setrlimit/prctl are async-signal-safe syscalls; no allocation in pre_exec.
+        unsafe {
+            cmd.pre_exec(limits);
+        }
+        transfer_child(
+            WorkerChild(cmd.spawn().context("start bounded PDF worker")?),
+            &input,
+            until,
+            cancelled,
+        )?
+    };
     match serde_json::from_slice::<Response>(&output).context("invalid PDF worker response")? {
         Response::Ok { result } => Ok(result),
         Response::Error { message } => bail!("{message}"),
@@ -394,6 +757,11 @@ fn run_controlled(
 
 #[cfg(windows)]
 fn new_worker_job() -> Result<std::os::windows::io::OwnedHandle> {
+    new_worker_job_with_cpu_secs(4)
+}
+
+#[cfg(windows)]
+fn new_worker_job_with_cpu_secs(cpu_secs: i64) -> Result<std::os::windows::io::OwnedHandle> {
     use std::{
         mem::size_of_val,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -419,8 +787,8 @@ fn new_worker_job() -> Result<std::os::windows::io::OwnedHandle> {
         | JOB_OBJECT_LIMIT_PROCESS_MEMORY
         | JOB_OBJECT_LIMIT_PROCESS_TIME;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
-    // 4 seconds user CPU limit in 100-nanosecond ticks (matches Linux RLIMIT_CPU).
-    limits.BasicLimitInformation.PerProcessUserTimeLimit = 4 * 10_000_000;
+    // User CPU limit in 100-nanosecond ticks (matches Linux RLIMIT_CPU).
+    limits.BasicLimitInformation.PerProcessUserTimeLimit = cpu_secs * 10_000_000;
     limits.ProcessMemoryLimit = 256 * MIB;
     let ok = unsafe {
         SetInformationJobObject(
@@ -463,6 +831,235 @@ impl Drop for WindowsWorkerChild {
 }
 
 #[cfg(windows)]
+struct BatchReaderState {
+    response: Option<Vec<u8>>,
+    error: Option<&'static str>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+struct PersistentWindowsWorker {
+    child: std::process::Child,
+    job: std::os::windows::io::OwnedHandle,
+    req_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    writer_thread: Option<std::thread::JoinHandle<()>>,
+    reader_state: std::sync::Arc<(std::sync::Mutex<BatchReaderState>, std::sync::Condvar)>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
+    requests: usize,
+    terminated: bool,
+}
+
+#[cfg(windows)]
+impl PersistentWindowsWorker {
+    fn spawn() -> Result<Self> {
+        use std::{
+            os::windows::{io::AsRawHandle, process::CommandExt},
+            process::{Command, Stdio},
+            sync::{Arc, Condvar, Mutex, mpsc},
+        };
+        use windows_sys::Win32::System::{
+            JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW,
+        };
+        let job = new_worker_job_with_cpu_secs(12)?;
+        let exe = std::env::current_exe()?;
+        let mut cmd = Command::new(&exe);
+        cmd.arg(MODE)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", &sysroot);
+            cmd.current_dir(&sysroot);
+        } else if let Some(parent) = exe.parent() {
+            cmd.current_dir(parent);
+        }
+        let mut child = cmd.spawn().context("start bounded PDF worker")?;
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("assign PDF worker to Job object");
+        }
+        let mut stdin = child.stdin.take().context("PDF worker stdin")?;
+        let mut stdout = child.stdout.take().context("PDF worker stdout")?;
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let writer_thread = std::thread::spawn(move || {
+            if stdin.write_all(BATCH_MAGIC).is_err() || stdin.flush().is_err() {
+                return;
+            }
+            while let Ok(frame) = req_rx.recv() {
+                if stdin.write_all(&frame).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+            drop(stdin);
+        });
+        let reader_state = Arc::new((
+            Mutex::new(BatchReaderState {
+                response: None,
+                error: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let reader_state_bg = Arc::clone(&reader_state);
+        let reader_thread = std::thread::spawn(move || {
+            loop {
+                let mut len_buf = [0u8; 4];
+                match read_up_to(&mut stdout, &mut len_buf) {
+                    Ok(4) => {}
+                    _ => {
+                        let (lock, cvar) = &*reader_state_bg;
+                        lock.lock().unwrap().closed = true;
+                        cvar.notify_all();
+                        return;
+                    }
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len > MAX_OUTPUT {
+                    let (lock, cvar) = &*reader_state_bg;
+                    let mut st = lock.lock().unwrap();
+                    st.error = Some("PDF worker output limit");
+                    st.closed = true;
+                    cvar.notify_all();
+                    return;
+                }
+                let mut payload = vec![0u8; len];
+                if stdout.read_exact(&mut payload).is_err() {
+                    let (lock, cvar) = &*reader_state_bg;
+                    lock.lock().unwrap().closed = true;
+                    cvar.notify_all();
+                    return;
+                }
+                let (lock, cvar) = &*reader_state_bg;
+                let mut st = lock.lock().unwrap();
+                st.response = Some(payload);
+                cvar.notify_all();
+            }
+        });
+        Ok(Self {
+            child,
+            job,
+            req_tx: Some(req_tx),
+            writer_thread: Some(writer_thread),
+            reader_state,
+            reader_thread: Some(reader_thread),
+            requests: 0,
+            terminated: false,
+        })
+    }
+
+    fn is_reusable(&mut self) -> bool {
+        if self.terminated || self.requests >= MAX_BATCH_REQUESTS || self.req_tx.is_none() {
+            return false;
+        }
+        let closed = self.reader_state.0.lock().unwrap().closed;
+        !closed && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn terminate(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        self.terminated = true;
+        self.req_tx.take();
+        unsafe {
+            let _ = TerminateJobObject(self.job.as_raw_handle(), 1);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(t) = self.writer_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.reader_thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    fn exchange(
+        &mut self,
+        input: &[u8],
+        until: std::time::Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        use std::time::{Duration, Instant};
+        let mut frame = Vec::with_capacity(4 + input.len());
+        frame.extend_from_slice(&(input.len() as u32).to_be_bytes());
+        frame.extend_from_slice(input);
+        let Some(tx) = self.req_tx.as_ref() else {
+            self.terminate();
+            bail!("PDF worker terminated (invalid PDF or resource limit)");
+        };
+        if tx.send(frame).is_err() {
+            self.terminate();
+            bail!("PDF worker terminated (invalid PDF or resource limit)");
+        }
+        let (lock, cvar) = &*self.reader_state;
+        let mut state = lock.lock().unwrap();
+        loop {
+            if let Some(resp) = state.response.take() {
+                self.requests += 1;
+                return Ok(resp);
+            }
+            if let Some(err) = state.error.take() {
+                drop(state);
+                self.terminate();
+                bail!("{err}");
+            }
+            if state.closed {
+                drop(state);
+                self.terminate();
+                bail!("PDF worker terminated (invalid PDF or resource limit)");
+            }
+            if cancelled() {
+                drop(state);
+                self.terminate();
+                bail!("document worker cancelled");
+            }
+            let now = Instant::now();
+            if now >= until {
+                drop(state);
+                self.terminate();
+                bail!("PDF worker exceeded wall time limit");
+            }
+            let wait = (until - now).min(Duration::from_millis(15));
+            let (next, _) = cvar.wait_timeout(state, wait).unwrap();
+            state = next;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PersistentWindowsWorker {
+    fn drop(&mut self) {
+        if !self.terminated {
+            self.req_tx.take();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if !exited {
+                self.terminate();
+                return;
+            }
+            self.terminated = true;
+        }
+        if let Some(t) = self.writer_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.reader_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_controlled(
     request: Request,
     duration: std::time::Duration,
@@ -478,35 +1075,53 @@ fn run_controlled(
     };
     let input = serde_json::to_vec(&request)?;
     ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
-    let job = new_worker_job()?;
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(&exe);
-    cmd.arg(MODE)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    // Keep only trusted SystemRoot for Windows system DLL loading; never pass
-    // user credentials, relay tokens, or ambient PATH.
-    if let Some(sysroot) = std::env::var_os("SystemRoot") {
-        cmd.env("SystemRoot", &sysroot);
-        cmd.current_dir(&sysroot);
-    } else if let Some(parent) = exe.parent() {
-        cmd.current_dir(parent);
-    }
-    let mut child = cmd.spawn().context("start bounded PDF worker")?;
-    // Assign to the resource-limited Job Object before sending any untrusted
-    // input bytes over stdin (child blocks on stdin until we write).
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-        let err = std::io::Error::last_os_error();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err).context("assign PDF worker to Job object");
-    }
     let until = Instant::now() + duration.min(Duration::from_secs(6));
-    let output =
-        transfer_child_windows(WindowsWorkerChild { child, job }, &input, until, cancelled)?;
+    let output = if batch::is_active() {
+        let mut worker = match batch::take_worker() {
+            Some(mut existing) => {
+                if existing.is_reusable() {
+                    existing
+                } else {
+                    drop(existing);
+                    PersistentWindowsWorker::spawn()?
+                }
+            }
+            None => PersistentWindowsWorker::spawn()?,
+        };
+        let output = worker.exchange(&input, until, cancelled)?;
+        if worker.is_reusable() {
+            batch::put_worker(worker);
+        }
+        output
+    } else {
+        let job = new_worker_job()?;
+        let exe = std::env::current_exe()?;
+        let mut cmd = Command::new(&exe);
+        cmd.arg(MODE)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        // Keep only trusted SystemRoot for Windows system DLL loading; never pass
+        // user credentials, relay tokens, or ambient PATH.
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", &sysroot);
+            cmd.current_dir(&sysroot);
+        } else if let Some(parent) = exe.parent() {
+            cmd.current_dir(parent);
+        }
+        let mut child = cmd.spawn().context("start bounded PDF worker")?;
+        // Assign to the resource-limited Job Object before sending any untrusted
+        // input bytes over stdin (child blocks on stdin until we write).
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("assign PDF worker to Job object");
+        }
+        transfer_child_windows(WindowsWorkerChild { child, job }, &input, until, cancelled)?
+    };
     match serde_json::from_slice::<Response>(&output).context("invalid PDF worker response")? {
         Response::Ok { result } => Ok(result),
         Response::Error { message } => bail!("{message}"),
@@ -934,6 +1549,7 @@ pub fn generate(
     options: &Value,
     read_image: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    let _batch = enter_batch();
     let mut assets = Vec::new();
     let mut total = 0usize;
     for reference in collect_images(markdown, options, &Value::Null)? {
@@ -962,6 +1578,7 @@ pub fn modify(
     read_source: impl Fn(&str) -> Result<Vec<u8>>,
     read_image: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    let _batch = enter_batch();
     ensure!(ops.len() <= 100, "too many PDF operations");
     let mut total = bytes.len();
     let mut operations = Vec::new();
@@ -1095,5 +1712,99 @@ mod blank_output_size_tests {
         // Small raw size can still exceed the serialized bound after escaping.
         let escaped = json!({"content":[{"type":"text","text":"\u{0000}".repeat(400_000)}]});
         assert!(!blank_response_has_room(&escaped, 0));
+    }
+
+    #[test]
+    fn entry_io_supports_both_oneshot_json_and_framed_batch_protocol() {
+        use std::io::Cursor;
+
+        // 1. Legacy one-shot JSON request (no magic header, raw JSON response).
+        let oneshot_req = serde_json::to_vec(&Request::CollectImages {
+            markdown: "hello ![pic](a.png)".into(),
+            options: Value::Null,
+            insert: Value::Null,
+        })
+        .unwrap();
+        let mut oneshot_out = Vec::new();
+        let mut saw_batch = None;
+        entry_io(Cursor::new(oneshot_req), &mut oneshot_out, |is_batch| {
+            saw_batch = Some(is_batch);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saw_batch, Some(false));
+        let parsed: Response = serde_json::from_slice(&oneshot_out).unwrap();
+        match parsed {
+            Response::Ok { result } => assert_eq!(result, json!(["a.png"])),
+            Response::Error { message } => panic!("unexpected oneshot error: {message}"),
+        }
+
+        // 2. Framed batch protocol: magic + multiple length-prefixed requests,
+        // including both ok and error responses, followed by clean EOF.
+        let mut batch_in = Vec::new();
+        batch_in.extend_from_slice(BATCH_MAGIC);
+        let req1 = serde_json::to_vec(&Request::CollectImages {
+            markdown: "![one](one.png)".into(),
+            options: Value::Null,
+            insert: Value::Null,
+        })
+        .unwrap();
+        let req2 = br#"{"op":"UnknownOp"}"#.to_vec();
+        let req3 = serde_json::to_vec(&Request::CollectImages {
+            markdown: "![two](two.png) ![three](three.png)".into(),
+            options: Value::Null,
+            insert: Value::Null,
+        })
+        .unwrap();
+        for req in [&req1, &req2, &req3] {
+            batch_in.extend_from_slice(&(req.len() as u32).to_be_bytes());
+            batch_in.extend_from_slice(req);
+        }
+        let mut batch_out = Vec::new();
+        saw_batch = None;
+        entry_io(Cursor::new(batch_in), &mut batch_out, |is_batch| {
+            saw_batch = Some(is_batch);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saw_batch, Some(true));
+
+        let mut cursor = Cursor::new(batch_out);
+        let mut read_frame = || -> Response {
+            let mut len_buf = [0u8; 4];
+            cursor.read_exact(&mut len_buf).unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; len];
+            cursor.read_exact(&mut payload).unwrap();
+            serde_json::from_slice(&payload).unwrap()
+        };
+        match read_frame() {
+            Response::Ok { result } => assert_eq!(result, json!(["one.png"])),
+            Response::Error { message } => panic!("unexpected req1 error: {message}"),
+        }
+        match read_frame() {
+            Response::Error { message } => assert!(message.contains("invalid PDF worker request")),
+            Response::Ok { .. } => panic!("expected error for unknown op"),
+        }
+        match read_frame() {
+            Response::Ok { result } => assert_eq!(result, json!(["two.png", "three.png"])),
+            Response::Error { message } => panic!("unexpected req3 error: {message}"),
+        }
+        assert_eq!(cursor.position() as usize, cursor.get_ref().len());
+    }
+
+    #[test]
+    fn batch_guard_tracks_nested_depth_cleanly() {
+        assert!(!batch::is_active());
+        {
+            let _outer = enter_batch();
+            assert!(batch::is_active());
+            {
+                let _inner = enter_batch();
+                assert!(batch::is_active());
+            }
+            assert!(batch::is_active());
+        }
+        assert!(!batch::is_active());
     }
 }
