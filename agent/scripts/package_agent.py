@@ -158,6 +158,7 @@ def main():
     parser.add_argument("--extract",type=pathlib.Path)
     parser.add_argument("--record",type=pathlib.Path)
     args=parser.parse_args()
+    COMPONENT_RELEASE = args.component_release
     configure(args.version or "v" + tomllib.loads((args.root / "Cargo.toml").read_text())["package"]["version"])
     if args.operation=="pack":
         assert args.bin_dir is not None and args.extract is None and args.record is None

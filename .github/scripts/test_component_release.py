@@ -35,6 +35,59 @@ def rejected(fn):
     raise AssertionError("accepted invalid component channel")
 
 
+
+def prove_independent_package_versions(root,key,public):
+    source=root/"source";source.mkdir()
+    # Workspace implementation versions intentionally differ from all public
+    # component releases. The root validator still checks each Cargo lock.
+    versions={"ai-commander":"0.3.9","ai-commander-protocol":"0.3.8","ai-commander-cloud":"0.3.7"}
+    for p,name in c.MANIFESTS.items():
+        write(source,p,f'[package]\nname="{name}"\nversion="{versions[name]}"\n')
+    for p,names in c.LOCKS.items():
+        write(source,p,"".join(f'[[package]]\nname="{name}"\nversion="{versions[name]}"\n' for name in sorted(names)))
+    releases={"linux-agent":"v0.3.10","windows-agent":"v0.3.11","cloud":"v0.3.12"}
+    for component,version in releases.items():
+        write(source,c.COMPONENTS[component][0],version+"\n")
+        assert c.validate(source,component,component+"-"+version)==version
+        rejected(lambda:c.validate(source,component,component+"-v1.0.0"))
+    for path in ("agent/scripts/install-linux.sh","agent/docs/device-install.md","agent/LICENSE",
+                 "agent/scripts/windows-boot-task.ps1","agent/scripts/windows-os-user-boot-task.ps1","agent/docs/windows-device-install.md",
+                 "cloud/README.md","cloud/docs/oauth-design.md","cloud/docs/database.md","cloud/docs/component-releases.md","cloud/LICENSE"):
+        write(source,path,"synthetic fixture: "+path+"\n")
+    cmd("git","init","-q",cwd=source);cmd("git","add",".",cwd=source)
+    cmd("git","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","fixture",cwd=source)
+    commit=cmd("git","rev-parse","HEAD",cwd=source)
+    for component,version in releases.items():
+        dist=root/("package-"+component)
+        bins=root/("bins-"+component);bins.mkdir()
+        _,workspace,platform,record_name,_,_=c.COMPONENTS[component]
+        if component=="linux-agent": (bins/"agent").write_bytes(elf(version))
+        elif component=="windows-agent":
+            (bins/"agent.exe").write_bytes(pe(version,3));(bins/"agent-tray.exe").write_bytes(pe(version,2))
+        else: (bins/"server").write_bytes(elf(version))
+        source_tree=cmd("git","rev-parse","HEAD:"+workspace,cwd=source)
+        env=dict(os.environ,SOURCE=commit,SOURCE_TREE=source_tree,GITHUB_RUN_ID="123",AIC_PACKAGE_BUILD_RUN="123")
+        args=["--component-release","--version",version,"--root",source/workspace,"--out",dist]
+        if platform: args += ["--platform",platform]
+        script=f'{workspace}/scripts/package_{workspace}.py'
+        py(script,"pack",*args,"--bin-dir",bins,env=env)
+        py(script,"verify",*args,"--record",dist/record_name,env=env)
+        record=c.source_record(source,dist,component,version,123)
+        assert record["version"]==version and len(list(dist.glob("*.tar.gz")))+len(list(dist.glob("*.zip")))==1
+        if component=="cloud":
+            c.write_manifest(source,dist,component,version,record,123,False,digest(public),key=key)
+            files=c.verify_dist(dist,component,version,public,False)
+            assert set(files)=={"packages/"+record["name"]}
+            signed=dist/"release-manifest.json"
+            data=json.loads(signed.read_text());data["source_commit"]="f"*40
+            signed.write_text(json.dumps(data))
+            # Updating checksums cannot forge the independent publisher signature.
+            sums=dist/"SHA256SUMS";sums.write_text("\n".join(
+                f"{c.sha(signed)}  release-manifest.json" if line.endswith("  release-manifest.json") else line
+                for line in sums.read_text().splitlines())+"\n")
+            rejected(lambda:c.verify_dist(dist,component,version,public,False))
+
+
 def main():
     assert c.selected_from_tag("linux-agent-v1.0.0")=="linux-agent"
     assert c.selected_from_tag("windows-agent-v2.0.1")=="windows-agent"
@@ -49,6 +102,7 @@ def main():
         # disposable publisher and synthetic rows carrying the existing
         # exact Linux native pins, not the production private key.
         c.PUBLISHER=public
+        prove_independent_package_versions(root,key,public)
         history=root/"history";history.mkdir()
         source=(ROOT/"agent/src/bin/agent/install.rs").read_text()
         for ver,constant in (("v0.3.1","031"),("v0.3.9","039")):
