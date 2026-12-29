@@ -421,9 +421,9 @@ pub fn entry() -> Result<()> {
     limits_non_cpu()?;
     entry_io(std::io::stdin().lock(), std::io::stdout().lock(), |batch| {
         if batch {
-            set_rlimit_capped(libc::RLIMIT_CPU, 12, 16)
+            set_rlimit_capped(libc::RLIMIT_CPU as _, 12, 16)
         } else {
-            set_rlimit_capped(libc::RLIMIT_CPU, 3, 4)
+            set_rlimit_capped(libc::RLIMIT_CPU as _, 3, 4)
         }
     })
 }
