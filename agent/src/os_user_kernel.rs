@@ -53,9 +53,11 @@ impl NativeExecutionCore {
         cwd: &Path,
         home: &Path,
         protected: &[PathBuf],
+        allowed_dirs: &[PathBuf],
         linux_root: bool,
         local_wait_cap: bool,
         local_config: Option<crate::local_user_config::LocalUserConfig>,
+        max_file_bytes: Option<u64>,
     ) -> Result<Self> {
         ensure!(
             !protected.is_empty(),
@@ -72,8 +74,13 @@ impl NativeExecutionCore {
             ensure!(!linux_root, "Linux-root mode unsupported on this platform");
             OsUserPathContext::new(cwd, home, protected)
         };
-        let context =
-            Arc::new(context.context("initialize actual held OS-user filesystem context")?);
+        let context = context.context("initialize actual held OS-user filesystem context")?;
+        let context = if allowed_dirs.is_empty() {
+            context
+        } else {
+            context.with_allowed_roots(allowed_dirs)?
+        };
+        let context = Arc::new(context);
         let current = context.resolve(cwd, OsUserPathIntent::Target)?;
         context.revalidate(&current)?;
         ensure!(
@@ -81,7 +88,10 @@ impl NativeExecutionCore {
                 && current.parent.metadata(&current.relative)?.is_dir(),
             "OS-account cwd identity not ready"
         );
-        let executor = Executor::for_os_user(context.cwd(), context.home(), local_wait_cap)?;
+        let mut executor = Executor::for_os_user(context.cwd(), context.home(), local_wait_cap)?;
+        if let Some(limit) = max_file_bytes {
+            executor = executor.with_max_file_bytes(limit);
+        }
         if let Some(cfg) = &local_config {
             let snap = cfg.snapshot();
             let _ = executor
@@ -124,10 +134,21 @@ impl NativeExecutionCore {
                 self.executor.config.write_limit(),
             ),
         };
+        let allowed_dirs = if self.context.allowed_roots().is_empty() {
+            json!([self.context.cwd(), self.context.home()])
+        } else {
+            json!(
+                self.context
+                    .allowed_roots()
+                    .iter()
+                    .map(|p| crate::local_mcp_setup::clean_display_path(p))
+                    .collect::<Vec<_>>()
+            )
+        };
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "blockedCommands": blocked,
-            "allowedDirectories": [self.context.cwd(), self.context.home()],
+            "allowedDirectories": allowed_dirs,
             "defaultShell": default_shell,
             "telemetryEnabled": false,
             "fileReadLineLimit": read_limit,
@@ -165,7 +186,7 @@ impl NativeExecutionCore {
             "processInfo": {"pid": std::process::id(), "arch": arch, "platform": platform},
             "examplePaths": {
                 "absolute": self.context.cwd(),
-                "accessible": [self.context.cwd(), self.context.home()],
+                "accessible": config["allowedDirectories"].clone(),
             },
         });
         let local_editable = self.local_config.is_some();
@@ -323,8 +344,10 @@ impl OsUserKernel {
             local.cwd(),
             local.home(),
             local.protected_paths(),
+            &[],
             local.receipt().is_linux_root(),
             false,
+            None,
             None,
         )?;
         Ok(Self {
@@ -369,7 +392,23 @@ pub(crate) struct LocalOsUserKernel {
 }
 impl LocalOsUserKernel {
     pub(crate) fn initialize(local: LocalExecutionAuthority) -> Result<Self> {
+        Self::initialize_with_max_file_mb(local, None)
+    }
+    pub(crate) fn initialize_with_max_file_mb(
+        local: LocalExecutionAuthority,
+        max_file_mb: Option<u64>,
+    ) -> Result<Self> {
         local.validate_current()?;
+        let max_file_bytes = match max_file_mb {
+            Some(mb) => {
+                ensure!(
+                    (1..=32).contains(&mb),
+                    "--max-file-mb must be an integer between 1 and 32"
+                );
+                Some(mb * 1024 * 1024)
+            }
+            None => None,
+        };
         let local_config = crate::local_user_config::LocalUserConfig::load_for_home(
             local.home(),
             local.protected_paths(),
@@ -378,9 +417,11 @@ impl LocalOsUserKernel {
             local.cwd(),
             local.home(),
             local.protected_paths(),
+            local.allowed_dirs(),
             local.linux_root(),
             true,
             Some(local_config),
+            max_file_bytes,
         )?;
         Ok(Self { local, core })
     }

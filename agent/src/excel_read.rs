@@ -299,6 +299,7 @@ pub(crate) struct ReadWithPrior {
     pub example: Option<SheetExample>,
 }
 
+#[cfg(test)]
 pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
     read_with_prior(bytes, a, false).map(|read| read.value)
 }
@@ -306,13 +307,23 @@ pub(crate) fn read(bytes: &[u8], a: &Value) -> Result<Value> {
 // Local ordinary reads can carry a typed prior display to the outer
 // executor. Preserve the same source byte guard as documents::read_special
 // without changing that independent PDF/URL dispatch path.
+#[cfg(test)]
 pub(crate) fn read_with_prior(
     bytes: &[u8],
     a: &Value,
     allow_shrink: bool,
 ) -> Result<ReadWithPrior> {
+    read_with_prior_bounded(bytes, a, allow_shrink, 1024 * 1024)
+}
+
+pub(crate) fn read_with_prior_bounded(
+    bytes: &[u8],
+    a: &Value,
+    allow_shrink: bool,
+    max_bytes: usize,
+) -> Result<ReadWithPrior> {
     if allow_shrink {
-        ensure!(bytes.len() <= 1024 * 1024, "file too large");
+        ensure!(bytes.len() <= max_bytes, "file too large");
     }
     let names = workbook_sheets(bytes)?;
     let spec = a["range"].as_str();

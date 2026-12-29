@@ -30,6 +30,7 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: false,
             policy_persistent: false,
+            doc_read_limit: self.doc_read_limit,
             bound_os_user_path: Some(BoundOsUserPath {
                 input: input.to_owned(),
                 relative: resolved.relative.clone(),

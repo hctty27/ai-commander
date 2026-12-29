@@ -522,6 +522,7 @@ pub struct Executor {
     additional_roots: Vec<RootCapability>,
     secondary_scope: bool,
     policy_persistent: bool,
+    doc_read_limit: u64,
     #[cfg(any(target_os = "linux", windows))]
     bound_os_user_path: Option<BoundOsUserPath>,
 }
@@ -544,6 +545,7 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: false,
             policy_persistent: false,
+            doc_read_limit: MAX_BYTES,
             #[cfg(any(target_os = "linux", windows))]
             bound_os_user_path: None,
         })
@@ -557,6 +559,13 @@ impl Executor {
         }
         ex.processes = Arc::new(processes);
         Ok(ex)
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn with_max_file_bytes(mut self, bytes: u64) -> Self {
+        let clamped = bytes.clamp(MAX_BYTES, 32 * 1024 * 1024);
+        self.doc_read_limit = clamped;
+        self.searches = Arc::new(Searches::new().with_max_file_bytes(clamped as usize));
+        self
     }
     pub fn disconnect(&self) -> Result<()> {
         // Attempt both cleanups even if one fails. Preserve the authorized
@@ -710,6 +719,7 @@ impl Executor {
             additional_roots: Vec::new(),
             secondary_scope: true,
             policy_persistent: false,
+            doc_read_limit: self.doc_read_limit,
             #[cfg(any(target_os = "linux", windows))]
             bound_os_user_path: None,
         }))
@@ -2227,18 +2237,20 @@ impl Executor {
                 args["length"] = json!(length);
                 args["path"] = json!(self.root.join(&p).to_string_lossy());
             }
-            let bytes = read_bytes(held, MAX_BYTES)?;
+            let bytes = read_bytes(held, self.doc_read_limit)?;
+            let doc_limit = self.doc_read_limit as usize;
             if ext == "pdf" {
-                crate::pdf_worker::read_local_display(&bytes, &args)?
+                crate::pdf_worker::read_local_display_bounded(&bytes, &args, doc_limit)?
             } else if allow_excel_shrink && matches!(ext.as_str(), "xlsx" | "xlsm") {
                 // Same bounded source/read arguments; only the Excel
                 // display can carry an internal prior result.
-                let read = crate::excel_read::read_with_prior(&bytes, &args, true)?;
+                let read =
+                    crate::excel_read::read_with_prior_bounded(&bytes, &args, true, doc_limit)?;
                 prior = read.prior;
                 example = read.example;
                 read.value
             } else {
-                documents::read_special(&ext, &bytes, &args)?
+                documents::read_special_bounded(&ext, &bytes, &args, doc_limit)?
             }
         } else {
             let text = match held {
@@ -3558,6 +3570,140 @@ mod tests {
         );
         assert_eq!(reject_res["isError"], true);
         assert!(!work.join("too_big.txt").exists());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn os_user_allowed_roots_enforces_narrowing_and_blocks_escape() {
+        let root = std::env::temp_dir().join(format!("aic-allow-dir-{}", uuid::Uuid::new_v4()));
+        let allowed_a = root.join("allowed-a");
+        let allowed_b = root.join("allowed-b");
+        let outside = root.join("outside");
+        let protected = root.join("protected");
+        for d in [&allowed_a, &allowed_b, &outside, &protected] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        std::fs::write(allowed_a.join("ok_a.txt"), "alpha-a").unwrap();
+        std::fs::write(allowed_b.join("ok_b.txt"), "beta-b").unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        let ctx = crate::os_user_path::OsUserPathContext::new(&allowed_a, &root, &[protected])
+            .unwrap()
+            .with_allowed_roots(&[allowed_a.clone(), allowed_b.clone()])
+            .unwrap();
+        let ex = Executor::for_os_user(ctx.cwd(), ctx.home(), false).unwrap();
+
+        // Reading inside either allowed root succeeds.
+        let r_a = ex.invoke_held_os_user_file(&ctx, "read_file", &json!({"path": "ok_a.txt"}));
+        assert!(r_a["isError"] != true, "r_a={r_a}");
+        assert!(
+            r_a["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("alpha-a")
+        );
+        let r_b = ex.invoke_held_os_user_file(
+            &ctx,
+            "read_file",
+            &json!({"path": allowed_b.join("ok_b.txt").to_string_lossy()}),
+        );
+        assert!(r_b["isError"] != true, "r_b={r_b}");
+        assert!(
+            r_b["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("beta-b")
+        );
+
+        // Reading/writing/listing outside allowed roots (absolute or ../ escape) fails closed.
+        for bad_path in [
+            outside.join("secret.txt").to_string_lossy().into_owned(),
+            "../outside/secret.txt".to_owned(),
+            "~/outside/secret.txt".to_owned(),
+        ] {
+            let denied = ex.invoke_held_os_user_file(&ctx, "read_file", &json!({"path": bad_path}));
+            assert_eq!(denied["isError"], true, "expected denial for {bad_path}");
+            let msg = denied["content"][0]["text"].as_str().unwrap();
+            assert!(
+                msg.contains("--allow-dir"),
+                "expected --allow-dir error for {bad_path}, got: {msg}"
+            );
+            assert!(!msg.contains("top-secret"));
+        }
+        let denied_write = ex.invoke_held_os_user_file(
+            &ctx,
+            "write_file",
+            &json!({"path": "../outside/pwn.txt", "content": "nope", "mode": "rewrite"}),
+        );
+        assert_eq!(denied_write["isError"], true);
+        assert!(!outside.join("pwn.txt").exists());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn max_file_bytes_enables_large_content_search_above_one_mib() {
+        let root = std::env::temp_dir().join(format!("aic-max-file-mb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        // 1.5 MiB log file with needle at the very end (exceeds default 1 MiB search cap).
+        let mut content = "0123456789abcdef\n".repeat(95_000);
+        content.push_str("UNIQUE_LARGE_FILE_NEEDLE_2026\n");
+        assert!(content.len() > 1_500_000);
+        std::fs::write(root.join("big.log"), &content).unwrap();
+
+        let poll_matches = |ex: &Executor| -> u64 {
+            let started = ex.invoke(
+                "start_search",
+                &json!({
+                    "path": ".",
+                    "pattern": "UNIQUE_LARGE_FILE_NEEDLE_2026",
+                    "searchType": "content",
+                    "literalSearch": true,
+                    "timeout_ms": 5000
+                }),
+            );
+            assert!(started["isError"] != true, "started={started}");
+            let sid = started["structuredContent"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for _ in 0..50 {
+                let more = ex.invoke("get_more_search_results", &json!({"sessionId": sid}));
+                assert!(more["isError"] != true, "more={more}");
+                if more["structuredContent"]["isComplete"] == json!(true) {
+                    return more["structuredContent"]["totalMatches"]
+                        .as_u64()
+                        .unwrap_or(0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("search did not complete in time");
+        };
+
+        // Default 1 MiB cap preserves parity behavior (skips >1 MiB file).
+        let default_ex = Executor::new(&root).unwrap();
+        assert_eq!(poll_matches(&default_ex), 0);
+
+        // Opt-in 4 MiB cap finds the needle at the end of the 1.5 MiB file.
+        let expanded_ex = Executor::new(&root)
+            .unwrap()
+            .with_max_file_bytes(4 * 1024 * 1024);
+        assert_eq!(poll_matches(&expanded_ex), 1);
     }
 }
 

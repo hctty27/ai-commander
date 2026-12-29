@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 const META_SCAN: u64 = 10 * 1024 * 1024;
+const STREAM_CHUNK: usize = 64 * 1024;
+const LARGE_TAIL_SCAN: u64 = 64 * 1024 * 1024;
+const LARGE_FORWARD_SCAN: u64 = 256 * 1024 * 1024;
 const PAGE_BYTES: usize = 128 * 1024;
 pub(crate) const SAMPLE: usize = 515;
 pub(crate) const MAX_ENTRIES: usize = 1000;
@@ -392,6 +395,9 @@ pub(crate) fn text_read_held(
         ));
     }
     let enc = encoding(&s);
+    if size > META_SCAN {
+        return text_read_large(&mut f, size, enc, offset, length);
+    }
     let mut start = if offset < 0 {
         size.saturating_sub(META_SCAN)
     } else {
@@ -487,6 +493,325 @@ pub(crate) fn text_read_held(
         }
     };
     Ok(format!("{status}\n\n{text}"))
+}
+
+fn count_raw_breaks(chunk: &[u8], enc: Encoding) -> usize {
+    match enc {
+        Encoding::Utf8 => chunk.iter().filter(|&&b| b == b'\n' || b == b'\r').count(),
+        Encoding::Utf16Le => chunk
+            .chunks_exact(2)
+            .filter(|w| {
+                let u = u16::from_le_bytes([w[0], w[1]]);
+                u == 10 || u == 13
+            })
+            .count(),
+    }
+}
+
+fn read_exact_range(f: &mut File, start: u64, len: usize) -> Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; len];
+    let mut filled = 0;
+    while filled < len {
+        let n = f.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+fn text_read_large(
+    f: &mut File,
+    size: u64,
+    enc: Encoding,
+    offset: i64,
+    length: u64,
+) -> Result<String> {
+    if offset < 0 {
+        return text_read_large_tail(f, size, enc, offset.unsigned_abs() as usize);
+    }
+    text_read_large_forward(f, size, enc, offset as usize, length as usize)
+}
+
+fn text_read_large_tail(
+    f: &mut File,
+    size: u64,
+    enc: Encoding,
+    requested: usize,
+) -> Result<String> {
+    if requested == 0 {
+        ensure!(
+            f.metadata()?.len() == size,
+            "file size changed during bounded read; read again explicitly"
+        );
+        return Ok("[Reading last 0 lines]\n\n".to_owned());
+    }
+    let min_start = size.saturating_sub(LARGE_TAIL_SCAN);
+    let mut pos = size;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut raw_breaks = 0usize;
+    // Count upper-bound breaks (CRLF contributes 2 raw breaks, so require
+    // requested * 2 + 2 raw breaks before stopping early, or reaching start).
+    let enough_raw_breaks = requested.saturating_mul(2).saturating_add(2);
+    while pos > min_start {
+        let mut next = pos.saturating_sub(STREAM_CHUNK as u64).max(min_start);
+        if matches!(enc, Encoding::Utf16Le) && next > 0 && next % 2 != 0 {
+            next = next.saturating_sub(1);
+        }
+        let want = (pos - next) as usize;
+        if want == 0 {
+            break;
+        }
+        let chunk = read_exact_range(f, next, want)?;
+        ensure!(
+            chunk.len() == want,
+            "file size changed during bounded read; read again explicitly"
+        );
+        raw_breaks = raw_breaks.saturating_add(count_raw_breaks(&chunk, enc));
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        chunks.push(chunk);
+        pos = next;
+        if raw_breaks >= enough_raw_breaks {
+            break;
+        }
+    }
+    ensure!(
+        f.metadata()?.len() == size,
+        "file size changed during bounded read; read again explicitly"
+    );
+    let mut buf = Vec::with_capacity(total_bytes);
+    for chunk in chunks.into_iter().rev() {
+        buf.extend_from_slice(&chunk);
+    }
+    let decoded = decode(&buf, enc, pos == 0);
+    let mut scan = decoded.as_ref();
+    if pos > 0 {
+        let Some(i) = scan.bytes().position(|b| b == b'\r' || b == b'\n') else {
+            bail!("tail scan limit reached before a complete line")
+        };
+        let width = if scan.as_bytes()[i] == b'\r' && scan.as_bytes().get(i + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        };
+        scan = &scan[i + width..];
+    }
+    let (tail, count) = tail_window(scan, requested);
+    ensure!(
+        pos == 0 || count >= requested,
+        "tail scan limit reached before requested lines"
+    );
+    let mut text = String::new();
+    let mut n = 0usize;
+    for line in Lines::new(tail).take(count) {
+        ensure!(
+            text.len() + line.len() + usize::from(n > 0) <= PAGE_BYTES,
+            "text page exceeds response limit; request fewer lines"
+        );
+        if n > 0 {
+            text.push('\n');
+        }
+        text.push_str(line);
+        n += 1;
+    }
+    Ok(format!("[Reading last {n} lines]\n\n{text}"))
+}
+
+fn text_read_large_forward(
+    f: &mut File,
+    size: u64,
+    enc: Encoding,
+    first: usize,
+    limit: usize,
+) -> Result<String> {
+    let pos_label = if first == 0 {
+        "start".to_owned()
+    } else {
+        format!("line {first}")
+    };
+    if limit == 0 {
+        ensure!(
+            f.metadata()?.len() == size,
+            "file size changed during bounded read; read again explicitly"
+        );
+        return Ok(format!("[Reading 0 lines from {pos_label}]\n\n"));
+    }
+
+    f.seek(SeekFrom::Start(0))?;
+    let mut chunk_buf = vec![0u8; STREAM_CHUNK];
+    let mut scanned = 0u64;
+    let mut line_idx = 0usize;
+    let mut skip_lf = false;
+    let mut seen_any_on_line = false;
+    let mut text = String::new();
+    let mut n = 0usize;
+    let mut reached_eof = false;
+
+    match enc {
+        Encoding::Utf8 => {
+            let mut cur_bytes: Vec<u8> = Vec::new();
+            let flush_line = |cur: &mut Vec<u8>, text: &mut String, n: &mut usize| -> Result<()> {
+                let s = String::from_utf8_lossy(cur);
+                ensure!(
+                    text.len() + s.len() + usize::from(*n > 0) <= PAGE_BYTES,
+                    "text page exceeds response limit; request fewer lines"
+                );
+                if *n > 0 {
+                    text.push('\n');
+                }
+                text.push_str(&s);
+                *n += 1;
+                cur.clear();
+                Ok(())
+            };
+            while scanned < LARGE_FORWARD_SCAN && n < limit {
+                let want = ((LARGE_FORWARD_SCAN - scanned) as usize).min(STREAM_CHUNK);
+                let read = f.read(&mut chunk_buf[..want])?;
+                if read == 0 {
+                    reached_eof = true;
+                    break;
+                }
+                scanned += read as u64;
+                let data = &chunk_buf[..read];
+                let mut i = 0;
+                while i < data.len() && n < limit {
+                    if skip_lf {
+                        skip_lf = false;
+                        if data[i] == b'\n' {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    let rest = &data[i..];
+                    if let Some(rel) = rest.iter().position(|&b| b == b'\n' || b == b'\r') {
+                        if line_idx >= first {
+                            cur_bytes.extend_from_slice(&rest[..rel]);
+                            ensure!(
+                                text.len() + cur_bytes.len() + usize::from(n > 0)
+                                    <= PAGE_BYTES * 3 + 4,
+                                "text page exceeds response limit; request fewer lines"
+                            );
+                            flush_line(&mut cur_bytes, &mut text, &mut n)?;
+                        }
+                        if rest[rel] == b'\r' {
+                            skip_lf = true;
+                        }
+                        line_idx += 1;
+                        seen_any_on_line = false;
+                        i += rel + 1;
+                    } else {
+                        if !rest.is_empty() {
+                            seen_any_on_line = true;
+                            if line_idx >= first {
+                                cur_bytes.extend_from_slice(rest);
+                                ensure!(
+                                    text.len() + cur_bytes.len() + usize::from(n > 0)
+                                        <= PAGE_BYTES * 3 + 4,
+                                    "text page exceeds response limit; request fewer lines"
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if reached_eof && seen_any_on_line && line_idx >= first && n < limit {
+                flush_line(&mut cur_bytes, &mut text, &mut n)?;
+            }
+        }
+        Encoding::Utf16Le => {
+            let mut cur_units: Vec<u16> = Vec::new();
+            let mut carry: Option<u8> = None;
+            let mut at_start = true;
+            let flush_line = |cur: &mut Vec<u16>, text: &mut String, n: &mut usize| -> Result<()> {
+                let s = String::from_utf16_lossy(cur);
+                ensure!(
+                    text.len() + s.len() + usize::from(*n > 0) <= PAGE_BYTES,
+                    "text page exceeds response limit; request fewer lines"
+                );
+                if *n > 0 {
+                    text.push('\n');
+                }
+                text.push_str(&s);
+                *n += 1;
+                cur.clear();
+                Ok(())
+            };
+            let mut combined: Vec<u8> = Vec::with_capacity(STREAM_CHUNK + 2);
+            while scanned < LARGE_FORWARD_SCAN && n < limit {
+                let want = ((LARGE_FORWARD_SCAN - scanned) as usize).min(STREAM_CHUNK);
+                let read = f.read(&mut chunk_buf[..want])?;
+                if read == 0 {
+                    reached_eof = true;
+                    break;
+                }
+                scanned += read as u64;
+                combined.clear();
+                if let Some(prev) = carry.take() {
+                    combined.push(prev);
+                }
+                combined.extend_from_slice(&chunk_buf[..read]);
+                let mut slice = combined.as_slice();
+                if at_start {
+                    at_start = false;
+                    if slice.starts_with(&[0xff, 0xfe]) {
+                        slice = &slice[2..];
+                    }
+                }
+                let usable = slice.len() & !1;
+                if usable < slice.len() {
+                    carry = Some(slice[usable]);
+                }
+                let mut idx = 0;
+                while idx < usable && n < limit {
+                    let u = u16::from_le_bytes([slice[idx], slice[idx + 1]]);
+                    idx += 2;
+                    if skip_lf {
+                        skip_lf = false;
+                        if u == 10 {
+                            continue;
+                        }
+                    }
+                    if u == 10 || u == 13 {
+                        if line_idx >= first {
+                            flush_line(&mut cur_units, &mut text, &mut n)?;
+                        }
+                        if u == 13 {
+                            skip_lf = true;
+                        }
+                        line_idx += 1;
+                        seen_any_on_line = false;
+                    } else {
+                        seen_any_on_line = true;
+                        if line_idx >= first {
+                            cur_units.push(u);
+                            ensure!(
+                                text.len() + cur_units.len() + usize::from(n > 0) <= PAGE_BYTES + 4,
+                                "text page exceeds response limit; request fewer lines"
+                            );
+                        }
+                    }
+                }
+            }
+            if reached_eof && seen_any_on_line && line_idx >= first && n < limit {
+                flush_line(&mut cur_units, &mut text, &mut n)?;
+            }
+        }
+    }
+
+    ensure!(
+        f.metadata()?.len() == size,
+        "file size changed during bounded read; read again explicitly"
+    );
+    ensure!(
+        reached_eof || n == limit,
+        "text scan limit reached before requested range"
+    );
+    Ok(format!("[Reading {n} lines from {pos_label}]\n\n{text}"))
 }
 // Match Node 22.12 fs.Stats: conversion of the two timespec fields to
 // f64 milliseconds, then Math.round (half toward positive infinity).
@@ -1055,5 +1380,82 @@ mod ordinary_read_extension_tests {
             let path = Path::new(name);
             assert_eq!(ordinary_read_extension(path), extension(path), "{name}");
         }
+    }
+
+    #[test]
+    fn large_text_streaming_forward_skip_and_reverse_tail_above_ten_mib() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("aic-large-view-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let res = (|| -> Result<()> {
+            let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+            // Build a ~12 MiB UTF-8 file with CRLF lines (> META_SCAN = 10 MiB).
+            let path = root.join("huge.log");
+            {
+                use std::io::Write;
+                let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                // 160_000 lines * ~80 bytes ~= 12.8 MiB.
+                for i in 0..160_000usize {
+                    writeln!(
+                        w,
+                        "line-{i:06}-payload-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\r"
+                    )?;
+                }
+                w.flush()?;
+            }
+            assert!(std::fs::metadata(&path)?.len() > META_SCAN);
+
+            // 1. Start read (only reads first 64 KiB chunk).
+            let head = text_read(&dir, Path::new("huge.log"), 0, 3)?;
+            assert!(head.starts_with("[Reading 3 lines from start]\n\n"));
+            assert!(head.contains("line-000000-"));
+            assert!(head.contains("line-000002-"));
+            assert!(!head.contains("line-000003-"));
+
+            // 2. Deep forward skip past 10 MiB boundary (line 145_000).
+            let deep = text_read(&dir, Path::new("huge.log"), 145_000, 4)?;
+            assert!(deep.starts_with("[Reading 4 lines from line 145000]\n\n"));
+            assert!(deep.contains("line-145000-"));
+            assert!(deep.contains("line-145003-"));
+            assert!(!deep.contains("line-144999-"));
+            assert!(!deep.contains("line-145004-"));
+
+            // 3. Past-EOF forward range returns 0 lines cleanly.
+            let empty = text_read(&dir, Path::new("huge.log"), 200_000, 5)?;
+            assert_eq!(empty, "[Reading 0 lines from line 200000]\n\n");
+
+            // 4. Reverse tail reads only trailing chunk(s) and returns exact last N lines.
+            let tail = text_read(&dir, Path::new("huge.log"), -5, 100)?;
+            assert!(tail.starts_with("[Reading last 5 lines]\n\n"));
+            assert!(tail.contains("line-159995-"));
+            assert!(tail.contains("line-159999-"));
+            assert!(!tail.contains("line-159994-"));
+
+            // 5. UTF-16LE > 10 MiB forward skip & reverse tail.
+            let u16_path = root.join("huge_utf16.log");
+            {
+                use std::io::Write;
+                let mut w = std::io::BufWriter::new(std::fs::File::create(&u16_path)?);
+                w.write_all(&[0xff, 0xfe])?;
+                for i in 0..80_000usize {
+                    let s = format!(
+                        "u16-{i:06}-中文payload-0123456789abcdefghijklmnopqrstuvwxyz0123456789\r\n"
+                    );
+                    for u in s.encode_utf16() {
+                        w.write_all(&u.to_le_bytes())?;
+                    }
+                }
+                w.flush()?;
+            }
+            assert!(std::fs::metadata(&u16_path)?.len() > META_SCAN);
+            let u16_deep = text_read(&dir, Path::new("huge_utf16.log"), 75_000, 2)?;
+            assert!(u16_deep.contains("u16-075000-中文"));
+            assert!(u16_deep.contains("u16-075001-中文"));
+            let u16_tail = text_read(&dir, Path::new("huge_utf16.log"), -2, 10)?;
+            assert!(u16_tail.contains("u16-079998-中文"));
+            assert!(u16_tail.contains("u16-079999-中文"));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
     }
 }

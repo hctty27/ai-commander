@@ -463,6 +463,7 @@ pub(crate) struct OsUserPathContext {
     cwd_pins: Vec<Pin>,
     home_pins: Vec<Pin>,
     protected: Vec<Protected>,
+    allowed_roots: Vec<PathBuf>,
     seen_protected_ids: Mutex<HashSet<FileId>>,
 }
 
@@ -554,8 +555,51 @@ impl OsUserPathContext {
             cwd_pins,
             home_pins,
             protected: controls,
+            allowed_roots: Vec::new(),
             seen_protected_ids: Mutex::new(ids),
         })
+    }
+
+    /// Optional narrowing allowlist (used by local stdio `--allow-dir`).
+    /// Never widens authority beyond the current OS account or protected paths.
+    pub(crate) fn with_allowed_roots(mut self, roots: &[PathBuf]) -> Result<Self> {
+        let mut normalized = Vec::with_capacity(roots.len());
+        for root in roots {
+            let real = fs::canonicalize(root)?;
+            fixed(&real)?;
+            validate_components(&real)?;
+            let pin = Pin::open(&real, false)?;
+            ensure!(
+                pin.attributes & REPARSE == 0 && pin.attributes & DIRECTORY != 0,
+                "--allow-dir must be an existing ordinary directory"
+            );
+            for control in &self.protected {
+                ensure!(
+                    !contains(&control.path, &real),
+                    "--allow-dir cannot point inside a protected control path"
+                );
+            }
+            normalized.push(real);
+        }
+        normalized.sort();
+        normalized.dedup();
+        self.allowed_roots = normalized;
+        Ok(self)
+    }
+
+    pub(crate) fn allowed_roots(&self) -> &[PathBuf] {
+        &self.allowed_roots
+    }
+
+    fn check_allowed(&self, path: &Path) -> Result<()> {
+        if self.allowed_roots.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.allowed_roots.iter().any(|root| contains(root, path)),
+            "path outside configured --allow-dir directories"
+        );
+        Ok(())
     }
 
     pub(crate) fn cwd(&self) -> &Path {
@@ -623,6 +667,7 @@ impl OsUserPathContext {
         };
         fixed(&effective)?;
         validate_components(&effective)?;
+        self.check_allowed(&effective)?;
         let protected_ids = self.protected_ids()?;
         for control in &self.protected {
             ensure!(
@@ -663,6 +708,7 @@ impl OsUserPathContext {
             if let Ok(meta) = fs::symlink_metadata(&effective) {
                 if meta.file_attributes() & REPARSE != 0 {
                     let target = target_path(&effective, 0, 0)?;
+                    self.check_allowed(&target)?;
                     for control in &self.protected {
                         ensure!(
                             !contains(&control.path, &target)
@@ -843,6 +889,7 @@ impl OsUserPathContext {
     /// Recheck the held parent identity after an intentional atomic
     /// mutation. The expected old leaf ID does not survive replacement.
     pub(crate) fn revalidate_parent(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
+        self.check_allowed(&resolved.effective)?;
         for pin in self.cwd_pins.iter().chain(&self.home_pins) {
             pin.recheck()?;
         }

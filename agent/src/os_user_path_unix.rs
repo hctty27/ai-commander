@@ -122,6 +122,7 @@ pub(crate) struct OsUserPathContext {
     cwd_chain: Vec<File>,
     home_chain: Vec<File>,
     protected: Vec<Protected>,
+    allowed_roots: Vec<PathBuf>,
     uid: libc::uid_t,
     gid: libc::gid_t,
     root_profile: bool,
@@ -204,6 +205,7 @@ impl OsUserPathContext {
             cwd_chain,
             home_chain,
             protected: held,
+            allowed_roots: Vec::new(),
             uid,
             gid,
             root_profile,
@@ -212,6 +214,40 @@ impl OsUserPathContext {
         ctx.protect_path(&ctx.cwd, false)?;
         ctx.protect_path(&ctx.home, false)?;
         Ok(ctx)
+    }
+
+    /// Optional narrowing allowlist (used by local stdio `--allow-dir`).
+    /// Never widens authority beyond the current OS account or protected paths.
+    pub(crate) fn with_allowed_roots(mut self, roots: &[PathBuf]) -> Result<Self> {
+        let mut normalized = Vec::with_capacity(roots.len());
+        for root in roots {
+            let real = fs::canonicalize(root)?;
+            ensure!(
+                real.is_dir() && real != Path::new("/"),
+                "--allow-dir must be an existing non-root directory"
+            );
+            self.protect_path(&real, false)?;
+            normalized.push(real);
+        }
+        normalized.sort();
+        normalized.dedup();
+        self.allowed_roots = normalized;
+        Ok(self)
+    }
+
+    pub(crate) fn allowed_roots(&self) -> &[PathBuf] {
+        &self.allowed_roots
+    }
+
+    fn check_allowed(&self, path: &Path) -> Result<()> {
+        if self.allowed_roots.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.allowed_roots.iter().any(|root| path.starts_with(root)),
+            "path outside configured --allow-dir directories"
+        );
+        Ok(())
     }
     pub(crate) fn cwd(&self) -> &Path {
         &self.cwd
@@ -429,6 +465,7 @@ impl OsUserPathContext {
                 target = next;
                 continue;
             }
+            self.check_allowed(&target)?;
             let (parent_path, relative, leaf, missing) = result.context("unresolved path")?;
             // Confirm the held parent identity chain and currently named leaf
             // before handing off. Existing operation kernels must still pin
@@ -472,6 +509,7 @@ impl OsUserPathContext {
     }
     fn checked_parent(&self, resolved: &ResolvedOsUserPath) -> Result<HashSet<Identity>> {
         self.revalidate_context()?;
+        self.check_allowed(&resolved.effective)?;
         self.protect_path(&resolved.effective, resolved.guard.entry)?;
         let children = self.protected_children()?;
         let named_parent = chain(&self.root, &resolved.parent_path)?;

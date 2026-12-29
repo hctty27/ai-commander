@@ -45,9 +45,11 @@ struct Session {
     time_ms: u64,
     max: usize,
     requested_max: u64,
+    max_file_bytes: usize,
 }
 pub struct Searches {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    max_file_bytes: usize,
 }
 struct Rule {
     matcher: GlobMatcher,
@@ -844,7 +846,12 @@ impl Searches {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            max_file_bytes: MAX_FILE,
         }
+    }
+    pub(crate) fn with_max_file_bytes(mut self, bytes: usize) -> Self {
+        self.max_file_bytes = bytes.max(MAX_FILE);
+        self
     }
     /// Bound both running searches and retained results without blocking new
     /// sequential work during the normal retention window. Only a worker that
@@ -970,6 +977,7 @@ impl Searches {
                     time_ms,
                     max,
                     requested_max,
+                    max_file_bytes: self.max_file_bytes,
                 });
                 let id = format!("search_{}", uuid::Uuid::new_v4());
                 self.admit(id.clone(), s.clone())?;
@@ -1464,7 +1472,15 @@ fn bounded_file(dir: &Dir, p: &Path, max: usize) -> Result<Vec<u8>> {
 // ripgrep's default auto encoding sniffs UTF-16 BOMs before binary
 // detection. Do not guess encodings for arbitrary byte streams. Both the
 // raw input and decoded text remain under the existing per-file byte limit.
+#[cfg(test)]
 fn searchable_text(bytes: &[u8]) -> Result<Option<std::borrow::Cow<'_, str>>> {
+    searchable_text_bounded(bytes, MAX_FILE)
+}
+
+fn searchable_text_bounded(
+    bytes: &[u8],
+    max_file: usize,
+) -> Result<Option<std::borrow::Cow<'_, str>>> {
     use std::borrow::Cow;
     let little_endian = if bytes.starts_with(&[0xff, 0xfe]) {
         Some(true)
@@ -1485,21 +1501,21 @@ fn searchable_text(bytes: &[u8]) -> Result<Option<std::borrow::Cow<'_, str>>> {
         });
         // Each two-byte UTF-16 unit produces at most three UTF-8 bytes;
         // reserve no more than the established bound, including any odd byte.
-        let mut decoded = String::with_capacity(MAX_FILE.min(body.len().div_ceil(2) * 3));
+        let mut decoded = String::with_capacity(max_file.min(body.len().div_ceil(2) * 3));
         for c in char::decode_utf16(units) {
             let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
             if c == '\0' {
                 return Ok(None);
             }
             ensure!(
-                decoded.len() + c.len_utf8() <= MAX_FILE,
+                decoded.len() + c.len_utf8() <= max_file,
                 "decoded text exceeds search limit"
             );
             decoded.push(c);
         }
         if body.len() % 2 != 0 {
             ensure!(
-                decoded.len() + char::REPLACEMENT_CHARACTER.len_utf8() <= MAX_FILE,
+                decoded.len() + char::REPLACEMENT_CHARACTER.len_utf8() <= max_file,
                 "decoded text exceeds search limit"
             );
             decoded.push(char::REPLACEMENT_CHARACTER);
@@ -2188,10 +2204,11 @@ fn scan_content_file(
     if let Some(o) = stop(s) {
         return Ok(FileScanOutcome::Stop(o, None));
     }
+    let max_file = s.max_file_bytes;
     let held_operand = if task.known_regular && sub_dir.is_some() {
         let dir = sub_dir.unwrap();
         if cfg!(unix) && !io.is_held() {
-            if let Err(e) = bounded_file_into(dir, Path::new(&task.leaf), MAX_FILE, buf) {
+            if let Err(e) = bounded_file_into(dir, Path::new(&task.leaf), max_file, buf) {
                 if !is_eloop(&e) {
                     record_partial(format!("file could not be searched: {e}"));
                 }
@@ -2199,7 +2216,7 @@ fn scan_content_file(
             }
             None
         } else {
-            match bounded_single_link_file_into(dir, Path::new(&task.leaf), MAX_FILE, buf) {
+            match bounded_single_link_file_into(dir, Path::new(&task.leaf), max_file, buf) {
                 Ok(SingleLinkOutcome::Ok) => None,
                 Ok(SingleLinkOutcome::Skip) => return Ok(FileScanOutcome::Continue),
                 Ok(SingleLinkOutcome::Fallback) => {
@@ -2220,7 +2237,7 @@ fn scan_content_file(
                     if operand.is_reparse(&meta)? || !meta.is_file() {
                         return Ok(FileScanOutcome::Continue);
                     }
-                    if let Err(e) = operand.bounded_file_into(MAX_FILE, buf) {
+                    if let Err(e) = operand.bounded_file_into(max_file, buf) {
                         record_partial(format!("file could not be searched: {e}"));
                         return Ok(FileScanOutcome::Continue);
                     }
@@ -2252,7 +2269,7 @@ fn scan_content_file(
         if operand.is_reparse(&meta)? || !meta.is_file() {
             return Ok(FileScanOutcome::Continue);
         }
-        if let Err(e) = operand.bounded_file_into(MAX_FILE, buf) {
+        if let Err(e) = operand.bounded_file_into(max_file, buf) {
             record_partial(format!("file could not be searched: {e}"));
             return Ok(FileScanOutcome::Continue);
         }
@@ -2264,7 +2281,7 @@ fn scan_content_file(
     if q.raw_bytes_have_no_match(buf) {
         return Ok(FileScanOutcome::Continue);
     }
-    let decoded = match searchable_text(buf) {
+    let decoded = match searchable_text_bounded(buf, max_file) {
         Ok(Some(text)) => text,
         Ok(None) => return Ok(FileScanOutcome::Continue),
         Err(e) => {
@@ -3213,6 +3230,7 @@ mod tests {
             time_ms: 10,
             max: 10,
             requested_max: 10,
+            max_file_bytes: MAX_FILE,
         }
     }
     #[test]

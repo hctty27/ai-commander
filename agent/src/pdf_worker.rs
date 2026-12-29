@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 
 const MIB: usize = 1024 * 1024;
-const MAX_INPUT: usize = 7 * MIB;
+const MAX_OPT_IN_FILE_BYTES: usize = 32 * MIB;
+const MAX_INPUT: usize = 48 * MIB;
 const MAX_OUTPUT: usize = 2 * MIB;
 const BATCH_MAGIC: &[u8; 4] = b"PB01";
 const MAX_BATCH_REQUESTS: usize = 64;
@@ -59,6 +60,8 @@ enum Request {
         length: u64,
         #[serde(default)]
         presentation: PdfReadPresentation,
+        #[serde(default)]
+        max_bytes: Option<usize>,
     },
     Metadata {
         pdf: String,
@@ -111,16 +114,24 @@ pub(crate) fn blank_response_has_room(result: &Value, growth: usize) -> bool {
 }
 
 fn encode(bytes: &[u8]) -> Result<String> {
-    ensure!(bytes.len() <= MIB, "PDF input exceeds preview limit");
+    encode_bounded(bytes, MIB)
+}
+fn encode_bounded(bytes: &[u8], max_bytes: usize) -> Result<String> {
+    let cap = max_bytes.min(MAX_OPT_IN_FILE_BYTES);
+    ensure!(bytes.len() <= cap, "PDF input exceeds preview limit");
     Ok(STANDARD.encode(bytes))
 }
 fn decode(encoded: &str) -> Result<Vec<u8>> {
+    decode_bounded(encoded, MIB)
+}
+fn decode_bounded(encoded: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let cap = max_bytes.min(MAX_OPT_IN_FILE_BYTES);
     ensure!(
-        encoded.len() <= MIB.div_ceil(3) * 4,
+        encoded.len() <= cap.div_ceil(3) * 4,
         "encoded PDF exceeds preview limit"
     );
     let bytes = STANDARD.decode(encoded)?;
-    ensure!(bytes.len() <= MIB, "PDF input exceeds preview limit");
+    ensure!(bytes.len() <= cap, "PDF input exceeds preview limit");
     Ok(bytes)
 }
 
@@ -285,11 +296,16 @@ fn execute(request: Request) -> Result<Value> {
             offset,
             length,
             presentation,
-        } => crate::documents::pdf_read_local(
-            &decode(&pdf)?,
-            &json!({"offset":offset,"length":length}),
-            presentation,
-        ),
+            max_bytes,
+        } => {
+            let limit = max_bytes.unwrap_or(MIB).min(MAX_OPT_IN_FILE_BYTES);
+            crate::documents::pdf_read_local_bounded(
+                &decode_bounded(&pdf, limit)?,
+                &json!({"offset":offset,"length":length}),
+                presentation,
+                limit,
+            )
+        }
         Request::Metadata { pdf } => crate::documents::pdf_metadata_local(&decode(&pdf)?),
         Request::Modify {
             pdf,
@@ -1465,23 +1481,34 @@ pub(crate) fn office_search(
 }
 
 pub fn read(bytes: &[u8], args: &Value) -> Result<Value> {
-    read_with_presentation(bytes, args, PdfReadPresentation::EmbeddedInfo)
+    read_with_presentation_bounded(bytes, args, PdfReadPresentation::EmbeddedInfo, MIB)
 }
 
-pub(crate) fn read_local_display(bytes: &[u8], args: &Value) -> Result<Value> {
-    read_with_presentation(bytes, args, PdfReadPresentation::LegacyLocal)
+pub(crate) fn read_bounded(bytes: &[u8], args: &Value, max_bytes: usize) -> Result<Value> {
+    read_with_presentation_bounded(bytes, args, PdfReadPresentation::EmbeddedInfo, max_bytes)
 }
 
-fn read_with_presentation(
+pub(crate) fn read_local_display_bounded(
+    bytes: &[u8],
+    args: &Value,
+    max_bytes: usize,
+) -> Result<Value> {
+    read_with_presentation_bounded(bytes, args, PdfReadPresentation::LegacyLocal, max_bytes)
+}
+
+fn read_with_presentation_bounded(
     bytes: &[u8],
     args: &Value,
     presentation: PdfReadPresentation,
+    max_bytes: usize,
 ) -> Result<Value> {
+    let limit = max_bytes.clamp(MIB, MAX_OPT_IN_FILE_BYTES);
     let mut result = run(Request::Read {
-        pdf: encode(bytes)?,
+        pdf: encode_bounded(bytes, limit)?,
         offset: args["offset"].as_i64().unwrap_or(0),
         length: args["length"].as_u64().unwrap_or(1000),
         presentation,
+        max_bytes: (limit > MIB).then_some(limit),
     })?;
     // Keep the user path in the parent; only substitute the display header.
     let summary = result["content"][0]["text"]

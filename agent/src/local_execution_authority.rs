@@ -110,14 +110,67 @@ pub(crate) struct LocalExecutionAuthority {
     home: PathBuf,
     executable: PathBuf,
     protected: Vec<PathBuf>,
+    allowed_dirs: Vec<PathBuf>,
 }
+
+fn path_within(root: &Path, candidate: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut r = root.components();
+        let mut c = candidate.components();
+        for rc in &mut r {
+            let Some(cc) = c.next() else {
+                return false;
+            };
+            if !rc
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&cc.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
+}
+
 impl LocalExecutionAuthority {
-    pub(crate) fn from_confirmed_launcher(
+    pub(crate) fn from_confirmed_launcher_with_dirs(
         mode: LocalAccessMode,
         requested_cwd: Option<&Path>,
+        requested_allowed_dirs: &[PathBuf],
     ) -> Result<Self> {
         let subject = local_current_subject(mode)?;
         let home = actual_home(mode.linux_root())?;
+        let executable = std::env::current_exe()?.canonicalize()?;
+        ensure!(
+            executable.is_file(),
+            "local executable identity unavailable"
+        );
+        let protected = protected_inventory(&home, &executable)?;
+        let mut allowed_dirs = Vec::with_capacity(requested_allowed_dirs.len());
+        for dir in requested_allowed_dirs {
+            ensure!(
+                dir.is_absolute(),
+                "explicit --allow-dir path must be absolute"
+            );
+            let real = dir.canonicalize()?;
+            ensure!(
+                real.is_dir() && real.parent().is_some(),
+                "--allow-dir must be an existing non-root directory"
+            );
+            ensure!(
+                !protected.iter().any(|p| path_within(p, &real)),
+                "--allow-dir cannot point inside an installation/control path"
+            );
+            allowed_dirs.push(real);
+        }
+        allowed_dirs.sort();
+        allowed_dirs.dedup();
         let cwd = match requested_cwd {
             Some(path) => {
                 ensure!(
@@ -127,11 +180,15 @@ impl LocalExecutionAuthority {
                 path.canonicalize()?
             }
             None => {
-                let current = std::env::current_dir()?.canonicalize()?;
-                if current.parent().is_none() {
-                    home.clone()
+                if let Some(first) = allowed_dirs.first() {
+                    first.clone()
                 } else {
-                    current
+                    let current = std::env::current_dir()?.canonicalize()?;
+                    if current.parent().is_none() {
+                        home.clone()
+                    } else {
+                        current
+                    }
                 }
             }
         };
@@ -139,16 +196,16 @@ impl LocalExecutionAuthority {
             cwd.is_dir() && cwd.parent().is_some(),
             "local MCP cwd must be an existing non-root directory"
         );
-        let executable = std::env::current_exe()?.canonicalize()?;
         ensure!(
-            executable.is_file(),
-            "local executable identity unavailable"
-        );
-        let protected = protected_inventory(&home, &executable)?;
-        ensure!(
-            !protected.iter().any(|p| cwd.starts_with(p)),
+            !protected.iter().any(|p| path_within(p, &cwd)),
             "local MCP cwd is an installation/control path"
         );
+        if !allowed_dirs.is_empty() {
+            ensure!(
+                allowed_dirs.iter().any(|root| path_within(root, &cwd)),
+                "local MCP cwd must be inside one of the configured --allow-dir directories"
+            );
+        }
         let authority = Self {
             mode,
             subject,
@@ -156,6 +213,7 @@ impl LocalExecutionAuthority {
             home,
             executable,
             protected,
+            allowed_dirs,
         };
         authority.validate_current()?;
         Ok(authority)
@@ -170,6 +228,12 @@ impl LocalExecutionAuthority {
             self.cwd.canonicalize()? == self.cwd && self.cwd.is_dir(),
             "local MCP cwd changed"
         );
+        for dir in &self.allowed_dirs {
+            ensure!(
+                dir.canonicalize()? == *dir && dir.is_dir(),
+                "local MCP --allow-dir directory changed"
+            );
+        }
         ensure!(
             std::env::current_exe()?.canonicalize()? == self.executable
                 && self.executable.is_file(),
@@ -189,6 +253,9 @@ impl LocalExecutionAuthority {
     }
     pub(crate) fn protected_paths(&self) -> &[PathBuf] {
         &self.protected
+    }
+    pub(crate) fn allowed_dirs(&self) -> &[PathBuf] {
+        &self.allowed_dirs
     }
     pub(crate) fn linux_root(&self) -> bool {
         self.mode.linux_root()

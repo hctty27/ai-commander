@@ -21,6 +21,8 @@ Options:\n  \
   --print             Dry-run: print target path and generated entry without modifying files\n  \
   --server-name NAME  MCP server key name (default: ai-commander)\n  \
   --cwd ABS_DIR       Pass --cwd ABS_DIR to local MCP server\n  \
+  --allow-dir ABS     Restrict filesystem/search tools to ABS (repeatable)\n  \
+  --max-file-mb N     Raise document read & content search file cap to N MiB (1..=32)\n  \
   --allow-url-read    Pass --allow-url-read (SSRF-protected public HTTP(S) reads)\n  \
   --config PATH       Override auto-detected client config file path\n  \
   --help              Show this help message";
@@ -195,11 +197,18 @@ pub struct SetupOptions {
     pub print_only: bool,
     pub server_name: String,
     pub cwd: Option<PathBuf>,
+    pub allowed_dirs: Vec<PathBuf>,
     pub allow_url_read: bool,
+    pub max_file_mb: Option<u64>,
     pub config_path: Option<PathBuf>,
 }
 
-fn build_mcp_args(cwd: Option<&Path>, allow_url_read: bool) -> Vec<String> {
+fn build_mcp_args(
+    cwd: Option<&Path>,
+    allowed_dirs: &[PathBuf],
+    allow_url_read: bool,
+    max_file_mb: Option<u64>,
+) -> Vec<String> {
     let mut args = vec![
         "mcp".to_owned(),
         "--confirm-local-os-user-access".to_owned(),
@@ -207,6 +216,14 @@ fn build_mcp_args(cwd: Option<&Path>, allow_url_read: bool) -> Vec<String> {
     if let Some(dir) = cwd {
         args.push("--cwd".to_owned());
         args.push(clean_display_path(dir));
+    }
+    for dir in allowed_dirs {
+        args.push("--allow-dir".to_owned());
+        args.push(clean_display_path(dir));
+    }
+    if let Some(mb) = max_file_mb {
+        args.push("--max-file-mb".to_owned());
+        args.push(mb.to_string());
     }
     if allow_url_read {
         args.push("--allow-url-read".to_owned());
@@ -473,7 +490,12 @@ fn write_config_with_backup(
 pub fn apply_setup(options: &SetupOptions, exe_path: &Path, home: &Path) -> Result<String> {
     validate_server_name(&options.server_name)?;
     let command = clean_display_path(exe_path);
-    let args = build_mcp_args(options.cwd.as_deref(), options.allow_url_read);
+    let args = build_mcp_args(
+        options.cwd.as_deref(),
+        &options.allowed_dirs,
+        options.allow_url_read,
+        options.max_file_mb,
+    );
     let target_path = options
         .config_path
         .clone()
@@ -584,7 +606,9 @@ pub fn run_setup_cli(args: &[String]) -> Result<()> {
     let mut print_only = false;
     let mut server_name = DEFAULT_SERVER_NAME.to_owned();
     let mut cwd = None;
+    let mut allowed_dirs = Vec::new();
     let mut allow_url_read = false;
+    let mut max_file_mb = None;
     let mut config_path = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -609,6 +633,28 @@ pub fn run_setup_cli(args: &[String]) -> Result<()> {
                 ensure!(dir.is_absolute(), "--cwd must be an absolute path");
                 cwd = Some(dir);
             }
+            "--allow-dir" => {
+                let dir = PathBuf::from(
+                    it.next()
+                        .context("--allow-dir requires an absolute directory")?,
+                );
+                ensure!(dir.is_absolute(), "--allow-dir must be an absolute path");
+                allowed_dirs.push(dir);
+            }
+            "--max-file-mb" => {
+                ensure!(max_file_mb.is_none(), "duplicate --max-file-mb");
+                let raw = it
+                    .next()
+                    .context("--max-file-mb requires an integer between 1 and 32")?;
+                let val: u64 = raw
+                    .parse()
+                    .context("--max-file-mb must be an integer between 1 and 32")?;
+                ensure!(
+                    (1..=32).contains(&val),
+                    "--max-file-mb must be an integer between 1 and 32"
+                );
+                max_file_mb = Some(val);
+            }
             "--allow-url-read" => allow_url_read = true,
             "--config" => {
                 ensure!(config_path.is_none(), "duplicate --config");
@@ -624,7 +670,9 @@ pub fn run_setup_cli(args: &[String]) -> Result<()> {
         print_only,
         server_name,
         cwd,
+        allowed_dirs,
         allow_url_read,
+        max_file_mb,
         config_path,
     };
     let exe = std::env::current_exe()
@@ -683,7 +731,9 @@ mod tests {
             print_only: false,
             server_name: "ai-commander".into(),
             cwd: None,
+            allowed_dirs: Vec::new(),
             allow_url_read: true,
+            max_file_mb: Some(16),
             config_path: Some(cfg_path.clone()),
         };
         let msg = apply_setup(&opts, &exe, &dir)?;
@@ -703,7 +753,13 @@ mod tests {
         );
         assert_eq!(
             parsed["mcpServers"]["ai-commander"]["args"],
-            json!(["mcp", "--confirm-local-os-user-access", "--allow-url-read"])
+            json!([
+                "mcp",
+                "--confirm-local-os-user-access",
+                "--max-file-mb",
+                "16",
+                "--allow-url-read"
+            ])
         );
 
         // Remove leaves sibling server intact.
@@ -732,7 +788,9 @@ mod tests {
             print_only: false,
             server_name: "ai-commander".into(),
             cwd: None,
+            allowed_dirs: vec![PathBuf::from("/workspace/repo")],
             allow_url_read: false,
+            max_file_mb: None,
             config_path: Some(cfg_path.clone()),
         };
         apply_setup(&opts, &exe, &dir)?;
@@ -740,7 +798,12 @@ mod tests {
         assert_eq!(parsed["servers"]["ai-commander"]["type"], "stdio");
         assert_eq!(
             parsed["servers"]["ai-commander"]["args"],
-            json!(["mcp", "--confirm-local-os-user-access"])
+            json!([
+                "mcp",
+                "--confirm-local-os-user-access",
+                "--allow-dir",
+                "/workspace/repo"
+            ])
         );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -798,7 +861,9 @@ shell = true
             print_only: false,
             server_name: "ai-commander".into(),
             cwd: None,
+            allowed_dirs: Vec::new(),
             allow_url_read: false,
+            max_file_mb: None,
             config_path: Some(cfg_path.clone()),
         };
         assert!(apply_setup(&opts, Path::new("/bin/agent"), &dir).is_err());

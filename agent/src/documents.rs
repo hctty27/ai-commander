@@ -108,7 +108,11 @@ fn set_pages(doc: &mut Document, root: lopdf::ObjectId, kids: &[Object]) -> Resu
     Ok(())
 }
 fn checked_pdf(bytes: &[u8]) -> Result<Document> {
-    ensure!(bytes.len() <= LIMIT, "PDF exceeds preview size limit");
+    checked_pdf_bounded(bytes, LIMIT)
+}
+
+fn checked_pdf_bounded(bytes: &[u8], max_bytes: usize) -> Result<Document> {
+    ensure!(bytes.len() <= max_bytes, "PDF exceeds preview size limit");
     let doc = Document::load_mem(bytes)?;
     ensure!(!doc.is_encrypted(), "encrypted PDF unsupported");
     // lopdf intentionally skips malformed normal/ObjStm objects instead of
@@ -2488,12 +2492,22 @@ fn apply_form_text_updates(
     budget.emitted = new_size;
 }
 
+#[cfg(test)]
 pub(crate) fn pdf_read_local(
     bytes: &[u8],
     a: &Value,
     presentation: PdfReadPresentation,
 ) -> Result<Value> {
-    let mut doc = checked_pdf(bytes)?;
+    pdf_read_local_bounded(bytes, a, presentation, LIMIT)
+}
+
+pub(crate) fn pdf_read_local_bounded(
+    bytes: &[u8],
+    a: &Value,
+    presentation: PdfReadPresentation,
+    max_bytes: usize,
+) -> Result<Value> {
+    let mut doc = checked_pdf_bounded(bytes, max_bytes)?;
     let ordinary_range = if matches!(presentation, PdfReadPresentation::LegacyLocal) {
         ordinary_selected_range(
             &doc,
@@ -2749,11 +2763,21 @@ fn excel_read(bytes: &[u8], a: &Value) -> Result<Value> {
     Ok(ok(json!({"sheet":sheet,"rows":rows}).to_string()))
 }
 pub fn read_special(ext: &str, bytes: &[u8], a: &Value) -> Result<Value> {
-    ensure!(bytes.len() <= LIMIT, "file too large");
+    read_special_bounded(ext, bytes, a, LIMIT)
+}
+
+pub(crate) fn read_special_bounded(
+    ext: &str,
+    bytes: &[u8],
+    a: &Value,
+    max_bytes: usize,
+) -> Result<Value> {
+    ensure!(bytes.len() <= max_bytes, "file too large");
     match ext {
-        "pdf" => crate::pdf_worker::read(bytes, a),
+        "pdf" => crate::pdf_worker::read_bounded(bytes, a, max_bytes),
         "docx" => docx_read(bytes, a),
-        "xlsx" | "xlsm" => crate::excel_read::read(bytes, a),
+        "xlsx" | "xlsm" => crate::excel_read::read_with_prior_bounded(bytes, a, false, max_bytes)
+            .map(|read| read.value),
         "xls" => excel_read(bytes, a),
         "png" | "jpg" | "jpeg" | "gif" | "webp" => {
             let mime = match ext {
