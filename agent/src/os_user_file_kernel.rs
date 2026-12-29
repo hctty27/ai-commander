@@ -674,13 +674,18 @@ fn held_walk(
     };
     #[cfg(windows)]
     let mut children = None;
+    #[cfg(windows)]
+    let mut listed = Vec::new();
     for name in names.into_iter().take(take) {
         if rows.len() >= file_view::MAX_ENTRIES {
             rows.push("[WARNING] directory listing reached bounded result limit".into());
+            #[cfg(windows)]
+            ctx.validate_list_ids(&listed)?;
             return Ok(());
         }
         #[cfg(windows)]
-        if ctx.ordinary_child(current, &name)? {
+        if let Some(id) = ctx.ordinary_child(current, &name)? {
+            listed.push(id);
             rows.push(format!("[FILE] {}", display.join(name).display()));
             continue;
         }
@@ -709,6 +714,8 @@ fn held_walk(
         }
         ctx.revalidate(&child)?;
         if rows.len() > file_view::MAX_ENTRIES {
+            #[cfg(windows)]
+            ctx.validate_list_ids(&listed)?;
             return Ok(());
         }
     }
@@ -723,6 +730,8 @@ fn held_walk(
             "[WARNING] {label}: directory count exceeded bounded scan limit"
         ));
     }
+    #[cfg(windows)]
+    ctx.validate_list_ids(&listed)?;
     ctx.revalidate(current)?;
     Ok(())
 }
@@ -766,7 +775,9 @@ mod tests {
         fs::create_dir(&private)?;
         let file = work.join("ordinary.txt");
         fs::write(&file, "original")?;
-        let ctx = OsUserPathContext::new(&work, root, std::slice::from_ref(&private))?
+        let control_file = root.join("explicit-control.txt");
+        fs::write(&control_file, "PRIVATE")?;
+        let ctx = OsUserPathContext::new(&work, root, &[private.clone(), control_file.clone()])?
             .with_allowed_roots(std::slice::from_ref(&work))?;
         let exec = Executor::for_os_user(ctx.cwd(), ctx.home(), false)?;
         let call = |name, args| exec.invoke_held_os_user_file(&ctx, name, &args);
@@ -802,6 +813,28 @@ mod tests {
         let held = scope.resolve(&file)?;
         ctx.revalidate(&held)?;
         assert!(held.guard.read_file()?.is_some());
+        // Explicit file controls do not necessarily live under a watched
+        // directory. A replacement must be observed at after-read recheck,
+        // even if all directory watches are quiet.
+        let staged_control = root.join("staged-control.txt");
+        fs::write(&staged_control, "PRIVATE REPLACEMENT")?;
+        fs::remove_file(&control_file)?;
+        fs::rename(&staged_control, &control_file)?;
+        ctx.revalidate(&held)?;
+        let former = work.join("former-explicit.txt");
+        fs::rename(&control_file, &former)?;
+        fs::write(&control_file, "PRIVATE NEW")?;
+        assert_eq!(call("read_file", json!({"path":former}))["isError"], true);
+        assert!(!listing().to_string().contains("former-explicit"));
+        let list_candidate = work.join("listed-then-protected.txt");
+        fs::write(&list_candidate, "ordinary before control replacement")?;
+        let held_dir = scope.resolve(&work)?;
+        let listed = ctx
+            .ordinary_child(&held_dir, list_candidate.file_name().unwrap())?
+            .context("expected fast-listed ordinary file")?;
+        fs::remove_file(&control_file)?;
+        fs::rename(&list_candidate, &control_file)?;
+        assert!(ctx.validate_list_ids(&[listed]).is_err());
         let renamed = work.join("renamed.txt");
         if fs::rename(&file, &renamed).is_ok() {
             fs::write(&file, "replacement")?;

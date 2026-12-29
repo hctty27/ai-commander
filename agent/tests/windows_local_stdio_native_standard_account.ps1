@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Agent)
+param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput)
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
 $nonce=[Guid]::NewGuid().ToString('N')
@@ -27,6 +27,14 @@ try {
     New-Item -ItemType Directory -Path $target,$tests | Out-Null
     Copy-Item -LiteralPath (Resolve-Path -LiteralPath $Agent) -Destination (Join-Path $target 'agent.exe')
     Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/local_stdio_native_windows.py') -Destination (Join-Path $tests 'local_stdio_native_windows.py')
+    if ($Baseline) {
+        if (-not $BenchmarkOutput) { throw 'benchmark output path missing' }
+        $baselineDir=Join-Path $fixture 'baseline'
+        New-Item -ItemType Directory -Path $baselineDir | Out-Null
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath $Baseline) -Destination (Join-Path $baselineDir 'agent.exe')
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/windows_mcp_benchmark.py') -Destination (Join-Path $tests 'windows_mcp_benchmark.py')
+        [IO.File]::WriteAllText((Join-Path $fixture 'benchmark-mode'),'paired')
+    }
     # Ordinary token must really be refused a synthetic other-owner file.
     $denied=Join-Path $fixture 'denied.txt'
     [IO.File]::WriteAllText($denied,'SYNTHETIC ACL DENIED')
@@ -114,8 +122,14 @@ try {
     if (@([Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -like 'AIC_*' }).Count -ne 0) { throw 'unexpected application environment' }
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'copied Python runtime unavailable under standard token' }
     Write-Output 'PASS isolated fixture home/temp, no cloud configuration, no usable proxy'
-    & $python -I -B (Join-Path $lab 'tests\local_stdio_native_windows.py') $actualProfile '__SID__' (Join-Path $lab 'denied.txt')
-    if ($LASTEXITCODE -ne 0) { throw 'local stdio fixture returned failure' }
+    if (Test-Path -LiteralPath (Join-Path $lab 'benchmark-mode')) {
+        & $python -I -B (Join-Path $lab 'tests\windows_mcp_benchmark.py') --exe (Join-Path $lab 'target\debug\agent.exe') --baseline (Join-Path $lab 'baseline\agent.exe') --rounds 20 --launches 3 --output (Join-Path $lab 'benchmark.json')
+        if ($LASTEXITCODE -ne 0) { throw 'paired benchmark fixture returned failure' }
+        Write-Output 'PASS actual ordinary-account same-host release benchmark'
+    } else {
+        & $python -I -B (Join-Path $lab 'tests\local_stdio_native_windows.py') $actualProfile '__SID__' (Join-Path $lab 'denied.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'local stdio fixture returned failure' }
+    }
     if (@([IO.Directory]::GetFileSystemEntries($private)).Count -ne 0) { throw 'local stdio fixture retained files after EOF' }
     Write-Output 'PASS exact ordinary-owned scratch empty after all EOF cases'
 } finally {
@@ -141,7 +155,10 @@ try {
         if (Test-Path -LiteralPath $err) { Get-Content -LiteralPath $err -TotalCount 30 | ForEach-Object { $line=$_.ToString() -replace '[A-Za-z0-9_-]{40,}','[redacted]'; Write-Output ('WORKER '+$line.Substring(0,[Math]::Min($line.Length,300))) } }
         throw "ordinary-account stdio proof failed: $($child.ExitCode)"
     }
-    if (@($lines | Where-Object { $_ -like 'PASS *' }).Count -ne 26 -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases') -or -not ($lines -contains 'PASS native local profile synthetic control files removed')) { throw 'incomplete real stdio assertions' }
+    if ($Baseline) {
+        if (-not ($lines -contains 'PASS actual ordinary-account same-host release benchmark') -or -not (Test-Path -LiteralPath (Join-Path $fixture 'benchmark.json'))) { throw 'incomplete paired benchmark' }
+        Copy-Item -LiteralPath (Join-Path $fixture 'benchmark.json') -Destination $BenchmarkOutput
+    } elseif (@($lines | Where-Object { $_ -like 'PASS *' }).Count -ne 26 -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases') -or -not ($lines -contains 'PASS native local profile synthetic control files removed')) { throw 'incomplete real stdio assertions' }
     if (Test-Path -LiteralPath (Join-Path $fixture 'ordinary-private')) {throw 'synthetic scratch retained'}
 } finally {
     if ($child -and -not $child.HasExited) {$child.Kill();$child.WaitForExit(5000)|Out-Null}

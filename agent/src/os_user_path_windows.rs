@@ -564,6 +564,8 @@ pub(crate) struct OsUserPathContext {
 
 // Bound to one read invocation. A batch retains at most one parent chain;
 // every operand still needs its own named, no-follow, no-delete handle.
+pub(crate) struct ReadListingId(FileId);
+
 pub(crate) struct ReadScope<'a> {
     ctx: &'a OsUserPathContext,
     parent: Option<(Arc<[Pin]>, Dir)>,
@@ -816,6 +818,30 @@ impl OsUserPathContext {
             .read_watches
             .lock()
             .map_err(|_| anyhow::anyhow!("control watch lock poisoned"))?;
+        // Explicit protected files can be atomically replaced without a
+        // directory watch signal. Recheck their current identity and every
+        // protected root even when all subtree notifications are quiet.
+        {
+            let mut ids = self
+                .seen_protected_ids
+                .lock()
+                .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
+            for control in &self.protected {
+                recheck_chain(&control.pins)?;
+                if !control.directory {
+                    let pin = Pin::open(&control.path, false)?;
+                    ensure!(
+                        pin.attributes & (DIRECTORY | REPARSE) == 0,
+                        "protected file changed type"
+                    );
+                    ids.insert(pin.id);
+                }
+            }
+            ensure!(
+                ids.len() <= MAX_PROTECTED_IDS,
+                "protected identity history exceeds bound"
+            );
+        }
         if watches
             .as_ref()
             .is_some_and(|v| v.iter().all(TreeWatch::unchanged))
@@ -849,22 +875,10 @@ impl OsUserPathContext {
             recheck_chain(pins)?;
         }
         self.refresh_read_controls()?;
-        let mut ids = self
+        let ids = self
             .seen_protected_ids
             .lock()
             .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
-        for control in self.protected.iter().filter(|c| !c.directory) {
-            let pin = Pin::open(&control.path, false)?;
-            ensure!(
-                pin.attributes & (DIRECTORY | REPARSE) == 0,
-                "protected file changed type"
-            );
-            ids.insert(pin.id);
-        }
-        ensure!(
-            ids.len() <= MAX_PROTECTED_IDS,
-            "protected identity history exceeds bound"
-        );
         ensure!(
             self.cwd_pins.iter().all(|p| !ids.contains(&p.id)),
             "protected cwd identity refused"
@@ -893,21 +907,21 @@ impl OsUserPathContext {
         &self,
         current: &ResolvedOsUserPath,
         name: &std::ffi::OsStr,
-    ) -> Result<bool> {
+    ) -> Result<Option<ReadListingId>> {
         let Some(parent) = &current.guard.read_pin else {
-            return Ok(false);
+            return Ok(None);
         };
         if parent.attributes & DIRECTORY == 0
             || name.to_str().is_none_or(|s| normal_component(s).is_err())
         {
-            return Ok(false);
+            return Ok(None);
         }
         let path = current.effective.join(name);
         if path.components().count() > MAX_PATH_COMPONENTS || path.as_os_str().len() > 32_767 {
-            return Ok(false);
+            return Ok(None);
         }
         let Ok(pin) = Pin::open(&path, true) else {
-            return Ok(false);
+            return Ok(None);
         };
         if !pin.single_link()?
             || self
@@ -916,11 +930,24 @@ impl OsUserPathContext {
                 .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?
                 .contains(&pin.id)
         {
-            return Ok(false);
+            return Ok(None);
         }
         pin.recheck()?;
         pin.check_final_name()?;
-        Ok(true)
+        Ok(Some(ReadListingId(pin.id)))
+    }
+
+    pub(crate) fn validate_list_ids(&self, listed: &[ReadListingId]) -> Result<()> {
+        self.refresh_read_controls()?;
+        let seen = self
+            .seen_protected_ids
+            .lock()
+            .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
+        ensure!(
+            listed.iter().all(|id| !seen.contains(&id.0)),
+            "listed file became protected during read"
+        );
+        Ok(())
     }
 
     pub(crate) fn resolve(
@@ -1202,6 +1229,9 @@ impl OsUserPathContext {
                 file_id(resolved.parent.as_raw_handle())? == parent.id,
                 "read parent changed"
             );
+            self.check_allowed(&resolved.effective)?;
+            recheck_chain(&self.cwd_pins)?;
+            recheck_chain(&self.home_pins)?;
             self.refresh_read_controls()?;
             recheck_chain(pins)?;
             pin.recheck()?;
