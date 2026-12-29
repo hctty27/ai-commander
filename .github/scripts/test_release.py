@@ -183,7 +183,8 @@ def fixture(tag):
                 shell = dist / "generated-linux.sh"
                 shell.write_bytes(installer)
                 cmd("sh", "-n", shell)
-                test_linux_receipt_order(installer, dist)
+                if numbers(tag) >= numbers("v0.3.6"):
+                    test_linux_receipt_order(installer, dist)
                 assert f"version={tag}".encode() in installer
                 assert b"5df29d17b13633af1fce6412f0d661dfda7482d2673e3489f6fa2d2632fe7bcb" in installer
                 windows_script=tf.extractfile(f"versions/{tag}/windows.ps1").read()

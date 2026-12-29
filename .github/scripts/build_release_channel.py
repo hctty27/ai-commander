@@ -120,6 +120,16 @@ def render_linux(version, artifact, old_hashes):
         text = replace_exact(text, "https://github.com/hctty27/ai-commander/releases/download/$version/ai-commander-$version-linux-x86_64-agent.tar.gz",
                              f"{RELEASE_ORIGIN}/install/$version/packages/ai-commander-$version-linux-x86_64-agent.tar.gz")
         text = replace_exact(text, "relay=https://ai-commander.hcsi.cc", f"relay={RELEASE_ORIGIN}")
+    if numbers(version) >= numbers("v0.3.6"):
+        # Historical bootstrap bytes are immutable. Only future signed
+        # channels get the order-independent preflight.
+        normalizer = (ROOT / ".github/scripts/linux_receipt_preflight.sh").read_text()
+        text = replace_exact(text,
+                             '    # Strict canonical fresh v3 layout; never interpret shell escapes.\n    bytes=$(LC_ALL=C AIC_UID=',
+                             normalizer.rstrip() + " LC_ALL=C AIC_UID=")
+        text = replace_exact(text,
+                             "    ' \"$receipt\") || fail 'Existing receipt could not be independently verified; no changes made.'",
+                             "    ') || fail 'Existing receipt could not be independently verified; no changes made.'")
     if numbers(version) >= numbers("v0.3.4"):
         # Only new signed scripts get PATH assistance. Historical scripts are
         # copied from the existing signed index and remain byte-identical.
