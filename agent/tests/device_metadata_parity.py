@@ -165,14 +165,14 @@ with tempfile.TemporaryDirectory(prefix="aic-device-metadata-") as td:
         audit=req("/audit")[1]
         last=next(e for e in reversed(audit) if e["device"]==device and e["event"]=="agent_connection")
         check("offline observation is exact actual audit timestamp",offline["last_connection_event_at_unix_seconds"]==last["time"] and last["outcome"]=="offline")
-        expected_offline={**expected_online,"status":"offline"}
-        check("REST legacy fields and actual reported platform survive offline",req("/devices")[1]==[expected_offline])
+        expected_offline={**expected_online,"status":"offline","last_connection_event_at_unix_seconds":last["time"]}
+        check("REST legacy fields, actual platform and observed connection time survive offline",req("/devices")[1]==[expected_offline])
         check("MCP retains platform from authenticated agent after offline",offline["platform"]==actual_platform)
         server.terminate()
         server.wait(timeout=5)
         server=launch_server()
         check("retained offline connection observation restored from durable audit",listed()==[offline])
-        check("REST retained platform restored from durable metadata",req("/devices")[1]==[expected_offline])
+        check("REST retained platform and connection time restored from durable metadata",req("/devices")[1]==[expected_offline])
         assert req("/device/revoke",{"device_id":device})[0]==200
         check("revoked device metadata excluded from both surfaces",listed()==[] and req("/devices")[1]==[])
     finally:
