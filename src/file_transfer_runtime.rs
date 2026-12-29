@@ -567,11 +567,12 @@ fn opened(role: FileTransferRole, m: TransferMetadata) -> Reply {
 }
 // Return safe diagnostic categories, never local paths, content or credential material.
 fn error_code(error: &anyhow::Error) -> Code {
-    if error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-    {
-        return Code::PermissionDenied;
+    if let Some(native) = error.downcast_ref::<std::io::Error>() {
+        match native.kind() {
+            std::io::ErrorKind::PermissionDenied => return Code::PermissionDenied,
+            std::io::ErrorKind::NotFound => return Code::NotFound,
+            _ => {}
+        }
     }
     let message = format!("{error:#}").to_ascii_lowercase();
     if message.contains("hash") || message.contains("digest") {
@@ -599,5 +600,33 @@ fn error_code(error: &anyhow::Error) -> Code {
         Code::PermissionDenied
     } else {
         Code::IoFailure
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn not_found_requires_typed_native_absence() {
+        let absent = anyhow::Error::new(Error::new(ErrorKind::NotFound, "native absent"))
+            .context("required file or directory");
+        assert_eq!(error_code(&absent), Code::NotFound);
+        let denied = anyhow::Error::new(Error::new(ErrorKind::PermissionDenied, "not found"))
+            .context("required file or directory");
+        assert_eq!(error_code(&denied), Code::PermissionDenied);
+        assert_eq!(
+            error_code(&anyhow::anyhow!("path not found")),
+            Code::IoFailure
+        );
+        assert_eq!(
+            error_code(&anyhow::anyhow!("protected path refused")),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            error_code(&anyhow::anyhow!("no-clobber destination exists")),
+            Code::PendingConflict
+        );
     }
 }

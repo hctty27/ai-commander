@@ -598,6 +598,11 @@ impl Drop for TransferTemp {
 impl OsUserPathContext {
     pub(crate) fn open_transfer_source(&self, resolved: &ResolvedOsUserPath) -> Result<File> {
         self.revalidate(resolved)?;
+        // The native resolver and revalidation observed an absent entry/tail.
+        // Keep all preceding identity/permission checks; no text inference.
+        if resolved.guard.expected_leaf.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "transfer source missing").into());
+        }
         ensure!(
             resolved.relative.components().count() == 1,
             "transfer requires regular file leaf"
@@ -632,6 +637,15 @@ impl OsUserPathContext {
         resolved: &ResolvedOsUserPath,
     ) -> Result<TransferTemp> {
         self.revalidate(resolved)?;
+        // A multi-component absent tail means its parent was not found.
+        // Do not create directories or classify existing/refused entries as missing.
+        if resolved.guard.expected_leaf.is_none() && resolved.relative.components().count() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "transfer destination parent missing",
+            )
+            .into());
+        }
         ensure!(
             resolved.relative.components().count() == 1 && resolved.guard.expected_leaf.is_none(),
             "transfer destination must be one unoccupied leaf"

@@ -152,7 +152,7 @@ try {
         & $python -I -B (Join-Path $lab 'tests\local_stdio_native_windows.py') $actualProfile '__SID__' (Join-Path $lab 'denied.txt')
         if ($LASTEXITCODE -ne 0) { throw 'local stdio compatibility fixture returned failure' }
         $env:NO_PROXY='127.0.0.1'
-        & $python -I -B (Join-Path $lab 'tests\file_transfer_runtime.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'transfer-tls')
+        & $python -I -B (Join-Path $lab 'tests\file_transfer_runtime.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'transfer-tls') --denied-source (Join-Path $lab 'denied.txt')
         if ($LASTEXITCODE -ne 0) { throw 'file transfer runtime fixture returned failure' }
     } elseif (-not (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-harness-mode'))) {
         & $python -I -B (Join-Path $lab 'tests\local_stdio_native_windows.py') $actualProfile '__SID__' (Join-Path $lab 'denied.txt')

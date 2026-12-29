@@ -24,8 +24,8 @@ def decode(frame,ctx,kind,offset):
     assert frame[:144]==encode(ctx,kind,offset,frame[144:])[:144],'raw binary header stamp mismatch'
     return frame[144:]
 class Proof:
-    def __init__(self,root,cert,key):
-        self.root=root;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
+    def __init__(self,root,cert,key,denied_source=None):
+        self.root=root;self.denied_source=denied_source;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
         self.grant={'mode':'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
         self.scenario=None;self.errors=[];self.results=[];self.pairs=0;self.sockets=0
         self.data=(bytes(range(256))*4096)*2+b'\x00\xff\x80\x00tail'
@@ -119,6 +119,19 @@ class Proof:
                     personal()
                     if proof.scenario=='old':proof.results.append('old Cloud without transfer negotiation personal unchanged');self.send_frame(8,struct.pack('!H',1000));return
                     payload=proof.data;size=len(payload);sha=digest(payload)
+                    if proof.scenario in ('binary','capacity'):
+                        missing=proof.root/'cwd'/'absent-parent'
+                        for path in (proof.root/'cwd'/'absent-source.bin',missing/'source.bin'):
+                            assert control(next_transfer(),'open_read','error',path=str(path))['code']=='not_found'
+                        assert control(next_transfer(),'open_write','error',path=str(missing/'dest.bin'),size=0,sha256=digest(b''),overwrite=False)['code']=='not_found'
+                        assert not missing.exists(),'missing parent must not be created'
+                        protected=proof.root/'install'/'os-user-pair.json'
+                        assert control(next_transfer(),'open_read','error',path=str(protected))['code']=='permission_denied'
+                        if proof.denied_source is not None:
+                            assert control(next_transfer(),'open_read','error',path=str(proof.denied_source))['code']=='permission_denied'
+                        old=proof.path.read_bytes()
+                        result=control(next_transfer(),'open_write','error',path=str(proof.path),size=0,sha256=digest(b''),overwrite=False)
+                        assert result['code'] in ('pending_conflict','io_failure') and proof.path.read_bytes()==old
                     if proof.scenario=='capacity':
                         # Same installed native entry point, exact opt-in: size
                         # above old 1GiB, old offset replay rejected, bounded
@@ -160,7 +173,7 @@ class Proof:
                         assert control(first,'status','error')['code']=='stale'
                         assert control(first,'open_write','error',path=str(target),size=0,sha256=digest(b''),overwrite=False)['code']=='stale'
                         assert control(next_transfer(),'open_write','error',path=str(target),size=2**63,sha256=digest(b''),overwrite=False)['code']=='invalid_request'
-                        personal();proof.results.append('actual v2 >1GiB open/hash, exact offset, bounded replay/retired eviction, no-clobber and original identity');self.send_frame(8,struct.pack('!H',1000));return
+                        personal();proof.results.append('v2 typed missing source/parent and actual denial/no-clobber; >1GiB open/hash, exact offset, bounded replay/retired eviction, original identity');self.send_frame(8,struct.pack('!H',1000));return
                     if proof.scenario=='bad-stamp':
                         tid=new_id();target=proof.root/'cwd'/'bad-stamp.bin';control(tid,'open_write','opened',path=str(target),size=size,sha256=sha,overwrite=False)
                         c=ctx(tid);c['session_generation']=new_id();self.send_frame(2,encode(c,2,0,payload[:100]));op,_=self.recv();assert op is None or op==8;assert not target.exists();proof.results.append('wrong binary session stamp refused and no published file');return
@@ -189,14 +202,14 @@ class Proof:
                     tid=new_id();bad=proof.root/'cwd'/'bad-hash.bin';control(tid,'open_write','opened',path=str(bad),size=3,sha256=digest(b'yes'),overwrite=False);raw_write(tid,0,b'bad');control(tid,'finish','error');assert not bad.exists();control(tid,'cancel','cancelled')
                     tid=new_id();empty=proof.root/'cwd'/'empty.bin';control(tid,'open_write','opened',path=str(empty),size=0,sha256=digest(b''),overwrite=False);assert control(tid,'finish','finished')['committed'] and empty.read_bytes()==b''
                     tid=new_id();control(tid,'open_read','error',path=str(proof.root/'install'/'os-user-pair.json'))
-                    personal();proof.results.append('binary 1MiB chunks, exact retry/offset, SHA, no-clobber, cancel/zero, protected path and legacy tool unchanged');self.send_frame(8,struct.pack('!H',1000))
+                    personal();proof.results.append('typed missing source/parent; actual permission and no-clobber; binary 1MiB chunks, exact retry/offset, SHA, cancel/zero, protected path and legacy tool unchanged');self.send_frame(8,struct.pack('!H',1000))
                 except Exception as e:proof.errors.append(f'{proof.scenario}: {e or type(e).__name__}')
         self.server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
         context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(cert,key);self.server.socket=context.wrap_socket(self.server.socket,server_side=True)
         self.origin=f'https://127.0.0.1:{self.server.server_address[1]}';self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
     def close(self):self.server.shutdown();self.server.server_close();self.thread.join(5)
 def main():
-    p=argparse.ArgumentParser();p.add_argument('agent',type=pathlib.Path);p.add_argument('--tls-dir',type=pathlib.Path);p.add_argument('--generate-tls',action='store_true');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('agent',type=pathlib.Path);p.add_argument('--tls-dir',type=pathlib.Path);p.add_argument('--generate-tls',action='store_true');p.add_argument('--denied-source',type=pathlib.Path);a=p.parse_args()
     if a.generate_tls:assert a.tls_dir is not None;tls(a.tls_dir);return
     if os.name!='nt':assert os.geteuid()!=0,'ordinary Linux account required'
     binary=a.agent.resolve(strict=True)
@@ -204,7 +217,15 @@ def main():
         root=pathlib.Path(temp).resolve();cwd=root/'cwd';cwd.mkdir();(cwd/'sentinel.txt').write_text('PERSONAL SENTINEL\n',encoding='utf-8')
         if a.tls_dir:c,cert,key=(a.tls_dir/'transfer-ca.pem',a.tls_dir/'transfer-leaf.pem',a.tls_dir/'transfer-leaf.key')
         else:c,cert,key=tls(root/'tls')
-        proof=Proof(root,cert,key)
+        denied=a.denied_source
+        if os.name!='nt':
+            assert denied is None
+            denied=cwd/'acl-denied.bin';denied.write_bytes(b'SYNTHETIC PRIVATE DENIED');denied.chmod(0)
+        if denied is not None:
+            try:denied.read_bytes()
+            except PermissionError:pass
+            else:raise AssertionError('denied fixture actually readable')
+        proof=Proof(root,cert,key,denied)
         try:
             prefix=root/'install';env=dict(os.environ,AIC_TLS_CA=str(c.resolve()))
             def run(args,success=True):
