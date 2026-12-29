@@ -1,5 +1,7 @@
 """Windows release stdio benchmark. Redirect stdout to retain the raw JSON samples."""
 import argparse
+import ctypes
+from ctypes import wintypes
 import json
 import math
 import os
@@ -22,7 +24,7 @@ def fixture(root):
 
 
 def measure(exe, root, rounds):
-    files, paths, texts = fixture(root)
+    files, paths, texts = fixture(root.resolve(strict=True))
     start = time.perf_counter_ns()
     with subprocess.Popen([exe, 'mcp', '--confirm-local-os-user-access', '--cwd', root,
                            '--allow-dir', root], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -70,11 +72,25 @@ def measure(exe, root, rounds):
                     assert sorted('\n'.join(parts).splitlines()) == [f'[FILE] {p.name}' for p in paths]
                 if i:
                     samples[name].append(ms)
-        memory = subprocess.check_output([
-            'powershell.exe', '-NoProfile', '-Command',
-            f'$p=Get-Process -Id {proc.pid}; "$($p.WorkingSet64),$($p.PeakWorkingSet64)"'
-        ]).decode().strip()
-        result['working_set_bytes'], result['peak_working_set_bytes'] = map(int, memory.split(','))
+        # Query the exact child handle directly, without another process or
+        # relying on inherited PATH (ordinary-account fixtures isolate it).
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+        query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        query.restype = wintypes.BOOL
+        if not query(int(proc._handle), ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        result["working_set_bytes"] = counters.WorkingSetSize
+        result["peak_working_set_bytes"] = counters.PeakWorkingSetSize
         proc.stdin.close()
         assert proc.wait(timeout=10) == 0
     result['samples_ms'] = samples

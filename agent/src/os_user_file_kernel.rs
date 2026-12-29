@@ -810,9 +810,15 @@ mod tests {
         assert_eq!(call("read_file", json!({"path":alias}))["isError"], true);
         fs::remove_file(work.join("allowed.txt"))?;
         let mut scope = ctx.begin_read()?;
-        let held = scope.resolve(&file)?;
+        // Hosted Windows temp paths can use an 8.3 alias. The optimized
+        // no-alias path requires the exact canonical spelling; keep the
+        // earlier calls testing safe resolution of the supplied spelling.
+        let held = scope.resolve(&file.canonicalize()?)?;
         ctx.revalidate(&held)?;
-        assert!(held.guard.read_file()?.is_some());
+        assert!(
+            held.guard.read_file()?.is_some(),
+            "canonical ordinary file must use the held read handle"
+        );
         // Explicit file controls do not necessarily live under a watched
         // directory. A replacement must be observed at after-read recheck,
         // even if all directory watches are quiet.
@@ -828,7 +834,7 @@ mod tests {
         assert!(!listing().to_string().contains("former-explicit"));
         let list_candidate = work.join("listed-then-protected.txt");
         fs::write(&list_candidate, "ordinary before control replacement")?;
-        let held_dir = scope.resolve(&work)?;
+        let held_dir = scope.resolve(&work.canonicalize()?)?;
         let listed = ctx
             .ordinary_child(&held_dir, list_candidate.file_name().unwrap())?
             .context("expected fast-listed ordinary file")?;
