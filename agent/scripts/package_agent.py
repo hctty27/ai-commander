@@ -9,6 +9,7 @@ import argparse, gzip, hashlib, io, json, os, pathlib, re, stat, struct, tarfile
 
 TAG = ""
 VERSION = ""
+COMPONENT_RELEASE = False
 def configure(tag):
     global TAG, VERSION, SPECS, NOTES
     assert re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag) and tag != "v0.0.0"
@@ -39,18 +40,24 @@ FORBIDDEN = {"rusqlite", "libsqlite3-sys", "axum", "axum-server", "rmcp", "oxide
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
-def provenance(root):
+def provenance(root, platform):
     source = os.environ["SOURCE"]
     tree = os.environ["SOURCE_TREE"]
     run = os.environ.get("AIC_PACKAGE_BUILD_RUN") or os.environ["GITHUB_RUN_ID"]
     assert re.fullmatch("[0-9a-f]{40}", source) and re.fullmatch("[0-9a-f]{40}", tree) and run.isdecimal()
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     protocol = tomllib.loads((root / "protocol/Cargo.toml").read_text())
-    assert manifest["package"]["name"] == "ai-commander" and manifest["package"]["version"] == VERSION
-    assert protocol["package"]["name"] == "ai-commander-protocol" and protocol["package"]["version"] == VERSION
+    agent_version = manifest["package"]["version"]
+    protocol_version = protocol["package"]["version"]
+    assert manifest["package"]["name"] == "ai-commander"
+    assert protocol["package"]["name"] == "ai-commander-protocol"
+    if COMPONENT_RELEASE:
+        assert (root / f"releases/{platform}.version").read_text() == TAG + "\n"
+    else:
+        assert agent_version == protocol_version == VERSION
     lock = tomllib.loads((root / "Cargo.lock").read_text())
     packages = lock["package"]
-    assert {(p["name"],p["version"]) for p in packages if "source" not in p} == {("ai-commander",VERSION),("ai-commander-protocol",VERSION)}
+    assert {(p["name"],p["version"]) for p in packages if "source" not in p} == {("ai-commander",agent_version),("ai-commander-protocol",protocol_version)}
     assert not FORBIDDEN & {p["name"] for p in packages}
     assert not (root / "src/relay.rs").exists() and not (root / "src/db.rs").exists() and not (root / "src/bin/server.rs").exists()
     return source, tree, run
@@ -83,7 +90,7 @@ def checksums(data,platform):
     return "".join(f"{sha(data[n])}{sep}{n}\n" for n in sorted(data)).encode("ascii")
 
 def pack(platform,root,bin_dir,out):
-    spec=SPECS[platform];source,tree,run=provenance(root);out.mkdir(parents=True,exist_ok=True)
+    spec=SPECS[platform];source,tree,run=provenance(root,platform);out.mkdir(parents=True,exist_ok=True)
     data=source_members(root,spec,source,tree,run)
     for binary,subsystem in spec[2].items():
         p=bin_dir/binary;assert p.is_file() and not p.is_symlink()
@@ -106,7 +113,7 @@ def pack(platform,root,bin_dir,out):
     print("PACKED",dst.name,dst.stat().st_size,sha(dst.read_bytes()),flush=True)
 
 def verify(platform,root,out,extract=None,record=None):
-    spec=SPECS[platform];source,tree,run=provenance(root);archive=out/spec[0]
+    spec=SPECS[platform];source,tree,run=provenance(root,platform);archive=out/spec[0]
     expected=source_members(root,spec,source,tree,run)
     names=set(expected)|set(spec[2])|{"SHA256SUMS"}
     assert archive.is_file() and not archive.is_symlink() and 0<archive.stat().st_size<=512*1024*1024
@@ -139,9 +146,11 @@ def verify(platform,root,out,extract=None,record=None):
     return result
 
 def main():
+    global COMPONENT_RELEASE
     parser=argparse.ArgumentParser()
     parser.add_argument("operation",choices=["pack","verify"])
     parser.add_argument("--platform",choices=["linux","windows"],required=True)
+    parser.add_argument("--component-release", action="store_true")
     parser.add_argument("--version", help="Stable tag, defaults to the exported Cargo package version")
     parser.add_argument("--root",type=pathlib.Path,required=True)
     parser.add_argument("--bin-dir",type=pathlib.Path)
@@ -149,6 +158,7 @@ def main():
     parser.add_argument("--extract",type=pathlib.Path)
     parser.add_argument("--record",type=pathlib.Path)
     args=parser.parse_args()
+    COMPONENT_RELEASE = args.component_release
     configure(args.version or "v" + tomllib.loads((args.root / "Cargo.toml").read_text())["package"]["version"])
     if args.operation=="pack":
         assert args.bin_dir is not None and args.extract is None and args.record is None

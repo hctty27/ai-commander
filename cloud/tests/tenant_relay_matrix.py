@@ -140,7 +140,7 @@ def execute(req,issuer,resource,ca_cert,A,Acsrf,B,Bcsrf,A2,Btoken,shared,check,b
                       not (td/'handoff').exists() and owner_rows(Aheaders)[a]['status']=='online')
                 payload={'device_id':b,'offer_id':second['id']}
                 check('current tenant can claim own offer once',
-                      req('/device/update',obj=payload,headers=Bheaders)[:2]==(200,{'status':'requested','version':'v0.3.1'}))
+                      req('/device/update',obj=payload,headers=Bheaders)[:2]==(200,{'status':'requested','version':os.environ.get('AIC_TEST_SIGNED_UPDATE_VERSION','v0.3.1')}))
                 deadline=time.monotonic()+5
                 while not (td/'handoff').exists() and time.monotonic()<deadline:time.sleep(.05)
                 check('local verification is bound to exact tenant offer',

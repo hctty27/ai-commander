@@ -13,7 +13,8 @@ MODE = "full_current_account_v1"
 SCENARIOS = ["old", "new"]
 GRACEFUL_STOP = len(sys.argv)==3 and sys.argv[2]=="--tray-graceful-stop"
 TRAY_CONTROLLER = GRACEFUL_STOP or (len(sys.argv)==3 and sys.argv[2]=="--tray-controller")
-assert len(sys.argv)==2 or TRAY_CONTROLLER
+COMPONENT_UPDATE = len(sys.argv)==3 and sys.argv[2]=="--component-update"
+assert len(sys.argv)==2 or TRAY_CONTROLLER or COMPONENT_UPDATE
 def secret(label): return base64.urlsafe_b64encode(hashlib.sha256(label.encode()).digest()).decode().rstrip("=")
 def uid(label): return str(uuid.uuid5(uuid.NAMESPACE_URL,"synthetic-win-runtime:"+label))
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
@@ -187,7 +188,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert isinstance(pid,int) and pid>0
                 (LAB/"owned-process.pid").write_text(str(pid))
             (LAB/(name+"-active.marker")).write_text("authenticated native read succeeded")
-            if GRACEFUL_STOP:
+            if COMPONENT_UPDATE:
+                assert name=="old" and self.headers.get_all("x-aic-update-protocol")==["signed_update_v1"]
+                assert self.headers.get_all("x-aic-release-version")==["v0.3.10"]
+                offer=json.loads((LAB/"offer.json").read_text())
+                archive_sha=offer.pop("archive_sha256")
+                intent=dict(stamp,**offer,request_id=uid("windows-component-update"),deadline_unix=int(time.time())+60)
+                send({"type":"official_update_prepare_v1","intent":intent})
+                prepared=recv()
+                check(prepared=={"type":"official_update_prepared_v1","intent":intent,"archive_sha256":archive_sha},
+                      "actual Windows runtime prepares exact independently signed Windows archive")
+                send({"type":"official_update_commit_v1","intent":intent,"archive_sha256":archive_sha})
+                marker=LAB.parent/"component-handoff"
+                deadline=time.monotonic()+10
+                while not marker.is_file():
+                    if time.monotonic()>=deadline:raise AssertionError("Windows component handoff missing")
+                    time.sleep(.05)
+                check(marker.read_text()==intent["request_id"],"actual Windows signed commit and current grant reach exact handoff")
+                result,_=job("read_file",{"path":"sentinel.txt"})
+                assert "UPGRADE-SENTINEL" in "\n".join(x.get("text","") for x in result.get("content",[]))
+                send(struct.pack("!H",4002)+b"synthetic owner disconnect",8)
+                assert recv() is None
+                phase["component_handoff"]=True;save()
+                check(True,"actual Windows runtime remains functional after inert exact signed handoff")
+            elif GRACEFUL_STOP:
                 assert recv() is None
                 phase["local_stop"]=True;save()
                 check(True,"actual exact named-stop helper closed the native runtime")

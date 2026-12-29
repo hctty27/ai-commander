@@ -60,6 +60,7 @@ def test_pair(browser,engine,width,locale,scheme):
     context=browser.new_context(locale=locale,color_scheme=scheme,viewport={"width":width,"height":844},is_mobile=touch,has_touch=touch)
     page=context.new_page();calls,errors=fixture(page,False)
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
+    (page.locator("#pair-open").tap() if touch else page.locator("#pair-open").click())
     field=page.locator("#pair-code");button=page.locator("#pair-form button")
     assert page.locator("#pair-form").evaluate("e=>e.noValidate")
     assert field.evaluate("e=>e.required")
@@ -69,14 +70,18 @@ def test_pair(browser,engine,width,locale,scheme):
     for value,empty in [("",True),("123",False),("GGGGGGGGGGGG",False),("123456789ABCD",False)]:
         field.fill(value);submit()
         text=("请输入验证码。" if zh else "Enter the verification code.") if empty else ("请输入 12 位验证码（0–9、A–F）。" if zh else "Use the 12-character code (0–9, A–F).")
-        check_hidden_error(page,field,"pair-code-error",text)
+        expect(page.locator("#pair-code-error")).to_be_visible()
+        expect(page.locator("#pair-code-error")).to_have_text(text)
+        expect(field).to_be_focused()
+        assert field.get_attribute("aria-invalid")=="true"
+        assert page.evaluate("window.__nativeInvalid")==0
         assert not [x for x in calls if x[0]=="verify"]
     field.fill("BADBADBADBAD")
     assert field.get_attribute("aria-invalid")=="false"
     assert field.get_attribute("aria-describedby") is None
     assert page.locator("#message").text_content()==""
-    submit();expect(page.locator("#message")).to_contain_text("400")
-    assert "fixture-private" not in page.locator("#message").inner_text()
+    submit();expect(page.locator(".pair-local-error")).to_contain_text("400")
+    assert "fixture-private" not in page.locator(".pair-local-error").inner_text()
     field.fill(" abcdef123456 ");submit()
     expect(page.locator("#pair-confirm")).to_be_visible()
     expect(page.locator("#pair-name")).to_have_text("Fixture device · "+CODE)

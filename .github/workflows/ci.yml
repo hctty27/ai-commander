@@ -9,6 +9,9 @@ on:
       all_components:
         type: boolean
         default: true
+      component:
+        type: string
+        default: all
 concurrency:
   group: aic-ci-${{ github.ref }}-${{ (inputs.all_components || github.event_name == 'workflow_dispatch') && github.run_id || 'branch' }}
   cancel-in-progress: ${{ !inputs.all_components && github.event_name != 'workflow_dispatch' }}
@@ -19,7 +22,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      agent: ${{ steps.paths.outputs.agent }}
+      agent-linux: ${{ steps.paths.outputs.agent-linux }}
+      agent-windows: ${{ steps.paths.outputs.agent-windows }}
       cloud: ${{ steps.paths.outputs.cloud }}
       frontend: ${{ steps.paths.outputs.frontend }}
     steps:
@@ -33,13 +37,16 @@ jobs:
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           ALL_COMPONENTS: ${{ inputs.all_components || false }}
+          COMPONENT: ${{ inputs.component || 'all' }}
         shell: bash
         run: |
           set -euo pipefail
           python3 .github/scripts/ci_scope.py --self-test
           base="$BEFORE"
           if [ "$EVENT" = pull_request ]; then base="$PR_BASE"; fi
-          if [ "$ALL_COMPONENTS" = true ] || [ "$EVENT" = workflow_dispatch ] || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+          if [ "$COMPONENT" != all ]; then
+            python3 .github/scripts/ci_scope.py --component "$COMPONENT" --output "$GITHUB_OUTPUT"
+          elif [ "$ALL_COMPONENTS" = true ] || [ "$EVENT" = workflow_dispatch ] || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
             python3 .github/scripts/ci_scope.py --all --output "$GITHUB_OUTPUT"
           elif { git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$base"; } && git diff --no-renames --name-only -z "$base" HEAD > "$RUNNER_TEMP/ci-paths"; then
             python3 .github/scripts/ci_scope.py --paths "$RUNNER_TEMP/ci-paths" --output "$GITHUB_OUTPUT"
@@ -49,7 +56,7 @@ jobs:
 
   agent-linux:
     needs: scope
-    if: needs.scope.outputs.agent == 'true'
+    if: needs.scope.outputs.agent-linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -158,15 +165,15 @@ jobs:
       - name: Test fresh PostgreSQL and offline SQLite migration
         env:
           AIC_POSTGRES_TLS: disable
-          AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_fresh
-          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_migrate
+          AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_fresh
+          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_migrate
         run: |
           set -euo pipefail
           docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
           cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
           docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
-          AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
+          AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
           # The existing published Agent is intentionally unchanged. Pin and
           # verify the official v0.3.8 executable for actual relay/MCP testing.
           curl -fsSL --retry 3 https://github.com/hctty27/ai-commander/releases/download/v0.3.8/ai-commander-v0.3.8-linux-x86_64-agent.tar.gz -o "$RUNNER_TEMP/aic-pg-agent.tar.gz"
@@ -185,7 +192,7 @@ jobs:
 
   agent-windows:
     needs: scope
-    if: needs.scope.outputs.agent == 'true'
+    if: needs.scope.outputs.agent-windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 35
     defaults:
@@ -238,7 +245,8 @@ jobs:
     timeout-minutes: 5
     env:
       SCOPE_RESULT: ${{ needs.scope.result }}
-      AGENT: ${{ needs.scope.outputs.agent }}
+      AGENT_LINUX: ${{ needs.scope.outputs.agent-linux }}
+      AGENT_WINDOWS: ${{ needs.scope.outputs.agent-windows }}
       CLOUD: ${{ needs.scope.outputs.cloud }}
       FRONTEND: ${{ needs.scope.outputs.frontend }}
       LINUX_RESULT: ${{ needs.agent-linux.result }}
@@ -257,7 +265,7 @@ jobs:
             else return 1
             fi
           }
-          check "$AGENT" "$LINUX_RESULT"
-          check "$AGENT" "$WINDOWS_RESULT"
+          check "$AGENT_LINUX" "$LINUX_RESULT"
+          check "$AGENT_WINDOWS" "$WINDOWS_RESULT"
           check "$CLOUD" "$CLOUD_RESULT"
           check "$FRONTEND" "$FRONTEND_RESULT"

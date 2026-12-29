@@ -324,6 +324,48 @@ impl TokenStore {
         }
         Ok(())
     }
+    // Caller already authenticated the exact owner, client and family under
+    // the issuer mutex. Keep this operation scoped to one live refresh hash.
+    fn extend_refresh_family(
+        &mut self,
+        hash: Hash,
+        expected_expiry: i64,
+        days: u32,
+    ) -> Result<Option<i64>, ()> {
+        if !self.healthy {
+            return Err(());
+        }
+        let Some(selected) = self.refresh.get(&hash).cloned() else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        if !matches!(days, 7 | 30 | 90)
+            || selected.grant.until <= now
+            || selected.grant.until.timestamp() != expected_expiry
+        {
+            return Ok(None);
+        }
+        let expires = (selected.grant.until + Duration::days(i64::from(days)))
+            .min(now + Duration::days(i64::from(MAX_FAMILY_DAYS)));
+        let expires = chrono::DateTime::from_timestamp(expires.timestamp(), 0).ok_or(())?;
+        if expires.timestamp() <= expected_expiry {
+            return Ok(None);
+        }
+        // Preserve replay defense for all spent hashes, but never extend the
+        // existing short-lived access token.
+        self.refresh.get_mut(&hash).ok_or(())?.grant.until = expires;
+        for spent in self.spent.values_mut() {
+            if spent.family == selected.family
+                && spent.grant.owner_id == selected.grant.owner_id
+                && spent.grant.client_id == selected.grant.client_id
+                && spent.grant.redirect_uri == selected.grant.redirect_uri
+            {
+                spent.grant.until = expires;
+            }
+        }
+        self.persist()?;
+        Ok(Some(expires.timestamp()))
+    }
     fn mint(
         &mut self,
         mut grant: Grant,
@@ -1109,6 +1151,45 @@ impl AuthorizationServer {
         let i = self.inner.lock().unwrap();
         self.pairing_clients_locked(&i, None)
     }
+    // Browser-only opaque identifier: not a token or raw grant-family UUID.
+    fn family_selector(family: Uuid) -> String {
+        STANDARD.encode(digest(&format!("aic-account-family-v1:{family}")))
+    }
+
+    fn account_refresh_families_locked(
+        &self,
+        i: &Inner,
+        account: AccountId,
+    ) -> Result<Vec<(Hash, Stored)>> {
+        let db = i.tokens.db.as_ref().context("tenant store unavailable")?;
+        let db = db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tenant store unavailable"))?;
+        let now = Utc::now();
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (hash, stored) in &i.tokens.refresh {
+            let g = &stored.grant;
+            if g.until <= now
+                || g.scope.to_string() != SCOPE
+                || db.resolve_oauth_subject(&g.owner_id)? != Some(account)
+                || !i
+                    .clients
+                    .get(&g.client_id)
+                    .is_some_and(|c| c.redirects.contains(&g.redirect_uri.to_string()))
+            {
+                continue;
+            }
+            ensure!(
+                seen.insert(stored.family),
+                "duplicate active refresh family"
+            );
+            result.push((*hash, stored.clone()));
+        }
+        result.sort_by_key(|(_, s)| (s.grant.until, s.family));
+        Ok(result)
+    }
+
     // Browser-only active OAuth authorization list. There is no durable
     // authorization issuance timestamp in the historical grant schema.
     pub(crate) fn account_authorized_clients(
@@ -1127,19 +1208,91 @@ impl AuthorizationServer {
             return Ok(None);
         };
         let clients = self.pairing_clients_locked(&i, Some(auth.principal.account_id()))?;
+        let families = self.account_refresh_families_locked(&i, auth.principal.account_id())?;
         Ok(Some(
             clients
                 .into_iter()
                 .map(|c| {
+                    let active: Vec<_> = families
+                        .iter()
+                        .filter(|(_, stored)| stored.grant.client_id == c.client_id)
+                        .map(|(_, stored)| {
+                            json!({
+                                "id": Self::family_selector(stored.family),
+                                "redirect_uri": stored.grant.redirect_uri.to_string(),
+                                "expires_at": stored.grant.until.timestamp()
+                            })
+                        })
+                        .collect();
+                    let expires_at = families
+                        .iter()
+                        .filter(|(_, stored)| stored.grant.client_id == c.client_id)
+                        .map(|(_, stored)| stored.grant.until.timestamp())
+                        .max();
                     json!({
                         "client_id": c.client_id,
                         "client_name_unverified": c.client_name_unverified,
                         "active_redirect_uris": c.active_redirect_uris,
-                        "authorized_at": null
+                        "authorized_at": null,
+                        "expires_at": expires_at,
+                        "grant_families": active
                     })
                 })
                 .collect(),
         ))
+    }
+
+    // The exact active refresh family is revalidated under the same issuer
+    // lock used by refresh and revocation. An expired/revoked family cannot
+    // be recreated by extension; the expected expiry fences stale UI actions.
+    pub(crate) fn extend_account_client(
+        &self,
+        h: &HeaderMap,
+        client: &str,
+        selector: &str,
+        expected_expiry: i64,
+        days: u32,
+    ) -> Result<Option<Option<i64>>> {
+        let mut i = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issuer unavailable"))?;
+        ensure!(
+            self.tenant_mode && i.tokens.healthy,
+            "tenant issuer unavailable"
+        );
+        let Some(auth) = self.browser_auth_locked(&i, h) else {
+            return Ok(None);
+        };
+        let mut values = h.get_all("x-aic-csrf").iter();
+        let valid_csrf = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| bool::from(digest(v).ct_eq(&digest(auth.principal.csrf()))))
+            && values.next().is_none();
+        if !same_origin(self, h) || !valid_csrf {
+            return Ok(None);
+        }
+        if !matches!(days, 7 | 30 | 90)
+            || !crate::device_binding::valid_client_id(client)
+            || selector.len() != 44
+        {
+            return Ok(Some(None));
+        }
+        let families = self.account_refresh_families_locked(&i, auth.principal.account_id())?;
+        let Some((hash, selected)) = families.into_iter().find(|(_, v)| {
+            v.grant.client_id == client
+                && Self::family_selector(v.family) == selector
+                && v.grant.until.timestamp() == expected_expiry
+        }) else {
+            return Ok(Some(None));
+        };
+        let _ = selected; // selection above is exact; TokenStore revalidates the live hash.
+        let expiry = i
+            .tokens
+            .extend_refresh_family(hash, expected_expiry, days)
+            .map_err(|_| anyhow::anyhow!("tenant grant extension unavailable"))?;
+        Ok(Some(expiry))
     }
 
     // Revalidate the browser identity and CSRF under the same issuer lock
@@ -2245,14 +2398,91 @@ async fn decide_inner(
         Err(_) => error(StatusCode::BAD_REQUEST, "invalid_request"),
     }
 }
+// Compatibility for the observed Google Antigravity public OAuth refresh
+// request format. These are exact, explicitly configured DCR callbacks, not
+// self-reported client names or generic domain/origin matches.
+fn antigravity_callback(s: &AuthorizationServer, redirect: &str) -> bool {
+    matches!(
+        redirect,
+        "https://antigravity.google/oauth-callback"
+            | "https://antigravity.google.com/oauth/callback"
+    ) && s.https_redirects.iter().any(|allowed| allowed == redirect)
+}
+
+fn compatible_public_refresh_client(s: &AuthorizationServer, client: &RegisteredClient) -> bool {
+    s.dcr
+        && client.application_type == "web"
+        && !client.id.is_empty()
+        && client.id.len() <= 128
+        && urlsafe(&client.id)
+        && client.redirects.iter().any(|r| antigravity_callback(s, r))
+}
+
+// Public DCR clients have no secret. Some OAuth libraries nevertheless send
+// client_id as HTTP Basic with an empty password. Interpret that exact syntax
+// only as an identifier, never as confidential client authentication.
+fn public_refresh_basic(h: &HeaderMap) -> Option<String> {
+    let mut values = h.get_all(header::AUTHORIZATION).iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() || raw.len() > 192 {
+        return None;
+    }
+    let (scheme, encoded) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") || encoded.is_empty() || encoded.len() > 176 {
+        return None;
+    }
+    let decoded = STANDARD.decode(encoded).ok()?;
+    if STANDARD.encode(&decoded) != encoded {
+        return None;
+    }
+    let (id, password) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+    (!id.is_empty() && id.len() <= 128 && urlsafe(id) && password.is_empty()).then(|| id.to_owned())
+}
+
+fn compatible_refresh_grant(
+    s: &AuthorizationServer,
+    client: &RegisteredClient,
+    stored: &Stored,
+) -> bool {
+    let grant = &stored.grant;
+    grant.client_id == client.id
+        && grant.scope.to_string() == SCOPE
+        && grant.until > Utc::now()
+        && client
+            .redirects
+            .iter()
+            .any(|r| r == grant.redirect_uri.as_str())
+        && antigravity_callback(s, grant.redirect_uri.as_str())
+}
+
 async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) -> Response {
-    let Some(p) = form(&h, &body) else {
+    let Some(mut p) = form(&h, &body) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    if h.contains_key(header::AUTHORIZATION) || getp(&p, "resource") != s.resource {
+    let is_refresh = getp(&p, "grant_type") == "refresh_token";
+    let compatibility = !p.contains_key("resource") || h.contains_key(header::AUTHORIZATION);
+    // An explicit empty/mismatched resource is never implicit. Duplicate
+    // fields are already rejected by form()/parameters().
+    if (p.contains_key("resource") && getp(&p, "resource") != s.resource)
+        || (compatibility && !is_refresh)
+    {
         return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
     }
-    if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
+    if compatibility {
+        if h.contains_key(header::AUTHORIZATION) {
+            let Some(id) = public_refresh_basic(&h) else {
+                return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
+            };
+            if p.contains_key("client_id") && getp(&p, "client_id") != id {
+                return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
+            }
+            p.insert("client_id".into(), id);
+        }
+        // This issuer has exactly one fixed resource. Inference is restricted
+        // further below to a live/spent grant bound to an exact allowed callback.
+        p.entry("resource".into())
+            .or_insert_with(|| s.resource.clone());
+    } else if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
         return r;
     }
     let Some(client) = s
@@ -2263,10 +2493,19 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         .get(getp(&p, "client_id"))
         .cloned()
     else {
-        return error(StatusCode::BAD_REQUEST, "invalid_client");
+        return error(
+            StatusCode::BAD_REQUEST,
+            if compatibility {
+                "invalid_client_or_resource"
+            } else {
+                "invalid_client"
+            },
+        );
     };
+    if compatibility && !compatible_public_refresh_client(&s, &client) {
+        return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
+    }
     let grant_type = getp(&p, "grant_type");
-    let is_refresh = grant_type == "refresh_token";
     if is_refresh {
         if !exactly(
             &p,
@@ -2303,6 +2542,18 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    // Pass a single normalized public client ID/resource to Oxide Auth only
+    // for the compatible refresh shape; the standard flow is byte-for-byte
+    // unchanged. Never forward the Basic header as client authentication.
+    let body = if compatibility {
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in &p {
+            encoded.append_pair(name, value);
+        }
+        Bytes::from(encoded.finish())
+    } else {
+        body
+    };
     let req = Request::builder()
         .method("POST")
         .uri("/token")
@@ -2326,6 +2577,20 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         );
     }
     let result = if is_refresh {
+        if compatibility {
+            let hash = digest(getp(&p, "refresh_token"));
+            // A live refresh or tracked spent refresh must already be bound to
+            // this exact registered client, owner grant, scope and approved
+            // callback. A spent match proceeds to existing replay revocation.
+            if tokens
+                .refresh
+                .get(&hash)
+                .or_else(|| tokens.spent.get(&hash))
+                .is_none_or(|stored| !compatible_refresh_grant(&s, &client, stored))
+            {
+                return error(StatusCode::BAD_REQUEST, "invalid_grant");
+            }
+        }
         match tokens.replay(getp(&p, "refresh_token"), &client.id) {
             Ok(true) => return error(StatusCode::BAD_REQUEST, "invalid_grant"),
             Ok(false) => {}
@@ -2550,6 +2815,44 @@ mod tests {
         }
     }
     #[test]
+    fn public_basic_is_only_one_exact_empty_password_identifier() {
+        let mut h = HeaderMap::new();
+        assert!(public_refresh_basic(&h).is_none());
+        let value = format!("Basic {}", STANDARD.encode("public-client:"));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&value).unwrap(),
+        );
+        assert_eq!(public_refresh_basic(&h).as_deref(), Some("public-client"));
+        h.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&value).unwrap(),
+        );
+        assert!(public_refresh_basic(&h).is_none());
+        for raw in [
+            "public-client:password",
+            "public-client",
+            ":",
+            "http://foreign.invalid/id:",
+            "client space:",
+            "a::",
+        ] {
+            let v = format!("Basic {}", STANDARD.encode(raw));
+            h.insert(header::AUTHORIZATION, HeaderValue::from_str(&v).unwrap());
+            assert!(public_refresh_basic(&h).is_none(), "{raw}");
+        }
+        for raw in [
+            "Bearer abc",
+            "Basic !!!!",
+            "Basic  YTo=",
+            "Basic YTo",
+            "Basic YTo==",
+        ] {
+            h.insert(header::AUTHORIZATION, HeaderValue::from_static(raw));
+            assert!(public_refresh_basic(&h).is_none(), "{raw}");
+        }
+    }
+    #[test]
     fn expired_code_cannot_be_redeemed() {
         let mut codes = CodeStore::default();
         let code = codes.authorize(grant()).unwrap();
@@ -2578,6 +2881,54 @@ mod tests {
             .until = Utc::now() - Duration::seconds(1);
         assert!(tokens.recover_refresh(&refresh).unwrap().is_none());
         assert!(tokens.refresh(&refresh, grant()).is_err());
+    }
+    #[test]
+    fn extension_preserves_access_expiry_and_spent_replay_defense() {
+        let mut tokens = TokenStore::default();
+        let first = tokens.issue(grant()).unwrap();
+        let first_refresh = first.refresh.unwrap();
+        let second = tokens.refresh(&first_refresh, grant()).unwrap();
+        let live = second.refresh.unwrap();
+        let hash = digest(&live);
+        let prior = tokens.refresh.get(&hash).unwrap().grant.until.timestamp();
+        let access_expiry = tokens.recover_token(&second.token).unwrap().unwrap().until;
+        let unrelated = tokens.issue(grant()).unwrap().refresh.unwrap();
+        let other_expiry = tokens.recover_refresh(&unrelated).unwrap().unwrap().until;
+        assert_eq!(tokens.extend_refresh_family(hash, prior, 8).unwrap(), None);
+        let new = tokens
+            .extend_refresh_family(hash, prior, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(new, prior + 7 * 86400);
+        assert_eq!(
+            tokens
+                .spent
+                .get(&digest(&first_refresh))
+                .unwrap()
+                .grant
+                .until
+                .timestamp(),
+            new
+        );
+        assert_eq!(
+            tokens.recover_token(&second.token).unwrap().unwrap().until,
+            access_expiry
+        );
+        assert_eq!(
+            tokens.recover_refresh(&unrelated).unwrap().unwrap().until,
+            other_expiry
+        );
+        assert_eq!(tokens.extend_refresh_family(hash, prior, 7).unwrap(), None);
+        assert!(tokens.replay(&first_refresh, "fixture-client").unwrap());
+        assert!(tokens.recover_refresh(&live).unwrap().is_none());
+        assert_eq!(tokens.extend_refresh_family(hash, new, 30).unwrap(), None);
+        let other = digest(&unrelated);
+        tokens.refresh.get_mut(&other).unwrap().grant.until = Utc::now() - Duration::seconds(1);
+        let expired = tokens.refresh.get(&other).unwrap().grant.until.timestamp();
+        assert_eq!(
+            tokens.extend_refresh_family(other, expired, 7).unwrap(),
+            None
+        );
     }
     #[test]
     fn custom_grant_days_bounded_and_applied() {

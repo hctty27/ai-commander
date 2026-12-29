@@ -35,6 +35,24 @@ const zh={
   "Authorized clients": "已授权客户端",
   "Authorized": "已授权",
   "Client details": "客户端详情",
+  "Latest expiry: {time}": "最晚到期：{time}",
+  "Client details for {name}": "{name} 的客户端详情",
+  "Device details for {name}": "{name} 的设备详情",
+  "Expires {time}": "到期时间：{time}",
+  "{days} days remaining": "剩余 {days} 天",
+  "Authorization expiry unknown": "授权期限未知",
+  "Extend authorization": "延长授权",
+  "Keep the same authorization for {name}. Maximum validity is 90 days from today.": "继续为 {name} 保留原授权，有效期最长为从今天起 90 天。",
+  "Extend by": "延长时间",
+  "{days} days": "{days} 天",
+  "New expiration: {time}": "新的到期时间：{time}",
+  "Authorization changed. Refresh and try again.": "授权状态已变更，请刷新后重试。",
+  "Authorization extended": "已延长授权",
+  "OS not reported": "系统未上报",
+  "Device details": "设备详情",
+  "Last connection event: {time}": "最后连接记录：{time}",
+  "Last connection event unknown": "连接记录未知",
+  "Use ai-commander update once to {version}": "请执行 ai-commander update 更新至 {version}",
   "Authorized at {time}": "授权时间：{time}",
   "Loading authorized clients…": "正在加载已授权客户端…",
   "Could not load authorized clients": "无法加载已授权客户端",
@@ -49,6 +67,7 @@ const zh={
   "Copy command": "复制命令",
   "Copy the command from the field": "复制失败，请手动复制命令",
   "Verify the device": "验证设备",
+  "Please wait…": "请稍候…",
   "Enter the code shown on your device.": "输入设备显示的验证码。",
   "Verification code": "验证码",
   "Enter the verification code.": "请输入验证码。",
@@ -244,8 +263,8 @@ function deviceRelease(d){
  if(tag.channel==='Stable'){
   const stable={label:t('{version} · {channel}',{version:d.release_version,channel:t(tag.channel)})};
   const manual=parseReleaseTag(d.manual_update_version);
-  if(d.platform==='windows'&&!d.update&&manual?.channel==='Stable'&&compareReleaseTags(tag,manual)<0){
-   stable.status=t('Use the tray to update once to {version}',{version:d.manual_update_version});
+  if((d.platform==='windows'||d.platform==='linux')&&!d.update&&manual?.channel==='Stable'&&compareReleaseTags(tag,manual)<0){
+   stable.status=t(d.platform==='windows'?'Use the tray to update once to {version}':'Use ai-commander update once to {version}',{version:d.manual_update_version});
   }
   return stable;
  }
@@ -338,6 +357,18 @@ async function revokeAuthorizedClient(client){
  }catch(e){if(epoch===sessionEpoch)showError(e)}
  finally{clearTimeout(deadline)}
  if(epoch===sessionEpoch)await refreshAuthorizedClients(epoch);
+}
+async function extendAuthorizedClient(client,family,days){
+ const epoch=sessionEpoch;
+ if(!loggedIn()||!accountCapabilities.authorizedClients||!authorizedClientRows.some(row=>row.client_id===client.client_id&&row.grant_families.some(g=>g.id===family.id&&g.expires_at===family.expires_at)))return false;
+ const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),15000);
+ try{
+   const result=await request('/account/clients/extend','POST',{client_id:client.client_id,family_id:family.id,expected_expires_at:family.expires_at,days},controller.signal,epoch);
+   ensureSession(epoch);
+   if(!Number.isSafeInteger(result?.expires_at)||result.expires_at<=family.expires_at)throw new UiError('Unexpected response');
+   message('Authorization extended');return true;
+ }catch(e){if(epoch===sessionEpoch)showError(e);return false}
+ finally{clearTimeout(deadline);if(epoch===sessionEpoch)await refreshAuthorizedClients(epoch)}
 }
 function invalidateSession(){
  sessionController.abort();sessionController=new AbortController();sessionEpoch++;
@@ -509,12 +540,12 @@ function emailViewChanged(view){
 $('retry').onclick=initAuth;
 const pairView=mountPairPanel(locale,t,configuredInstallCommands,
  code=>request('/device/verify','POST',{user_code:code}),
- async (code,access)=>{const epoch=sessionEpoch;const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(!full&&access!==undefined)throw new UiError('Unexpected response');const body={user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body,undefined,epoch);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');await refresh(undefined,epoch)},
+ async (code,access)=>{const epoch=sessionEpoch;const full=access===FULL_ACCOUNT||access===FULL_ROOT;if(!full&&access!==undefined)throw new UiError('Unexpected response');const body={user_code:code};if(access===FULL_ROOT)body.requested_access=FULL_ROOT;const result=await request('/device/approve','POST',body,undefined,epoch);if(!result||result.approved!==true||result.requested_access!==access)throw new UiError('Unexpected response');message('Authorized. Waiting for the device to connect.');try{await refresh(undefined,epoch)}catch(e){if(epoch===sessionEpoch)showError(e)}},
  async command=>{try{await navigator.clipboard.writeText(command);clearMatchingMessage('Copy the command from the field');return true}catch{message('Copy the command from the field',true);return false}},
- showError,
- key=>{if(key)message(key,true);else {clearMatchingMessage('Enter the verification code.');clearMatchingMessage('Use the 12-character code (0–9, A–F).')}});
+ error=>error instanceof StaleSession?'':t(error instanceof UiError?error.key:'Request failed. Please try again.',error instanceof UiError?error.values:{}),
+ ()=>{});
 const connectorView=mountConnector(locale,t,async endpoint=>{try{await navigator.clipboard.writeText(endpoint);clearMatchingMessage('Copy the URL from the field');return true}catch{message('Copy the URL from the field',true);return false}});
-const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient);
+const authorizedClientView=mountAuthorizedClients(locale,t,()=>void refreshAuthorizedClients().catch(e=>showError(e)),revokeAuthorizedClient,extendAuthorizedClient);
 const accountViews=mountAccountViews(locale,emailSubmit,googleLink,key=>{message(key,true);if(key==='Sign out before switching accounts.')$('retry').hidden=false},clearMatchingMessage,()=>void initAuth(),emailViewChanged);
 const initialTheme=readTheme();
 applyTheme(initialTheme,false);

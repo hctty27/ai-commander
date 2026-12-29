@@ -194,7 +194,22 @@ impl Channel {
         session
             .begin(frame, now()?, Instant::now())
             .map_err(anyhow::Error::msg)?;
-        let envelope = fetch("/install/official-release.json", MAX_SIGNED_MANIFEST).await?;
+        let UpdateFrame::Prepare { intent } = frame else {
+            anyhow::bail!("expected prepare");
+        };
+        let path = if intent.version > StableVersion::parse("v0.3.9").map_err(anyhow::Error::msg)? {
+            let platform = match self.platform {
+                ReleasePlatform::Linux => "linux",
+                ReleasePlatform::Windows => "windows",
+            };
+            format!(
+                "/install/{}/manifest/{platform}",
+                intent.version.canonical()
+            )
+        } else {
+            "/install/official-release.json".to_string()
+        };
+        let envelope = fetch(&path, MAX_SIGNED_MANIFEST).await?;
         let release = verify_release(
             &envelope,
             &self.policy.key,
@@ -203,9 +218,6 @@ impl Channel {
             self.floor,
         )
         .map_err(anyhow::Error::msg)?;
-        let UpdateFrame::Prepare { intent } = frame else {
-            anyhow::bail!("expected prepare");
-        };
         ensure!(
             release.manifest_sha256() == intent.manifest_sha256
                 && release.sequence() == intent.sequence

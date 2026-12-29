@@ -22,9 +22,9 @@ export function match(request, host=HOST) {
       request.headers.has("If-None-Match") || request.headers.has("If-Modified-Since")) return;
   const [, install, version, name, filename, extra] = u.pathname.split("/");
   if (install !== "install" || !versionParts(version) || extra !== undefined) return;
-  if (filename === undefined && scripts.has(name)) return {version, key: version + "/" + name, mime:"text/plain; charset=utf-8"};
+  if (filename === undefined && scripts.has(name)) return {version, component: name === "linux.sh" ? "linux" : "windows", key: version + "/" + name, mime:"text/plain; charset=utf-8"};
   if (name === "packages" && suffixes.some(s => filename === "ai-commander-" + version + "-" + s))
-    return {version, key: version + "/packages/" + filename, mime:"application/octet-stream"};
+    return {version, component: filename.endsWith("-server.tar.gz") ? "cloud" : filename.endsWith(".zip") ? "windows" : "linux", key: version + "/packages/" + filename, mime:"application/octet-stream"};
 }
 function noStore(response) {
   const headers = new Headers(response.headers);
@@ -40,7 +40,10 @@ export async function serve(request, env, ctx, origin=fetch, edgeCache=caches.de
   // Always use the live Cloud release metadata, never an R2 latest pointer.
   // On rollback, including a cache hit from a later release, fall back to Cloud.
   try {
-    const meta = await origin(new Request("https://" + host + "/install/linux-release.json", {cache:"no-store", redirect:"manual"}));
+    let meta = await origin(new Request("https://" + host + "/install/" + item.component + "-release.json", {cache:"no-store", redirect:"manual"}));
+    // Frozen unified Cloud releases did not expose the Cloud-specific route.
+    if (item.component === "cloud" && (!meta.ok || !meta.headers.get("Content-Type")?.startsWith("application/json")) && isActivated(item.version, "v0.3.9"))
+      meta = await origin(new Request("https://" + host + "/install/linux-release.json", {cache:"no-store", redirect:"manual"}));
     if (!meta.ok || !meta.headers.get("Content-Type")?.startsWith("application/json")) return origin(request);
     const active = await meta.json();
     if (!isActivated(item.version, active.version)) return origin(request);

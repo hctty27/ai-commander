@@ -238,7 +238,7 @@ impl<'a, E: LocalEngine> Session<'a, E> {
                 json!({
                     "protocolVersion":self.version,
                     "capabilities":{"tools":{}},
-                    "serverInfo":{"name":"ai-commander-local","version":env!("CARGO_PKG_VERSION")},
+                    "serverInfo":{"name":"ai-commander-local","version":option_env!("AIC_RELEASE_VERSION").and_then(|v| v.strip_prefix('v')).unwrap_or(env!("CARGO_PKG_VERSION"))},
                     "instructions":"Local stdio tools use the locally authorized OS account. No cloud pairing or device routing."
                 }),
             )));

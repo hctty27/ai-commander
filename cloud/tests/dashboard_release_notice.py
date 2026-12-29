@@ -64,7 +64,7 @@ def check(page, lang, width):
     zh=lang=="zh-CN"
     for name,version,status in CASES:
         version_box=row(name).locator(".row-version")
-        text=version_box.text_content()
+        text=version_box.locator(".version-label").text_content()
         if name in ["unknown","invalid","injection","oversize","offline"]:
             # WebKit innerText on a flex container appends a layout newline.
             # Assert exact DOM text AND no extra status/link elements instead.
@@ -77,6 +77,8 @@ def check(page, lang, width):
         else:
             assert version in text,(name,text)
             assert ("设备自报" if zh else "Device-reported") in text
+    if not row("older").locator(".version-update").is_visible():
+        row("older").locator(".device-menu summary").click()
     assert row("older").locator(".version-update").get_attribute("href")==RELEASE
     assert ("可升级预览版" if zh else "Preview update available") in row("older").inner_text()
     assert ("仅支持手动升级" if zh else "Manual upgrade only") in row("older").inner_text()

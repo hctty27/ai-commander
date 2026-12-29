@@ -75,7 +75,7 @@ def b64decode(s):
     return value
 
 
-def parse_release(envelope, public, version):
+def parse_release(envelope, public, version, platforms=("linux", "windows")):
     require(len(envelope) <= 32768, "manifest too large")
     signed = json.loads(envelope)
     require(set(signed) == {"payload", "signature"}, "bad envelope")
@@ -87,7 +87,7 @@ def parse_release(envelope, public, version):
             "signed release identity mismatch")
     require(0 < manifest["published_at"] < manifest["expires_at"], "bad signed release time")
     artifacts = {a["platform"]: a for a in manifest["artifacts"]}
-    require(len(manifest["artifacts"]) == 2 and set(artifacts) == {"linux", "windows"}, "bad platforms")
+    require(len(manifest["artifacts"]) == len(platforms) and set(artifacts) == set(platforms), "bad platforms")
     for platform, artifact in artifacts.items():
         require(artifact["arch"] == "x86_64", "bad arch")
         members = ("archive", "agent") if platform == "linux" else ("archive", "agent", "tray", "boot_helper")

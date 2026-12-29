@@ -54,3 +54,19 @@ test("custom host remains explicit and uses its own live metadata", async () => 
     },{match:async()=>null});
   assert.equal(await returned.text(),"fallback");
 });
+
+test("platform release activation is independent, including previously cached bytes",async()=>{
+  const versions={linux:"v0.3.10",windows:"v0.3.9",cloud:"v0.3.11"};
+  const reads=[];
+  const origin=async request=>{
+    const m=new URL(request.url).pathname.match(/^\/install\/(linux|windows|cloud)-release\.json$/);
+    return m?Response.json({version:versions[m[1]]}):new Response("origin",{status:404});
+  };
+  const env={RELEASES:{get:async key=>{reads.push(key);return {size:2,body:"ok",customMetadata:{sha256:"a".repeat(64)}};}}};
+  const cache={match:async()=>null,put:async()=>{}},ctx={waitUntil(){}};
+  assert.equal(await (await serve(req("/install/v0.3.10/linux.sh"),env,ctx,origin,cache)).text(),"ok");
+  assert.equal((await serve(req("/install/v0.3.10/windows.ps1"),env,ctx,origin,cache)).status,404);
+  assert.equal(await (await serve(req("/install/v0.3.11/packages/ai-commander-v0.3.11-linux-x86_64-server.tar.gz"),env,ctx,origin,cache)).text(),"ok");
+  assert.equal((await serve(req("/install/v0.3.11/linux.sh"),env,ctx,origin,cache)).status,404);
+  assert.equal(reads.length,2);
+});

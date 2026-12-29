@@ -771,6 +771,10 @@ impl Relay {
                 get(release_channel::windows_metadata).head(reject_install_head),
             )
             .route(
+                "/install/cloud-release.json",
+                get(release_channel::cloud_metadata).head(reject_install_head),
+            )
+            .route(
                 "/install/linux-release.json",
                 get(release_channel::linux_metadata).head(reject_install_head),
             )
@@ -803,6 +807,10 @@ impl Relay {
                 .route(
                     "/install/official-release.json",
                     get(release_channel::envelope).head(reject_install_head),
+                )
+                .route(
+                    "/install/{version}/manifest/{platform}",
+                    get(release_channel::component_envelope).head(reject_install_head),
                 )
                 .route(
                     "/install/{version}/packages/{name}",
@@ -870,6 +878,24 @@ impl Relay {
     }
     fn list_scoped(&self, scope: Scope) -> Value {
         let i = self.inner.lock().unwrap();
+        // Retained connection audit information, not a heartbeat. Show it only
+        // for offline devices; if unavailable the dashboard labels it unknown.
+        let mut latest = HashMap::new();
+        if i.devices
+            .values()
+            .any(|d| d.scope == scope && !d.revoked && d.conn.is_none())
+        {
+            if let Ok(rows) = audit_rows(&i, scope) {
+                for entry in rows.into_iter().rev() {
+                    if entry.event == "agent_connection"
+                        && matches!(entry.outcome.as_str(), "online" | "offline")
+                        && let Some(id) = entry.device
+                    {
+                        latest.entry(id).or_insert(entry.time);
+                    }
+                }
+            }
+        }
         json!(
             i.devices
                 .iter()
@@ -900,6 +926,9 @@ impl Relay {
                         }) {
                             row["manual_update_version"] = json!(version);
                         }
+                    }
+                    if !(d.wire_ready() && d.conn.is_some()) {
+                        row["last_connection_event_at_unix_seconds"] = json!(latest.get(id));
                     }
                     d.display_metadata(&mut row);
                     if let Some(platform) = d.platform {
@@ -5965,6 +5994,11 @@ mod device_release_notice_tests {
                     if let Some(platform) = expected {
                         exact["platform"] = json!(platform);
                     }
+                    let last = current["last_connection_event_at_unix_seconds"]
+                        .as_u64()
+                        .expect("retained disconnect observation");
+                    assert!(last > 0);
+                    exact["last_connection_event_at_unix_seconds"] = json!(last);
                     assert_eq!(current, exact);
                     break;
                 }

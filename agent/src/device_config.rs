@@ -123,7 +123,7 @@ impl DeviceConfig {
     pub fn base(&self, root: &Path, write_enabled: bool, commands_enabled: bool) -> Value {
         let prefs = *self.values();
         json!({
-            "version":env!("CARGO_PKG_VERSION"),
+            "version":option_env!("AIC_RELEASE_VERSION").and_then(|v| v.strip_prefix('v')).unwrap_or(env!("CARGO_PKG_VERSION")),
             "blockedCommands":["All commands except exact device-local approvals"],
             "allowedDirectories":[root],
             "defaultShell":DEFAULT_SHELL,
