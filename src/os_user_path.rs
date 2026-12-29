@@ -9,7 +9,7 @@ mod platform;
 #[cfg(windows)]
 #[path = "os_user_path_windows.rs"]
 mod platform;
-pub(crate) use platform::OsUserPathContext;
+pub(crate) use platform::{OsUserPathContext, TransferTemp};
 #[cfg(windows)]
 pub(crate) use platform::WindowsOsUserTextOrigin;
 
