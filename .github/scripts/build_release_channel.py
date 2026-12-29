@@ -162,7 +162,7 @@ def render_linux(version, artifact, old_hashes):
         # Only future installers with the separately negotiated standing
         # policy may offer enrollment during an explicitly approved local
         # install/upgrade/re-pair. Prior release snapshots remain immutable.
-        sharing = (ROOT / "scripts/release-templates/owner-sharing-linux.sh").read_text().rstrip()
+        sharing = (ROOT / "scripts/release-templates/owner-sharing-linux.sh").read_text(encoding="utf-8").rstrip()
         text = replace_exact(text, "confirm_local_operation() {", sharing + "\nconfirm_local_operation() {\n    ownership_sharing_notice")
         text = replace_exact(text, """        'Verified OS-user pairing status: paired.')
             if [ "$was_running" = 1 ]; then""", """        'Verified OS-user pairing status: paired.')
@@ -321,7 +321,7 @@ def render_windows(version, artifact, source, old):
     if numbers(version) >= numbers("v0.3.4"):
         text = add_windows_legacy_acl_migration(text)
     if numbers(version) > numbers("v0.3.11"):
-        sharing = (ROOT / "scripts/release-templates/owner-sharing-windows.ps1").read_text().rstrip()
+        sharing = (ROOT / "scripts/release-templates/owner-sharing-windows.ps1").read_text(encoding="utf-8").rstrip()
         text = replace_exact(text, "function ConfirmLocalOperation([string]$operation){", sharing + "\nfunction ConfirmLocalOperation([string]$operation){")
         # Paired no-op and standalone startup repair must not implicitly
         # expand authority. Only the explicitly disclosed local operations

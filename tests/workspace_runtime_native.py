@@ -128,7 +128,7 @@ class Proof:
                     assert self.headers.get_all("x-aic-handshake")==["full_grant_runtime_v1"]
                     assert self.headers.get_all("x-aic-workspace-runtime")==["owner_managed_workspace_runtime_v2"]
                     scenario=proof.scenario
-                    assert scenario in ("old","none","shared","old-with-policy","denied","revoked","expired","active-revoked")
+                    assert scenario in ("old","none","shared","wrong-withdraw-mask","old-with-policy","denied","revoked","expired","active-revoked")
                     proof.socket_count+=1
                     accept=base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"]+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
                     self.send_response(101);self.send_header("Upgrade","websocket");self.send_header("Connection","Upgrade");self.send_header("Sec-WebSocket-Accept",accept)
@@ -150,10 +150,10 @@ class Proof:
                         f=self.recv();assert f==dict(stamp,type="owner_sharing_policy_none_v2")
                         self.send(dict(stamp,type="owner_sharing_policy_none_ack_v2"))
                         offer(proof.consent,False)
-                    elif scenario in ("shared","denied","active-revoked"):
+                    elif scenario in ("shared","denied","active-revoked","wrong-withdraw-mask"):
                         f=self.recv();assert f==dict(stamp,type="owner_sharing_policy_offer_v2",policy=proof.policy)
-                        self.send(dict(f,type="owner_sharing_policy_ack_v2",accepted=scenario in ("shared","active-revoked")))
-                        offer(proof.consent,scenario in ("shared","active-revoked"))
+                        self.send(dict(f,type="owner_sharing_policy_ack_v2",accepted=scenario in ("shared","active-revoked","wrong-withdraw-mask")))
+                        offer(proof.consent,scenario in ("shared","active-revoked","wrong-withdraw-mask"))
                     def actor_key(authority):return {k:v for k,v in authority.items() if k!="expires_at"}
                     def withdraw(kind,**fields):
                         packet=dict(stamp,type=f"workspace_{kind}_withdraw_v2",withdrawal_id=ident(),**fields)
@@ -197,6 +197,14 @@ class Proof:
                         assert not (proof.root/"cwd"/"denied.txt").exists()
                         proof.result.append(scenario+" cross-workspace dispatch refused")
                         return
+                    elif scenario=="wrong-withdraw-mask":
+                        rd=auth()
+                        assert "WORKSPACE SENTINEL" in str(ok("read_file",{"path":str(proof.root/"cwd"/"fixture.txt")},rd))
+                        wrong=actor_key(dict(rd,permission_mask=6))
+                        self.send(dict(stamp,type="workspace_actor_withdraw_v2",withdrawal_id=ident(),actor_key=wrong))
+                        assert self.recv() is None,"modified actor-key withdrawal must not be acknowledged"
+                        proof.result.append("wrong active actor withdrawal mask refused and generation closed")
+                        return
                     elif scenario=="active-revoked":
                         rd=auth()
                         assert "WORKSPACE SENTINEL" in str(ok("read_file",{"path":str(proof.root/"cwd"/"fixture.txt")},rd))
@@ -225,7 +233,13 @@ class Proof:
                         duplicate=ident()
                         ok("write_file",{"path":path,"mode":"append","content":"!"},full,job_id=duplicate)
                         ok("write_file",{"path":path,"mode":"append","content":"BAD"},full,False,job_id=duplicate)
+                        ok("write_file",{"path":path,"mode":"append","content":"LEGACY-REPLAY"},expected=False,job_id=duplicate)
                         assert pathlib.Path(path).read_text()=="SHARED!"
+                        personal_id=ident()
+                        personal_path=str(proof.root/"cwd"/"personal-replay.txt")
+                        ok("write_file",{"path":personal_path,"mode":"rewrite","content":"PERSONAL"},job_id=personal_id)
+                        ok("write_file",{"path":personal_path,"mode":"append","content":"WORKSPACE-REPLAY"},full,False,job_id=personal_id)
+                        assert pathlib.Path(personal_path).read_text()=="PERSONAL"
                         search=ok("start_search",{"path":str(proof.root/"cwd"),"pattern":"fixture","searchType":"files"},rd)
                         sid=search["structuredContent"]["sessionId"]
                         ok("get_more_search_results",{"sessionId":sid,"offset":0,"length":10},full,False)
@@ -331,7 +345,7 @@ def main():
                 # disposable test record, never any real device receipt.
                 policy_path.write_text(json.dumps(record),encoding="utf-8");protect(policy_path)
             record=None
-            for scenario in ("old","none","shared","old-with-policy","denied","revoked","expired","active-revoked"):
+            for scenario in ("old","none","shared","wrong-withdraw-mask","old-with-policy","denied","revoked","expired","active-revoked"):
                 proof.scenario=scenario
                 if scenario=="old":
                     unavailable=subprocess.run(enable_args,env=env,capture_output=True,text=True,timeout=30)
@@ -359,7 +373,7 @@ def main():
                 assert pair_path.read_bytes()==pair_raw
                 check(bool(proof.result),proof.result.pop(0))
             check(proof.owner_queries==3,"only explicit local enrollment requested; unsupported old Cloud preserved pairing")
-            check(proof.pair_count==1 and proof.socket_count==8,"native exact pairing preserved across all enterprise/legacy sessions")
+            check(proof.pair_count==1 and proof.socket_count==9,"native exact pairing preserved across all enterprise/legacy sessions")
         finally:proof.stop()
     print("PASS ordinary native workspace runtime proof complete",flush=True)
 

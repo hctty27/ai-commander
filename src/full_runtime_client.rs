@@ -770,7 +770,7 @@ async fn run_session(
     // A scoped core owns only its own process/search handles and history.
     // Never allow a shared actor to dispatch into the personal kernel.
     let mut workspace_kernels: HashMap<WorkspaceActorKey, OsUserKernel> = HashMap::new();
-    let mut workspace_ids = HashSet::new();
+    let mut sharing_session_job_ids = HashSet::new();
     let mut projections: HashMap<Uuid, WorkspaceConsent> = HashMap::new();
     let mut withdrawn_projections: HashMap<ProjectionIdentity, WorkspaceConsent> = HashMap::new();
     let mut withdrawn_actors: HashSet<WorkspaceActorKey> = HashSet::new();
@@ -950,6 +950,7 @@ async fn run_session(
                             }
                             WorkspaceInvalidationFrame::ActorWithdraw{withdrawal_id,actor_key,..}=>{
                                 ensure!(projections.get(&actor_key.workspace_id).is_some_and(|c|key_matches_projection(&actor_key,c)) || withdrawn_projections.get(&key_projection(&actor_key)).is_some_and(|c|key_matches_projection(&actor_key,c)),"workspace actor withdrawal not exact projection");
+                                ensure!(!workspace_kernels.keys().any(|key|same_actor_epoch(key,&actor_key) && key!=&actor_key),"workspace actor withdrawal key not exact active actor");
                                 if let Some(scoped)=workspace_kernels.get(&actor_key) {scoped.disconnect()?;}
                                 workspace_kernels.remove(&actor_key);
                                 withdrawn_actors.insert(actor_key.clone());
@@ -976,15 +977,15 @@ async fn run_session(
                             }
                             Err(error)=>return Err(wire_error(error)),
                         }
-                        if workspace_ids.contains(&id) {
+                        if sharing_session_job_ids.contains(&id) {
                             workspace_reply(&mut socket,signals,&stamp,id,shared.authority,
                                 fail("duplicate workspace job ID; not executed again")).await?;
                             continue;
                         }
-                        if workspace_ids.len()>=65536 {
+                        if sharing_session_job_ids.len()>=65536 {
                             return Err(interrupted(RuntimeExit::Retry));
                         }
-                        workspace_ids.insert(id);
+                        sharing_session_job_ids.insert(id);
                         let now=workspace_consent::unix_now()?;
                         let active=projections.get(&shared.authority.workspace_id);
                         if !active.is_some_and(|c|policy.accepts(c,now) && shared.valid_for(&stamp,c,now)) {
@@ -1035,6 +1036,17 @@ async fn run_session(
                             continue;
                         }
                         Err(error)=>return Err(wire_error(error)),
+                    }
+                    // A negotiated active standing policy shares one bounded
+                    // replay domain across personal and enterprise envelopes.
+                    // Legacy/no-policy sessions keep the original transcript.
+                    if workspace.is_some() {
+                        if sharing_session_job_ids.contains(&job.id) {
+                            reply(&mut socket,signals,&stamp,job.id,fail("duplicate runtime job ID; not executed again")).await?;
+                            continue;
+                        }
+                        if sharing_session_job_ids.len()>=65536 {return Err(interrupted(RuntimeExit::Retry));}
+                        sharing_session_job_ids.insert(job.id);
                     }
                     let verified=VerifiedFullJob{stamp:stamp.clone(),job};
                     let result=kernel.invoke(&verified);

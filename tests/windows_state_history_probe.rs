@@ -16,6 +16,8 @@ mod wire {
     pub use ai_commander::wire::*;
 }
 
+#[cfg(windows)]
+use ai_commander::workspace_consent;
 use ai_commander::{local_policy, process};
 use history::History;
 use serde_json::{Value, json};
