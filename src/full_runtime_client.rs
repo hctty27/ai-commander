@@ -12,13 +12,14 @@ use crate::{
     tools::OsUserKernel,
     wire::{
         CLOSE_REVOKED, CLOSE_SHUTDOWN, DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION,
-        FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_HEADER,
-        FILE_TRANSFER_MAX_FRAME, FILE_TRANSFER_VERSION, FULL_GRANT_HANDSHAKE_HEADER,
-        FULL_RUNTIME_CAPABILITIES_V1, FULL_RUNTIME_HANDSHAKE_MAX_FRAME,
-        FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS, FULL_RUNTIME_HANDSHAKE_VERSION,
-        FULL_RUNTIME_MAX_FRAME, FileTransferErrorCode, FileTransferOperation, FileTransferRequest,
-        FullRuntimeContract, FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
-        FullRuntimeTranscript, FullRuntimeWireError, fail, secret,
+        FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
+        FILE_TRANSFER_CAPACITY_VERSION, FILE_TRANSFER_HEADER, FILE_TRANSFER_MAX_FRAME,
+        FILE_TRANSFER_VERSION, FULL_GRANT_HANDSHAKE_HEADER, FULL_RUNTIME_CAPABILITIES_V1,
+        FULL_RUNTIME_HANDSHAKE_MAX_FRAME, FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS,
+        FULL_RUNTIME_HANDSHAKE_VERSION, FULL_RUNTIME_MAX_FRAME, FileTransferErrorCode,
+        FileTransferOperation, FileTransferProgress, FileTransferRequest, FullRuntimeContract,
+        FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
+        FullRuntimeTranscript, FullRuntimeWireError, fail, file_transfer_sequence, secret,
     },
 };
 use ai_commander_protocol::official_update::{
@@ -496,7 +497,11 @@ async fn dispatch_transfer(
     queued: &mut VecDeque<Message>,
     input: TransferInput,
 ) -> Result<()> {
-    let context = input.context()?;
+    let extended = transfers
+        .as_ref()
+        .context("file transfer not negotiated")?
+        .extended();
+    let context = input.context(extended)?;
     ensure!(
         context.matches_stamp(stamp),
         "file transfer session binding refused"
@@ -510,6 +515,14 @@ async fn dispatch_transfer(
     }
     let flag = runtime.flag();
     let active_id = runtime.active_id();
+    let progress = runtime.progress();
+    if let Some(p) = &progress {
+        p.reset();
+    }
+    let mut last_progress = 0u64;
+    let mut progress_tick = tokio::time::interval(Duration::from_secs(2));
+    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut queued_request = file_transfer_sequence(context.request_id).unwrap_or(0);
     let job_context = context.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
         let packet = runtime.execute(input, job_context);
@@ -521,6 +534,26 @@ async fn dispatch_transfer(
         let next = tokio::select! {biased;
             result=&mut worker=>break result.context("file transfer worker panicked")?,
             _=signals.wait()=>{close=Some(interrupted(RuntimeExit::LocalStop));None},
+            _=progress_tick.tick(), if extended && progress.is_some()=>{
+                if let Err(error)=local.validate_current().and_then(|()|local_recheck()) { close=Some(error); }
+                if close.is_none() && let Some((processed,total))=progress.as_ref().and_then(|p|p.snapshot())
+                    && processed>last_progress && processed<=total {
+                    let frame=FileTransferProgress::new(context.clone(),processed,total);
+                    match serde_json::to_string(&frame) {
+                        Ok(text)=>match timeout(CONNECT_TIMEOUT,socket.send(Message::Text(text.into()))).await {
+                            Ok(Ok(()))=>last_progress=processed,
+                            Ok(Err(error))=>close=Some(transport_error(error)),
+                            Err(_)=>close=Some(interrupted(RuntimeExit::Retry)),
+                        },
+                        Err(error)=>close=Some(error.into()),
+                    }
+                }
+                if close.is_some() {
+                    if let Some(flag)=&flag {flag.store(true,Ordering::Release);}
+                    break worker.await.context("file transfer worker panicked")?;
+                }
+                continue;
+            },
             message=socket.next()=>message,
         };
         match next {
@@ -544,15 +577,40 @@ async fn dispatch_transfer(
                 }
             }
             Some(Ok(message)) => {
-                if let Message::Text(text) = &message
-                    && let Ok(request) = serde_json::from_str::<FileTransferRequest>(text)
-                    && matches!(request.operation, FileTransferOperation::Cancel)
-                    && request.context.matches_stamp(stamp)
-                    && Some(request.context.transfer_id) == active_id
+                // Immediate cancellation cannot replay a prior v2 request ID.
+                // Queued messages otherwise remain in original wire order.
+                let observed = match &message {
+                    Message::Text(text) => serde_json::from_str::<FileTransferRequest>(text)
+                        .ok()
+                        .map(|r| {
+                            (
+                                r.context,
+                                matches!(r.operation, FileTransferOperation::Cancel),
+                            )
+                        }),
+                    Message::Binary(raw) if extended => {
+                        crate::wire::FileTransferBinaryChunk::decode_with_capacity(raw, true)
+                            .ok()
+                            .map(|r| (r.context, false))
+                    }
+                    _ => None,
+                };
+                if let Some((request, cancel)) = observed
+                    && request.matches_stamp(stamp)
                 {
-                    cancelled = true;
-                    if let Some(flag) = &flag {
-                        flag.store(true, Ordering::Release);
+                    let fresh = !extended
+                        || (request.capacity_sequence_ids()
+                            && file_transfer_sequence(request.request_id)
+                                .is_some_and(|n| n > queued_request));
+                    if extended && fresh {
+                        queued_request =
+                            file_transfer_sequence(request.request_id).expect("validated sequence");
+                    }
+                    if fresh && cancel && Some(request.transfer_id) == active_id {
+                        cancelled = true;
+                        if let Some(flag) = &flag {
+                            flag.store(true, Ordering::Release);
+                        }
                     }
                 }
                 // Never consume an unbounded number of queued frames while a
@@ -637,6 +695,10 @@ async fn run_session(
             FILE_TRANSFER_BINARY_HEADER,
             HeaderValue::from_static(FILE_TRANSFER_BINARY_VERSION),
         );
+        request.headers_mut().insert(
+            FILE_TRANSFER_CAPACITY_HEADER,
+            HeaderValue::from_static(FILE_TRANSFER_CAPACITY_VERSION),
+        );
         if direct_advertised {
             request.headers_mut().insert(
                 DIRECT_FILE_TRANSFER_HEADER,
@@ -698,8 +760,13 @@ async fn run_session(
         DIRECT_FILE_TRANSFER_HEADER,
         DIRECT_FILE_TRANSFER_VERSION,
     )?;
+    let capacity_echo = exact_capability(
+        response.headers(),
+        FILE_TRANSFER_CAPACITY_HEADER,
+        FILE_TRANSFER_CAPACITY_VERSION,
+    )?;
     ensure!(
-        transfer_advertised || !(core_echo || binary_echo || direct_echo),
+        transfer_advertised || !(core_echo || binary_echo || direct_echo || capacity_echo),
         "unsolicited file transfer capability"
     );
     // Both exact headers are mandatory for transfer: never silently fall back to a text/base64 data plane.
@@ -708,8 +775,18 @@ async fn run_session(
         "unsolicited direct transfer capability"
     );
     let transfer_negotiated = transfer_advertised && core_echo && binary_echo;
-    let mut transfers = transfer_negotiated
-        .then(|| TransferRuntime::new(local, transfer_local_ip(&socket), direct_echo));
+    ensure!(
+        !capacity_echo || transfer_negotiated,
+        "unsolicited transfer capacity capability"
+    );
+    let mut transfers = transfer_negotiated.then(|| {
+        TransferRuntime::new(
+            local,
+            transfer_local_ip(&socket),
+            direct_echo,
+            capacity_echo,
+        )
+    });
     let mut queued = VecDeque::new();
     let deadline = Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
     let device_id = paired.device_id();

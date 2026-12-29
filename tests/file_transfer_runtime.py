@@ -71,11 +71,13 @@ class Proof:
                     assert self.headers.get_all('x-aic-handshake')==['full_grant_runtime_v1']
                     assert self.headers.get_all('x-aic-file-transfer')==['file_transfer_v1']
                     assert self.headers.get_all('x-aic-file-transfer-binary')==['file_transfer_binary_v1']
+                    assert self.headers.get_all('x-aic-file-transfer-capacity')==['file_transfer_capacity_v2']
                     proof.sockets+=1
                     accept=base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
                     self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept)
                     if proof.scenario!='old':
                         self.send_header('x-aic-file-transfer','file_transfer_v1');self.send_header('x-aic-file-transfer-binary','file_transfer_binary_v1')
+                        if proof.scenario=='capacity':self.send_header('x-aic-file-transfer-capacity','file_transfer_capacity_v2')
                     self.end_headers();self.close_connection=True;self.connection.settimeout(40)
                     hello=self.recv_json();assert hello['type']=='full_runtime_hello_v1' and hello['device_id']==proof.device and hello['access_grant']==proof.grant
                     generation=new_id();challenge=dict(hello,type='full_runtime_challenge_v1',server_nonce=secret(),session_generation=generation)
@@ -83,12 +85,30 @@ class Proof:
                     self.send(dict(challenge,type='full_runtime_activated_v1'));assert self.recv_json()==dict(challenge,type='full_runtime_confirm_active_v1')
                     self.send(dict(challenge,type='full_runtime_ready_ack_v1'))
                     stamp={'device_id':proof.device,'access_grant':proof.grant,'session_generation':generation}
-                    def ctx(tid,rid=None):return dict(stamp,transfer_id=tid,request_id=rid or new_id())
-                    def reply(c,kind):
-                        envelope=self.recv_json();assert envelope['type']=='file_transfer_response_v1' and envelope['context']==c
+                    request_n=0;transfer_n=0
+                    def next_transfer():
+                        nonlocal transfer_n
+                        transfer_n+=1
+                        return str(uuid.UUID(int=transfer_n)) if proof.scenario=='capacity' else new_id()
+                    def ctx(tid,rid=None):
+                        nonlocal request_n
+                        if rid is None:
+                            request_n+=1
+                            rid=str(uuid.UUID(int=request_n)) if proof.scenario=='capacity' else new_id()
+                        return dict(stamp,transfer_id=tid,request_id=rid)
+                    def reply(c,kind,allow_progress=False):
+                        last=0;total=None;envelope=self.recv_json()
+                        while envelope['type']=='file_transfer_progress_v2':
+                            assert proof.scenario=='capacity' and allow_progress and envelope['context']==c
+                            assert set(envelope)=={'type','context','processed_bytes','total_bytes'}
+                            processed,current=envelope['processed_bytes'],envelope['total_bytes']
+                            assert type(processed)==type(current)==int and 0<processed<=current
+                            assert processed>last and (total is None or total==current)
+                            last,total=processed,current;envelope=self.recv_json()
+                        assert envelope['type']=='file_transfer_response_v1' and envelope['context']==c
                         r=envelope['result'];assert r['kind']==kind,(r,kind);return r
                     def control(tid,op,kind='status',**args):
-                        c=ctx(tid);self.send({'type':'file_transfer_request_v1','context':c,'operation':{'kind':op,**args}});return reply(c,kind)
+                        c=ctx(tid);self.send({'type':'file_transfer_request_v1','context':c,'operation':{'kind':op,**args}});return reply(c,kind,op in ('open_read','finish'))
                     def raw_read(tid,offset,limit):
                         c=ctx(tid);self.send({'type':'file_transfer_request_v1','context':c,'operation':{'kind':'read','offset':offset,'limit':limit}})
                         op,data=self.recv();assert op==2,'source data must be raw binary WSS, not JSON';return decode(data,c,1,offset)
@@ -99,9 +119,52 @@ class Proof:
                     personal()
                     if proof.scenario=='old':proof.results.append('old Cloud without transfer negotiation personal unchanged');self.send_frame(8,struct.pack('!H',1000));return
                     payload=proof.data;size=len(payload);sha=digest(payload)
+                    if proof.scenario=='capacity':
+                        # Same installed native entry point, exact opt-in: size
+                        # above old 1GiB, old offset replay rejected, bounded
+                        # retired cache eviction cannot restore an old ID.
+                        large_size=1024*CHUNK+31
+                        large=proof.root/'cwd'/'large-source.bin'
+                        with large.open('wb') as f:f.truncate(large_size)
+                        zero=bytes(CHUNK);h=hashlib.sha256()
+                        for _ in range(1024):h.update(zero)
+                        h.update(bytes(31));large_hash=h.hexdigest()
+                        tid=next_transfer()
+                        opened=control(tid,'open_read','opened',path=str(large))
+                        assert opened['size']==large_size and opened['sha256']==large_hash
+                        assert raw_read(tid,0,CHUNK)==zero
+                        control(tid,'cancel','cancelled');large.unlink()
+                        tid=next_transfer();target=proof.root/'cwd'/'v2-large-destination.bin'
+                        opened=control(tid,'open_write','opened',path=str(target),size=large_size,sha256=large_hash,overwrite=False)
+                        assert opened['size']==large_size and not target.exists()
+                        assert raw_write(tid,0,zero)['offset']==CHUNK
+                        # Above legacy offset bound passes v2 wire validation;
+                        # native sink still refuses the missing contiguous prefix.
+                        assert raw_write(tid,1024*CHUNK,bytes(31),kind='error')['code']=='offset_mismatch'
+                        control(tid,'cancel','cancelled');assert not target.exists()
+                        first=tid
+                        # Exercise more than the old 256-retired limit. Use a
+                        # zero-byte staged destination with cancel, reusing the
+                        # unoccupied filename rather than creating 260 files.
+                        for i in range(260):
+                            t=next_transfer()
+                            control(t,'open_write','opened',path=str(target),size=0,sha256=digest(b''),overwrite=False)
+                            control(t,'cancel','cancelled');assert not target.exists()
+                        # Exceed v1 request counter numerically without allocating
+                        # a request ID set; an old sequence cannot replay.
+                        request_n+=100000
+                        assert control(t,'status')['state']=='cancelled'
+                        old_request=str(uuid.UUID(int=1))
+                        c=ctx(t,old_request);self.send({'type':'file_transfer_request_v1','context':c,'operation':{'kind':'status'}})
+                        assert reply(c,'error')['code']=='stale'
+                        assert control(first,'status','error')['code']=='stale'
+                        assert control(first,'open_write','error',path=str(target),size=0,sha256=digest(b''),overwrite=False)['code']=='stale'
+                        assert control(next_transfer(),'open_write','error',path=str(target),size=2**63,sha256=digest(b''),overwrite=False)['code']=='invalid_request'
+                        personal();proof.results.append('actual v2 >1GiB open/hash, exact offset, bounded replay/retired eviction, no-clobber and original identity');self.send_frame(8,struct.pack('!H',1000));return
                     if proof.scenario=='bad-stamp':
                         tid=new_id();target=proof.root/'cwd'/'bad-stamp.bin';control(tid,'open_write','opened',path=str(target),size=size,sha256=sha,overwrite=False)
                         c=ctx(tid);c['session_generation']=new_id();self.send_frame(2,encode(c,2,0,payload[:100]));op,_=self.recv();assert op is None or op==8;assert not target.exists();proof.results.append('wrong binary session stamp refused and no published file');return
+                    tid=new_id();target=proof.root/'cwd'/'v1-oversized.bin';assert control(tid,'open_write','error',path=str(target),size=1024*CHUNK+1,sha256=digest(b''),overwrite=False)['code']=='invalid_request';assert not target.exists()
                     tid=new_id();opened=control(tid,'open_read','opened',path=str(proof.path));assert opened=={'kind':'opened','role':'source','size':size,'sha256':sha,'offset':0}
                     offset=0
                     while offset<size:
@@ -145,14 +208,14 @@ def main():
         try:
             prefix=root/'install';env=dict(os.environ,AIC_TLS_CA=str(c.resolve()))
             def run(args,success=True):
-                result=subprocess.run(list(map(str,args)),env=env,capture_output=True,text=True,timeout=120)
+                result=subprocess.run(list(map(str,args)),env=env,capture_output=True,text=True,timeout=240)
                 assert (result.returncode==0)==success,(args[1],result.returncode,result.stderr[:200]);return result
             run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','os-user','--confirm-os-user-access'])
             agent=prefix/('agent.exe' if os.name=='nt' else 'agent');run([agent,'remote','--pair-os-user','--prefix',prefix]);pair=prefix/'os-user-pair.json';original=pair.read_bytes()
-            for scenario in ('old','binary','bad-stamp'):
+            for scenario in ('old','binary','capacity','bad-stamp'):
                 proof.scenario=scenario;run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp');assert not proof.errors,proof.errors;assert pair.read_bytes()==original
                 check(bool(proof.results),proof.results.pop(0))
-            check(proof.pairs==1 and proof.sockets==3,'original pairing retained, exact legacy and native TLS sessions')
+            check(proof.pairs==1 and proof.sockets==4,'original pairing retained, exact legacy and v2 native TLS sessions')
         finally:proof.close()
     print('PASS actual installed ordinary-account binary file transfer proof',flush=True)
 if __name__=='__main__':main()
