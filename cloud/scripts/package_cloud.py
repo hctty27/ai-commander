@@ -12,6 +12,7 @@ PLATFORM = "linux-x86_64-musl"
 FILES = {
     "README.md": "README.md",
     "oauth-design.md": "docs/oauth-design.md",
+    "database.md": "docs/database.md",
     "LICENSE": "LICENSE",
 }
 def configure(tag):
@@ -25,6 +26,7 @@ def configure(tag):
         "Supports multi-account email/Google sign-in, isolated per-account device management, "
         "customizable 1-90 day OAuth client authorization, account-wide device pairing decoupled "
         "from OAuth clients, localized Linux/Windows installer routes, and owner-controlled signed web updates.\n"
+        "SQLite (default) and PostgreSQL are alternative native Cloud database backends. See database.md for configuration and verified offline migration.\n"
         "Previous immutable v0.2.3 and earlier installer routes are preserved unchanged.\n"
     ).encode("utf-8")
 
