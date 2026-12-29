@@ -103,3 +103,7 @@ pathlib.Path(sys.argv[1]).write_bytes(render_windows('v0.3.12',artifact,'a'*40,W
    Assert (($global:SharingNativeArgs -join '|') -ceq 'remote|--enable-owner-sharing|--confirm-owner-managed-sharing|--prefix|C:\Synthetic Account\Agent') "exact local native enrollment invocation: $rc"
  }
 }finally{if(Test-Path -LiteralPath $sharingFixture){Remove-Item -LiteralPath $sharingFixture -Force}}
+# The synthetic refusal intentionally sets native exit 1. All assertions
+# reached this line; reset the mock status so the Actions shell wrapper does
+# not mistake a verified nonfatal failure for an unsuccessful test process.
+$global:LASTEXITCODE=0

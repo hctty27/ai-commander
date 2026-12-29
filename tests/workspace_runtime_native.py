@@ -55,7 +55,8 @@ Set-Acl -LiteralPath $Path -AclObject $acl
     helper=path.parent.parent/"fixture-acl.ps1"
     helper.write_text(ps,encoding="utf-8")
     try:
-        subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-File",str(helper),str(path)],check=True,capture_output=True,timeout=20)
+        powershell=pathlib.Path(os.environ["SystemRoot"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+        subprocess.run([str(powershell),"-NoProfile","-NonInteractive","-File",str(helper),str(path)],check=True,capture_output=True,timeout=20)
     finally:helper.unlink(missing_ok=True)
 
 class Proof:
