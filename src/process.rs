@@ -333,7 +333,9 @@ impl Buffer {
     fn absolute_total(&self) -> u64 {
         (self.evicted_lines as u64)
             .saturating_add(self.open_index() as u64)
-            .saturating_add(u64::from(self.readers == 0 && !self.lines.back().unwrap().is_empty()))
+            .saturating_add(u64::from(
+                self.readers == 0 && !self.lines.back().unwrap().is_empty(),
+            ))
     }
     fn absolute_page(&mut self, from: u64, length: usize) -> AbsolutePage {
         let total = self.absolute_total();
@@ -350,7 +352,12 @@ impl Buffer {
             }
         } else if from >= retained && from < total {
             let desired = (total - from).min(length as u64) as usize;
-            for line in self.lines.iter().skip((from - retained) as usize).take(desired) {
+            for line in self
+                .lines
+                .iter()
+                .skip((from - retained) as usize)
+                .take(desired)
+            {
                 if text.len() + line.len() + usize::from(count > 0) > MAX_PAGE {
                     break;
                 }
@@ -1409,12 +1416,21 @@ impl Processes {
         );
         let verbose = boolean(a, "verbose_timing", false)?;
         if let Some(absolute) = a.get("absoluteOffset") {
-            ensure!(a.get("offset").is_none(), "absoluteOffset and legacy offset are mutually exclusive");
-            let absolute = absolute.as_u64().context("absoluteOffset must be a non-negative integer")?;
-            ensure!(s.output.buffer.lock().unwrap().scrollback.enabled(), "absoluteOffset is available only for native process sessions");
+            ensure!(
+                a.get("offset").is_none(),
+                "absoluteOffset and legacy offset are mutually exclusive"
+            );
+            let absolute = absolute
+                .as_u64()
+                .context("absoluteOffset must be a non-negative integer")?;
+            ensure!(
+                s.output.buffer.lock().unwrap().scrollback.enabled(),
+                "absoluteOffset is available only for native process sessions"
+            );
             let pending = absolute >= s.output.buffer.lock().unwrap().absolute_total();
             let (end, capped) = if pending && length > 0 {
-                let (end, capped, _) = s.wait(timeout, self.max_wait_ms, |b| b.absolute_total() > absolute)?;
+                let (end, capped, _) =
+                    s.wait(timeout, self.max_wait_ms, |b| b.absolute_total() > absolute)?;
                 (end, capped)
             } else {
                 (s.refresh()?, false)
@@ -1424,9 +1440,14 @@ impl Processes {
             }
             let mut b = s.output.buffer.lock().unwrap();
             let p = b.absolute_page(absolute, length);
-            let mut text = format!("[Reading {} closed lines from absolute line {} ({} closed lines total)]", p.count, p.from, p.total);
+            let mut text = format!(
+                "[Reading {} closed lines from absolute line {} ({} closed lines total)]",
+                p.count, p.from, p.total
+            );
             if let Some((start, end)) = p.gap {
-                text += &format!("\n[WARNING: absolute lines {start}..{end} unavailable; next available offset {end}.]");
+                text += &format!(
+                    "\n[WARNING: absolute lines {start}..{end} unavailable; next available offset {end}.]"
+                );
             }
             if p.archive_status == "unavailable" {
                 text += "\n[WARNING: private scrollback unavailable or disk pressure reached; only the listed available ranges can be read.]";
@@ -1438,18 +1459,31 @@ impl Processes {
                 text += "\n[WARNING: an output pipe could not be fully read.]";
             }
             text += "\n\n";
-            text += if p.count == 0 { "(No closed output in requested range)" } else { &p.text };
+            text += if p.count == 0 {
+                "(No closed output in requested range)"
+            } else {
+                &p.text
+            };
             if let Some(end) = end {
-                text += &format!("\n✅ Process completed with {} (runtime: {:.2}s)", platform::ending(end.status), end.at.saturating_duration_since(s.started).as_secs_f64());
+                text += &format!(
+                    "\n✅ Process completed with {} (runtime: {:.2}s)",
+                    platform::ending(end.status),
+                    end.at.saturating_duration_since(s.started).as_secs_f64()
+                );
             } else if let Some(prompt) = b.prompt_kind(None) {
                 text += &format!("\n🔄 {}", waiting_message(id, prompt));
             }
             text += &timing(begin, verbose);
             let mut facts = json!({"pid":id,"absoluteOffset":p.from,"firstAvailableOffset":p.first,"nextAbsoluteOffset":p.next,"availableRanges":p.ranges,"totalClosedLines":p.total,"shownLines":p.count,"outputComplete":p.output_complete,"archiveStatus":p.archive_status});
-            if let Some((start,end)) = p.gap {
+            if let Some((start, end)) = p.gap {
                 facts["gap"] = json!({"start":start,"end":end});
             }
-            facts.as_object_mut().unwrap().extend(wait_fields(capped,self.max_wait_ms).as_object().unwrap().clone());
+            facts.as_object_mut().unwrap().extend(
+                wait_fields(capped, self.max_wait_ms)
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
             return Ok(response(text, facts));
         }
         let end = if offset == 0 {
@@ -1735,13 +1769,13 @@ mod tests {
         assert_eq!(p.ranges, json!([{"start":retained,"end":1200}]));
         let p = b.absolute_page(retained, 1);
         assert_eq!(p.text, format!("{retained:04}:{line}"));
-        assert_eq!(p.next, retained+1);
+        assert_eq!(p.next, retained + 1);
         b.append(1, "open");
-        assert_eq!(b.absolute_total(),1200);
-        assert_eq!(b.absolute_page(1200,1).count,0);
-        b.readers=0;
-        assert_eq!(b.absolute_total(),1201);
-        assert_eq!(b.absolute_page(1200,1).text,"open");
+        assert_eq!(b.absolute_total(), 1200);
+        assert_eq!(b.absolute_page(1200, 1).count, 0);
+        b.readers = 0;
+        assert_eq!(b.absolute_total(), 1201);
+        assert_eq!(b.absolute_page(1200, 1).text, "open");
     }
 
     #[test]
@@ -1762,8 +1796,11 @@ mod tests {
         let p = b.absolute_page(0, 2);
         assert_eq!(p.text, format!("0000:{line}\n0001:{line}"));
         assert_eq!(p.next, 2);
-        assert_eq!(p.first,0);
-        assert_eq!(b.cursor,cursor,"absolute read must not consume legacy cursor");
+        assert_eq!(p.first, 0);
+        assert_eq!(
+            b.cursor, cursor,
+            "absolute read must not consume legacy cursor"
+        );
         b.scrollback.simulate_pressure();
         for n in 1200..2400 {
             b.append(0, &format!("{n:04}:{line}\n"));
@@ -1772,9 +1809,15 @@ mod tests {
         assert!(retained > archived);
         let p = b.absolute_page(archived, 1);
         assert_eq!(p.gap, Some((archived, retained)));
-        assert_eq!(p.ranges, json!([{"start":0,"end":archived},{"start":retained,"end":2400}]));
-        assert_eq!(b.absolute_page(0,1).text,format!("0000:{line}"));
-        assert_eq!(b.absolute_page(retained,1).text,format!("{retained:04}:{line}"));
+        assert_eq!(
+            p.ranges,
+            json!([{"start":0,"end":archived},{"start":retained,"end":2400}])
+        );
+        assert_eq!(b.absolute_page(0, 1).text, format!("0000:{line}"));
+        assert_eq!(
+            b.absolute_page(retained, 1).text,
+            format!("{retained:04}:{line}")
+        );
     }
 
     #[test]

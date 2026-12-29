@@ -323,11 +323,15 @@ pub(crate) fn read_with_prior(
 struct PayloadCounter(usize);
 impl std::io::Write for PayloadCounter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.checked_add(bytes.len())
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
             .ok_or_else(|| std::io::Error::other("Excel cell JSON size overflow"))?;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 fn cell_json_bytes(value: &Value) -> Result<usize> {
     let mut count = PayloadCounter::default();
@@ -407,7 +411,10 @@ pub(crate) fn read_with_prior_bounded(
             // This bounds the page's working set, not the spreadsheet's
             // total extent. The independent dense calamine guard remains.
             let max_rows = MAX_CELLS / width;
-            ensure!(max_rows > 0, "Excel row exceeds page cell budget; use a narrower range");
+            ensure!(
+                max_rows > 0,
+                "Excel row exceeds page cell budget; use a narrower range"
+            );
             let page_last = last.min(first + max_rows - 1);
             page_shortened = page_last < last;
             let (dates, formulas, mut text_source) = dates.values()?;
@@ -790,17 +797,16 @@ mod numeric_lexeme_tests {
         let input: Vec<Vec<Value>> = (0..800)
             .map(|n| vec![json!(format!("{n:04}-{}", "界".repeat(250)))])
             .collect();
-        let bytes = crate::excel_edit::write(
-            None, &serde_json::to_string(&input).unwrap(), 1024 * 1024,
-        ).unwrap();
+        let bytes =
+            crate::excel_edit::write(None, &serde_json::to_string(&input).unwrap(), 1024 * 1024)
+                .unwrap();
         for allow_shrink in [false, true] {
             let mut offset = 0usize;
             let mut combined = Vec::<Vec<Value>>::new();
             loop {
                 let a = json!({"path":"sheet.xlsx","offset":offset,"length":1000});
-                let result = read_with_prior_bounded(
-                    &bytes, &a, allow_shrink, 1024 * 1024,
-                ).unwrap();
+                let result =
+                    read_with_prior_bounded(&bytes, &a, allow_shrink, 1024 * 1024).unwrap();
                 let text = result.value["content"][0]["text"].as_str().unwrap();
                 let (header, payload) = text.split_once("\n\n").unwrap();
                 assert!(payload.len() <= PAYLOAD_LIMIT);
@@ -821,14 +827,15 @@ mod numeric_lexeme_tests {
 
     #[test]
     fn adaptive_page_still_refuses_one_oversized_row() {
-        let rows = vec![vec![json!("x".repeat(30000));20]];
-        let bytes = crate::excel_edit::write(
-            None, &serde_json::to_string(&rows).unwrap(), 1024 * 1024,
-        ).unwrap();
+        let rows = vec![vec![json!("x".repeat(30000)); 20]];
+        let bytes =
+            crate::excel_edit::write(None, &serde_json::to_string(&rows).unwrap(), 1024 * 1024)
+                .unwrap();
         assert_eq!(
-            read(&bytes, &json!({"path":"sheet.xlsx"})).unwrap_err().to_string(),
+            read(&bytes, &json!({"path":"sheet.xlsx"}))
+                .unwrap_err()
+                .to_string(),
             "Excel read response exceeds preview limit"
         );
     }
-
 }

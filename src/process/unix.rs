@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-
 // Ephemeral scratch is never assigned a directory entry. O_EXCL with
 // O_TMPFILE also prevents linking the inode into the filesystem.
 #[cfg(target_os = "linux")]

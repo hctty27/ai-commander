@@ -44,7 +44,10 @@ impl Archive {
                 data.clear();
                 index.clear();
             }
-            let offset = self.bytes.checked_add(data.len() as u64).context("scrollback offset overflow")?;
+            let offset = self
+                .bytes
+                .checked_add(data.len() as u64)
+                .context("scrollback offset overflow")?;
             index.extend_from_slice(&offset.to_le_bytes());
             index.extend_from_slice(&(line.len() as u64).to_le_bytes());
             data.extend_from_slice(line.as_bytes());
@@ -57,17 +60,31 @@ impl Archive {
             return Ok(());
         }
         ensure!(index.len() % RECORD == 0, "invalid scrollback index");
-        let new_bytes = self.bytes.checked_add(data.len() as u64).context("scrollback size overflow")?;
-        let new_lines = self.lines.checked_add((index.len() / RECORD) as u64).context("scrollback line overflow")?;
-        let index_offset = self.lines.checked_mul(RECORD as u64).context("scrollback index overflow")?;
-        let _disk = DISK_WRITE.lock().map_err(|_| anyhow::anyhow!("scrollback capacity unavailable"))?;
+        let new_bytes = self
+            .bytes
+            .checked_add(data.len() as u64)
+            .context("scrollback size overflow")?;
+        let new_lines = self
+            .lines
+            .checked_add((index.len() / RECORD) as u64)
+            .context("scrollback line overflow")?;
+        let index_offset = self
+            .lines
+            .checked_mul(RECORD as u64)
+            .context("scrollback index overflow")?;
+        let _disk = DISK_WRITE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("scrollback capacity unavailable"))?;
         // Each handle may be on its own volume if another local process
         // rearranges mounts between opens. Reserve the entire batch on both.
         let needed = (data.len() + index.len()) as u64 + 8192;
         for file in [&self.data, &self.index] {
             let (available, capacity) = platform::scrollback_space(file)?;
             let reserve = (capacity / 20).max(64 * 1024 * 1024);
-            ensure!(available.saturating_sub(reserve) >= needed, "scrollback disk pressure");
+            ensure!(
+                available.saturating_sub(reserve) >= needed,
+                "scrollback disk pressure"
+            );
         }
         // Commit logical bounds only after both writes succeed. A partial
         // failed append is unreachable; earlier indexed records remain valid.
@@ -81,7 +98,10 @@ impl Archive {
     }
 
     fn read(&mut self, from: u64, length: usize) -> Result<(String, u64)> {
-        ensure!(from <= self.lines && length <= 10_000, "invalid scrollback page");
+        ensure!(
+            from <= self.lines && length <= 10_000,
+            "invalid scrollback page"
+        );
         let wanted = (self.lines - from).min(length as u64) as usize;
         if wanted == 0 {
             return Ok((String::new(), 0));
@@ -89,7 +109,10 @@ impl Archive {
         // Fixed-size on-disk index supports random pagination without an
         // in-memory per-line or per-file index. Two bounded sequential reads.
         let mut index = vec![0u8; wanted * RECORD];
-        self.index.seek(SeekFrom::Start(from.checked_mul(RECORD as u64).context("scrollback index overflow")?))?;
+        self.index.seek(SeekFrom::Start(
+            from.checked_mul(RECORD as u64)
+                .context("scrollback index overflow")?,
+        ))?;
         self.index.read_exact(&mut index)?;
         let mut count = 0usize;
         let mut bytes = 0usize;
@@ -101,7 +124,10 @@ impl Archive {
             let start = *first.get_or_insert(offset);
             ensure!(
                 n <= MAX_LINE as u64
-                    && offset == start.checked_add(bytes as u64).context("scrollback offset overflow")?
+                    && offset
+                        == start
+                            .checked_add(bytes as u64)
+                            .context("scrollback offset overflow")?
                     && offset.checked_add(n).is_some_and(|end| end <= self.bytes),
                 "invalid scrollback record"
             );
@@ -114,7 +140,8 @@ impl Archive {
             count += 1;
         }
         let mut raw = vec![0; bytes];
-        self.data.seek(SeekFrom::Start(first.context("missing scrollback record")?))?;
+        self.data
+            .seek(SeekFrom::Start(first.context("missing scrollback record")?))?;
         self.data.read_exact(&mut raw)?;
         let raw = std::str::from_utf8(&raw).context("invalid scrollback text")?;
         let mut text = String::with_capacity(bytes + count.saturating_sub(1));
@@ -123,7 +150,10 @@ impl Archive {
             if i > 0 {
                 text.push('\n');
             }
-            text.push_str(raw.get(at..at + n).context("invalid scrollback line boundary")?);
+            text.push_str(
+                raw.get(at..at + n)
+                    .context("invalid scrollback line boundary")?,
+            );
             at += n;
         }
         Ok((text, count as u64))
@@ -138,7 +168,10 @@ pub(super) struct Scrollback {
 }
 impl Scrollback {
     pub(super) fn native() -> Self {
-        Self { enabled: true, ..Self::default() }
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
     }
     pub(super) fn capture(&self) -> bool {
         self.enabled && !self.blocked

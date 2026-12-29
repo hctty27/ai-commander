@@ -284,11 +284,13 @@ fn raw_page(pretty: &str, offset: i64, length: Option<u64>) -> Result<String> {
     let mut count = 0usize;
     for line in pretty.split('\n').skip(start).take(end - start) {
         let separator = usize::from(count > 0);
-        if page.len().saturating_add(separator).saturating_add(line.len()) > RAW_PAGE_BYTES {
-            ensure!(
-                count > 0,
-                "DOCX XML response exceeds limit"
-            );
+        if page
+            .len()
+            .saturating_add(separator)
+            .saturating_add(line.len())
+            > RAW_PAGE_BYTES
+        {
+            ensure!(count > 0, "DOCX XML response exceeds limit");
             break;
         }
         if count > 0 {
@@ -707,23 +709,45 @@ mod adaptive_raw_page_tests {
     #[test]
     fn ordinary_and_past_end_displays_are_unchanged() {
         let xml = "a\nb\nc";
-        assert_eq!(raw_page(xml, 1, Some(2)).unwrap(), "[DOCX XML: lines 1-2 of 3 (0 remaining)]\nb\nc");
-        assert_eq!(raw_page(xml, -2, Some(1)).unwrap(), "[DOCX XML: lines 1-2 of 3 (0 remaining)]\nb\nc");
-        assert_eq!(raw_page(xml, 8, Some(4)).unwrap(), "[DOCX XML: lines 8-7 of 3 (-5 remaining)]\n");
-        assert_eq!(raw_page("", 0, None).unwrap(), "[DOCX XML: lines 0-0 of 1 (0 remaining)]\n");
+        assert_eq!(
+            raw_page(xml, 1, Some(2)).unwrap(),
+            "[DOCX XML: lines 1-2 of 3 (0 remaining)]\nb\nc"
+        );
+        assert_eq!(
+            raw_page(xml, -2, Some(1)).unwrap(),
+            "[DOCX XML: lines 1-2 of 3 (0 remaining)]\nb\nc"
+        );
+        assert_eq!(
+            raw_page(xml, 8, Some(4)).unwrap(),
+            "[DOCX XML: lines 8-7 of 3 (-5 remaining)]\n"
+        );
+        assert_eq!(
+            raw_page("", 0, None).unwrap(),
+            "[DOCX XML: lines 0-0 of 1 (0 remaining)]\n"
+        );
     }
 
     #[test]
     fn valid_large_docx_paginates_complete_xml_lines_with_exact_offsets() {
-        let mut document = String::from("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>");
+        let mut document = String::from(
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
+        );
         for n in 0..700 {
-            document.push_str(&format!("<w:p><w:r><w:t>{n:04}{}</w:t></w:r></w:p>", "界".repeat(250)));
+            document.push_str(&format!(
+                "<w:p><w:r><w:t>{n:04}{}</w:t></w:r></w:p>",
+                "界".repeat(250)
+            ));
         }
         document.push_str("</w:body></w:document>");
         assert!(document.len() < XML_LIMIT);
         validate_xml(&document).unwrap();
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        writer.start_file("word/document.xml", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        writer
+            .start_file(
+                "word/document.xml",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
         writer.write_all(document.as_bytes()).unwrap();
         let bytes = writer.finish().unwrap().into_inner();
         let expected = pretty(&document).unwrap();
@@ -733,7 +757,9 @@ mod adaptive_raw_page_tests {
         loop {
             let output = raw_read(&bytes, offset, Some(10000)).unwrap();
             let (_, body) = output.split_once('\n').unwrap();
-            if let Some((page, hint)) = body.rsplit_once("\n[Page shortened to fit the response budget. Continue with offset=") {
+            if let Some((page, hint)) = body
+                .rsplit_once("\n[Page shortened to fit the response budget. Continue with offset=")
+            {
                 let next: i64 = hint.strip_suffix(".]").unwrap().parse().unwrap();
                 assert!(next > offset);
                 assert!(page.len() <= RAW_PAGE_BYTES);
