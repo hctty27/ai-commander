@@ -1,0 +1,21 @@
+name: Pinned public Cloud compatibility fixture
+description: Check out an immutable Cloud source peer only in explicitly cross-component tests.
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: hctty27/ai-commander-cloud
+        ref: 453ef13168dfd985a48bbbfa1cc0703972f2c7fe
+        path: cloud-peer
+        persist-credentials: false
+    - name: Verify exact fixture source and record its identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        peer="$GITHUB_WORKSPACE/cloud-peer"
+        expected=453ef13168dfd985a48bbbfa1cc0703972f2c7fe
+        test "$(git -C "$peer" rev-parse HEAD)" = "$expected"
+        git -C "$peer" diff --exit-code HEAD -- cloud/
+        test -f "$peer/cloud/Cargo.toml"
+        printf 'AIC_CLOUD_FIXTURE_ROOT=%s\nAIC_CLOUD_FIXTURE_COMMIT=%s\n' "$peer" "$expected" >> "$GITHUB_ENV"

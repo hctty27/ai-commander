@@ -4,7 +4,6 @@
 Historical publisher signatures identify only old upgrade bytes, including
 expired manifests. New web offers still require a live signed manifest.
 """
-import argparse
 import base64
 import hashlib
 import io
@@ -104,7 +103,7 @@ def replace_exact(text, old, new):
 
 
 def render_linux(version, artifact, old_hashes):
-    text = (ROOT / "cloud/scripts/install-remote-linux-v0.3.0.sh").read_text()
+    text = (ROOT / "agent/scripts/release-templates/install-remote-linux-v0.3.0.sh").read_text()
     text = replace_exact(text, "version=v0.3.0", f"version={version}")
     text = replace_exact(text, "archive_sha=b32b5a503386c0c11e1004a81a74f5e31106d356a44a642396e88bf5ddf20040", "archive_sha=" + artifact["archive"]["sha256"])
     text = replace_exact(text, "agent_sha=" + LINUX_LEGACY[-1], "agent_sha=" + artifact["agent"]["sha256"])
@@ -159,6 +158,13 @@ def render_linux(version, artifact, old_hashes):
             printf '%s\\n' 'If needed, append the CLI PATH to safe Bash startup files for this account only; existing commands are not overridden.' >/dev/tty || fail 'Local terminal required.'
         fi
     fi""")
+    # Preserve every already-published renderer snapshot (including the
+    # historical fixture hashes). Only future Linux versions normalize the
+    # footer for installed v0.3.8/v0.3.10 clients' exact ")\n" shape gate.
+    if numbers(version) > numbers("v0.3.10"):
+        text = text.rstrip("\n") + "\n"
+        require(text.startswith("#!/bin/sh\n") and text.endswith(")\n") and "\0" not in text,
+                "Linux installer must have the canonical legacy-compatible ending")
     return text.encode()
 
 
@@ -234,7 +240,7 @@ $stage=$null""")
 
 
 def render_windows(version, artifact, source, old):
-    text = (ROOT / "cloud/scripts/install-remote-windows-v0.3.0.ps1").read_text(encoding="utf-8")
+    text = (ROOT / "agent/scripts/release-templates/install-remote-windows-v0.3.0.ps1").read_text(encoding="utf-8")
     values = {
         "Version": f"'{version}'", "Source": f"'{source}'",
         "PackageUrl": f"'https://github.com/hctty27/ai-commander/releases/download/{version}/ai-commander-{version}-windows-x64-agent.zip'",
@@ -300,38 +306,6 @@ def render_windows(version, artifact, source, old):
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 
 
-def scripts(version, artifacts, source, old_linux, old_windows):
-    require(re.fullmatch("[a-f0-9]{40}", source), "bad source commit")
-    linux = render_linux(version, artifacts["linux"], old_linux)
-    win, repair = render_windows(version, artifacts["windows"], source, old_windows)
-    result = {f"versions/{version}/{name}": data for name, data in
-              (("linux.sh", linux), ("windows.ps1", win), ("windows-repair.ps1", repair))}
-    require(all(len(v) <= MAX_SCRIPT for v in result.values()), "installer exceeds client bound")
-    return result
-
-
-def historic_scripts(bundle, version):
-    result = {}
-    with tarfile.open(bundle, "r:gz") as tf:
-        def read(name, maximum):
-            entry = tf.getmember(name)
-            require(entry.isfile() and entry.size <= maximum, "bad historic bundle entry")
-            return tf.extractfile(entry).read()
-        raw = read("index.json", 512 * 1024)
-        verify_signature(raw, read("index.sig", 64), PUBLISHER, CHANNEL_DOMAIN)
-        index = json.loads(raw)
-        require(index["version"] == version and index["format"] == 1, "bad historic bundle version")
-        for name, info in index["files"].items():
-            match = re.fullmatch(r"versions/(v[0-9]+\.[0-9]+\.[0-9]+)/(linux\.sh|windows\.ps1|windows-repair\.ps1)", name)
-            if not match:
-                continue
-            require(numbers(match.group(1)) <= numbers(version), "future historic script")
-            data = read(name, MAX_SCRIPT)
-            require(pin(data) == info, "historic script identity mismatch")
-            result[name] = data
-    return result
-
-
 def write_tar(path, files):
     with tarfile.open(path, "w:gz") as tf:
         for name, data in sorted(files.items()):
@@ -340,63 +314,3 @@ def write_tar(path, files):
             entry.mode = 0o444
             entry.mtime = 0
             tf.addfile(entry, io.BytesIO(data))
-
-
-def build(dist, history, version, key, source):
-    public = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")[-32:]
-    old_linux, old_windows = list(LINUX_LEGACY), list(WINDOWS_LEGACY)
-    historical = {}
-    previous = sorted((p for p in history.iterdir() if p.is_dir() and numbers(p.name) < numbers(version)),
-                      key=lambda x: numbers(x.name))
-    require(len(previous) <= 100, "release history exceeds 100 supported versions")
-    # Only the newest published bundle is downloaded. Its signed index
-    # carries the exact immutable installer snapshots from all prior releases.
-    if previous and numbers(previous[-1].name) >= numbers("v0.3.2"):
-        historical = historic_scripts(previous[-1]/"release-channel.tar.gz", previous[-1].name)
-    for prev in previous:
-        tag = prev.name
-        require(numbers(tag) >= numbers("v0.3.1"), "unexpected old version")
-        pins = parse_release((prev / "official-release.json").read_bytes(), PUBLISHER, tag)
-        meta = json.loads((prev / "release-manifest.json").read_text())
-        require(meta["version"] == tag, "history release metadata mismatch")
-        expected = {f"versions/{tag}/{name}" for name in ("linux.sh", "windows.ps1", "windows-repair.ps1")}
-        if not expected.issubset(historical):
-            require(tag == "v0.3.1" and not expected.intersection(historical), "missing immutable historical release channel: " + tag)
-            historical.update(scripts(tag, pins, meta["source_commit"], old_linux, old_windows))
-        old_linux.append(pins["linux"]["agent"]["sha256"])
-        w = pins["windows"]
-        old_windows.append((tag, w["agent"]["sha256"], w["agent"]["size"], w["tray"]["sha256"], w["tray"]["size"], True))
-    # The signed wrapper and native stopped-upgrade executable must agree.
-    # Fail the release instead of advertising an upgrade source the native
-    # installer will reject. New published pins require a source update.
-    native_source = (ROOT / "agent/src/bin/agent/install.rs").read_text()
-    native_pins = set(re.findall(r'const LINUX_V[0-9]+_AGENT_SHA256: &str =\s*"([a-f0-9]{64})";', native_source))
-    require(set(old_linux).issubset(native_pins), "Linux native stopped-upgrade pins missing a verified historical release")
-    envelope = (dist / "official-release.json").read_bytes()
-    verified = parse_release(envelope, public, version)
-    files = dict(historical)
-    files.update(scripts(version, verified, source, old_linux, old_windows))
-    files["official-release.json"] = envelope
-    for platform, suffix in (("linux", "linux-x86_64-agent.tar.gz"), ("windows", "windows-x64-agent.zip")):
-        name = f"ai-commander-{version}-{suffix}"
-        data = (dist / name).read_bytes()
-        require(pin(data) == verified[platform]["archive"], "archive differs from signed pins")
-        files["packages/" + name] = data
-    require(sum(map(len, files.values())) <= MAX_TOTAL, "release channel memory bound exceeded")
-    index = json.dumps({"format": 1, "version": version, "files": {name: pin(data) for name, data in files.items()}},
-                       sort_keys=True, separators=(",", ":")).encode()
-    files["index.json"] = index
-    files["index.sig"] = sign(index, key, CHANNEL_DOMAIN)
-    verify_signature(index, files["index.sig"], public, CHANNEL_DOMAIN)
-    write_tar(dist / "release-channel.tar.gz", files)
-
-
-if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dist", required=True, type=Path)
-    p.add_argument("--history", required=True, type=Path)
-    p.add_argument("--version", required=True)
-    p.add_argument("--key", required=True, type=Path)
-    p.add_argument("--source", required=True)
-    args = p.parse_args()
-    build(args.dist, args.history, args.version, args.key, args.source)

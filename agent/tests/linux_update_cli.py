@@ -169,6 +169,17 @@ def main():
             check("actual CLI newer exact script asks local tty consent; cancel retains state",rc!=0 and "Continue synthetic update? [y/N]" in out and paths==["/install/linux-release.json",selected_path] and not sentinel.exists() and snapshot(prefix)==before)
             rc,out,paths=invoke("Y")
             check("actual CLI only verified newer immutable script executes after explicit consent",rc==0 and sentinel.read_text()=="SYNTHETIC SCRIPT EXECUTED:en\n" and paths==["/install/linux-release.json",selected_path] and snapshot(prefix)==before)
+            # A published legacy immutable script can include an extra blank
+            # line. The earlier tamper case already proved mismatched hashes
+            # are rejected; now verify the exact legacy bytes and local consent.
+            sentinel.unlink()
+            legacy=script+b"\n"
+            selected(NEXT,sha(legacy))
+            routes[selected_path]=(200,{},legacy)
+            rc,out,paths=invoke("Y")
+            check("actual CLI accepts exact verified legacy trailing blank line only after consent",rc==0 and sentinel.read_text()=="SYNTHETIC SCRIPT EXECUTED:en\n" and paths==["/install/linux-release.json",selected_path] and snapshot(prefix)==before)
+            selected(NEXT)
+            routes[selected_path]=(200,{},script)
             check("actual launcher identity unchanged throughout update checks",link_before==(cli.lstat().st_ino,cli.readlink()))
             rc,out,paths=invoke(args=[str(BIN),"update"])
             check("actual non-installed executable update refuses before network",rc!=0 and not paths)

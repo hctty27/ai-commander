@@ -3,9 +3,9 @@
 The Windows benchmark is isolated under `.github/actions/windows-read-benchmark/`.
 Edits to that action or its Windows-only benchmark fixtures select Windows
 CI and a Windows-only component package rehearsal. Shared Agent code may
-select both Agent platforms without rehearsing unrelated Cloud/dashboard
-browser builds. Shared protocol, publisher and unrecognized workflow changes
-remain conservatively broad when the component release workflow is triggered.
+select both Agent platforms. Cloud/dashboard CI lives in the separate Cloud
+repository. Shared protocol, publisher and unknown workflow changes retain
+both affected Agent platforms and real cross-version peer checks.
 
 Every Windows package rehearsal or formal release runs the paired native
 ordinary-account benchmark against the nearest strictly earlier published

@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-ALL = frozenset({"agent-linux", "agent-windows", "cloud", "frontend"})
+ALL = frozenset({"agent-linux", "agent-windows"})
 
 
 def scope(paths):
@@ -11,10 +11,10 @@ def scope(paths):
     for path in paths:
         if path in ("README.md", "LICENSE") or path.startswith("docs/"):
             continue
-        if path.startswith(("agent/docs/", "cloud/docs/")) or path in ("agent/README.md", "cloud/README.md", "agent/LICENSE", "cloud/LICENSE"):
+        if path.startswith("agent/docs/") or path in ("agent/README.md", "agent/LICENSE"):
             continue
         if path.startswith("agent/protocol/"):
-            result.update(("agent-linux", "agent-windows", "cloud"))
+            result.update(ALL)
         elif path == "agent/releases/linux.version":
             result.add("agent-linux")
         elif path == "agent/releases/windows.version":
@@ -32,16 +32,12 @@ def scope(paths):
                 "agent_tray.rs", "agent_state_windows.rs", "agent_state_windows_case_rename.rs",
                 "agent_state_windows_install.rs", "agent_state_windows_text.rs", "os_user_path_windows.rs",
                 "os_user_windows_write.rs",
-            ) or path.startswith(("agent/tests/windows_", "agent/scripts/windows-")):
+            ) or path.startswith(("agent/tests/windows_", "agent/scripts/windows-", "agent/scripts/release-templates/install-remote-windows-")):
                 result.add("agent-windows")
-            elif name in ("linux_update.rs", "agent_state_unix.rs", "os_user_path_unix.rs") or path.startswith("agent/tests/linux_"):
+            elif name in ("linux_update.rs", "agent_state_unix.rs", "os_user_path_unix.rs") or path.startswith(("agent/tests/linux_", "agent/scripts/release-templates/install-remote-linux-")):
                 result.add("agent-linux")
             else:
                 result.update(("agent-linux", "agent-windows"))
-        elif path.startswith("cloud/"):
-            result.add("cloud")
-            if path.startswith(("cloud/frontend/", "cloud/web/", "cloud/assets/", "cloud/tests/dashboard_")):
-                result.add("frontend")
         else:
             # Shared, workflow, root, novel or unrecognized changes must not
             # silently skip a component.
@@ -52,13 +48,9 @@ def scope(paths):
 def self_test():
     cases = [
         ([], set()),
-        (["README.md","agent/docs/install.md","cloud/docs/design.md"], set()),
+        (["README.md","agent/docs/install.md"], set()),
         (["agent/src/lib.rs","agent/Cargo.lock"], {"agent-linux", "agent-windows"}),
-        (["cloud/src/relay.rs"], {"cloud"}),
-        (["cloud/frontend/src/main.ts"], {"cloud","frontend"}),
-        (["cloud/web/index.html"], {"cloud","frontend"}),
-        (["agent/protocol/src/wire.rs"], {"agent-linux","agent-windows","cloud"}),
-        (["agent/src/lib.rs","cloud/frontend/src/main.ts"], ALL),
+        (["agent/protocol/src/wire.rs"], ALL),
         ([".github/workflows/ci.yml"], ALL),
         (["unrecognized-path"], ALL),
         (["agent/releases/linux.version"], {"agent-linux"}),
@@ -70,7 +62,7 @@ def self_test():
         (["agent/src/os_user_path_windows.rs"], {"agent-windows"}),
         (["agent/src/os_user_file_kernel.rs"], {"agent-linux", "agent-windows"}),
         ([".github/actions/unknown/action.yml"], ALL),
-        ([".github/actions/windows-read-benchmark/action.yml", "agent/protocol/src/wire.rs"], {"agent-linux", "agent-windows", "cloud"}),
+        ([".github/actions/windows-read-benchmark/action.yml", "agent/protocol/src/wire.rs"], ALL),
         ([".github/scripts/component_release.py"], ALL),
         (["agent/src/bin/agent_tray/update.rs"], {"agent-windows"}),
         (["agent/src/linux_update.rs"], {"agent-linux"}),
@@ -85,7 +77,7 @@ def main():
     mode=p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--paths",type=Path)
     mode.add_argument("--all",action="store_true")
-    mode.add_argument("--component",choices=["linux-agent","windows-agent","cloud","agents"])
+    mode.add_argument("--component",choices=["linux-agent","windows-agent","agents"])
     mode.add_argument("--self-test",action="store_true")
     p.add_argument("--output",type=Path)
     a=p.parse_args()
@@ -95,7 +87,7 @@ def main():
     if a.all:
         selected=ALL
     elif a.component:
-        selected={"linux-agent":{"agent-linux"},"windows-agent":{"agent-windows"},"cloud":{"cloud","frontend"},"agents":{"agent-linux","agent-windows"}}[a.component]
+        selected={"linux-agent":{"agent-linux"},"windows-agent":{"agent-windows"},"agents":{"agent-linux","agent-windows"}}[a.component]
     else:
         raw=a.paths.read_bytes()
         if raw and not raw.endswith(b"\0"):

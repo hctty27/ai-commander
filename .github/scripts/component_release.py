@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""Independent stable release planning, signing, verification and activation.
+"""Independent stable release planning, signing and verification.
 
 Component tags are independent; shared Rust crate versions are implementation
-metadata, pinned through Cargo.lock. Only signed Agent channels can activate.
+metadata, pinned through Cargo.lock. Cloud activation is independently verified by the Cloud repository.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import tarfile
-import tempfile
 import tomllib
 
 from release import ROOT, MANIFESTS, LOCKS, PUBLISHER, PINNED_KEY, numbers, sequence, git, sha, check
@@ -24,13 +20,10 @@ from build_release_channel import (
 )
 from mirror_release_r2 import upload
 
-CLOUD_DOMAIN = b"AI-COMMANDER/cloud-component-manifest/v1\0"
 LEGACY_VERSION = "v0.3.9"
-LEGACY_CHANNEL_SHA256 = "f3a88a59f271ec6f97848a91c9d581a6a218a5d7febbf30f0201cbbae3de1dea"
 COMPONENTS = {
     "linux-agent": ("agent/releases/linux.version", "agent", "linux", "linux-agent.record.json", "linux-x86_64-agent.tar.gz", "linux-x86_64-musl"),
     "windows-agent": ("agent/releases/windows.version", "agent", "windows", "windows-agent.record.json", "windows-x64-agent.zip", "windows-x64"),
-    "cloud": ("cloud/release.version", "cloud", None, "linux-server.record.json", "linux-x86_64-server.tar.gz", "linux-x86_64-musl"),
 }
 SCRIPTS = {"linux": ("linux.sh",), "windows": ("windows.ps1", "windows-repair.ps1")}
 
@@ -62,7 +55,7 @@ def selected_from_tag(tag):
         if tag.startswith(component + "-"):
             numbers(tag.removeprefix(component + "-"))
             return component
-    raise ValueError("expected cloud-vX.Y.Z, linux-agent-vX.Y.Z or windows-agent-vX.Y.Z")
+    raise ValueError("expected linux-agent-vX.Y.Z or windows-agent-vX.Y.Z")
 
 
 def source_record(root, dist, component, version, run):
@@ -164,7 +157,7 @@ def verify_channel(bundle, platform, version, public=PUBLISHER):
     return files
 
 
-def write_manifest(root,dist,component,version,record,run,published,key_id,image=None,key=None):
+def write_manifest(root,dist,component,version,record,run,published,key_id):
     body = {
         "component":component, "version":version, "tag":component+"-"+version,
         "source_commit": record["source_commit"], "source_tree":record["source_tree"],
@@ -174,24 +167,16 @@ def write_manifest(root,dist,component,version,record,run,published,key_id,image
         "installer_channel_activated":False,
         "packages":[{k:record[k] for k in ("name","size","sha256","members","member_sizes")}],
     }
-    if component=="cloud":
-        if published: require(image and re.fullmatch(r"ghcr\.io/[^\s@]+@sha256:[a-f0-9]{64}",image), "missing immutable Cloud digest")
-        if image: body["cloud_image"]=image
     path=dist/"release-manifest.json"
     path.write_text(json.dumps(body,sort_keys=True,indent=2)+"\n")
-    names=[record["name"],path.name]
-    if component!="cloud": names += ["official-release.json","component-channel.tar.gz"]
-    else:
-        require(key is not None,"Cloud manifest requires publisher signature")
-        (dist/"cloud-release.sig").write_bytes(sign(path.read_bytes(),key,CLOUD_DOMAIN))
-        names.append("cloud-release.sig")
+    names=[record["name"],path.name,"official-release.json","component-channel.tar.gz"]
     (dist/"SHA256SUMS").write_text("".join(f"{sha(dist/n)}  {n}\n" for n in sorted(names)))
 
 
 def verify_dist(dist,component,version,public=PUBLISHER,published=True):
     _,_,platform,_,suffix,_=COMPONENTS[component]
     name=f"ai-commander-{version}-{suffix}"
-    expected={name,"release-manifest.json"} | ({"official-release.json","component-channel.tar.gz"} if platform else {"cloud-release.sig"})
+    expected={name,"release-manifest.json","official-release.json","component-channel.tar.gz"}
     sums={}
     for line in (dist/"SHA256SUMS").read_text().splitlines():
         m=re.fullmatch(r"([a-f0-9]{64})  ([a-zA-Z0-9.+_-]+)",line)
@@ -202,81 +187,26 @@ def verify_dist(dist,component,version,public=PUBLISHER,published=True):
         f=dist/n
         require(f.is_file() and not f.is_symlink() and 0<f.stat().st_size<=MAX_TOTAL and sha(f)==h,"component checksum mismatch")
     raw=(dist/"release-manifest.json").read_bytes()
-    if platform is None: verify_signature(raw,(dist/"cloud-release.sig").read_bytes(),public,CLOUD_DOMAIN)
     m=json.loads(raw)
     require(m["component"]==component and m["tag"]==component+"-"+version and m["version"]==version and m["sequence"]==sequence(version) and m["published"] is published and m["publisher_public_key_id"]==digest(public),"component release identity mismatch")
     require(len(m["packages"])==1 and m["packages"][0]["name"]==name,"foreign package in component release")
     data=(dist/name).read_bytes()
     require(pin(data)=={k:m["packages"][0][k] for k in ("size","sha256")},"component package pin mismatch")
     files={"packages/"+name:data}
-    if platform:
-        channel=verify_channel(dist/"component-channel.tar.gz",platform,version,public)
-        require(channel["packages/"+name]==data and channel["official-release.json"]==(dist/"official-release.json").read_bytes(),"component channel differs from published assets")
-        for script in SCRIPTS[platform]: files[script]=channel[f"versions/{version}/{script}"]
-    elif published:
-        require(re.fullmatch(r"ghcr\.io/[^\s@]+@sha256:[a-f0-9]{64}",m.get("cloud_image","")),"missing Cloud digest")
+    channel=verify_channel(dist/"component-channel.tar.gz",platform,version,public)
+    require(channel["packages/"+name]==data and channel["official-release.json"]==(dist/"official-release.json").read_bytes(),"component channel differs from published assets")
+    for script in SCRIPTS[platform]: files[script]=channel[f"versions/{version}/{script}"]
     # Installer and archive keys are compatible with existing immutable R2
     # paths; metadata keys are component-qualified to avoid version collision.
     return files
-
-
-def activate(bundle,platform,version,root,public=PUBLISHER):
-    import fcntl
-    files=verify_channel(bundle,platform,version,public)
-    root=root.resolve(strict=True)
-    require(root.is_dir(),"component root must exist")
-    base=root/platform
-    base.mkdir(mode=0o755,exist_ok=True)
-    require(base.is_dir() and not base.is_symlink(),"unsafe component directory")
-    lock=base/".activation.lock"
-    fd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
-    try:
-        fcntl.flock(fd,fcntl.LOCK_EX)
-        _activate_locked(base,files,version)
-    finally: os.close(fd)
-    print("Activated",platform,version,"; restart only Cloud relay to reload channel and device offers")
-
-
-def _activate_locked(base,files,version):
-    pointer=base/"active"
-    if pointer.exists():
-        require(pointer.is_file() and not pointer.is_symlink(),"unsafe current pointer")
-        old=pointer.read_text().strip()
-        require(numbers(version)>=numbers(old),"refusing component downgrade")
-    target=base/version
-    if target.exists():
-        require(target.is_dir() and not target.is_symlink(),"unsafe immutable version directory")
-        for name,data in files.items():
-            require((target/name).is_file() and not (target/name).is_symlink() and (target/name).read_bytes()==data,"existing component bytes differ")
-    else:
-        tmp=Path(tempfile.mkdtemp(prefix=".component-",dir=base))
-        try:
-            for name,data in files.items():
-                f=tmp/name
-                f.parent.mkdir(parents=True,exist_ok=True)
-                with f.open("xb") as stream: stream.write(data);stream.flush();os.fsync(stream.fileno())
-                f.chmod(0o444)
-            tmp.chmod(0o755)
-            tmp.rename(target)
-        finally:
-            if tmp.exists(): shutil.rmtree(tmp)
-    with tempfile.NamedTemporaryFile(dir=base,prefix=".active-",delete=False) as stream:
-        temp=Path(stream.name)
-        stream.write((version+"\n").encode());stream.flush();os.fsync(stream.fileno())
-    temp.chmod(0o444)
-    temp.replace(pointer)
-    fd=os.open(base,os.O_DIRECTORY)
-    try: os.fsync(fd)
-    finally: os.close(fd)
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest="cmd",required=True)
     v=sub.add_parser("plan");v.add_argument("--tag");v.add_argument("--component",choices=COMPONENTS);v.add_argument("--paths",type=Path);v.add_argument("--github-output",type=Path)
-    b=sub.add_parser("assemble");b.add_argument("--component",choices=COMPONENTS,required=True);b.add_argument("--dist",type=Path,required=True);b.add_argument("--history",type=Path);b.add_argument("--run",required=True);b.add_argument("--key",type=Path);b.add_argument("--published",action="store_true");b.add_argument("--image")
+    b=sub.add_parser("assemble");b.add_argument("--component",choices=COMPONENTS,required=True);b.add_argument("--dist",type=Path,required=True);b.add_argument("--history",type=Path);b.add_argument("--run",required=True);b.add_argument("--key",type=Path);b.add_argument("--published",action="store_true")
     x=sub.add_parser("mirror");x.add_argument("--component",choices=COMPONENTS,required=True);x.add_argument("--version",required=True);x.add_argument("--dist",type=Path,required=True);x.add_argument("--verify-only",action="store_true")
-    a=sub.add_parser("activate");a.add_argument("--platform",choices=SCRIPTS,required=True);a.add_argument("--version",required=True);a.add_argument("--bundle",type=Path,required=True);a.add_argument("--root",type=Path,required=True)
     args=p.parse_args()
     if args.cmd=="plan":
         selected=selected_from_tag(args.tag) if args.tag else args.component
@@ -288,7 +218,7 @@ def main():
             else:
                 try: paths=scope([s.decode("utf-8") for s in raw.split(b"\0") if s])
                 except UnicodeDecodeError: paths=ALL
-            mapping={"linux-agent":"agent-linux","windows-agent":"agent-windows","cloud":"cloud"}
+            mapping={"linux-agent":"agent-linux","windows-agent":"agent-windows"}
             components=[c for c in COMPONENTS if mapping[c] in paths] or list(COMPONENTS)
             if len(components)==1: selected=components[0]
         matrix={"include":[{"component":c,"version":validate(ROOT,c,args.tag),"runner":"windows-latest" if c=="windows-agent" else "ubuntu-24.04"} for c in components]}
@@ -305,10 +235,9 @@ def main():
         require(args.key is not None,"component manifest requires a signing key")
         public=openssl("pkey","-in",args.key,"-pubout","-outform","DER")[-32:]
         require(not args.published or public==PUBLISHER,"publisher key mismatch")
-        if args.component!="cloud":
-            require(args.key and args.history,"missing Agent signing key/history")
-            build_channel(args.dist,args.history,args.component,version,args.key,record,public)
-        write_manifest(ROOT,args.dist,args.component,version,record,args.run,args.published,digest(public),args.image,args.key)
+        require(args.key and args.history,"missing Agent signing key/history")
+        build_channel(args.dist,args.history,args.component,version,args.key,record,public)
+        write_manifest(ROOT,args.dist,args.component,version,record,args.run,args.published,digest(public))
         verify_dist(args.dist,args.component,version,public,args.published)
     elif args.cmd=="mirror":
         files=verify_dist(args.dist,args.component,args.version)
@@ -316,8 +245,6 @@ def main():
             endpoint=os.environ["AIC_R2_ENDPOINT"]
             require(re.fullmatch(r"https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com",endpoint),"invalid R2 endpoint")
             upload(endpoint,args.version,files)
-    else:
-        activate(args.bundle,args.platform,args.version,args.root)
 
 if __name__=="__main__":
     main()

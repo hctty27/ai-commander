@@ -62,6 +62,11 @@ def main():
         assert b"BEGIN generated per-account Bash CLI PATH helper" not in old
         if version != "v0.3.3" or RELEASE_ORIGIN == "https://ai-commander.hcsi.cc":
             assert hashlib.sha256(old).hexdigest() == digest, version
+    # Existing signed renderer snapshots above must not change. The first
+    # future Linux release must satisfy the old native exact footer check.
+    future = render_linux("v0.3.11", artifact, LINUX_LEGACY)
+    assert future.startswith(b"#!/bin/sh\n") and future.endswith(b")\n") and b"\0" not in future
+    subprocess.run(["/bin/sh", "-n"], input=future, check=True)
     text = render_linux("v0.3.4", artifact, LINUX_LEGACY).decode()
     subprocess.run(["/bin/sh", "-n"], input=text, text=True, check=True)
     prelude = segment(text, "canonical_directory() {", "# Reject any control character")
