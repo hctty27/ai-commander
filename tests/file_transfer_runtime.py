@@ -72,12 +72,18 @@ class Proof:
                     assert self.headers.get_all('x-aic-file-transfer')==['file_transfer_v1']
                     assert self.headers.get_all('x-aic-file-transfer-binary')==['file_transfer_binary_v1']
                     assert self.headers.get_all('x-aic-file-transfer-capacity')==['file_transfer_capacity_v2']
+                    assert self.headers.get_all('x-aic-file-transfer-direct')==['file_transfer_direct_v1']
+                    assert self.headers.get_all('x-aic-file-transfer-public-direct')==['file_transfer_public_direct_v1']
                     proof.sockets+=1
                     accept=base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
                     self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept)
                     if proof.scenario!='old':
                         self.send_header('x-aic-file-transfer','file_transfer_v1');self.send_header('x-aic-file-transfer-binary','file_transfer_binary_v1')
                         if proof.scenario=='capacity':self.send_header('x-aic-file-transfer-capacity','file_transfer_capacity_v2')
+                        if proof.scenario in ('direct-old','public-denied'):
+                            self.send_header('x-aic-file-transfer-direct','file_transfer_direct_v1')
+                        if proof.scenario=='public-denied':
+                            self.send_header('x-aic-file-transfer-public-direct','file_transfer_public_direct_v1')
                     self.end_headers();self.close_connection=True;self.connection.settimeout(40)
                     hello=self.recv_json();assert hello['type']=='full_runtime_hello_v1' and hello['device_id']==proof.device and hello['access_grant']==proof.grant
                     generation=new_id();challenge=dict(hello,type='full_runtime_challenge_v1',server_nonce=secret(),session_generation=generation)
@@ -119,6 +125,41 @@ class Proof:
                     personal()
                     if proof.scenario=='old':proof.results.append('old Cloud without transfer negotiation personal unchanged');self.send_frame(8,struct.pack('!H',1000));return
                     payload=proof.data;size=len(payload);sha=digest(payload)
+                    if proof.scenario in ('direct-old','public-denied'):
+                        # Actual native WSS, isolated loopback TLS debug fixture.
+                        # Global-shaped addresses in these negative tests are
+                        # never bound or dialled: native local_addr is loopback.
+                        peer=new_id();attest=dict(peer_device_id=peer,source_address='11.11.1.2',destination_address='12.12.2.2',secret=secret())
+                        t=next_transfer();control(t,'open_read','opened',path=str(proof.path))
+                        if proof.scenario=='direct-old':
+                            assert control(t,'public_direct_listen','error',**attest)['code']=='unsupported'
+                            # Old negotiated private transfer remains usable.
+                            control(t,'direct_listen','direct_offered',peer_device_id=peer,secret=secret())
+                            assert control(t,'direct_abort','direct_state')['state']=='cancelled'
+                        else:
+                            # Previously attached private worker must be
+                            # explicitly aborted before a public attempt.
+                            control(t,'direct_listen','direct_offered',peer_device_id=peer,secret=secret())
+                            assert control(t,'public_direct_listen','error',**attest)['code']=='permission_denied'
+                            assert control(t,'direct_abort','direct_state')['state']=='cancelled'
+                            assert control(t,'public_direct_listen','error',**attest)['code']=='unsupported'
+                            assert control(t,'public_direct_listen','error',**attest)['code']=='unsupported'
+                        offset=0
+                        while offset<size:
+                            block=raw_read(t,offset,CHUNK);assert block==payload[offset:offset+len(block)];offset+=len(block)
+                        control(t,'finish','finished')
+                        if proof.scenario=='public-denied':
+                            t=next_transfer();target=proof.root/'cwd'/'public-negative.bin'
+                            control(t,'open_write','opened',path=str(target),size=0,sha256=digest(b''),overwrite=False)
+                            forged=dict(address='13.13.3.3',port=40000,certificate_der_base64='AQID')
+                            assert control(t,'public_direct_connect','error',**attest,endpoint=forged)['code']=='invalid_request'
+                            endpoint=dict(forged,address=attest['source_address'])
+                            assert control(t,'public_direct_connect','error',**attest,endpoint=endpoint)['code']=='unsupported'
+                            assert control(t,'public_direct_connect','error',**attest,endpoint=endpoint)['code']=='unsupported'
+                            assert not target.exists()
+                            assert control(t,'finish','finished')['committed'] and target.read_bytes()==b''
+                            target.unlink()
+                        personal();proof.results.append('old direct negotiation or public attestation mismatch refuses exact public bind/dial, private abort and relay fallback unchanged');self.send_frame(8,struct.pack('!H',1000));return
                     if proof.scenario in ('binary','capacity'):
                         missing=proof.root/'cwd'/'absent-parent'
                         for path in (proof.root/'cwd'/'absent-source.bin',missing/'source.bin'):
@@ -233,10 +274,10 @@ def main():
                 assert (result.returncode==0)==success,(args[1],result.returncode,result.stderr[:200]);return result
             run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','os-user','--confirm-os-user-access'])
             agent=prefix/('agent.exe' if os.name=='nt' else 'agent');run([agent,'remote','--pair-os-user','--prefix',prefix]);pair=prefix/'os-user-pair.json';original=pair.read_bytes()
-            for scenario in ('old','binary','capacity','bad-stamp'):
+            for scenario in ('old','binary','capacity','direct-old','public-denied','bad-stamp'):
                 proof.scenario=scenario;run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp');assert not proof.errors,proof.errors;assert pair.read_bytes()==original
                 check(bool(proof.results),proof.results.pop(0))
-            check(proof.pairs==1 and proof.sockets==4,'original pairing retained, exact legacy and v2 native TLS sessions')
+            check(proof.pairs==1 and proof.sockets==6,'original pairing retained, exact legacy and v2 native TLS sessions')
         finally:proof.close()
     print('PASS actual installed ordinary-account binary file transfer proof',flush=True)
 if __name__=='__main__':main()
