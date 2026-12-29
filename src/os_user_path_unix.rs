@@ -608,6 +608,18 @@ impl TransferTemp {
         Ok(())
     }
 }
+/// Only constructed after a transfer destination's occupied leaf has been
+/// established by the existing held resolver and revalidation. Distinct from
+/// unrelated OS AlreadyExists (for example a staging-name collision).
+#[derive(Debug)]
+pub(crate) struct VerifiedTransferDestinationExists;
+impl std::fmt::Display for VerifiedTransferDestinationExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("verified transfer destination exists")
+    }
+}
+impl std::error::Error for VerifiedTransferDestinationExists {}
+
 impl OsUserPathContext {
     /// Open a read stream from the exact ordinary file resolved by the
     /// retained O_PATH guard. A transient replacement of the directory
@@ -744,7 +756,7 @@ impl OsUserPathContext {
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                super::VerifiedTransferDestinationExists,
+                VerifiedTransferDestinationExists,
             )
             .into());
         }

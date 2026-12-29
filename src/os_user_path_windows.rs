@@ -595,6 +595,18 @@ impl Drop for TransferTemp {
         let _ = self.cancel();
     }
 }
+/// Only constructed after a transfer destination's occupied leaf has been
+/// established by the existing held resolver and revalidation. Distinct from
+/// unrelated OS AlreadyExists (for example a staging-name collision).
+#[derive(Debug)]
+pub(crate) struct VerifiedTransferDestinationExists;
+impl std::fmt::Display for VerifiedTransferDestinationExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("verified transfer destination exists")
+    }
+}
+impl std::error::Error for VerifiedTransferDestinationExists {}
+
 impl OsUserPathContext {
     pub(crate) fn open_transfer_source(&self, resolved: &ResolvedOsUserPath) -> Result<File> {
         self.revalidate(resolved)?;
@@ -649,7 +661,7 @@ impl OsUserPathContext {
         if resolved.relative.components().count() == 1 && resolved.guard.expected_leaf.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                super::VerifiedTransferDestinationExists,
+                VerifiedTransferDestinationExists,
             )
             .into());
         }
