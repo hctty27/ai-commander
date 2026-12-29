@@ -100,6 +100,78 @@ def test_linux_receipt_order(installer, temp):
     print("PASS Linux receipt preflight: root/ordinary, original/sorted/reordered and invalid fixtures")
 
 
+def test_linux_idle_stop_renderer(installer, historical, temp):
+    """Exercise the actual generated stop function, without touching systemd."""
+    script = installer.decode("utf-8")
+    old = historical.decode("utf-8")
+    begin = script.index("stop_existing_gracefully() {")
+    end = script.index("confirm_local_operation() {", begin)
+    stop = script[begin:end]
+    assert "--stop-if-idle" in stop and "systemctl kill" not in stop and "SIGKILL" not in stop
+    assert "systemctl kill --signal=SIGTERM --kill-who=main" in old
+    assert "--stop-if-idle" not in old
+    # An already active service still records was_running before stop; only
+    # the successful paired upgrade branch restarts that same verified unit.
+    assert 'was_running=1' in script and 'if [ "$was_running" = 1 ]; then\n            stop_existing_gracefully || fail' in script
+    paired = script[script.index("'Verified OS-user pairing status: paired.')"):script.index("'Verified OS-user pairing status: revoked.'")]
+    old_paired = old[old.index("'Verified OS-user pairing status: paired.')"):old.index("'Verified OS-user pairing status: revoked.'")]
+    assert paired == old_paired and 'start_existing_verified || fail' in paired
+    prefix = temp / "synthetic prefix"
+    prefix.mkdir()
+    installed = prefix / "agent"
+    installed.write_text("""#!/bin/sh
+set -eu
+[ "$#" = 8 ] && [ "$1" = remote ] && [ "$2" = --stop-if-idle ] &&
+[ "$3" = --prefix ] && [ "$4" = "$prefix" ] && [ "$5" = --pid ] &&
+[ "$6" = 4321 ] && [ "$7" = --start-ticks ] && [ "$8" = 99 ]
+printf '%s\\n' helper >"$called"
+case "$mode" in
+  busy) printf '%s\\n' 'AI Commander is busy; no stop requested.' >&2; exit 1;;
+  legacy) printf '%s\\n' 'unsupported old agent operation' >&2; exit 1;;
+  wrong-marker) printf '%s\\n' 'not a verified idle stop'; exit 0;;
+  accepted) : >"$stopped"; printf '%s\\n' 'Verified local runtime idle stop accepted.';;
+  *) exit 99;;
+esac
+""")
+    installed.chmod(0o700)
+    stopped, called, forbidden, task = (temp / x for x in ("idle-stopped", "idle-called", "idle-forbidden", "task-sentinel"))
+    task.write_bytes(b"synthetic owned active task")
+    original = installed.read_bytes()
+    harness = """
+verify_existing_unit() { return 0; }
+existing_stopped() { [ -f "$stopped" ]; }
+existing_pid() { printf '%s\\n' 4321; }
+proc_stamp() { [ "$1" = 4321 ] && printf '%s\\n' 99; }
+systemctl() {
+    case "$*" in
+      'is-active --quiet ai-commander.service') [ ! -f "$stopped" ];;
+      'show -p MainPID ai-commander.service')
+         if [ -f "$stopped" ]; then printf '%s\\n' MainPID=0; else printf '%s\\n' MainPID=4321; fi;;
+      *) : >"$forbidden"; return 99;;
+    esac
+}
+admin() { : >"$forbidden"; return 99; }
+timeout() {
+    [ "$1" = --foreground ] && [ "$2" = --signal=TERM ] && [ "$3" = 8s ] || return 99
+    shift 3
+    "$@"
+}
+sleep() { return 0; }
+""" + stop + "\nstop_existing_gracefully\n"
+    for mode in ("busy", "legacy", "wrong-marker", "accepted", "already-stopped"):
+        for path in (stopped, called, forbidden):
+            path.unlink(missing_ok=True)
+        if mode == "already-stopped":
+            stopped.touch()
+        env = dict(os.environ, prefix=str(prefix), installed=str(installed), mode=mode,
+                   stopped=str(stopped), called=str(called), forbidden=str(forbidden))
+        cmd("sh", "-c", harness, env=env, fail=mode not in ("accepted", "already-stopped"))
+        assert called.exists() == (mode != "already-stopped"), mode
+        assert stopped.exists() == (mode in ("accepted", "already-stopped")), mode
+        assert not forbidden.exists() and installed.read_bytes() == original and task.read_bytes() == b"synthetic owned active task", mode
+    print("PASS future generated Linux idle-stop: Busy/old/invalid decision retain active task, exact accepted/already-stopped only, no service signal fallback")
+
+
 def main():
     from build_release_channel import LINUX_LEGACY, pin, render_linux
     with tempfile.TemporaryDirectory() as tmp:
@@ -112,6 +184,10 @@ def main():
         shell=root/"linux.sh";shell.write_bytes(installer)
         cmd("sh","-n",shell)
         test_linux_receipt_order(installer,root)
+        future=render_linux("v0.4.3",artifact,LINUX_LEGACY)
+        shell.write_bytes(future)
+        cmd("sh","-n",shell)
+        test_linux_idle_stop_renderer(future,installer,root)
 
 
 if __name__ == "__main__":

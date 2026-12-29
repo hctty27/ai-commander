@@ -1,6 +1,6 @@
 //! Private inherited tray lifecycle control; not a public command service.
-//! A dedicated binary reply pipe is detached from standard error before it is
-//! used. Stdout and all native tool output are never authority for a stop.
+//! A private connected duplex channel is inherited by the exact native child.
+//! Stdout, stderr and all native tool output are never authority for a stop.
 #[cfg(windows)]
 use anyhow::{Context, Result, ensure};
 use std::future::pending;

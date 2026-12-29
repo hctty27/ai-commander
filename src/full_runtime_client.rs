@@ -677,6 +677,29 @@ fn family_existing_control(
     }
 }
 
+/// Only the serialized native admission loop may authorize an idle local
+/// stop. Used by both private Windows tray and Linux same-owner controls.
+fn local_idle_busy(
+    local: &ValidatedOsUserLaunch,
+    queued: &VecDeque<Message>,
+    updates: &Option<web_update::Channel>,
+    transfers: &Option<TransferRuntime>,
+    kernel: &OsUserKernel,
+    families: &RuntimeFamilies,
+    family_negotiated: bool,
+    pending_job: bool,
+) -> bool {
+    !queued.is_empty()
+        || updates.as_ref().is_some_and(|u| u.pending())
+        || local
+            .protected_paths()
+            .first()
+            .is_some_and(|p| crate::auto_update::has_pending_update(p))
+        || transfers.as_ref().is_some_and(|t| t.busy_for_update())
+        || kernel.busy_for_update()
+        || (family_negotiated && (families.busy() || pending_job))
+}
+
 // Disk/hash operations run on the blocking pool. Preserve a small bounded
 // queue for independently arriving runtime frames and immediately propagate
 // close/local stop or an exact transfer cancellation to the kernel flag.
@@ -1152,6 +1175,13 @@ async fn run_session(
         if mode == RuntimeMode::Probe {
             return probe_ready(&mut socket, signals, &stamp).await;
         }
+        #[cfg(target_os = "linux")]
+        let linux_idle_control=local.protected_paths().first().and_then(|prefix|{
+            match crate::linux_idle_control::IdleControl::bind(prefix){
+                Ok(control)=>Some(control),
+                Err(_)=>{eprintln!("Safe local idle control unavailable; use explicit local stop when needed.");None}
+            }
+        });
         println!("Verified native OS-user runtime ready (foreground session).");
         let mut pending_job:Option<tokio::sync::oneshot::Receiver<Result<RuntimeFamilyFrame>>>=None;
         loop {
@@ -1162,24 +1192,43 @@ async fn run_session(
             // pending async invocation, and queued transfer frames.
             if let Some(request)=IdleControl::poll(idle) {
                 local.validate_current()?;local_recheck()?;
-                let busy=!queued.is_empty()
-                    || updates.as_ref().is_some_and(|u|u.pending())
-                    || local.protected_paths().first().is_some_and(|p|crate::auto_update::has_pending_update(p))
-                    || transfers.as_ref().is_some_and(|t|t.busy_for_update())
-                    || kernel.busy_for_update()
-                    || (family_negotiated&&(families.busy()||pending_job.is_some()));
+                let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
                 if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
             }
+            #[cfg(target_os="linux")]
+            let next=tokio::select!{
+                biased;
+                _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                request=async {
+                    if let Some(control)=&linux_idle_control{control.request().await}
+                    else{std::future::pending().await}
+                }=>{
+                    local.validate_current()?;local_recheck()?;
+                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
+                    if linux_idle_control.as_ref().context("idle control unavailable")?.decide(request,busy).await{
+                        return Err(interrupted(RuntimeExit::LocalStop));
+                    }
+                    continue;
+                },
+                result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
+                    pending_job.take();
+                    local.validate_current()?;local_recheck()?;
+                    let frame=families.live_reply(result.context("native family job worker stopped")??)?;
+                    send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    continue;
+                },
+                result=async{
+                    if let Some(message)=queued.pop_front(){Ok(Some(Ok(message)))}
+                    else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
+                }=>result.map_err(|_|interrupted(RuntimeExit::Retry))?,
+            };
+            #[cfg(not(target_os="linux"))]
             let next=if let Some(message)=queued.pop_front(){Some(Ok(message))}else{tokio::select! {
                 biased;
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
                 request=IdleControl::next(idle)=>{
                     local.validate_current()?;local_recheck()?;
-                    let busy=updates.as_ref().is_some_and(|u|u.pending())
-                        || local.protected_paths().first().is_some_and(|p|crate::auto_update::has_pending_update(p))
-                        || transfers.as_ref().is_some_and(|t|t.busy_for_update())
-                        || kernel.busy_for_update()
-                        || (family_negotiated&&(families.busy()||pending_job.is_some()));
+                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
                     if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
                     continue;
                 },

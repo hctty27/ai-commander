@@ -193,9 +193,9 @@ def family_session(handler,proof,stamp):
     proof.family_phase=3
 
 class Proof:
-    def __init__(self,root,cert,key,denied_source=None,update_manifest=None):
+    def __init__(self,root,cert,key,denied_source=None,update_manifest=None,root_access=False):
         self.root=root;self.denied_source=denied_source;self.update_manifest=update_manifest;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
-        self.grant={'mode':'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
+        self.grant={'mode':'full_linux_root_v1' if root_access else 'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
         self.scenario=None;self.errors=[];self.results=[];self.pairs=0;self.sockets=0
         self.family_phase=0;self.family_block_until=0;self.family_account=new_id();self.family_leases={};self.family_sequences={};self.family_last_renewal={};self.family_held=[]
         self.data=(bytes(range(256))*4096)*2+b'\x00\xff\x80\x00tail'
@@ -211,10 +211,10 @@ class Proof:
                     n=int(self.headers['Content-Length']);assert 0<n<4096
                     body=json.loads(self.rfile.read(n))
                     if self.path=='/device/start':
-                        assert set(body)=={'name','code_challenge','requested_access'} and body['requested_access']=='full_current_account_v1'
-                        proof.challenge=body['code_challenge'];self.post_reply(200,{'device_code':proof.code,'user_code':'A0123456789B','expires_in':300,'interval':2,'requested_access':'full_current_account_v1'})
+                        assert set(body)=={'name','code_challenge','requested_access'} and body['requested_access']==proof.grant['mode']
+                        proof.challenge=body['code_challenge'];self.post_reply(200,{'device_code':proof.code,'user_code':'A0123456789B','expires_in':300,'interval':2,'requested_access':proof.grant['mode']})
                     elif self.path=='/device/poll':
-                        assert body['device_code']==proof.code and body['requested_access']=='full_current_account_v1'
+                        assert body['device_code']==proof.code and body['requested_access']==proof.grant['mode']
                         assert base64.urlsafe_b64encode(hashlib.sha256(body['code_verifier'].encode()).digest()).decode().rstrip('=')==proof.challenge
                         proof.pairs+=1;self.post_reply(200,{'device_id':proof.device,'device_token':proof.token,'access_grant':proof.grant})
                     else:raise AssertionError('unrecognized fixture route')
@@ -261,7 +261,7 @@ class Proof:
                             self.send_header('x-aic-file-transfer-public-direct','file_transfer_public_direct_v1')
                         if proof.update_manifest is not None:
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
-                        if proof.scenario=='families':
+                        if proof.scenario in ('families','local-idle'):
                             assert self.headers.get_all('x-aic-runtime-family-lease')==['runtime_family_lease_v1']
                             self.send_header('x-aic-runtime-family-lease','runtime_family_lease_v1')
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
@@ -275,6 +275,25 @@ class Proof:
                     self.send(dict(challenge,type='full_runtime_ready_ack_v1'))
                     stamp={'device_id':proof.device,'access_grant':proof.grant,'session_generation':generation}
                     if proof.scenario=='families':family_session(self,proof,stamp);return
+                    local_idle_lease=None;local_idle_job_seq=0
+                    if proof.scenario=='local-idle':
+                        offer=self.recv_json()
+                        assert offer==dict(type='runtime_family_resume_offer_v1',stamp=stamp,batch_sequence=1,last=True,offers=[])
+                        decision=dict(type='runtime_family_resume_decision_v1',stamp=stamp,batch_sequence=1,last=True,accepted=[])
+                        self.send(decision);assert self.recv_json()==dict(decision,type='runtime_family_resume_ready_v1')
+                        authority=dict(account_id=new_id(),client_id_digest=list(hashlib.sha256(b'aic-runtime-family-client-v1\0local-idle-fixture').digest()),oauth_family_id=new_id())
+                        op=dict(type='runtime_family_open_v1',stamp=stamp,authority=authority,lease_id=new_id(),open_sequence=1)
+                        self.send(op);opened=self.recv_json()
+                        assert opened['type']=='runtime_family_opened_v1' and opened['open_sequence']==1
+                        local_idle_lease=opened['lease'];assert all(local_idle_lease[k]==op[k] for k in ('stamp','authority','lease_id'))
+                    def local_family_job(tool,args):
+                        nonlocal local_idle_job_seq
+                        local_idle_job_seq+=1;j=dict(stamp,id=new_id(),tool=tool,args=args)
+                        self.send(dict(type='runtime_family_job_v1',lease=local_idle_lease,job_sequence=local_idle_job_seq,job=j))
+                        r=self.recv_json();assert r['type']=='runtime_family_reply_v1' and r['lease']==local_idle_lease and r['job_sequence']==local_idle_job_seq
+                        rr=r['reply'];assert rr['id']==j['id'] and all(rr[k]==v for k,v in stamp.items())
+                        assert not rr['result'].get('isError')
+                        return rr['result']
                     request_n=0;transfer_n=0
                     def next_transfer():
                         nonlocal transfer_n
@@ -305,9 +324,58 @@ class Proof:
                     def raw_write(tid,offset,payload,kind='ack',rid=None):
                         c=ctx(tid,rid);self.send_frame(2,encode(c,2,offset,payload));return reply(c,kind)
                     def personal():
+                        if local_idle_lease is not None:
+                            r=local_family_job('read_file',{'path':str(proof.root/'cwd'/'sentinel.txt')})
+                            assert 'PERSONAL SENTINEL' in str(r);return
                         j=dict(stamp,id=new_id(),tool='read_file',args={'path':str(proof.root/'cwd'/'sentinel.txt')});self.send(j);r=self.recv_json();assert r['id']==j['id'] and 'PERSONAL SENTINEL' in str(r['result'])
                     personal()
                     if proof.scenario=='old':proof.results.append('old Cloud without transfer negotiation personal unchanged');self.send_frame(8,struct.pack('!H',1000));return
+                    if proof.scenario=='local-idle':
+                        import signal
+                        runtime=proof.runtime;pid=runtime.pid
+                        proc=pathlib.Path('/proc')/str(pid)
+                        start=proc.joinpath('stat').read_text().rsplit(')',1)[1].split()[19]
+                        agent=proof.root/'install'/'agent'
+                        def stop():
+                            return subprocess.run([str(agent),'remote','--stop-if-idle','--prefix',str(agent.parent),'--pid',str(pid),'--start-ticks',start],capture_output=True,text=True,timeout=8)
+                        def job(tool,args):
+                            assert local_idle_lease is not None
+                            return local_family_job(tool,args)
+                        owned=job('start_process',{'command':'sleep 120','timeout_ms':1000})['structuredContent']['pid']
+                        result=stop()
+                        assert result.returncode!=0 and 'is busy' in result.stderr,(result.returncode,result.stderr)
+                        assert runtime.poll() is None
+                        assert any(x['pid']==owned for x in job('list_sessions',{})['structuredContent']['sessions'])
+                        # Pause ONLY this disposable runtime process, not the
+                        # machine or service. A request waiting in the actual
+                        # socket backlog must expire and never stop it later.
+                        os.kill(pid,signal.SIGSTOP)
+                        try:
+                            until=time.monotonic()+2
+                            while proc.joinpath('stat').read_text().rsplit(')',1)[1].split()[0]!='T':
+                                assert time.monotonic()<until
+                                time.sleep(.01)
+                            started=time.monotonic();expired=stop()
+                            assert expired.returncode!=0 and time.monotonic()-started>=3.5,(expired.returncode,expired.stderr)
+                        finally:os.kill(pid,signal.SIGCONT)
+                        personal()
+                        assert runtime.poll() is None
+                        assert any(x['pid']==owned for x in job('list_sessions',{})['structuredContent']['sessions'])
+                        job('force_terminate',{'pid':owned})
+                        until=time.monotonic()+10
+                        while time.monotonic()<until:
+                            if not job('list_sessions',{})['structuredContent']['sessions']:break
+                            time.sleep(.03)
+                        else:raise AssertionError('owned process did not terminate')
+                        result=stop()
+                        assert result.returncode==0 and 'Verified local runtime idle stop accepted.' in result.stdout,(result.returncode,result.stderr)
+                        self.connection.settimeout(10)
+                        try:
+                            op,_=self.recv();assert op in (None,8),'runtime admitted a frame after accepting idle stop'
+                        except (ssl.SSLEOFError,ConnectionResetError):pass
+                        proof.results.append('actual WSS active owned process Busy, expired queued local stop never runs, idle exact same-account stop accepted')
+                        proof.results.append('actual leased-family background process makes local idle-stop Busy; exact idle acceptance after termination')
+                        return
                     payload=proof.data;size=len(payload);sha=digest(payload)
                     if proof.update_manifest is not None:
                         def job(tool,args,success=True,identifier=None):
@@ -499,11 +567,18 @@ class Proof:
         self.origin=f'https://{"localhost" if update_manifest is not None else "127.0.0.1"}:{self.server.server_address[1]}';self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
     def close(self):self.server.shutdown();self.server.server_close();self.thread.join(5)
 def main():
-    p=argparse.ArgumentParser();p.add_argument('agent',type=pathlib.Path);p.add_argument('--tls-dir',type=pathlib.Path);p.add_argument('--generate-tls',action='store_true');p.add_argument('--denied-source',type=pathlib.Path);p.add_argument('--busy-update-manifest',type=pathlib.Path);p.add_argument('--busy-update-cert',type=pathlib.Path);p.add_argument('--busy-update-key',type=pathlib.Path);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('agent',type=pathlib.Path);p.add_argument('--tls-dir',type=pathlib.Path);p.add_argument('--generate-tls',action='store_true');p.add_argument('--denied-source',type=pathlib.Path);p.add_argument('--busy-update-manifest',type=pathlib.Path);p.add_argument('--busy-update-cert',type=pathlib.Path);p.add_argument('--busy-update-key',type=pathlib.Path);p.add_argument('--local-idle',action='store_true');a=p.parse_args()
     if a.generate_tls:assert a.tls_dir is not None;tls(a.tls_dir);return
-    if os.name!='nt':assert os.geteuid()!=0,'ordinary Linux account required'
+    root_access=os.name!='nt' and os.geteuid()==0
+    if root_access:
+        # Explicit UID0 testing is allowed only in the existing disposable
+        # CI container, never on a real machine or host service.
+        marker=pathlib.Path('/run/aic-disposable-root-proof')
+        assert a.local_idle and pathlib.Path('/.dockerenv').is_file() and marker.is_file()
+        assert marker.stat().st_uid==0 and len(marker.read_text().strip())==32
+    if a.local_idle:assert os.name!='nt' and a.busy_update_manifest is None and a.denied_source is None
     binary=a.agent.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='aic-file-transfer-test-') as temp:
+    with tempfile.TemporaryDirectory(prefix='aic-file-transfer-test-',dir='/root' if root_access else None) as temp:
         root=pathlib.Path(temp).resolve();cwd=root/'cwd';cwd.mkdir();(cwd/'sentinel.txt').write_text('PERSONAL SENTINEL\n',encoding='utf-8')
         update_manifest=None
         if a.busy_update_manifest is not None:
@@ -519,28 +594,42 @@ def main():
         elif a.tls_dir:c,cert,key=(a.tls_dir/'transfer-ca.pem',a.tls_dir/'transfer-leaf.pem',a.tls_dir/'transfer-leaf.key')
         else:c,cert,key=tls(root/'tls')
         denied=a.denied_source
-        if os.name!='nt':
+        if os.name!='nt' and not a.local_idle:
             assert denied is None
             denied=cwd/'acl-denied.bin';denied.write_bytes(b'SYNTHETIC PRIVATE DENIED');denied.chmod(0)
         if denied is not None:
             try:denied.read_bytes()
             except PermissionError:pass
             else:raise AssertionError('denied fixture actually readable')
-        proof=Proof(root,cert,key,denied,update_manifest)
+        proof=Proof(root,cert,key,denied,update_manifest,root_access)
         try:
             prefix=root/'install';env=dict(os.environ,AIC_TLS_CA=str(c.resolve()))
             def run(args,success=True):
                 result=subprocess.run(list(map(str,args)),env=env,capture_output=True,text=True,timeout=240)
                 assert (result.returncode==0)==success,(args[1],result.returncode,result.stderr[:200]);return result
-            run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','os-user','--confirm-os-user-access']+(['--allow-remote-https'] if update_manifest is not None else []))
+            run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','linux-root' if root_access else 'os-user','--confirm-linux-root-access' if root_access else '--confirm-os-user-access']+(['--allow-remote-https'] if update_manifest is not None else []))
             agent=prefix/('agent.exe' if os.name=='nt' else 'agent');run([agent,'remote','--pair-os-user','--prefix',prefix]);pair=prefix/'os-user-pair.json'
             if update_manifest is not None:run([agent,'remote','--allow-web-updates','--prefix',prefix])
             original=pair.read_bytes()
-            scenarios=('update-busy-legacy','update-busy-negotiated') if update_manifest is not None else ('old','binary','capacity','direct-old','public-denied','bad-stamp')
+            scenarios=('local-idle',) if a.local_idle else ('update-busy-legacy','update-busy-negotiated') if update_manifest is not None else ('old','binary','capacity','direct-old','public-denied','bad-stamp')
             for scenario in scenarios:
-                proof.scenario=scenario;run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp');assert not proof.errors,proof.errors;assert pair.read_bytes()==original
+                proof.scenario=scenario
+                if a.local_idle:
+                    import fcntl
+                    proc=subprocess.Popen(list(map(str,[agent,'remote','--run-os-user','--prefix',prefix])),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                    proof.runtime=proc
+                    try:
+                        output,error=proc.communicate(timeout=60)
+                        assert proc.returncode==0,(proc.returncode,output,error,proof.errors)
+                        lock=os.open(prefix,os.O_RDONLY|os.O_DIRECTORY)
+                        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        finally:os.close(lock)
+                    finally:
+                        if proc.poll() is None:proc.kill();proc.wait(timeout=5)
+                else:run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp')
+                assert not proof.errors,proof.errors;assert pair.read_bytes()==original
                 check(bool(proof.results),proof.results.pop(0))
-            if update_manifest is None:
+            if update_manifest is None and not a.local_idle:
                 proof.scenario='families'
                 # The final exact wrong-nonce frame intentionally terminates
                 # this native session; original pairing must be unchanged.
@@ -552,9 +641,9 @@ def main():
                 for result in proof.results:check(True,result)
                 proof.results.clear()
                 check(proof.sockets==len(scenarios)+3,'actual native exact OAuth-family lease/reconnect/expiry and mismatch refusal')
-            check(proof.pairs==1 and proof.sockets==len(scenarios)+(3 if update_manifest is None else 0),'original pairing retained, exact signed busy legacy/negotiated TLS sessions' if update_manifest is not None else 'original pairing retained, exact legacy and v2 native TLS sessions')
+            check(proof.pairs==1 and proof.sockets==len(scenarios)+(3 if update_manifest is None and not a.local_idle else 0),'exact original pairing retained and stopped prefix lock available' if a.local_idle else 'original pairing retained, exact signed busy legacy/negotiated TLS sessions' if update_manifest is not None else 'original pairing retained, exact legacy and v2 native TLS sessions')
         finally:
             proof.close()
             for held in proof.family_held:held.close()
-    print('PASS actual installed ordinary-account binary file transfer proof',flush=True)
+    print(f'PASS actual installed UID {os.geteuid()} local idle-stop WSS proof' if a.local_idle else 'PASS actual installed ordinary-account binary file transfer proof',flush=True)
 if __name__=='__main__':main()
