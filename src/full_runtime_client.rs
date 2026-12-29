@@ -520,7 +520,10 @@ async fn dispatch_transfer(
         p.reset();
     }
     let mut last_progress = 0u64;
-    let mut progress_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut progress_tick = tokio::time::interval_at(
+        Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
     progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut queued_request = file_transfer_sequence(context.request_id).unwrap_or(0);
     let job_context = context.clone();
