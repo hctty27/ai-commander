@@ -177,10 +177,17 @@ def main():
             return bundle
         linux=build("linux","v0.3.10");windows=build("windows","v0.3.10")
         original=windows.read_bytes()
-        build("linux","v0.3.11")
+        # The next Linux component's wrapper and native stopped updater must
+        # agree on the exact published v0.3.10 binary hash, not a version prefix.
+        linux_history=history/"linux-agent-v0.3.10";linux_history.mkdir()
+        historic=artifact("linux",b"historic component")
+        historic["agent"]["sha256"]="9ba7b362e2675203667e5f4d4a6ba6abed1071949c74ff0a1b2074e44296e639"
+        (linux_history/"official-release.json").write_bytes(envelope(key,public,"v0.3.10",[historic]))
+        new_linux=build("linux","v0.3.11")
         assert windows.read_bytes()==original
-        generated=c.verify_channel(linux,"linux","v0.3.10",public)["versions/v0.3.10/linux.sh"]
+        generated=c.verify_channel(new_linux,"linux","v0.3.11",public)["versions/v0.3.11/linux.sh"]
         assert generated.startswith(b"#!/bin/sh\n") and generated.endswith(b")\n") and b"\0" not in generated
+        assert historic["agent"]["sha256"].encode() in generated
         test_linux_receipt_order(generated,root)
     print("PASS independent Agent packages, signed platform channels, tamper rejection and unchanged other platform")
 
