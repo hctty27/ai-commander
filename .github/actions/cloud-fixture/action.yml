@@ -5,8 +5,8 @@ runs:
   steps:
     - uses: actions/checkout@v4
       with:
-        repository: hctty27/ai-commander
-        ref: 779a588b2c04f54b735b7648496e496e3f3c6d6a
+        repository: hctty27/ai-commander-cloud
+        ref: 453ef13168dfd985a48bbbfa1cc0703972f2c7fe
         path: cloud-peer
         persist-credentials: false
     - name: Verify exact fixture source and record its identity
@@ -14,7 +14,7 @@ runs:
       run: |
         set -euo pipefail
         peer="$GITHUB_WORKSPACE/cloud-peer"
-        expected=779a588b2c04f54b735b7648496e496e3f3c6d6a
+        expected=453ef13168dfd985a48bbbfa1cc0703972f2c7fe
         test "$(git -C "$peer" rev-parse HEAD)" = "$expected"
         git -C "$peer" diff --exit-code HEAD -- cloud/
         test -f "$peer/cloud/Cargo.toml"
