@@ -366,6 +366,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/cloud-fixture
       - run: python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-linux-install"
       - name: Installer and Python fixture syntax
         shell: bash
@@ -633,10 +634,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/cloud-fixture
+      - shell: bash
+        run: python agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-windows-install"
       - shell: pwsh
-        working-directory: agent
         run: |
           $ErrorActionPreference = 'Stop'
+          Set-Location (Join-Path $env:RUNNER_TEMP 'aic-mixed-windows-install')
           $tokens = $null; $errors = $null
           [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install-remote-windows.ps1).Path,[ref]$tokens,[ref]$errors)
           if ($errors.Count -ne 0) { throw 'installer syntax error' }
