@@ -71,7 +71,7 @@ def family_session(handler,proof,stamp):
     if phase==1:
         assert len(offers)==1,offers
         entry=offers[0];old=proof.family_leases['B']
-        assert entry['previous']==old and entry['last_job_sequence']==proof.family_sequences['B'] and entry['last_renewal_sequence']==1
+        assert entry['previous']==old and entry['last_job_sequence']==proof.family_sequences['B'] and entry['last_renewal_sequence']==proof.family_last_renewal['B']
         assert entry['next_nonce']!=old['retention_nonce']
         accepted=[entry]
         proof.family_leases['B']=dict(old,stamp=stamp,retention_nonce=entry['next_nonce'])
@@ -84,7 +84,7 @@ def family_session(handler,proof,stamp):
         handler.send(op);reply=handler.recv_json();assert reply['type']=='runtime_family_opened_v1' and reply['open_sequence']==sequence,reply
         l=reply['lease'];assert all(l[k]==op[k] for k in ('stamp','authority','lease_id'))
         assert len(base64.urlsafe_b64decode(l['retention_nonce']+'='))==32
-        proof.family_leases[name]=l;proof.family_sequences[name]=0
+        proof.family_leases[name]=l;proof.family_sequences[name]=0;proof.family_last_renewal[name]=0
         return l
     def call(name,tool,args,success=True,sequence=None,unavailable=False):
         l=proof.family_leases[name]
@@ -104,16 +104,50 @@ def family_session(handler,proof,stamp):
         l=proof.family_leases[name]
         renew=dict(type='runtime_family_renew_v1',lease=l,renewal_sequence=sequence)
         handler.send(renew);assert handler.recv_json()==dict(renew,type='runtime_family_renewed_v1')
+        proof.family_last_renewal[name]=sequence
     def withdraw(name):
         op=dict(type='runtime_family_withdraw_v1',lease=proof.family_leases[name])
         handler.send(op);assert handler.recv_json()==dict(op,type='runtime_family_withdrawn_v1')
     def start(name):
-        command='Start-Sleep -Seconds 120' if os.name=='nt' else 'sleep 120'
+        command='Start-Sleep -Seconds 240' if os.name=='nt' else 'sleep 240'
         p=call(name,'start_process',{'command':command,'timeout_ms':1000})['structuredContent']['pid']
         held=HeldProcess(p);proof.family_held.append(held);return held
     def sessions(name):return {v['pid'] for v in call(name,'list_sessions',{})['structuredContent']['sessions']}
+    def long_hash(name):
+        tid=str(uuid.UUID(int=1));ctx=dict(stamp,transfer_id=tid,request_id=str(uuid.UUID(int=1)))
+        handler.send(dict(type='file_transfer_request_v1',context=ctx,operation=dict(kind='open_read',path=str(proof.path))))
+        started=time.monotonic();last_progress=0;total=len(proof.data);pending=None;acks=0;next_renew=9.0
+        while True:
+            reply=handler.recv_json();elapsed=time.monotonic()-started
+            if reply['type']=='file_transfer_progress_v2':
+                assert reply['context']==ctx and reply['total_bytes']==total and last_progress<reply['processed_bytes']<=total
+                last_progress=reply['processed_bytes']
+                if elapsed>=next_renew and elapsed<30.0 and pending is None:
+                    sequence=proof.family_last_renewal[name]+1
+                    pending=dict(type='runtime_family_renew_v1',lease=proof.family_leases[name],renewal_sequence=sequence)
+                    handler.send(pending);next_renew+=9.0
+            elif reply['type']=='runtime_family_renewed_v1':
+                assert pending is not None and reply==dict(pending,type='runtime_family_renewed_v1')
+                proof.family_last_renewal[name]=pending['renewal_sequence'];pending=None;acks+=1
+            else:
+                assert reply['type']=='file_transfer_response_v1' and reply['context']==ctx
+                assert reply['result']['kind']=='opened' and reply['result']['size']==total and reply['result']['sha256']==digest(proof.data)
+                assert elapsed>=30 and last_progress>0 and pending is None and acks>=2,(elapsed,acks,last_progress)
+                break
+        cancel=dict(ctx,request_id=str(uuid.UUID(int=2)))
+        handler.send(dict(type='file_transfer_request_v1',context=cancel,operation=dict(kind='cancel')))
+        reply=handler.recv_json();assert reply['context']==cancel and reply['result']['kind']=='cancelled'
+        proof.results.append(f'healthy real OpenRead hash {elapsed:.2f}s, {acks} exact family renewals during actual progress')
+
     if phase==0:
         open_family('A',1);open_family('B',2)
+        call('A','set_config_value',{'key':'fileReadLineLimit','value':37})
+        assert call('B','get_config',{})['structuredContent']['config']['fileReadLineLimit']==37
+        private=proof.root/'cwd'/'family-A-history-only.txt';private.write_text('synthetic family A history')
+        call('A','read_file',{'path':str(private)})
+        assert private.name in str(call('A','get_recent_tool_calls',{'toolName':'read_file'}))
+        assert private.name not in str(call('B','get_recent_tool_calls',{}))
+        proof.results.append('same-device line-limit preference shared, native family call history remains separate')
         a=start('A');b=start('B')
         assert sessions('A')=={a.pid} and sessions('B')=={b.pid}
         # Neither a family-scoped native handle nor automatic revoke may
@@ -126,25 +160,30 @@ def family_session(handler,proof,stamp):
         page=call('B','read_file',{'path':str(path),'streaming':True,'byteLength':32})['structuredContent']
         proof.family_cursor=page['nextCursor'];assert proof.family_cursor
         proof.family_b=b
+        long_hash('B');assert b.alive() and sessions('B')=={b.pid}
+        renew('B',proof.family_last_renewal['B']+1)
         proof.family_phase=1
         proof.results.append('two exact family cores: own PID only, revoked A cleaned, sibling B and cursor remain')
         handler.connection.shutdown(socket.SHUT_RDWR);return
     if phase==1:
         b=proof.family_b;assert b.alive() and sessions('B')=={b.pid}
+        assert call('B','get_config',{})['structuredContent']['config']['fileReadLineLimit']==37
         path=proof.root/'cwd'/'family-text.txt'
         page=call('B','read_file',{'path':str(path),'streaming':True,'cursor':proof.family_cursor,'byteLength':32})['structuredContent']
         assert page['nextCursor'] and page['nextCursor']!=proof.family_cursor
         replay=proof.root/'cwd'/'family-replayed.txt'
         call('B','write_file',{'path':str(replay),'content':'not allowed'},success=False,sequence=1)
         assert not replay.exists() and b.alive()
-        renew('B',2)
+        renew('B',proof.family_last_renewal['B']+1)
         proof.results.append('actual transport loss/resume: exact same PID and cursor, nonce rotated, replay refused')
         proof.family_phase=2;proof.family_block_until=time.monotonic()+31.5
         handler.connection.shutdown(socket.SHUT_RDWR);return
     assert phase==2 and proof.family_b.stopped(1),'offline lease failed to terminate exact retained child'
     # Restored old lease was not accepted merely because pairing remained;
     # a fresh owner-approved synthetic family can act normally.
-    open_family('C',1);c=start('C')
+    open_family('C',1)
+    assert call('C','get_config',{})['structuredContent']['config']['fileReadLineLimit']==1000
+    c=start('C')
     assert sessions('C')=={c.pid}
     proof.family_c=c
     wrong=dict(proof.family_leases['C'],retention_nonce=secret())
@@ -158,7 +197,7 @@ class Proof:
         self.root=root;self.denied_source=denied_source;self.update_manifest=update_manifest;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
         self.grant={'mode':'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
         self.scenario=None;self.errors=[];self.results=[];self.pairs=0;self.sockets=0
-        self.family_phase=0;self.family_block_until=0;self.family_account=new_id();self.family_leases={};self.family_sequences={};self.family_held=[]
+        self.family_phase=0;self.family_block_until=0;self.family_account=new_id();self.family_leases={};self.family_sequences={};self.family_last_renewal={};self.family_held=[]
         self.data=(bytes(range(256))*4096)*2+b'\x00\xff\x80\x00tail'
         self.path=root/'cwd'/'source.bin';self.path.write_bytes(self.data)
         proof=self
@@ -215,7 +254,7 @@ class Proof:
                     self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept)
                     if proof.scenario!='old':
                         self.send_header('x-aic-file-transfer','file_transfer_v1');self.send_header('x-aic-file-transfer-binary','file_transfer_binary_v1')
-                        if proof.scenario=='capacity':self.send_header('x-aic-file-transfer-capacity','file_transfer_capacity_v2')
+                        if proof.scenario in ('capacity','families'):self.send_header('x-aic-file-transfer-capacity','file_transfer_capacity_v2')
                         if proof.scenario in ('direct-old','public-denied'):
                             self.send_header('x-aic-file-transfer-direct','file_transfer_direct_v1')
                         if proof.scenario=='public-denied':
@@ -505,7 +544,9 @@ def main():
                 proof.scenario='families'
                 # The final exact wrong-nonce frame intentionally terminates
                 # this native session; original pairing must be unchanged.
+                env['AIC_TEST_FAMILY_SLOW_HASH']='1'
                 run([agent,'remote','--resume-os-user','--prefix',prefix],False)
+                env.pop('AIC_TEST_FAMILY_SLOW_HASH',None)
                 assert not proof.errors,proof.errors
                 assert proof.family_phase==3 and proof.family_c.stopped() and pair.read_bytes()==original
                 for result in proof.results:check(True,result)

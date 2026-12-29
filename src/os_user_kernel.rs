@@ -420,8 +420,10 @@ impl OsUserKernel {
         local: &ValidatedOsUserLaunch,
         binding: &VerifiedCurrentAccessGrant,
         resource_streaming: bool,
+        config: Arc<crate::device_config::DeviceConfig>,
     ) -> Result<Self> {
-        let value = Self::initialize(local, binding, resource_streaming)?;
+        let mut value = Self::initialize(local, binding, resource_streaming)?;
+        value.core.executor.config = config;
         value.core.resources.use_family_reaper();
         Ok(value)
     }

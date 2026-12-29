@@ -155,6 +155,7 @@ fn hash_file(
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
     progress: &TransferProgress,
+    fixture_open: bool,
 ) -> Result<String> {
     ensure!(
         size <= SHA256_MAX_BYTES,
@@ -166,6 +167,17 @@ fn hash_file(
     );
     file.seek(SeekFrom::Start(0))?;
     let stage = progress.begin_hash(size);
+    // Disposable debug-only real-I/O pacing; never invent progress or
+    // enable from a release binary/ordinary public TLS connection.
+    #[cfg(debug_assertions)]
+    let fixture_start = (fixture_open
+        && progress.extended
+        && size >= 512 * 1024
+        && crate::tls_client::explicit_ca()
+        && std::env::var("AIC_TEST_FAMILY_SLOW_HASH").ok().as_deref() == Some("1"))
+    .then(Instant::now);
+    #[cfg(not(debug_assertions))]
+    let _ = fixture_open;
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut remaining = size;
     let mut bytes = [0u8; 256 * 1024];
@@ -185,6 +197,24 @@ fn hash_file(
         }
         remaining -= n as u64;
         stage.advanced(size - remaining, n as u64);
+        #[cfg(debug_assertions)]
+        if let Some(start) = fixture_start {
+            // Pace *actual verified read bytes* across 36 seconds. The
+            // ordinary hash loop and real cancellation/expiry remain active.
+            let elapsed = (36_000u128 * (size - remaining) as u128) / (size as u128);
+            let until = start + Duration::from_millis(elapsed as u64);
+            while Instant::now() < until {
+                ensure!(
+                    !cancelled.load(Ordering::Acquire) && !progress.operation_expired(deadline),
+                    "transfer cancelled or expired while hashing"
+                );
+                std::thread::sleep(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
+        }
     }
     ensure!(
         file.read(&mut bytes[..1])? == 0 && file.metadata()?.len() == size,
@@ -314,6 +344,7 @@ impl TransferKernel {
                 &self.cancelled,
                 deadline,
                 &self.progress,
+                true,
             )?;
             self.context.verify_transfer_source(&resolved, &file)?;
             ensure!(
@@ -511,8 +542,14 @@ impl TransferKernel {
                     "transfer source changed"
                 );
                 ensure!(
-                    hash_file(file, meta.size, &self.cancelled, deadline, &self.progress)?
-                        == meta.sha256,
+                    hash_file(
+                        file,
+                        meta.size,
+                        &self.cancelled,
+                        deadline,
+                        &self.progress,
+                        false
+                    )? == meta.sha256,
                     "transfer source digest changed"
                 );
                 self.context.verify_transfer_source(resolved, file)?;
@@ -535,7 +572,8 @@ impl TransferKernel {
                         meta.size,
                         &self.cancelled,
                         deadline,
-                        &self.progress
+                        &self.progress,
+                        false,
                     )? == meta.sha256,
                     "transfer destination digest mismatch"
                 );

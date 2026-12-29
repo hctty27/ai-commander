@@ -48,6 +48,7 @@ struct State {
     entries: HashMap<Uuid, Entry>,
     owner: Option<Uuid>,
     open_sequence: u64,
+    config: Arc<crate::device_config::DeviceConfig>,
     stop: bool,
 }
 struct Shared {
@@ -376,6 +377,7 @@ impl RuntimeFamilies {
                 entries: HashMap::new(),
                 owner: None,
                 open_sequence: 0,
+                config: Arc::new(crate::device_config::DeviceConfig::default()),
                 stop: false,
             }),
             changed: Condvar::new(),
@@ -437,6 +439,7 @@ impl RuntimeFamilies {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("native family lease state unavailable"))?;
             state.open_sequence = 0;
+            state.config = Arc::new(crate::device_config::DeviceConfig::default());
             state
                 .entries
                 .drain()
@@ -593,7 +596,10 @@ impl RuntimeFamilies {
         Ok(())
     }
     pub(super) fn confirm_all_current(&self, stamp: &FullRuntimeStamp) -> Result<()> {
-        let state = self.state()?;
+        let mut state = self.state()?;
+        if state.entries.is_empty() {
+            state.config = Arc::new(crate::device_config::DeviceConfig::default());
+        }
         ensure!(
             state
                 .entries
@@ -646,11 +652,12 @@ impl RuntimeFamilies {
         );
         // Do not hold the lease registry through filesystem/native context
         // construction. Existing owners' monotonic expiry remains autonomous.
+        let config = state.config.clone();
         drop(state);
         if !context_headroom() {
             return Ok(reject());
         }
-        let kernel = OsUserKernel::for_family(local, binding, resource_streaming)?;
+        let kernel = OsUserKernel::for_family(local, binding, resource_streaming, config)?;
         let mut state = self.state()?;
         if state.entries.try_reserve(1).is_err() {
             return Ok(reject());
@@ -845,19 +852,6 @@ impl RuntimeFamilies {
             return Ok(rx);
         }
         let core = e.core.clone();
-        let mut usage = [0usize; 3];
-        let limits = OsUserKernel::family_limits();
-        for entry in state.entries.values() {
-            let sample = entry
-                .core
-                .kernel
-                .try_read()
-                .map(|k| k.family_usage())
-                .unwrap_or(limits);
-            for i in 0..3 {
-                usage[i] = usage[i].saturating_add(sample[i]);
-            }
-        }
         let slot = match job.tool() {
             "start_process" => Some(0),
             "start_search" => Some(1),
@@ -869,11 +863,27 @@ impl RuntimeFamilies {
             }
             _ => None,
         };
-        if slot.is_some_and(|i| usage[i] >= limits[i] || !context_headroom()) {
-            let _ = tx.send(Ok(make_reply(fail(
-                "native active resource budget busy; job not executed",
-            ))));
-            return Ok(rx);
+        if let Some(i) = slot {
+            let mut usage = [0usize; 3];
+            let limits = OsUserKernel::family_limits();
+            for entry in state.entries.values() {
+                let sample = entry
+                    .core
+                    .kernel
+                    .try_read()
+                    .map(|k| k.family_usage())
+                    .unwrap_or(limits);
+                for i in 0..3 {
+                    usage[i] = usage[i].saturating_add(sample[i]);
+                }
+            }
+
+            if usage[i] >= limits[i] || !context_headroom() {
+                let _ = tx.send(Ok(make_reply(fail(
+                    "native active resource budget busy; job not executed",
+                ))));
+                return Ok(rx);
+            }
         }
         ensure!(
             self.shared
