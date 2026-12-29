@@ -35,6 +35,12 @@ For reproducing locally on Linux, follow the workflow: build the pinned exact up
 
 The harness intentionally measures a common, small subset. PDF/DOCX/XLSX performance, concurrent load, one-time review paths, remote device reconnect/startup, Windows and the CentOS 7 compatibility gate need their own matched scenarios. No optimization should be chosen from language/runtime assumptions alone; use repeated results, investigate slower paths, then re-run the baseline on the candidate commit without reducing safety or workload.
 
+### Windows local stdio (separate from the Linux driver)
+
+From `agent/`, build `cargo build --locked --release --bin agent` and run `python -I tests/windows_mcp_benchmark.py --rounds 15 --check`. This runs the real `agent mcp` with `--allow-dir` scoped to a temporary directory, using the current ordinary Windows account and its normal local configuration. The fixture expects a read limit of at least 40 lines. No cloud or upstream process is involved.
+
+One warm-up per case is excluded. The script checks the returned lines, all ten batch payloads and the exact 100-file listing before counting samples. It prints JSON with startup time, peak process working set, raw round trips and medians. Omit `--check` to measure without enforcing the local 3/10/20 ms median targets. These are not cross-machine CI limits.
+
 ### Before/after runtime optimization experiment
 
 This isolated branch retains the already-tested search admission fix. The pre-optimization driver is compiled from exact commit `09016247aef42b50905ec8141ad411f386dd8279`, copied to its own location, and compared with the candidate and frozen upstream on the **same runner / same fixture / interleaved launch order**. No vendor WAN benchmark is implied.

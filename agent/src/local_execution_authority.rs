@@ -51,12 +51,18 @@ fn control_candidates(home: &Path, exe: &Path) -> Result<Vec<PathBuf>> {
     candidates.push(home.join(".local/share/ai-commander"));
     #[cfg(windows)]
     {
-        candidates.push(home.join("AppData").join("Local").join("ai-commander"));
+        let local = home.join("AppData").join("Local");
+        candidates.push(local.join("ai-commander"));
         // An explicitly configured/redirection hint adds protection only;
         // it cannot determine the local OS identity or expand authority.
         if let Some(value) = std::env::var_os("LOCALAPPDATA") {
             let candidate = PathBuf::from(value);
-            if candidate.is_absolute() {
+            // The canonical profile normally has a verbatim prefix; the environment does not.
+            let same_local = local
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .is_some_and(|s| candidate.as_os_str() == s);
+            if candidate.is_absolute() && !same_local {
                 candidates.push(candidate.join("ai-commander"));
             }
         }
@@ -229,6 +235,9 @@ impl LocalExecutionAuthority {
             "local MCP cwd changed"
         );
         for dir in &self.allowed_dirs {
+            if dir == &self.cwd {
+                continue;
+            }
             ensure!(
                 dir.canonicalize()? == *dir && dir.is_dir(),
                 "local MCP --allow-dir directory changed"
