@@ -900,6 +900,13 @@ impl Processes {
         platform::shutdown_ast_worker();
         Ok(())
     }
+    /// Enterprise scoped handle access must fail closed for an unknown PID,
+    /// including force_terminate's intentionally idempotent legacy response.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn require_owned_workspace_session(&self, args: &Value) -> Result<()> {
+        let _ = self.owned(pid(args)?)?;
+        Ok(())
+    }
     pub fn is_allowed(&self) -> bool {
         !self.allowed.is_empty() || !self.review_commands.is_empty()
     }

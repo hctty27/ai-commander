@@ -420,6 +420,7 @@ enum OsUserOperation {
     PairStatus,
     WebUpdates(bool),
     WebUpdateStatus,
+    OwnerSharing(bool),
     LogoutPair,
     RepairPair,
     #[cfg(windows)]
@@ -614,6 +615,8 @@ fn main() -> Result<()> {
                 Some("--allow-web-updates") => Some(OsUserOperation::WebUpdates(true)),
                 Some("--disable-web-updates") => Some(OsUserOperation::WebUpdates(false)),
                 Some("--web-update-status") => Some(OsUserOperation::WebUpdateStatus),
+                Some("--enable-owner-sharing") => Some(OsUserOperation::OwnerSharing(true)),
+                Some("--disable-owner-sharing") => Some(OsUserOperation::OwnerSharing(false)),
                 Some("--pair-os-user") => Some(OsUserOperation::Pair),
                 Some("--status-os-user-pair") => Some(OsUserOperation::PairStatus),
                 Some("--logout-os-user") => Some(OsUserOperation::LogoutPair),
@@ -634,6 +637,12 @@ fn main() -> Result<()> {
                     }
                     OsUserOperation::WebUpdateStatus => {
                         "expected remote --web-update-status --prefix ABS"
+                    }
+                    OsUserOperation::OwnerSharing(true) => {
+                        "expected remote --enable-owner-sharing --confirm-owner-managed-sharing --prefix ABS"
+                    }
+                    OsUserOperation::OwnerSharing(false) => {
+                        "expected remote --disable-owner-sharing --prefix ABS"
                     }
                     OsUserOperation::PairStatus => {
                         "expected remote --status-os-user-pair --prefix ABS"
@@ -669,6 +678,15 @@ fn main() -> Result<()> {
                 };
                 #[cfg(not(windows))]
                 let tail = &args[3..];
+                let tail = if operation == OsUserOperation::OwnerSharing(true) {
+                    let [confirm, tail @ ..] = tail else {
+                        anyhow::bail!("{message}")
+                    };
+                    ensure!(confirm == "--confirm-owner-managed-sharing", "{message}");
+                    tail
+                } else {
+                    tail
+                };
                 let [flag, prefix] = tail else {
                     anyhow::bail!("{message}");
                 };
@@ -1098,6 +1116,52 @@ async fn bounded_device_pair_response(mut response: reqwest::Response) -> Result
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// Current installed/locked local pairing only. The browser owner is
+/// authenticated by the relay using the durable device credential; caller
+/// supplies no owner ID or policy. Native consent remains independent.
+#[tokio::main]
+async fn query_sharing_policy_owner(
+    base: Url,
+    paired: &OsUserPairRecord,
+    receipt: &OsUserReceiptV3,
+) -> Result<ai_commander::wire::SharingPolicyOwnerResponse> {
+    use ai_commander::wire::{SharingPolicyOwnerRequest, SharingPolicyOwnerResponse};
+    ensure!(
+        base.scheme() == "https" && base.origin().ascii_serialization() == receipt.relay_origin(),
+        "standing sharing requires the exact HTTPS relay origin"
+    );
+    let http = ai_commander::tls_client::http_builder(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5)),
+    )?
+    .build()?;
+    let request = SharingPolicyOwnerRequest {
+        device_id: paired.device_id(),
+        access_grant: paired.access_grant().clone(),
+    };
+    let response = http
+        .post(base.join("/device/sharing-policy/owner")?)
+        .bearer_auth(paired.device_token())
+        .json(&request)
+        .send()
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("authenticated sharing owner unavailable; personal pairing retained")
+        })?;
+    let raw = bounded_device_pair_response(response).await.map_err(|_| {
+        anyhow::anyhow!("authenticated sharing owner refused; personal pairing retained")
+    })?;
+    let owner: SharingPolicyOwnerResponse = serde_json::from_slice(&raw)
+        .map_err(|_| anyhow::anyhow!("invalid authenticated sharing owner response"))?;
+    ensure!(
+        owner.matches(&request, receipt.relay_origin()),
+        "authenticated sharing owner binding mismatch"
+    );
+    Ok(owner)
 }
 
 #[tokio::main]

@@ -1517,6 +1517,52 @@ impl WindowsInstallPrefix {
         }))
     }
 
+    pub fn read_workspace_consent(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self
+            .record(
+                crate::workspace_consent::FILE,
+                crate::workspace_consent::MAX_BYTES as usize,
+                false,
+            )?
+            .map(|r| r.bytes().to_vec()))
+    }
+
+    /// Explicit local standing permission only. Caller holds the dormant
+    /// installation lock and rechecks the paired account before publishing.
+    pub fn write_workspace_consent(
+        &self,
+        previous: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let name = crate::workspace_consent::FILE;
+        let limit = crate::workspace_consent::MAX_BYTES as usize;
+        let old = self.record(name, limit, true)?;
+        ensure!(
+            old.as_ref().map(|r| r.bytes()) == previous,
+            "standing sharing policy changed during local confirmation"
+        );
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= limit,
+            "invalid standing sharing policy size"
+        );
+        if previous == Some(bytes) {
+            return Ok(());
+        }
+        self.stage(name, false, old.map(|r| r.file), |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(
+                read_bytes(temp, limit)? == bytes,
+                "standing sharing policy copy changed"
+            );
+            Ok(())
+        })?;
+        ensure!(
+            self.read_workspace_consent()?.as_deref() == Some(bytes),
+            "standing sharing policy was not saved"
+        );
+        Ok(())
+    }
+
     pub fn read_web_update_consent(&self) -> anyhow::Result<Option<Vec<u8>>> {
         let record = self.record(crate::agent_state::WEB_UPDATE_CONSENT_FILE, 68, false)?;
         Ok(record.map(|r| r.bytes().to_vec()))

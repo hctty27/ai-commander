@@ -4,10 +4,10 @@ use super::{
     LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, confirm_os_user_pair_logout,
     create_os_user_receipt, deserialize_os_user_receipt, launch_root_flags, launch_version,
     perform_os_user_pair, perform_os_user_pair_stdin, print_os_user_pair_status,
-    query_os_user_pair_status, require_restricted_launch, require_unprivileged,
-    run_os_user_runtime, validate_dormant_os_user_receipt, validate_installed_scope,
-    validate_intended_launch_scope, validate_launch_version, validate_name, validate_relay,
-    verify_os_user_pair,
+    query_os_user_pair_status, query_sharing_policy_owner, require_restricted_launch,
+    require_unprivileged, run_os_user_runtime, validate_dormant_os_user_receipt,
+    validate_installed_scope, validate_intended_launch_scope, validate_launch_version,
+    validate_name, validate_relay, verify_os_user_pair,
 };
 use ai_commander::agent_state::{
     BoundInstalledExecutable, MappedArtifact, OsUserPairRecord, Store, WindowsInstallPrefix,
@@ -24,7 +24,7 @@ use std::{
 const STATE: &str = "state";
 const BINARY: &str = "agent.exe";
 const MAX_CONFIG: usize = 2 * 1024 * 1024;
-pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX]  # stopped device; mandatory observed-image CAS for v3 OS-user; retry exact target after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
+pub const HELP: &str = "Windows x64 local installation (non-admin, fixed local NTFS):\n  agent.exe install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent.exe upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX]  # stopped device; mandatory observed-image CAS for v3 OS-user; retry exact target after interruption\n  installed-agent.exe remote [--prefix ABS]\n  installed-agent.exe remote --logout [--prefix ABS]\n  installed-agent.exe remote --enable-owner-sharing --confirm-owner-managed-sharing --prefix ABS # stopped, explicit local OS-account sharing consent, owner web grants <=90 days\n  installed-agent.exe remote --disable-owner-sharing --prefix ABS # stopped, local standing permission revoke\n  agent.exe service [--prefix ABS]  # print Windows interactive task XML only\n  agent.exe service --boot [--prefix ABS]  # paired stopped device; print password-based BootTrigger XML only\n  agent.exe uninstall --prefix ABS  # stop the installed device; invoke a separate artifact, not the installed executable\nVerify the artifact checksum independently. Direct foreground run and logout are supported; Windows service prints a task definition only. Boot mode requires local administrator registration, standard account credentials and batch logon permission; actual reboot is not yet verified. Uninstall retains private state, launch configuration and remote authorization.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -357,6 +357,42 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
         operation != OsUserOperation::Pair
     };
     let lock = prefix.lock_dormant_pair(verify, &launch)?;
+    if let OsUserOperation::OwnerSharing(enabled) = operation {
+        use ai_commander::workspace_consent as sharing;
+        let held = prefix.dormant_pair_record()?;
+        let paired: OsUserPairRecord = serde_json::from_slice(held.bytes())
+            .map_err(|_| anyhow::anyhow!("invalid dormant pair record"))?;
+        paired.validate_local_binding(receipt)?;
+        recheck_launch()?;
+        prefix.recheck_dormant_pair(&held)?;
+        let previous = prefix.read_workspace_consent()?;
+        let owner = if enabled {
+            Some(query_sharing_policy_owner(base, &paired, receipt)?)
+        } else {
+            None
+        };
+        let now = sharing::unix_now()?;
+        let decision =
+            sharing::decision(previous.as_deref(), &paired, receipt, owner.as_ref(), now)?;
+        recheck_launch()?;
+        prefix.recheck_dormant_pair(&held)?;
+        prefix.write_workspace_consent(previous.as_deref(), &decision)?;
+        let saved = prefix
+            .read_workspace_consent()?
+            .context("standing sharing policy not saved")?;
+        recheck_launch()?;
+        prefix.recheck_dormant_pair(&held)?;
+        ensure!(
+            saved == decision
+                && sharing::active(&saved, &paired, receipt, now)?.is_some() == enabled,
+            "standing sharing permission could not be verified"
+        );
+        println!(
+            "Owner-managed sharing: {}.",
+            if enabled { "enabled" } else { "disabled" }
+        );
+        return Ok(());
+    }
     if matches!(
         operation,
         OsUserOperation::WebUpdates(_) | OsUserOperation::WebUpdateStatus

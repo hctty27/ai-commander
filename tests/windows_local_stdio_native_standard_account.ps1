@@ -1,6 +1,7 @@
-param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput,[string]$BaselineVersion="v0.3.10",[string]$CandidateVersion="v0.3.11")
+param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput,[string]$BaselineVersion="v0.3.10",[string]$CandidateVersion="v0.3.11",[string]$WorkspaceTls)
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
+if ($Baseline -and $WorkspaceTls) { throw 'fixture proof modes are mutually exclusive' }
 $nonce=[Guid]::NewGuid().ToString('N')
 $fixture=Join-Path "$env:SystemDrive\" ("aic-native-local-"+$nonce)
 $userName="aic"+$nonce.Substring(0,12)
@@ -34,6 +35,16 @@ try {
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath $Baseline) -Destination (Join-Path $baselineDir 'agent.exe')
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/windows_mcp_benchmark.py') -Destination (Join-Path $tests 'windows_mcp_benchmark.py')
         [IO.File]::WriteAllLines((Join-Path $fixture 'benchmark-mode'),[string[]]@($BaselineVersion,$CandidateVersion))
+    }
+    if ($WorkspaceTls) {
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/workspace_runtime_native.py') -Destination (Join-Path $tests 'workspace_runtime_native.py')
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/tls_fixture.py') -Destination (Join-Path $tests 'tls_fixture.py')
+        $tlsDir=Join-Path $fixture 'workspace-tls'
+        New-Item -ItemType Directory -Path $tlsDir | Out-Null
+        foreach ($leaf in @('workspace-native-ca.pem','workspace-native-leaf.pem','workspace-native-leaf.key')) {
+            Copy-Item -LiteralPath (Resolve-Path -LiteralPath (Join-Path $WorkspaceTls $leaf)) -Destination (Join-Path $tlsDir $leaf)
+        }
+        [IO.File]::WriteAllText((Join-Path $fixture 'workspace-mode'),'isolated native TLS fixture')
     }
     # Ordinary token must really be refused a synthetic other-owner file.
     $denied=Join-Path $fixture 'denied.txt'
@@ -128,6 +139,10 @@ try {
         & $python -I -B (Join-Path $lab 'tests\windows_mcp_benchmark.py') --baseline-version $versions[0] --candidate-version $versions[1] --exe (Join-Path $lab 'target\debug\agent.exe') --baseline (Join-Path $lab 'baseline\agent.exe') --rounds 20 --launches 3 --output (Join-Path $lab 'benchmark.json')
         if ($LASTEXITCODE -ne 0) { throw 'paired benchmark fixture returned failure' }
         Write-Output 'PASS actual ordinary-account same-host release benchmark'
+    } elseif (Test-Path -LiteralPath (Join-Path $lab 'workspace-mode')) {
+        $env:NO_PROXY='127.0.0.1'
+        & $python -I -B (Join-Path $lab 'tests\workspace_runtime_native.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'workspace-tls')
+        if ($LASTEXITCODE -ne 0) { throw 'workspace runtime fixture returned failure' }
     } else {
         & $python -I -B (Join-Path $lab 'tests\local_stdio_native_windows.py') $actualProfile '__SID__' (Join-Path $lab 'denied.txt')
         if ($LASTEXITCODE -ne 0) { throw 'local stdio fixture returned failure' }
@@ -160,6 +175,8 @@ try {
     if ($Baseline) {
         if (-not ($lines -contains 'PASS actual ordinary-account same-host release benchmark') -or -not (Test-Path -LiteralPath (Join-Path $fixture 'benchmark.json'))) { throw 'incomplete paired benchmark' }
         Copy-Item -LiteralPath (Join-Path $fixture 'benchmark.json') -Destination $BenchmarkOutput
+    } elseif ($WorkspaceTls) {
+        if (-not ($lines -contains 'PASS ordinary native workspace runtime proof complete') -or -not ($lines -contains 'PASS native exact pairing preserved across all enterprise/legacy sessions') -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases')) { throw 'incomplete native workspace assertions' }
     } elseif (@($lines | Where-Object { $_ -like 'PASS *' }).Count -ne 26 -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases') -or -not ($lines -contains 'PASS native local profile synthetic control files removed')) { throw 'incomplete real stdio assertions' }
     if (Test-Path -LiteralPath (Join-Path $fixture 'ordinary-private')) {throw 'synthetic scratch retained'}
 } finally {

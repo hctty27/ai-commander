@@ -100,6 +100,53 @@ def test_linux_receipt_order(installer, temp):
     print("PASS Linux receipt preflight: root/ordinary, original/sorted/reordered and invalid fixtures")
 
 
+def test_owner_sharing_installers(temp):
+    from build_release_channel import digest, LINUX_LEGACY, WINDOWS_LEGACY, pin, render_linux, render_windows
+    artifact = {name: pin(name.encode()) for name in ("archive", "agent", "tray")}
+    artifact["boot_helper"] = pin(b"boot")
+    previous = render_linux("v0.3.11", artifact, LINUX_LEGACY)
+    previous_windows = render_windows("v0.3.11", artifact, "a" * 40, WINDOWS_LEGACY)
+    if RELEASE_ORIGIN == "https://ai-commander.hcsi.cc":
+        assert digest(previous) == "fe37ef6519e8e6d964cf1ee9c085d9ccdcb05c2a989673e3b848ba9d6aad1213"
+        assert [digest(x) for x in previous_windows] == ["3c6539986b23d33efabf2098808ec48a72059b92e09a27aad365ab0c29eabfa5", "a59ad8e4ef2ee482ffc9ce147b4f55b03015d92881c4fbfda3086610e6a79027"]
+    assert all(b"--confirm-owner-managed-sharing" not in item for item in (previous, *previous_windows))
+    future = render_linux("v0.3.12", artifact, LINUX_LEGACY).decode()
+    windows, repair = (x.decode() for x in render_windows("v0.3.12", artifact, "a" * 40, WINDOWS_LEGACY))
+    assert future.endswith(")\n")
+    subprocess.run(["/bin/sh", "-n"], input=future, text=True, check=True)
+    assert future.count("--confirm-owner-managed-sharing") == 1
+    assert "confirm_local_operation() {\n    ownership_sharing_notice" in future
+    assert 'if [ "$upgrade_needed" = 1 ]; then\n                existing_stopped' in future
+    assert future.index('remote --repair-os-user-pair --prefix "$prefix"') < future.index('enable_owner_sharing_after_confirmation "$installed"\n            probe_log=')
+    assert future.index('remote --verify-os-user --prefix "$prefix"') < future.index('enable_owner_sharing_after_confirmation "$prefix/agent"')
+    # Exercise the actual rendered shell helper against a synthetic executable
+    # with spaces in its path. Neither output stream from native leaks; a
+    # rejected enrollment is a nonfatal warning, not a personal-mode failure.
+    mock = temp / "fixture native agent"
+    mock.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FIXTURE_ARGS"\nprintf "PRIVATE-SENTINEL\\n"; printf "PRIVATE-SENTINEL\\n" >&2\nexit "$FIXTURE_RC"\n')
+    mock.chmod(0o700)
+    args = temp / "fixture native args"
+    helper = future[future.index("enable_owner_sharing_after_confirmation() {"):future.index("confirm_local_operation() {")]
+    runner = helper + '\nenable_owner_sharing_after_confirmation "$FIXTURE_BINARY"\nprintf "installer-continues\\n"\n'
+    for code, expected in ((0, "Verified local owner-managed"), (1, "New owner-managed sharing could not be verified")):
+        result = subprocess.run(["/bin/sh", "-ec", runner], text=True, capture_output=True, env=dict(os.environ, FIXTURE_BINARY=str(mock), FIXTURE_ARGS=str(args), FIXTURE_RC=str(code), chinese="0", prefix="/tmp/fixture account"))
+        assert result.returncode == 0 and expected in result.stdout+result.stderr and "installer-continues" in result.stdout
+        assert "PRIVATE-SENTINEL" not in result.stdout+result.stderr
+        assert args.read_text().splitlines() == ["remote", "--enable-owner-sharing", "--confirm-owner-managed-sharing", "--prefix", "/tmp/fixture account"]
+    for script in (windows, repair):
+        assert script.count("--confirm-owner-managed-sharing") == 1
+        assert script.count("ConfirmLocalOperation $operation") == 1
+        assert "$approveSharing=($operation -cin @('INSTALL','UPGRADE','RECOVER') -or $pairConsent)" in script
+        disclosure = script.index("if($approveSharing){ShowOwnerSharingNotice}")
+        approval = script.index("ConfirmLocalOperation $operation")
+        enrollment = script.index("   EnableOwnerSharingAfterConfirmation")
+        assert disclosure < approval < enrollment
+        assert script.index("$pairStatus=ReadPairingStatus", approval) < enrollment
+        assert script.index(" $probe=@(& $installed remote --probe-os-user-ready", enrollment) > enrollment
+        assert "locally or by the account owner" in script and "90 days" in script
+    print("PASS future signed installer consent/enrollment, old renderer bytes, one local confirmation, native refusal nonfatal and private")
+
+
 def main():
     from build_release_channel import LINUX_LEGACY, pin, render_linux
     with tempfile.TemporaryDirectory() as tmp:
@@ -112,6 +159,7 @@ def main():
         shell=root/"linux.sh";shell.write_bytes(installer)
         cmd("sh","-n",shell)
         test_linux_receipt_order(installer,root)
+        test_owner_sharing_installers(root)
 
 
 if __name__ == "__main__":

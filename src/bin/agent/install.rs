@@ -6,9 +6,9 @@ use super::{
     LaunchRoot, LocalOptions, OsUserOperation, canonical_launch_roots, confirm_os_user_pair_logout,
     create_linux_root_receipt, create_os_user_receipt, deserialize_os_user_receipt,
     launch_root_flags, launch_version, perform_os_user_pair, print_os_user_pair_status,
-    query_os_user_pair_status, require_restricted_launch, validate_dormant_os_user_receipt,
-    validate_installed_scope, validate_intended_launch_scope, validate_launch_version,
-    validate_name, validate_relay, verify_os_user_pair,
+    query_os_user_pair_status, query_sharing_policy_owner, require_restricted_launch,
+    validate_dormant_os_user_receipt, validate_installed_scope, validate_intended_launch_scope,
+    validate_launch_version, validate_name, validate_relay, verify_os_user_pair,
 };
 use ai_commander::{
     agent_state::{OsUserPairRecord, Store},
@@ -37,7 +37,7 @@ const STATE: &str = "state";
 const UPGRADE: &str = ".upgrade.json";
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
 const MAX_CONFIG: u64 = 2 * 1024 * 1024;
-pub const HELP: &str = "Local installation (Linux x86_64, same locally confirmed account):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX] # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
+pub const HELP: &str = "Local installation (Linux x86_64, same locally confirmed account):\n  agent install --prefix ABS --sha256 HEX --relay URL --root ABS --name NAME [--allow-write] [--allow-remote-https] [--allow-command EXACT_COMMAND]... [--review-command EXACT_COMMAND]... [--allow-root-read ABS_DIR | --allow-root-write ABS_DIR]... [--reinstall]\n  agent upgrade --prefix ABS --sha256 HEX [--from-sha256 HEX] # stopped device, verified replacement; retry same artifact after interruption\n  installed-agent remote [--prefix ABS]\n  installed-agent remote --logout [--prefix ABS]\n  installed-agent remote --enable-owner-sharing --confirm-owner-managed-sharing --prefix ABS # stopped, explicit local OS-account sharing consent, owner web grants <=90 days\n  installed-agent remote --disable-owner-sharing --prefix ABS # stopped, local standing permission revoke\n  agent service [--prefix ABS]       # print systemd user unit only\n  agent service --system [--prefix ABS] # print system boot unit after foreground pairing, no system changes\n  agent uninstall [--prefix ABS]     # remove verified executable only; keep state and authorization\nVerify the artifact checksum independently before executing it. Loopback by default; named HTTPS requires explicit local opt-in.";
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -936,6 +936,57 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             );
             Ok(())
         };
+        #[cfg(target_os = "linux")]
+        if let OsUserOperation::OwnerSharing(enabled) = operation {
+            use ai_commander::workspace_consent as sharing;
+            let name = sharing::FILE;
+            let limit = sharing::MAX_BYTES;
+            recheck()?;
+            let previous = if dormant_absent_at(&prefix_dir, name)? {
+                None
+            } else {
+                Some(dormant_read_small(&prefix_dir, name, 0o600, limit)?)
+            };
+            let owner = if enabled {
+                Some(query_sharing_policy_owner(base, &paired, receipt)?)
+            } else {
+                None
+            };
+            let now = sharing::unix_now()?;
+            let decision = sharing::decision(
+                previous.as_ref().map(|(_, bytes)| bytes.as_slice()),
+                &paired,
+                receipt,
+                owner.as_ref(),
+                now,
+            )?;
+            let write = |out: &mut File| -> Result<()> {
+                out.write_all(&decision)?;
+                Ok(())
+            };
+            recheck()?;
+            if let Some((old, prior)) = &previous {
+                dormant_same_named(&prefix_dir, name, old, 0o600)?;
+                if prior != &decision {
+                    dormant_replace_named(&prefix_dir, name, old, 0o600, write, &recheck)?;
+                }
+            } else {
+                dormant_publish_at(&prefix_dir, name, 0o600, write)?;
+            }
+            let (saved, actual) = dormant_read_small(&prefix_dir, name, 0o600, limit)?;
+            dormant_same_named(&prefix_dir, name, &saved, 0o600)?;
+            recheck()?;
+            ensure!(
+                actual == decision
+                    && sharing::active(&actual, &paired, receipt, now)?.is_some() == enabled,
+                "standing sharing permission could not be verified"
+            );
+            println!(
+                "Owner-managed sharing: {}.",
+                if enabled { "enabled" } else { "disabled" }
+            );
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         if matches!(
             operation,

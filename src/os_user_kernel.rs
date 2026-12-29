@@ -384,6 +384,23 @@ impl OsUserKernel {
         }
     }
 
+    pub(crate) fn invoke_workspace(&self, job: &VerifiedFullJob) -> Value {
+        if matches!(
+            job.tool(),
+            "read_process_output" | "interact_with_process" | "force_terminate"
+        ) {
+            if let Err(error) = self
+                .core
+                .executor
+                .processes
+                .require_owned_workspace_session(job.arguments())
+            {
+                return fail(format!("{error:#}"));
+            }
+        }
+        self.invoke(job)
+    }
+
     pub(crate) fn disconnect(&self) -> Result<()> {
         self.core.disconnect()
     }

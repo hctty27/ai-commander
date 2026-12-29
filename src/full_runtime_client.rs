@@ -14,8 +14,13 @@ use crate::{
         FULL_RUNTIME_HANDSHAKE_MAX_FRAME, FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS,
         FULL_RUNTIME_HANDSHAKE_VERSION, FULL_RUNTIME_MAX_FRAME, FullRuntimeContract,
         FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
-        FullRuntimeTranscript, FullRuntimeWireError, fail, secret,
+        FullRuntimeTranscript, FullRuntimeWireError, OWNER_SHARING_RUNTIME_VERSION,
+        OwnerSharingPolicy, OwnerSharingPolicyFrame, WORKSPACE_MAX_PROJECTIONS,
+        WORKSPACE_MAX_SCOPED_CORES, WORKSPACE_RUNTIME_HEADER, WorkspaceActorKey,
+        WorkspaceAuthority, WorkspaceConsent, WorkspaceConsentFrame, WorkspaceInvalidationFrame,
+        WorkspaceJob, WorkspaceReply, fail, secret,
     },
+    workspace_consent,
 };
 use ai_commander_protocol::official_update::{
     UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, parse_update_frame,
@@ -25,6 +30,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::Value;
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -304,6 +310,199 @@ async fn recv_phase(
     serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("invalid runtime handshake frame"))
 }
 
+// Capability negotiation is separate from authority: all new non-probe
+// runtimes advertise support, even when no valid local workspace receipt
+// exists. The old relay may omit the echo; that leaves personal v1 unchanged.
+fn current_owner_policy(
+    local: &ValidatedOsUserLaunch,
+    paired: &OsUserPairRecord,
+) -> Option<OwnerSharingPolicy> {
+    workspace_consent::load(
+        local.protected_paths().first()?,
+        paired,
+        local.receipt(),
+        workspace_consent::unix_now().ok()?,
+    )
+    .ok()
+    .flatten()
+}
+
+async fn workspace_negotiate(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    stamp: &FullRuntimeStamp,
+    local: &ValidatedOsUserLaunch,
+    paired: &OsUserPairRecord,
+) -> Result<Option<OwnerSharingPolicy>> {
+    let proposed = current_owner_policy(local, paired);
+    let frame = match &proposed {
+        Some(policy) => OwnerSharingPolicyFrame::offer(stamp, policy.clone()),
+        None => OwnerSharingPolicyFrame::no_policy(stamp),
+    };
+    let text = serde_json::to_string(&frame)?;
+    ensure!(
+        text.len() <= FULL_RUNTIME_HANDSHAKE_MAX_FRAME,
+        "workspace handshake frame too large"
+    );
+    let deadline = Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
+    tokio::select! {
+        biased;
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+        res=timeout_at(deadline,socket.send(Message::Text(text.into())))=>{
+            res.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+        }
+    }
+    let incoming = tokio::select! {
+        biased;
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+        res=timeout_at(deadline,socket.next())=>res.map_err(|_|interrupted(RuntimeExit::Retry))?,
+    };
+    let text = match incoming {
+        Some(Ok(Message::Text(text))) => text,
+        Some(Ok(Message::Close(c))) => return Err(close_error(c.map(|f| u16::from(f.code)))),
+        Some(Err(e)) => return Err(transport_error(e)),
+        None => return Err(interrupted(RuntimeExit::Closed)),
+        _ => anyhow::bail!("invalid workspace negotiation reply"),
+    };
+    ensure!(
+        text.len() <= FULL_RUNTIME_HANDSHAKE_MAX_FRAME,
+        "workspace acknowledgment too large"
+    );
+    let ack: OwnerSharingPolicyFrame = serde_json::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("invalid workspace acknowledgment"))?;
+    let now = workspace_consent::unix_now()?;
+    match proposed {
+        None => {
+            ensure!(
+                ack.matches_no_policy_ack(stamp),
+                "workspace capability binding refused"
+            );
+            Ok(None)
+        }
+        Some(consent) => {
+            ensure!(
+                ack.matches_ack(stamp, &consent, now),
+                "workspace consent acknowledgment mismatch"
+            );
+            if current_owner_policy(local, paired).as_ref() != Some(&consent) {
+                return Err(interrupted(RuntimeExit::Retry));
+            }
+            if matches!(ack, OwnerSharingPolicyFrame::Ack { accepted: true, .. }) {
+                Ok(Some(consent))
+            } else {
+                // A denied/moved/revoked workspace does not alter the
+                // previously authenticated personal device grant.
+                Ok(None)
+            }
+        }
+    }
+}
+
+async fn send_workspace_control<T: serde::Serialize>(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    frame: &T,
+) -> Result<()> {
+    let text = serde_json::to_string(frame)?;
+    ensure!(
+        text.len() <= FULL_RUNTIME_HANDSHAKE_MAX_FRAME,
+        "workspace control frame exceeds bound"
+    );
+    tokio::select! {
+        biased;
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+        res=timeout(CONNECT_TIMEOUT,socket.send(Message::Text(text.into())))=>{
+            res.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+        }
+    }
+    Ok(())
+}
+type ProjectionIdentity = (Uuid, Uuid, Uuid, u64);
+fn projection_identity(c: &WorkspaceConsent) -> ProjectionIdentity {
+    (
+        c.workspace_id,
+        c.device_epoch,
+        c.consent_id,
+        c.consent_epoch,
+    )
+}
+fn key_projection(k: &WorkspaceActorKey) -> ProjectionIdentity {
+    (
+        k.workspace_id,
+        k.device_epoch,
+        k.consent_id,
+        k.consent_epoch,
+    )
+}
+fn key_matches_projection(k: &WorkspaceActorKey, c: &WorkspaceConsent) -> bool {
+    key_projection(k) == projection_identity(c)
+        && k.physical_owner_account_id == c.physical_owner_account_id
+        && k.relay_origin == c.relay_origin
+        && k.permission_mask & !c.permission_mask == 0
+}
+fn same_actor_epoch(a: &WorkspaceActorKey, b: &WorkspaceActorKey) -> bool {
+    key_projection(a) == key_projection(b)
+        && a.physical_owner_account_id == b.physical_owner_account_id
+        && a.relay_origin == b.relay_origin
+        && a.actor_account_id == b.actor_account_id
+        && a.oauth_client_id == b.oauth_client_id
+        && a.oauth_family_id == b.oauth_family_id
+        && a.membership_epoch == b.membership_epoch
+        && a.grant_epoch == b.grant_epoch
+}
+fn disconnect_projection(
+    kernels: &mut HashMap<WorkspaceActorKey, OsUserKernel>,
+    identity: ProjectionIdentity,
+) -> Result<()> {
+    let keys = kernels
+        .keys()
+        .filter(|k| key_projection(k) == identity)
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in keys {
+        // Keep failed cleanup owned by outer close/Drop, never report success.
+        kernels
+            .get(&key)
+            .context("workspace kernel missing")?
+            .disconnect()?;
+        kernels.remove(&key);
+    }
+    Ok(())
+}
+
+async fn workspace_reply(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    stamp: &FullRuntimeStamp,
+    id: Uuid,
+    authority: WorkspaceAuthority,
+    result: Value,
+) -> Result<()> {
+    let frame = WorkspaceReply::new(
+        FullRuntimeReply {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+            id,
+            result,
+        },
+        authority,
+    );
+    let text = serde_json::to_string(&frame)?;
+    ensure!(
+        text.len() <= FULL_RUNTIME_MAX_FRAME,
+        "workspace reply exceeds size bound"
+    );
+    tokio::select! {
+        biased;
+        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+        res=timeout(CONNECT_TIMEOUT,socket.send(Message::Text(text.into())))=>{
+            res.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+        }
+    }
+    Ok(())
+}
+
 async fn reply(
     socket: &mut Socket,
     signals: &mut LocalStop,
@@ -478,6 +677,12 @@ async fn run_session(
         FULL_GRANT_HANDSHAKE_HEADER,
         HeaderValue::from_static(FULL_RUNTIME_HANDSHAKE_VERSION),
     );
+    if mode != RuntimeMode::Probe {
+        request.headers_mut().insert(
+            WORKSPACE_RUNTIME_HEADER,
+            HeaderValue::from_static(OWNER_SHARING_RUNTIME_VERSION),
+        );
+    }
     if matches!(std::env::consts::OS, "linux" | "windows") {
         request.headers_mut().insert(
             "x-aic-platform",
@@ -514,9 +719,22 @@ async fn run_session(
         _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
         result=timeout(CONNECT_TIMEOUT,connect_async_tls_with_config(request,Some(config),false,connector))=>result,
     };
-    let (mut socket, _) = connected
+    let (mut socket, response) = connected
         .map_err(|_| interrupted(RuntimeExit::Retry))?
         .map_err(transport_error)?;
+    let mut values = response.headers().get_all(WORKSPACE_RUNTIME_HEADER).iter();
+    let workspace_negotiated = match values.next() {
+        None => false,
+        Some(value) => {
+            ensure!(
+                mode != RuntimeMode::Probe
+                    && value.as_bytes() == OWNER_SHARING_RUNTIME_VERSION.as_bytes()
+                    && values.next().is_none(),
+                "invalid workspace runtime capability echo"
+            );
+            true
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
     let device_id = paired.device_id();
     let access_grant = paired.access_grant().clone();
@@ -549,6 +767,13 @@ async fn run_session(
     local.validate_current()?;
     local_recheck()?;
     let kernel = OsUserKernel::initialize(local, &binding)?;
+    // A scoped core owns only its own process/search handles and history.
+    // Never allow a shared actor to dispatch into the personal kernel.
+    let mut workspace_kernels: HashMap<WorkspaceActorKey, OsUserKernel> = HashMap::new();
+    let mut workspace_ids = HashSet::new();
+    let mut projections: HashMap<Uuid, WorkspaceConsent> = HashMap::new();
+    let mut withdrawn_projections: HashMap<ProjectionIdentity, WorkspaceConsent> = HashMap::new();
+    let mut withdrawn_actors: HashSet<WorkspaceActorKey> = HashSet::new();
     // After construction every exit (including malformed/mismatched frames)
     // performs the exact owned process/search cleanup.
     let outcome: Result<()> = async {
@@ -574,6 +799,12 @@ async fn run_session(
         ensure!(stamp==binding.stamp,"runtime final binding changed");
         local.validate_current()?;
         local_recheck()?;
+        let workspace=if workspace_negotiated {
+            let active=workspace_negotiate(&mut socket,signals,&stamp,local,paired).await?;
+            local.validate_current()?;
+            local_recheck()?;
+            active
+        } else {None};
         *reached_ready = true;
         if mode == RuntimeMode::Probe {
             return probe_ready(&mut socket, signals, &stamp).await;
@@ -585,6 +816,23 @@ async fn run_session(
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
                 result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
             };
+            if let Some(active)=workspace.as_ref() {
+                if current_owner_policy(local,paired).as_ref()!=Some(active) {
+                    // Local policy changes invalidate the policy-first evidence
+                    // before any next job; reconnect with unchanged personal pair.
+                    return Err(interrupted(RuntimeExit::Retry));
+                }
+                let now=workspace_consent::unix_now()?;
+                let expired=projections.values().filter(|c|!active.accepts(c,now)).cloned().collect::<Vec<_>>();
+                for c in expired {
+                    disconnect_projection(&mut workspace_kernels,projection_identity(&c))?;
+                    projections.remove(&c.workspace_id);
+                    withdrawn_projections.insert(projection_identity(&c),c);
+                }
+            }
+            if withdrawn_projections.len()>=65536 || withdrawn_actors.len()>=65536 {
+                return Err(interrupted(RuntimeExit::Retry));
+            }
             match next {
                 None=>return Err(interrupted(RuntimeExit::Closed)),
                 Some(Ok(Message::Close(frame)))=>return Err(close_error(frame.map(|f|u16::from(f.code)))),
@@ -667,6 +915,115 @@ async fn run_session(
                         }
                         ensure!(!channel.pending(), "expected update commit");
                     }
+                    if let Ok(frame)=serde_json::from_str::<WorkspaceConsentFrame>(&text) {
+                        local.validate_current()?;local_recheck()?;
+                        ensure!(workspace_negotiated && text.len()<=FULL_RUNTIME_HANDSHAKE_MAX_FRAME,"workspace proposal without negotiated authority");
+                        let WorkspaceConsentFrame::Offer{device_id,access_grant,session_generation,consent}=frame else {
+                            anyhow::bail!("unexpected workspace proposal direction");
+                        };
+                        ensure!(device_id==stamp.device_id() && &access_grant==stamp.access_grant() && session_generation==stamp.session_generation(),"workspace proposal stamp refused");
+                        let now=workspace_consent::unix_now()?;
+                        let identity=projection_identity(&consent);
+                        let allowed=workspace.as_ref().is_some_and(|policy|current_owner_policy(local,paired).as_ref()==Some(policy) && policy.accepts(&consent,now))
+                            && !withdrawn_projections.contains_key(&identity)
+                            && (projections.get(&consent.workspace_id)==Some(&consent) || (!projections.contains_key(&consent.workspace_id) && projections.len()<WORKSPACE_MAX_PROJECTIONS));
+                        if allowed {projections.insert(consent.workspace_id,consent.clone());}
+                        send_workspace_control(&mut socket,signals,&WorkspaceConsentFrame::ack(&stamp,consent,allowed)).await?;
+                        continue;
+                    }
+                    if let Ok(frame)=serde_json::from_str::<WorkspaceInvalidationFrame>(&text) {
+                        local.validate_current()?;local_recheck()?;
+                        ensure!(workspace_negotiated && text.len()<=FULL_RUNTIME_HANDSHAKE_MAX_FRAME && frame.matches_stamp(&stamp),"workspace withdrawal stamp refused");
+                        match frame {
+                            WorkspaceInvalidationFrame::ProjectionWithdraw{withdrawal_id,consent,..}=>{
+                                let identity=projection_identity(&consent);
+                                if let Some(current)=projections.get(&consent.workspace_id) {
+                                    if current==&consent {
+                                        disconnect_projection(&mut workspace_kernels,identity)?;
+                                        projections.remove(&consent.workspace_id);
+                                        withdrawn_projections.insert(identity,consent.clone());
+                                    } else {
+                                        ensure!(withdrawn_projections.get(&identity)==Some(&consent),"workspace withdrawal not exact current projection");
+                                    }
+                                } else {ensure!(withdrawn_projections.get(&identity)==Some(&consent),"unknown workspace projection withdrawal");}
+                                send_workspace_control(&mut socket,signals,&WorkspaceInvalidationFrame::projection_withdraw_ack(&stamp,withdrawal_id,consent)).await?;
+                            }
+                            WorkspaceInvalidationFrame::ActorWithdraw{withdrawal_id,actor_key,..}=>{
+                                ensure!(projections.get(&actor_key.workspace_id).is_some_and(|c|key_matches_projection(&actor_key,c)) || withdrawn_projections.get(&key_projection(&actor_key)).is_some_and(|c|key_matches_projection(&actor_key,c)),"workspace actor withdrawal not exact projection");
+                                if let Some(scoped)=workspace_kernels.get(&actor_key) {scoped.disconnect()?;}
+                                workspace_kernels.remove(&actor_key);
+                                withdrawn_actors.insert(actor_key.clone());
+                                send_workspace_control(&mut socket,signals,&WorkspaceInvalidationFrame::actor_withdraw_ack(&stamp,withdrawal_id,actor_key)).await?;
+                            }
+                            _=>anyhow::bail!("workspace unexpected withdrawal acknowledgment"),
+                        }
+                        continue;
+                    }
+                    if let Ok(shared)=serde_json::from_str::<WorkspaceJob>(&text) {
+                        local.validate_current()?;
+                        local_recheck()?;
+                        let policy=workspace.as_ref().context("workspace runtime not locally authorized")?;
+                        if current_owner_policy(local,paired).as_ref()!=Some(policy) {
+                            return Err(interrupted(RuntimeExit::Retry));
+                        }
+                        let id=shared.job.id;
+                        match transcript.check_job(&shared.job) {
+                            Ok(())=>{}
+                            Err(FullRuntimeWireError::DuplicateJob)=>{
+                                workspace_reply(&mut socket,signals,&stamp,id,shared.authority,
+                                    fail("duplicate workspace job ID; not executed again")).await?;
+                                continue;
+                            }
+                            Err(error)=>return Err(wire_error(error)),
+                        }
+                        if workspace_ids.contains(&id) {
+                            workspace_reply(&mut socket,signals,&stamp,id,shared.authority,
+                                fail("duplicate workspace job ID; not executed again")).await?;
+                            continue;
+                        }
+                        if workspace_ids.len()>=65536 {
+                            return Err(interrupted(RuntimeExit::Retry));
+                        }
+                        workspace_ids.insert(id);
+                        let now=workspace_consent::unix_now()?;
+                        let active=projections.get(&shared.authority.workspace_id);
+                        if !active.is_some_and(|c|policy.accepts(c,now) && shared.valid_for(&stamp,c,now)) {
+                            workspace_reply(&mut socket,signals,&stamp,id,shared.authority,
+                                fail("workspace authority or native permission refused")).await?;
+                            continue;
+                        }
+                        let key=shared.authority.actor_key();
+                        if withdrawn_actors.iter().any(|old|same_actor_epoch(old,&key))
+                            || withdrawn_projections.contains_key(&key_projection(&key)) {
+                            workspace_reply(&mut socket,signals,&stamp,id,shared.authority,fail("workspace authority withdrawn")).await?;
+                            continue;
+                        }
+                        if workspace_kernels.keys().any(|old| old.workspace_id==key.workspace_id && old.actor_account_id==key.actor_account_id
+                            && old.oauth_family_id==key.oauth_family_id && old.oauth_client_id==key.oauth_client_id
+                            && old!=&key) {
+                            return Err(interrupted(RuntimeExit::Retry));
+                        }
+                        if !workspace_kernels.contains_key(&key) {
+                            if workspace_kernels.len()>=WORKSPACE_MAX_SCOPED_CORES {
+                                workspace_reply(&mut socket,signals,&stamp,id,shared.authority,
+                                    fail("workspace native session limit reached")).await?;
+                                continue;
+                            }
+                            let new=OsUserKernel::initialize(local,&binding)?;
+                            workspace_kernels.insert(key.clone(),new);
+                        }
+                        let verified=VerifiedFullJob{stamp:stamp.clone(),job:shared.job};
+                        let result=workspace_kernels.get(&key).context("workspace kernel missing")?
+                            .invoke_workspace(&verified);
+                        local.validate_current()?;
+                        local_recheck()?;
+                        if current_owner_policy(local,paired).as_ref()!=Some(policy)
+                            || shared.authority.expires_at<=workspace_consent::unix_now()? {
+                            return Err(interrupted(RuntimeExit::Retry));
+                        }
+                        workspace_reply(&mut socket,signals,&stamp,id,shared.authority,result).await?;
+                        continue;
+                    }
                     let job: FullRuntimeJob=serde_json::from_str(&text)
                         .map_err(|_|anyhow::anyhow!("invalid full runtime job"))?;
                     local.validate_current()?;
@@ -690,9 +1047,18 @@ async fn run_session(
     transcript.abort();
     // A failed cleanup is terminal even if the network failure was
     // otherwise transient. Never reconnect with uncertain owned children.
-    kernel
-        .disconnect()
-        .context("native runtime owned cleanup failed")?;
+    let personal_cleanup = kernel.disconnect();
+    let mut scoped_cleanup_failed = false;
+    for (_, scoped) in workspace_kernels {
+        if scoped.disconnect().is_err() {
+            scoped_cleanup_failed = true;
+        }
+    }
+    personal_cleanup.context("native runtime owned cleanup failed")?;
+    ensure!(
+        !scoped_cleanup_failed,
+        "workspace native runtime owned cleanup failed"
+    );
     outcome
 }
 

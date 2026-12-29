@@ -158,6 +158,24 @@ def render_linux(version, artifact, old_hashes):
             printf '%s\\n' 'If needed, append the CLI PATH to safe Bash startup files for this account only; existing commands are not overridden.' >/dev/tty || fail 'Local terminal required.'
         fi
     fi""")
+    if numbers(version) > numbers("v0.3.11"):
+        # Only future installers with the separately negotiated standing
+        # policy may offer enrollment during an explicitly approved local
+        # install/upgrade/re-pair. Prior release snapshots remain immutable.
+        sharing = (ROOT / "scripts/release-templates/owner-sharing-linux.sh").read_text().rstrip()
+        text = replace_exact(text, "confirm_local_operation() {", sharing + "\nconfirm_local_operation() {\n    ownership_sharing_notice")
+        text = replace_exact(text, """        'Verified OS-user pairing status: paired.')
+            if [ "$was_running" = 1 ]; then""", """        'Verified OS-user pairing status: paired.')
+            if [ "$upgrade_needed" = 1 ]; then
+                existing_stopped || fail 'Existing service is not provably stopped; no sharing enrollment performed.'
+                enable_owner_sharing_after_confirmation "$installed"
+            fi
+            if [ "$was_running" = 1 ]; then""")
+        text = replace_exact(text, '            probe_log="$tmp/repair-probe.log"',
+                             '            enable_owner_sharing_after_confirmation "$installed"\n            probe_log="$tmp/repair-probe.log"')
+        text = replace_exact(text, "verify_install || fail 'Installation changed during grant verification; no activation.'", """verify_install || fail 'Installation changed during grant verification; no activation.'
+        enable_owner_sharing_after_confirmation "$prefix/agent"
+        verify_install || fail 'Installation changed during sharing enrollment; no activation.'""")
     # Preserve every already-published renderer snapshot (including the
     # historical fixture hashes). Only future Linux versions normalize the
     # footer for installed v0.3.8/v0.3.10 clients' exact ")\n" shape gate.
@@ -302,6 +320,23 @@ def render_windows(version, artifact, source, old):
         text = replace_exact(text, "Relay='https://ai-commander.hcsi.cc'", f"Relay='{RELEASE_ORIGIN}'")
     if numbers(version) >= numbers("v0.3.4"):
         text = add_windows_legacy_acl_migration(text)
+    if numbers(version) > numbers("v0.3.11"):
+        sharing = (ROOT / "scripts/release-templates/owner-sharing-windows.ps1").read_text().rstrip()
+        text = replace_exact(text, "function ConfirmLocalOperation([string]$operation){", sharing + "\nfunction ConfirmLocalOperation([string]$operation){")
+        # Paired no-op and standalone startup repair must not implicitly
+        # expand authority. Only the explicitly disclosed local operations
+        # can invoke the same-account native policy enrollment as stopped.
+        text = replace_exact(text, "ConfirmLocalOperation $operation\n$stage=$null", """$approveSharing=($operation -cin @('INSTALL','UPGRADE','RECOVER') -or $pairConsent)
+if($approveSharing){ShowOwnerSharingNotice}
+ConfirmLocalOperation $operation
+$stage=$null""")
+        text = replace_exact(text, " $pairHash=$pairBefore\n # Store language independently", """ $pairHash=$pairBefore
+ if($approveSharing){
+   AssertStoppedProcesses
+   EnableOwnerSharingAfterConfirmation
+   if((Digest $launch) -cne $receiptHash -or (SnapshotPair) -cne $pairBefore -or (Digest $installed) -cne $approved.AgentSha){throw 'Local identity or pairing changed during sharing enrollment; no startup attempted.'}
+ }
+ # Store language independently""")
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 

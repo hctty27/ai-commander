@@ -70,3 +70,6 @@ pub use ai_commander_protocol::{local_tool_catalog, public_net, tls_client, wire
 pub mod auto_update;
 #[cfg(all(feature = "device-runtime", target_os = "linux"))]
 pub mod linux_update;
+
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+pub mod workspace_consent;

@@ -18,7 +18,7 @@ agent mcp --confirm-local-os-user-access
 
 An optional absolute `--cwd` selects the starting directory. Linux root is an explicit separate local consent profile: `agent mcp --confirm-local-linux-root-access`. It requires an actual root effective and real account; neither command elevates or switches accounts. Root has machine-wide OS privileges. Local mode has no Cloud pairing, device routing, cloud login or URL-fetch tool. The user-approved OS commands still have that account's normal OS network permissions.
 
-The existing remote mode remains a separate choice, with its existing signed pairing, scoped identity, lifecycle/authorization, and immutable versioned installer routes. See [device installation](docs/device-install.md) and [Windows device installation](docs/windows-device-install.md).
+The existing remote mode remains a separate choice, with its existing signed pairing, scoped identity, lifecycle/authorization, and immutable versioned installer routes. See [device installation](docs/device-install.md) and [Windows device installation](docs/windows-device-install.md). For releases supporting delegated device access, see [owner-managed sharing and local revocation](docs/owner-managed-sharing.md).
 
 The [protocol crate](protocol/) is the public independently usable Agent/Cloud transport and tool catalog, with an optional portable TLS client feature. It never grants native OS access by itself.
 
