@@ -609,6 +609,44 @@ impl TransferTemp {
     }
 }
 impl OsUserPathContext {
+    /// Open a read stream from the exact ordinary file resolved by the
+    /// retained O_PATH guard. A transient replacement of the directory
+    /// entry must not supply bytes even when the original name is restored
+    /// before the final path revalidation.
+    pub(crate) fn open_regular_read(
+        &self,
+        resolved: &ResolvedOsUserPath,
+    ) -> Result<cap_std::fs::File> {
+        self.revalidate(resolved)?;
+        ensure!(
+            !resolved.guard.entry && resolved.relative.components().count() == 1,
+            "read requires one resolved regular file leaf"
+        );
+        let expected = resolved.guard.leaf.as_ref().context("read source missing")?;
+        ensure!(expected.metadata()?.is_file(), "not an ordinary file");
+        let parent = resolved.guard.handles.last().context("missing held ancestor")?;
+        let name = CString::new(resolved.relative.as_os_str().as_bytes())?;
+        // Follow no final link: resolve already followed permitted links and
+        // bound their effective ordinary target. Nonblocking avoids hanging
+        // on a replaced FIFO. Check identity before reading any user bytes.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        ensure!(
+            file.metadata()?.is_file() && identity(&file)? == identity(expected)?,
+            "resolved regular read identity changed"
+        );
+        self.revalidate(resolved)?;
+        Ok(cap_std::fs::File::from_std(file))
+    }
     pub(crate) fn open_transfer_source(&self, resolved: &ResolvedOsUserPath) -> Result<File> {
         self.revalidate(resolved)?;
         ensure!(
