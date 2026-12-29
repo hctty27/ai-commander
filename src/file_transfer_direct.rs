@@ -28,7 +28,11 @@ use uuid::Uuid;
 
 const CHUNK: usize = 1024 * 1024;
 const ACK_WINDOW: usize = 4;
-const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const V1_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const V2_MAX_BYTES: u64 = i64::MAX as u64;
+fn max_bytes(extended: bool) -> u64 {
+    if extended { V2_MAX_BYTES } else { V1_MAX_BYTES }
+}
 const CERT_MAX: usize = 4096;
 const SECRET_BYTES: usize = 32;
 const SERVER_NAME: &str = "aic-direct.invalid";
@@ -119,10 +123,53 @@ impl Drop for DirectTask {
     }
 }
 
+// The original capability has an absolute 600-second lifetime. The
+// negotiated extended capability instead expires after 600 seconds without
+// actual successfully transferred chunks, never because a large file takes
+// longer than ten minutes. Handshake/accept/socket bounds remain independent.
+#[derive(Clone)]
+struct TransferClock {
+    absolute: Option<Instant>,
+    last_progress: Arc<Mutex<Instant>>,
+}
+impl TransferClock {
+    fn new(extended: bool, now: Instant) -> Self {
+        Self {
+            absolute: (!extended).then_some(now + SESSION_TIMEOUT),
+            last_progress: Arc::new(Mutex::new(now)),
+        }
+    }
+    fn extended(&self) -> bool {
+        self.absolute.is_none()
+    }
+    fn deadline(&self) -> io::Result<Instant> {
+        if let Some(deadline) = self.absolute {
+            return Ok(deadline);
+        }
+        let last = self.last_progress.lock().map_err(|_| {
+            io::Error::new(io::ErrorKind::Other, "direct progress clock unavailable")
+        })?;
+        Ok(*last + SESSION_TIMEOUT)
+    }
+    fn mark_progress(&self) -> Result<()> {
+        self.mark_progress_at(Instant::now())
+    }
+    fn mark_progress_at(&self, now: Instant) -> Result<()> {
+        if self.extended() {
+            let mut last = self
+                .last_progress
+                .lock()
+                .map_err(|_| anyhow!("direct progress clock unavailable"))?;
+            ensure!(now < *last + SESSION_TIMEOUT, "direct transfer timed out");
+            *last = now;
+        }
+        Ok(())
+    }
+}
 struct WorkerControl {
     state: Arc<AtomicU8>,
     cancel: Arc<AtomicBool>,
-    deadline: Instant,
+    clock: TransferClock,
 }
 impl WorkerControl {
     fn check(&self) -> Result<()> {
@@ -130,20 +177,30 @@ impl WorkerControl {
             !self.cancel.load(Ordering::Acquire),
             "direct transfer cancelled"
         );
-        ensure!(Instant::now() < self.deadline, "direct transfer timed out");
+        ensure!(
+            Instant::now() < self.clock.deadline()?,
+            "direct transfer timed out"
+        );
         Ok(())
+    }
+    fn mark_progress(&self) -> Result<()> {
+        self.check()?;
+        self.clock.mark_progress()
     }
     fn active(&self) {
         self.state.store(ACTIVE, Ordering::Release);
     }
 }
-fn spawn(work: impl FnOnce(&WorkerControl) -> Result<()> + Send + 'static) -> Result<DirectTask> {
+fn spawn(
+    extended: bool,
+    work: impl FnOnce(&WorkerControl) -> Result<()> + Send + 'static,
+) -> Result<DirectTask> {
     let state = Arc::new(AtomicU8::new(PENDING));
     let cancelled = Arc::new(AtomicBool::new(false));
     let control = WorkerControl {
         state: Arc::clone(&state),
         cancel: Arc::clone(&cancelled),
-        deadline: Instant::now() + SESSION_TIMEOUT,
+        clock: TransferClock::new(extended, Instant::now()),
     };
     let worker = thread::Builder::new()
         .name("aic-direct-transfer".into())
@@ -238,9 +295,9 @@ fn exact_ids(transfer_id: Uuid, source_id: Uuid, dest_id: Uuid) -> Result<[u8; 4
     ids[32..].copy_from_slice(dest_id.as_bytes());
     Ok(ids)
 }
-fn valid_meta(meta: &Metadata) -> Result<()> {
+fn valid_meta(meta: &Metadata, extended: bool) -> Result<()> {
     ensure!(
-        meta.size <= MAX_BYTES
+        meta.size <= max_bytes(extended)
             && meta.offset <= meta.size
             && meta.sha256.len() == 64
             && meta
@@ -251,13 +308,17 @@ fn valid_meta(meta: &Metadata) -> Result<()> {
     );
     Ok(())
 }
-fn lock_meta<T: TransferIo>(kernel: &Arc<Mutex<T>>, source: bool) -> Result<Metadata> {
+fn lock_meta<T: TransferIo>(
+    kernel: &Arc<Mutex<T>>,
+    source: bool,
+    extended: bool,
+) -> Result<Metadata> {
     let k = kernel
         .lock()
         .map_err(|_| anyhow!("direct transfer kernel lock failed"))?;
     ensure!(k.source() == source, "incorrect direct transfer role");
     let meta = k.metadata()?;
-    valid_meta(&meta)?;
+    valid_meta(&meta, extended)?;
     Ok(meta)
 }
 fn encode_meta(meta: &Metadata) -> [u8; 80] {
@@ -267,13 +328,13 @@ fn encode_meta(meta: &Metadata) -> [u8; 80] {
     value[16..].copy_from_slice(meta.sha256.as_bytes());
     value
 }
-fn decode_meta(bytes: [u8; 80]) -> Result<Metadata> {
+fn decode_meta(bytes: [u8; 80], extended: bool) -> Result<Metadata> {
     let meta = Metadata {
         size: u64::from_be_bytes(bytes[..8].try_into()?),
         offset: u64::from_be_bytes(bytes[8..16].try_into()?),
         sha256: std::str::from_utf8(&bytes[16..])?.to_owned(),
     };
-    valid_meta(&meta)?;
+    valid_meta(&meta, extended)?;
     Ok(meta)
 }
 fn configure_socket(stream: &TcpStream) -> Result<()> {
@@ -291,24 +352,27 @@ fn configure_socket(stream: &TcpStream) -> Result<()> {
 struct TimedSocket {
     stream: TcpStream,
     cancel: Arc<AtomicBool>,
-    deadline: Instant,
+    clock: TransferClock,
+    handshake_deadline: Option<Instant>,
 }
 impl TimedSocket {
     fn handshake(stream: TcpStream, control: &WorkerControl) -> Self {
         Self {
             stream,
             cancel: Arc::clone(&control.cancel),
-            deadline: control
-                .deadline
-                .min(Instant::now() + Duration::from_secs(6)),
+            clock: control.clock.clone(),
+            handshake_deadline: Some(Instant::now() + Duration::from_secs(6)),
         }
     }
     fn timeout(&self) -> io::Result<Duration> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Other, "direct cancel"));
         }
-        let left = self
-            .deadline
+        let deadline = self.clock.deadline()?;
+        let deadline = self
+            .handshake_deadline
+            .map_or(deadline, |handshake| deadline.min(handshake));
+        let left = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "direct deadline"))?;
         if left.is_zero() {
@@ -409,8 +473,9 @@ fn source_loop<T: TransferIo>(
         bool::from(receive::<SECRET_BYTES>(&mut stream)?.ct_eq(&secret)),
         "direct credential refused"
     );
-    let destination = decode_meta(receive::<80>(&mut stream)?)?;
-    let source = lock_meta(&kernel, true)?;
+    let extended = control.clock.extended();
+    let destination = decode_meta(receive::<80>(&mut stream)?, extended)?;
+    let source = lock_meta(&kernel, true, extended)?;
     ensure!(
         source.size == destination.size
             && source.sha256 == destination.sha256
@@ -446,7 +511,10 @@ fn source_loop<T: TransferIo>(
         header[8..].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
         stream.write_all(&header)?;
         write_packet(&mut stream, &chunk)?;
-        offset += chunk.len() as u64;
+        offset = offset
+            .checked_add(chunk.len() as u64)
+            .context("direct source offset overflow")?;
+        control.mark_progress()?;
         pending += 1;
         if pending == ACK_WINDOW || offset == source.size {
             ensure!(
@@ -472,13 +540,14 @@ fn destination_loop<T: TransferIo>(
     kernel: Arc<Mutex<T>>,
     control: &WorkerControl,
 ) -> Result<()> {
-    let destination = lock_meta(&kernel, false)?;
+    let extended = control.clock.extended();
+    let destination = lock_meta(&kernel, false, extended)?;
     control.check()?;
     stream.write_all(MAGIC)?;
     stream.write_all(&ids)?;
     stream.write_all(&secret)?;
     write_packet(&mut stream, &encode_meta(&destination))?;
-    let source = decode_meta(receive::<80>(&mut stream)?)?;
+    let source = decode_meta(receive::<80>(&mut stream)?, extended)?;
     ensure!(
         source.size == destination.size
             && source.sha256 == destination.sha256
@@ -507,8 +576,11 @@ fn destination_loop<T: TransferIo>(
             control.check()?;
             k.write(offset, &buffer[..len])?
         };
-        offset += len as u64;
+        offset = offset
+            .checked_add(len as u64)
+            .context("direct destination offset overflow")?;
         ensure!(ack == offset, "direct staged write not acknowledged");
+        control.mark_progress()?;
         pending += 1;
         if pending == ACK_WINDOW || offset == source.size {
             write_packet(&mut stream, &offset.to_be_bytes())?;
@@ -531,6 +603,7 @@ fn listen_with<T: TransferIo>(
     dest_id: Uuid,
     secret: &str,
     kernel: Arc<Mutex<T>>,
+    extended: bool,
 ) -> Result<(DirectEndpoint, DirectTask)> {
     ensure!(
         same_lan(local_ip, local_ip),
@@ -538,7 +611,7 @@ fn listen_with<T: TransferIo>(
     );
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
-    lock_meta(&kernel, true)?;
+    lock_meta(&kernel, true, extended)?;
     let listener = TcpListener::bind(SocketAddr::new(local_ip, 0))?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
@@ -553,7 +626,7 @@ fn listen_with<T: TransferIo>(
         port: addr.port(),
         certificate_der_base64: STANDARD.encode(&der),
     };
-    let task = spawn(move |control| {
+    let task = spawn(extended, move |control| {
         let tcp = accept_peer(&listener, local_ip, control)?;
         let mut tcp = TimedSocket::handshake(tcp, control);
         drop(listener); // exactly one connection, no further listening
@@ -562,7 +635,7 @@ fn listen_with<T: TransferIo>(
             control.check()?;
             tls.complete_io(&mut tcp)?;
         }
-        tcp.deadline = control.deadline;
+        tcp.handshake_deadline = None;
         source_loop(StreamOwned::new(tls, tcp), ids, secret, kernel, control)
     })?;
     Ok((offer, task))
@@ -575,6 +648,7 @@ fn connect_with<T: TransferIo>(
     endpoint: DirectEndpoint,
     secret: &str,
     kernel: Arc<Mutex<T>>,
+    extended: bool,
 ) -> Result<DirectTask> {
     let peer_ip: IpAddr = endpoint
         .address
@@ -588,7 +662,7 @@ fn connect_with<T: TransferIo>(
     );
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
-    lock_meta(&kernel, false)?;
+    lock_meta(&kernel, false, extended)?;
     ensure!(
         endpoint.certificate_der_base64.len() <= ((CERT_MAX + 2) / 3) * 4,
         "invalid direct certificate size"
@@ -604,7 +678,7 @@ fn connect_with<T: TransferIo>(
     );
     let config = client_tls(&cert)?;
     let addr = SocketAddr::new(peer_ip, endpoint.port);
-    spawn(move |control| {
+    spawn(extended, move |control| {
         control.check()?;
         let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
         ensure!(
@@ -618,7 +692,7 @@ fn connect_with<T: TransferIo>(
             control.check()?;
             tls.complete_io(&mut tcp)?;
         }
-        tcp.deadline = control.deadline;
+        tcp.handshake_deadline = None;
         let peer = tls
             .peer_certificates()
             .and_then(|certs| certs.first())
@@ -641,7 +715,34 @@ pub fn listen(
     secret: &str,
     kernel: Arc<Mutex<TransferKernel>>,
 ) -> Result<(DirectEndpoint, DirectTask)> {
-    listen_with(local_ip, transfer_id, source_id, dest_id, secret, kernel)
+    listen_with_capacity(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        false,
+    )
+}
+pub fn listen_with_capacity(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+    extended: bool,
+) -> Result<(DirectEndpoint, DirectTask)> {
+    listen_with(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        extended,
+    )
 }
 pub fn connect(
     local_ip: IpAddr,
@@ -652,6 +753,27 @@ pub fn connect(
     secret: &str,
     kernel: Arc<Mutex<TransferKernel>>,
 ) -> Result<DirectTask> {
+    connect_with_capacity(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        endpoint,
+        secret,
+        kernel,
+        false,
+    )
+}
+pub fn connect_with_capacity(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    endpoint: DirectEndpoint,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+    extended: bool,
+) -> Result<DirectTask> {
     connect_with(
         local_ip,
         transfer_id,
@@ -660,6 +782,7 @@ pub fn connect(
         endpoint,
         secret,
         kernel,
+        extended,
     )
 }
 
@@ -924,6 +1047,7 @@ mod tests {
             endpoint,
             &secret,
             Arc::clone(&sink),
+            false,
         )?;
         assert_eq!(wait(&dest_task)?, DirectStatus::Failed);
         assert_eq!(wait(&source_task)?, DirectStatus::Failed);
@@ -940,6 +1064,140 @@ mod tests {
         assert_eq!(fs::read(lab.root.join("sink.bin"))?, data);
         Ok(())
     }
+    #[test]
+    fn direct_capacity_preserves_v1_absolute_and_v2_idle_clock() -> Result<()> {
+        let now = Instant::now();
+        let legacy = TransferClock::new(false, now);
+        let absolute = legacy.deadline()?;
+        assert_eq!(absolute, now + SESSION_TIMEOUT);
+        legacy.mark_progress_at(now + Duration::from_secs(300))?;
+        assert_eq!(legacy.deadline()?, absolute);
+
+        let idle = TransferClock::new(true, now);
+        assert!(
+            idle.mark_progress_at(now + SESSION_TIMEOUT).is_err(),
+            "expired transfer must not revive"
+        );
+        let active = TransferClock::new(true, now);
+        let first = active.deadline()?;
+        active.mark_progress_at(now + Duration::from_secs(300))?;
+        assert!(active.deadline()? > first);
+        active.mark_progress_at(now + Duration::from_secs(700))?;
+        assert!(active.deadline()? > now + SESSION_TIMEOUT);
+        assert!(active.absolute.is_none());
+
+        let meta = Metadata {
+            size: V1_MAX_BYTES + 1,
+            offset: V1_MAX_BYTES,
+            sha256: "a".repeat(64),
+        };
+        assert!(valid_meta(&meta, false).is_err());
+        valid_meta(&meta, true)?;
+        assert!(decode_meta(encode_meta(&meta), false).is_err());
+        assert_eq!(decode_meta(encode_meta(&meta), true)?.size, meta.size);
+        valid_meta(
+            &Metadata {
+                size: V2_MAX_BYTES,
+                ..meta.clone()
+            },
+            true,
+        )?;
+        assert!(
+            valid_meta(
+                &Metadata {
+                    size: V2_MAX_BYTES + 1,
+                    ..meta
+                },
+                true
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "explicit ordinary native >1GiB TLS staging and full digest proof"]
+    fn direct_extended_native_over_one_gib() -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let lab = Lab::new()?;
+        let size = V1_MAX_BYTES + CHUNK as u64 + 31;
+        let mut file = File::create(lab.root.join("source.bin"))?;
+        file.set_len(size)?;
+        file.write_all(b"direct-extended-start")?;
+        let end_marker = b"direct-extended-finish";
+        file.seek(SeekFrom::Start(size - end_marker.len() as u64))?;
+        file.write_all(end_marker)?;
+        file.sync_all()?;
+        drop(file);
+
+        let mut source = TransferKernel::new_with_capacity(&lab.local, true)?;
+        let metadata = source.open_read("source.bin")?;
+        assert_eq!(metadata.size, size);
+        let mut sink = TransferKernel::new_with_capacity(&lab.local, true)?;
+        sink.open_write("sink.bin", size, &metadata.sha256, false)?;
+        let source = Arc::new(Mutex::new(source));
+        let sink = Arc::new(Mutex::new(sink));
+
+        let (transfer_id, source_id, dest_id, secret) = identity();
+        assert!(
+            listen(
+                loopback(),
+                transfer_id,
+                source_id,
+                dest_id,
+                &secret,
+                Arc::clone(&source),
+            )
+            .is_err(),
+            "legacy direct must refuse an extended-size transfer"
+        );
+        let (endpoint, mut source_task) = listen_with_capacity(
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            &secret,
+            Arc::clone(&source),
+            true,
+        )?;
+        let mut dest_task = connect_with_capacity(
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            endpoint,
+            &secret,
+            Arc::clone(&sink),
+            true,
+        )?;
+        // Actual >1GiB TLS transfer: no shortened data, no mock sink, no
+        // memory-sized fixture allocation. A sparse source still transfers
+        // every byte over the encrypted connection and into the real stage.
+        assert_eq!(wait(&dest_task)?, DirectStatus::Complete);
+        assert_eq!(wait(&source_task)?, DirectStatus::Complete);
+        source_task.cancel()?;
+        dest_task.cancel()?;
+        assert!(
+            !lab.root.join("sink.bin").exists(),
+            "direct channel must not publish sink"
+        );
+        assert_eq!(sink.lock().unwrap().status().unwrap().offset, size);
+        assert_eq!(source.lock().unwrap().finish()?.sha256, metadata.sha256);
+        assert_eq!(sink.lock().unwrap().finish()?.sha256, metadata.sha256);
+        let mut output = File::open(lab.root.join("sink.bin"))?;
+        assert_eq!(output.metadata()?.len(), size);
+        let start_marker = b"direct-extended-start";
+        let mut start = vec![0u8; start_marker.len() + 1];
+        output.read_exact(&mut start)?;
+        assert_eq!(&start[..start_marker.len()], start_marker);
+        assert_eq!(start[start_marker.len()], 0);
+        output.seek(SeekFrom::Start(size - end_marker.len() as u64))?;
+        let mut tail = vec![0u8; end_marker.len()];
+        output.read_exact(&mut tail)?;
+        assert_eq!(tail, end_marker);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "explicit local 1GiB TLS and native staging benchmark"]
     fn benchmark_direct_10_100_1024_mib() -> Result<()> {

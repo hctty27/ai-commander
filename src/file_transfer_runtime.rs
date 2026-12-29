@@ -3,18 +3,18 @@
 //! There is never a durable network capability or a new local MCP tool.
 use crate::{
     file_transfer_direct::{self, DirectTask},
-    file_transfer_kernel::{TransferKernel, TransferMetadata},
+    file_transfer_kernel::{TransferKernel, TransferMetadata, TransferProgress},
     full_runtime_client::ValidatedOsUserLaunch,
     wire::{
         DirectStatus, FILE_TRANSFER_TTL_SECS, FileTransferBinaryChunk, FileTransferBinaryKind,
         FileTransferContext, FileTransferErrorCode as Code, FileTransferOperation as Op,
         FileTransferRequest, FileTransferResponse, FileTransferResult as Reply, FileTransferRole,
-        FileTransferState,
+        FileTransferState, file_transfer_sequence,
     },
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
     sync::{
         Arc, Mutex,
@@ -31,11 +31,12 @@ pub(crate) enum TransferInput {
     Binary(Message),
 }
 impl TransferInput {
-    pub(crate) fn context(&self) -> Result<FileTransferContext> {
+    pub(crate) fn context(&self, extended: bool) -> Result<FileTransferContext> {
         match self {
             Self::Control(r) => Ok(r.context.clone()),
             Self::Binary(Message::Binary(raw)) => {
-                let chunk = FileTransferBinaryChunk::decode(raw).map_err(anyhow::Error::msg)?;
+                let chunk = FileTransferBinaryChunk::decode_with_capacity(raw, extended)
+                    .map_err(anyhow::Error::msg)?;
                 ensure!(
                     chunk.kind == FileTransferBinaryKind::WriteChunk,
                     "unexpected transfer binary direction"
@@ -75,6 +76,7 @@ struct Active {
     id: Uuid,
     kernel: Arc<Mutex<TransferKernel>>,
     flag: Arc<AtomicBool>,
+    progress: Arc<TransferProgress>,
     role: FileTransferRole,
     started: Instant,
     direct: Option<DirectTask>,
@@ -135,23 +137,32 @@ pub(crate) struct TransferRuntime {
     local: ValidatedOsUserLaunch,
     local_ip: Option<IpAddr>,
     direct_allowed: bool,
+    extended: bool,
     active: Option<Active>,
     retired: HashMap<Uuid, Option<Reply>>,
     requests: HashSet<Uuid>,
+    last_request: u64,
+    last_transfer: u64,
+    retired_order: VecDeque<Uuid>,
 }
 impl TransferRuntime {
     pub(crate) fn new(
         local: &ValidatedOsUserLaunch,
         local_ip: Option<IpAddr>,
         direct_allowed: bool,
+        extended: bool,
     ) -> Self {
         Self {
             local: local.clone(),
             local_ip,
             direct_allowed,
+            extended,
             active: None,
             retired: HashMap::new(),
             requests: HashSet::new(),
+            last_request: 0,
+            last_transfer: 0,
+            retired_order: VecDeque::new(),
         }
     }
     pub(crate) fn has_active(&self) -> bool {
@@ -162,13 +173,22 @@ impl TransferRuntime {
     pub(crate) fn flag(&self) -> Option<Arc<AtomicBool>> {
         self.active.as_ref().map(|a| Arc::clone(&a.flag))
     }
+    pub(crate) fn extended(&self) -> bool {
+        self.extended
+    }
+    pub(crate) fn progress(&self) -> Option<Arc<TransferProgress>> {
+        self.active.as_ref().map(|a| Arc::clone(&a.progress))
+    }
     pub(crate) fn active_id(&self) -> Option<Uuid> {
         self.active.as_ref().map(|a| a.id)
     }
     pub(crate) fn expire(&mut self) -> Result<()> {
         if let Some(a) = self.active.as_mut() {
-            if a.started.elapsed() >= Duration::from_secs(FILE_TRANSFER_TTL_SECS)
-                && a.state()? == FileTransferState::Active
+            if (if self.extended {
+                a.progress.expired()
+            } else {
+                a.started.elapsed() >= Duration::from_secs(FILE_TRANSFER_TTL_SECS)
+            }) && a.state()? == FileTransferState::Active
             {
                 a.stop()?;
             }
@@ -188,14 +208,22 @@ impl TransferRuntime {
         input: &TransferInput,
         ctx: &FileTransferContext,
     ) -> std::result::Result<(), Code> {
-        if self.requests.len() >= MAX_REQUEST_IDS {
-            return Err(Code::LimitExceeded);
-        }
-        if !self.requests.insert(ctx.request_id) {
-            return Err(Code::Stale);
+        if self.extended {
+            let request = file_transfer_sequence(ctx.request_id).ok_or(Code::InvalidRequest)?;
+            if !ctx.capacity_sequence_ids() || request <= self.last_request {
+                return Err(Code::Stale);
+            }
+            self.last_request = request;
+        } else {
+            if self.requests.len() >= MAX_REQUEST_IDS {
+                return Err(Code::LimitExceeded);
+            }
+            if !self.requests.insert(ctx.request_id) {
+                return Err(Code::Stale);
+            }
         }
         if let Some(op) = input.operation() {
-            if !op.valid() {
+            if !op.valid_with_capacity(self.extended) {
                 return Err(Code::InvalidRequest);
             }
             if op.is_direct() && !self.direct_allowed {
@@ -211,6 +239,16 @@ impl TransferRuntime {
                 return Err(Code::Unsupported);
             }
             if matches!(op, Op::OpenRead { .. } | Op::OpenWrite { .. }) {
+                let next_transfer = if self.extended {
+                    let sequence =
+                        file_transfer_sequence(ctx.transfer_id).ok_or(Code::InvalidRequest)?;
+                    if sequence <= self.last_transfer {
+                        return Err(Code::Stale);
+                    }
+                    Some(sequence)
+                } else {
+                    None
+                };
                 if self.retired.contains_key(&ctx.transfer_id) {
                     return Err(Code::Stale);
                 }
@@ -226,22 +264,35 @@ impl TransferRuntime {
                 }
                 if let Some(mut prior) = self.active.take() {
                     if self.retired.len() >= MAX_RETIRED_TRANSFERS {
-                        self.active = Some(prior);
-                        return Err(Code::LimitExceeded);
+                        if self.extended {
+                            let evicted = self.retired_order.pop_front().ok_or(Code::IoFailure)?;
+                            self.retired.remove(&evicted);
+                        } else {
+                            self.active = Some(prior);
+                            return Err(Code::LimitExceeded);
+                        }
                     }
                     if prior.stop().is_err() {
                         self.active = Some(prior);
                         return Err(Code::IoFailure);
                     }
                     self.retired.insert(prior.id, prior.status().ok());
+                    if self.extended {
+                        self.retired_order.push_back(prior.id);
+                    }
                 }
-                let kernel =
-                    TransferKernel::new(&self.local).map_err(|_| Code::PermissionDenied)?;
+                let kernel = TransferKernel::new_with_capacity(&self.local, self.extended)
+                    .map_err(|_| Code::PermissionDenied)?;
                 let flag = kernel.cancellation_flag();
+                let progress = kernel.progress_handle();
+                if let Some(sequence) = next_transfer {
+                    self.last_transfer = sequence;
+                }
                 self.active = Some(Active {
                     id: ctx.transfer_id,
                     kernel: Arc::new(Mutex::new(kernel)),
                     flag,
+                    progress,
                     role: if matches!(op, Op::OpenRead { .. }) {
                         FileTransferRole::Source
                     } else {
@@ -297,10 +348,20 @@ impl TransferRuntime {
             )));
         }
         let Some(a) = self.active.as_mut().filter(|a| a.id == ctx.transfer_id) else {
-            return Ok(TransferPacket::error(ctx.clone(), Code::NotFound));
+            let code = if self.extended
+                && file_transfer_sequence(ctx.transfer_id).is_some_and(|n| n <= self.last_transfer)
+            {
+                Code::Stale
+            } else {
+                Code::NotFound
+            };
+            return Ok(TransferPacket::error(ctx.clone(), code));
         };
-        if a.started.elapsed() >= Duration::from_secs(FILE_TRANSFER_TTL_SECS)
-            && a.state()? == FileTransferState::Active
+        if (if self.extended {
+            a.progress.expired()
+        } else {
+            a.started.elapsed() >= Duration::from_secs(FILE_TRANSFER_TTL_SECS)
+        }) && a.state()? == FileTransferState::Active
         {
             a.stop()?;
             return Ok(TransferPacket::error(ctx.clone(), Code::Stale));
@@ -326,11 +387,12 @@ impl TransferRuntime {
                     let bytes = a.lock()?.read(offset, limit)?;
                     ensure!(!bytes.is_empty(), "transfer read offset at EOF");
                     return Ok(TransferPacket::Binary(
-                        FileTransferBinaryChunk::encode(
+                        FileTransferBinaryChunk::encode_with_capacity(
                             FileTransferBinaryKind::ReadChunk,
                             ctx,
                             offset,
                             &bytes,
+                            self.extended,
                         )
                         .map_err(anyhow::Error::msg)?,
                     ));
@@ -381,13 +443,14 @@ impl TransferRuntime {
                     let Some(ip) = self.local_ip else {
                         return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
                     };
-                    match file_transfer_direct::listen(
+                    match file_transfer_direct::listen_with_capacity(
                         ip,
                         ctx.transfer_id,
                         ctx.device_id,
                         peer_device_id,
                         &secret,
                         Arc::clone(&a.kernel),
+                        self.extended,
                     ) {
                         Ok((endpoint, d)) => {
                             a.direct = Some(d);
@@ -426,7 +489,7 @@ impl TransferRuntime {
                     let Some(ip) = self.local_ip else {
                         return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
                     };
-                    match file_transfer_direct::connect(
+                    match file_transfer_direct::connect_with_capacity(
                         ip,
                         ctx.transfer_id,
                         peer_device_id,
@@ -434,6 +497,7 @@ impl TransferRuntime {
                         endpoint,
                         &secret,
                         Arc::clone(&a.kernel),
+                        self.extended,
                     ) {
                         Ok(d) => {
                             let state = d.status();
@@ -470,7 +534,8 @@ impl TransferRuntime {
                     a.role == FileTransferRole::Destination,
                     "transfer role refused"
                 );
-                let chunk = FileTransferBinaryChunk::decode(&raw).map_err(anyhow::Error::msg)?;
+                let chunk = FileTransferBinaryChunk::decode_with_capacity(&raw, self.extended)
+                    .map_err(anyhow::Error::msg)?;
                 ensure!(
                     chunk.kind == FileTransferBinaryKind::WriteChunk && chunk.context == *ctx,
                     "transfer binary binding mismatch"

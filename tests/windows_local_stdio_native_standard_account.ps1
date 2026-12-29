@@ -197,6 +197,8 @@ try {
         if (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-benchmark-mode')) {
             RunTransferHarness 'file_transfer_kernel::tests::benchmark_native_binary_10_100_1024_mib' $true
             RunTransferHarness 'file_transfer_direct::tests::benchmark_direct_10_100_1024_mib' $true
+            RunTransferHarness 'file_transfer_kernel::tests::actual_v2_binary_over_one_gib' $true
+            RunTransferHarness 'file_transfer_direct::tests::direct_extended_native_over_one_gib' $true
             Write-Output 'PASS actual ordinary-account release file transfer benchmarks'
         }
     }
@@ -217,7 +219,7 @@ try {
     $err=Join-Path $fixture 'worker.stderr'
     $child=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $fixture -ArgumentList @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $script)) -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
     $null=$child.Handle
-    if (-not $child.WaitForExit($(if($TransferBenchmark){600000}else{240000}))) { $child.Kill();$child.WaitForExit(5000)|Out-Null;throw 'ordinary-account stdio proof timed out' }
+    if (-not $child.WaitForExit($(if($TransferBenchmark){900000}else{360000}))) { $child.Kill();$child.WaitForExit(5000)|Out-Null;throw 'ordinary-account stdio proof timed out' }
     $child.WaitForExit()
     $lines=@(Get-Content -LiteralPath $out)
     $lines | Write-Output
@@ -229,7 +231,7 @@ try {
         if (-not ($lines -contains 'PASS actual ordinary-account same-host release benchmark') -or -not (Test-Path -LiteralPath (Join-Path $fixture 'benchmark.json'))) { throw 'incomplete paired benchmark' }
         Copy-Item -LiteralPath (Join-Path $fixture 'benchmark.json') -Destination $BenchmarkOutput
     } elseif ($FileTransferTls -or $TransferHarness) {
-        if ($FileTransferTls -and (-not ($lines -contains 'PASS actual installed ordinary-account binary file transfer proof') -or -not ($lines -contains 'PASS original pairing retained, exact legacy and native TLS sessions') -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases'))) { throw 'incomplete native file transfer assertions' }
+        if ($FileTransferTls -and (-not ($lines -contains 'PASS actual installed ordinary-account binary file transfer proof') -or -not ($lines -contains 'PASS original pairing retained, exact legacy and v2 native TLS sessions') -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases'))) { throw 'incomplete native file transfer assertions' }
         if ($TransferHarness -and -not ($lines -contains 'PASS actual ordinary-account file transfer kernel and TLS direct tests')) {throw 'missing ordinary-user native direct proof'}
         if ($TransferBenchmark -and -not ($lines -contains 'PASS actual ordinary-account release file transfer benchmarks')) {throw 'missing ordinary-user release transfer benchmark'}
     } elseif (@($lines | Where-Object { $_ -like 'PASS *' }).Count -ne 26 -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases') -or -not ($lines -contains 'PASS native local profile synthetic control files removed')) { throw 'incomplete real stdio assertions' }

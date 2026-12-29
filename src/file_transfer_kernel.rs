@@ -13,13 +13,119 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const CHUNK_BYTES: usize = 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(600);
+const UNSET: u64 = u64::MAX;
+const EXTENDED_MAX_BYTES: u64 = i64::MAX as u64;
+// SHA-256 encodes its bit length in an unsigned 64-bit suffix. This is
+// a cryptographic intrinsic bound, not a configured transfer size cap.
+const SHA256_MAX_BYTES: u64 = u64::MAX / 8;
+
+/// Lock-free bounded progress and expiry observation, separate from the
+/// worker's kernel mutex. A hash report exists only while hashing; reset
+/// never renews the transfer. Only real, newly processed bytes renew v2.
+pub(crate) struct TransferProgress {
+    epoch: Instant,
+    extended: bool,
+    legacy_start: AtomicU64,
+    last_activity: AtomicU64,
+    hash_total: AtomicU64,
+    hash_processed: AtomicU64,
+}
+impl TransferProgress {
+    fn new(extended: bool) -> Self {
+        Self {
+            epoch: Instant::now(),
+            extended,
+            legacy_start: AtomicU64::new(UNSET),
+            last_activity: AtomicU64::new(0),
+            hash_total: AtomicU64::new(UNSET),
+            hash_processed: AtomicU64::new(0),
+        }
+    }
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_nanos().min((UNSET - 1) as u128) as u64
+    }
+    fn max_bytes(&self) -> u64 {
+        if self.extended {
+            EXTENDED_MAX_BYTES
+        } else {
+            MAX_BYTES
+        }
+    }
+    fn start_legacy(&self, start: Instant) {
+        if !self.extended {
+            let tick = start
+                .saturating_duration_since(self.epoch)
+                .as_nanos()
+                .min((UNSET - 1) as u128) as u64;
+            self.legacy_start.store(tick, Ordering::Release);
+        }
+    }
+    fn clear_legacy(&self) {
+        if !self.extended {
+            self.legacy_start.store(UNSET, Ordering::Release);
+        }
+    }
+    fn note_bytes(&self, bytes: u64) {
+        if self.extended && bytes != 0 {
+            self.last_activity.fetch_max(self.now(), Ordering::Release);
+        }
+    }
+    fn expired_at(&self, now: u64) -> bool {
+        let stamp = if self.extended {
+            self.last_activity.load(Ordering::Acquire)
+        } else {
+            self.legacy_start.load(Ordering::Acquire)
+        };
+        stamp != UNSET && now.saturating_sub(stamp) > LIFETIME.as_nanos() as u64
+    }
+    pub(crate) fn expired(&self) -> bool {
+        self.expired_at(self.now())
+    }
+    pub(crate) fn snapshot(&self) -> Option<(u64, u64)> {
+        let total = self.hash_total.load(Ordering::Acquire);
+        if total == UNSET {
+            return None;
+        }
+        let processed = self.hash_processed.load(Ordering::Acquire);
+        if processed <= total && self.hash_total.load(Ordering::Acquire) == total {
+            Some((processed, total))
+        } else {
+            None
+        }
+    }
+    pub(crate) fn reset(&self) {
+        self.hash_total.store(UNSET, Ordering::Release);
+    }
+    fn begin_hash(&self, total: u64) -> HashProgress<'_> {
+        self.reset();
+        self.hash_processed.store(0, Ordering::Relaxed);
+        self.hash_total.store(total, Ordering::Release);
+        HashProgress(self)
+    }
+    fn operation_expired(&self, deadline: Option<Instant>) -> bool {
+        deadline.map_or_else(|| self.expired(), |end| Instant::now() > end)
+    }
+}
+struct HashProgress<'a>(&'a TransferProgress);
+impl HashProgress<'_> {
+    fn advanced(&self, processed: u64, bytes: u64) {
+        self.0.hash_processed.store(processed, Ordering::Release);
+        self.0.note_bytes(bytes);
+    }
+}
+impl Drop for HashProgress<'_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TransferMetadata {
     pub(crate) size: u64,
@@ -47,32 +153,45 @@ fn hash_file(
     file: &mut File,
     size: u64,
     cancelled: &AtomicBool,
-    deadline: Instant,
+    deadline: Option<Instant>,
+    progress: &TransferProgress,
 ) -> Result<String> {
     ensure!(
-        size <= MAX_BYTES && file.metadata()?.len() == size,
+        size <= SHA256_MAX_BYTES,
+        "transfer exceeds intrinsic SHA-256 message length"
+    );
+    ensure!(
+        size <= progress.max_bytes() && file.metadata()?.len() == size,
         "transfer size changed or exceeds limit"
     );
     file.seek(SeekFrom::Start(0))?;
+    let stage = progress.begin_hash(size);
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut remaining = size;
     let mut bytes = [0u8; 256 * 1024];
     while remaining > 0 {
         ensure!(
-            !cancelled.load(Ordering::Acquire) && Instant::now() <= deadline,
+            !cancelled.load(Ordering::Acquire) && !progress.operation_expired(deadline),
             "transfer cancelled or expired while hashing"
         );
         let n = remaining.min(bytes.len() as u64) as usize;
         file.read_exact(&mut bytes[..n])?;
         digest.update(&bytes[..n]);
+        if progress.extended {
+            ensure!(
+                !cancelled.load(Ordering::Acquire) && !progress.expired(),
+                "transfer cancelled or inactive while hashing"
+            );
+        }
         remaining -= n as u64;
+        stage.advanced(size - remaining, n as u64);
     }
     ensure!(
         file.read(&mut bytes[..1])? == 0 && file.metadata()?.len() == size,
         "transfer file length changed"
     );
     ensure!(
-        !cancelled.load(Ordering::Acquire) && Instant::now() <= deadline,
+        !cancelled.load(Ordering::Acquire) && !progress.operation_expired(deadline),
         "transfer cancelled or expired while hashing"
     );
     let digest = digest.finish();
@@ -124,9 +243,13 @@ pub(crate) struct TransferKernel {
     opened: Option<Instant>,
     transfer: Option<Transfer>,
     cancelled: Arc<AtomicBool>,
+    progress: Arc<TransferProgress>,
 }
 impl TransferKernel {
     pub(crate) fn new(local: &ValidatedOsUserLaunch) -> Result<Self> {
+        Self::new_with_capacity(local, false)
+    }
+    pub(crate) fn new_with_capacity(local: &ValidatedOsUserLaunch, extended: bool) -> Result<Self> {
         local.validate_current()?;
         #[cfg(target_os = "linux")]
         let context = if local.receipt().is_linux_root() {
@@ -142,7 +265,18 @@ impl TransferKernel {
             opened: None,
             transfer: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(TransferProgress::new(extended)),
         })
+    }
+    pub(crate) fn progress_handle(&self) -> Arc<TransferProgress> {
+        Arc::clone(&self.progress)
+    }
+    pub(crate) fn expired(&self) -> bool {
+        if self.progress.extended {
+            self.progress.expired()
+        } else {
+            self.opened.is_some_and(|start| start.elapsed() > LIFETIME)
+        }
     }
     fn live(&self) -> Result<()> {
         self.local.validate_current()?;
@@ -150,10 +284,7 @@ impl TransferKernel {
             !self.cancelled.load(Ordering::Acquire),
             "transfer cancelled"
         );
-        ensure!(
-            self.opened.is_none_or(|x| x.elapsed() <= LIFETIME),
-            "transfer lifetime exceeded"
-        );
+        ensure!(!self.expired(), "transfer lifetime exceeded");
         Ok(())
     }
     pub(crate) fn open_read(&mut self, path: &str) -> Result<TransferMetadata> {
@@ -166,34 +297,50 @@ impl TransferKernel {
         let mut file = self.context.open_transfer_source(&resolved)?;
         let source_version = version(file.metadata()?)?;
         ensure!(
-            source_version.length <= MAX_BYTES,
+            source_version.length <= self.progress.max_bytes(),
             "transfer source exceeds limit"
         );
-        let start = Instant::now();
-        let sha256 = hash_file(
-            &mut file,
-            source_version.length,
-            &self.cancelled,
-            start + LIFETIME,
-        )?;
-        self.context.verify_transfer_source(&resolved, &file)?;
         ensure!(
-            version(file.metadata()?)? == source_version,
-            "transfer source changed while hashing"
+            source_version.length <= SHA256_MAX_BYTES,
+            "transfer exceeds intrinsic SHA-256 message length"
         );
-        let meta = TransferMetadata {
-            size: source_version.length,
-            sha256,
-            offset: 0,
-        };
-        self.transfer = Some(Transfer::Read {
-            resolved,
-            file,
-            version: source_version,
-            meta: meta.clone(),
-        });
-        self.opened = Some(start);
-        Ok(meta)
+        let start = Instant::now();
+        self.progress.start_legacy(start);
+        let deadline = (!self.progress.extended).then_some(start + LIFETIME);
+        let result = (|| -> Result<TransferMetadata> {
+            let sha256 = hash_file(
+                &mut file,
+                source_version.length,
+                &self.cancelled,
+                deadline,
+                &self.progress,
+            )?;
+            self.context.verify_transfer_source(&resolved, &file)?;
+            ensure!(
+                version(file.metadata()?)? == source_version,
+                "transfer source changed while hashing"
+            );
+            if self.progress.extended {
+                self.live()?;
+            }
+            let meta = TransferMetadata {
+                size: source_version.length,
+                sha256,
+                offset: 0,
+            };
+            self.transfer = Some(Transfer::Read {
+                resolved,
+                file,
+                version: source_version,
+                meta: meta.clone(),
+            });
+            self.opened = Some(start);
+            Ok(meta)
+        })();
+        if result.is_err() {
+            self.progress.clear_legacy();
+        }
+        result
     }
     pub(crate) fn open_write(
         &mut self,
@@ -206,8 +353,12 @@ impl TransferKernel {
         path_valid(path)?;
         ensure!(self.transfer.is_none(), "transfer already opened");
         ensure!(
-            size <= MAX_BYTES && valid_hash(sha256),
+            size <= self.progress.max_bytes() && valid_hash(sha256),
             "invalid transfer size or digest"
+        );
+        ensure!(
+            size <= SHA256_MAX_BYTES,
+            "transfer exceeds intrinsic SHA-256 message length"
         );
         // Conditional atomic replacement of an exact destination identity is
         // not verified. Never weaken to check-then-replace or delete first.
@@ -219,6 +370,9 @@ impl TransferKernel {
             .context
             .resolve(Path::new(path), OsUserPathIntent::Entry)?;
         let temp = self.context.create_transfer_temp(&resolved)?;
+        if self.progress.extended {
+            self.live()?;
+        }
         let meta = TransferMetadata {
             size,
             sha256: sha256.to_owned(),
@@ -229,7 +383,9 @@ impl TransferKernel {
             temp,
             meta: meta.clone(),
         });
-        self.opened = Some(Instant::now());
+        let start = Instant::now();
+        self.opened = Some(start);
+        self.progress.start_legacy(start);
         Ok(meta)
     }
     pub(crate) fn read(&mut self, offset: u64, limit: u32) -> Result<Vec<u8>> {
@@ -269,7 +425,15 @@ impl TransferKernel {
             !self.cancelled.load(Ordering::Acquire),
             "transfer cancelled during read"
         );
-        meta.offset = meta.offset.max(offset + bytes.len() as u64);
+        if self.progress.extended {
+            ensure!(!self.progress.expired(), "transfer inactive during read");
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .context("transfer chunk offset overflow")?;
+        let advanced = end.saturating_sub(meta.offset);
+        meta.offset = meta.offset.max(end);
+        self.progress.note_bytes(advanced);
         Ok(bytes)
     }
     pub(crate) fn write(&mut self, offset: u64, data: &[u8]) -> Result<u64> {
@@ -301,6 +465,12 @@ impl TransferKernel {
             let mut old = vec![0; data.len()];
             file.read_exact(&mut old)?;
             ensure!(old == data, "duplicate transfer chunk data differs");
+            if self.progress.extended {
+                ensure!(
+                    !self.cancelled.load(Ordering::Acquire) && !self.progress.expired(),
+                    "transfer cancelled or inactive during replay"
+                );
+            }
             return Ok(meta.offset);
         }
         file.write_all(data)?;
@@ -310,7 +480,11 @@ impl TransferKernel {
             !self.cancelled.load(Ordering::Acquire),
             "transfer cancelled during write"
         );
+        if self.progress.extended {
+            ensure!(!self.progress.expired(), "transfer inactive during write");
+        }
         meta.offset = end;
+        self.progress.note_bytes(data.len() as u64);
         Ok(end)
     }
     pub(crate) fn finish(&mut self) -> Result<TransferMetadata> {
@@ -319,7 +493,8 @@ impl TransferKernel {
             return Ok(meta.clone());
         }
         self.live()?;
-        let deadline = self.opened.context("transfer opening time missing")? + LIFETIME;
+        let opened = self.opened.context("transfer opening time missing")?;
+        let deadline = (!self.progress.extended).then_some(opened + LIFETIME);
         match self.transfer.as_mut().context("transfer not opened")? {
             Transfer::Finished { meta, .. } => return Ok(meta.clone()),
             Transfer::Cancelled { .. } => bail!("transfer cancelled"),
@@ -336,7 +511,8 @@ impl TransferKernel {
                     "transfer source changed"
                 );
                 ensure!(
-                    hash_file(file, meta.size, &self.cancelled, deadline)? == meta.sha256,
+                    hash_file(file, meta.size, &self.cancelled, deadline, &self.progress)?
+                        == meta.sha256,
                     "transfer source digest changed"
                 );
                 self.context.verify_transfer_source(resolved, file)?;
@@ -354,13 +530,20 @@ impl TransferKernel {
                 ensure!(meta.offset == meta.size, "transfer destination incomplete");
                 self.context.revalidate(resolved)?;
                 ensure!(
-                    hash_file(&mut temp.file, meta.size, &self.cancelled, deadline)? == meta.sha256,
+                    hash_file(
+                        &mut temp.file,
+                        meta.size,
+                        &self.cancelled,
+                        deadline,
+                        &self.progress
+                    )? == meta.sha256,
                     "transfer destination digest mismatch"
                 );
                 temp.file.sync_all()?;
                 self.local.validate_current()?;
                 ensure!(
-                    !self.cancelled.load(Ordering::Acquire) && Instant::now() <= deadline,
+                    !self.cancelled.load(Ordering::Acquire)
+                        && !self.progress.operation_expired(deadline),
                     "transfer cancelled or expired before publication"
                 );
                 self.context.publish_transfer_temp(resolved, temp)?;
@@ -599,6 +782,187 @@ mod tests {
         assert_send::<TransferKernel>();
         Ok(())
     }
+    #[test]
+    fn capacity_progress_idle_and_hash_snapshot() -> Result<()> {
+        let p = TransferProgress::new(true);
+        let window = LIFETIME.as_nanos() as u64;
+        assert_eq!(p.snapshot(), None);
+        assert!(!p.expired_at(window));
+        assert!(p.expired_at(window + 1));
+        {
+            let stage = p.begin_hash(123);
+            assert_eq!(p.snapshot(), Some((0, 123)));
+            stage.advanced(17, 17);
+            assert_eq!(p.snapshot(), Some((17, 123)));
+            let renewed = p.last_activity.load(Ordering::Acquire);
+            assert!(!p.expired_at(renewed + window));
+            assert!(p.expired_at(renewed + window + 1));
+            p.reset();
+            assert_eq!(p.snapshot(), None);
+            assert_eq!(p.last_activity.load(Ordering::Acquire), renewed);
+        }
+        assert_eq!(p.snapshot(), None);
+        let old = TransferProgress::new(false);
+        assert!(!old.expired_at(u64::MAX - 1));
+        let start = Instant::now();
+        old.start_legacy(start);
+        let fixed = old.legacy_start.load(Ordering::Acquire);
+        old.note_bytes(1024);
+        old.reset();
+        assert_eq!(old.legacy_start.load(Ordering::Acquire), fixed);
+        assert!(!old.expired_at(fixed + window));
+        assert!(old.expired_at(fixed + window + 1));
+        old.clear_legacy();
+        assert!(!old.expired_at(u64::MAX - 1));
+        Ok(())
+    }
+
+    #[test]
+    fn actual_v2_capacity_offsets_cancel_and_replay() -> Result<()> {
+        if actual_subject(false).is_err() {
+            eprintln!("ordinary native fixture account required");
+            return Ok(());
+        }
+        let f = Fixture::new()?;
+        let expected = format!("{:x}", Sha256::digest(b"abc"));
+        let mut sink = TransferKernel::new_with_capacity(&f.local, true)?;
+        assert!(
+            sink.open_write(
+                "beyond-signed.bin",
+                EXTENDED_MAX_BYTES + 1,
+                &expected,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            sink.open_write("protected/new", 3, &expected, false)
+                .is_err()
+        );
+        assert!(sink.open_read("protected/secret").is_err());
+        assert!(
+            sink.open_write("overwrite.bin", 3, &expected, true)
+                .is_err()
+        );
+        // SHA-256's intrinsic maximum accepted without giant allocation;
+        // metadata above digest limit is refused, including signed offset max.
+        assert!(
+            sink.open_write("beyond-digest.bin", SHA256_MAX_BYTES + 1, &expected, false)
+                .is_err()
+        );
+        assert!(
+            sink.open_write("signed-max.bin", EXTENDED_MAX_BYTES, &expected, false)
+                .is_err()
+        );
+        let meta = sink.open_write("large-declared.bin", SHA256_MAX_BYTES, &expected, false)?;
+        assert_eq!(meta.size, SHA256_MAX_BYTES);
+        assert!(sink.write(u64::MAX - 1, b"abc").is_err());
+        assert!(sink.write(EXTENDED_MAX_BYTES, b"abc").is_err());
+        sink.cancel()?;
+        assert!(!f.root.join("large-declared.bin").exists());
+        assert_eq!(f.partials()?, 0);
+        let mut sink = TransferKernel::new_with_capacity(&f.local, true)?;
+        sink.open_write("replay.bin", 3, &expected, false)?;
+        let progress = sink.progress_handle();
+        assert_eq!(sink.write(0, b"ab")?, 2);
+        let last = progress.last_activity.load(Ordering::Acquire);
+        assert_eq!(sink.write(0, b"ab")?, 2);
+        assert!(sink.write(0, b"xx").is_err());
+        assert!(sink.status().is_some());
+        progress.reset();
+        assert_eq!(progress.last_activity.load(Ordering::Acquire), last);
+        assert_eq!(sink.write(2, b"c")?, 3);
+        sink.cancellation_flag().store(true, Ordering::Release);
+        assert!(sink.finish().is_err());
+        sink.cancel()?;
+        assert!(!f.root.join("replay.bin").exists());
+        assert_eq!(f.partials()?, 0);
+        fs::write(f.root.join("small.bin"), b"abc")?;
+        let mut source = TransferKernel::new_with_capacity(&f.local, true)?;
+        let opened = source.open_read("small.bin")?;
+        assert_eq!(opened.sha256, expected);
+        assert_eq!(source.read(0, 2)?, b"ab");
+        let progress = source.progress_handle();
+        let last = progress.last_activity.load(Ordering::Acquire);
+        assert_eq!(source.read(0, 2)?, b"ab");
+        assert_eq!(progress.last_activity.load(Ordering::Acquire), last);
+        assert_eq!(source.read(1, 2)?, b"bc");
+        assert_eq!(source.finish()?.sha256, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "explicit capacity proof reads and writes a real file larger than 1GiB"]
+    fn actual_v2_binary_over_one_gib() -> Result<()> {
+        let f = Fixture::new()?;
+        let size = MAX_BYTES + 37;
+        // A deliberately sparse-capable regular source with distinct first
+        // and last markers. Sink performs real sequential writes of all bytes.
+        {
+            let mut file = File::create(f.root.join("large.source"))?;
+            file.set_len(size)?;
+            file.write_all(b"BEG")?;
+            file.seek(SeekFrom::Start(size - 3))?;
+            file.write_all(b"END")?;
+            file.sync_all()?;
+        }
+        let mut expected = ring::digest::Context::new(&ring::digest::SHA256);
+        expected.update(b"BEG");
+        let zeros = vec![0u8; CHUNK_BYTES];
+        let mut remaining = size - 6;
+        while remaining > 0 {
+            let n = remaining.min(zeros.len() as u64) as usize;
+            expected.update(&zeros[..n]);
+            remaining -= n as u64;
+        }
+        expected.update(b"END");
+        let expected = expected
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let mut old = f.kernel()?;
+        assert!(old.open_read("large.source").is_err());
+        assert!(
+            old.open_write("legacy.sink", size, &expected, false)
+                .is_err()
+        );
+        let mut source = TransferKernel::new_with_capacity(&f.local, true)?;
+        let opened = source.open_read("large.source")?;
+        assert_eq!(opened.size, size);
+        assert_eq!(opened.sha256, expected);
+        assert!(source.read(u64::MAX, 1).is_err());
+        let mut sink = TransferKernel::new_with_capacity(&f.local, true)?;
+        sink.open_write("large.sink", size, &expected, false)?;
+        let start = Instant::now();
+        let mut offset = 0;
+        while offset < size {
+            let data = source.read(offset, CHUNK_BYTES as u32)?;
+            assert!(!data.is_empty());
+            offset = sink.write(offset, &data)?;
+        }
+        assert_eq!(offset, size);
+        assert!(!f.root.join("large.sink").exists());
+        assert_eq!(source.finish()?.sha256, expected);
+        assert_eq!(sink.finish()?.sha256, expected);
+        assert_eq!(sink.finish()?.size, size);
+        let mut actual = File::open(f.root.join("large.sink"))?;
+        assert_eq!(actual.metadata()?.len(), size);
+        let mut marker = [0; 3];
+        actual.read_exact(&mut marker)?;
+        assert_eq!(&marker, b"BEG");
+        actual.seek(SeekFrom::Start(size - 3))?;
+        actual.read_exact(&mut marker)?;
+        assert_eq!(&marker, b"END");
+        assert_eq!(f.partials()?, 0);
+        println!(
+            "V2_CAPACITY bytes={size} transfer_seconds={:.3} verified=true logical_zero_source=true",
+            start.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "explicit local benchmark; writes up to 1GiB disposable fixture"]
     fn benchmark_native_binary_10_100_1024_mib() -> Result<()> {

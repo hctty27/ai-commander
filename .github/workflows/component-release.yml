@@ -175,7 +175,7 @@ jobs:
           print(paths[0])
           PYCODE
           )"
-          { /usr/bin/time -v "$harness" file_transfer_kernel::tests::benchmark_native_binary_10_100_1024_mib --ignored --nocapture --test-threads=1; /usr/bin/time -v "$harness" file_transfer_direct::tests::benchmark_direct_10_100_1024_mib --ignored --nocapture --test-threads=1; } 2>&1 | tee "$RUNNER_TEMP/file-transfer-benchmark.txt"
+          { /usr/bin/time -v "$harness" file_transfer_kernel::tests::benchmark_native_binary_10_100_1024_mib --ignored --nocapture --test-threads=1; /usr/bin/time -v "$harness" file_transfer_direct::tests::benchmark_direct_10_100_1024_mib --ignored --nocapture --test-threads=1; /usr/bin/time -v "$harness" file_transfer_kernel::tests::actual_v2_binary_over_one_gib --ignored --nocapture --test-threads=1; /usr/bin/time -v "$harness" file_transfer_direct::tests::direct_extended_native_over_one_gib --ignored --nocapture --test-threads=1; } 2>&1 | tee "$RUNNER_TEMP/file-transfer-benchmark.txt"
       - name: Actual Windows ordinary-account release binary transfer and direct TLS benchmarks (10/100/1024 MiB)
         if: matrix.component == 'windows-agent' && steps.transfer-bench-scope.outputs.run == 'true'
         shell: powershell

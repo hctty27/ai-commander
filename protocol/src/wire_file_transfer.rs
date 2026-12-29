@@ -12,7 +12,24 @@ pub const FILE_TRANSFER_BINARY_HEADER: &str = "x-aic-file-transfer-binary";
 pub const FILE_TRANSFER_BINARY_VERSION: &str = "file_transfer_binary_v1";
 pub const DIRECT_FILE_TRANSFER_HEADER: &str = "x-aic-file-transfer-direct";
 pub const DIRECT_FILE_TRANSFER_VERSION: &str = "file_transfer_direct_v1";
+/// Legacy v1 limits remain immutable unless both peers explicitly negotiate v2.
+pub const FILE_TRANSFER_CAPACITY_HEADER: &str = "x-aic-file-transfer-capacity";
+pub const FILE_TRANSFER_CAPACITY_VERSION: &str = "file_transfer_capacity_v2";
 pub const FILE_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest representable portable native file offset, not a quota.
+pub const FILE_TRANSFER_MAX_NATIVE_BYTES: u64 = i64::MAX as u64;
+pub const FILE_TRANSFER_IDLE_SECS: u64 = 600;
+pub fn file_transfer_capacity_limit(extended: bool) -> u64 {
+    if extended {
+        FILE_TRANSFER_MAX_NATIVE_BYTES
+    } else {
+        FILE_TRANSFER_MAX_BYTES
+    }
+}
+/// v2 uses a nonzero monotonic counter within the authenticated generation.
+pub fn file_transfer_sequence(id: Uuid) -> Option<u64> {
+    u64::try_from(id.as_u128()).ok().filter(|n| *n != 0)
+}
 pub const FILE_TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
 pub const FILE_TRANSFER_BINARY_HEADER_BYTES: usize = 144;
 pub const FILE_TRANSFER_MAX_FRAME: usize =
@@ -66,6 +83,10 @@ impl FileTransferContext {
             request_id,
         }
     }
+    pub fn capacity_sequence_ids(&self) -> bool {
+        file_transfer_sequence(self.transfer_id).is_some()
+            && file_transfer_sequence(self.request_id).is_some()
+    }
     pub fn matches_stamp(&self, stamp: &FullRuntimeStamp) -> bool {
         !self.transfer_id.is_nil()
             && !self.request_id.is_nil()
@@ -91,12 +112,12 @@ pub struct FileTransferBinaryChunk<'a> {
     pub offset: u64,
     pub payload: &'a [u8],
 }
-fn binary_bounds(offset: u64, len: usize) -> bool {
+fn binary_bounds(offset: u64, len: usize, extended: bool) -> bool {
     len > 0
         && len <= FILE_TRANSFER_CHUNK_BYTES
         && offset
             .checked_add(len as u64)
-            .is_some_and(|end| end <= FILE_TRANSFER_MAX_BYTES)
+            .is_some_and(|end| end <= file_transfer_capacity_limit(extended))
 }
 fn binary_context_valid(c: &FileTransferContext) -> bool {
     !c.device_id.is_nil()
@@ -121,7 +142,19 @@ impl<'a> FileTransferBinaryChunk<'a> {
         offset: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, &'static str> {
-        if !binary_context_valid(context) || !binary_bounds(offset, payload.len()) {
+        Self::encode_with_capacity(kind, context, offset, payload, false)
+    }
+    pub fn encode_with_capacity(
+        kind: FileTransferBinaryKind,
+        context: &FileTransferContext,
+        offset: u64,
+        payload: &[u8],
+        extended: bool,
+    ) -> Result<Vec<u8>, &'static str> {
+        if !binary_context_valid(context)
+            || (extended && !context.capacity_sequence_ids())
+            || !binary_bounds(offset, payload.len(), extended)
+        {
             return Err("invalid transfer binary frame");
         }
         let mut frame = Vec::with_capacity(FILE_TRANSFER_BINARY_HEADER_BYTES + payload.len());
@@ -160,6 +193,9 @@ impl<'a> FileTransferBinaryChunk<'a> {
         Ok(frame)
     }
     pub fn decode(frame: &'a [u8]) -> Result<Self, &'static str> {
+        Self::decode_with_capacity(frame, false)
+    }
+    pub fn decode_with_capacity(frame: &'a [u8], extended: bool) -> Result<Self, &'static str> {
         if frame.len() <= FILE_TRANSFER_BINARY_HEADER_BYTES
             || frame.len() > FILE_TRANSFER_MAX_FRAME
             || &frame[..8] != BINARY_MAGIC
@@ -203,7 +239,11 @@ impl<'a> FileTransferBinaryChunk<'a> {
         let offset = u64::from_be_bytes(frame[132..140].try_into().expect("bounded header"));
         let len = u32::from_be_bytes(frame[140..144].try_into().expect("bounded header")) as usize;
         let payload = &frame[FILE_TRANSFER_BINARY_HEADER_BYTES..];
-        if len != payload.len() || !binary_bounds(offset, len) || !binary_context_valid(&context) {
+        if len != payload.len()
+            || !binary_bounds(offset, len, extended)
+            || !binary_context_valid(&context)
+            || (extended && !context.capacity_sequence_ids())
+        {
             return Err("invalid binary payload bounds");
         }
         Ok(Self {
@@ -275,17 +315,17 @@ pub enum FileTransferOperation {
 }
 impl FileTransferOperation {
     pub fn valid(&self) -> bool {
+        self.valid_with_capacity(false)
+    }
+    pub fn valid_with_capacity(&self, extended: bool) -> bool {
+        let maximum = file_transfer_capacity_limit(extended);
         match self {
             Self::OpenRead { path } => valid_path(path),
             Self::OpenWrite {
                 path, size, sha256, ..
-            } => {
-                valid_path(path) && *size <= FILE_TRANSFER_MAX_BYTES && file_transfer_sha256(sha256)
-            }
+            } => valid_path(path) && *size <= maximum && file_transfer_sha256(sha256),
             Self::Read { offset, limit } => {
-                *offset <= FILE_TRANSFER_MAX_BYTES
-                    && *limit > 0
-                    && *limit as usize <= FILE_TRANSFER_CHUNK_BYTES
+                *offset <= maximum && *limit > 0 && *limit as usize <= FILE_TRANSFER_CHUNK_BYTES
             }
             Self::Status | Self::Finish | Self::Cancel | Self::DirectStatus | Self::DirectAbort => {
                 true
@@ -376,6 +416,10 @@ pub enum FileTransferResult {
 }
 impl FileTransferResult {
     pub fn valid(&self) -> bool {
+        self.valid_with_capacity(false)
+    }
+    pub fn valid_with_capacity(&self, extended: bool) -> bool {
+        let maximum = file_transfer_capacity_limit(extended);
         match self {
             Self::Opened {
                 size,
@@ -388,15 +432,9 @@ impl FileTransferResult {
                 sha256,
                 offset,
                 ..
-            } => {
-                *size <= FILE_TRANSFER_MAX_BYTES && *offset <= *size && file_transfer_sha256(sha256)
-            }
-            Self::Ack { offset } | Self::DirectState { offset, .. } => {
-                *offset <= FILE_TRANSFER_MAX_BYTES
-            }
-            Self::Finished { size, sha256, .. } => {
-                *size <= FILE_TRANSFER_MAX_BYTES && file_transfer_sha256(sha256)
-            }
+            } => *size <= maximum && *offset <= *size && file_transfer_sha256(sha256),
+            Self::Ack { offset } | Self::DirectState { offset, .. } => *offset <= maximum,
+            Self::Finished { size, sha256, .. } => *size <= maximum && file_transfer_sha256(sha256),
             Self::DirectOffered { endpoint } => endpoint.valid(),
             Self::Cancelled | Self::Error { .. } => true,
         }
@@ -429,7 +467,12 @@ impl FileTransferRequest {
         }
     }
     pub fn valid_for(&self, stamp: &FullRuntimeStamp) -> bool {
-        self.context.matches_stamp(stamp) && self.operation.valid()
+        self.valid_for_with_capacity(stamp, false)
+    }
+    pub fn valid_for_with_capacity(&self, stamp: &FullRuntimeStamp, extended: bool) -> bool {
+        self.context.matches_stamp(stamp)
+            && (!extended || self.context.capacity_sequence_ids())
+            && self.operation.valid_with_capacity(extended)
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -449,13 +492,167 @@ impl FileTransferResponse {
         }
     }
     pub fn matches(&self, request: &FileTransferRequest) -> bool {
-        self.context == request.context && self.result.valid()
+        self.matches_with_capacity(request, false)
+    }
+    pub fn matches_with_capacity(&self, request: &FileTransferRequest, extended: bool) -> bool {
+        self.context == request.context
+            && (!extended || self.context.capacity_sequence_ids())
+            && self.result.valid_with_capacity(extended)
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum ProgressKind {
+    #[serde(rename = "file_transfer_progress_v2")]
+    Transfer,
+}
+/// Non-terminal, authenticated bytes actually hashed during an existing
+/// OpenRead/Finish request. The receiver must verify strictly advancing
+/// processed_bytes and stable total_bytes for each exact request.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileTransferProgress {
+    #[serde(rename = "type")]
+    kind: ProgressKind,
+    pub context: FileTransferContext,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+}
+impl FileTransferProgress {
+    pub fn new(context: FileTransferContext, processed_bytes: u64, total_bytes: u64) -> Self {
+        Self {
+            kind: ProgressKind::Transfer,
+            context,
+            processed_bytes,
+            total_bytes,
+        }
+    }
+    pub fn matches(&self, request: &FileTransferRequest) -> bool {
+        self.context == request.context
+            && self.context.capacity_sequence_ids()
+            && matches!(
+                request.operation,
+                FileTransferOperation::OpenRead { .. } | FileTransferOperation::Finish
+            )
+            && self.processed_bytes > 0
+            && self.processed_bytes <= self.total_bytes
+            && self.total_bytes <= FILE_TRANSFER_MAX_NATIVE_BYTES
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn capacity_v2_requires_opt_in_retains_bounds_and_exact_progress() {
+        let context = FileTransferContext {
+            device_id: Uuid::new_v4(),
+            session_generation: Uuid::new_v4(),
+            transfer_id: Uuid::from_u128(1),
+            request_id: Uuid::from_u128(2),
+            access_grant: AccessGrant::new(
+                AccessMode::FullLinuxRootV1,
+                Uuid::new_v4(),
+                7,
+                "a".repeat(64),
+            )
+            .unwrap(),
+        };
+        let size = FILE_TRANSFER_MAX_BYTES + 1;
+        let op = FileTransferOperation::OpenWrite {
+            path: "large".into(),
+            size,
+            sha256: "a".repeat(64),
+            overwrite: false,
+        };
+        assert!(!op.valid() && op.valid_with_capacity(true));
+        assert!(
+            !FileTransferOperation::OpenWrite {
+                path: "large".into(),
+                size: FILE_TRANSFER_MAX_NATIVE_BYTES + 1,
+                sha256: "a".repeat(64),
+                overwrite: false
+            }
+            .valid_with_capacity(true)
+        );
+        let data = [1u8, 2, 3];
+        assert!(
+            FileTransferBinaryChunk::encode(
+                FileTransferBinaryKind::WriteChunk,
+                &context,
+                size,
+                &data
+            )
+            .is_err()
+        );
+        let raw = FileTransferBinaryChunk::encode_with_capacity(
+            FileTransferBinaryKind::WriteChunk,
+            &context,
+            size,
+            &data,
+            true,
+        )
+        .unwrap();
+        assert!(FileTransferBinaryChunk::decode(&raw).is_err());
+        assert_eq!(
+            FileTransferBinaryChunk::decode_with_capacity(&raw, true)
+                .unwrap()
+                .offset,
+            size
+        );
+        for offset in [FILE_TRANSFER_MAX_NATIVE_BYTES, u64::MAX] {
+            assert!(
+                FileTransferBinaryChunk::encode_with_capacity(
+                    FileTransferBinaryKind::WriteChunk,
+                    &context,
+                    offset,
+                    &data,
+                    true
+                )
+                .is_err()
+            );
+        }
+        let request = FileTransferRequest::new(
+            context.clone(),
+            FileTransferOperation::OpenRead {
+                path: "large".into(),
+            },
+        );
+        let reply = FileTransferResponse::new(
+            context.clone(),
+            FileTransferResult::Opened {
+                role: FileTransferRole::Source,
+                size,
+                sha256: "a".repeat(64),
+                offset: 0,
+            },
+        );
+        assert!(!reply.matches(&request) && reply.matches_with_capacity(&request, true));
+        let progress = FileTransferProgress::new(context.clone(), size, size);
+        assert!(progress.matches(&request));
+        assert!(!FileTransferProgress::new(context.clone(), 0, size).matches(&request));
+        assert!(!FileTransferProgress::new(context.clone(), size + 1, size).matches(&request));
+        assert!(!progress.matches(&FileTransferRequest::new(
+            context.clone(),
+            FileTransferOperation::Status
+        )));
+        let mut wrong = context;
+        wrong.request_id = Uuid::new_v4();
+        assert!(!wrong.capacity_sequence_ids());
+        assert!(
+            FileTransferBinaryChunk::encode_with_capacity(
+                FileTransferBinaryKind::WriteChunk,
+                &wrong,
+                0,
+                &data,
+                true
+            )
+            .is_err()
+        );
+        assert!(!progress.matches(&FileTransferRequest::new(
+            wrong,
+            FileTransferOperation::Finish
+        )));
+    }
     #[test]
     fn strict_bounded_ops_and_private_direct_endpoint() {
         assert!(

@@ -22,7 +22,7 @@ Local `set_config_value` saves merge the selected key with the latest on-disk pr
 
 The native OS-account kernel accepts up to 32 paths per `read_multiple_files` call, subject to the existing aggregate response size limits. The legacy restricted mode still accepts 10. Windows `move_file` supports ordinary same-volume directory moves to a free name and ASCII case-only renames of single-link writable files in the same case-insensitive NTFS directory. Neither operation replaces another entry.
 
-The existing remote mode remains a separate choice, with its existing signed pairing, scoped identity, lifecycle/authorization, and immutable versioned installer routes. See [device installation](docs/device-install.md) and [Windows device installation](docs/windows-device-install.md).
+The existing remote mode remains a separate choice, with its existing signed pairing, scoped identity, lifecycle/authorization, and immutable versioned installer routes. When both peers negotiate transfer capacity v2, regular binary files stream in bounded chunks without the previous 1 GiB or 10-minute total-transfer restrictions; actual OS/filesystem capacity, SHA-256 representation and a progress-based inactivity deadline still apply. Older peers retain v1 limits. Transfer destinations remain atomically published without replacing an existing file; explicit overwrite is not supported. See [device installation](docs/device-install.md) and [Windows device installation](docs/windows-device-install.md).
 
 The [protocol crate](protocol/) is the public independently usable Agent/Cloud transport and tool catalog, with an optional portable TLS client feature. It never grants native OS access by itself.
 
