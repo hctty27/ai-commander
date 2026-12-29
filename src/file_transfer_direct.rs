@@ -148,8 +148,20 @@ fn spawn(work: impl FnOnce(&WorkerControl) -> Result<()> + Send + 'static) -> Re
     let worker = thread::Builder::new()
         .name("aic-direct-transfer".into())
         .spawn(move || {
-            // Errors deliberately never log the secret, path, certificate or endpoint.
-            let success = work(&control).is_ok();
+            // Production errors deliberately never log secret, path, certificate
+            // or endpoint. Synthetic unit/benchmark harness can expose only the
+            // safe IO error category for cross-platform diagnostics.
+            let result = work(&control);
+            #[cfg(test)]
+            if let Err(error) = &result {
+                let category = error.chain().find_map(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .map(|io| (io.kind(), io.raw_os_error()))
+                });
+                eprintln!("synthetic direct worker refused; io_category={category:?}");
+            }
+            let success = result.is_ok();
             let status = if control.cancel.load(Ordering::Acquire) {
                 CANCELLED
             } else if success {
@@ -265,6 +277,10 @@ fn decode_meta(bytes: [u8; 80]) -> Result<Metadata> {
     Ok(meta)
 }
 fn configure_socket(stream: &TcpStream) -> Result<()> {
+    // Winsock accepted sockets can inherit nonblocking mode from the
+    // nonblocking listener. rustls complete_io below uses bounded blocking
+    // reads/writes; normalize both accepted and connected sockets first.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     stream.set_nodelay(true)?;
