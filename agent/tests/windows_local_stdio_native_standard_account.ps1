@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput)
+param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput,[string]$BaselineVersion="v0.3.10",[string]$CandidateVersion="v0.3.11")
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
 $nonce=[Guid]::NewGuid().ToString('N')
@@ -28,12 +28,12 @@ try {
     Copy-Item -LiteralPath (Resolve-Path -LiteralPath $Agent) -Destination (Join-Path $target 'agent.exe')
     Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/local_stdio_native_windows.py') -Destination (Join-Path $tests 'local_stdio_native_windows.py')
     if ($Baseline) {
-        if (-not $BenchmarkOutput) { throw 'benchmark output path missing' }
+        if (-not $BenchmarkOutput -or $BaselineVersion -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $CandidateVersion -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'benchmark version/output missing or invalid' }
         $baselineDir=Join-Path $fixture 'baseline'
         New-Item -ItemType Directory -Path $baselineDir | Out-Null
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath $Baseline) -Destination (Join-Path $baselineDir 'agent.exe')
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/windows_mcp_benchmark.py') -Destination (Join-Path $tests 'windows_mcp_benchmark.py')
-        [IO.File]::WriteAllText((Join-Path $fixture 'benchmark-mode'),'paired')
+        [IO.File]::WriteAllLines((Join-Path $fixture 'benchmark-mode'),[string[]]@($BaselineVersion,$CandidateVersion))
     }
     # Ordinary token must really be refused a synthetic other-owner file.
     $denied=Join-Path $fixture 'denied.txt'
@@ -123,7 +123,9 @@ try {
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'copied Python runtime unavailable under standard token' }
     Write-Output 'PASS isolated fixture home/temp, no cloud configuration, no usable proxy'
     if (Test-Path -LiteralPath (Join-Path $lab 'benchmark-mode')) {
-        & $python -I -B (Join-Path $lab 'tests\windows_mcp_benchmark.py') --exe (Join-Path $lab 'target\debug\agent.exe') --baseline (Join-Path $lab 'baseline\agent.exe') --rounds 20 --launches 3 --output (Join-Path $lab 'benchmark.json')
+        $versions=@(Get-Content -LiteralPath (Join-Path $lab 'benchmark-mode'))
+        if ($versions.Count -ne 2) { throw 'benchmark version pair missing' }
+        & $python -I -B (Join-Path $lab 'tests\windows_mcp_benchmark.py') --baseline-version $versions[0] --candidate-version $versions[1] --exe (Join-Path $lab 'target\debug\agent.exe') --baseline (Join-Path $lab 'baseline\agent.exe') --rounds 20 --launches 3 --output (Join-Path $lab 'benchmark.json')
         if ($LASTEXITCODE -ne 0) { throw 'paired benchmark fixture returned failure' }
         Write-Output 'PASS actual ordinary-account same-host release benchmark'
     } else {
