@@ -100,6 +100,18 @@ impl WorkspaceConsent {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum WorkspaceConsentFrame {
+    #[serde(rename = "workspace_consent_none_v1")]
+    NoConsent {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+    },
+    #[serde(rename = "workspace_consent_none_ack_v1")]
+    NoConsentAck {
+        device_id: Uuid,
+        access_grant: AccessGrant,
+        session_generation: Uuid,
+    },
     #[serde(rename = "workspace_consent_offer_v1")]
     Offer {
         device_id: Uuid,
@@ -118,6 +130,30 @@ pub enum WorkspaceConsentFrame {
 }
 
 impl WorkspaceConsentFrame {
+    pub fn no_consent(stamp: &FullRuntimeStamp) -> Self {
+        Self::NoConsent {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+        }
+    }
+
+    pub fn no_consent_ack(stamp: &FullRuntimeStamp) -> Self {
+        Self::NoConsentAck {
+            device_id: stamp.device_id(),
+            access_grant: stamp.access_grant().clone(),
+            session_generation: stamp.session_generation(),
+        }
+    }
+
+    pub fn matches_no_consent(&self, stamp: &FullRuntimeStamp) -> bool {
+        self == &Self::no_consent(stamp)
+    }
+
+    pub fn matches_no_consent_ack(&self, stamp: &FullRuntimeStamp) -> bool {
+        self == &Self::no_consent_ack(stamp)
+    }
+
     pub fn offer(stamp: &FullRuntimeStamp, consent: WorkspaceConsent) -> Self {
         Self::Offer {
             device_id: stamp.device_id(),
@@ -176,6 +212,50 @@ impl WorkspaceConsentFrame {
                 }
                 _ => false,
             }
+    }
+}
+
+/// A short-lived browser-approved code is claimed only by the actual
+/// canonical device credential. The code itself is not an access grant.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConsentClaimRequest {
+    pub device_id: Uuid,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "claim_code"
+    )]
+    pub code: Option<String>,
+}
+fn claim_code<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+impl WorkspaceConsentClaimRequest {
+    pub fn valid(&self) -> bool {
+        !self.device_id.is_nil()
+            && self.code.as_ref().is_none_or(|code| {
+                code.len() == 12
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+            })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConsentClaimResponse {
+    pub consent: WorkspaceConsent,
+    pub workspace_name: String,
+}
+impl WorkspaceConsentClaimResponse {
+    pub fn valid(&self, now: u64) -> bool {
+        self.consent.valid(now)
+            && !self.workspace_name.is_empty()
+            && self.workspace_name.len() <= 256
+            && self.workspace_name.trim() == self.workspace_name
+            && !self.workspace_name.chars().any(char::is_control)
     }
 }
 
