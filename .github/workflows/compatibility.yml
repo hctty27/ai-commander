@@ -177,11 +177,11 @@ jobs:
         with:
           workspaces: |
             .
-            cloud-peer/cloud
+            cloud-peer
       - name: Build both independent workspaces and stage immutable fixtures
         run: |
           AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path Cargo.toml --bin agent
-          cargo build --locked --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --bin server --bin auth_server
+          cargo build --locked --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/Cargo.toml" --bin server --bin auth_server
           python3 tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed" --bin agent --bin server --bin auth_server
           chmod 0755 "$RUNNER_TEMP/mixed"
       - name: Verify both accounts and native device isolation
@@ -243,7 +243,7 @@ jobs:
           work="$RUNNER_TEMP/fixture"
           mkdir "$work"
           git archive --prefix=agent/ HEAD | tar -xf - -C "$work"
-          git -C "$AIC_CLOUD_FIXTURE_ROOT" archive "$AIC_CLOUD_FIXTURE_COMMIT" cloud | tar -xf - -C "$work"
+          git -C "$AIC_CLOUD_FIXTURE_ROOT" archive --prefix=cloud/ "$AIC_CLOUD_FIXTURE_COMMIT" | tar -xf - -C "$work"
           cd "$work"
           python3 cloud/tests/stage_web_update_fixture.py
           AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
@@ -252,9 +252,9 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fixture"
-          mkdir -p target/debug "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug"
+          mkdir -p target/debug "$AIC_CLOUD_FIXTURE_ROOT/target/debug"
           cp "$work"/agent/target/debug/agent target/debug/
-          cp "$work"/cloud/target/debug/{server,auth_server} "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug/"
+          cp "$work"/cloud/target/debug/{server,auth_server} "$AIC_CLOUD_FIXTURE_ROOT/target/debug/"
           python3 tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed" --bin agent --bin server --bin auth_server
           cd "$work"
           python3 -u - <<'PY' &
@@ -294,7 +294,7 @@ jobs:
           work="$RUNNER_TEMP/fixture-component"
           mkdir "$work"
           git archive --prefix=agent/ HEAD | tar -xf - -C "$work"
-          git -C "$AIC_CLOUD_FIXTURE_ROOT" archive "$AIC_CLOUD_FIXTURE_COMMIT" cloud | tar -xf - -C "$work"
+          git -C "$AIC_CLOUD_FIXTURE_ROOT" archive --prefix=cloud/ "$AIC_CLOUD_FIXTURE_COMMIT" | tar -xf - -C "$work"
           cd "$work"
           AIC_COMPONENT_RELEASE_FIXTURE=1 python3 cloud/tests/stage_web_update_fixture.py
           AIC_RELEASE_VERSION=v0.3.10 cargo build --locked --manifest-path agent/Cargo.toml --bin agent
@@ -303,9 +303,9 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fixture-component"
-          mkdir -p target/debug "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug"
+          mkdir -p target/debug "$AIC_CLOUD_FIXTURE_ROOT/target/debug"
           cp "$work"/agent/target/debug/agent target/debug/
-          cp "$work"/cloud/target/debug/{server,auth_server} "$AIC_CLOUD_FIXTURE_ROOT/cloud/target/debug/"
+          cp "$work"/cloud/target/debug/{server,auth_server} "$AIC_CLOUD_FIXTURE_ROOT/target/debug/"
           python3 tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/mixed-component" --bin agent --bin server --bin auth_server
           cd "$work"
           python3 -u - <<'PYWEB' &
@@ -350,9 +350,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - name: Compile actual native v2 artifact
         run: cargo +1.91.1 build --locked --bin agent --color never
       - name: Synthetic static package pins and actual nonroot TLS/WSS installer behavior
@@ -429,9 +429,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -541,9 +541,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -666,16 +666,16 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-            cloud-peer/cloud/target/debug
-          key: aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml','protocol/Cargo.toml','cloud-peer/cloud/Cargo.lock','cloud-peer/cloud/Cargo.toml') }}
+            cloud-peer/target/debug
+          key: aic-notice-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml','protocol/Cargo.toml','cloud-peer/Cargo.lock','cloud-peer/Cargo.toml') }}
           restore-keys: |
-            aic-notice-split-v2-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-notice-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - name: Record formatting independently of tests
         id: formatting
         shell: bash
         run: |
-          if cargo +1.91.1 fmt --manifest-path Cargo.toml --all -- --check && cargo +1.91.1 fmt --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --all -- --check; then
+          if cargo +1.91.1 fmt --manifest-path Cargo.toml --all -- --check && cargo +1.91.1 fmt --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/Cargo.toml" --all -- --check; then
             echo "passed=true" >> "$GITHUB_OUTPUT"
           else
             echo "passed=false" >> "$GITHUB_OUTPUT"
@@ -683,11 +683,11 @@ jobs:
       - name: Real authenticated WebSocket and REST metadata boundary
         run: |
           cargo +1.91.1 test --manifest-path Cargo.toml -p ai-commander-protocol --locked --lib release_version_tests -- --nocapture
-          cargo +1.91.1 test --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --locked --lib device_release_notice_tests -- --nocapture
+          cargo +1.91.1 test --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/Cargo.toml" --locked --lib device_release_notice_tests -- --nocapture
       - name: Existing untagged client and MCP compatibility
         run: |
           env -u AIC_RELEASE_VERSION cargo +1.91.1 build --manifest-path Cargo.toml --locked --bin agent
-          cargo +1.91.1 build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/cloud/Cargo.toml" --locked --bin server
+          cargo +1.91.1 build --manifest-path "$AIC_CLOUD_FIXTURE_ROOT/Cargo.toml" --locked --bin server
           python3 tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-untagged" --bin agent --bin server
           python3 -u "$RUNNER_TEMP/aic-mixed-untagged/tests/device_metadata_parity.py"
       - name: Actual explicit build stamp through real client pairing and connection
@@ -740,9 +740,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 build --locked --bin agent
       - run: sudo python3 -u tests/online_install_linux_repeat.py target/debug/agent
       - name: Native stopped upgrade from exact v0.3.3 with sorted receipt
@@ -769,9 +769,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
       - name: Native standard-account repeat and conditional guarded upgrade
         shell: powershell
@@ -831,9 +831,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-          key: aic-agent-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+          key: aic-agent-root-win-case-primitive-${{ runner.arch }}-rust1.91.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-win-case-primitive-${{ runner.arch }}-rust1.91.1-
+            aic-agent-root-win-case-primitive-${{ runner.arch }}-rust1.91.1-
       - name: Build exact native library test with no runtime additions
         shell: pwsh
         run: |
@@ -906,9 +906,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-          key: aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 fmt --all --check
       - name: Compile actual native agent
         run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
