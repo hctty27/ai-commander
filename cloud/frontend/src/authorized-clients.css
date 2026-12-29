@@ -1,7 +1,8 @@
 .authorized-clients { margin-block-start:16px; min-width:0; }
+.authorized-clients > h2 { padding:18px var(--pad) 12px; }
 .client-state { display:flex; min-height:74px; gap:10px; align-items:center; justify-content:center; flex-wrap:wrap; color:var(--muted); text-align:center; }
-.client-row { display:grid; grid-template-columns:36px minmax(0,1fr) auto auto; gap:12px; align-items:center; padding:14px 0; border-top:1px solid var(--rule); }
-.client-row:first-child { border-top:0; }
+.client-row { display:grid; grid-template-columns:36px minmax(0,1fr) auto auto; gap:12px; align-items:center; padding:14px var(--pad); border-top:1px solid var(--rule); }
+.client-state { padding-inline:var(--pad); }
 .client-mark { width:32px; height:32px; padding:5px; color:var(--accent); background:var(--tint); border-radius:9px; }
 .client-row-main { min-width:0; overflow-wrap:anywhere; }
 .client-name { font-weight:650; color:var(--ink); overflow-wrap:anywhere; }

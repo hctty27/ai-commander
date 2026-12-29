@@ -77,7 +77,8 @@ def check(page, lang, width):
         else:
             assert version in text,(name,text)
             assert ("设备自报" if zh else "Device-reported") in text
-    row("older").locator(".device-menu summary").click()
+    if not row("older").locator(".version-update").is_visible():
+        row("older").locator(".device-menu summary").click()
     assert row("older").locator(".version-update").get_attribute("href")==RELEASE
     assert ("可升级预览版" if zh else "Preview update available") in row("older").inner_text()
     assert ("仅支持手动升级" if zh else "Manual upgrade only") in row("older").inner_text()

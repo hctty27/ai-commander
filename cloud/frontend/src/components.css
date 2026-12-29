@@ -152,6 +152,8 @@ label.client-select, summary { cursor: pointer; }
   .device-rename.quiet, .device-alias-meta button { min-height: 44px; min-width: 44px; }
 }
 .device-card { display:grid;grid-template-columns:minmax(0,1fr) auto 44px;align-items:center;gap:12px;padding:15px var(--pad); }
+.device-card:first-child { border-top:0; }
+.device-card .computer { flex:none; }
 .device-card .row-version { margin:0;display:block; }
 .device-card .row-info { min-width:0; }
 .device-card .row-id { overflow-wrap:anywhere; }

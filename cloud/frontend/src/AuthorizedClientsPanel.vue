@@ -61,13 +61,13 @@ watch(()=>props.rows,rows=>{if(selection.value&&!rows.some(row=>row.client_id===
         <svg class="client-mark icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="4"/><path d="m8 12 2.5 2.5L16 9"/></svg>
         <div class="client-row-main">
           <div class="client-name">{{ name(row) }}</div>
-          <span class="subtle client-expiry" v-if="row.expires_at!==null">{{ label('Expires {time}',{time:date(row.expires_at)}) }} · {{ label('{days} days remaining',{days:remaining(row.expires_at)}) }}</span>
+          <span class="subtle client-expiry" v-if="row.expires_at!==null">{{ label(row.grant_families.length>1?'Latest expiry: {time}':'Expires {time}',{time:date(row.expires_at)}) }} · {{ label('{days} days remaining',{days:remaining(row.expires_at)}) }}</span>
           <span class="subtle" v-else>{{ label('Authorization expiry unknown') }}</span>
           <div v-if="time(row)!==null" class="subtle client-authorized-time">{{ label('Authorized at {time}',{time:time(row)}) }}</div>
         </div>
         <span class="badge online">{{ label('Authorized') }}</span>
         <details class="client-row-details compact-menu">
-          <summary :aria-label="label('Client details')" :title="label('Client details')">⋯</summary>
+          <summary :aria-label="label('Client details for {name}',{name:name(row)})" :title="label('Client details')">⋯</summary>
           <div class="compact-menu-content">
             <span class="subtle">{{ label('Unverified client name') }}</span>
             <span class="subtle">{{ label('Client ID') }}</span>

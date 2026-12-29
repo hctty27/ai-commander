@@ -141,7 +141,7 @@ watch(()=>props.devices,()=>{
       </div>
       <span class="badge" :class="{ online: device.status === 'online' }">{{ label(device.status === 'online' ? 'Online' : 'Offline') }}</span>
       <details class="compact-menu device-menu">
-        <summary :aria-label="label('Device details')" :title="label('Device details')">⋯</summary>
+        <summary :aria-label="label('Device details for {name}',{name:device.device_name})" :title="label('Device details')">⋯</summary>
         <div class="compact-menu-content">
           <div class="row-original">{{ label('Original name: {name}', {name:device.original_device_name || device.device_name}) }}</div>
           <div class="row-id">{{ device.id }}</div>
