@@ -175,9 +175,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.91.1
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            cloud-peer
+          workspaces: .
       - name: Build both independent workspaces and stage immutable fixtures
         run: |
           AIC_RELEASE_VERSION=v0.3.0 cargo build --locked --manifest-path Cargo.toml --bin agent
@@ -666,8 +664,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/debug
-            cloud-peer/target/debug
-          key: aic-notice-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml','protocol/Cargo.toml','cloud-peer/Cargo.lock','cloud-peer/Cargo.toml') }}
+            ${{ runner.temp }}/aic-cloud-peer/target/debug
+          key: aic-notice-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock','Cargo.toml','protocol/Cargo.toml') }}-${{ env.AIC_CLOUD_FIXTURE_COMMIT }}
           restore-keys: |
             aic-notice-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-

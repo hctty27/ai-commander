@@ -41,8 +41,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/x86_64-unknown-linux-musl/release
-            cloud-peer/target/x86_64-unknown-linux-musl/release
-          key: aic-benchmark-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml','cloud-peer/Cargo.lock','cloud-peer/Cargo.toml','protocol/Cargo.toml') }}
+            ${{ runner.temp }}/aic-cloud-peer/target/x86_64-unknown-linux-musl/release
+          key: aic-benchmark-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-${{ hashFiles('Cargo.lock','Cargo.toml','protocol/Cargo.toml') }}-${{ env.AIC_CLOUD_FIXTURE_COMMIT }}
           restore-keys: |
             aic-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-musl-static-
       - name: Compile production-profile Rust binaries and the synthetic driver

@@ -61,6 +61,33 @@ def copy(source, target, base):
     assert digest(source) == digest(target)
 
 
+def blob_id(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+
+
+def copy_tracked(source, target, checkout, oid, mode):
+    # Git for Windows may materialize CRLF for tracked text while the
+    # independent peer intentionally uses LF. Copy canonical committed bytes,
+    # not the checkout's automatic EOL conversion. Actual tracked edits are
+    # separately refused below, and canonical blob identity is verified.
+    regular(source, checkout)
+    raw = source.read_bytes()
+    if blob_id(raw) != oid:
+        canonical = git("cat-file", "blob", oid, cwd=checkout)
+        assert b"\0" not in raw and b"\0" not in canonical and (
+            (b"\r\n" not in canonical and raw == canonical.replace(b"\n", b"\r\n")) or
+            (b"\r\n" not in raw and canonical == raw.replace(b"\n", b"\r\n"))
+        ), f"unexpected working-tree bytes (not an exact LF/CRLF conversion): {source}"
+        raw = canonical
+    assert blob_id(raw) == oid, f"canonical Git blob mismatch: {source}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    assert not target.exists()
+    target.write_bytes(raw)
+    if os.name != "nt":
+        target.chmod(0o755 if mode == "100755" else 0o644)
+    assert target.read_bytes() == raw
+
+
 def stage(output, profile, triple, requested, upstream):
     root = ROOT.resolve(strict=True)
     assert output.is_absolute() and not output.exists()
@@ -70,7 +97,9 @@ def stage(output, profile, triple, requested, upstream):
     output.mkdir(mode=0o700)
     # The old fixtures sometimes read the package version, but this is not
     # a buildable combined Cargo workspace. Never run cargo in this stage.
-    copy(root / "Cargo.toml", output / "Cargo.toml", root)
+    assert not git("diff", "--name-only", "HEAD", "--", "Cargo.toml").strip()
+    copy_tracked(root / "Cargo.toml", output / "Cargo.toml", root,
+                 git("rev-parse", "HEAD:Cargo.toml").decode().strip(), "100644")
     peer = None
     peer_commit = None
     if os.environ.get("AIC_CLOUD_FIXTURE_ROOT"):
@@ -95,8 +124,11 @@ def stage(output, profile, triple, requested, upstream):
     for checkout, layout, directories in groups:
         prefixes = [(layout / d).as_posix() for d in directories]
         assert not git("diff", "--name-only", "HEAD", "--", *prefixes, cwd=checkout).strip(), "tracked fixture source changed"
-        tracked = git("ls-files", "-z", "--", *prefixes, cwd=checkout).decode("utf-8").split("\0")
-        for name in sorted(filter(None, tracked)):
+        tracked = git("ls-tree", "-r", "-z", "HEAD", "--", *prefixes, cwd=checkout).decode("utf-8").split("\0")
+        for entry in sorted(filter(None, tracked)):
+            metadata, name = entry.split("\t", 1)
+            mode, kind, oid = metadata.split()
+            assert kind == "blob" and mode in ("100644", "100755") and re.fullmatch(r"[a-f0-9]{40}", oid)
             rel = PurePosixPath(name)
             assert not rel.is_absolute() and ".." not in rel.parts
             destination = rel.relative_to(layout).as_posix()
@@ -105,14 +137,14 @@ def stage(output, profile, triple, requested, upstream):
             original = checkout / rel
             regular(original, checkout)
             if destination in sources:
-                prior, prior_checkout = sources[destination]
-                if digest(prior) != digest(original):
+                prior, prior_checkout, prior_oid, prior_mode = sources[destination]
+                if prior_oid != oid or prior_mode != mode:
                     assert destination in AGENT_DOCS, f"divergent duplicate fixture: {destination}"
                     assert prior_checkout == root, f"unexpected docs owner: {destination}"
                 continue
-            sources[destination] = (original, checkout)
-    for name, (original, checkout) in sources.items():
-        copy(original, output / name, checkout)
+            sources[destination] = (original, checkout, oid, mode)
+    for name, (original, checkout, oid, mode) in sources.items():
+        copy_tracked(original, output / name, checkout, oid, mode)
     target = Path("target") / (triple or "") / profile
     evidence = {}
     suffix = ".exe" if os.name == "nt" else ""
