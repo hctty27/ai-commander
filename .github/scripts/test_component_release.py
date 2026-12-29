@@ -11,6 +11,10 @@ import subprocess
 import os
 import re
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import mirror_release_r2 as mirror
 
 import component_release as c
 from release import sequence, numbers, ROOT
@@ -90,7 +94,66 @@ def prove_independent_package_versions(root,key,public):
         archive.write_bytes(contents)
 
 
+def prove_r2_immutable_platform_prefix():
+    # Memory-only S3 API: no credentials, DNS, network, or real object writes.
+    old_linux = "v0.3.10/linux.sh"
+    old_windows = "v0.3.11/windows.ps1"
+    objects = {old_linux: (b"published linux", digest(b"published linux")),
+               old_windows: (b"published windows", digest(b"published windows"))}
+    original = dict(objects)
+    calls = []
+    def fake_aws(endpoint, action, *args):
+        assert endpoint == "fixture"
+        key = args[args.index("--key") + 1]
+        calls.append((action, key))
+        if action == "put-object":
+            assert args[args.index("--if-none-match") + 1] == "*"
+            body = Path(args[args.index("--body") + 1]).read_bytes()
+            sha = args[args.index("--metadata") + 1]
+            assert sha == "sha256=" + digest(body)
+            if key in objects:
+                return SimpleNamespace(returncode=1, stderr="PreconditionFailed")
+            objects[key] = (body, sha.removeprefix("sha256="))
+            return SimpleNamespace(returncode=0, stderr="")
+        assert action == "get-object"
+        data, sha = objects[key]
+        Path(args[-1]).write_bytes(data)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"Metadata":{"sha256":sha}}))
+    def files(component,version):
+        _, _, suffix, scripts = mirror.LAYOUT[component]
+        return {name: name.encode() for name in scripts | {f"packages/ai-commander-{version}-{suffix}"}}
+    with patch.object(mirror, "aws", fake_aws):
+        for component, frozen in (("linux-agent","v0.3.10"),("windows-agent","v0.3.11")):
+            for version in (frozen,"v0.3.10","v0.3.9","v0.3.01","../../"):
+                rejected(lambda:mirror.upload("fixture",component,version,files(component,version)))
+        rejected(lambda:mirror.upload("fixture","cloud","v0.4.0",{}))
+        assert not calls and objects == original
+        for component,version in (("linux-agent","v0.3.11"),("linux-agent","v0.3.12"),("windows-agent","v0.3.12")):
+            content=files(component,version)
+            prefix="agent/"+component.removesuffix("-agent")+"/"+version+"/"
+            before=len(calls)
+            mirror.upload("fixture",component,version,content)
+            assert set(key for _,key in calls[before:])=={prefix+name for name in content}
+            # A repeat can only verify the same bytes. A collision or changed
+            # SHA metadata is rejected without mutating an existing object.
+            snapshot=dict(objects)
+            mirror.upload("fixture",component,version,content)
+            assert objects==snapshot
+            key=prefix+sorted(content)[0]
+            changed=dict(content);changed[sorted(content)[0]]=b"different bytes"
+            rejected(lambda:mirror.upload("fixture",component,version,changed))
+            assert objects==snapshot
+            data, sha=objects[key]; objects[key]=(data,"0"*64)
+            rejected(lambda:mirror.upload("fixture",component,version,content))
+            objects[key]=(data,sha)
+            rejected(lambda:mirror.upload("fixture",component,version,{**content,"../bad":b"bad"}))
+        assert all(objects[key]==value for key,value in original.items())
+        assert all(key.startswith(("agent/linux/","agent/windows/")) for _,key in calls)
+    print("PASS future-only Agent R2 prefixes, legacy write refusal, create-only retries and hash conflicts")
+
+
 def main():
+    prove_r2_immutable_platform_prefix()
     assert c.selected_from_tag("linux-agent-v1.0.0")=="linux-agent"
     assert c.selected_from_tag("windows-agent-v2.0.1")=="windows-agent"
     for t in ("cloud-v0.4.1","v0.4.1","cloud-v01.0.1","windows-agent-v0.3.10-preview.0","cloud-v0.0.0"):
