@@ -7,7 +7,7 @@ use std::future::pending;
 #[cfg(windows)]
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::Write,
     os::windows::io::{AsRawHandle, FromRawHandle},
 };
 
@@ -308,12 +308,38 @@ pub fn read_frame(
         if closing() {
             return Ok(None);
         }
-        match file.read(&mut frame[at..]) {
-            Ok(0) => return Ok(None),
-            Ok(n) => at += n,
-            Err(e)
-                if e.raw_os_error() == Some(232) || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
+        // Rust's File::read maps *both* ERROR_NO_DATA (232) and
+        // ERROR_BROKEN_PIPE (109) to BrokenPipe, then returns Ok(0) for
+        // either. In PIPE_NOWAIT mode that would turn an empty, still
+        // connected pipe into a false owner-disappearance stop. Preserve
+        // the exact native status instead.
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        let mut received = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                file.as_raw_handle(),
+                frame[at..].as_mut_ptr(),
+                (FRAME_LEN - at) as u32,
+                &mut received,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            if received > 0 {
+                at += received as usize;
+            } else {
+                // A successful zero-byte pipe write is not a disconnect.
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(109 | 233) => return Ok(None),
+            Some(232) => {
+                // Empty live nonblocking pipe. Peek only to distinguish
+                // actual peer closure from ERROR_NO_DATA; never treat 232
+                // alone as EOF.
                 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
                 if unsafe {
                     PeekNamedPipe(
@@ -326,18 +352,17 @@ pub fn read_frame(
                     )
                 } == 0
                 {
-                    let error = std::io::Error::last_os_error();
-                    if matches!(error.raw_os_error(), Some(109 | 233)) {
+                    let peek_error = std::io::Error::last_os_error();
+                    if matches!(peek_error.raw_os_error(), Some(109 | 233)) {
                         return Ok(None);
                     }
-                    return Err(error);
+                    if peek_error.raw_os_error() != Some(232) {
+                        return Err(peek_error);
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(e) if e.raw_os_error() == Some(109) || e.raw_os_error() == Some(233) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
+            _ => return Err(error),
         }
     }
     Ok(Some(frame))

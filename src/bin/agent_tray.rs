@@ -611,11 +611,36 @@ mod gui {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                if let Some(status) = &status {
+                if status.is_some() || cfg!(test) {
                     for &b in &chunk[..n] {
                         if b == b'\n' {
                             if !oversized {
-                                update_from_line(&line, status);
+                                if let Some(status) = &status {
+                                    update_from_line(&line, status);
+                                }
+                                #[cfg(test)]
+                                {
+                                    // Fixture-only, fixed diagnostic codes;
+                                    // never copy arbitrary child output or credentials.
+                                    let filtered = [
+                                        "private tray pipe process binding unavailable",
+                                        "native controller parent identity unavailable",
+                                        "control endpoint was not connected by the launching controller",
+                                        "cannot isolate private tray control handle",
+                                        "cannot isolate inherited tray control handle",
+                                        "private tray control endpoint is not a pipe",
+                                        "private tray control endpoint does not support bounded nonblocking I/O",
+                                        "local runtime stop",
+                                    ];
+                                    for (i, diagnostic) in filtered.iter().enumerate() {
+                                        if line
+                                            .windows(diagnostic.len())
+                                            .any(|x| x == diagnostic.as_bytes())
+                                        {
+                                            eprintln!("AIC_TRAY_FIXTURE_CHILD_DIAGNOSTIC={i}");
+                                        }
+                                    }
+                                }
                             }
                             line.clear();
                             oversized = false;
@@ -3396,6 +3421,38 @@ mod gui {
                 );
             }
             let prefix = Rc::new(prefix);
+            // Real ordinary-account Win32 pipe semantics: a live empty
+            // PIPE_NOWAIT endpoint must NOT be mistaken for owner EOF.
+            {
+                let (mut probe, peer) =
+                    tray_idle_control::connected_pair(prefix.owner_sid()).unwrap();
+                let start = Instant::now();
+                assert!(
+                    tray_idle_control::read_frame(&mut probe, || start.elapsed()
+                        >= Duration::from_millis(125))
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(
+                    start.elapsed() >= Duration::from_millis(125),
+                    "empty live pipe was falsely reported EOF"
+                );
+                drop(peer);
+                let start = Instant::now();
+                assert!(
+                    tray_idle_control::read_frame(&mut probe, || start.elapsed()
+                        >= Duration::from_secs(2))
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "closed exact peer not recognized"
+                );
+                println!(
+                    "PASS native ordinary-account idle pipe distinguishes empty live channel from disconnected peer"
+                );
+            }
             let paired = prefix.dormant_pair_record().unwrap();
             let before = paired.bytes().to_vec();
             let before_time = std::fs::metadata(prefix_path.join("os-user-pair.json"))
