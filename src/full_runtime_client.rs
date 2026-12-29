@@ -5,12 +5,12 @@
 mod web_update;
 use crate::{
     agent_platform::LocalStop,
-    tray_idle_control::IdleControl,
     agent_state::OsUserPairRecord,
     file_transfer_runtime::{TransferInput, TransferPacket, TransferRuntime},
     local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject},
     os_user_identity::{actual_home, actual_subject},
     tools::OsUserKernel,
+    tray_idle_control::IdleControl,
     wire::{
         CLOSE_REVOKED, CLOSE_SHUTDOWN, DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION,
         FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
@@ -909,13 +909,13 @@ async fn run_session(
             // be interrupted by idle-only Exit. Recheck the durable receipt
             // immediately before the decision; no future stop is scheduled.
             if let Some(request)=IdleControl::poll(idle) {
+                local.validate_current()?;
+                local_recheck()?;
                 let busy = !queued.is_empty()
                     || updates.as_ref().is_some_and(|u|u.pending())
                     || local.protected_paths().first().is_some_and(|p|crate::auto_update::has_pending_update(p))
                     || transfers.as_ref().is_some_and(|t|t.busy_for_update())
                     || kernel.busy_for_update();
-                local.validate_current()?;
-                local_recheck()?;
                 if idle.as_mut().unwrap().decide(request,busy) {
                     return Err(interrupted(RuntimeExit::LocalStop));
                 }
@@ -1117,13 +1117,13 @@ pub async fn run(
     let (mut signals, mode, mut idle) = match mode {
         RuntimeMode::ResumeStdin => (LocalStop::stdin_pipe()?, RuntimeMode::Resume, None),
         RuntimeMode::ResumeIdlePipe => {
-            let (signals,idle)=IdleControl::from_inherited()?;
-            (signals,RuntimeMode::Resume,Some(idle))
+            let (signals, idle) = IdleControl::from_inherited()?;
+            (signals, RuntimeMode::Resume, Some(idle))
         }
-        _=>(LocalStop::new()?,mode,None)
+        _ => (LocalStop::new()?, mode, None),
     };
     #[cfg(not(windows))]
-    let (mut signals,mut idle) = (LocalStop::new()?,None);
+    let (mut signals, mut idle) = (LocalStop::new()?, None);
     let mut delay = Duration::from_secs(1);
     let mut conflicts_since: Option<Instant> = None;
     loop {

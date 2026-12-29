@@ -652,7 +652,9 @@ fn main() -> Result<()> {
                     OsUserOperation::Runtime => "expected remote --run-os-user --prefix ABS",
                     OsUserOperation::Resume => "expected remote --resume-os-user --prefix ABS",
                     #[cfg(windows)]
-                    OsUserOperation::ResumeStdin | OsUserOperation::ResumeIdlePipe => unreachable!(),
+                    OsUserOperation::ResumeStdin | OsUserOperation::ResumeIdlePipe => {
+                        unreachable!()
+                    }
                     OsUserOperation::Probe => "expected remote --probe-os-user-ready --prefix ABS",
                 };
                 #[cfg(windows)]
@@ -668,8 +670,11 @@ fn main() -> Result<()> {
                         OsUserOperation::RepairPairStdin
                     };
                     (op, &args[3..5])
-                } else if operation == OsUserOperation::Resume && args.len()==6 && args[5]=="--idle-control-pipe" {
-                    (OsUserOperation::ResumeIdlePipe,&args[3..5])
+                } else if operation == OsUserOperation::Resume
+                    && args.len() == 6
+                    && args[5] == "--idle-control-pipe"
+                {
+                    (OsUserOperation::ResumeIdlePipe, &args[3..5])
                 } else {
                     (operation, &args[3..])
                 };
