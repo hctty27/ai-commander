@@ -1313,6 +1313,8 @@ const LINUX_V035_AGENT_SHA256: &str =
     "6a05d9bca3bbb5dc5e9046114ed2691dbf21f4e7784ee8e6ddcd489de5cc3ecc";
 const LINUX_V036_AGENT_SHA256: &str =
     "1946ec1d57dacb46012bceaf4b5638471983de8c808e8df0b379608b799d11e1";
+const LINUX_V037_AGENT_SHA256: &str =
+    "b7a3fa9055acb4e95266f15b8e25ae7d77f190e4274e775d64f8366444834710";
 const OS_PAIR_FILE: &str = "os-user-pair.json";
 
 fn known_os_user_upgrade_source(sha: &str) -> bool {
@@ -1327,6 +1329,7 @@ fn known_os_user_upgrade_source(sha: &str) -> bool {
             | LINUX_V034_AGENT_SHA256
             | LINUX_V035_AGENT_SHA256
             | LINUX_V036_AGENT_SHA256
+            | LINUX_V037_AGENT_SHA256
     )
 }
 
@@ -1923,6 +1926,7 @@ mod tests {
             LINUX_V034_AGENT_SHA256,
             LINUX_V035_AGENT_SHA256,
             LINUX_V036_AGENT_SHA256,
+            LINUX_V037_AGENT_SHA256,
         ] {
             assert!(known_os_user_upgrade_source(pin));
         }

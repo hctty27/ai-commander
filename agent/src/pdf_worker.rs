@@ -136,17 +136,15 @@ fn decode_bounded(encoded: &str, max_bytes: usize) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-fn set_rlimit_capped(
-    resource: libc::__rlimit_resource_t,
-    current: u64,
-    max: u64,
-) -> std::io::Result<()> {
+fn set_rlimit_capped(resource: libc::c_int, current: u64, max: u64) -> std::io::Result<()> {
+    // libc uses different resource argument signedness on GNU and musl;
+    // cast only the platform-provided RLIMIT_* constants at the FFI boundary.
     // Preserve an already stricter inherited limit.
     let mut inherited = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    if unsafe { libc::getrlimit(resource, &mut inherited) } != 0 {
+    if unsafe { libc::getrlimit(resource as _, &mut inherited) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     let max = inherited.rlim_max.min(max as libc::rlim_t);
@@ -155,7 +153,7 @@ fn set_rlimit_capped(
         rlim_cur: current,
         rlim_max: max,
     };
-    if unsafe { libc::setrlimit(resource, &r) } != 0 {
+    if unsafe { libc::setrlimit(resource as _, &r) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -172,7 +170,7 @@ fn limits_non_cpu() -> std::io::Result<()> {
         (libc::RLIMIT_NOFILE, 32, 32),
         (libc::RLIMIT_NPROC, 0, 0),
     ] {
-        set_rlimit_capped(resource, current, max)?;
+        set_rlimit_capped(resource as libc::c_int, current, max)?;
     }
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -183,13 +181,13 @@ fn limits_non_cpu() -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn limits() -> std::io::Result<()> {
     limits_non_cpu()?;
-    set_rlimit_capped(libc::RLIMIT_CPU, 3, 4)
+    set_rlimit_capped(libc::RLIMIT_CPU as libc::c_int, 3, 4)
 }
 
 #[cfg(target_os = "linux")]
 fn limits_batch() -> std::io::Result<()> {
     limits_non_cpu()?;
-    set_rlimit_capped(libc::RLIMIT_CPU, 12, 16)
+    set_rlimit_capped(libc::RLIMIT_CPU as libc::c_int, 12, 16)
 }
 
 #[cfg(target_os = "macos")]
@@ -423,9 +421,9 @@ pub fn entry() -> Result<()> {
     limits_non_cpu()?;
     entry_io(std::io::stdin().lock(), std::io::stdout().lock(), |batch| {
         if batch {
-            set_rlimit_capped(libc::RLIMIT_CPU, 12, 16)
+            set_rlimit_capped(libc::RLIMIT_CPU as _, 12, 16)
         } else {
-            set_rlimit_capped(libc::RLIMIT_CPU, 3, 4)
+            set_rlimit_capped(libc::RLIMIT_CPU as _, 3, 4)
         }
     })
 }

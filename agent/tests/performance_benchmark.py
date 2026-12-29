@@ -285,14 +285,42 @@ def benchmark_cases(target,fixture):
             "searchType":kind,"literalSearch":True,"ignoreCase":False,
             "includeHidden":False,"earlyTermination":False,"maxResults":128,
             "contextLines":0,"filePattern":"*.txt","timeout_ms":10000})
-        text_result(start)
-        sid=start["structuredContent"]["sessionId"]
+        started=text_result(start)
+        meta=start.get("structuredContent")
+        if meta is None and target.name=="upstream_device_stdio":
+            # The pinned original's SDK stdio wrapper drops structuredContent.
+            # Its original answer is still self-describing; parse the actual
+            # session ID, and validate complete results and every row below.
+            match=re.search(r"^Started (?:file|content) search session: ([^\r\n]+)$",started,re.M)
+            require(match is not None,"original stdio missing search session")
+            sid=match.group(1)
+        else:
+            sid=start["structuredContent"]["sessionId"]
         try:
             deadline=time.monotonic()+15
             while time.monotonic()<deadline:
                 page=target.call("get_more_search_results",{"sessionId":sid,"offset":0,"length":128})
                 t=text_result(page)
-                m=page.get("structuredContent") or {}
+                m=page.get("structuredContent")
+                if m is None and target.name=="upstream_device_stdio":
+                    require(f"Search session: {sid}" in t,"original stdio search session mismatch")
+                    if "Status: COMPLETED" in t.splitlines():
+                        require(t.rstrip().endswith("✅ Search completed."),"original stdio search did not scan completely")
+                        match=re.search(r"^Total results: (\d+) match(?:es)?$",t,re.M)
+                        require(match is not None and int(match.group(1))==len(paths),"original stdio total count mismatch")
+                        require(f"Showing results 0-{len(paths)-1}" in t.splitlines(),"original stdio returned count mismatch")
+                        rows=[line for line in t.splitlines() if line.startswith(("📄 ","📁 "))]
+                        if kind=="content":
+                            found=[line[2:].split(":",1)[0] for line in rows]
+                            require(all(line.endswith(" - "+TOKEN) for line in rows),"original stdio content mismatch")
+                        else:
+                            found=[line[2:] for line in rows]
+                        require(len(found)==len(paths) and sorted(found)==sorted(paths),"original stdio search result paths mismatch")
+                        return
+                    require("Status: IN PROGRESS" in t.splitlines(),"original stdio unexpected search status")
+                    time.sleep(.003)
+                    continue
+                m=m or {}
                 if m.get("isComplete"):
                     require(m.get("outcome")=="completed","search did not scan completely")
                     require(m.get("totalResults")==len(paths) and m.get("returnedCount")==len(paths),
@@ -307,7 +335,13 @@ def benchmark_cases(target,fixture):
     def terminal():
         p=target.call("start_process",{"command":CMD,"shell":"/bin/sh","timeout_ms":1000})
         t=text_result(p)
-        m=p.get("structuredContent") or {}
+        m=p.get("structuredContent")
+        if m is None and target.name=="upstream_device_stdio":
+            match=re.search(r"^Process started with PID (\d+) \(shell: [^\r\n]+\)$",t,re.M)
+            require(match is not None,"original stdio missing terminal PID")
+            pid=int(match.group(1))
+            m={"pid":pid,"status":"finished" if f"✅ Process {pid} has finished execution" in t.splitlines() else "running"}
+        m=m or {}
         pid=m.get("pid")
         require(isinstance(pid,int) and pid>0,"invalid terminal pid")
         # Require both a known output and finished status, including delayed
