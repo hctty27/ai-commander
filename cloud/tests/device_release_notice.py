@@ -79,6 +79,9 @@ with tempfile.TemporaryDirectory(prefix="aic-release-notice-") as td:
         p.terminate();p.wait(timeout=10)
         offline=poll(lambda:next((d for d in request("/devices")[1] if d["status"]=="offline"),None))
         expected_offline={"id":row["id"],"device_name":"version-fixture","status":"offline","platform":actual_platform}
+        last=offline.get("last_connection_event_at_unix_seconds")
+        check("offline has retained connection event observation",isinstance(last,int) and 0<last<=int(time.time()))
+        expected_offline["last_connection_event_at_unix_seconds"]=last
         check("offline retains actual authenticated platform, no fabricated version or private metadata",offline==expected_offline)
         p,out=launch(BIN/"agent",args,"ready")
         resumed=poll(online)

@@ -5986,6 +5986,11 @@ mod device_release_notice_tests {
                     if let Some(platform) = expected {
                         exact["platform"] = json!(platform);
                     }
+                    let last = current["last_connection_event_at_unix_seconds"]
+                        .as_u64()
+                        .expect("retained disconnect observation");
+                    assert!(last > 0);
+                    exact["last_connection_event_at_unix_seconds"] = json!(last);
                     assert_eq!(current, exact);
                     break;
                 }
