@@ -887,6 +887,15 @@ impl Searches {
         sessions.insert(id, session);
         Ok(())
     }
+    pub(crate) fn busy_for_update(&self) -> bool {
+        match self.sessions.try_lock() {
+            Ok(sessions) => sessions.values().any(|s| match s.state.try_lock() {
+                Ok(state) => state.outcome.is_none(),
+                Err(_) => true,
+            }),
+            Err(_) => true,
+        }
+    }
     /// Cancel every worker from the disconnected generation and wait for
     /// bounded completion; no stale search IDs can cross a reconnect.
     pub fn disconnect(&self) -> Result<()> {

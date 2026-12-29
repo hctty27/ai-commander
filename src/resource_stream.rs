@@ -404,6 +404,17 @@ impl Resources {
             }
         });
     }
+    /// A live continuation still owns native file/directory handles.
+    /// Completed cached retries need not delay an otherwise idle update.
+    pub(super) fn busy_for_update(&self) -> bool {
+        match self.slots.try_lock() {
+            Ok(mut slots) => {
+                slots.retain(|s| s.touched.elapsed() < IDLE);
+                slots.iter().any(|s| s.next_cursor.is_some())
+            }
+            Err(_) => true,
+        }
+    }
     pub(super) fn clear(&self) {
         if let Ok(mut slots) = self.slots.lock() {
             slots.clear();

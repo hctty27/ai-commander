@@ -2,7 +2,7 @@
 """Actual installed ordinary-account Agent, synthetic authenticated TLS relay.
 No production credentials or paths. Binary file traffic is never JSON/base64.
 """
-import argparse, base64, hashlib, http.server, json, os, pathlib, secrets, ssl, struct, subprocess, sys, tempfile, threading, uuid
+import argparse, base64, hashlib, http.server, json, os, pathlib, secrets, ssl, struct, subprocess, sys, tempfile, threading, time, uuid
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from tls_fixture import ca,leaf
 CHUNK=1024*1024
@@ -24,8 +24,8 @@ def decode(frame,ctx,kind,offset):
     assert frame[:144]==encode(ctx,kind,offset,frame[144:])[:144],'raw binary header stamp mismatch'
     return frame[144:]
 class Proof:
-    def __init__(self,root,cert,key,denied_source=None):
-        self.root=root;self.denied_source=denied_source;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
+    def __init__(self,root,cert,key,denied_source=None,update_manifest=None):
+        self.root=root;self.denied_source=denied_source;self.update_manifest=update_manifest;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
         self.grant={'mode':'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
         self.scenario=None;self.errors=[];self.results=[];self.pairs=0;self.sockets=0
         self.data=(bytes(range(256))*4096)*2+b'\x00\xff\x80\x00tail'
@@ -74,6 +74,9 @@ class Proof:
                     assert self.headers.get_all('x-aic-file-transfer-capacity')==['file_transfer_capacity_v2']
                     assert self.headers.get_all('x-aic-file-transfer-direct')==['file_transfer_direct_v1']
                     assert self.headers.get_all('x-aic-file-transfer-public-direct')==['file_transfer_public_direct_v1']
+                    if proof.update_manifest is not None:
+                        assert self.headers.get_all('x-aic-update-protocol')==['signed_update_v1']
+                        assert self.headers.get_all('x-aic-official-update-busy')==['official_update_busy_v1']
                     proof.sockets+=1
                     accept=base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
                     self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept)
@@ -84,6 +87,10 @@ class Proof:
                             self.send_header('x-aic-file-transfer-direct','file_transfer_direct_v1')
                         if proof.scenario=='public-denied':
                             self.send_header('x-aic-file-transfer-public-direct','file_transfer_public_direct_v1')
+                        if proof.update_manifest is not None:
+                            self.send_header('x-aic-resource-streaming','resource_streaming_v1')
+                        if proof.scenario=='update-busy-negotiated':
+                            self.send_header('x-aic-official-update-busy','official_update_busy_v1')
                     self.end_headers();self.close_connection=True;self.connection.settimeout(40)
                     hello=self.recv_json();assert hello['type']=='full_runtime_hello_v1' and hello['device_id']==proof.device and hello['access_grant']==proof.grant
                     generation=new_id();challenge=dict(hello,type='full_runtime_challenge_v1',server_nonce=secret(),session_generation=generation)
@@ -125,6 +132,71 @@ class Proof:
                     personal()
                     if proof.scenario=='old':proof.results.append('old Cloud without transfer negotiation personal unchanged');self.send_frame(8,struct.pack('!H',1000));return
                     payload=proof.data;size=len(payload);sha=digest(payload)
+                    if proof.update_manifest is not None:
+                        def job(tool,args,success=True,identifier=None):
+                            j=dict(stamp,id=identifier or new_id(),tool=tool,args=args);self.send(j);r=self.recv_json()
+                            assert r['id']==j['id'] and all(r[k]==v for k,v in stamp.items())
+                            assert (not r['result'].get('isError'))==success,(tool,r['result'])
+                            return r['result']
+                        def intent():
+                            return dict(stamp,request_id=new_id(),deadline_unix=int(time.time())+100,**proof.update_manifest)
+                        def busy():
+                            v=intent();self.send({'type':'official_update_prepare_v1','intent':v})
+                            expected='busy' if proof.scenario=='update-busy-negotiated' else 'rejected'
+                            assert self.recv_json()=={'type':'official_update_final_v1','intent':v,'outcome':expected}
+                            assert not (proof.root/'handoff').exists()
+                        p=job('start_process',{'command':'sleep 120','timeout_ms':1000})['structuredContent']['pid']
+                        busy();assert any(x['pid']==p for x in job('list_sessions',{})['structuredContent']['sessions'])
+                        job('force_terminate',{'pid':p})
+                        until=time.monotonic()+10
+                        while time.monotonic()<until:
+                            if not job('list_sessions',{})['structuredContent']['sessions']:break
+                            time.sleep(.03)
+                        else:raise AssertionError('owned process did not terminate')
+                        if proof.scenario=='update-busy-legacy':
+                            proof.results.append('legacy update peer receives Rejected while exact owned process stays running')
+                            self.send_frame(8,struct.pack('!H',1000));return
+                        # A streaming search is deterministically held by
+                        # its bounded unacknowledged result queue.
+                        search_dir=proof.root/'cwd'/'busy-search';search_dir.mkdir()
+                        with (search_dir/'many.txt').open('wb') as f:
+                            for _ in range(60000):f.write(b'busyfixture-match '+b'x'*120+b'\n')
+                        s=job('start_search',{'path':str(search_dir),'pattern':'busyfixture-match','searchType':'content','streaming':True,'literalSearch':True,'earlyTermination':False,'contextLines':0})['structuredContent']['sessionId']
+                        busy()
+                        page=job('get_more_search_results',{'sessionId':s,'offset':0,'length':1})['structuredContent']
+                        assert not page['isComplete'],page
+                        job('stop_search',{'sessionId':s})
+                        until=time.monotonic()+10
+                        while time.monotonic()<until:
+                            page=job('get_more_search_results',{'sessionId':s,'offset':0,'length':1})['structuredContent']
+                            if page['isComplete']:break
+                            time.sleep(.03)
+                        assert page['isComplete']
+                        # Held text cursor would otherwise lose its identity
+                        # and progress on update; explicit cancellation frees it.
+                        f=proof.root/'cwd'/'busy-cursor.txt';f.write_text('ordinary text '*10000)
+                        page=job('read_file',{'path':str(f),'streaming':True,'byteLength':32})
+                        cursor=page['structuredContent']['nextCursor'];assert cursor
+                        busy();job('read_file',{'path':str(f),'streaming':True,'cursor':cursor,'cancel':True})
+                        t=next_transfer();target=proof.root/'cwd'/'busy-stage.bin'
+                        control(t,'open_write','opened',path=str(target),size=0,sha256=digest(b''),overwrite=False)
+                        busy();assert control(t,'status')['state']=='active' and not target.exists()
+                        control(t,'cancel','cancelled')
+                        # Idle: exact signed synthetic archive preparation and
+                        # commit. Job received during staging is refused and
+                        # its exact ID may not be replayed after commit.
+                        v=intent();self.send({'type':'official_update_prepare_v1','intent':v});prepared=self.recv_json()
+                        assert prepared['type']=='official_update_prepared_v1' and prepared['intent']==v
+                        blocked=new_id()
+                        job('start_process',{'command':'sleep 120','timeout_ms':1000},False,blocked)
+                        self.send({'type':'official_update_commit_v1','intent':v,'archive_sha256':prepared['archive_sha256']})
+                        result=job('list_sessions',{})
+                        assert not result['structuredContent']['sessions']
+                        job('start_process',{'command':'sleep 120','timeout_ms':1000},False,blocked)
+                        marker=proof.root/'handoff'
+                        assert marker.read_text()==v['request_id']
+                        personal();proof.results.append('active process/search/held cursor/transfer Busy without termination, old rejection, idle signed update exact commit, no admission or replay during stage')
+                        self.send_frame(8,struct.pack('!H',1000));return
                     if proof.scenario in ('direct-old','public-denied'):
                         # Actual native WSS, isolated loopback TLS debug fixture.
                         # Global-shaped addresses in these negative tests are
@@ -247,16 +319,27 @@ class Proof:
                 except Exception as e:proof.errors.append(f'{proof.scenario}: {e or type(e).__name__}')
         self.server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
         context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(cert,key);self.server.socket=context.wrap_socket(self.server.socket,server_side=True)
-        self.origin=f'https://127.0.0.1:{self.server.server_address[1]}';self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+        self.origin=f'https://{"localhost" if update_manifest is not None else "127.0.0.1"}:{self.server.server_address[1]}';self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
     def close(self):self.server.shutdown();self.server.server_close();self.thread.join(5)
 def main():
-    p=argparse.ArgumentParser();p.add_argument('agent',type=pathlib.Path);p.add_argument('--tls-dir',type=pathlib.Path);p.add_argument('--generate-tls',action='store_true');p.add_argument('--denied-source',type=pathlib.Path);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('agent',type=pathlib.Path);p.add_argument('--tls-dir',type=pathlib.Path);p.add_argument('--generate-tls',action='store_true');p.add_argument('--denied-source',type=pathlib.Path);p.add_argument('--busy-update-manifest',type=pathlib.Path);p.add_argument('--busy-update-cert',type=pathlib.Path);p.add_argument('--busy-update-key',type=pathlib.Path);a=p.parse_args()
     if a.generate_tls:assert a.tls_dir is not None;tls(a.tls_dir);return
     if os.name!='nt':assert os.geteuid()!=0,'ordinary Linux account required'
     binary=a.agent.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='aic-file-transfer-test-') as temp:
         root=pathlib.Path(temp).resolve();cwd=root/'cwd';cwd.mkdir();(cwd/'sentinel.txt').write_text('PERSONAL SENTINEL\n',encoding='utf-8')
-        if a.tls_dir:c,cert,key=(a.tls_dir/'transfer-ca.pem',a.tls_dir/'transfer-leaf.pem',a.tls_dir/'transfer-leaf.key')
+        update_manifest=None
+        if a.busy_update_manifest is not None:
+            assert os.environ.get('GITHUB_ACTIONS')=='true' and os.name!='nt'
+            base=pathlib.Path(os.environ['RUNNER_TEMP']).resolve()
+            for value in (a.busy_update_manifest,a.busy_update_cert,a.busy_update_key):
+                assert value is not None and value.resolve(strict=True).is_relative_to(base)
+            envelope=json.loads(a.busy_update_manifest.read_text())
+            raw=base64.urlsafe_b64decode(envelope['payload']+'='*(-len(envelope['payload'])%4))
+            manifest=json.loads(raw)
+            update_manifest=dict(version=manifest['version'],sequence=manifest['sequence'],platform='linux',manifest_sha256=digest(raw))
+            c=cert=a.busy_update_cert;key=a.busy_update_key
+        elif a.tls_dir:c,cert,key=(a.tls_dir/'transfer-ca.pem',a.tls_dir/'transfer-leaf.pem',a.tls_dir/'transfer-leaf.key')
         else:c,cert,key=tls(root/'tls')
         denied=a.denied_source
         if os.name!='nt':
@@ -266,18 +349,21 @@ def main():
             try:denied.read_bytes()
             except PermissionError:pass
             else:raise AssertionError('denied fixture actually readable')
-        proof=Proof(root,cert,key,denied)
+        proof=Proof(root,cert,key,denied,update_manifest)
         try:
             prefix=root/'install';env=dict(os.environ,AIC_TLS_CA=str(c.resolve()))
             def run(args,success=True):
                 result=subprocess.run(list(map(str,args)),env=env,capture_output=True,text=True,timeout=240)
                 assert (result.returncode==0)==success,(args[1],result.returncode,result.stderr[:200]);return result
             run([binary,'install','--prefix',prefix,'--sha256',digest(binary.read_bytes()),'--relay',proof.origin,'--root',cwd,'--name','transfer-native','--access-mode','os-user','--confirm-os-user-access'])
-            agent=prefix/('agent.exe' if os.name=='nt' else 'agent');run([agent,'remote','--pair-os-user','--prefix',prefix]);pair=prefix/'os-user-pair.json';original=pair.read_bytes()
-            for scenario in ('old','binary','capacity','direct-old','public-denied','bad-stamp'):
+            agent=prefix/('agent.exe' if os.name=='nt' else 'agent');run([agent,'remote','--pair-os-user','--prefix',prefix]);pair=prefix/'os-user-pair.json'
+            if update_manifest is not None:run([agent,'remote','--allow-web-updates','--prefix',prefix])
+            original=pair.read_bytes()
+            scenarios=('update-busy-legacy','update-busy-negotiated') if update_manifest is not None else ('old','binary','capacity','direct-old','public-denied','bad-stamp')
+            for scenario in scenarios:
                 proof.scenario=scenario;run([agent,'remote','--run-os-user','--prefix',prefix],scenario!='bad-stamp');assert not proof.errors,proof.errors;assert pair.read_bytes()==original
                 check(bool(proof.results),proof.results.pop(0))
-            check(proof.pairs==1 and proof.sockets==6,'original pairing retained, exact legacy and v2 native TLS sessions')
+            check(proof.pairs==1 and proof.sockets==len(scenarios),'original pairing retained, exact native TLS sessions')
         finally:proof.close()
     print('PASS actual installed ordinary-account binary file transfer proof',flush=True)
 if __name__=='__main__':main()

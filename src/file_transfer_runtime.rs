@@ -169,6 +169,22 @@ impl TransferRuntime {
             retired_order: VecDeque::new(),
         }
     }
+    /// Update admission is conservative even if a worker/lock has not
+    /// confirmed cleanup. A failed unopened request holds no file stage.
+    pub(crate) fn busy_for_update(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        if active.direct.is_some() {
+            return true;
+        }
+        match active.kernel.try_lock() {
+            Ok(kernel) => {
+                !kernel.is_finished() && !kernel.is_cancelled() && kernel.status().is_some()
+            }
+            Err(_) => true,
+        }
+    }
     pub(crate) fn has_active(&self) -> bool {
         self.active.as_ref().is_some_and(|a| {
             a.state().ok() == Some(FileTransferState::Active) && a.metadata().is_ok()

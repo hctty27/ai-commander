@@ -183,6 +183,41 @@ impl Channel {
         Ok(())
     }
 
+    /// Verify exact consent and intent before reporting a negotiated Busy.
+    /// No fetch, staging, replay or delayed execution on the rejection path.
+    pub(super) fn validate_busy_prepare(
+        &self,
+        local: &ValidatedOsUserLaunch,
+        pair: &OsUserPairRecord,
+        stamp: &crate::wire::FullRuntimeStamp,
+        frame: &UpdateFrame,
+    ) -> Result<()> {
+        self.check(local, pair)?;
+        ensure!(self.pending.is_none(), "update already pending");
+        let mut session =
+            UpdateSession::new(stamp.clone(), self.platform, self.installed, self.floor);
+        session
+            .begin(frame, now()?, Instant::now())
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
+    /// Consume and discard the exact prepared archive after verifying the
+    /// exact commit and local authorization. Never call the installer handoff.
+    pub(super) fn decline_busy_commit(
+        &mut self,
+        local: &ValidatedOsUserLaunch,
+        pair: &OsUserPairRecord,
+        frame: &UpdateFrame,
+    ) -> Result<()> {
+        self.check(local, pair)?;
+        let (mut session, _, _) = self.pending.take().context("missing prepared update")?;
+        let _ = session
+            .commit(frame, now()?, Instant::now())
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
     pub(super) async fn prepare(
         &mut self,
         stamp: &crate::wire::FullRuntimeStamp,

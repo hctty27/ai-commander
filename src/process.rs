@@ -1210,6 +1210,13 @@ impl Processes {
         result
     }
 
+    /// A signed update may not stop a live owned remote child. An
+    /// unconfirmed child state is busy (fail closed), not permission to exit.
+    pub(crate) fn busy_for_update(&self) -> bool {
+        self.sessions_snapshot()
+            .iter()
+            .any(|s| !matches!(s.refresh(), Ok(Some(_))))
+    }
     fn sessions_snapshot(&self) -> Vec<Arc<Session>> {
         self.sessions.lock().unwrap().values().cloned().collect()
     }

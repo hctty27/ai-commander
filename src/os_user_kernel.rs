@@ -330,6 +330,12 @@ impl NativeExecutionCore {
         result
     }
 
+    fn busy_for_update(&self) -> bool {
+        self.executor.processes.busy_for_update()
+            || self.executor.searches.busy_for_update()
+            || self.resources.busy_for_update()
+    }
+
     pub(super) fn disconnect(&self) -> Result<()> {
         self.resources.clear();
         self.executor.disconnect()
@@ -408,6 +414,10 @@ impl OsUserKernel {
             }),
             Err(error) => fail(format!("{error:#}")),
         }
+    }
+
+    pub(crate) fn busy_for_update(&self) -> bool {
+        self.core.busy_for_update()
     }
 
     pub(crate) fn disconnect(&self) -> Result<()> {

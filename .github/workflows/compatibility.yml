@@ -269,6 +269,7 @@ jobs:
           AIC_TEST_SIGNED_UPDATE=1 python3 -u "$RUNNER_TEMP/mixed/tests/oidc_login.py"
 
           AIC_TEST_SIGNED_UPDATE=1 AIC_TENANT_RELAY_MATRIX=1 python3 -u "$RUNNER_TEMP/mixed/tests/tenant_account_http.py"
+          python3 -u "$GITHUB_WORKSPACE/tests/file_transfer_runtime.py" "$work/agent/target/debug/agent" --busy-update-manifest "$work/public/install/official-release.json" --busy-update-cert "$work/tls-cert.pem" --busy-update-key "$work/tls-key.pem"
 
   integration-component-web-update:
     # Real cross-version signed TLS/WSS update through the new per-platform

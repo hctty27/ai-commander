@@ -27,7 +27,8 @@ use ai_commander_protocol::local_tool_catalog::{
     RESOURCE_STREAMING_HEADER, RESOURCE_STREAMING_VERSION,
 };
 use ai_commander_protocol::official_update::{
-    UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, parse_update_frame,
+    UPDATE_BUSY_HEADER, UPDATE_BUSY_VERSION, UPDATE_HEADER, UPDATE_VERSION, UpdateFrame,
+    UpdateOutcome, parse_update_frame,
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -747,6 +748,10 @@ async fn run_session(
         request
             .headers_mut()
             .insert(UPDATE_HEADER, HeaderValue::from_static(UPDATE_VERSION));
+        request.headers_mut().insert(
+            UPDATE_BUSY_HEADER,
+            HeaderValue::from_static(UPDATE_BUSY_VERSION),
+        );
     }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
@@ -762,6 +767,12 @@ async fn run_session(
     let (mut socket, response) = connected
         .map_err(|_| interrupted(RuntimeExit::Retry))?
         .map_err(transport_error)?;
+    let update_busy_echo =
+        exact_capability(response.headers(), UPDATE_BUSY_HEADER, UPDATE_BUSY_VERSION)?;
+    ensure!(
+        !update_busy_echo || updates.is_some(),
+        "unsolicited signed update busy capability"
+    );
     let resource_echo = exact_capability(
         response.headers(),
         RESOURCE_STREAMING_HEADER,
@@ -912,8 +923,11 @@ async fn run_session(
                             match &frame {
                                 UpdateFrame::Prepare { intent } => {
                                     ensure!(!channel.pending(), "unexpected second update request");
-                                    if transfers.as_ref().is_some_and(|t|t.has_active()) {
-                                        let rejected=UpdateFrame::Final{intent:intent.clone(),outcome:ai_commander_protocol::official_update::UpdateOutcome::Rejected};
+                                    if transfers.as_ref().is_some_and(|t|t.busy_for_update()) || kernel.busy_for_update() {
+                                        let outcome=if update_busy_echo && channel.validate_busy_prepare(local,paired,&stamp,&frame).is_ok(){
+                                            UpdateOutcome::Busy
+                                        }else{UpdateOutcome::Rejected};
+                                        let rejected=UpdateFrame::Final{intent:intent.clone(),outcome};
                                         timeout(CONNECT_TIMEOUT,socket.send(Message::Text(serde_json::to_string(&rejected)?.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
                                         continue;
                                     }
@@ -946,7 +960,14 @@ async fn run_session(
                                         .map_err(|_| interrupted(RuntimeExit::Retry))?
                                         .map_err(transport_error)?;
                                 }
-                                UpdateFrame::Commit { .. } => {
+                                UpdateFrame::Commit { intent,.. } => {
+                                    if transfers.as_ref().is_some_and(|t|t.busy_for_update()) || kernel.busy_for_update() {
+                                        updates.as_mut().context("update already consumed")?.decline_busy_commit(local,paired,&frame)?;
+                                        let outcome=if update_busy_echo{UpdateOutcome::Busy}else{UpdateOutcome::Rejected};
+                                        let rejected=UpdateFrame::Final{intent:intent.clone(),outcome};
+                                        timeout(CONNECT_TIMEOUT,socket.send(Message::Text(serde_json::to_string(&rejected)?.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+                                        continue;
+                                    }
                                     let result = updates.take().context("update already consumed")?.commit(local, paired, &frame);
                                     if let Err(error) = result {
                                         if error.downcast_ref::<web_update::StagingFailed>().is_some()
@@ -979,7 +1000,19 @@ async fn run_session(
                             }
                             continue;
                         }
-                        ensure!(!channel.pending(), "expected update commit");
+                        if channel.pending(){
+                            let job:FullRuntimeJob=serde_json::from_str(&text)
+                                .map_err(|_|anyhow::anyhow!("expected update commit"))?;
+                            local.validate_current()?;
+                            local_recheck()?;
+                            let reason=match transcript.check_job(&job){
+                                Ok(())=>"signed update prepared; job was not executed",
+                                Err(FullRuntimeWireError::DuplicateJob)=>"duplicate job ID; not executed again",
+                                Err(error)=>return Err(wire_error(error)),
+                            };
+                            reply(&mut socket,signals,&stamp,job.id,fail(reason)).await?;
+                            continue;
+                        }
                     }
                     if let Ok(request)=serde_json::from_str::<FileTransferRequest>(&text) {
                         ensure!(transfer_negotiated&&text.len()<=16*1024,"file transfer control not negotiated or too large");
