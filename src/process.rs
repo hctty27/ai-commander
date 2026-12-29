@@ -49,7 +49,7 @@ const MAX_LINE: usize = 32 * 1024;
 const MAX_PAGE: usize = 128 * 1024;
 const MAX_START_TRACE_EVENTS: usize = 128;
 const MAX_WAIT_MS: u64 = 3000; // Remote contract: 3s, below relay's 10s ceiling.
-const MAX_ACTIVE: usize = 16;
+pub(crate) const MAX_ACTIVE: usize = 16;
 const MAX_COMPLETED: usize = 32;
 const COMPLETED_AGE: Duration = Duration::from_secs(300);
 mod scrollback;
@@ -760,6 +760,7 @@ pub struct Processes {
     allowed: Vec<String>,
     review_commands: Vec<String>,
     sessions: Mutex<HashMap<u32, Arc<Session>>>,
+    family_closed: AtomicBool,
     max_wait_ms: u64,
     os_user_home: Option<PathBuf>,
 }
@@ -953,6 +954,7 @@ impl Processes {
             allowed: vec![],
             review_commands: vec![],
             sessions: Mutex::new(HashMap::new()),
+            family_closed: AtomicBool::new(false),
             max_wait_ms: MAX_WAIT_MS,
             os_user_home: None,
         }
@@ -975,6 +977,24 @@ impl Processes {
     /// command set and capability root. Do not reconnect if a child could not
     /// be confirmed terminated; retain its ownership for Drop's final attempt.
     pub fn disconnect(&self) -> Result<()> {
+        self.disconnect_owned(true)
+    }
+    /// Close only this authenticated family's admission before collecting
+    /// its owned processes. Never tear down the process-global AST worker.
+    pub(crate) fn close_family_admission(&self) {
+        self.family_closed.store(true, Ordering::Release);
+    }
+    pub(crate) fn disconnect_family(&self) -> Result<()> {
+        self.close_family_admission();
+        self.disconnect_owned(false)
+    }
+    pub(crate) fn active_count(&self) -> usize {
+        self.sessions_snapshot()
+            .iter()
+            .filter(|s| !matches!(s.refresh(), Ok(Some(_))))
+            .count()
+    }
+    fn disconnect_owned(&self, shutdown_global: bool) -> Result<()> {
         let sessions = self
             .sessions
             .lock()
@@ -993,7 +1013,11 @@ impl Processes {
         }
         self.sessions.lock().unwrap().clear();
         #[cfg(windows)]
-        platform::shutdown_ast_worker();
+        if shutdown_global {
+            platform::shutdown_ast_worker();
+        }
+        #[cfg(not(windows))]
+        let _ = shutdown_global;
         Ok(())
     }
     pub fn is_allowed(&self) -> bool {
@@ -1060,6 +1084,10 @@ impl Processes {
             ensure!(
                 self.allowed.is_empty() && self.review_commands.is_empty(),
                 "legacy authority must not be mixed into the OS-account kernel"
+            );
+            ensure!(
+                !self.family_closed.load(Ordering::Acquire),
+                "runtime family admission closed"
             );
             self.cleanup()?;
             match name {
@@ -1292,6 +1320,10 @@ impl Processes {
         os_user: bool,
     ) -> Result<Value> {
         let mut m = self.sessions.lock().unwrap();
+        ensure!(
+            !self.family_closed.load(Ordering::Acquire),
+            "runtime family admission closed"
+        );
         let active = m
             .values()
             .filter(|s| s.child.lock().unwrap().end.is_none())

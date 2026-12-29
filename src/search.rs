@@ -22,7 +22,7 @@ const MAX_ROWS: usize = 25000;
 const MAX_VISITED: usize = 200_000;
 const MAX_MATCHES: usize = 10000;
 const MAX_SESSION_AGE: Duration = Duration::from_secs(300);
-const MAX_SESSIONS: usize = 32;
+pub(crate) const MAX_SESSIONS: usize = 32;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 128 * 1024;
 #[derive(Default)]
@@ -54,6 +54,7 @@ struct Session {
 }
 pub struct Searches {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    family_closed: AtomicBool,
     max_file_bytes: usize,
     explicit_file_limit: bool,
 }
@@ -852,6 +853,7 @@ impl Searches {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            family_closed: AtomicBool::new(false),
             max_file_bytes: MAX_FILE,
             explicit_file_limit: false,
         }
@@ -868,6 +870,10 @@ impl Searches {
     /// completed results as long as capacity allows.
     fn admit(&self, id: String, session: Arc<Session>) -> Result<()> {
         let mut sessions = self.sessions.lock().unwrap();
+        ensure!(
+            !self.family_closed.load(Ordering::Acquire),
+            "runtime family admission closed"
+        );
         ensure!(!sessions.contains_key(&id), "duplicate search session ID");
         if sessions.len() >= MAX_SESSIONS {
             let oldest = sessions
@@ -898,6 +904,25 @@ impl Searches {
     }
     /// Cancel every worker from the disconnected generation and wait for
     /// bounded completion; no stale search IDs can cross a reconnect.
+    pub(crate) fn close_family_admission(&self) {
+        self.family_closed.store(true, Ordering::Release);
+    }
+    pub(crate) fn disconnect_family(&self) -> Result<()> {
+        self.close_family_admission();
+        self.disconnect()
+    }
+    pub(crate) fn active_count(&self) -> usize {
+        match self.sessions.try_lock() {
+            Ok(sessions) => sessions
+                .values()
+                .filter(|s| match s.state.try_lock() {
+                    Ok(state) => state.outcome.is_none(),
+                    Err(_) => true,
+                })
+                .count(),
+            Err(_) => MAX_SESSIONS,
+        }
+    }
     pub fn disconnect(&self) -> Result<()> {
         let sessions = self
             .sessions
@@ -949,6 +974,10 @@ impl Searches {
             .unwrap_or_else(|e| fail(format!("{e:#}")))
     }
     fn handle(&self, name: &str, a: &Value, start: SearchStart<'_>) -> Result<Value> {
+        ensure!(
+            !self.family_closed.load(Ordering::Acquire),
+            "runtime family admission closed"
+        );
         self.sessions.lock().unwrap().retain(|_, s| {
             s.state.lock().unwrap().outcome.is_none()
                 || s.last_read.lock().unwrap().elapsed() < MAX_SESSION_AGE

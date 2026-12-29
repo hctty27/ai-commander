@@ -50,6 +50,7 @@ pub(super) struct NativeExecutionCore {
     history: std::sync::Mutex<crate::history::History>,
     local_config: Option<crate::local_user_config::LocalUserConfig>,
     linux_root: bool,
+    family_closed: std::sync::atomic::AtomicBool,
 }
 impl NativeExecutionCore {
     pub(super) fn initialize(
@@ -112,6 +113,7 @@ impl NativeExecutionCore {
             history,
             local_config,
             linux_root,
+            family_closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -246,6 +248,12 @@ impl NativeExecutionCore {
     }
 
     pub(super) fn invoke(&self, call: &CheckedNativeCall<'_>) -> Value {
+        if self
+            .family_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return fail("runtime family admission closed");
+        }
         let started = std::time::Instant::now();
         let checked = (|| -> Result<()> {
             ensure!(
@@ -340,6 +348,25 @@ impl NativeExecutionCore {
         self.resources.clear();
         self.executor.disconnect()
     }
+    fn family_usage(&self) -> [usize; 3] {
+        [
+            self.executor.processes.active_count(),
+            self.executor.searches.active_count(),
+            self.resources.active_count(),
+        ]
+    }
+    fn disconnect_family(&self) -> Result<()> {
+        self.family_closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Close every admission gate before waiting for any one cleanup.
+        self.executor.processes.close_family_admission();
+        self.executor.searches.close_family_admission();
+        self.resources.close_family_admission();
+        self.resources.clear();
+        let search = self.executor.searches.disconnect_family();
+        let process = self.executor.processes.disconnect_family();
+        search.and(process)
+    }
 }
 
 pub(crate) struct OsUserKernel {
@@ -386,6 +413,45 @@ impl OsUserKernel {
         })
     }
 
+    pub(crate) fn for_family(
+        local: &ValidatedOsUserLaunch,
+        binding: &VerifiedCurrentAccessGrant,
+        resource_streaming: bool,
+    ) -> Result<Self> {
+        let value = Self::initialize(local, binding, resource_streaming)?;
+        value.core.resources.use_family_reaper();
+        Ok(value)
+    }
+    pub(crate) fn rebind_family(
+        &mut self,
+        binding: &VerifiedCurrentAccessGrant,
+        resource_streaming: bool,
+    ) -> Result<()> {
+        self.local.validate_current()?;
+        let current = binding.stamp();
+        ensure!(
+            self.stamp.device_id() == current.device_id()
+                && self.stamp.access_grant() == current.access_grant()
+                && self.stamp.session_generation() != current.session_generation()
+                && self.resource_streaming == resource_streaming,
+            "retained native family grant or capabilities changed"
+        );
+        self.stamp = current.clone();
+        Ok(())
+    }
+    pub(crate) fn family_usage(&self) -> [usize; 3] {
+        self.core.family_usage()
+    }
+    pub(crate) fn family_limits() -> [usize; 3] {
+        [
+            crate::process::MAX_ACTIVE,
+            crate::search::MAX_SESSIONS,
+            resource_stream::ACTIVE_PAGE_SLOTS,
+        ]
+    }
+    pub(crate) fn disconnect_family(&self) -> Result<()> {
+        self.core.disconnect_family()
+    }
     pub(crate) fn capabilities(&self) -> &'static [&'static str] {
         self.core.capabilities()
     }

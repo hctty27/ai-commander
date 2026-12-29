@@ -14,7 +14,7 @@ use std::{
 const IDLE: Duration = Duration::from_secs(300);
 // Working memory/handle concurrency budget, not a total-file/directory cap.
 // Complete or cancel any stream to use the slot; sequential streams unlimited.
-const ACTIVE_PAGE_SLOTS: usize = 8;
+pub(super) const ACTIVE_PAGE_SLOTS: usize = 8;
 const DIR_PAGE_BYTES: usize = 128 * 1024;
 const DIR_PAGE_ENTRIES: u64 = 128;
 const DIR_PAGE_STEPS: usize = 512;
@@ -378,12 +378,31 @@ struct Slot {
 pub(super) struct Resources {
     slots: Arc<Mutex<Vec<Slot>>>,
     started: AtomicBool,
+    family_closed: AtomicBool,
 }
 impl Resources {
     pub(super) fn new() -> Self {
         Self {
             slots: Arc::new(Mutex::new(Vec::new())),
             started: AtomicBool::new(false),
+            family_closed: AtomicBool::new(false),
+        }
+    }
+    pub(super) fn use_family_reaper(&self) {
+        // The family supervisor owns the deadline and periodically prunes
+        // slots, rather than spawning one reaper per independent family.
+        self.started.store(true, Ordering::Release);
+    }
+    pub(super) fn close_family_admission(&self) {
+        self.family_closed.store(true, Ordering::Release);
+    }
+    pub(super) fn active_count(&self) -> usize {
+        match self.slots.try_lock() {
+            Ok(mut slots) => {
+                slots.retain(|s| s.touched.elapsed() < IDLE);
+                slots.iter().filter(|s| s.next_cursor.is_some()).count()
+            }
+            Err(_) => ACTIVE_PAGE_SLOTS,
         }
     }
     fn reaper(&self) {
@@ -444,6 +463,10 @@ impl Resources {
         tool: &str,
         args: &Value,
     ) -> Result<Value> {
+        ensure!(
+            !self.family_closed.load(Ordering::Acquire),
+            "runtime family admission closed"
+        );
         if tool == "read_multiple_files" {
             return batch(ctx, exec, args);
         }
@@ -488,6 +511,10 @@ impl Resources {
             .slots
             .lock()
             .map_err(|_| anyhow::anyhow!("resource cursor state unavailable"))?;
+        ensure!(
+            !self.family_closed.load(Ordering::Acquire),
+            "runtime family admission closed"
+        );
         slots.retain(|x| x.touched.elapsed() < IDLE);
         let index = if let Some(ref cursor) = cursor {
             let i = slots
