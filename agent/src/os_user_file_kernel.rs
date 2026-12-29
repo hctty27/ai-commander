@@ -1221,8 +1221,10 @@ mod tests {
             &cwd,
             &home,
             &[protected, exe],
+            &[],
             false,
             true,
+            None,
             None,
         )?;
         assert_eq!(core.capabilities().len(), 24);
