@@ -23,6 +23,8 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     cert,tls_key=leaf(td,ca_cert,ca_key,'named-tenant','DNS:localhost')
     addr=f'127.0.0.1:{port()}';issuer='https://localhost:'+addr.split(':')[1];resource=issuer+'/mcp'
     redirect=f'http://127.0.0.1:{port()}/callback'
+    anti_callbacks=['https://antigravity.google/oauth-callback','https://antigravity.google.com/oauth/callback']
+    unrelated_callback='https://example.invalid/synthetic-callback'
     authdb=td/'oauth.sqlite';relaydb=td/'relay.sqlite';maildir=td/'synthetic-mail';maildir.mkdir(mode=0o700)
     old_subject='verified-legacy-google-A';linked_subject='verified-linked-google-B'
     email='synthetic-account@example.invalid';password='synthetic long password A1';new_password='synthetic replacement password B2'
@@ -72,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             try:body=json.loads(raw) if raw else {}
             except ValueError:body={'raw':raw}
             return r.status,body,r.headers
-    base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
+    base={'AIC_NAMED_HTTPS_MODE':'fixture','AIC_NAMED_DCR':'1','AIC_NAMED_DCR_HTTPS_REDIRECTS':json.dumps(anti_callbacks+[unrelated_callback]),'AIC_AUTH_ISSUER':issuer,'AIC_AUTH_RESOURCE':resource,'AIC_AUTH_CLIENT_ID':static_client,'AIC_AUTH_REDIRECT':redirect,'AIC_AUTH_OWNER_SUBJECT':old_subject,'AIC_AUTH_INTROSPECTION_ID':introspector,'AIC_AUTH_INTROSPECTION_SECRET':introspection,'AIC_OIDC_ISSUER':provider,'AIC_OIDC_CLIENT_ID':oidc_client,'AIC_OIDC_CLIENT_SECRET':oidc_secret,'AIC_OIDC_OWNER_SUBJECT':old_subject,'AIC_OIDC_MOCK_LOOPBACK':'1','AIC_AUTH_DB':str(authdb),'AIC_OAUTH_RESOURCE':resource,'AIC_OAUTH_ISSUER':issuer,'AIC_OAUTH_INTROSPECTION_URL':issuer+'/introspect','AIC_OAUTH_CLIENT_ID':introspector,'AIC_OAUTH_CLIENT_SECRET':introspection,'AIC_OAUTH_OWNER_SUBJECT':old_subject,'AIC_TLS_CERT':str(cert),'AIC_TLS_KEY':str(tls_key),'AIC_TLS_CA':str(ca_cert)}
     tenant={**base,'AIC_TENANT_MODE':'1','AIC_ACCOUNT_REGISTRATION':'1','AIC_ACCOUNT_TEST_MAIL_DIR':str(maildir)}
     proc=None
     def launch(env):
@@ -97,9 +99,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
     def session(cs):
         st,b,_=req('/admin/session',headers={'Cookie':cs});assert st==200
         return b
-    def consent(cs,client):
+    def consent(cs,client,callback=redirect):
         verifier=secrets.token_urlsafe(32)
-        params={'response_type':'code','client_id':client,'redirect_uri':redirect,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(verifier)}
+        params={'response_type':'code','client_id':client,'redirect_uri':callback,'scope':'mcp:access','state':secrets.token_urlsafe(24),'resource':resource,'code_challenge_method':'S256','code_challenge':pkce(verifier)}
         st,b,_=req('/authorize?'+urllib.parse.urlencode(params),headers={'Cookie':cs,'Accept':'text/html'})
         assert st==200 and 'name="consent_id"' in b['raw']
         ident=re.search(r'name="consent_id" value="([A-Za-z0-9_-]+)"',b['raw']).group(1)
@@ -112,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         st,_,h=decide(cs,ident,csrf);assert st in (302,303)
         q=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)
         assert q['state']==[params['state']]
-        st,b,_=req('/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':redirect,'resource':resource,'code':q['code'][0],'code_verifier':v})
+        st,b,_=req('/token',form={'grant_type':'authorization_code','client_id':client,'redirect_uri':params['redirect_uri'],'resource':resource,'code':q['code'][0],'code_verifier':v})
         assert st==200
         return b['access_token'],b['refresh_token']
     def introspect(token):
@@ -122,6 +124,63 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         return b
     def refresh(token,client):
         return req('/token',form={'grant_type':'refresh_token','client_id':client,'resource':resource,'refresh_token':token})
+    def anti_registration(callbacks):
+        status,body,_=req('/register',obj={'client_name':'Synthetic public web client','redirect_uris':callbacks,'token_endpoint_auth_method':'none'})
+        assert status==201 and body['application_type']=='web' and body['token_endpoint_auth_method']=='none'
+        return body['client_id']
+    def anti_basic(client,secret=''):
+        return {'Authorization':'Basic '+base64.b64encode((client+':'+secret).encode()).decode()}
+    def anti_refresh(credential,client=None,audience=None,headers=None,scope=None):
+        form={'grant_type':'refresh_token','refresh_token':credential}
+        if client is not None:form['client_id']=client
+        if audience is not None:form['resource']=audience
+        if scope is not None:form['scope']=scope
+        return req('/token',form=form,headers=headers)
+    def anti_matrix(cs,csrf,strict_client,strict_refresh,backend):
+        one=anti_registration(anti_callbacks+[unrelated_callback])
+        two=anti_registration([anti_callbacks[1]])
+        ordinary=anti_registration([unrelated_callback])
+        def issue(client,callback):
+            return exchange(cs,client,consent(cs,client,callback))
+        # Exact official callback grants use normal PKCE code exchange and
+        # remain public (no client secret). Test omitted resource only in refresh.
+        at,rt=issue(one,anti_callbacks[0]); at2,rt2=issue(two,anti_callbacks[1])
+        unrelated_at,unrelated_rt=issue(ordinary,unrelated_callback)
+        mixed_at,mixed_rt=issue(one,unrelated_callback)
+        check(backend+' strict native and unrelated web clients still require resource',anti_refresh(strict_refresh,strict_client)[0]==400 and anti_refresh(unrelated_rt,ordinary)[0]==400)
+        check(backend+' unrelated redirect on otherwise eligible client is not compatible',anti_refresh(mixed_rt,one)[0]==400 and introspect(mixed_at)['active'])
+        check(backend+' explicit empty or incorrect resource never inferred',anti_refresh(rt,one,'')[0]==400 and anti_refresh(rt,one,'https://foreign.invalid/mcp')[0]==400)
+        duplicate=[('grant_type','refresh_token'),('refresh_token',rt),('client_id',one),('resource',resource),('resource',resource)]
+        check(backend+' duplicate resource rejected',req('/token',form=duplicate)[0]==400)
+        check(backend+' nonempty Basic password and malformed Basic rejected',anti_refresh(rt,one,headers=anti_basic(one,'secret'))[0]==400 and anti_refresh(rt,one,headers={'Authorization':'Basic !!!'})[0]==400)
+        check(backend+' conflicting Basic and body IDs and wrong scope rejected',anti_refresh(rt,two,headers=anti_basic(one))[0]==400 and anti_refresh(rt,one,scope='mcp:admin')[0]==400)
+        check(backend+' wrong client cannot redeem another active refresh',anti_refresh(rt,two,headers=anti_basic(two))[0]==400 and introspect(at)['active'])
+        check(backend+' strict native Basic remains rejected',anti_refresh(strict_refresh,strict_client,resource,anti_basic(strict_client))[0]==400)
+        # Code exchange must never inherit the refresh-only compatibility rule.
+        ident,csrf_code,params,verifier=consent(cs,one,anti_callbacks[0])
+        status,_,h=decide(cs,ident,csrf_code);assert status in (302,303)
+        code=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)['code'][0]
+        form={'grant_type':'authorization_code','client_id':one,'redirect_uri':params['redirect_uri'],'code':code,'code_verifier':verifier}
+        check(backend+' authorization code still requires explicit resource and rejects Basic',req('/token',form=form)[0]==400 and req('/token',form={**form,'resource':resource},headers=anti_basic(one))[0]==400)
+        status,body,_=req('/token',form={**form,'resource':resource});assert status==200
+        issued_at,issued_rt=body['access_token'],body['refresh_token']
+        status,result,_=anti_refresh(rt,one)
+        assert status==200, f'{backend} omitted-resource refresh rejected: HTTP {status} / {result.get("error","unknown")}'
+        check(backend+' omitted-resource public refresh succeeds',introspect(result['access_token'])['aud']==resource)
+        # Matching Basic form identifier is permitted; Basic-only exact ID is
+        # allowed with empty password. Both continue rotation/replay defense.
+        status,rotated,_=anti_refresh(result['refresh_token'],one,resource,anti_basic(one))
+        check(backend+' exact Basic plus matching form ID refresh succeeds',status==200 and introspect(rotated['access_token'])['active'])
+        status,second,_=anti_refresh(rt2,headers=anti_basic(two))
+        check(backend+' Basic-only ID with omitted resource on second official callback works',status==200 and introspect(second['access_token'])['aud']==resource)
+        check(backend+' replay of old exact compatible token revokes only its family',anti_refresh(rt,headers=anti_basic(one))[0]==400 and not introspect(rotated['access_token'])['active'] and introspect(second['access_token'])['active'] and anti_refresh(rotated['refresh_token'],one)[0]==400)
+        check(backend+' unrelated and independent family remain active',introspect(unrelated_at)['active'] and introspect(mixed_at)['active'] and introspect(issued_at)['active'])
+        # Revoke exact browser grant, then ensure compatibility cannot revive it.
+        assert account('/account/clients/revoke',{'client_id':two},cs,csrf)[0]==200
+        check(backend+' revoked compatible refresh never resurrected',anti_refresh(second['refresh_token'],headers=anti_basic(two))[0]==400 and not introspect(second['access_token'])['active'])
+        assert account('/account/clients/revoke',{'client_id':one},cs,csrf)[0]==200
+        assert account('/account/clients/revoke',{'client_id':ordinary},cs,csrf)[0]==200
+        check(backend+' exact revocation preserves independent strict client',anti_refresh(issued_rt,one)[0]==400 and anti_refresh(unrelated_rt,ordinary,resource)[0]==400)
     def account(path,payload,cs=None,csrf=None,origin=issuer):
         headers={'Origin':origin}
         if cs:headers['Cookie']=cs
@@ -238,7 +297,16 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('revoked access, refresh, pending consent and already issued code denied',not introspect(Btoken)['active'] and refresh(Brefresh,shared)[0]==400 and decide(B,pendingB[0],pendingB[1])[0] in (400,403) and req('/token',form={'grant_type':'authorization_code','client_id':shared,'redirect_uri':redirect,'resource':resource,'code':code,'code_verifier':issued[3]})[0]==400)
         check('revoked family cannot extend',extend(B,bcsrf,shared,b_grant)[0]==409)
         check('repeated revoke is generic absence',revoke_client(B,bcsrf,shared)[:2]==(404,{'error':'client_authorization_not_found'}))
+        anti_matrix(A,currentA['csrf'],shared,A2refresh,'SQLite')
+        expired_client=anti_registration([anti_callbacks[0]])
+        expired_access,expired_refresh=exchange(A,expired_client,consent(A,expired_client,anti_callbacks[0]))
         stop(proc);proc=None
+        # Deliberately age only the disposable synthetic grant, never alter
+        # real credentials or the server clock. Test expiry after restore.
+        import sqlite3
+        with sqlite3.connect(authdb) as fixture_db:
+            aged=fixture_db.execute("UPDATE auth_tokens SET expires=? WHERE client_id=?", (int(time.time())-10,expired_client))
+            assert aged.rowcount==2
         pg_url=os.environ.get('AIC_TEST_PG_URL')
         if pg_url:
             pg={'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':pg_url,'AIC_POSTGRES_TLS':'disable'}
@@ -254,6 +322,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('extended absolute expiry persisted after restart',extended_a in clients(A)[shared]['grant_families'])
         status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
         check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
+        backend='PostgreSQL' if pg_url else 'reopened SQLite'
+        check(backend+' expired compatible refresh rejected after durable restore',anti_refresh(expired_refresh,headers=anti_basic(expired_client))[0]==400 and not introspect(expired_access)['active'])
+        anti_matrix(A,currentA['csrf'],shared,A2refresh,backend)
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':

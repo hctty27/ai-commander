@@ -2398,14 +2398,91 @@ async fn decide_inner(
         Err(_) => error(StatusCode::BAD_REQUEST, "invalid_request"),
     }
 }
+// Compatibility for the observed Google Antigravity public OAuth refresh
+// request format. These are exact, explicitly configured DCR callbacks, not
+// self-reported client names or generic domain/origin matches.
+fn antigravity_callback(s: &AuthorizationServer, redirect: &str) -> bool {
+    matches!(
+        redirect,
+        "https://antigravity.google/oauth-callback"
+            | "https://antigravity.google.com/oauth/callback"
+    ) && s.https_redirects.iter().any(|allowed| allowed == redirect)
+}
+
+fn compatible_public_refresh_client(s: &AuthorizationServer, client: &RegisteredClient) -> bool {
+    s.dcr
+        && client.application_type == "web"
+        && !client.id.is_empty()
+        && client.id.len() <= 128
+        && urlsafe(&client.id)
+        && client.redirects.iter().any(|r| antigravity_callback(s, r))
+}
+
+// Public DCR clients have no secret. Some OAuth libraries nevertheless send
+// client_id as HTTP Basic with an empty password. Interpret that exact syntax
+// only as an identifier, never as confidential client authentication.
+fn public_refresh_basic(h: &HeaderMap) -> Option<String> {
+    let mut values = h.get_all(header::AUTHORIZATION).iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() || raw.len() > 192 {
+        return None;
+    }
+    let (scheme, encoded) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") || encoded.is_empty() || encoded.len() > 176 {
+        return None;
+    }
+    let decoded = STANDARD.decode(encoded).ok()?;
+    if STANDARD.encode(&decoded) != encoded {
+        return None;
+    }
+    let (id, password) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+    (!id.is_empty() && id.len() <= 128 && urlsafe(id) && password.is_empty()).then(|| id.to_owned())
+}
+
+fn compatible_refresh_grant(
+    s: &AuthorizationServer,
+    client: &RegisteredClient,
+    stored: &Stored,
+) -> bool {
+    let grant = &stored.grant;
+    grant.client_id == client.id
+        && grant.scope.to_string() == SCOPE
+        && grant.until > Utc::now()
+        && client
+            .redirects
+            .iter()
+            .any(|r| r == grant.redirect_uri.as_str())
+        && antigravity_callback(s, grant.redirect_uri.as_str())
+}
+
 async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) -> Response {
-    let Some(p) = form(&h, &body) else {
+    let Some(mut p) = form(&h, &body) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    if h.contains_key(header::AUTHORIZATION) || getp(&p, "resource") != s.resource {
+    let is_refresh = getp(&p, "grant_type") == "refresh_token";
+    let compatibility = !p.contains_key("resource") || h.contains_key(header::AUTHORIZATION);
+    // An explicit empty/mismatched resource is never implicit. Duplicate
+    // fields are already rejected by form()/parameters().
+    if (p.contains_key("resource") && getp(&p, "resource") != s.resource)
+        || (compatibility && !is_refresh)
+    {
         return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
     }
-    if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
+    if compatibility {
+        if h.contains_key(header::AUTHORIZATION) {
+            let Some(id) = public_refresh_basic(&h) else {
+                return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
+            };
+            if p.contains_key("client_id") && getp(&p, "client_id") != id {
+                return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
+            }
+            p.insert("client_id".into(), id);
+        }
+        // This issuer has exactly one fixed resource. Inference is restricted
+        // further below to a live/spent grant bound to an exact allowed callback.
+        p.entry("resource".into())
+            .or_insert_with(|| s.resource.clone());
+    } else if let Err(r) = ensure_cimd_client(&s, getp(&p, "client_id")).await {
         return r;
     }
     let Some(client) = s
@@ -2416,10 +2493,19 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         .get(getp(&p, "client_id"))
         .cloned()
     else {
-        return error(StatusCode::BAD_REQUEST, "invalid_client");
+        return error(
+            StatusCode::BAD_REQUEST,
+            if compatibility {
+                "invalid_client_or_resource"
+            } else {
+                "invalid_client"
+            },
+        );
     };
+    if compatibility && !compatible_public_refresh_client(&s, &client) {
+        return error(StatusCode::BAD_REQUEST, "invalid_client_or_resource");
+    }
     let grant_type = getp(&p, "grant_type");
-    let is_refresh = grant_type == "refresh_token";
     if is_refresh {
         if !exactly(
             &p,
@@ -2456,6 +2542,18 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    // Pass a single normalized public client ID/resource to Oxide Auth only
+    // for the compatible refresh shape; the standard flow is byte-for-byte
+    // unchanged. Never forward the Basic header as client authentication.
+    let body = if compatibility {
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in &p {
+            encoded.append_pair(name, value);
+        }
+        Bytes::from(encoded.finish())
+    } else {
+        body
+    };
     let req = Request::builder()
         .method("POST")
         .uri("/token")
@@ -2479,6 +2577,20 @@ async fn token(State(s): State<AuthorizationServer>, h: HeaderMap, body: Bytes) 
         );
     }
     let result = if is_refresh {
+        if compatibility {
+            let hash = digest(getp(&p, "refresh_token"));
+            // A live refresh or tracked spent refresh must already be bound to
+            // this exact registered client, owner grant, scope and approved
+            // callback. A spent match proceeds to existing replay revocation.
+            if tokens
+                .refresh
+                .get(&hash)
+                .or_else(|| tokens.spent.get(&hash))
+                .is_none_or(|stored| !compatible_refresh_grant(&s, &client, stored))
+            {
+                return error(StatusCode::BAD_REQUEST, "invalid_grant");
+            }
+        }
         match tokens.replay(getp(&p, "refresh_token"), &client.id) {
             Ok(true) => return error(StatusCode::BAD_REQUEST, "invalid_grant"),
             Ok(false) => {}
@@ -2700,6 +2812,44 @@ mod tests {
             redirect_uri: "http://127.0.0.1:9999/cb".parse().unwrap(),
             until: Utc::now() + Duration::minutes(5),
             extensions: Default::default(),
+        }
+    }
+    #[test]
+    fn public_basic_is_only_one_exact_empty_password_identifier() {
+        let mut h = HeaderMap::new();
+        assert!(public_refresh_basic(&h).is_none());
+        let value = format!("Basic {}", STANDARD.encode("public-client:"));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&value).unwrap(),
+        );
+        assert_eq!(public_refresh_basic(&h).as_deref(), Some("public-client"));
+        h.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&value).unwrap(),
+        );
+        assert!(public_refresh_basic(&h).is_none());
+        for raw in [
+            "public-client:password",
+            "public-client",
+            ":",
+            "http://foreign.invalid/id:",
+            "client space:",
+            "a::",
+        ] {
+            let v = format!("Basic {}", STANDARD.encode(raw));
+            h.insert(header::AUTHORIZATION, HeaderValue::from_str(&v).unwrap());
+            assert!(public_refresh_basic(&h).is_none(), "{raw}");
+        }
+        for raw in [
+            "Bearer abc",
+            "Basic !!!!",
+            "Basic  YTo=",
+            "Basic YTo",
+            "Basic YTo==",
+        ] {
+            h.insert(header::AUTHORIZATION, HeaderValue::from_static(raw));
+            assert!(public_refresh_basic(&h).is_none(), "{raw}");
         }
     }
     #[test]
