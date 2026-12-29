@@ -51,6 +51,55 @@ def pe(tag, subsystem):
     return data
 
 
+
+def test_linux_receipt_order(installer, temp):
+    """Run the actual generated, independent installer preflight on receipt fixtures."""
+    script = installer.decode()
+    start = script.index("    bytes=$(LC_ALL=C awk '")
+    end = script.index("    [ \"$bytes\" = \"$(stat", start)
+    verifier = "fail() { exit 1; }\n" + script[start:end] + '\n[ "$bytes" = "$(stat -c %s "$receipt")" ]\n'
+    digest = "a" * 64
+    old_digest = "f3a635995410c4e1701c9764a8f921d485f6eef19e72da557909e7017ee49b52"
+    for uid, schema, profile in (("0", "4", "linux-root"), ("1001", "3", "os-user")):
+        grant = {"access_mode": profile, "consent_version": 1, "consent_subject": "uid:" + uid,
+                 "cwd": "/home/Unicode-目录", "relay_origin": RELEASE_ORIGIN}
+        receipt = {"version": int(schema), "relay": RELEASE_ORIGIN + "/", "root": grant["cwd"],
+                   "name": "fixture-host", "sha256": digest, "allow_write": False,
+                   "allow_remote_https": True, "commands": [], "os_user_grant": grant}
+        path = temp / "receipt-order-fixture.json"
+        env = dict(os.environ, receipt=str(path), uid=uid, installed_sha=digest, relay=RELEASE_ORIGIN,
+                   access_mode=profile, receipt_version=schema, journal_present="0", agent_sha=digest)
+        def invoke(raw, fail=False, **overrides):
+            path.write_bytes(raw.encode("utf-8"))
+            before = path.read_bytes()
+            cmd("sh", "-c", verifier, env=dict(env, **overrides), fail=fail)
+            assert path.read_bytes() == before
+        serialize = lambda obj, **kw: json.dumps(obj, indent=2, ensure_ascii=False, **kw)
+        original = serialize(receipt)
+        sorted_receipt = serialize(receipt, sort_keys=True)
+        invoke(original)
+        invoke(sorted_receipt)
+        reordered = dict(reversed(list(receipt.items())))
+        reordered["os_user_grant"] = dict(reversed(list(grant.items())))
+        invoke(serialize(reordered))
+        for k, v in (("version", 99), ("sha256", old_digest), ("allow_write", True),
+                     ("allow_remote_https", False), ("commands", ["bad"]), ("extra", True)):
+            invoke(serialize(dict(receipt, **{k: v}), sort_keys=True), fail=True)
+        for k, v in (("consent_subject", "uid:999"), ("cwd", "/other"), ("access_mode", "unknown")):
+            invoke(serialize(dict(receipt, os_user_grant=dict(grant, **{k: v})), sort_keys=True), fail=True)
+        invoke(original.replace('  "version": ', '  "version": 3,\n  "version": '), fail=True)
+        invoke(sorted_receipt.replace('  "allow_remote_https": true,', '  "allow_remote_https": true'), fail=True)
+        invoke(sorted_receipt.replace('  "commands": [],', '  "commands": [],,'), fail=True)
+        invoke(sorted_receipt + "\n", fail=True)
+        # Journal recovery accepts only exact known historic hash, and only
+        # with the running image equal to the intended target.
+        recovery = serialize(dict(receipt, sha256=old_digest), sort_keys=True)
+        invoke(recovery, journal_present="1")
+        invoke(recovery, fail=True, journal_present="1", agent_sha="b" * 64)
+        invoke(serialize(dict(receipt, sha256="c" * 64), sort_keys=True), fail=True, journal_present="1")
+    print("PASS Linux receipt preflight: root/ordinary, original/sorted/reordered and invalid fixtures")
+
+
 def fixture(tag):
     version = tag[1:]
     with tempfile.TemporaryDirectory() as t:
@@ -134,6 +183,8 @@ def fixture(tag):
                 shell = dist / "generated-linux.sh"
                 shell.write_bytes(installer)
                 cmd("sh", "-n", shell)
+                if numbers(tag) >= numbers("v0.3.6"):
+                    test_linux_receipt_order(installer, dist)
                 assert f"version={tag}".encode() in installer
                 assert b"5df29d17b13633af1fce6412f0d661dfda7482d2673e3489f6fa2d2632fe7bcb" in installer
                 windows_script=tf.extractfile(f"versions/{tag}/windows.ps1").read()

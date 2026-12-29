@@ -120,6 +120,16 @@ def render_linux(version, artifact, old_hashes):
         text = replace_exact(text, "https://github.com/hctty27/ai-commander/releases/download/$version/ai-commander-$version-linux-x86_64-agent.tar.gz",
                              f"{RELEASE_ORIGIN}/install/$version/packages/ai-commander-$version-linux-x86_64-agent.tar.gz")
         text = replace_exact(text, "relay=https://ai-commander.hcsi.cc", f"relay={RELEASE_ORIGIN}")
+    if numbers(version) >= numbers("v0.3.6"):
+        # Historical bootstrap bytes are immutable. Only future signed
+        # channels get the order-independent preflight.
+        normalizer = (ROOT / ".github/scripts/linux_receipt_preflight.sh").read_text()
+        text = replace_exact(text,
+                             '    # Strict canonical fresh v3 layout; never interpret shell escapes.\n    bytes=$(LC_ALL=C AIC_UID=',
+                             normalizer.rstrip() + " LC_ALL=C AIC_UID=")
+        text = replace_exact(text,
+                             "    ' \"$receipt\") || fail 'Existing receipt could not be independently verified; no changes made.'",
+                             "    ') || fail 'Existing receipt could not be independently verified; no changes made.'")
     if numbers(version) >= numbers("v0.3.4"):
         # Only new signed scripts get PATH assistance. Historical scripts are
         # copied from the existing signed index and remain byte-identical.
@@ -356,6 +366,12 @@ def build(dist, history, version, key, source):
         old_linux.append(pins["linux"]["agent"]["sha256"])
         w = pins["windows"]
         old_windows.append((tag, w["agent"]["sha256"], w["agent"]["size"], w["tray"]["sha256"], w["tray"]["size"], True))
+    # The signed wrapper and native stopped-upgrade executable must agree.
+    # Fail the release instead of advertising an upgrade source the native
+    # installer will reject. New published pins require a source update.
+    native_source = (ROOT / "agent/src/bin/agent/install.rs").read_text()
+    native_pins = set(re.findall(r'const LINUX_V[0-9]+_AGENT_SHA256: &str =\s*"([a-f0-9]{64})";', native_source))
+    require(set(old_linux).issubset(native_pins), "Linux native stopped-upgrade pins missing a verified historical release")
     envelope = (dist / "official-release.json").read_bytes()
     verified = parse_release(envelope, public, version)
     files = dict(historical)

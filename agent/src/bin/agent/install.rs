@@ -1299,10 +1299,32 @@ const LINUX_V022_AGENT_SHA256: &str =
     "f3a635995410c4e1701c9764a8f921d485f6eef19e72da557909e7017ee49b52";
 const LINUX_V023_AGENT_SHA256: &str =
     "aa66bb1028cc3cf4ee67c550f52f998422213fb68b84132ae64d9b2320b4bda9";
+const LINUX_V030_AGENT_SHA256: &str =
+    "5df29d17b13633af1fce6412f0d661dfda7482d2673e3489f6fa2d2632fe7bcb";
+const LINUX_V031_AGENT_SHA256: &str =
+    "fc60879ae4ae5aef3b8d147176fb0935d2259e9b3a67b5cdf18438fb5d6d9b87";
+const LINUX_V032_AGENT_SHA256: &str =
+    "f355f6a891204e984f5015379bd23b3817aa6cbfc4fa4d6d997299999a9f7900";
+const LINUX_V033_AGENT_SHA256: &str =
+    "79b26c698aab13e86963aa6c7c5e31e148018808c66253951455db4f26fa2fc7";
+const LINUX_V034_AGENT_SHA256: &str =
+    "833c21fd35bb3c0e996bef0216639058751e516ceedff3d5e3e9e3298ab9c4e9";
+const LINUX_V035_AGENT_SHA256: &str =
+    "6a05d9bca3bbb5dc5e9046114ed2691dbf21f4e7784ee8e6ddcd489de5cc3ecc";
 const OS_PAIR_FILE: &str = "os-user-pair.json";
 
 fn known_os_user_upgrade_source(sha: &str) -> bool {
-    matches!(sha, LINUX_V022_AGENT_SHA256 | LINUX_V023_AGENT_SHA256)
+    matches!(
+        sha,
+        LINUX_V022_AGENT_SHA256
+            | LINUX_V023_AGENT_SHA256
+            | LINUX_V030_AGENT_SHA256
+            | LINUX_V031_AGENT_SHA256
+            | LINUX_V032_AGENT_SHA256
+            | LINUX_V033_AGENT_SHA256
+            | LINUX_V034_AGENT_SHA256
+            | LINUX_V035_AGENT_SHA256
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1436,7 +1458,7 @@ fn upgrade_os_user(prefix: &Path, digest: &str, from: &str, source: &mut File) -
     if !journal_present {
         ensure!(
             known_os_user_upgrade_source(&current.sha256) && installed_sha == current.sha256,
-            "OS-user upgrade requires the verified v0.2.2 or v0.2.3 installed Linux image"
+            "OS-user upgrade requires an exact verified previous Linux release image"
         );
         let journal = OsUserUpgradeJournal {
             old: current.clone(),
@@ -1886,6 +1908,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn linux_stopped_upgrade_sources_include_exact_published_images() {
+        for pin in [
+            LINUX_V022_AGENT_SHA256,
+            LINUX_V023_AGENT_SHA256,
+            LINUX_V030_AGENT_SHA256,
+            LINUX_V031_AGENT_SHA256,
+            LINUX_V032_AGENT_SHA256,
+            LINUX_V033_AGENT_SHA256,
+            LINUX_V034_AGENT_SHA256,
+            LINUX_V035_AGENT_SHA256,
+        ] {
+            assert!(known_os_user_upgrade_source(pin));
+        }
+        assert!(!known_os_user_upgrade_source(&"a".repeat(64)));
+    }
     #[test]
     fn digest_requires_exact_hex() {
         assert!(validate_digest("abcd").is_err());
