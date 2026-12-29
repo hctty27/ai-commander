@@ -12,6 +12,10 @@ pub const FILE_TRANSFER_BINARY_HEADER: &str = "x-aic-file-transfer-binary";
 pub const FILE_TRANSFER_BINARY_VERSION: &str = "file_transfer_binary_v1";
 pub const DIRECT_FILE_TRANSFER_HEADER: &str = "x-aic-file-transfer-direct";
 pub const DIRECT_FILE_TRANSFER_VERSION: &str = "file_transfer_direct_v1";
+/// Additive public direct capability; old LAN and relay modes are unchanged.
+pub const PUBLIC_DIRECT_FILE_TRANSFER_HEADER: &str = "x-aic-file-transfer-public-direct";
+pub const PUBLIC_DIRECT_FILE_TRANSFER_VERSION: &str = "file_transfer_public_direct_v1";
+
 /// Legacy v1 limits remain immutable unless both peers explicitly negotiate v2.
 pub const FILE_TRANSFER_CAPACITY_HEADER: &str = "x-aic-file-transfer-capacity";
 pub const FILE_TRANSFER_CAPACITY_VERSION: &str = "file_transfer_capacity_v2";
@@ -272,6 +276,69 @@ impl DirectEndpoint {
             })
     }
 }
+/// Strict canonical globally routable unicast address *class*, not an
+/// ownership/route proof. Cloud must independently attest the exact accepted
+/// peer socket IP, and native source must bind its actual local interface.
+pub fn public_direct_ip(value: &str) -> Option<IpAddr> {
+    let ip: IpAddr = value.parse().ok()?;
+    if value != ip.to_string() {
+        return None;
+    }
+    let allowed = match ip {
+        IpAddr::V4(a) => {
+            let [x, y, z, w] = a.octets();
+            // Refuse special-use, documentation, private/shared, multicast,
+            // loopback, link-local, cloud metadata/control, and broadcast.
+            !matches!(x, 0 | 10 | 127 | 224..=255)
+                && !matches!(w, 0 | 255)
+                && !(x == 100 && (64..=127).contains(&y))
+                && !(x == 169 && y == 254)
+                && !(x == 172 && (16..=31).contains(&y))
+                && !(x == 192
+                    && (y == 168
+                        || (y == 0 && matches!(z, 0 | 2))
+                        || (y == 88 && z == 99)
+                        || (y == 31 && z == 196)
+                        || (y == 52 && z == 193)
+                        || (y == 175 && z == 48)))
+                && !(x == 198 && (matches!(y, 18 | 19) || (y == 51 && z == 100)))
+                && !(x == 203 && y == 0 && z == 113)
+                && [x, y, z, w] != [168, 63, 129, 16]
+        }
+        IpAddr::V6(a) => {
+            let g = a.segments();
+            // Restrict to global-unicast space, minus special protocol,
+            // transition, documentation, and AS112 ranges.
+            (g[0] & 0xe000) == 0x2000
+                && !(g[0] == 0x2001 && ((g[1] & 0xfe00) == 0 || g[1] == 0xdb8))
+                && g[0] != 0x2002
+                && !(g[0] == 0x3fff && (g[1] & 0xf000) == 0)
+                && g[..3] != [0x2620, 0x004f, 0x8000]
+                && g[4..].iter().any(|n| *n != 0)
+        }
+    };
+    allowed.then_some(ip)
+}
+pub fn public_direct_addresses(source: &str, destination: &str) -> Option<(IpAddr, IpAddr)> {
+    let source = public_direct_ip(source)?;
+    let destination = public_direct_ip(destination)?;
+    (source != destination && source.is_ipv4() == destination.is_ipv4())
+        .then_some((source, destination))
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicDirectEndpoint {
+    pub address: String,
+    pub port: u16,
+    pub certificate_der_base64: String,
+}
+impl PublicDirectEndpoint {
+    pub fn valid(&self) -> bool {
+        self.port >= 32768
+            && bounded_base64(&self.certificate_der_base64, 8192)
+            && public_direct_ip(&self.address).is_some()
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectStatus {
@@ -310,6 +377,19 @@ pub enum FileTransferOperation {
         secret: String,
         endpoint: DirectEndpoint,
     },
+    PublicDirectListen {
+        peer_device_id: Uuid,
+        source_address: String,
+        destination_address: String,
+        secret: String,
+    },
+    PublicDirectConnect {
+        peer_device_id: Uuid,
+        source_address: String,
+        destination_address: String,
+        secret: String,
+        endpoint: PublicDirectEndpoint,
+    },
     DirectStatus,
     DirectAbort,
 }
@@ -339,13 +419,44 @@ impl FileTransferOperation {
                 secret,
                 endpoint,
             } => !peer_device_id.is_nil() && valid_secret(secret) && endpoint.valid(),
+            Self::PublicDirectListen {
+                peer_device_id,
+                source_address,
+                destination_address,
+                secret,
+            } => {
+                !peer_device_id.is_nil()
+                    && valid_secret(secret)
+                    && public_direct_addresses(source_address, destination_address).is_some()
+            }
+            Self::PublicDirectConnect {
+                peer_device_id,
+                source_address,
+                destination_address,
+                secret,
+                endpoint,
+            } => {
+                !peer_device_id.is_nil()
+                    && valid_secret(secret)
+                    && public_direct_addresses(source_address, destination_address).is_some()
+                    && endpoint.valid()
+                    && endpoint.address == *source_address
+            }
         }
+    }
+    pub fn is_public_direct(&self) -> bool {
+        matches!(
+            self,
+            Self::PublicDirectListen { .. } | Self::PublicDirectConnect { .. }
+        )
     }
     pub fn is_direct(&self) -> bool {
         matches!(
             self,
             Self::DirectListen { .. }
                 | Self::DirectConnect { .. }
+                | Self::PublicDirectListen { .. }
+                | Self::PublicDirectConnect { .. }
                 | Self::DirectStatus
                 | Self::DirectAbort
         )
@@ -409,6 +520,9 @@ pub enum FileTransferResult {
     DirectOffered {
         endpoint: DirectEndpoint,
     },
+    PublicDirectOffered {
+        endpoint: PublicDirectEndpoint,
+    },
     DirectState {
         state: DirectStatus,
         offset: u64,
@@ -436,6 +550,7 @@ impl FileTransferResult {
             Self::Ack { offset } | Self::DirectState { offset, .. } => *offset <= maximum,
             Self::Finished { size, sha256, .. } => *size <= maximum && file_transfer_sha256(sha256),
             Self::DirectOffered { endpoint } => endpoint.valid(),
+            Self::PublicDirectOffered { endpoint } => endpoint.valid(),
             Self::Cancelled | Self::Error { .. } => true,
         }
     }
@@ -693,6 +808,79 @@ mod tests {
                 secret: "A".repeat(42)
             }
             .valid()
+        );
+    }
+    #[test]
+    fn public_direct_address_class_and_exact_pair() {
+        for denied in [
+            "0.0.0.0",
+            "10.1.2.3",
+            "100.100.100.200",
+            "100.64.1.2",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.2",
+            "192.168.0.3",
+            "192.0.2.1",
+            "198.18.1.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.1.1.1",
+            "255.255.255.255",
+            "168.63.129.16",
+            "::1",
+            "::",
+            "::ffff:8.8.8.8",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2002::1",
+            "2001::1",
+            "3fff::1",
+            "localhost",
+            "8.8.8.8:443",
+        ] {
+            assert!(public_direct_ip(denied).is_none(), "{denied}");
+        }
+        for valid in ["11.11.1.2", "12.12.2.2", "2600:1234::1", "2600:1234::2"] {
+            assert!(public_direct_ip(valid).is_some(), "{valid}");
+        }
+        assert!(public_direct_addresses("11.11.1.2", "11.11.1.2").is_none());
+        assert!(public_direct_addresses("11.11.1.2", "2600:1234::2").is_none());
+        let endpoint = PublicDirectEndpoint {
+            address: "11.11.1.2".into(),
+            port: 43721,
+            certificate_der_base64: "AQID".into(),
+        };
+        let op = FileTransferOperation::PublicDirectConnect {
+            peer_device_id: Uuid::new_v4(),
+            secret: "A".repeat(43),
+            source_address: "11.11.1.2".into(),
+            destination_address: "12.12.2.2".into(),
+            endpoint: endpoint.clone(),
+        };
+        assert!(op.valid() && op.is_direct() && op.is_public_direct());
+        assert!(
+            FileTransferResult::PublicDirectOffered {
+                endpoint: endpoint.clone()
+            }
+            .valid()
+        );
+        assert!(
+            !DirectEndpoint {
+                address: endpoint.address.clone(),
+                port: endpoint.port,
+                certificate_der_base64: endpoint.certificate_der_base64.clone()
+            }
+            .valid()
+        );
+        let mut forged = serde_json::to_value(op).unwrap();
+        forged["endpoint"]["address"] = json!("13.13.3.3");
+        assert!(
+            !serde_json::from_value::<FileTransferOperation>(forged)
+                .unwrap()
+                .valid()
         );
     }
     #[test]
