@@ -3026,6 +3026,22 @@ fn scan_io(
             {
                 continue;
             }
+            // Only the canonical, pinned Windows root has a known direct parent.
+            // Presence or an ambiguous lookup still requires the normal guarded read.
+            #[cfg(windows)]
+            if let Some(held) = &io.held
+                && held.resolved.guard.is_direct_read()
+                && [".git", ".gitignore", ".ignore", ".rgignore"]
+                    .iter()
+                    .all(|name| {
+                        held.resolved
+                            .parent
+                            .symlink_metadata(name)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    })
+            {
+                continue;
+            }
             repository |= repo_marker(io, &p, &mut parent_rules);
             extend_rules(
                 io,

@@ -3,6 +3,8 @@
 //! A future cloud adapter adds deviceId; local stdio never exposes it.
 use serde_json::{Value, json};
 
+pub const MAX_NATIVE_BATCH_FILES: usize = 32;
+
 #[derive(Clone, Debug)]
 pub struct ToolSpec {
     pub name: &'static str,
@@ -22,6 +24,9 @@ impl ToolSpec {
 
     pub fn local_json_with_url_read(&self, allow_url_read: bool) -> Value {
         let mut properties = self.properties.clone();
+        if self.name == "read_multiple_files" {
+            properties["paths"]["maxItems"] = json!(MAX_NATIVE_BATCH_FILES);
+        }
         let mut description = self.local_description;
         let mut open_world = matches!(self.name, "start_process" | "interact_with_process");
         // Local file-server transport refuses agent-side URL fetches unless the
@@ -308,7 +313,7 @@ pub fn native_tool_catalog() -> Vec<ToolSpec> {
         ),
         spec(
             "move_file",
-            "Move or rename a local file if permitted by this OS account",
+            "Move or rename a local file or directory without overwriting an existing destination",
             "Move or rename an authorized file if locally enabled",
             move_file,
             &["source", "destination"],
@@ -420,6 +425,15 @@ mod tests {
             );
             assert!(tool.remote_properties().get("deviceId").is_some());
         }
+        let batch = list
+            .iter()
+            .find(|t| t.name == "read_multiple_files")
+            .unwrap();
+        assert_eq!(
+            batch.local_json()["inputSchema"]["properties"]["paths"]["maxItems"],
+            MAX_NATIVE_BATCH_FILES
+        );
+        assert!(batch.remote_properties()["paths"].get("maxItems").is_none());
         let read = list.iter().find(|t| t.name == "read_file").unwrap();
         assert_eq!(
             read.local_json()["inputSchema"]["properties"]["isUrl"]["const"],

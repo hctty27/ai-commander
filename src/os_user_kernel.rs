@@ -249,9 +249,15 @@ impl NativeExecutionCore {
                 "OS-account tool not yet supported by the verified native kernel"
             );
             #[cfg(windows)]
-            if held_read_tool(call.tool()) {
-                // The read scope checks the pinned cwd together with the control inventory.
-                return Ok(());
+            {
+                // File reads and search starts open their own checked read scope.
+                if held_read_tool(call.tool()) || call.tool() == "start_search" {
+                    return Ok(());
+                }
+                if SEARCH_TOOLS.contains(&call.tool()) {
+                    self.context.begin_read()?;
+                    return Ok(());
+                }
             }
             let cwd = self
                 .context
