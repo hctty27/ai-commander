@@ -610,6 +610,10 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("--set-installer-locale") => install_windows::set_installer_locale(&args[2..]),
         Some("remote") => {
+            #[cfg(target_os = "linux")]
+            if args.get(2).is_some_and(|arg| arg == "--stop-if-idle") {
+                return ai_commander::linux_idle_control::stop_if_idle(&args[3..]);
+            }
             if let Some(operation) = match args.get(2).map(String::as_str) {
                 Some("--allow-web-updates") => Some(OsUserOperation::WebUpdates(true)),
                 Some("--disable-web-updates") => Some(OsUserOperation::WebUpdates(false)),

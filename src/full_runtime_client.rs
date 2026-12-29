@@ -897,9 +897,50 @@ async fn run_session(
         if mode == RuntimeMode::Probe {
             return probe_ready(&mut socket, signals, &stamp).await;
         }
+        #[cfg(target_os = "linux")]
+        let idle_control = local.protected_paths().first().and_then(|prefix| {
+            match crate::linux_idle_control::IdleControl::bind(prefix) {
+                Ok(control) => Some(control),
+                Err(_) => {
+                    // No signal fallback or takeover. Personal runtime
+                    // remains usable if local idle control is unavailable.
+                    eprintln!("Safe local idle control unavailable; use explicit local stop when needed.");
+                    None
+                }
+            }
+        });
         println!("Verified native OS-user runtime ready (foreground session).");
         loop {
             if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
+            #[cfg(target_os = "linux")]
+            let next = tokio::select! {
+                biased;
+                _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                request=async {
+                    if let Some(control)=&idle_control { control.request().await }
+                    else { std::future::pending().await }
+                }=>{
+                    local.validate_current()?;
+                    local_recheck()?;
+                    let busy=!queued.is_empty()
+                        || updates.as_ref().is_some_and(|channel|channel.pending())
+                        || transfers.as_ref().is_some_and(|t|t.busy_for_update())
+                        || kernel.busy_for_update();
+                    if idle_control.as_ref().context("idle control unavailable")?.decide(request,busy).await {
+                        // This exact serialized loop admits all remote jobs.
+                        // Once stopping is acknowledged, never dispatch another
+                        // frame, even a queued one. The outer path performs
+                        // normal native cleanup and releases its prefix flock.
+                        return Err(interrupted(RuntimeExit::LocalStop));
+                    }
+                    continue;
+                },
+                result=async {
+                    if let Some(message)=queued.pop_front(){Ok(Some(Ok(message)))}
+                    else {timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
+                }=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
+            };
+            #[cfg(not(target_os = "linux"))]
             let next=if let Some(message)=queued.pop_front(){Some(Ok(message))}else{tokio::select! {
                 biased;
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
