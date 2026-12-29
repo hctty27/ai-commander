@@ -618,6 +618,18 @@ impl OsUserPathContext {
         resolved: &ResolvedOsUserPath,
     ) -> Result<cap_std::fs::File> {
         self.revalidate(resolved)?;
+        let file = self.open_regular_read_between_validations(resolved)?;
+        self.revalidate(resolved)?;
+        Ok(file)
+    }
+    /// Leaf identity pin for the held one-shot decoder. The caller must
+    /// revalidate the same ResolvedOsUserPath immediately before decoding and
+    /// after decoding before emitting any result. Streaming callers use the
+    /// full checked open_regular_read wrapper above.
+    pub(crate) fn open_regular_read_between_validations(
+        &self,
+        resolved: &ResolvedOsUserPath,
+    ) -> Result<cap_std::fs::File> {
         ensure!(
             !resolved.guard.entry && resolved.relative.components().count() == 1,
             "read requires one resolved regular file leaf"
@@ -627,7 +639,8 @@ impl OsUserPathContext {
             .leaf
             .as_ref()
             .context("read source missing")?;
-        ensure!(expected.metadata()?.is_file(), "not an ordinary file");
+        let expected_meta = expected.metadata()?;
+        ensure!(expected_meta.is_file(), "not an ordinary file");
         let parent = resolved
             .guard
             .handles
@@ -648,11 +661,13 @@ impl OsUserPathContext {
             return Err(io::Error::last_os_error().into());
         }
         let file = unsafe { File::from_raw_fd(fd) };
+        let opened_meta = file.metadata()?;
         ensure!(
-            file.metadata()?.is_file() && identity(&file)? == identity(expected)?,
+            opened_meta.is_file()
+                && (opened_meta.dev(), opened_meta.ino())
+                    == (expected_meta.dev(), expected_meta.ino()),
             "resolved regular read identity changed"
         );
-        self.revalidate(resolved)?;
         Ok(cap_std::fs::File::from_std(file))
     }
     pub(crate) fn open_transfer_source(&self, resolved: &ResolvedOsUserPath) -> Result<File> {

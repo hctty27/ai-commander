@@ -633,7 +633,11 @@ fn held_read_local_typed(
     if !resolved.parent.metadata(p)?.is_dir() {
         #[cfg(target_os = "linux")]
         {
-            let file = ctx.open_regular_read(resolved)?;
+            // Both held single and held batch paths revalidate this exact
+            // operand before constructing the view and after decoding,
+            // before emitting bytes. Avoid repeating both full ancestor/
+            // control-tree validations inside the leaf identity open.
+            let file = ctx.open_regular_read_between_validations(resolved)?;
             return view.read_local_with_file(args, allow_shrink, Some(file));
         }
         #[cfg(not(target_os = "linux"))]
@@ -1351,6 +1355,9 @@ mod tests {
             fs::rename(&large_path, &saved)?;
             fs::write(&large_path, b"not the resolved inode")?;
             assert!(ctx.open_regular_read(&pin).is_err());
+            // The optimized one-shot path still refuses a transient
+            // replacement even if the caller's initial check preceded it.
+            assert!(ctx.open_regular_read_between_validations(&pin).is_err());
             fs::remove_file(&large_path)?;
             fs::rename(&saved, &large_path)?;
 
