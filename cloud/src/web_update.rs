@@ -113,6 +113,12 @@ pub(super) fn offer(
         return None;
     }
     let component = version > StableVersion::parse(release_channel::LEGACY_UNIFIED).ok()?;
+    // If a split platform channel is already active, legacy agents should
+    // update directly via its local installer. Do not advertise a now
+    // unnecessary intermediate unified web update to v0.3.9.
+    if !component && RELEASE.is_none() && release_channel::component(platform).ok()?.is_some() {
+        return None;
+    }
     let (key, envelope) = release_envelope(platform, component)?;
     let release = verify_release(envelope, key, now(), version, 0).ok()?;
     release.artifact(platform)?;

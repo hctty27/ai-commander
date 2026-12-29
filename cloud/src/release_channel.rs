@@ -391,6 +391,11 @@ fn versioned_channel(version: &str, platform: ReleasePlatform) -> Result<Option<
     }
 }
 
+fn legacy_version(version: &str) -> bool {
+    StableVersion::parse(version)
+        .is_ok_and(|v| StableVersion::parse(LEGACY_UNIFIED).is_ok_and(|legacy| v <= legacy))
+}
+
 fn missing() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
@@ -481,6 +486,18 @@ pub(super) async fn script(Path((version, name)): Path<(String, String)>, uri: U
     let Some(platform) = script_platform(&name) else {
         return missing();
     };
+    // Explicit historical URLs never depend on an optional newer component
+    // pointer. An invalid activation must not strand a previously approved
+    // installer, nor does it authorize any new component bytes.
+    if legacy_version(&version) {
+        return match active() {
+            Ok(Some(c)) => c
+                .script(&version, &name)
+                .map_or_else(missing, |b| web_asset(SCRIPT, b.clone())),
+            Ok(None) => missing(),
+            Err(()) => unavailable(),
+        };
+    }
     match selected(platform) {
         Ok(Some(c)) if c.version == version => {
             return c
@@ -525,6 +542,13 @@ pub(super) async fn archive(Path((version, name)): Path<(String, String)>, uri: 
                 web_asset("application/octet-stream", b.clone())
             })
     };
+    if legacy_version(&version) {
+        return match active() {
+            Ok(Some(c)) if c.version == version => serve(c),
+            Ok(_) => missing(),
+            Err(()) => unavailable(),
+        };
+    }
     match selected(platform) {
         Ok(Some(c)) if c.version == version => return serve(c),
         Err(()) => return unavailable(),
