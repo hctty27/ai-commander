@@ -158,6 +158,11 @@ def render_linux(version, artifact, old_hashes):
             printf '%s\\n' 'If needed, append the CLI PATH to safe Bash startup files for this account only; existing commands are not overridden.' >/dev/tty || fail 'Local terminal required.'
         fi
     fi""")
+    # Future immutable installers must remain acceptable to already installed
+    # v0.3.8/v0.3.10 clients, whose format gate requires exactly ")\n".
+    text = text.rstrip("\n") + "\n"
+    require(text.startswith("#!/bin/sh\n") and text.endswith(")\n") and "\0" not in text,
+            "Linux installer must have the canonical legacy-compatible ending")
     return text.encode()
 
 

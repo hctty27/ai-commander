@@ -233,8 +233,17 @@ fn verify_installer(raw: &[u8], digest: &str) -> Result<()> {
         "immutable Linux installer SHA-256 mismatch; nothing executed"
     );
     let script = std::str::from_utf8(raw).context("installer is not UTF-8")?;
+    // The legacy renderer can leave extra blank lines after the final
+    // subshell. The complete original bytes are still SHA-256 verified
+    // above; permit only trailing blank lines after the exact closing line.
+    let ending = script.trim_end_matches([' ', '\t', '\r', '\n']);
+    let trailing = &script[ending.len()..];
     ensure!(
-        script.starts_with("#!/bin/sh\n") && script.ends_with(")\n") && !script.contains('\0'),
+        script.starts_with("#!/bin/sh\n")
+            && ending.ends_with(')')
+            && trailing.starts_with('\n')
+            && trailing.ends_with('\n')
+            && !script.contains('\0'),
         "invalid immutable Linux installer format"
     );
     Ok(())
@@ -393,7 +402,20 @@ mod tests {
         let digest = format!("{:x}", Sha256::digest(good));
         assert!(verify_installer(good, &digest).is_ok());
         assert!(verify_installer(b"#!/bin/sh\n(\nfalse\n)\n", &digest).is_err());
-        let html = b"<html>";
-        assert!(verify_installer(html, &format!("{:x}", Sha256::digest(html))).is_err());
+        let legacy = b"#!/bin/sh\n(\nset -eu\n)\n\n";
+        assert!(verify_installer(legacy, &format!("{:x}", Sha256::digest(legacy))).is_ok());
+        assert!(verify_installer(legacy, &digest).is_err());
+        let blanks = b"#!/bin/sh\n(\nset -eu\n)\n \t\n\n";
+        assert!(verify_installer(blanks, &format!("{:x}", Sha256::digest(blanks))).is_ok());
+        for invalid in [
+            b"<html>".as_slice(),
+            b"#!/bin/sh\n(\nset -eu\n)",
+            b"#!/bin/sh\n(\nset -eu\n)\n \t",
+            b"#!/bin/sh\n(\nset -eu\n)\nextra",
+            b"#!/bin/sh\n(\nset -eu\0\n)\n",
+            b"#!/bin/sh\n(\n\xff\n)\n",
+        ] {
+            assert!(verify_installer(invalid, &format!("{:x}", Sha256::digest(invalid))).is_err());
+        }
     }
 }

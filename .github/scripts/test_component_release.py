@@ -180,6 +180,7 @@ def main():
         build("linux","v0.3.11")
         assert windows.read_bytes()==original
         generated=c.verify_channel(linux,"linux","v0.3.10",public)["versions/v0.3.10/linux.sh"]
+        assert generated.startswith(b"#!/bin/sh\n") and generated.endswith(b")\n") and b"\0" not in generated
         test_linux_receipt_order(generated,root)
     print("PASS independent Agent packages, signed platform channels, tamper rejection and unchanged other platform")
 

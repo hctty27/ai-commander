@@ -106,6 +106,9 @@ def main():
         root=Path(tmp)
         artifact={"archive":pin(b"fixture archive"),"agent":pin(b"fixture agent")}
         installer=render_linux("v0.3.11",artifact,LINUX_LEGACY)
+        # This is the exact old v0.3.8/v0.3.10 native parser shape gate.
+        assert installer.startswith(b"#!/bin/sh\n") and installer.endswith(b")\n") and b"\0" not in installer
+        assert installer.decode("utf-8").endswith(")\n")
         shell=root/"linux.sh";shell.write_bytes(installer)
         cmd("sh","-n",shell)
         test_linux_receipt_order(installer,root)
