@@ -773,6 +773,8 @@ jobs:
             aic-agent-ci-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
       - run: cargo +1.91.1 build --locked --bin agent
       - run: sudo python3 -u tests/online_install_linux_repeat.py target/debug/agent
+      - name: Native stopped upgrade from exact v0.3.3 with sorted receipt
+        run: sudo python3 -u tests/linux_stopped_upgrade_v033.py target/debug/agent
 
   upgrade-windows:
     defaults:
