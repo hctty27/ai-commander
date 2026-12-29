@@ -2,6 +2,7 @@
 //! OAuth grant, existing owner migration or email delivery is activated here.
 //! The named server must supply a private, already authorized SQLite
 //! connection and enforce verified tenant ownership at every later boundary.
+use crate::storage::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use anyhow::{Context, Result, ensure};
 use argon2::{
     Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version,
@@ -9,7 +10,6 @@ use argon2::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
@@ -370,13 +370,9 @@ pub(crate) struct AccountStore<'a> {
 }
 impl<'a> AccountStore<'a> {
     pub(crate) fn open(conn: &'a mut Connection) -> Result<Self> {
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        ensure!(
-            conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? == 1,
-            "foreign keys required"
-        );
+        conn.enable_foreign_keys()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch("
+        tx.execute_schema("
             CREATE TABLE IF NOT EXISTS account_credential_schema(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
             INSERT OR IGNORE INTO account_credential_schema(id,version) VALUES(1,1);
             CREATE TABLE IF NOT EXISTS local_accounts(id TEXT PRIMARY KEY,created INTEGER NOT NULL,auth_version INTEGER NOT NULL CHECK(auth_version>0));
@@ -397,7 +393,7 @@ impl<'a> AccountStore<'a> {
             CREATE TABLE IF NOT EXISTS local_account_limits(
                 bucket TEXT NOT NULL, subject BLOB NOT NULL CHECK(length(subject)=32), window INTEGER NOT NULL,
                 n INTEGER NOT NULL CHECK(n>0),expires INTEGER NOT NULL, PRIMARY KEY(bucket,subject,window));
-        ")?;
+        ", include_str!("storage/sql/account_schema.sql"))?;
         ensure!(
             tx.query_row(
                 "SELECT version FROM account_credential_schema WHERE id=1",

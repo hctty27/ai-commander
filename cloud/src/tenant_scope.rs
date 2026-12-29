@@ -2,6 +2,7 @@
 //! validate actual persisted session/access-token credentials and never accept
 //! a caller-chosen account ID as authority. Production routes and live agent
 //! connections must still be migrated to these typed boundaries.
+use crate::storage::{Connection, OptionalExtension, params};
 use crate::{
     account_auth::{AccountId, AccountStore},
     calls::RecordedCall,
@@ -11,7 +12,6 @@ use crate::{
     wire::{AccessMode, canonical_device_secret, digest},
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 pub(crate) struct BrowserPrincipal {

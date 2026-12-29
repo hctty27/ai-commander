@@ -217,7 +217,18 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('same shared DCR other account and other client unaffected',introspect(oldA)['active'] and introspect(A2)['active'] and introspect(onlyToken)['active'] and shared in clients(A) and set(clients(B))=={onlyB})
         check('revoked access, refresh, pending consent and already issued code denied',not introspect(Btoken)['active'] and refresh(Brefresh,shared)[0]==400 and decide(B,pendingB[0],pendingB[1])[0] in (400,403) and req('/token',form={'grant_type':'authorization_code','client_id':shared,'redirect_uri':redirect,'resource':resource,'code':code,'code_verifier':issued[3]})[0]==400)
         check('repeated revoke is generic absence',revoke_client(B,bcsrf,shared)[:2]==(404,{'error':'client_authorization_not_found'}))
-        stop(proc);proc=launch(tenant)
+        stop(proc);proc=None
+        pg_url=os.environ.get('AIC_TEST_PG_URL')
+        if pg_url:
+            pg={'AIC_DATABASE_BACKEND':'postgres','AIC_POSTGRES_URL':pg_url,'AIC_POSTGRES_TLS':'disable'}
+            env={k:v for k,v in os.environ.items() if not k.startswith('AIC_')}|pg
+            migrated=subprocess.run([str(BIN/'server'),'migrate-sqlite-to-postgres',str(relaydb),str(authdb)],env=env,capture_output=True,text=True,timeout=60)
+            assert migrated.returncode==0, migrated.stdout+migrated.stderr
+            check('both populated SQLite databases migrate atomically with verified rows','Both PostgreSQL schemas committed and verified' in migrated.stdout)
+            repeated=subprocess.run([str(BIN/'server'),'migrate-sqlite-to-postgres',str(relaydb),str(authdb)],env=env,capture_output=True,text=True,timeout=30)
+            check('migration refuses existing PostgreSQL data without overwrite',repeated.returncode!=0 and 'target schema already exists' in repeated.stderr)
+            tenant={**tenant,**pg}
+        proc=launch(tenant)
         check('restart preserves own client revocation and independent grants',not introspect(Btoken)['active'] and set(clients(B))=={onlyB} and shared in clients(A) and introspect(A2)['active'])
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])

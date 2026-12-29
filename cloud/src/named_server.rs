@@ -22,6 +22,7 @@ pub struct NamedServer {
     auth_db: PathBuf,
     binding: [u8; 32],
     tenant_mode: bool,
+    postgres: Option<crate::storage::PostgresConfig>,
 }
 
 fn required(key: &str) -> Result<String> {
@@ -232,9 +233,6 @@ impl NamedServer {
             oidc_secret != secret,
             "OIDC and introspection secrets must differ"
         );
-        let db = private_path(db)?;
-        let auth_db = private_path(&required("AIC_AUTH_DB")?)?;
-        ensure!(db != auth_db, "relay and OAuth databases must be separate");
         let tenant_mode = match std::env::var("AIC_TENANT_MODE") {
             Ok(v) => {
                 ensure!(v == "1", "invalid tenant mode");
@@ -242,6 +240,30 @@ impl NamedServer {
             }
             Err(std::env::VarError::NotPresent) => false,
             Err(e) => return Err(e.into()),
+        };
+        let postgres = match std::env::var("AIC_DATABASE_BACKEND").as_deref() {
+            Ok("sqlite") | Err(std::env::VarError::NotPresent) => {
+                absent(&[
+                    "AIC_POSTGRES_URL",
+                    "AIC_POSTGRES_TLS",
+                    "AIC_POSTGRES_CA_FILE",
+                ])?;
+                None
+            }
+            Ok("postgres") => {
+                ensure!(tenant_mode, "PostgreSQL requires tenant mode");
+                Some(crate::storage::PostgresConfig::from_env()?)
+            }
+            _ => anyhow::bail!("AIC_DATABASE_BACKEND must be sqlite or postgres"),
+        };
+        let (db, auth_db) = if postgres.is_none() {
+            let db = private_path(db)?;
+            let auth_db = private_path(&required("AIC_AUTH_DB")?)?;
+            ensure!(db != auth_db, "relay and OAuth databases must be separate");
+            (db, auth_db)
+        } else {
+            // PostgreSQL does not open or create SQLite files.
+            (PathBuf::new(), PathBuf::new())
         };
         if !tenant_mode {
             absent(&["AIC_ACCOUNT_REGISTRATION", "AIC_ACCOUNT_TEST_MAIL_DIR"])?;
@@ -267,6 +289,7 @@ impl NamedServer {
             auth_db,
             binding,
             tenant_mode,
+            postgres,
         })
     }
 
@@ -323,13 +346,18 @@ impl NamedServer {
                 static_client: &static_client,
                 static_redirect: &static_redirect,
             };
-            let (mut auth, prepared) = crate::oauth_db::AuthDb::open_tenant_prepare(
+            let (mut auth, prepared) = crate::oauth_db::AuthDb::open_tenant_prepare_backend(
                 &self.auth_db,
                 &legacy,
                 chrono::Utc::now().timestamp(),
+                self.postgres.as_ref(),
             )?;
-            let (mut relay_db, marker) =
-                crate::db::Db::open_tenant_prepare(&self.db, &prepared, &legacy)?;
+            let (mut relay_db, marker) = crate::db::Db::open_tenant_prepare_backend(
+                &self.db,
+                &prepared,
+                &legacy,
+                self.postgres.as_ref(),
+            )?;
             let ready = auth.finish_tenant(&relay_db, &prepared, &marker, &legacy)?;
             relay_db.set_tenant_ready(&ready)?;
             let issuer =

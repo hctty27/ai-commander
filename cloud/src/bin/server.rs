@@ -2,6 +2,19 @@ use ai_commander_cloud::relay::Relay;
 use anyhow::{Context, Result, ensure};
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("migrate-sqlite-to-postgres") {
+        let args: Vec<_> = std::env::args_os().collect();
+        ensure!(
+            args.len() == 4,
+            "usage: server migrate-sqlite-to-postgres /absolute/relay.sqlite /absolute/oauth.sqlite"
+        );
+        let relay = std::path::PathBuf::from(&args[2]);
+        let auth = std::path::PathBuf::from(&args[3]);
+        return tokio::task::spawn_blocking(move || {
+            ai_commander_cloud::migrate_sqlite_to_postgres(&relay, &auth)
+        })
+        .await?;
+    }
     let addr = std::env::args()
         .nth(1)
         .unwrap_or("127.0.0.1:8765".into())

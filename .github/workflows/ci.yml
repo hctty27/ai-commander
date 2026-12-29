@@ -119,6 +119,20 @@ jobs:
     if: needs.scope.outputs.cloud == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: aic_ci
+          POSTGRES_PASSWORD: aic_disposable_ci
+          POSTGRES_DB: aic_migrate
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U aic_ci -d aic_migrate"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
     defaults:
       run:
         working-directory: cloud
@@ -140,6 +154,19 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --lib
           cargo build --locked --bins
+
+      - name: Test fresh PostgreSQL and offline SQLite migration
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_POSTGRES_URL: postgresql://aic_ci:aic_disposable_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_fresh
+          AIC_TEST_PG_URL: postgresql://aic_ci:aic_disposable_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_migrate
+        run: |
+          set -euo pipefail
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci aic_fresh
+          cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci aic_device_migrate
+          AIC_POSTGRES_URL="postgresql://aic_ci:aic_disposable_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
+          python3 tests/tenant_account_http.py
 
   agent-windows:
     needs: scope

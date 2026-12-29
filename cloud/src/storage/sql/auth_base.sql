@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS auth_identity(id BIGINT PRIMARY KEY CHECK(id=1), identity BYTEA NOT NULL CHECK(length(identity)=32)); CREATE TABLE IF NOT EXISTS auth_tokens(kind BIGINT NOT NULL CHECK(kind BETWEEN 0 AND 2), hash BYTEA PRIMARY KEY CHECK(length(hash)=32), family TEXT NOT NULL, expires BIGINT NOT NULL);

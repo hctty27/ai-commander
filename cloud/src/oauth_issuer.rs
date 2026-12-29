@@ -679,7 +679,9 @@ impl AuthorizationServer {
                 issued: Utc::now().timestamp(),
             },
         );
-        let tokens = match std::env::var_os("AIC_AUTH_DB") {
+        let tokens = match std::env::var_os("AIC_AUTH_DB")
+            .or_else(|| tenant_db.as_ref().map(|_| std::ffi::OsString::new()))
+        {
             Some(path) => {
                 let mut binding = vec![
                     issuer.clone(),

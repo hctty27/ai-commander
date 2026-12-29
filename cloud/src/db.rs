@@ -1,12 +1,12 @@
 use crate::account_auth::AccountId;
 use crate::calls::RecordedCall;
 use crate::device_binding::DeviceBinding;
+use crate::storage::{Connection, OptionalExtension, params};
 use crate::support::Case;
 use crate::tenant_migration::{
     LegacyConfig, PreparedTenant, RelayMarker, TenantReady, finish_auth, migrate_relay,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, File, OpenOptions},
     os::fd::AsRawFd,
@@ -47,78 +47,90 @@ pub struct SavedDevice {
 }
 pub struct Db {
     conn: Connection,
-    _lock: File,
+    _lock: Option<File>,
     tenant_prepared: bool,
     tenant: Option<TenantReady>,
 }
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_inner(path, None, false)
+        Self::open_inner(path, None, false, None)
     }
     pub(crate) fn open_bound(path: &Path, binding: &[u8; 32]) -> Result<Self> {
-        Self::open_inner(path, Some(binding), false)
+        Self::open_inner(path, Some(binding), false, None)
     }
-    fn open_inner(path: &Path, binding: Option<&[u8; 32]>, tenant_prepared: bool) -> Result<Self> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let pm = fs::symlink_metadata(parent)?;
-        ensure!(
-            pm.is_dir()
-                && pm.uid() == unsafe { libc::geteuid() }
-                && pm.permissions().mode() & 0o077 == 0,
-            "database requires a private 0700 directory owned by server user"
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        let m = file.metadata()?;
-        ensure!(
-            m.is_file()
-                && m.uid() == unsafe { libc::geteuid() }
-                && m.permissions().mode() & 0o077 == 0
-                && m.nlink() == 1,
-            "database must be a private regular file"
-        );
-        ensure!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "relay database already used by another server"
-        );
-        let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL CHECK(length(token_hash)=32), revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, event_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS remote_calls(id TEXT PRIMARY KEY, created INTEGER NOT NULL, status TEXT NOT NULL, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS support_cases(id TEXT PRIMARY KEY, record_json TEXT NOT NULL);")?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))")?;
+    fn open_inner(
+        path: &Path,
+        binding: Option<&[u8; 32]>,
+        tenant_prepared: bool,
+        postgres: Option<&crate::storage::PostgresConfig>,
+    ) -> Result<Self> {
+        let (conn, file) = if let Some(config) = postgres {
+            (
+                Connection::postgres(config, crate::storage::Schema::Relay)?,
+                None,
+            )
+        } else {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let pm = fs::symlink_metadata(parent)?;
+            ensure!(
+                pm.is_dir()
+                    && pm.uid() == unsafe { libc::geteuid() }
+                    && pm.permissions().mode() & 0o077 == 0,
+                "database requires a private 0700 directory owned by server user"
+            );
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            let m = file.metadata()?;
+            ensure!(
+                m.is_file()
+                    && m.uid() == unsafe { libc::geteuid() }
+                    && m.permissions().mode() & 0o077 == 0
+                    && m.nlink() == 1,
+                "database must be a private regular file"
+            );
+            ensure!(
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+                "relay database already used by another server"
+            );
+            (Connection::open(path)?, Some(file))
+        };
+
+        conn.execute_schema("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL CHECK(length(token_hash)=32), revoked INTEGER NOT NULL CHECK(revoked IN (0,1))); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, event_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS remote_calls(id TEXT PRIMARY KEY, created INTEGER NOT NULL, status TEXT NOT NULL, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS support_cases(id TEXT PRIMARY KEY, record_json TEXT NOT NULL);", include_str!("storage/sql/relay_base.sql"))?;
+        conn.execute_schema("CREATE TABLE IF NOT EXISTS relay_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32))", include_str!("storage/sql/relay_identity.sql"))?;
         // A bound row is explicit and separate from legacy device records.
         // No public route creates or changes this row in this phase.
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT, access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1')));")?;
+        conn.execute_schema("CREATE TABLE IF NOT EXISTS device_bindings(device_id TEXT PRIMARY KEY REFERENCES devices(id), client_id TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL CHECK(epoch>0), wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1)), runtime_contract TEXT, access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1')));", include_str!("storage/sql/relay_bindings.sql"))?;
         // Existing dormant rows default to pending, never authenticated by a
         // legacy WSS handshake after migration.
-        let mut columns = conn.prepare("PRAGMA table_info(device_bindings)")?;
-        let names = columns
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(columns);
+        let names = conn.columns("device_bindings")?;
         if !names.iter().any(|name| name == "wire_pending") {
-            conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1));")?;
+            conn.execute_schema("ALTER TABLE device_bindings ADD COLUMN wire_pending INTEGER NOT NULL DEFAULT 1 CHECK(wire_pending IN (0,1));", include_str!("storage/sql/binding_pending.sql"))?;
         }
         if !names.iter().any(|name| name == "runtime_contract") {
-            conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN runtime_contract TEXT;")?;
+            conn.execute_schema(
+                "ALTER TABLE device_bindings ADD COLUMN runtime_contract TEXT;",
+                include_str!("storage/sql/binding_contract.sql"),
+            )?;
         }
         if !names.iter().any(|name| name == "access_mode") {
-            conn.execute_batch("ALTER TABLE device_bindings ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1'));")?;
+            conn.execute_schema("ALTER TABLE device_bindings ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'full_current_account_v1' CHECK(access_mode IN ('full_current_account_v1','full_linux_root_v1'));", include_str!("storage/sql/binding_access.sql"))?;
         }
         // Optional display metadata does not change the existing device or
         // binding row schema and is never an authorization input.
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_platforms(device_id TEXT PRIMARY KEY REFERENCES devices(id),platform TEXT NOT NULL CHECK(platform IN ('linux','windows')));")?;
+        conn.execute_schema("CREATE TABLE IF NOT EXISTS device_platforms(device_id TEXT PRIMARY KEY REFERENCES devices(id),platform TEXT NOT NULL CHECK(platform IN ('linux','windows')));", include_str!("storage/sql/device_platforms.sql"))?;
         // User-facing aliases are independent of the authenticated device identity.
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_aliases(device_id TEXT PRIMARY KEY REFERENCES devices(id),alias TEXT);")?;
+        conn.execute_schema("CREATE TABLE IF NOT EXISTS device_aliases(device_id TEXT PRIMARY KEY REFERENCES devices(id),alias TEXT);", include_str!("storage/sql/device_aliases.sql"))?;
         let orphaned: i64 = conn.query_row("SELECT count(*) FROM device_bindings b LEFT JOIN devices d ON d.id=b.device_id WHERE d.id IS NULL", [], |row| row.get(0))?;
         ensure!(orphaned == 0, "orphaned durable device binding");
-        use rusqlite::OptionalExtension;
+        use crate::storage::OptionalExtension;
         let existing = conn
             .query_row(
                 "SELECT identity FROM relay_identity WHERE id=1",
@@ -157,7 +169,15 @@ impl Db {
         prepared: &PreparedTenant,
         cfg: &LegacyConfig<'_>,
     ) -> Result<(Self, RelayMarker)> {
-        let mut db = Self::open_inner(path, Some(cfg.relay_identity), true)?;
+        Self::open_tenant_prepare_backend(path, prepared, cfg, None)
+    }
+    pub(crate) fn open_tenant_prepare_backend(
+        path: &Path,
+        prepared: &PreparedTenant,
+        cfg: &LegacyConfig<'_>,
+        postgres: Option<&crate::storage::PostgresConfig>,
+    ) -> Result<(Self, RelayMarker)> {
+        let mut db = Self::open_inner(path, Some(cfg.relay_identity), true, postgres)?;
         let marker = migrate_relay(&mut db.conn, prepared, cfg)?;
         Ok((db, marker))
     }
@@ -402,7 +422,7 @@ impl Db {
         )?;
         let mut rows = stmt
             .query_map([account.db()], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
         rows.reverse();
         Ok(rows)
     }
@@ -656,7 +676,7 @@ impl Db {
     // No update, token recovery, session or audit side effect.
     pub(crate) fn device_revoked(&self, id: Uuid, hash: &[u8; 32]) -> Result<Option<bool>> {
         self.legacy_only()?;
-        use rusqlite::OptionalExtension;
+        use crate::storage::OptionalExtension;
         let revoked: Option<i64> = self
             .conn
             .query_row(
