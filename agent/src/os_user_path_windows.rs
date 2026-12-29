@@ -15,7 +15,7 @@ use std::{
         io::{AsRawHandle, RawHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -165,6 +165,33 @@ impl Pin {
             "canonical OS-user ancestor must be an ordinary pinned directory"
         );
         Ok(pin)
+    }
+
+    fn check_final_name(&self) -> Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let expected = self.path.as_os_str().encode_wide();
+        let mut buf = vec![0; expected.clone().count() + 1];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                self.file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0,
+            )
+        } as usize;
+        ensure!(
+            n != 0 && n < buf.len() && expected.eq(buf[..n].iter().copied()),
+            "held read path changed"
+        );
+        Ok(())
+    }
+
+    fn single_link(&self) -> Result<bool> {
+        let mut info = ByHandleInfo::default();
+        if unsafe { GetFileInformationByHandle(self.file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(info.links == 1 && info.attributes & (DIRECTORY | REPARSE) == 0)
     }
 
     fn recheck(&self) -> Result<()> {
@@ -379,7 +406,23 @@ fn target_path(path: &Path, depth: usize, links: usize) -> Result<PathBuf> {
     }
 }
 
+fn recheck_chain(pins: &[Pin]) -> Result<()> {
+    let (last, ancestors) = pins.split_last().context("missing pinned directory")?;
+    for pin in ancestors {
+        ensure!(
+            file_id(pin.file.as_raw_handle())? == pin.id
+                && pin.file.metadata()?.file_attributes() & (DIRECTORY | REPARSE) == DIRECTORY,
+            "held read ancestor changed"
+        );
+    }
+    last.recheck()
+}
+
 fn pin_chain(directory: &Path) -> Result<Vec<Pin>> {
+    pin_chain_with_prefix(directory, &[])
+}
+
+fn pin_chain_with_prefix(directory: &Path, prefix: &[Pin]) -> Result<Vec<Pin>> {
     let mut ancestors: Vec<_> = directory.ancestors().collect();
     ancestors.reverse();
     let mut pins = Vec::with_capacity(ancestors.len());
@@ -387,7 +430,16 @@ fn pin_chain(directory: &Path) -> Result<Vec<Pin>> {
         if ancestor.as_os_str().is_empty() || !ancestor.is_absolute() {
             continue;
         }
-        pins.push(Pin::directory(ancestor)?);
+        if let Some(pin) = prefix.get(pins.len()).filter(|pin| pin.path == ancestor) {
+            pins.push(Pin {
+                path: pin.path.clone(),
+                file: pin.file.try_clone()?,
+                id: pin.id,
+                attributes: pin.attributes,
+            });
+        } else {
+            pins.push(Pin::directory(ancestor)?);
+        }
     }
     ensure!(
         pins.last().is_some_and(|pin| pin.path == directory),
@@ -445,6 +497,47 @@ fn rename_no_replace(source: &Pin, target_parent: &Dir, leaf: &Path) -> Result<(
     Ok(())
 }
 
+// This is a change-notification handle, not a file HANDLE. It must be
+// closed with FindCloseChangeNotification, including on failed snapshots.
+struct TreeWatch(usize);
+
+impl TreeWatch {
+    fn arm(path: &Path) -> Option<Self> {
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{
+                FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+                FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SECURITY,
+                FindFirstChangeNotificationW,
+            },
+        };
+        let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_SECURITY;
+        let h = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 1, filter) };
+        (h != INVALID_HANDLE_VALUE).then(|| Self(h as usize))
+    }
+
+    fn unchanged(&self) -> bool {
+        use windows_sys::Win32::{
+            Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject,
+        };
+        unsafe { WaitForSingleObject(self.0 as RawHandle, 0) == WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for TreeWatch {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(
+                self.0 as RawHandle,
+            );
+        }
+    }
+}
+
 struct Protected {
     path: PathBuf,
     pins: Vec<Pin>,
@@ -452,7 +545,8 @@ struct Protected {
 }
 
 pub(crate) struct PathGuard {
-    parent_pins: Vec<Pin>,
+    read_pin: Option<Pin>,
+    parent_pins: Arc<[Pin]>,
     expected_leaf: Option<FileId>,
     intent: OsUserPathIntent,
 }
@@ -465,6 +559,74 @@ pub(crate) struct OsUserPathContext {
     protected: Vec<Protected>,
     allowed_roots: Vec<PathBuf>,
     seen_protected_ids: Mutex<HashSet<FileId>>,
+    read_watches: Mutex<Option<Vec<TreeWatch>>>,
+}
+
+// Bound to one read invocation. A batch retains at most one parent chain;
+// every operand still needs its own named, no-follow, no-delete handle.
+pub(crate) struct ReadListingId(FileId);
+
+pub(crate) struct ReadScope<'a> {
+    ctx: &'a OsUserPathContext,
+    parent: Option<(Arc<[Pin]>, Dir)>,
+}
+
+impl ReadScope<'_> {
+    pub(crate) fn resolve(&mut self, path: &Path) -> Result<ResolvedOsUserPath> {
+        let requested = requested(&self.ctx.cwd, &self.ctx.home, path)?;
+        let effective = target_path(&requested, 0, 0)?;
+        self.ctx.check_allowed(&effective)?;
+        if effective.file_name().is_some()
+            && dos(&effective)? == requested
+            && self.ctx.is_disjoint_from_protected(&effective)
+            && let Ok(pin) = Pin::open_access(
+                &effective,
+                true,
+                windows_sys::Win32::Foundation::GENERIC_READ,
+            )
+            && pin.attributes & REPARSE == 0
+            && (pin.attributes & DIRECTORY != 0 || pin.single_link()?)
+        {
+            let parent_path = effective.parent().context("missing read parent")?;
+            if self
+                .parent
+                .as_ref()
+                .and_then(|(pins, _)| pins.last())
+                .is_none_or(|p| p.path != parent_path)
+            {
+                let pins = pin_chain_with_prefix(parent_path, &self.ctx.cwd_pins)?;
+                let dir = Dir::open_ambient_dir(parent_path, ambient_authority())?;
+                self.parent = Some((pins.into(), dir));
+            }
+            let (pins, dir) = self.parent.as_ref().context("missing read parent")?;
+            self.ctx.check_read_ids(&pin, pins)?;
+            return Ok(ResolvedOsUserPath {
+                requested,
+                parent_path: parent_path.to_owned(),
+                relative: PathBuf::from(effective.file_name().context("missing read leaf")?),
+                effective,
+                parent: dir.try_clone()?,
+                guard: PathGuard {
+                    parent_pins: pins.clone(),
+                    expected_leaf: Some(pin.id),
+                    intent: OsUserPathIntent::Target,
+                    read_pin: Some(pin),
+                },
+            });
+        }
+        self.ctx.resolve(path, OsUserPathIntent::Target)
+    }
+}
+
+impl PathGuard {
+    pub(crate) fn read_file(&self) -> Result<Option<cap_std::fs::File>> {
+        match &self.read_pin {
+            Some(pin) if pin.attributes & DIRECTORY == 0 => {
+                Ok(Some(cap_std::fs::File::from_std(pin.file.try_clone()?)))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 fn existing_id(path: &Path) -> Result<Option<FileId>> {
@@ -557,6 +719,7 @@ impl OsUserPathContext {
             protected: controls,
             allowed_roots: Vec::new(),
             seen_protected_ids: Mutex::new(ids),
+            read_watches: Mutex::new(None),
         })
     }
 
@@ -645,6 +808,146 @@ impl OsUserPathContext {
             "protected identity history exceeds bound"
         );
         Ok(seen.clone())
+    }
+
+    // Arm before enumerating. A signalled/failed watch is never reset in
+    // place: changes during a scan must also invalidate that scan. If a
+    // volume cannot be watched, use the full identity check on every read.
+    fn refresh_read_controls(&self) -> Result<()> {
+        let mut watches = self
+            .read_watches
+            .lock()
+            .map_err(|_| anyhow::anyhow!("control watch lock poisoned"))?;
+        // Explicit protected files can be atomically replaced without a
+        // directory watch signal. Recheck their current identity and every
+        // protected root even when all subtree notifications are quiet.
+        {
+            let mut ids = self
+                .seen_protected_ids
+                .lock()
+                .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
+            for control in &self.protected {
+                recheck_chain(&control.pins)?;
+                if !control.directory {
+                    let pin = Pin::open(&control.path, false)?;
+                    ensure!(
+                        pin.attributes & (DIRECTORY | REPARSE) == 0,
+                        "protected file changed type"
+                    );
+                    ids.insert(pin.id);
+                }
+            }
+            ensure!(
+                ids.len() <= MAX_PROTECTED_IDS,
+                "protected identity history exceeds bound"
+            );
+        }
+        if watches
+            .as_ref()
+            .is_some_and(|v| v.iter().all(TreeWatch::unchanged))
+        {
+            return Ok(());
+        }
+        *watches = None;
+        let armed = self
+            .protected
+            .iter()
+            .filter(|c| c.directory)
+            .map(|c| TreeWatch::arm(&c.path))
+            .collect::<Option<Vec<_>>>();
+        self.protected_ids()?;
+        ensure!(
+            armed
+                .as_ref()
+                .is_none_or(|v| v.iter().all(TreeWatch::unchanged)),
+            "control tree changed during snapshot"
+        );
+        *watches = armed;
+        Ok(())
+    }
+
+    pub(crate) fn begin_read(&self) -> Result<ReadScope<'_>> {
+        self.check_allowed(&self.cwd)?;
+        for pins in [&self.cwd_pins, &self.home_pins]
+            .into_iter()
+            .chain(self.protected.iter().map(|c| &c.pins))
+        {
+            recheck_chain(pins)?;
+        }
+        self.refresh_read_controls()?;
+        let ids = self
+            .seen_protected_ids
+            .lock()
+            .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
+        ensure!(
+            self.cwd_pins.iter().all(|p| !ids.contains(&p.id)),
+            "protected cwd identity refused"
+        );
+        Ok(ReadScope {
+            ctx: self,
+            parent: None,
+        })
+    }
+
+    fn check_read_ids(&self, pin: &Pin, pins: &[Pin]) -> Result<()> {
+        let seen = self
+            .seen_protected_ids
+            .lock()
+            .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
+        ensure!(
+            !seen.contains(&pin.id) && pins.iter().all(|p| !seen.contains(&p.id)),
+            "protected read identity refused"
+        );
+        Ok(())
+    }
+
+    // Only direct single-link files under an already pinned, disjoint directory
+    // use this path. Aliases, directories and hard links need full resolution.
+    pub(crate) fn ordinary_child(
+        &self,
+        current: &ResolvedOsUserPath,
+        name: &std::ffi::OsStr,
+    ) -> Result<Option<ReadListingId>> {
+        let Some(parent) = &current.guard.read_pin else {
+            return Ok(None);
+        };
+        if parent.attributes & DIRECTORY == 0
+            || name.to_str().is_none_or(|s| normal_component(s).is_err())
+        {
+            return Ok(None);
+        }
+        let path = current.effective.join(name);
+        if path.components().count() > MAX_PATH_COMPONENTS || path.as_os_str().len() > 32_767 {
+            return Ok(None);
+        }
+        let Ok(pin) = Pin::open(&path, true) else {
+            return Ok(None);
+        };
+        if !pin.single_link()?
+            || self
+                .seen_protected_ids
+                .lock()
+                .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?
+                .contains(&pin.id)
+        {
+            return Ok(None);
+        }
+        pin.recheck()?;
+        pin.check_final_name()?;
+        Ok(Some(ReadListingId(pin.id)))
+    }
+
+    pub(crate) fn validate_list_ids(&self, listed: &[ReadListingId]) -> Result<()> {
+        self.refresh_read_controls()?;
+        let seen = self
+            .seen_protected_ids
+            .lock()
+            .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
+        ensure!(
+            listed.iter().all(|id| !seen.contains(&id.0)),
+            "listed file became protected during read"
+        );
+        Ok(())
     }
 
     pub(crate) fn resolve(
@@ -781,7 +1084,8 @@ impl OsUserPathContext {
             parent,
             relative,
             guard: PathGuard {
-                parent_pins,
+                read_pin: None,
+                parent_pins: parent_pins.into(),
                 expected_leaf,
                 intent,
             },
@@ -894,7 +1198,7 @@ impl OsUserPathContext {
             pin.recheck()?;
         }
         let protected = self.protected_ids()?;
-        for pin in &resolved.guard.parent_pins {
+        for pin in resolved.guard.parent_pins.iter() {
             pin.recheck()?;
             ensure!(
                 !protected.contains(&pin.id),
@@ -918,6 +1222,26 @@ impl OsUserPathContext {
     /// recheck fails. A mutation must instead bind its actual opened target
     /// and use the existing atomic kernel; path pre/post alone cannot undo I/O.
     pub(crate) fn revalidate(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
+        if let Some(pin) = &resolved.guard.read_pin {
+            let pins = &resolved.guard.parent_pins;
+            let parent = pins.last().context("missing read parent")?;
+            ensure!(
+                file_id(resolved.parent.as_raw_handle())? == parent.id,
+                "read parent changed"
+            );
+            self.check_allowed(&resolved.effective)?;
+            recheck_chain(&self.cwd_pins)?;
+            recheck_chain(&self.home_pins)?;
+            self.refresh_read_controls()?;
+            recheck_chain(pins)?;
+            pin.recheck()?;
+            ensure!(
+                pin.attributes & DIRECTORY != 0 || pin.single_link()?,
+                "read link changed"
+            );
+            pin.check_final_name()?;
+            return self.check_read_ids(pin, pins);
+        }
         self.revalidate_parent(resolved)?;
         let current = self.resolve(&resolved.requested, resolved.guard.intent)?;
         ensure!(

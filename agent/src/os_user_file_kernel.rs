@@ -7,6 +7,11 @@ use crate::os_user_path::{OsUserPathContext, OsUserPathIntent, ResolvedOsUserPat
 mod checked_kernel;
 pub(crate) use checked_kernel::{CheckedNativeCall, LocalOsUserKernel, OsUserKernel};
 
+#[cfg(windows)]
+fn held_read_tool(name: &str) -> bool {
+    matches!(name, "read_file" | "read_multiple_files" | "list_directory")
+}
+
 impl Executor {
     // Private, only called by a checked local kernel/proof. This is not
     // a legacy root grant: the view contains exactly one resolved binding.
@@ -89,12 +94,19 @@ impl Executor {
             "nested held view not allowed"
         );
         ensure!(self.root == ctx.cwd(), "OS-account context cwd changed");
+        #[cfg(windows)]
+        let mut reads = held_read_tool(name).then(|| ctx.begin_read()).transpose()?;
+        #[cfg(windows)]
+        let mut resolve = |path: &str| match &mut reads {
+            Some(scope) => scope.resolve(Path::new(path)),
+            None => ctx.resolve(Path::new(path), OsUserPathIntent::Target),
+        };
+        #[cfg(not(windows))]
+        let resolve = |path: &str| ctx.resolve(Path::new(path), OsUserPathIntent::Target);
         if name == "read_multiple_files" {
             return self.read_multi_with(args, |path, read_args, allow_shrink| {
-                // A batch never obtains a common broad parent capability.
-                // Resolve and retain each individual operand through its
-                // read, then discard unsafe/unverifiable results.
-                let resolved = ctx.resolve(Path::new(path), OsUserPathIntent::Target)?;
+                // The view remains bound to one operand even when siblings share pins.
+                let resolved = resolve(path)?;
                 ctx.revalidate(&resolved)?;
                 let view = self.held_os_user_view(&resolved, path)?;
                 let result = held_read_local_typed(ctx, &resolved, &view, read_args, allow_shrink)?;
@@ -119,7 +131,7 @@ impl Executor {
             !(name == "read_file" && args["isUrl"].as_bool() == Some(true)),
             "URL read is not a local held path"
         );
-        let resolved = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
+        let resolved = resolve(input)?;
         ctx.revalidate(&resolved)?;
         let view = self.held_os_user_view(&resolved, input)?;
         let p = &resolved.relative;
@@ -570,6 +582,10 @@ fn held_read_local_typed(
     Option<crate::excel_read::SheetExample>,
 )> {
     let p = &resolved.relative;
+    #[cfg(windows)]
+    if let Some(file) = resolved.guard.read_file()? {
+        return view.read_local_with_file(args, allow_shrink, Some(file));
+    }
     if !resolved.parent.metadata(p)?.is_dir() {
         return view.read_local_typed(args, allow_shrink);
     }
@@ -656,15 +672,33 @@ fn held_walk(
     } else {
         total.min(100)
     };
+    #[cfg(windows)]
+    let mut children = None;
+    #[cfg(windows)]
+    let mut listed = Vec::new();
     for name in names.into_iter().take(take) {
         if rows.len() >= file_view::MAX_ENTRIES {
             rows.push("[WARNING] directory listing reached bounded result limit".into());
+            #[cfg(windows)]
+            ctx.validate_list_ids(&listed)?;
             return Ok(());
         }
-        let path = current.requested.join(&name);
-        let Ok(child) = ctx.resolve(&path, OsUserPathIntent::Target) else {
+        #[cfg(windows)]
+        if let Some(id) = ctx.ordinary_child(current, &name)? {
+            listed.push(id);
+            rows.push(format!("[FILE] {}", display.join(name).display()));
             continue;
-        };
+        }
+        let path = current.requested.join(&name);
+        #[cfg(windows)]
+        let child = match &mut children {
+            Some(scope) => scope,
+            None => children.insert(ctx.begin_read()?),
+        }
+        .resolve(&path);
+        #[cfg(not(windows))]
+        let child = ctx.resolve(&path, OsUserPathIntent::Target);
+        let Ok(child) = child else { continue };
         ctx.revalidate(&child)?;
         let Ok(metadata) = child.parent.metadata(&child.relative) else {
             continue;
@@ -680,6 +714,8 @@ fn held_walk(
         }
         ctx.revalidate(&child)?;
         if rows.len() > file_view::MAX_ENTRIES {
+            #[cfg(windows)]
+            ctx.validate_list_ids(&listed)?;
             return Ok(());
         }
     }
@@ -694,6 +730,8 @@ fn held_walk(
             "[WARNING] {label}: directory count exceeded bounded scan limit"
         ));
     }
+    #[cfg(windows)]
+    ctx.validate_list_ids(&listed)?;
     ctx.revalidate(current)?;
     Ok(())
 }
@@ -723,6 +761,114 @@ mod tests {
             }
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_scope_rechecks_links_history_and_replacements() -> Result<()> {
+        let fixture = Fixture {
+            base: std::env::temp_dir().join(format!("aic-reads-{}", uuid::Uuid::new_v4())),
+            owned: true,
+        };
+        let root = &fixture.base;
+        let work = root.join("work");
+        let private = root.join("control");
+        fs::create_dir_all(&work)?;
+        fs::create_dir(&private)?;
+        let file = work.join("ordinary.txt");
+        fs::write(&file, "original")?;
+        let control_file = root.join("explicit-control.txt");
+        fs::write(&control_file, "PRIVATE")?;
+        let ctx = OsUserPathContext::new(&work, root, &[private.clone(), control_file.clone()])?
+            .with_allowed_roots(std::slice::from_ref(&work))?;
+        let exec = Executor::for_os_user(ctx.cwd(), ctx.home(), false)?;
+        let call = |name, args| exec.invoke_held_os_user_file(&ctx, name, &args);
+        let listing = || call("list_directory", json!({"path":work, "depth":1}));
+        assert_eq!(listing()["content"][0]["text"], "[FILE] ordinary.txt");
+        let transient = private.join("transient.txt");
+        fs::write(&transient, "PRIVATE")?;
+        assert_eq!(listing()["content"][0]["text"], "[FILE] ordinary.txt");
+        fs::rename(&transient, work.join("former-control.txt"))?;
+        let junction = work.join("private-dir");
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&private)
+            .output()?;
+        assert!(status.status.success());
+        let secret = private.join("new.txt");
+        fs::write(&secret, "PRIVATE")?;
+        let alias = work.join("hidden.txt");
+        fs::hard_link(&secret, &alias)?;
+        fs::hard_link(&file, work.join("allowed.txt"))?;
+        assert_eq!(
+            listing()["content"][0]["text"],
+            "[FILE] allowed.txt\n[FILE] ordinary.txt"
+        );
+        fs::remove_file(&secret)?;
+        let batch = call("read_multiple_files", json!({"paths":[file, alias, file]}));
+        assert!(!batch.to_string().contains("PRIVATE"));
+        assert_eq!(batch.to_string().matches("original").count(), 2);
+        assert_eq!(call("read_file", json!({"path":alias}))["isError"], true);
+        fs::remove_file(work.join("allowed.txt"))?;
+        let mut scope = ctx.begin_read()?;
+        // Hosted Windows temp paths can use an 8.3 alias. The optimized
+        // no-alias path requires the exact canonical spelling; keep the
+        // earlier calls testing safe resolution of the supplied spelling.
+        let held = scope.resolve(&file.canonicalize()?)?;
+        ctx.revalidate(&held)?;
+        assert!(
+            held.guard.read_file()?.is_some(),
+            "canonical ordinary file must use the held read handle"
+        );
+        // Explicit file controls do not necessarily live under a watched
+        // directory. A replacement must be observed at after-read recheck,
+        // even if all directory watches are quiet.
+        let staged_control = root.join("staged-control.txt");
+        fs::write(&staged_control, "PRIVATE REPLACEMENT")?;
+        fs::remove_file(&control_file)?;
+        fs::rename(&staged_control, &control_file)?;
+        ctx.revalidate(&held)?;
+        let former = work.join("former-explicit.txt");
+        fs::rename(&control_file, &former)?;
+        fs::write(&control_file, "PRIVATE NEW")?;
+        assert_eq!(call("read_file", json!({"path":former}))["isError"], true);
+        assert!(!listing().to_string().contains("former-explicit"));
+        let list_candidate = work.join("listed-then-protected.txt");
+        fs::write(&list_candidate, "ordinary before control replacement")?;
+        let held_dir = scope.resolve(&work.canonicalize()?)?;
+        let listed = ctx
+            .ordinary_child(&held_dir, list_candidate.file_name().unwrap())?
+            .context("expected fast-listed ordinary file")?;
+        fs::remove_file(&control_file)?;
+        fs::rename(&list_candidate, &control_file)?;
+        assert!(ctx.validate_list_ids(&[listed]).is_err());
+        let renamed = work.join("renamed.txt");
+        if fs::rename(&file, &renamed).is_ok() {
+            fs::write(&file, "replacement")?;
+            assert!(ctx.revalidate(&held).is_err());
+        } else {
+            ctx.revalidate(&held)?;
+        }
+        drop(held);
+        fs::write(&file, "new contents")?;
+        let read = call("read_file", json!({"path":file}));
+        assert!(read.to_string().contains("new contents"));
+        let sub = work.join("nested");
+        fs::create_dir(&sub)?;
+        fs::write(sub.join("leaf.txt"), "inside")?;
+        fs::write(private.join("private.txt"), "PRIVATE")?;
+        let nested = call("list_directory", json!({"path":work, "depth":2}));
+        let rows = nested["content"][0]["text"]
+            .as_str()
+            .context("missing listing")?;
+        assert!(rows.contains(r"[FILE] nested\leaf.txt"), "{rows}");
+        assert!(
+            !rows.contains("private")
+                && !rows.contains("hidden")
+                && !rows.contains("former-control")
+        );
+        Ok(())
+    }
+
     fn fixture() -> Result<Fixture> {
         #[cfg(windows)]
         {

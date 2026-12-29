@@ -251,6 +251,11 @@ impl NativeExecutionCore {
                 self.capabilities().contains(&call.tool()),
                 "OS-account tool not yet supported by the verified native kernel"
             );
+            #[cfg(windows)]
+            if held_read_tool(call.tool()) {
+                // The read scope checks the pinned cwd together with the control inventory.
+                return Ok(());
+            }
             let cwd = self
                 .context
                 .resolve(self.context.cwd(), OsUserPathIntent::Target)?;

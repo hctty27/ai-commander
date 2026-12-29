@@ -2136,9 +2136,26 @@ impl Executor {
         Option<Value>,
         Option<crate::excel_read::SheetExample>,
     )> {
+        self.read_local_with_file(a, allow_excel_shrink, None)
+    }
+
+    fn read_local_with_file(
+        &self,
+        a: &Value,
+        allow_excel_shrink: bool,
+        opened: Option<cap_std::fs::File>,
+    ) -> Result<(
+        Value,
+        String,
+        Option<Value>,
+        Option<crate::excel_read::SheetExample>,
+    )> {
         let path = a["path"].as_str().context("missing path")?;
         let p = self.relative(path)?;
-        let metadata = self.dir.metadata(&p)?;
+        let metadata = match &opened {
+            Some(file) => file.metadata()?,
+            None => self.dir.metadata(&p)?,
+        };
         if let Some(value) = a.get("isUrl") {
             ensure!(value.is_boolean(), "isUrl must be boolean");
         }
@@ -2168,8 +2185,10 @@ impl Executor {
         }
         // Unix ordinary reads already canonicalize/open once. Keep that
         // capability-relative target and its held file for both format
-        // selection and bytes. Windows retains its existing dispatch.
-        let (resolved, held) = if cfg!(unix) {
+        // selection and bytes. Native Windows reads already hold the checked file.
+        let (resolved, held) = if opened.is_some() {
+            (None, opened)
+        } else if cfg!(unix) {
             let (target, file) = file_view::open_regular_target(&self.dir, &p)?;
             (Some(target), Some(file))
         } else {

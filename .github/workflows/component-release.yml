@@ -148,6 +148,31 @@ jobs:
             python cloud/scripts/package_cloud.py pack "${args[@]}" --bin-dir "$(dirname "$b")"
             python cloud/scripts/package_cloud.py verify "${args[@]}" --record "$RUNNER_TEMP/dist/linux-server.record.json"
           else exit 1; fi
+      - name: Verify and benchmark published Windows v0.3.10 against exact release candidate
+        if: matrix.component == 'windows-agent' && matrix.version == 'v0.3.11'
+        working-directory: agent
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $baseline=Join-Path $env:RUNNER_TEMP 'windows-perf-baseline'
+          New-Item -ItemType Directory -Path $baseline | Out-Null
+          $archive=Join-Path $baseline 'agent.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/hctty27/ai-commander/releases/download/windows-agent-v0.3.10/ai-commander-v0.3.10-windows-x64-agent.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine '165bf0cc10bc9142949fe502214635e6c2ad1d21b113c1da54eaef8fb2aa394a') {throw 'Published exact baseline archive digest mismatch'}
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $baseline 'expanded')
+          $expanded=Join-Path $baseline 'expanded'
+          $entry=@(Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter 'agent.exe')
+          if ($entry.Count -ne 1) {throw 'Expected exactly one baseline agent'}
+          $pin=@(Get-Content -LiteralPath (Join-Path $entry[0].Directory.FullName 'SHA256SUMS') | Where-Object {$_ -match '^[a-fA-F0-9]{64} [ *]agent\.exe$'})
+          if ($pin.Count -ne 1 -or (Get-FileHash -LiteralPath $entry[0].FullName -Algorithm SHA256).Hash -ine $pin[0].Substring(0,64)) {throw 'Baseline inner Agent digest mismatch'}
+          if ((& $entry[0].FullName version) -cne 'AI Commander v0.3.10') {throw 'Baseline binary version mismatch'}
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -Baseline $entry[0].FullName -BenchmarkOutput (Join-Path $env:RUNNER_TEMP 'windows-read-benchmark.json')
+      - uses: actions/upload-artifact@v4
+        if: matrix.component == 'windows-agent' && matrix.version == 'v0.3.11'
+        with:
+          name: windows-read-benchmark
+          path: ${{ runner.temp }}/windows-read-benchmark.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: component-package-${{ matrix.component }}

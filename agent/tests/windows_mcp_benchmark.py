@@ -1,0 +1,156 @@
+"""Windows release stdio benchmark. Redirect stdout to retain the raw JSON samples."""
+import argparse
+import ctypes
+from ctypes import wintypes
+import json
+import math
+import os
+import platform
+import statistics
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+
+def fixture(root):
+    files = root / 'files'
+    files.mkdir(exist_ok=True)
+    paths = [files / f'item{i:03}.txt' for i in range(100)]
+    texts = ['\n'.join(f'file{i} line{n}' for n in range(40)) for i in range(100)]
+    for path, text in zip(paths, texts):
+        path.write_bytes(text.encode())
+    return files, paths, texts
+
+
+def measure(exe, root, rounds):
+    files, paths, texts = fixture(root.resolve(strict=True))
+    start = time.perf_counter_ns()
+    with subprocess.Popen([exe, 'mcp', '--confirm-local-os-user-access', '--cwd', root,
+                           '--allow-dir', root], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        counter = 0
+
+        def rpc(method, params):
+            nonlocal counter
+            counter += 1
+            msg = dict(jsonrpc='2.0', method=method, params=params)
+            if method != 'notifications/initialized':
+                msg['id'] = counter
+            proc.stdin.write(json.dumps(msg).encode() + b'\n')
+            proc.stdin.flush()
+            if 'id' in msg:
+                reply = json.loads(proc.stdout.readline())
+                assert reply['id'] == counter and 'result' in reply, reply
+                assert not reply['result'].get('isError'), reply
+                return reply['result']
+
+        info = rpc('initialize', dict(protocolVersion='2025-11-25', capabilities={},
+                                      clientInfo=dict(name='windows-bench', version='1')))
+        result = dict(version=info['serverInfo']['version'], startup_ms=(time.perf_counter_ns()-start)/1e6)
+        rpc('notifications/initialized', {})
+        cases = [
+            ('read_file', dict(path=str(paths[0]), length=32)),
+            ('read_multiple_files', dict(paths=list(map(str, paths[:10])))),
+            ('list_directory', dict(path=str(files), depth=1)),
+        ]
+        samples = {name: [] for name, _ in cases}
+        for i in range(rounds + 1):
+            for name, args in cases:
+                before = time.perf_counter_ns()
+                value = rpc('tools/call', dict(name=name, arguments=args))
+                ms = (time.perf_counter_ns() - before) / 1e6
+                if i == 0 and name == "read_file":
+                    result["first_read_ms"] = (time.perf_counter_ns() - start) / 1e6
+                parts = [c['text'] for c in value['content']]
+                if name == 'read_file':
+                    assert len(parts) == 1 and parts[0].split('\n\n', 1)[1] == '\n'.join(texts[0].splitlines()[:32])
+                elif name == 'read_multiple_files':
+                    assert len(parts) == 11
+                    for j, part in enumerate(parts[1:]):
+                        assert str(paths[j]) in part and part.split('\n\n', 1)[1] == texts[j]
+                else:
+                    assert sorted('\n'.join(parts).splitlines()) == [f'[FILE] {p.name}' for p in paths]
+                if i:
+                    samples[name].append(ms)
+        # Query the exact child handle directly, without another process or
+        # relying on inherited PATH (ordinary-account fixtures isolate it).
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+        query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        query.restype = wintypes.BOOL
+        if not query(int(proc._handle), ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        result["working_set_bytes"] = counters.WorkingSetSize
+        result["peak_working_set_bytes"] = counters.PeakWorkingSetSize
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+    result['samples_ms'] = samples
+    result['median_ms'] = {k: statistics.median(v) for k, v in samples.items()}
+    result['p95_ms'] = {k: sorted(v)[math.ceil(len(v)*0.95)-1] for k, v in samples.items()}
+    return result
+
+
+def compare(baseline, candidate, root, rounds, launches):
+    # Both binaries run under the same ordinary Windows token and exact files.
+    # Alternate launch order each pair; no fixed machine-dependent latency limit.
+    reports = {"baseline": [], "candidate": []}
+    exes = {"baseline": baseline, "candidate": candidate}
+    for i in range(launches):
+        order = ("baseline", "candidate") if i % 2 == 0 else ("candidate", "baseline")
+        for key in order:
+            reports[key].append(measure(exes[key], root, rounds))
+    summary = {}
+    for key, runs in reports.items():
+        assert len({r["version"] for r in runs}) == 1
+        samples = {case: [x for run in runs for x in run["samples_ms"][case]]
+                   for case in runs[0]["samples_ms"]}
+        summary[key] = {
+            "version": runs[0]["version"],
+            "p50_ms": {case: statistics.median(v) for case, v in samples.items()},
+            "p95_ms": {case: sorted(v)[math.ceil(len(v)*.95)-1] for case, v in samples.items()},
+            "startup_ms": statistics.median(r["startup_ms"] for r in runs),
+            "first_read_ms": statistics.median(r["first_read_ms"] for r in runs),
+            "working_set_bytes": statistics.median(r["working_set_bytes"] for r in runs),
+            "peak_working_set_bytes": statistics.median(r["peak_working_set_bytes"] for r in runs),
+        }
+    assert summary["baseline"]["version"].lstrip("v") == "0.3.10", summary
+    assert summary["candidate"]["version"].lstrip("v") == "0.3.11", summary
+    return {"host": platform.platform(), "cpu_count": os.cpu_count(),
+            "rounds_per_launch": rounds, "launches_per_version": launches,
+            "summary": summary, "raw": reports}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--exe', type=Path, default=Path(__file__).resolve().parents[1] / 'target/release/agent.exe')
+    parser.add_argument('--rounds', type=int, default=5)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--launches", type=int, default=3)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument('--check', action='store_true', help='Fail above the first Windows latency targets')
+    args = parser.parse_args()
+    if not __debug__ or args.rounds < 1 or args.launches < 1:
+        parser.error('Requires enabled assertions and at least one timed round')
+    with tempfile.TemporaryDirectory() as tmp:
+        if args.baseline:
+            report = compare(args.baseline.resolve(strict=True), args.exe.resolve(strict=True), Path(tmp), args.rounds, args.launches)
+        else:
+            report = measure(args.exe.resolve(strict=True), Path(tmp), args.rounds)
+    payload = json.dumps(report, indent=2)
+    if args.output:
+        args.output.write_text(payload, encoding="utf8")
+        print("WINDOWS_BENCHMARK_SUMMARY " + json.dumps(report["summary"], separators=(",", ":")))
+    else:
+        print(payload)
+    if args.check and not args.baseline:
+        for key, limit in [('read_file', 3), ('read_multiple_files', 10), ('list_directory', 20)]:
+            assert report['median_ms'][key] < limit, f'{key} median must be below {limit} ms'
