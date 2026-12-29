@@ -1,10 +1,28 @@
 //! A single authenticated private-LAN transfer. No internet listener, probing,
 //! persistent socket, path negotiation, or destination commit happens here.
-use crate::{file_transfer_kernel::TransferKernel, wire::{DirectEndpoint, DirectStatus}};
-use anyhow::{anyhow, bail, ensure, Context, Result};
-use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned, pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName}};
-use std::{io::{self, Read, Write}, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use crate::{
+    file_transfer_kernel::TransferKernel,
+    wire::{DirectEndpoint, DirectStatus},
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+};
+use std::{
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -26,7 +44,11 @@ const FAILED: u8 = 3;
 const CANCELLED: u8 = 4;
 
 #[derive(Clone)]
-struct Metadata { size: u64, sha256: String, offset: u64 }
+struct Metadata {
+    size: u64,
+    sha256: String,
+    offset: u64,
+}
 trait TransferIo: Send + 'static {
     fn metadata(&self) -> Result<Metadata>;
     fn source(&self) -> bool;
@@ -35,13 +57,26 @@ trait TransferIo: Send + 'static {
 }
 impl TransferIo for TransferKernel {
     fn metadata(&self) -> Result<Metadata> {
-        ensure!(!self.is_finished() && !self.is_cancelled(), "direct transfer is not active");
+        ensure!(
+            !self.is_finished() && !self.is_cancelled(),
+            "direct transfer is not active"
+        );
         let m = self.status().context("direct transfer is not open")?;
-        Ok(Metadata { size: m.size, sha256: m.sha256.clone(), offset: m.offset })
+        Ok(Metadata {
+            size: m.size,
+            sha256: m.sha256.clone(),
+            offset: m.offset,
+        })
     }
-    fn source(&self) -> bool { !self.is_destination() }
-    fn read(&mut self, offset: u64, limit: u32) -> Result<Vec<u8>> { TransferKernel::read(self, offset, limit) }
-    fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<u64> { TransferKernel::write(self, offset, bytes) }
+    fn source(&self) -> bool {
+        !self.is_destination()
+    }
+    fn read(&mut self, offset: u64, limit: u32) -> Result<Vec<u8>> {
+        TransferKernel::read(self, offset, limit)
+    }
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<u64> {
+        TransferKernel::write(self, offset, bytes)
+    }
 }
 
 /// The worker owns its listener/connection; cancellation waits for worker exit,
@@ -57,7 +92,9 @@ impl DirectTask {
             COMPLETE => DirectStatus::Complete,
             FAILED => DirectStatus::Failed,
             CANCELLED => DirectStatus::Cancelled,
-            p if self.worker.as_ref().is_some_and(JoinHandle::is_finished) && p <= ACTIVE => DirectStatus::Failed,
+            p if self.worker.as_ref().is_some_and(JoinHandle::is_finished) && p <= ACTIVE => {
+                DirectStatus::Failed
+            }
             ACTIVE => DirectStatus::Active,
             _ => DirectStatus::Pending,
         }
@@ -66,7 +103,9 @@ impl DirectTask {
     pub fn cancel(&mut self) -> Result<()> {
         self.cancelled.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| anyhow!("direct transfer worker panicked"))?;
+            worker
+                .join()
+                .map_err(|_| anyhow!("direct transfer worker panicked"))?;
         }
         if self.state.load(Ordering::Acquire) <= ACTIVE {
             self.state.store(CANCELLED, Ordering::Release);
@@ -74,28 +113,57 @@ impl DirectTask {
         Ok(())
     }
 }
-impl Drop for DirectTask { fn drop(&mut self) { let _ = self.cancel(); } }
+impl Drop for DirectTask {
+    fn drop(&mut self) {
+        let _ = self.cancel();
+    }
+}
 
-struct WorkerControl { state: Arc<AtomicU8>, cancel: Arc<AtomicBool>, deadline: Instant }
+struct WorkerControl {
+    state: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+}
 impl WorkerControl {
     fn check(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Ordering::Acquire), "direct transfer cancelled");
+        ensure!(
+            !self.cancel.load(Ordering::Acquire),
+            "direct transfer cancelled"
+        );
         ensure!(Instant::now() < self.deadline, "direct transfer timed out");
         Ok(())
     }
-    fn active(&self) { self.state.store(ACTIVE, Ordering::Release); }
+    fn active(&self) {
+        self.state.store(ACTIVE, Ordering::Release);
+    }
 }
 fn spawn(work: impl FnOnce(&WorkerControl) -> Result<()> + Send + 'static) -> Result<DirectTask> {
     let state = Arc::new(AtomicU8::new(PENDING));
     let cancelled = Arc::new(AtomicBool::new(false));
-    let control = WorkerControl { state: Arc::clone(&state), cancel: Arc::clone(&cancelled), deadline: Instant::now() + SESSION_TIMEOUT };
-    let worker = thread::Builder::new().name("aic-direct-transfer".into()).spawn(move || {
-        // Errors deliberately never log the secret, path, certificate or endpoint.
-        let success = work(&control).is_ok();
-        let status = if control.cancel.load(Ordering::Acquire) { CANCELLED } else if success { COMPLETE } else { FAILED };
-        control.state.store(status, Ordering::Release);
-    })?;
-    Ok(DirectTask { state, cancelled, worker: Some(worker) })
+    let control = WorkerControl {
+        state: Arc::clone(&state),
+        cancel: Arc::clone(&cancelled),
+        deadline: Instant::now() + SESSION_TIMEOUT,
+    };
+    let worker = thread::Builder::new()
+        .name("aic-direct-transfer".into())
+        .spawn(move || {
+            // Errors deliberately never log the secret, path, certificate or endpoint.
+            let success = work(&control).is_ok();
+            let status = if control.cancel.load(Ordering::Acquire) {
+                CANCELLED
+            } else if success {
+                COMPLETE
+            } else {
+                FAILED
+            };
+            control.state.store(status, Ordering::Release);
+        })?;
+    Ok(DirectTask {
+        state,
+        cancelled,
+        worker: Some(worker),
+    })
 }
 
 fn fixture_loopback() -> bool {
@@ -107,7 +175,9 @@ fn fixture_loopback() -> bool {
 fn usable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || (fixture_loopback() && ip.is_loopback()),
-        IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00 || (fixture_loopback() && ip.is_loopback()),
+        IpAddr::V6(ip) => {
+            (ip.segments()[0] & 0xfe00) == 0xfc00 || (fixture_loopback() && ip.is_loopback())
+        }
     }
 }
 fn host_ipv4(ip: Ipv4Addr) -> bool {
@@ -119,21 +189,37 @@ fn host_ipv6(ip: Ipv6Addr) -> bool {
     ip.segments()[4..].iter().any(|n| *n != 0)
 }
 fn same_lan(local: IpAddr, peer: IpAddr) -> bool {
-    if !usable(local) || !usable(peer) { return false; }
+    if !usable(local) || !usable(peer) {
+        return false;
+    }
     match (local, peer) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => host_ipv4(a) && host_ipv4(b) && a.octets()[..3] == b.octets()[..3],
-        (IpAddr::V6(a), IpAddr::V6(b)) => host_ipv6(a) && host_ipv6(b) && a.segments()[..4] == b.segments()[..4],
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            host_ipv4(a) && host_ipv4(b) && a.octets()[..3] == b.octets()[..3]
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            host_ipv6(a) && host_ipv6(b) && a.segments()[..4] == b.segments()[..4]
+        }
         _ => false,
     }
 }
 fn decode_secret(secret: &str) -> Result<[u8; SECRET_BYTES]> {
     ensure!(secret.len() == 43, "invalid direct credential");
-    let bytes = URL_SAFE_NO_PAD.decode(secret).map_err(|_| anyhow!("invalid direct credential"))?;
-    ensure!(URL_SAFE_NO_PAD.encode(&bytes) == secret, "invalid direct credential");
-    bytes.try_into().map_err(|_| anyhow!("invalid direct credential"))
+    let bytes = URL_SAFE_NO_PAD
+        .decode(secret)
+        .map_err(|_| anyhow!("invalid direct credential"))?;
+    ensure!(
+        URL_SAFE_NO_PAD.encode(&bytes) == secret,
+        "invalid direct credential"
+    );
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("invalid direct credential"))
 }
 fn exact_ids(transfer_id: Uuid, source_id: Uuid, dest_id: Uuid) -> Result<[u8; 48]> {
-    ensure!(!transfer_id.is_nil() && !source_id.is_nil() && !dest_id.is_nil() && source_id != dest_id, "invalid direct transfer identity");
+    ensure!(
+        !transfer_id.is_nil() && !source_id.is_nil() && !dest_id.is_nil() && source_id != dest_id,
+        "invalid direct transfer identity"
+    );
     let mut ids = [0u8; 48];
     ids[..16].copy_from_slice(transfer_id.as_bytes());
     ids[16..32].copy_from_slice(source_id.as_bytes());
@@ -141,13 +227,26 @@ fn exact_ids(transfer_id: Uuid, source_id: Uuid, dest_id: Uuid) -> Result<[u8; 4
     Ok(ids)
 }
 fn valid_meta(meta: &Metadata) -> Result<()> {
-    ensure!(meta.size <= MAX_BYTES && meta.offset <= meta.size && meta.sha256.len() == 64 && meta.sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "invalid direct metadata");
+    ensure!(
+        meta.size <= MAX_BYTES
+            && meta.offset <= meta.size
+            && meta.sha256.len() == 64
+            && meta
+                .sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "invalid direct metadata"
+    );
     Ok(())
 }
 fn lock_meta<T: TransferIo>(kernel: &Arc<Mutex<T>>, source: bool) -> Result<Metadata> {
-    let k = kernel.lock().map_err(|_| anyhow!("direct transfer kernel lock failed"))?;
+    let k = kernel
+        .lock()
+        .map_err(|_| anyhow!("direct transfer kernel lock failed"))?;
     ensure!(k.source() == source, "incorrect direct transfer role");
-    let meta = k.metadata()?; valid_meta(&meta)?; Ok(meta)
+    let meta = k.metadata()?;
+    valid_meta(&meta)?;
+    Ok(meta)
 }
 fn encode_meta(meta: &Metadata) -> [u8; 80] {
     let mut value = [0u8; 80];
@@ -157,8 +256,13 @@ fn encode_meta(meta: &Metadata) -> [u8; 80] {
     value
 }
 fn decode_meta(bytes: [u8; 80]) -> Result<Metadata> {
-    let meta = Metadata { size: u64::from_be_bytes(bytes[..8].try_into()?), offset: u64::from_be_bytes(bytes[8..16].try_into()?), sha256: std::str::from_utf8(&bytes[16..])?.to_owned() };
-    valid_meta(&meta)?; Ok(meta)
+    let meta = Metadata {
+        size: u64::from_be_bytes(bytes[..8].try_into()?),
+        offset: u64::from_be_bytes(bytes[8..16].try_into()?),
+        sha256: std::str::from_utf8(&bytes[16..])?.to_owned(),
+    };
+    valid_meta(&meta)?;
+    Ok(meta)
 }
 fn configure_socket(stream: &TcpStream) -> Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -175,12 +279,25 @@ struct TimedSocket {
 }
 impl TimedSocket {
     fn handshake(stream: TcpStream, control: &WorkerControl) -> Self {
-        Self { stream, cancel: Arc::clone(&control.cancel), deadline: control.deadline.min(Instant::now() + Duration::from_secs(6)) }
+        Self {
+            stream,
+            cancel: Arc::clone(&control.cancel),
+            deadline: control
+                .deadline
+                .min(Instant::now() + Duration::from_secs(6)),
+        }
     }
     fn timeout(&self) -> io::Result<Duration> {
-        if self.cancel.load(Ordering::Acquire) { return Err(io::Error::new(io::ErrorKind::Other, "direct cancel")); }
-        let left = self.deadline.checked_duration_since(Instant::now()).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "direct deadline"))?;
-        if left.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut, "direct deadline")); }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Other, "direct cancel"));
+        }
+        let left = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "direct deadline"))?;
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "direct deadline"));
+        }
         Ok(IO_TIMEOUT.min(left))
     }
 }
@@ -195,81 +312,163 @@ impl Write for TimedSocket {
         self.stream.set_write_timeout(Some(self.timeout()?))?;
         self.stream.write(bytes)
     }
-    fn flush(&mut self) -> io::Result<()> { self.stream.flush() }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 fn server_tls() -> Result<(Arc<ServerConfig>, Vec<u8>)> {
-    let rcgen::CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
     let der = cert.der().to_vec();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13])?.with_no_client_auth().with_single_cert(vec![CertificateDer::from(der.clone())], key)?;
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(der.clone())], key)?;
     Ok((Arc::new(config), der))
 }
 fn client_tls(cert: &[u8]) -> Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(cert.to_vec()))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13])?.with_root_certificates(roots).with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
-fn write_packet(stream: &mut impl Write, bytes: &[u8]) -> Result<()> { stream.write_all(bytes)?; stream.flush()?; Ok(()) }
-fn receive<const N: usize>(stream: &mut impl Read) -> Result<[u8; N]> { let mut buf = [0u8; N]; stream.read_exact(&mut buf)?; Ok(buf) }
-fn accept_peer(listener: &TcpListener, local_ip: IpAddr, control: &WorkerControl) -> Result<TcpStream> {
+fn write_packet(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+fn receive<const N: usize>(stream: &mut impl Read) -> Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    stream.read_exact(&mut buf)?;
+    Ok(buf)
+}
+fn accept_peer(
+    listener: &TcpListener,
+    local_ip: IpAddr,
+    control: &WorkerControl,
+) -> Result<TcpStream> {
     let deadline = Instant::now() + ACCEPT_TIMEOUT;
     loop {
         control.check()?;
         ensure!(Instant::now() < deadline, "direct connection unavailable");
         match listener.accept() {
             Ok((stream, addr)) => {
-                ensure!(same_lan(local_ip, addr.ip()), "direct peer outside local subnet");
+                ensure!(
+                    same_lan(local_ip, addr.ip()),
+                    "direct peer outside local subnet"
+                );
                 configure_socket(&stream)?;
                 return Ok(stream);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(35)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(35))
+            }
             Err(_) => bail!("direct connection unavailable"),
         }
     }
 }
-fn source_loop<T: TransferIo>(mut stream: impl Read + Write, ids: [u8; 48], secret: [u8; SECRET_BYTES], kernel: Arc<Mutex<T>>, control: &WorkerControl) -> Result<()> {
+fn source_loop<T: TransferIo>(
+    mut stream: impl Read + Write,
+    ids: [u8; 48],
+    secret: [u8; SECRET_BYTES],
+    kernel: Arc<Mutex<T>>,
+    control: &WorkerControl,
+) -> Result<()> {
     control.check()?;
-    ensure!(&receive::<8>(&mut stream)? == MAGIC, "invalid direct protocol");
-    ensure!(bool::from(receive::<48>(&mut stream)?.ct_eq(&ids)), "direct identity refused");
-    ensure!(bool::from(receive::<SECRET_BYTES>(&mut stream)?.ct_eq(&secret)), "direct credential refused");
+    ensure!(
+        &receive::<8>(&mut stream)? == MAGIC,
+        "invalid direct protocol"
+    );
+    ensure!(
+        bool::from(receive::<48>(&mut stream)?.ct_eq(&ids)),
+        "direct identity refused"
+    );
+    ensure!(
+        bool::from(receive::<SECRET_BYTES>(&mut stream)?.ct_eq(&secret)),
+        "direct credential refused"
+    );
     let destination = decode_meta(receive::<80>(&mut stream)?)?;
     let source = lock_meta(&kernel, true)?;
-    ensure!(source.size == destination.size && source.sha256 == destination.sha256 && destination.offset <= source.offset, "direct metadata mismatch");
+    ensure!(
+        source.size == destination.size
+            && source.sha256 == destination.sha256
+            && destination.offset <= source.offset,
+        "direct metadata mismatch"
+    );
     let mut offset = destination.offset;
-    write_packet(&mut stream, &encode_meta(&Metadata { offset, ..source.clone() }))?;
+    write_packet(
+        &mut stream,
+        &encode_meta(&Metadata {
+            offset,
+            ..source.clone()
+        }),
+    )?;
     control.active();
     let mut pending = 0;
     while offset < source.size {
         control.check()?;
         let limit = (source.size - offset).min(CHUNK as u64) as u32;
-        let chunk = { let mut k = kernel.lock().map_err(|_| anyhow!("direct kernel unavailable"))?; control.check()?; k.read(offset, limit)? };
-        ensure!(!chunk.is_empty() && chunk.len() <= limit as usize, "invalid source direct chunk");
+        let chunk = {
+            let mut k = kernel
+                .lock()
+                .map_err(|_| anyhow!("direct kernel unavailable"))?;
+            control.check()?;
+            k.read(offset, limit)?
+        };
+        ensure!(
+            !chunk.is_empty() && chunk.len() <= limit as usize,
+            "invalid source direct chunk"
+        );
         let mut header = [0u8; 12];
         header[..8].copy_from_slice(&offset.to_be_bytes());
         header[8..].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
-        stream.write_all(&header)?; write_packet(&mut stream, &chunk)?;
+        stream.write_all(&header)?;
+        write_packet(&mut stream, &chunk)?;
         offset += chunk.len() as u64;
         pending += 1;
         if pending == ACK_WINDOW || offset == source.size {
-            ensure!(u64::from_be_bytes(receive::<8>(&mut stream)?) == offset, "direct acknowledgment refused");
+            ensure!(
+                u64::from_be_bytes(receive::<8>(&mut stream)?) == offset,
+                "direct acknowledgment refused"
+            );
             pending = 0;
         }
     }
     control.check()?;
     // Final mutual completion handshake. Only the orchestrator commits either side.
     write_packet(&mut stream, b"DONE")?;
-    ensure!(&receive::<4>(&mut stream)? == b"DONE", "direct completion not acknowledged");
+    ensure!(
+        &receive::<4>(&mut stream)? == b"DONE",
+        "direct completion not acknowledged"
+    );
     Ok(())
 }
-fn destination_loop<T: TransferIo>(mut stream: impl Read + Write, ids: [u8; 48], secret: [u8; SECRET_BYTES], kernel: Arc<Mutex<T>>, control: &WorkerControl) -> Result<()> {
+fn destination_loop<T: TransferIo>(
+    mut stream: impl Read + Write,
+    ids: [u8; 48],
+    secret: [u8; SECRET_BYTES],
+    kernel: Arc<Mutex<T>>,
+    control: &WorkerControl,
+) -> Result<()> {
     let destination = lock_meta(&kernel, false)?;
     control.check()?;
-    stream.write_all(MAGIC)?; stream.write_all(&ids)?; stream.write_all(&secret)?; write_packet(&mut stream, &encode_meta(&destination))?;
+    stream.write_all(MAGIC)?;
+    stream.write_all(&ids)?;
+    stream.write_all(&secret)?;
+    write_packet(&mut stream, &encode_meta(&destination))?;
     let source = decode_meta(receive::<80>(&mut stream)?)?;
-    ensure!(source.size == destination.size && source.sha256 == destination.sha256 && source.offset == destination.offset, "direct metadata mismatch");
+    ensure!(
+        source.size == destination.size
+            && source.sha256 == destination.sha256
+            && source.offset == destination.offset,
+        "direct metadata mismatch"
+    );
     let mut offset = destination.offset;
     control.active();
     let mut buffer = vec![0u8; CHUNK];
@@ -279,10 +478,19 @@ fn destination_loop<T: TransferIo>(mut stream: impl Read + Write, ids: [u8; 48],
         let header = receive::<12>(&mut stream)?;
         let incoming = u64::from_be_bytes(header[..8].try_into()?);
         let len = u32::from_be_bytes(header[8..].try_into()?) as usize;
-        ensure!(incoming == offset && len > 0 && len <= CHUNK && len as u64 <= source.size - offset, "invalid direct chunk bounds");
+        ensure!(
+            incoming == offset && len > 0 && len <= CHUNK && len as u64 <= source.size - offset,
+            "invalid direct chunk bounds"
+        );
         stream.read_exact(&mut buffer[..len])?;
         control.check()?;
-        let ack = { let mut k = kernel.lock().map_err(|_| anyhow!("direct kernel unavailable"))?; control.check()?; k.write(offset, &buffer[..len])? };
+        let ack = {
+            let mut k = kernel
+                .lock()
+                .map_err(|_| anyhow!("direct kernel unavailable"))?;
+            control.check()?;
+            k.write(offset, &buffer[..len])?
+        };
         offset += len as u64;
         ensure!(ack == offset, "direct staged write not acknowledged");
         pending += 1;
@@ -292,76 +500,170 @@ fn destination_loop<T: TransferIo>(mut stream: impl Read + Write, ids: [u8; 48],
         }
     }
     control.check()?;
-    ensure!(&receive::<4>(&mut stream)? == b"DONE", "direct source did not complete");
+    ensure!(
+        &receive::<4>(&mut stream)? == b"DONE",
+        "direct source did not complete"
+    );
     write_packet(&mut stream, b"DONE")?;
     Ok(())
 }
 
-fn listen_with<T: TransferIo>(local_ip: IpAddr, transfer_id: Uuid, source_id: Uuid, dest_id: Uuid, secret: &str, kernel: Arc<Mutex<T>>) -> Result<(DirectEndpoint, DirectTask)> {
-    ensure!(same_lan(local_ip, local_ip), "direct transfer requires private local interface");
+fn listen_with<T: TransferIo>(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    secret: &str,
+    kernel: Arc<Mutex<T>>,
+) -> Result<(DirectEndpoint, DirectTask)> {
+    ensure!(
+        same_lan(local_ip, local_ip),
+        "direct transfer requires private local interface"
+    );
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
     lock_meta(&kernel, true)?;
     let listener = TcpListener::bind(SocketAddr::new(local_ip, 0))?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
-    ensure!(addr.ip() == local_ip && addr.port() >= 32768, "direct ephemeral port unavailable");
+    ensure!(
+        addr.ip() == local_ip && addr.port() >= 32768,
+        "direct ephemeral port unavailable"
+    );
     let (config, der) = server_tls()?;
     ensure!(der.len() <= CERT_MAX, "direct certificate too large");
-    let offer = DirectEndpoint { address: addr.ip().to_string(), port: addr.port(), certificate_der_base64: STANDARD.encode(&der) };
+    let offer = DirectEndpoint {
+        address: addr.ip().to_string(),
+        port: addr.port(),
+        certificate_der_base64: STANDARD.encode(&der),
+    };
     let task = spawn(move |control| {
         let tcp = accept_peer(&listener, local_ip, control)?;
         let mut tcp = TimedSocket::handshake(tcp, control);
         drop(listener); // exactly one connection, no further listening
         let mut tls = ServerConnection::new(config)?;
-        while tls.is_handshaking() { control.check()?; tls.complete_io(&mut tcp)?; }
+        while tls.is_handshaking() {
+            control.check()?;
+            tls.complete_io(&mut tcp)?;
+        }
         tcp.deadline = control.deadline;
         source_loop(StreamOwned::new(tls, tcp), ids, secret, kernel, control)
     })?;
     Ok((offer, task))
 }
-fn connect_with<T: TransferIo>(local_ip: IpAddr, transfer_id: Uuid, source_id: Uuid, dest_id: Uuid, endpoint: DirectEndpoint, secret: &str, kernel: Arc<Mutex<T>>) -> Result<DirectTask> {
-    let peer_ip: IpAddr = endpoint.address.parse().map_err(|_| anyhow!("invalid direct peer address"))?;
-    ensure!(endpoint.address == peer_ip.to_string() && same_lan(local_ip, peer_ip) && endpoint.port >= 32768, "direct peer outside local subnet");
+fn connect_with<T: TransferIo>(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    endpoint: DirectEndpoint,
+    secret: &str,
+    kernel: Arc<Mutex<T>>,
+) -> Result<DirectTask> {
+    let peer_ip: IpAddr = endpoint
+        .address
+        .parse()
+        .map_err(|_| anyhow!("invalid direct peer address"))?;
+    ensure!(
+        endpoint.address == peer_ip.to_string()
+            && same_lan(local_ip, peer_ip)
+            && endpoint.port >= 32768,
+        "direct peer outside local subnet"
+    );
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
     lock_meta(&kernel, false)?;
-    ensure!(endpoint.certificate_der_base64.len() <= ((CERT_MAX + 2) / 3) * 4, "invalid direct certificate size");
-    let cert = STANDARD.decode(&endpoint.certificate_der_base64).map_err(|_| anyhow!("invalid direct certificate"))?;
-    ensure!(!cert.is_empty() && cert.len() <= CERT_MAX && STANDARD.encode(&cert) == endpoint.certificate_der_base64, "invalid direct certificate");
+    ensure!(
+        endpoint.certificate_der_base64.len() <= ((CERT_MAX + 2) / 3) * 4,
+        "invalid direct certificate size"
+    );
+    let cert = STANDARD
+        .decode(&endpoint.certificate_der_base64)
+        .map_err(|_| anyhow!("invalid direct certificate"))?;
+    ensure!(
+        !cert.is_empty()
+            && cert.len() <= CERT_MAX
+            && STANDARD.encode(&cert) == endpoint.certificate_der_base64,
+        "invalid direct certificate"
+    );
     let config = client_tls(&cert)?;
     let addr = SocketAddr::new(peer_ip, endpoint.port);
     spawn(move |control| {
         control.check()?;
         let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-        ensure!(tcp.peer_addr()? == addr && tcp.local_addr()?.ip() == local_ip, "direct peer interface changed");
+        ensure!(
+            tcp.peer_addr()? == addr && tcp.local_addr()?.ip() == local_ip,
+            "direct peer interface changed"
+        );
         configure_socket(&tcp)?;
         let mut tcp = TimedSocket::handshake(tcp, control);
         let mut tls = ClientConnection::new(config, ServerName::try_from(SERVER_NAME)?.to_owned())?;
-        while tls.is_handshaking() { control.check()?; tls.complete_io(&mut tcp)?; }
+        while tls.is_handshaking() {
+            control.check()?;
+            tls.complete_io(&mut tcp)?;
+        }
         tcp.deadline = control.deadline;
-        let peer = tls.peer_certificates().and_then(|certs| certs.first()).context("direct peer certificate missing")?;
+        let peer = tls
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .context("direct peer certificate missing")?;
         // The only trusted anchor is the exact ephemeral certificate, and we
         // separately pin the leaf bytes before ever transmitting the secret.
-        ensure!(peer.as_ref() == cert, "direct peer certificate pin mismatch");
+        ensure!(
+            peer.as_ref() == cert,
+            "direct peer certificate pin mismatch"
+        );
         destination_loop(StreamOwned::new(tls, tcp), ids, secret, kernel, control)
     })
 }
 
-pub fn listen(local_ip: IpAddr, transfer_id: Uuid, source_id: Uuid, dest_id: Uuid, secret: &str, kernel: Arc<Mutex<TransferKernel>>) -> Result<(DirectEndpoint, DirectTask)> {
+pub fn listen(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+) -> Result<(DirectEndpoint, DirectTask)> {
     listen_with(local_ip, transfer_id, source_id, dest_id, secret, kernel)
 }
-pub fn connect(local_ip: IpAddr, transfer_id: Uuid, source_id: Uuid, dest_id: Uuid, endpoint: DirectEndpoint, secret: &str, kernel: Arc<Mutex<TransferKernel>>) -> Result<DirectTask> {
-    connect_with(local_ip, transfer_id, source_id, dest_id, endpoint, secret, kernel)
+pub fn connect(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    endpoint: DirectEndpoint,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+) -> Result<DirectTask> {
+    connect_with(
+        local_ip,
+        transfer_id,
+        source_id,
+        dest_id,
+        endpoint,
+        secret,
+        kernel,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{full_runtime_client::ValidatedOsUserLaunch, local_policy::os_user::{LegacyScope, OsUserReceiptV3}, os_user_identity::actual_subject};
-    use std::{fs::{self, File}, path::PathBuf};
+    use crate::{
+        full_runtime_client::ValidatedOsUserLaunch,
+        local_policy::os_user::{LegacyScope, OsUserReceiptV3},
+        os_user_identity::actual_subject,
+    };
+    use std::{
+        fs::{self, File},
+        path::PathBuf,
+    };
 
-    struct Lab { root: PathBuf, local: ValidatedOsUserLaunch }
+    struct Lab {
+        root: PathBuf,
+        local: ValidatedOsUserLaunch,
+    }
     impl Lab {
         fn new() -> Result<Self> {
             let subject = actual_subject(false)?;
@@ -372,8 +674,15 @@ mod tests {
             fs::create_dir(&protected)?;
             let origin = "https://synthetic.invalid";
             let receipt = OsUserReceiptV3::from_confirmed_local_install(&subject, &root, origin)?;
-            let local = ValidatedOsUserLaunch::from_installed(receipt.launch_version(), &receipt, &root, origin, LegacyScope::default(), &protected)?;
-            Ok(Self{root,local})
+            let local = ValidatedOsUserLaunch::from_installed(
+                receipt.launch_version(),
+                &receipt,
+                &root,
+                origin,
+                LegacyScope::default(),
+                &protected,
+            )?;
+            Ok(Self { root, local })
         }
         fn prepare(&self) -> Result<(Arc<Mutex<TransferKernel>>, Arc<Mutex<TransferKernel>>)> {
             let mut source = TransferKernel::new(&self.local)?;
@@ -383,129 +692,290 @@ mod tests {
             Ok((Arc::new(Mutex::new(source)), Arc::new(Mutex::new(sink))))
         }
     }
-    impl Drop for Lab { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); } }
-    fn identity() -> (Uuid, Uuid, Uuid, String) { (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), URL_SAFE_NO_PAD.encode([0x42; SECRET_BYTES])) }
-    fn loopback() -> IpAddr { IpAddr::V4(Ipv4Addr::LOCALHOST) }
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    fn identity() -> (Uuid, Uuid, Uuid, String) {
+        (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            URL_SAFE_NO_PAD.encode([0x42; SECRET_BYTES]),
+        )
+    }
+    fn loopback() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
     fn wait(task: &DirectTask) -> Result<DirectStatus> {
-        let start=Instant::now();
+        let start = Instant::now();
         loop {
-            let s=task.status();
-            if !matches!(s,DirectStatus::Pending|DirectStatus::Active) {return Ok(s);}
-            ensure!(start.elapsed()<Duration::from_secs(180), "direct test did not terminate");
+            let s = task.status();
+            if !matches!(s, DirectStatus::Pending | DirectStatus::Active) {
+                return Ok(s);
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(180),
+                "direct test did not terminate"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
     #[test]
     fn direct_rejects_public_metadata_and_nonlocal_peers() {
-        let local: IpAddr="192.168.10.12".parse().unwrap();
-        for bad in ["169.254.169.254","198.51.100.20","8.8.8.8","192.168.11.14","192.168.10.0","192.168.10.255","::ffff:192.168.10.14","fe80::1"] {
-            assert!(!same_lan(local,bad.parse().unwrap()),"{bad}");
+        let local: IpAddr = "192.168.10.12".parse().unwrap();
+        for bad in [
+            "169.254.169.254",
+            "198.51.100.20",
+            "8.8.8.8",
+            "192.168.11.14",
+            "192.168.10.0",
+            "192.168.10.255",
+            "::ffff:192.168.10.14",
+            "fe80::1",
+        ] {
+            assert!(!same_lan(local, bad.parse().unwrap()), "{bad}");
         }
-        assert!(same_lan(local,"192.168.10.14".parse().unwrap()));
-        assert!(same_lan("fd42:1:2:3::1".parse().unwrap(), "fd42:1:2:3::2".parse().unwrap()));
-        assert!(!same_lan("fd42:1:2:3::1".parse().unwrap(), "fd42:1:2:4::2".parse().unwrap()));
+        assert!(same_lan(local, "192.168.10.14".parse().unwrap()));
+        assert!(same_lan(
+            "fd42:1:2:3::1".parse().unwrap(),
+            "fd42:1:2:3::2".parse().unwrap()
+        ));
+        assert!(!same_lan(
+            "fd42:1:2:3::1".parse().unwrap(),
+            "fd42:1:2:4::2".parse().unwrap()
+        ));
     }
     #[test]
     fn direct_native_tls_ordinary_user_and_relay_resume() -> Result<()> {
-        if actual_subject(false).is_err() { eprintln!("ordinary native fixture account required"); return Ok(()); }
-        let lab=Lab::new()?;
-        let data:Vec<u8>=(0..CHUNK * 5 + 127).map(|n| ((n*37 + n/127)%256) as u8).collect();
+        if actual_subject(false).is_err() {
+            eprintln!("ordinary native fixture account required");
+            return Ok(());
+        }
+        let lab = Lab::new()?;
+        let data: Vec<u8> = (0..CHUNK * 5 + 127)
+            .map(|n| ((n * 37 + n / 127) % 256) as u8)
+            .collect();
         fs::write(lab.root.join("source.bin"), &data)?;
-        let (source,sink)=lab.prepare()?;
+        let (source, sink) = lab.prepare()?;
         // A staged relay prefix may precede direct handoff; no cloning or
         // restart of the destination file is required.
-        let first=source.lock().unwrap().read(0,CHUNK as u32)?;
-        assert_eq!(sink.lock().unwrap().write(0,&first)?,CHUNK as u64);
-        let (transfer_id,source_id,dest_id,secret)=identity();
-        let (endpoint,mut source_task)=listen(loopback(),transfer_id,source_id,dest_id,&secret,Arc::clone(&source))?;
-        let mut dest_task=connect(loopback(),transfer_id,source_id,dest_id,endpoint,&secret,Arc::clone(&sink))?;
-        assert_eq!(wait(&dest_task)?,DirectStatus::Complete);
-        assert_eq!(wait(&source_task)?,DirectStatus::Complete);
-        source_task.cancel()?; dest_task.cancel()?;
-        assert!(!lab.root.join("sink.bin").exists(), "direct channel must not publish sink");
-        assert_eq!(sink.lock().unwrap().status().unwrap().offset,data.len() as u64);
-        source.lock().unwrap().finish()?; sink.lock().unwrap().finish()?;
-        assert_eq!(fs::read(lab.root.join("sink.bin"))?,data);
+        let first = source.lock().unwrap().read(0, CHUNK as u32)?;
+        assert_eq!(sink.lock().unwrap().write(0, &first)?, CHUNK as u64);
+        let (transfer_id, source_id, dest_id, secret) = identity();
+        let (endpoint, mut source_task) = listen(
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            &secret,
+            Arc::clone(&source),
+        )?;
+        let mut dest_task = connect(
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            endpoint,
+            &secret,
+            Arc::clone(&sink),
+        )?;
+        assert_eq!(wait(&dest_task)?, DirectStatus::Complete);
+        assert_eq!(wait(&source_task)?, DirectStatus::Complete);
+        source_task.cancel()?;
+        dest_task.cancel()?;
+        assert!(
+            !lab.root.join("sink.bin").exists(),
+            "direct channel must not publish sink"
+        );
+        assert_eq!(
+            sink.lock().unwrap().status().unwrap().offset,
+            data.len() as u64
+        );
+        source.lock().unwrap().finish()?;
+        sink.lock().unwrap().finish()?;
+        assert_eq!(fs::read(lab.root.join("sink.bin"))?, data);
         Ok(())
     }
     #[test]
     fn direct_rejects_wrong_cert_secret_and_identity() -> Result<()> {
-        if actual_subject(false).is_err() { return Ok(()); }
-        let lab=Lab::new()?; fs::write(lab.root.join("source.bin"),b"test secret data")?;
+        if actual_subject(false).is_err() {
+            return Ok(());
+        }
+        let lab = Lab::new()?;
+        fs::write(lab.root.join("source.bin"), b"test secret data")?;
         for kind in 0..3 {
-            let (source,sink)=lab.prepare()?;
-            let (transfer_id,source_id,dest_id,secret)=identity();
-            let (mut endpoint,mut source_task)=listen(loopback(),transfer_id,source_id,dest_id,&secret,source)?;
-            let client_secret=if kind==1 {URL_SAFE_NO_PAD.encode([0x99;SECRET_BYTES])} else{secret};
-            let client_id=if kind==2 {Uuid::new_v4()} else{dest_id};
-            if kind==0 {endpoint.certificate_der_base64=STANDARD.encode(server_tls()?.1);}
-            let mut dest_task=connect(loopback(),transfer_id,source_id,client_id,endpoint,&client_secret,Arc::clone(&sink))?;
-            assert_eq!(wait(&dest_task)?,DirectStatus::Failed);
-            assert_eq!(wait(&source_task)?,DirectStatus::Failed);
-            dest_task.cancel()?; source_task.cancel()?;
-            assert_eq!(sink.lock().unwrap().status().unwrap().offset,0);
+            let (source, sink) = lab.prepare()?;
+            let (transfer_id, source_id, dest_id, secret) = identity();
+            let (mut endpoint, mut source_task) =
+                listen(loopback(), transfer_id, source_id, dest_id, &secret, source)?;
+            let client_secret = if kind == 1 {
+                URL_SAFE_NO_PAD.encode([0x99; SECRET_BYTES])
+            } else {
+                secret
+            };
+            let client_id = if kind == 2 { Uuid::new_v4() } else { dest_id };
+            if kind == 0 {
+                endpoint.certificate_der_base64 = STANDARD.encode(server_tls()?.1);
+            }
+            let mut dest_task = connect(
+                loopback(),
+                transfer_id,
+                source_id,
+                client_id,
+                endpoint,
+                &client_secret,
+                Arc::clone(&sink),
+            )?;
+            assert_eq!(wait(&dest_task)?, DirectStatus::Failed);
+            assert_eq!(wait(&source_task)?, DirectStatus::Failed);
+            dest_task.cancel()?;
+            source_task.cancel()?;
+            assert_eq!(sink.lock().unwrap().status().unwrap().offset, 0);
             assert!(!lab.root.join("sink.bin").exists());
             sink.lock().unwrap().cancel()?;
         }
-        let (source,sink)=lab.prepare()?;
-        let (transfer_id,source_id,dest_id,secret)=identity();
-        let (endpoint,mut pending)=listen(loopback(),transfer_id,source_id,dest_id,&secret,source)?;
-        pending.cancel()?; assert_eq!(pending.status(),DirectStatus::Cancelled);
-        let mut dest_task=connect(loopback(),transfer_id,source_id,dest_id,endpoint,&secret,sink)?;
-        assert_eq!(wait(&dest_task)?,DirectStatus::Failed); dest_task.cancel()?;
+        let (source, sink) = lab.prepare()?;
+        let (transfer_id, source_id, dest_id, secret) = identity();
+        let (endpoint, mut pending) =
+            listen(loopback(), transfer_id, source_id, dest_id, &secret, source)?;
+        pending.cancel()?;
+        assert_eq!(pending.status(), DirectStatus::Cancelled);
+        let mut dest_task = connect(
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            endpoint,
+            &secret,
+            sink,
+        )?;
+        assert_eq!(wait(&dest_task)?, DirectStatus::Failed);
+        dest_task.cancel()?;
         Ok(())
     }
-    struct BrokenSink { inner: TransferKernel, fail_at: u64 }
+    struct BrokenSink {
+        inner: TransferKernel,
+        fail_at: u64,
+    }
     impl TransferIo for BrokenSink {
-        fn metadata(&self)->Result<Metadata>{TransferIo::metadata(&self.inner)}
-        fn source(&self)->bool{false}
-        fn read(&mut self,_:u64,_:u32)->Result<Vec<u8>>{bail!("wrong role")}
-        fn write(&mut self,offset:u64,bytes:&[u8])->Result<u64>{ensure!(offset<self.fail_at,"synthetic partial direct failure");self.inner.write(offset,bytes)}
+        fn metadata(&self) -> Result<Metadata> {
+            TransferIo::metadata(&self.inner)
+        }
+        fn source(&self) -> bool {
+            false
+        }
+        fn read(&mut self, _: u64, _: u32) -> Result<Vec<u8>> {
+            bail!("wrong role")
+        }
+        fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<u64> {
+            ensure!(offset < self.fail_at, "synthetic partial direct failure");
+            self.inner.write(offset, bytes)
+        }
     }
     #[test]
     fn direct_failure_resumes_exact_staged_offset() -> Result<()> {
-        if actual_subject(false).is_err(){return Ok(());}
-        let lab=Lab::new()?; let data=vec![0x88;CHUNK*5+31];fs::write(lab.root.join("source.bin"),&data)?;
-        let (source,sink)=lab.prepare()?;
-        let sink=Arc::new(Mutex::new(BrokenSink{inner:Arc::try_unwrap(sink).ok().context("unexpected sink share")?.into_inner().map_err(|_|anyhow!("sink lock failed"))?,fail_at:(2*CHUNK) as u64}));
-        let (transfer_id,source_id,dest_id,secret)=identity();
-        let (endpoint,mut source_task)=listen(loopback(),transfer_id,source_id,dest_id,&secret,Arc::clone(&source))?;
-        let mut dest_task=connect_with(loopback(),transfer_id,source_id,dest_id,endpoint,&secret,Arc::clone(&sink))?;
-        assert_eq!(wait(&dest_task)?,DirectStatus::Failed);assert_eq!(wait(&source_task)?,DirectStatus::Failed);
-        dest_task.cancel()?;source_task.cancel()?;
-        let mut offset=sink.lock().unwrap().inner.status().unwrap().offset;
-        assert_eq!(offset,(2*CHUNK) as u64);
-        while offset<data.len() as u64 {
-            let chunk=source.lock().unwrap().read(offset,CHUNK as u32)?;
-            offset=sink.lock().unwrap().inner.write(offset,&chunk)?;
+        if actual_subject(false).is_err() {
+            return Ok(());
         }
-        source.lock().unwrap().finish()?;sink.lock().unwrap().inner.finish()?;
-        assert_eq!(fs::read(lab.root.join("sink.bin"))?,data);
+        let lab = Lab::new()?;
+        let data = vec![0x88; CHUNK * 5 + 31];
+        fs::write(lab.root.join("source.bin"), &data)?;
+        let (source, sink) = lab.prepare()?;
+        let sink = Arc::new(Mutex::new(BrokenSink {
+            inner: Arc::try_unwrap(sink)
+                .ok()
+                .context("unexpected sink share")?
+                .into_inner()
+                .map_err(|_| anyhow!("sink lock failed"))?,
+            fail_at: (2 * CHUNK) as u64,
+        }));
+        let (transfer_id, source_id, dest_id, secret) = identity();
+        let (endpoint, mut source_task) = listen(
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            &secret,
+            Arc::clone(&source),
+        )?;
+        let mut dest_task = connect_with(
+            loopback(),
+            transfer_id,
+            source_id,
+            dest_id,
+            endpoint,
+            &secret,
+            Arc::clone(&sink),
+        )?;
+        assert_eq!(wait(&dest_task)?, DirectStatus::Failed);
+        assert_eq!(wait(&source_task)?, DirectStatus::Failed);
+        dest_task.cancel()?;
+        source_task.cancel()?;
+        let mut offset = sink.lock().unwrap().inner.status().unwrap().offset;
+        assert_eq!(offset, (2 * CHUNK) as u64);
+        while offset < data.len() as u64 {
+            let chunk = source.lock().unwrap().read(offset, CHUNK as u32)?;
+            offset = sink.lock().unwrap().inner.write(offset, &chunk)?;
+        }
+        source.lock().unwrap().finish()?;
+        sink.lock().unwrap().inner.finish()?;
+        assert_eq!(fs::read(lab.root.join("sink.bin"))?, data);
         Ok(())
     }
     #[test]
-    #[ignore="explicit local 1GiB TLS and native staging benchmark"]
+    #[ignore = "explicit local 1GiB TLS and native staging benchmark"]
     fn benchmark_direct_10_100_1024_mib() -> Result<()> {
-        let lab=Lab::new()?;
-        for mib in [10u64,100,1024] {
-            let size=mib*1024*1024;
+        let lab = Lab::new()?;
+        for mib in [10u64, 100, 1024] {
+            let size = mib * 1024 * 1024;
             File::create(lab.root.join("source.bin"))?.set_len(size)?;
-            let total=Instant::now();
-            let (source,sink)=lab.prepare()?;
-            let (transfer_id,source_id,dest_id,secret)=identity();
-            let network=Instant::now();
-            let (endpoint,mut source_task)=listen(loopback(),transfer_id,source_id,dest_id,&secret,Arc::clone(&source))?;
-            let mut dest_task=connect(loopback(),transfer_id,source_id,dest_id,endpoint,&secret,Arc::clone(&sink))?;
-            assert_eq!(wait(&dest_task)?,DirectStatus::Complete); assert_eq!(wait(&source_task)?,DirectStatus::Complete);
-            let network_elapsed=network.elapsed().as_secs_f64();
-            dest_task.cancel()?;source_task.cancel()?;
-            source.lock().unwrap().finish()?;sink.lock().unwrap().finish()?;
-            let total_elapsed=total.elapsed().as_secs_f64();
-            #[cfg(target_os="linux")]
-            let peak_rss_kib={let mut usage:libc::rusage=unsafe{std::mem::zeroed()}; if unsafe{libc::getrusage(libc::RUSAGE_SELF,&mut usage)}==0 {usage.ru_maxrss} else {0}};
-            #[cfg(not(target_os="linux"))]
-            let peak_rss_kib=0;
-            eprintln!("DIRECT_TLS_NATIVE_BENCH mib={mib} io_secs={network_elapsed:.3} total_secs={total_elapsed:.3} io_mibps={:.2} total_mibps={:.2} peak_rss_kib={peak_rss_kib}",mib as f64/network_elapsed,mib as f64/total_elapsed);
+            let total = Instant::now();
+            let (source, sink) = lab.prepare()?;
+            let (transfer_id, source_id, dest_id, secret) = identity();
+            let network = Instant::now();
+            let (endpoint, mut source_task) = listen(
+                loopback(),
+                transfer_id,
+                source_id,
+                dest_id,
+                &secret,
+                Arc::clone(&source),
+            )?;
+            let mut dest_task = connect(
+                loopback(),
+                transfer_id,
+                source_id,
+                dest_id,
+                endpoint,
+                &secret,
+                Arc::clone(&sink),
+            )?;
+            assert_eq!(wait(&dest_task)?, DirectStatus::Complete);
+            assert_eq!(wait(&source_task)?, DirectStatus::Complete);
+            let network_elapsed = network.elapsed().as_secs_f64();
+            dest_task.cancel()?;
+            source_task.cancel()?;
+            source.lock().unwrap().finish()?;
+            sink.lock().unwrap().finish()?;
+            let total_elapsed = total.elapsed().as_secs_f64();
+            #[cfg(target_os = "linux")]
+            let peak_rss_kib = {
+                let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+                    usage.ru_maxrss
+                } else {
+                    0
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let peak_rss_kib = 0;
+            eprintln!(
+                "DIRECT_TLS_NATIVE_BENCH mib={mib} io_secs={network_elapsed:.3} total_secs={total_elapsed:.3} io_mibps={:.2} total_mibps={:.2} peak_rss_kib={peak_rss_kib}",
+                mib as f64 / network_elapsed,
+                mib as f64 / total_elapsed
+            );
             fs::remove_file(lab.root.join("sink.bin"))?;
             fs::remove_file(lab.root.join("source.bin"))?;
         }

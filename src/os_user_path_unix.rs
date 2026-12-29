@@ -598,58 +598,130 @@ impl OsUserPathContext {
     }
 }
 
-
 /// Anonymous private regular file in exact held destination parent.
 /// No named partial to replace or leave after process death.
-pub(crate) struct TransferTemp { pub(crate) file: File }
+pub(crate) struct TransferTemp {
+    pub(crate) file: File,
+}
 impl TransferTemp {
- pub(crate) fn cancel(&mut self) -> Result<()> { Ok(()) }
+    pub(crate) fn cancel(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 impl OsUserPathContext {
- pub(crate) fn open_transfer_source(&self, resolved: &ResolvedOsUserPath) -> Result<File> {
-   self.revalidate(resolved)?;
-   ensure!(resolved.relative.components().count()==1,"transfer requires one regular file leaf");
-   let expected=resolved.guard.leaf.as_ref().context("transfer source missing")?;
-   let expected_meta=expected.metadata()?;
-   ensure!(expected_meta.is_file() && expected_meta.nlink()==1,"transfer source must be regular single-link file");
-   // Upgrade retained O_PATH descriptor, not mutable filename.
-   let name=CString::new(format!("/proc/self/fd/{}",expected.as_raw_fd()))?;
-   let fd=unsafe {libc::open(name.as_ptr(),libc::O_RDONLY|libc::O_NONBLOCK|libc::O_CLOEXEC)};
-   if fd<0 {return Err(io::Error::last_os_error().into());}
-   let file=unsafe{File::from_raw_fd(fd)};
-   self.verify_transfer_source(resolved,&file)?;
-   Ok(file)
- }
- pub(crate) fn verify_transfer_source(&self,resolved:&ResolvedOsUserPath,file:&File)->Result<()> {
-   self.revalidate(resolved)?;
-   let expected=resolved.guard.leaf.as_ref().context("transfer source missing")?;
-   let m=file.metadata()?;
-   ensure!(m.is_file() && m.nlink()==1 && identity(file)?==identity(expected)?,"transfer source identity or link count changed");
-   Ok(())
- }
- pub(crate) fn create_transfer_temp(&self,resolved:&ResolvedOsUserPath)->Result<TransferTemp> {
-   self.revalidate(resolved)?;
-   ensure!(resolved.relative.components().count()==1 && resolved.guard.missing,"transfer destination must be one unoccupied leaf");
-   let name=CString::new(".")?;
-   let fd=unsafe {libc::openat(resolved.parent.as_raw_fd(),name.as_ptr(),libc::O_TMPFILE|libc::O_RDWR|libc::O_CLOEXEC,0o600)};
-   if fd<0 {return Err(io::Error::last_os_error().into());}
-   let file=unsafe{File::from_raw_fd(fd)};
-   let m=file.metadata()?;
-   ensure!(m.is_file() && m.nlink()==0 && m.uid()==unsafe{libc::geteuid()} && m.mode()&0o0777==0o600,"private anonymous transfer staging required");
-   self.revalidate(resolved)?;
-   Ok(TransferTemp{file})
- }
- pub(crate) fn publish_transfer_temp(&self,resolved:&ResolvedOsUserPath,temp:&mut TransferTemp)->Result<()> {
-   self.revalidate(resolved)?;
-   let before=temp.file.metadata()?;
-   ensure!(before.is_file() && before.nlink()==0 && before.uid()==unsafe{libc::geteuid()} && before.mode()&0o0777==0o600,"transfer staging identity invalid");
-   let leaf=CString::new(resolved.relative.as_os_str().as_bytes())?;
-   // Exact held inode; linkat never replaces.
-   let procfd=CString::new(format!("/proc/self/fd/{}",temp.file.as_raw_fd()))?;
-   let rc=unsafe {libc::linkat(libc::AT_FDCWD,procfd.as_ptr(),resolved.parent.as_raw_fd(),leaf.as_ptr(),libc::AT_SYMLINK_FOLLOW)};
-   if rc!=0 {return Err(io::Error::last_os_error().into());}
-   Ok(())
- }
+    pub(crate) fn open_transfer_source(&self, resolved: &ResolvedOsUserPath) -> Result<File> {
+        self.revalidate(resolved)?;
+        ensure!(
+            resolved.relative.components().count() == 1,
+            "transfer requires one regular file leaf"
+        );
+        let expected = resolved
+            .guard
+            .leaf
+            .as_ref()
+            .context("transfer source missing")?;
+        let expected_meta = expected.metadata()?;
+        ensure!(
+            expected_meta.is_file() && expected_meta.nlink() == 1,
+            "transfer source must be regular single-link file"
+        );
+        // Upgrade retained O_PATH descriptor, not mutable filename.
+        let name = CString::new(format!("/proc/self/fd/{}", expected.as_raw_fd()))?;
+        let fd = unsafe {
+            libc::open(
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        self.verify_transfer_source(resolved, &file)?;
+        Ok(file)
+    }
+    pub(crate) fn verify_transfer_source(
+        &self,
+        resolved: &ResolvedOsUserPath,
+        file: &File,
+    ) -> Result<()> {
+        self.revalidate(resolved)?;
+        let expected = resolved
+            .guard
+            .leaf
+            .as_ref()
+            .context("transfer source missing")?;
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file() && m.nlink() == 1 && identity(file)? == identity(expected)?,
+            "transfer source identity or link count changed"
+        );
+        Ok(())
+    }
+    pub(crate) fn create_transfer_temp(
+        &self,
+        resolved: &ResolvedOsUserPath,
+    ) -> Result<TransferTemp> {
+        self.revalidate(resolved)?;
+        ensure!(
+            resolved.relative.components().count() == 1 && resolved.guard.missing,
+            "transfer destination must be one unoccupied leaf"
+        );
+        let name = CString::new(".")?;
+        let fd = unsafe {
+            libc::openat(
+                resolved.parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file()
+                && m.nlink() == 0
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o0777 == 0o600,
+            "private anonymous transfer staging required"
+        );
+        self.revalidate(resolved)?;
+        Ok(TransferTemp { file })
+    }
+    pub(crate) fn publish_transfer_temp(
+        &self,
+        resolved: &ResolvedOsUserPath,
+        temp: &mut TransferTemp,
+    ) -> Result<()> {
+        self.revalidate(resolved)?;
+        let before = temp.file.metadata()?;
+        ensure!(
+            before.is_file()
+                && before.nlink() == 0
+                && before.uid() == unsafe { libc::geteuid() }
+                && before.mode() & 0o0777 == 0o600,
+            "transfer staging identity invalid"
+        );
+        let leaf = CString::new(resolved.relative.as_os_str().as_bytes())?;
+        // Exact held inode; linkat never replaces.
+        let procfd = CString::new(format!("/proc/self/fd/{}", temp.file.as_raw_fd()))?;
+        let rc = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                procfd.as_ptr(),
+                resolved.parent.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
