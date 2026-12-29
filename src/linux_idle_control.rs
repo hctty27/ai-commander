@@ -17,6 +17,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -182,6 +183,8 @@ fn response(nonce: Uuid, state: u8) -> [u8; RESPONSE_LEN] {
 pub(crate) struct IdleControl {
     owner: Owner,
     listener: tokio::net::UnixListener,
+    // Only live request nonces. Busy decisions consume the request too.
+    seen: Mutex<Vec<(Uuid, u64)>>,
 }
 pub(crate) struct IdleRequest {
     stream: tokio::net::UnixStream,
@@ -198,7 +201,7 @@ impl IdleControl {
         let pid = std::process::id();
         let listener = UnixListener::bind_addr(&owner.address(pid, start_ticks(pid)?)?)?;
         listener.set_nonblocking(true)?;
-        Ok(Self { owner, listener: tokio::net::UnixListener::from_std(listener)? })
+        Ok(Self { owner, listener: tokio::net::UnixListener::from_std(listener)?, seen: Mutex::new(Vec::new()) })
     }
     /// This future may be cancelled by an arriving real runtime frame.
     /// Dropping a partial or late request cannot produce a deferred stop.
@@ -220,6 +223,14 @@ impl IdleControl {
                     "unexpected local idle-control request data"
                 );
                 ensure!(fresh(deadline)?, "expired local idle-control request");
+                {
+                    let now = now_ns()?;
+                    let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("idle-control replay state unavailable"))?;
+                    seen.retain(|(_, expiry)| *expiry > now);
+                    ensure!(seen.len() < 128 && !seen.iter().any(|(id, _)| *id == nonce),
+                        "replayed or over-capacity local idle-control request");
+                    seen.push((nonce, deadline));
+                }
                 Ok::<_, anyhow::Error>(IdleRequest { stream, deadline, start, nonce })
             }.await;
             match candidate {
@@ -264,6 +275,31 @@ fn connect_now(name: &str) -> Result<UnixStream> {
     Ok(stream)
 }
 
+fn write_before(stream: &mut UnixStream, mut data: &[u8], deadline: u64) -> Result<()> {
+    while !data.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        match stream.write(data) {
+            Ok(0) => bail!("local idle-control request write ended"),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+fn read_before(stream: &mut UnixStream, mut data: &mut [u8], deadline: u64) -> Result<()> {
+    while !data.is_empty() {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        match stream.read(data) {
+            Ok(0) => bail!("local idle-control response ended"),
+            Ok(n) => data = &mut data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Fixed local operation for the signed installer after its existing explicit
 /// owner confirmation and service identity verification. Not a general IPC.
 pub fn stop_if_idle(args: &[String]) -> Result<()> {
@@ -280,12 +316,11 @@ pub fn stop_if_idle(args: &[String]) -> Result<()> {
     let mut stream = connect_now(&owner.address_name(pid, start)?)
         .context("safe local idle control unavailable; explicitly stop the old service or retry")?;
     owner.verify_peer(stream.as_raw_fd(), Some(pid), start)?;
-    stream.set_write_timeout(Some(remaining(deadline)?))?;
-    stream.write_all(&frame(deadline, start_ticks(std::process::id())?, nonce))?;
+    write_before(&mut stream, &frame(deadline, start_ticks(std::process::id())?, nonce), deadline)?;
     stream.shutdown(std::net::Shutdown::Write)?;
-    stream.set_read_timeout(Some(remaining(deadline)?))?;
     let mut data = [0u8; RESPONSE_LEN];
-    stream.read_exact(&mut data).context("runtime busy or idle decision unavailable; retry manually")?;
+    read_before(&mut stream, &mut data, deadline)
+        .context("runtime busy or idle decision unavailable; retry manually")?;
     ensure!(fresh(deadline)? && &data[..8] == RESPONSE_MAGIC && &data[8..24] == nonce.as_bytes(),
         "local idle-control decision expired or mismatched");
     match data[24] {
@@ -383,7 +418,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(unsafe { libc::flock(competing.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-        println!("ACTUAL_SAME_UID_IDLE_CONTROL uid={uid} wrong_image=refused stale=refused busy=retained idle=stopped prefix_lock=released");
+        println!("ACTUAL_SAME_UID_IDLE_CONTROL uid={uid} wrong_image=refused stale=refused busy=retained replay=refused idle=stopped prefix_lock=released");
         Ok(())
     }
 
@@ -426,13 +461,31 @@ mod tests {
             "--pid".to_owned(), pid.to_string(),
             "--start-ticks".to_owned(), start.to_string(),
         ];
-        let result = stop_if_idle(&args);
         if mode == "busy" {
-            ensure!(result.is_err_and(|e| e.to_string().contains("is busy")), "missing explicit busy decision");
+            let owner = Owner::open(&prefix)?;
+            let deadline = now_ns()?.checked_add(WINDOW_NS).unwrap();
+            let nonce = Uuid::new_v4();
+            let raw = frame(deadline, start_ticks(std::process::id())?, nonce);
+            let request = || -> Result<UnixStream> {
+                let mut stream = connect_now(&owner.address_name(pid, start)?)?;
+                owner.verify_peer(stream.as_raw_fd(), Some(pid), start)?;
+                write_before(&mut stream, &raw, deadline)?;
+                stream.shutdown(std::net::Shutdown::Write)?;
+                Ok(stream)
+            };
+            let mut stream = request()?;
+            let mut got = [0u8; RESPONSE_LEN];
+            read_before(&mut stream, &mut got, deadline)?;
+            assert_eq!(got, response(nonce, BUSY));
+            drop(stream);
+            // Replaying the now-consumed Busy request must not be able to
+            // stop when the same runtime becomes idle, even before expiry.
+            let mut replay = request()?;
+            assert!(read_before(&mut replay, &mut got, deadline).is_err());
             return Ok(());
         }
         ensure!(mode == "idle", "unexpected fixture mode");
-        result
+        stop_if_idle(&args)
     }
 
     #[test]
