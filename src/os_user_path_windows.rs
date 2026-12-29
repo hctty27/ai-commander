@@ -12,7 +12,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, RawHandle},
+        io::{AsRawHandle, FromRawHandle, RawHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
     sync::{Arc, Mutex},
@@ -495,6 +495,90 @@ fn rename_no_replace(source: &Pin, target_parent: &Dir, leaf: &Path) -> Result<(
         );
     }
     Ok(())
+}
+
+
+// Private, same-directory binary staging on exact held native file handle.
+// No rename-by-name or replacement fallback; cancellation disposes same handle.
+#[repr(C)]
+struct TransferSecurityAttributes {len:u32,descriptor:*mut c_void,inherit:i32}
+#[repr(C)]
+struct TransferDispositionInfo {delete_file:i32}
+#[link(name="advapi32")]
+unsafe extern "system" {
+ fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text:*const u16,revision:u32,descriptor:*mut *mut c_void,size:*mut u32)->i32;
+}
+#[link(name="kernel32")]
+unsafe extern "system" {
+ fn CreateFileW(path:*const u16,access:u32,share:u32,attributes:*mut TransferSecurityAttributes,creation:u32,flags:u32,template:RawHandle)->RawHandle;
+ fn LocalFree(memory:*mut c_void)->*mut c_void;
+ fn SetFileInformationByHandle(handle:RawHandle,class:u32,info:*const c_void,length:u32)->i32;
+}
+struct TransferDescriptor(*mut c_void);
+impl Drop for TransferDescriptor {fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
+pub(crate) struct TransferTemp {pub(crate) file:File,id:FileId,published:bool,disposed:bool}
+fn transfer_single(file:&File)->Result<()> {
+ let mut info=ByHandleInfo::default();
+ ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}!=0,"transfer file metadata unavailable");
+ ensure!(info.links==1 && info.attributes&(DIRECTORY|REPARSE)==0,"transfer requires regular single-link file");
+ Ok(())
+}
+impl TransferTemp {
+ pub(crate) fn cancel(&mut self)->Result<()> {
+   if self.published || self.disposed {return Ok(());}
+   ensure!(file_id(self.file.as_raw_handle())?==self.id,"transfer staging identity changed");
+   let data=TransferDispositionInfo{delete_file:1};
+   if unsafe{SetFileInformationByHandle(self.file.as_raw_handle(),4,(&data as *const TransferDispositionInfo).cast(),std::mem::size_of::<TransferDispositionInfo>() as u32)}==0 {return Err(io::Error::last_os_error().into());}
+   self.disposed=true;Ok(())
+ }
+}
+impl Drop for TransferTemp {fn drop(&mut self){let _=self.cancel();}}
+impl OsUserPathContext {
+ pub(crate) fn open_transfer_source(&self,resolved:&ResolvedOsUserPath)->Result<File> {
+   self.revalidate(resolved)?;
+   ensure!(resolved.relative.components().count()==1,"transfer requires regular file leaf");
+   let pin=Pin::open_with_share(&resolved.effective,0x8000_0000|FILE_READ_ATTRIBUTES,SHARE_READ)?;
+   self.verify_transfer_source(resolved,&pin.file)?;
+   Ok(pin.file)
+ }
+ pub(crate) fn verify_transfer_source(&self,resolved:&ResolvedOsUserPath,file:&File)->Result<()> {
+   self.revalidate(resolved)?;transfer_single(file)?;
+   let expected=resolved.guard.expected_leaf.context("transfer source missing")?;
+   ensure!(file_id(file.as_raw_handle())?==expected,"transfer source identity changed");
+   Ok(())
+ }
+ pub(crate) fn create_transfer_temp(&self,resolved:&ResolvedOsUserPath)->Result<TransferTemp> {
+   self.revalidate(resolved)?;
+   ensure!(resolved.relative.components().count()==1 && resolved.guard.expected_leaf.is_none(),"transfer destination must be one unoccupied leaf");
+   let subject=crate::os_user_identity::actual_subject(false)?;
+   let sid=subject.as_str().strip_prefix("sid:").context("current owner SID required")?;
+   let text:Vec<u16>=format!("O:{sid}D:P(A;;FRFWSD;;;{sid})").encode_utf16().chain([0]).collect();
+   let mut sd=std::ptr::null_mut();
+   if unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),1,&mut sd,std::ptr::null_mut())}==0 {return Err(io::Error::last_os_error().into());}
+   let descriptor=TransferDescriptor(sd);
+   let mut attrs=TransferSecurityAttributes{len:std::mem::size_of::<TransferSecurityAttributes>() as u32,descriptor:descriptor.0,inherit:0};
+   let path=resolved.parent_path.join(format!(".aic-transfer-{}.partial",uuid::Uuid::new_v4().simple()));
+   let wide:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
+   // GENERIC_READ | GENERIC_WRITE | DELETE, CREATE_NEW, actual token private DACL.
+   let raw=unsafe{CreateFileW(wide.as_ptr(),0xC000_0000|DELETE_ACCESS,SHARE_READ,&mut attrs,1,0x80|OPEN_REPARSE_POINT,std::ptr::null_mut())};
+   if raw.is_null() || raw as isize == -1 {return Err(io::Error::last_os_error().into());}
+   let file=unsafe{File::from_raw_handle(raw)};
+   let id=match file_id(file.as_raw_handle()) {Ok(id)=>id,Err(error)=>{
+      let data=TransferDispositionInfo{delete_file:1};
+      unsafe{SetFileInformationByHandle(file.as_raw_handle(),4,(&data as *const TransferDispositionInfo).cast(),std::mem::size_of::<TransferDispositionInfo>() as u32);}
+      return Err(error);
+   }};
+   let temp=TransferTemp{file,id,published:false,disposed:false};
+   transfer_single(&temp.file)?;self.revalidate(resolved)?;
+   Ok(temp)
+ }
+ pub(crate) fn publish_transfer_temp(&self,resolved:&ResolvedOsUserPath,temp:&mut TransferTemp)->Result<()> {
+   self.revalidate(resolved)?;transfer_single(&temp.file)?;
+   ensure!(!temp.published && !temp.disposed && file_id(temp.file.as_raw_handle())?==temp.id,"transfer staging identity changed");
+   let pin=Pin{path:PathBuf::new(),file:temp.file.try_clone()?,id:temp.id,attributes:0};
+   rename_no_replace(&pin,&resolved.parent,&resolved.relative)?;
+   temp.published=true;Ok(())
+ }
 }
 
 // This is a change-notification handle, not a file HANDLE. It must be

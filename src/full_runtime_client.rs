@@ -6,6 +6,7 @@ mod web_update;
 use crate::{
     agent_platform::LocalStop,
     agent_state::OsUserPairRecord,
+    file_transfer_runtime::{TransferInput, TransferPacket, TransferRuntime},
     local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject},
     os_user_identity::{actual_home, actual_subject},
     tools::OsUserKernel,
@@ -15,6 +16,9 @@ use crate::{
         FULL_RUNTIME_HANDSHAKE_VERSION, FULL_RUNTIME_MAX_FRAME, FullRuntimeContract,
         FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
         FullRuntimeTranscript, FullRuntimeWireError, fail, secret,
+        FILE_TRANSFER_HEADER, FILE_TRANSFER_VERSION, FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION,
+        DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION, FileTransferRequest, FileTransferOperation,
+        FileTransferErrorCode, FILE_TRANSFER_MAX_FRAME,
     },
 };
 use ai_commander_protocol::official_update::{
@@ -25,7 +29,10 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
+    net::IpAddr,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::{
@@ -442,6 +449,77 @@ async fn probe_ready(
 
 // Each session rebuilds the actual native kernel and exact nonce/generation;
 // no process or search ownership crosses a transport boundary.
+// Optional capability is never authority. Direct endpoints come only from
+// the actual TLS socket's local interface, not a caller-provided address.
+fn exact_capability(headers:&tokio_tungstenite::tungstenite::http::HeaderMap,header:&str,version:&str)->Result<bool>{
+    let mut values=headers.get_all(header).iter();
+    match values.next(){None=>Ok(false),Some(value)=>{ensure!(value.as_bytes()==version.as_bytes()&&values.next().is_none(),"invalid file transfer capability echo");Ok(true)}}
+}
+fn transfer_local_ip(socket:&Socket)->Option<IpAddr>{
+    match socket.get_ref(){
+        MaybeTlsStream::Plain(tcp)=>tcp.local_addr().ok().map(|a|a.ip()),
+        MaybeTlsStream::Rustls(tls)=>tls.get_ref().0.local_addr().ok().map(|a|a.ip()),
+        _=>None,
+    }
+}
+async fn send_transfer_packet(socket:&mut Socket,signals:&mut LocalStop,packet:TransferPacket)->Result<()>{
+    let message=packet.message()?;
+    tokio::select!{biased;_=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),result=timeout(Duration::from_secs(60),socket.send(message))=>{result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)}}
+}
+// Disk/hash operations run on the blocking pool. Preserve a small bounded
+// queue for independently arriving runtime frames and immediately propagate
+// close/local stop or an exact transfer cancellation to the kernel flag.
+async fn dispatch_transfer(
+    socket:&mut Socket,signals:&mut LocalStop,stamp:&FullRuntimeStamp,
+    local:&ValidatedOsUserLaunch,local_recheck:&mut impl FnMut()->Result<()>,
+    transfers:&mut Option<TransferRuntime>,queued:&mut VecDeque<Message>,input:TransferInput,
+)->Result<()> {
+    let context=input.context()?;
+    ensure!(context.matches_stamp(stamp),"file transfer session binding refused");
+    local.validate_current()?;local_recheck()?;
+    let mut runtime=transfers.take().context("file transfer not negotiated")?;
+    if let Err(code)=runtime.prepare(&input,&context){
+        *transfers=Some(runtime);
+        return send_transfer_packet(socket,signals,TransferPacket::error(context,code)).await;
+    }
+    let flag=runtime.flag();let active_id=runtime.active_id();
+    let job_context=context.clone();
+    let mut worker=tokio::task::spawn_blocking(move||{let packet=runtime.execute(input,job_context);(runtime,packet)});
+    let mut close=None;let mut cancelled=false;
+    let (runtime,mut packet)=loop{
+        let next=tokio::select! {biased;
+            result=&mut worker=>break result.context("file transfer worker panicked")?,
+            _=signals.wait()=>{close=Some(interrupted(RuntimeExit::LocalStop));None},
+            message=socket.next()=>message,
+        };
+        match next {
+            Some(Ok(Message::Ping(p)))=>{
+                if let Err(error)=timeout(CONNECT_TIMEOUT,socket.send(Message::Pong(p))).await.map_err(|_|interrupted(RuntimeExit::Retry)).and_then(|r|r.map_err(transport_error)){close=Some(error);}
+            }
+            Some(Ok(Message::Pong(_)))=>{}
+            Some(Ok(Message::Close(frame)))=>close=Some(close_error(frame.map(|f|u16::from(f.code)))),
+            Some(Err(error))=>close=Some(transport_error(error)),
+            None=>{if close.is_none(){close=Some(interrupted(RuntimeExit::Closed));}},
+            Some(Ok(message))=>{
+                if let Message::Text(text)=&message && let Ok(request)=serde_json::from_str::<FileTransferRequest>(text)
+                    && matches!(request.operation,FileTransferOperation::Cancel) && request.context.matches_stamp(stamp)
+                    && Some(request.context.transfer_id)==active_id {
+                    cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
+                }
+                // Never consume an unbounded number of queued frames while a
+                // hash is active. Existing tool/update messages retain order.
+                if queued.len()>=4 {close=Some(interrupted(RuntimeExit::Retry));}else{queued.push_back(message);}
+            }
+        }
+        if close.is_some(){if let Some(flag)=&flag{flag.store(true,Ordering::Release);}break worker.await.context("file transfer worker panicked")?;}
+    };
+    *transfers=Some(runtime);
+    if let Some(error)=close{return Err(error)}
+    local.validate_current()?;local_recheck()?;
+    if cancelled&&!packet.committed(){packet=TransferPacket::error(context,FileTransferErrorCode::Stale);}
+    send_transfer_packet(socket,signals,packet).await
+}
+
 async fn run_session(
     base: &Url,
     local: &ValidatedOsUserLaunch,
@@ -478,6 +556,14 @@ async fn run_session(
         FULL_GRANT_HANDSHAKE_HEADER,
         HeaderValue::from_static(FULL_RUNTIME_HANDSHAKE_VERSION),
     );
+    let transfer_advertised=mode!=RuntimeMode::Probe && base.scheme()=="https";
+    // Synthetic debug fixture only; release binaries ignore this environment variable.
+    let direct_advertised=transfer_advertised&&!(cfg!(debug_assertions)&&crate::tls_client::explicit_ca()&&std::env::var("AIC_TEST_FILE_TRANSFER_RELAY_ONLY").ok().as_deref()==Some("1"));
+    if transfer_advertised {
+        request.headers_mut().insert(FILE_TRANSFER_HEADER,HeaderValue::from_static(FILE_TRANSFER_VERSION));
+        request.headers_mut().insert(FILE_TRANSFER_BINARY_HEADER,HeaderValue::from_static(FILE_TRANSFER_BINARY_VERSION));
+        if direct_advertised {request.headers_mut().insert(DIRECT_FILE_TRANSFER_HEADER,HeaderValue::from_static(DIRECT_FILE_TRANSFER_VERSION));}
+    }
     if matches!(std::env::consts::OS, "linux" | "windows") {
         request.headers_mut().insert(
             "x-aic-platform",
@@ -514,9 +600,18 @@ async fn run_session(
         _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
         result=timeout(CONNECT_TIMEOUT,connect_async_tls_with_config(request,Some(config),false,connector))=>result,
     };
-    let (mut socket, _) = connected
+    let (mut socket, response) = connected
         .map_err(|_| interrupted(RuntimeExit::Retry))?
         .map_err(transport_error)?;
+    let core_echo=exact_capability(response.headers(),FILE_TRANSFER_HEADER,FILE_TRANSFER_VERSION)?;
+    let binary_echo=exact_capability(response.headers(),FILE_TRANSFER_BINARY_HEADER,FILE_TRANSFER_BINARY_VERSION)?;
+    let direct_echo=exact_capability(response.headers(),DIRECT_FILE_TRANSFER_HEADER,DIRECT_FILE_TRANSFER_VERSION)?;
+    ensure!(transfer_advertised || !(core_echo||binary_echo||direct_echo),"unsolicited file transfer capability");
+    // Both exact headers are mandatory for transfer: never silently fall back to a text/base64 data plane.
+    ensure!(direct_advertised||!direct_echo,"unsolicited direct transfer capability");
+    let transfer_negotiated=transfer_advertised && core_echo && binary_echo;
+    let mut transfers=transfer_negotiated.then(||TransferRuntime::new(local,transfer_local_ip(&socket),direct_echo));
+    let mut queued=VecDeque::new();
     let deadline = Instant::now() + Duration::from_secs(FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS);
     let device_id = paired.device_id();
     let access_grant = paired.access_grant().clone();
@@ -580,11 +675,12 @@ async fn run_session(
         }
         println!("Verified native OS-user runtime ready (foreground session).");
         loop {
-            let next=tokio::select! {
+            if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
+            let next=if let Some(message)=queued.pop_front(){Some(Ok(message))}else{tokio::select! {
                 biased;
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
                 result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
-            };
+            }};
             match next {
                 None=>return Err(interrupted(RuntimeExit::Closed)),
                 Some(Ok(Message::Close(frame)))=>return Err(close_error(frame.map(|f|u16::from(f.code)))),
@@ -603,6 +699,11 @@ async fn run_session(
                             match &frame {
                                 UpdateFrame::Prepare { intent } => {
                                     ensure!(!channel.pending(), "unexpected second update request");
+                                    if transfers.as_ref().is_some_and(|t|t.has_active()) {
+                                        let rejected=UpdateFrame::Final{intent:intent.clone(),outcome:ai_commander_protocol::official_update::UpdateOutcome::Rejected};
+                                        timeout(CONNECT_TIMEOUT,socket.send(Message::Text(serde_json::to_string(&rejected)?.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+                                        continue;
+                                    }
                                     let stage = async {
                                         channel.check(local, paired)?;
                                         let prepared = channel.prepare(&stamp, &frame).await?;
@@ -667,6 +768,11 @@ async fn run_session(
                         }
                         ensure!(!channel.pending(), "expected update commit");
                     }
+                    if let Ok(request)=serde_json::from_str::<FileTransferRequest>(&text) {
+                        ensure!(transfer_negotiated&&text.len()<=16*1024,"file transfer control not negotiated or too large");
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,TransferInput::Control(request)).await?;
+                        continue;
+                    }
                     let job: FullRuntimeJob=serde_json::from_str(&text)
                         .map_err(|_|anyhow::anyhow!("invalid full runtime job"))?;
                     local.validate_current()?;
@@ -683,16 +789,22 @@ async fn run_session(
                     let result=kernel.invoke(&verified);
                     reply(&mut socket,signals,&stamp,verified.id(),result).await?;
                 }
+                Some(Ok(Message::Binary(raw)))=>{
+                    ensure!(transfer_negotiated&&raw.len()<=FILE_TRANSFER_MAX_FRAME,"file transfer binary not negotiated or too large");
+                    if updates.as_ref().is_some_and(|channel|channel.pending()){anyhow::bail!("expected update commit");}
+                    dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,TransferInput::Binary(Message::Binary(raw))).await?;
+                }
                 _=>anyhow::bail!("runtime connection or frame failed"),
             }
         }
     }.await;
     transcript.abort();
-    // A failed cleanup is terminal even if the network failure was
-    // otherwise transient. Never reconnect with uncertain owned children.
-    kernel
-        .disconnect()
-        .context("native runtime owned cleanup failed")?;
+    let transfer_cleanup=transfers.as_mut().map(|t|t.shutdown()).unwrap_or(Ok(()));
+    // Always attempt both cleanups, even if either one fails. Never reconnect
+    // with uncertain owned process or transfer state.
+    let personal_cleanup=kernel.disconnect();
+    transfer_cleanup.context("native file transfer cleanup failed")?;
+    personal_cleanup.context("native runtime owned cleanup failed")?;
     outcome
 }
 
