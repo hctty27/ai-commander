@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
-    io::Read,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -33,6 +33,9 @@ struct State {
     outcome: Option<&'static str>,
     error: Option<String>,
     ended: Option<Instant>,
+    first_available: usize,
+    delivered: usize,
+    last_page: Option<(usize, usize, usize)>,
 }
 struct Session {
     pattern: String,
@@ -46,10 +49,13 @@ struct Session {
     max: usize,
     requested_max: u64,
     max_file_bytes: usize,
+    streaming: bool,
+    explicit_file_limit: bool,
 }
 pub struct Searches {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     max_file_bytes: usize,
+    explicit_file_limit: bool,
 }
 struct Rule {
     matcher: GlobMatcher,
@@ -847,10 +853,12 @@ impl Searches {
         Self {
             sessions: Mutex::new(HashMap::new()),
             max_file_bytes: MAX_FILE,
+            explicit_file_limit: false,
         }
     }
     pub(crate) fn with_max_file_bytes(mut self, bytes: usize) -> Self {
         self.max_file_bytes = bytes.max(MAX_FILE);
+        self.explicit_file_limit = true;
         self
     }
     /// Bound both running searches and retained results without blocking new
@@ -952,15 +960,20 @@ impl Searches {
                 let query = Query::parse(a, p, kind)?;
                 let scope = start.prepare()?;
                 let requested_max = integer(a, "maxResults", 0, 0)?;
-                let max = if requested_max == 0 {
+                let streaming = boolean(a, "streaming", false)?;
+                let max = if streaming {
+                    if requested_max == 0 { usize::MAX } else { usize::try_from(requested_max).context("maxResults exceeds platform range")? }
+                } else if requested_max == 0 {
                     MAX_MATCHES
                 } else {
                     requested_max.min(MAX_MATCHES as u64) as usize
                 };
                 // Keep a finite internal resource limit even when caller requests unlimited.
                 let default_ms = if query.exact { 1500 } else { 30000 };
-                let requested_time = integer(a, "timeout_ms", default_ms, 0)?;
-                let time_ms = if requested_time == 0 {
+                let requested_time = integer(a, "timeout_ms", if streaming { 0 } else { default_ms }, 0)?;
+                let time_ms = if streaming {
+                    requested_time
+                } else if requested_time == 0 {
                     30000
                 } else {
                     requested_time.min(30000)
@@ -978,6 +991,8 @@ impl Searches {
                     max,
                     requested_max,
                     max_file_bytes: self.max_file_bytes,
+                    streaming,
+                    explicit_file_limit: self.explicit_file_limit,
                 });
                 let id = format!("search_{}", uuid::Uuid::new_v4());
                 self.admit(id.clone(), s.clone())?;
@@ -1001,6 +1016,9 @@ impl Searches {
                         v.rows.is_empty() && v.outcome.is_none()
                     })
                     .unwrap();
+                if s.streaming {
+                    return Ok(stream_answer(&id, &s, &state, 0, 0));
+                }
                 Ok(answer(
                     &id,
                     &s,
@@ -1027,7 +1045,7 @@ impl Searches {
                         s.kind,
                         s.pattern,
                         runtime(&s, &v).as_secs(),
-                        v.rows.len()
+                        v.first_available + v.rows.len()
                     );
                 }
                 Ok(ok(out))
@@ -1038,6 +1056,7 @@ impl Searches {
                 if let Some(s) = s {
                     if s.state.lock().unwrap().outcome.is_none() {
                         s.cancel.store(true, Ordering::Release);
+                        s.changed.notify_all();
                     }
                     return Ok(ok(format!("Search session {id} terminated successfully.")));
                 }
@@ -1060,6 +1079,44 @@ impl Searches {
                     "length must be an integer"
                 );
                 let len = integer(a, "length", 100, 1)?.min(MAX_ROWS as u64) as usize;
+                if s.streaming {
+                    ensure!(off >= 0, "streaming search requires a nonnegative offset");
+                    let off = usize::try_from(off).context("offset exceeds platform range")?;
+                    let ack = a.get("ackOffset").map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).context("ackOffset must be a nonnegative platform-range integer")).transpose()?;
+                    let mut state = s.state.lock().unwrap();
+                    let first = state.first_available;
+                    if let Some(ack) = ack {
+                        ensure!(ack >= first && ack <= state.delivered && ack <= off, "ackOffset must acknowledge only contiguous delivered rows before the requested offset");
+                    }
+                    ensure!(off >= first, "search offset already acknowledged; use firstAvailableOffset");
+                    *s.last_read.lock().unwrap() = Instant::now();
+                    if let Some(ack) = ack {
+                        let drained = ack - first;
+                        let bytes = state.rows[..drained].iter().map(String::len).sum::<usize>();
+                        state.rows.drain(..drained);
+                        state.bytes -= bytes;
+                        state.first_available = ack;
+                        if state.last_page.is_some_and(|(offset,_,_)| ack > offset) {
+                            state.last_page = None;
+                        }
+                        s.changed.notify_all();
+                    }
+                    // Retry the last nonempty page before acknowledgement
+                    // with the same rows, even if more became available.
+                    let replay = state.last_page.filter(|(start, size, _)| *start == off && *size == len);
+                    let limit = replay.map_or(len, |(_,_,count)| count);
+                    let result = stream_answer(id, &s, &state, off, limit);
+                    if let Some(count) = result["structuredContent"]["returnedCount"].as_u64().filter(|n| *n > 0) {
+                        state.last_page = Some((off, len, count as usize));
+                    }
+                    if off <= state.delivered {
+                        if let Some(end) = result["structuredContent"]["nextOffset"].as_u64() {
+                            state.delivered = state.delivered.max(end as usize);
+                        }
+                    }
+                    return Ok(result);
+                }
+                ensure!(a.get("ackOffset").is_none(), "ackOffset requires streaming search");
                 *s.last_read.lock().unwrap() = Instant::now();
                 let state = s.state.lock().unwrap();
                 Ok(answer(id, &s, &state, Some((off, len)), ""))
@@ -1072,7 +1129,8 @@ impl Drop for Searches {
     fn drop(&mut self) {
         if let Ok(m) = self.sessions.get_mut() {
             for s in m.values() {
-                s.cancel.store(true, Ordering::Release)
+                s.cancel.store(true, Ordering::Release);
+                s.changed.notify_all();
             }
         }
     }
@@ -1214,16 +1272,416 @@ fn answer(id: &str, s: &Session, v: &State, page: Option<(i64, usize)>, path: &s
         json!({"content":[{"type":"text","text":text}],"structuredContent":{"sessionId":id,"isComplete":complete,"outcome":outcome,"totalResults":v.matches}})
     }
 }
+
+fn stream_answer(id: &str, s: &Session, v: &State, offset: usize, length: usize) -> Value {
+    let complete = v.outcome.is_some();
+    let outcome = v.outcome.unwrap_or("running");
+    let total = v.first_available + v.rows.len();
+    let relative = offset.saturating_sub(v.first_available).min(v.rows.len());
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    for row in v.rows[relative..].iter().take(length) {
+        if bytes + row.len() + 1 > MAX_PAGE_BYTES {
+            break;
+        }
+        bytes += row.len() + 1;
+        count += 1;
+    }
+    let next = offset.saturating_add(count);
+    let mut text = format!(
+        "Search session: {id}\nStatus: {}\nRuntime: {}s\nTotal results: {} ({} matches)\n",
+        if complete { "COMPLETED" } else { "IN PROGRESS" },
+        runtime(s, v).as_secs(), total, v.matches
+    );
+    if count > 0 {
+        text += &format!("Showing results {offset}-{}\n\nResults:\n", next - 1);
+        text += &v.rows[relative..relative + count].join("\n");
+    }
+    if !complete || next < total {
+        text += &format!("\nContinue with offset: {next}; acknowledge consumed rows with ackOffset: {next}.");
+    }
+    if let Some(error) = &v.error {
+        text += &format!("\n{outcome}: {error}");
+    } else if complete {
+        text += &format!("\nSearch {outcome}.");
+    }
+    json!({
+        "content":[{"type":"text","text":text}],
+        "isError":outcome == "failed",
+        "structuredContent":{
+            "sessionId":id, "isComplete":complete, "outcome":outcome,
+            "streaming":true, "firstAvailableOffset":v.first_available,
+            "nextOffset":next, "totalResults":total, "totalMatches":v.matches,
+            "returnedCount":count, "hasMoreResults":next < total || !complete
+        }
+    })
+}
+
+// The queue owns at most the same bounded result-buffer resources as a
+// legacy search, but its cumulative result count is not limited by them.
+// A producer sleeps when the consumer has not acknowledged a page; no
+// row is deleted or skipped merely because a page has been read.
+fn stream_push(
+    s: &Session, row: String, is_match: bool, verify: impl FnOnce() -> Result<()>,
+) -> Result<FileScanOutcome> {
+    if row.len() + 1 > MAX_PAGE_BYTES {
+        return Ok(FileScanOutcome::Stop("partial", Some("one result exceeds page byte limit".into())));
+    }
+    let mut state = s.state.lock().unwrap();
+    loop {
+        if let Some(outcome) = stop(s) {
+            return Ok(FileScanOutcome::Stop(outcome, None));
+        }
+        if is_match && state.matches >= s.max {
+            let (o,e) = max_outcome(s);
+            return Ok(FileScanOutcome::Stop(o,e));
+        }
+        if state.rows.len() < MAX_ROWS && state.bytes + row.len() <= MAX_RESULT_BYTES {
+            break;
+        }
+        state = s.changed.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
+    }
+    // Revalidate after backpressure before publishing this row. A path
+    // may not retain authority merely because a producer was blocked.
+    verify()?;
+    state.first_available.checked_add(state.rows.len()).and_then(|n|n.checked_add(1))
+        .context("search result offset exceeds platform range")?;
+    state.bytes += row.len();
+    state.rows.push(row);
+    state.matches += usize::from(is_match);
+    s.changed.notify_all();
+    Ok(FileScanOutcome::Continue)
+}
+
+#[derive(Clone, Copy)]
+enum StreamEncoding { Utf8, Utf16Le, Utf16Be }
+
+enum StreamLine { Eof, Binary, Text(String) }
+
+// Separate from the aggregate file size: a single regex input line must
+// fit a finite memory working set. Refuse oversized lines explicitly,
+// rather than silently splitting them and changing regex anchor semantics.
+const STREAM_LINE_BYTES: usize = 1024 * 1024;
+
+fn stream_reader(file: &mut std::fs::File) -> Result<(BufReader<&mut std::fs::File>, StreamEncoding)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut prefix = [0u8;3];
+    let mut filled = 0usize;
+    while filled < prefix.len() {
+        let n = file.read(&mut prefix[filled..])?;
+        if n == 0 { break; }
+        filled += n;
+    }
+    let bytes = &prefix[..filled];
+    let (encoding, bom) = if bytes.starts_with(&[0xff, 0xfe]) {
+        (StreamEncoding::Utf16Le, 2)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        (StreamEncoding::Utf16Be, 2)
+    } else if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        (StreamEncoding::Utf8, 3)
+    } else {
+        (StreamEncoding::Utf8, 0)
+    };
+    file.seek(SeekFrom::Start(bom))?;
+    Ok((BufReader::with_capacity(64 * 1024, file), encoding))
+}
+
+fn stream_read_line(reader: &mut impl BufRead, encoding: StreamEncoding) -> Result<StreamLine> {
+    if matches!(encoding, StreamEncoding::Utf8) {
+        let mut raw = Vec::new();
+        reader.take((STREAM_LINE_BYTES + 1) as u64).read_until(b'\n', &mut raw)?;
+        if raw.is_empty() { return Ok(StreamLine::Eof); }
+        ensure!(raw.len() <= STREAM_LINE_BYTES, "single search line exceeds bounded regex working set of 1 MiB");
+        if raw.contains(&0) { return Ok(StreamLine::Binary); }
+        return Ok(match String::from_utf8(raw) {
+            Ok(text) => StreamLine::Text(text),
+            Err(_) => StreamLine::Binary,
+        });
+    }
+    let le = matches!(encoding, StreamEncoding::Utf16Le);
+    let mut text = String::new();
+    let mut high: Option<u16> = None;
+    let mut consumed = false;
+    loop {
+        let mut pair = [0u8; 2];
+        if reader.read(&mut pair[..1])? == 0 {
+            if let Some(unit) = high.take() {
+                text.extend(char::decode_utf16([unit]).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+            }
+            break;
+        }
+        consumed = true;
+        if reader.read(&mut pair[1..])? == 0 {
+            if high.take().is_some() { text.push(char::REPLACEMENT_CHARACTER); }
+            text.push(char::REPLACEMENT_CHARACTER);
+            break;
+        }
+        let unit = if le { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) };
+        if unit == 0 { return Ok(StreamLine::Binary); }
+        if let Some(previous) = high.take() {
+            if (0xdc00..=0xdfff).contains(&unit) {
+                text.extend(char::decode_utf16([previous, unit]).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+                ensure!(text.len() <= STREAM_LINE_BYTES, "single decoded search line exceeds bounded regex working set of 1 MiB");
+                continue;
+            }
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+        if (0xd800..=0xdbff).contains(&unit) {
+            high = Some(unit);
+        } else {
+            text.extend(char::decode_utf16([unit]).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        }
+        ensure!(text.len() <= STREAM_LINE_BYTES, "single decoded search line exceeds bounded regex working set of 1 MiB");
+        if unit == u16::from(b'\n') { break; }
+    }
+    ensure!(text.len() <= STREAM_LINE_BYTES, "single decoded search line exceeds bounded regex working set of 1 MiB");
+    Ok(if consumed { StreamLine::Text(text) } else { StreamLine::Eof })
+}
+
+fn open_stream_file(operand: &SearchOperand<'_>) -> Result<std::fs::File> {
+    operand.verify()?;
+    let (dir, path) = operand.io();
+    #[cfg(windows)]
+    let file = {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+        let file = open_windows_no_reparse(dir, path)?;
+        let info = inspect_windows_handle(&file)?;
+        ensure!(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            "streaming search operand not a regular file");
+        file
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        dir.open_with(path, &opts)?.into_std()
+    };
+    ensure!(file.metadata()?.is_file(), "streaming search operand not a regular file");
+    operand.verify()?;
+    Ok(file)
+}
+
+fn verify_stream_file(operand: &SearchOperand<'_>, file: &std::fs::File, initial: &std::fs::Metadata) -> Result<()> {
+    operand.verify()?;
+    let current = file.metadata()?;
+    ensure!(current.is_file() && current.len() == initial.len()
+        && current.modified().ok() == initial.modified().ok(), "streaming search file changed during read");
+    Ok(())
+}
+
+fn scan_stream_file(operand: &SearchOperand<'_>, display: &Path, s: &Session, q: &Query) -> Result<FileScanOutcome> {
+    let mut file = open_stream_file(operand)?;
+    let initial = file.metadata()?;
+    // Preserve explicit legacy configuration as a file policy, while
+    // removing the implicit default 1 MiB aggregate limit here.
+    if s.explicit_file_limit {
+        ensure!(initial.len() <= s.max_file_bytes as u64, "file exceeds configured search limit");
+    }
+    // As in legacy mode, a late NUL or invalid UTF-8 means the entire
+    // binary file is excluded. Validate before exposing any result rows.
+    {
+        let (mut reader, encoding) = stream_reader(&mut file)?;
+        loop {
+            if let Some(o) = stop(s) { return Ok(FileScanOutcome::Stop(o, None)); }
+            match stream_read_line(&mut reader, encoding)? {
+                StreamLine::Eof => break,
+                StreamLine::Binary => return Ok(FileScanOutcome::Continue),
+                StreamLine::Text(_) => {}
+            }
+        }
+    }
+    verify_stream_file(operand, &file, &initial)?;
+    let (mut reader, encoding) = stream_reader(&mut file)?;
+    let regex = q.regex.as_ref().context("missing content regex")?;
+    let name = display.to_string_lossy();
+    // Context retains only rendered snippets, not entire lines.
+    let mut before = VecDeque::<(usize, String)>::new();
+    let mut after = 0usize;
+    let mut capped_after = false;
+    let mut n = 0usize;
+    loop {
+        if let Some(o) = stop(s) { return Ok(FileScanOutcome::Stop(o, None)); }
+        let line = match stream_read_line(&mut reader, encoding)? {
+            StreamLine::Eof => break,
+            StreamLine::Binary => bail!("streaming search file changed encoding during read"),
+            StreamLine::Text(line) => line,
+        };
+        n = n.checked_add(1).context("search line count exceeds platform range")?;
+        let matched = regex.find(line.strip_suffix('\n').unwrap_or(&line));
+        let context_row = || format!("   {name}:{n} · {}",
+            shown(if capped_after { matched.map_or_else(|| line.trim_matches(js_whitespace), |m|
+                if m.as_str().is_empty() { &line } else { m.as_str() }) }
+                else { line.trim_matches(js_whitespace) }));
+        let verify = || verify_stream_file(operand, &**reader.get_ref(), &initial);
+        if matched.is_some() && !capped_after {
+            for (_, row) in before.drain(..) {
+                if let FileScanOutcome::Stop(o,e) = stream_push(s, row, false, verify)? {
+                    return Ok(FileScanOutcome::Stop(o,e));
+                }
+            }
+            let matched = matched.unwrap();
+            let found = if matched.as_str().is_empty() { &line } else { matched.as_str() };
+            let row = format!("📄 {name}:{n} - {}", shown(found));
+            if let FileScanOutcome::Stop(o,e) = stream_push(s,row,true,verify)? {
+                return Ok(FileScanOutcome::Stop(o,e));
+            }
+            after = q.context;
+            capped_after = capped(s);
+        } else if after > 0 {
+            if let FileScanOutcome::Stop(o,e) = stream_push(s,context_row(),false,verify)? {
+                return Ok(FileScanOutcome::Stop(o,e));
+            }
+            after -= 1;
+        } else if q.context > 0 {
+            before.push_back((n, context_row()));
+            if before.len() > q.context { before.pop_front(); }
+        }
+        if capped_after && after == 0 {
+            let (o,e) = max_outcome(s);
+            return Ok(FileScanOutcome::Stop(o,e));
+        }
+    }
+    drop(reader);
+    verify_stream_file(operand, &file, &initial)?;
+    if capped_after {
+        let (o,e) = max_outcome(s);
+        return Ok(FileScanOutcome::Stop(o,e));
+    }
+    Ok(FileScanOutcome::Continue)
+}
+
+fn stream_walk(
+    io: &SearchIo<'_>, root: &Path, path: &Path, s: &Session, q: &Query,
+    rules: &IgnoreRules, depth: usize, hidden_parent: bool, mut repository: bool, partial: &mut Option<String>,
+) -> Result<FileScanOutcome> {
+    if let Some(o) = stop(s) { return Ok(FileScanOutcome::Stop(o, None)); }
+    let is_root = path == root;
+    let rel = relative_to(root,path);
+    let hidden = hidden_parent || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    let operand = match io.operand(path) {
+        Ok(v) => v,
+        Err(e) => { *partial = Some(format!("inaccessible search operand: {e}")); return Ok(FileScanOutcome::Continue); }
+    };
+    let meta = match operand.metadata() {
+        Ok(v) => v,
+        Err(e) => { *partial = Some(format!("inaccessible search operand: {e}")); return Ok(FileScanOutcome::Continue); }
+    };
+    if operand.is_reparse(&meta)? { return Ok(FileScanOutcome::Continue); }
+    if meta.is_dir() {
+        if !is_root && (q.prune_dir(&rel) || (!q.overrides_dir(&rel) &&
+            (ignored(rules,path,true) || (hidden && !q.hidden)))) {
+            return Ok(FileScanOutcome::Continue);
+        }
+        if depth >= 64 {
+            *partial = Some("internal directory depth safety limit reached".into());
+            return Ok(FileScanOutcome::Continue);
+        }
+        let mut local_rules = rules.clone();
+        let (dir,leaf) = operand.io();
+        let present = |name:&str| dir.symlink_metadata(leaf.join(name)).is_ok();
+        if present(".git") { repository |= repo_marker(io,path,&mut local_rules); }
+        let present_ignores = [present(".gitignore"),present(".ignore"),present(".rgignore")];
+        let mut count = local_rules.len();
+        extend_rules_present(io,path,repository,present_ignores,&mut local_rules,partial,&mut count);
+        let entries = match operand.read_dir() {
+            Ok(v) => v,
+            Err(e) => { *partial = Some(format!("inaccessible directory: {e}")); return Ok(FileScanOutcome::Continue); }
+        };
+        // One live directory iterator at each depth; neither a full set of
+        // its entries nor a breadth-first queue is allocated.
+        for entry in entries {
+            if let Some(o) = stop(s) { return Ok(FileScanOutcome::Stop(o,None)); }
+            operand.verify()?;
+            match entry {
+                Ok(entry) => {
+                    let child = path.join(entry.file_name());
+                    if let FileScanOutcome::Stop(o,e) =
+                        stream_walk(io,root,&child,s,q,&local_rules,depth+1,!is_root && hidden,repository,partial)? {
+                        return Ok(FileScanOutcome::Stop(o,e));
+                    }
+                }
+                Err(e) => *partial = Some(format!("inaccessible directory entry: {e}")),
+            }
+        }
+        operand.verify()?;
+        return Ok(FileScanOutcome::Continue);
+    }
+    if !meta.is_file() || if is_root { !q.explicit_file(&rel) } else {
+        !q.select(&rel,ignored(rules,path,false),hidden && !q.hidden)
+    } { return Ok(FileScanOutcome::Continue); }
+    let display = display_path(io.base,path);
+    if q.filename.is_some() {
+        let outcome = stream_push(s,format!("📁 {}",display.to_string_lossy()),true,||operand.verify())?;
+        if matches!(outcome,FileScanOutcome::Continue) {
+            if capped(s) {
+                let (o,e) = max_outcome(s);
+                return Ok(FileScanOutcome::Stop(o,e));
+            }
+            if q.exact && q.early { return Ok(FileScanOutcome::Stop("completed",None)); }
+        }
+        return Ok(outcome);
+    }
+    match scan_stream_file(&operand,&display,s,q) {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            *partial = Some(format!("file could not be searched: {e}"));
+            Ok(FileScanOutcome::Continue)
+        }
+    }
+}
+
+fn scan_streaming(io: &SearchIo<'_>, root: &Path, s: &Session, q: &Query) -> Result<(&'static str, Option<String>)> {
+    let root_operand = io.operand(root)?;
+    let root_is_file = root_operand.metadata()?.is_file();
+    let mut parents = root.ancestors().skip(1).filter(|_| !root_is_file).map(|p| {
+        if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_owned() }
+    }).collect::<Vec<_>>();
+    parents.reverse();
+    let mut partial = None;
+    let mut repository = false;
+    let mut parent_rules = IgnoreRules::new();
+    let mut count = 0usize;
+    for p in parents {
+        #[cfg(any(target_os="linux",windows))]
+        if let Some(held) = &io.held && held.context.check_allowed(&held.resolved.parent_path).is_err() {
+            continue;
+        }
+        repository |= repo_marker(io,&p,&mut parent_rules);
+        extend_rules(io,&p,repository,&mut parent_rules,&mut partial,&mut count);
+    }
+    if let FileScanOutcome::Stop(o,e) = stream_walk(io,root,root,s,q,&parent_rules,0,false,repository,&mut partial)? {
+        root_operand.verify()?;
+        return Ok((o,e));
+    }
+    root_operand.verify()?;
+    // Office archives use their existing separately bounded decoder/parser.
+    // Report its limits explicitly, rather than claiming an exhaustive scan.
+    let (office_outcome, office_error) = scan_office(io,root,s,q)?;
+    if let Some(o) = stop(s) { return Ok((o,None)); }
+    if !matches!(office_outcome,"completed"|"partial") { return Ok((office_outcome,office_error)); }
+    if let Some(error) = office_error { partial = Some(error); }
+    root_operand.verify()?;
+    Ok(match partial { Some(e) => ("partial",Some(e)),None => ("completed",None) })
+}
+
 fn stop(s: &Session) -> Option<&'static str> {
     if s.cancel.load(Ordering::Acquire) {
         Some("stopped")
-    } else if s.started.elapsed() >= Duration::from_millis(s.time_ms) {
+    } else if (!s.streaming || s.time_ms != 0) && s.started.elapsed() >= Duration::from_millis(s.time_ms) {
         Some("timed_out")
+    } else if s.streaming && s.last_read.lock().unwrap().elapsed() >= MAX_SESSION_AGE {
+        Some("idle_timeout")
     } else {
         None
     }
 }
 fn push(s: &Session, row: String, is_match: bool) -> bool {
+    if s.streaming { return matches!(stream_push(s,row,is_match,|| Ok(())), Ok(FileScanOutcome::Continue)); }
     let mut v = s.state.lock().unwrap();
     if v.rows.len() >= MAX_ROWS || v.bytes + row.len() > MAX_RESULT_BYTES {
         return false;
@@ -1238,7 +1696,7 @@ fn capped(s: &Session) -> bool {
     s.state.lock().unwrap().matches >= s.max
 }
 fn max_outcome(s: &Session) -> (&'static str, Option<String>) {
-    if s.requested_max > 0 && s.requested_max <= MAX_MATCHES as u64 {
+    if s.requested_max > 0 && (s.streaming || s.requested_max <= MAX_MATCHES as u64) {
         ("max_results", None)
     } else {
         ("partial", Some("internal match limit reached".into()))
@@ -1806,13 +2264,13 @@ fn scan_office(
         if remaining == 0 {
             return Ok(max_outcome(s));
         }
-        let deadline = Duration::from_millis(s.time_ms).saturating_sub(s.started.elapsed());
+        let deadline = if s.streaming && s.time_ms == 0 { Duration::from_secs(30) } else { Duration::from_millis(s.time_ms).saturating_sub(s.started.elapsed()) };
         let hits = crate::pdf_worker::office_search(
             &extension,
             &bytes,
             &s.pattern,
             q.insensitive,
-            remaining,
+            if s.streaming { remaining.min(MAX_MATCHES) } else { remaining },
             deadline,
             &|| s.cancel.load(Ordering::Acquire),
         );
@@ -1839,17 +2297,15 @@ fn scan_office(
             if let Some(o) = stop(s) {
                 return Ok((o, None));
             }
-            if !push(
-                s,
-                format!(
-                    "📄 {}{}:{} - {}",
-                    display.display(),
-                    hit.suffix,
-                    hit.line,
-                    shown(&hit.text)
-                ),
-                true,
-            ) {
+            let row = format!(
+                "📄 {}{}:{} - {}",
+                display.display(), hit.suffix, hit.line, shown(&hit.text)
+            );
+            if s.streaming {
+                if let FileScanOutcome::Stop(o,e) = stream_push(s,row,true,||operand.verify())? {
+                    return Ok((o,e));
+                }
+            } else if !push(s,row,true) {
                 return Ok(("partial", Some("internal result size limit reached".into())));
             }
             if capped(s) {
@@ -2942,6 +3398,7 @@ fn scan_io(
     s: &Session,
     q: &Query,
 ) -> Result<(&'static str, Option<String>)> {
+    if s.streaming { return scan_streaming(io, root, s, q); }
     let root_operand = io.operand(root)?;
     let meta = root_operand.metadata()?;
     if meta.is_file() {
@@ -3257,8 +3714,156 @@ mod tests {
             max: 10,
             requested_max: 10,
             max_file_bytes: MAX_FILE,
+            streaming: false,
+            explicit_file_limit: false,
         }
     }
+
+    #[test]
+    fn streaming_search_pages_ack_retry_and_large_file() {
+        let root = SyntheticRoot(std::env::temp_dir().join(format!("aic-streaming-search-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        // >1 MiB input, >10k matches, >25k rows and >4 MiB rendered results.
+        let line = format!("needle{}\n","x".repeat(140));
+        let count = 32_000usize;
+        std::fs::write(root.0.join("large.txt"),line.repeat(count)).unwrap();
+        std::fs::write(root.0.join("binary.txt"),format!("{}\0",line.repeat(10_000))).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0,cap_std::ambient_authority()).unwrap();
+        let searches = Searches::new();
+        let invoke = |name:&str,args:&Value| searches.invoke(name,args,&dir,&root.0,Some(PathBuf::from(".")));
+        let start = invoke("start_search",&json!({"pattern":"needle.*","searchType":"content",
+            "contextLines":0,"streaming":true,"filePattern":"*.txt"}));
+        let id = start["structuredContent"]["sessionId"].as_str().unwrap();
+        let mut offset = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < deadline,"streaming search did not complete");
+            let args = json!({"sessionId":id,"offset":offset,"ackOffset":offset,"length":1024});
+            let page = invoke("get_more_search_results",&args);
+            assert_ne!(page["isError"],true,"{page}");
+            let meta = &page["structuredContent"];
+            let next = meta["nextOffset"].as_u64().unwrap() as usize;
+            let returned = meta["returnedCount"].as_u64().unwrap() as usize;
+            assert_eq!(next,offset+returned);
+            assert_eq!(meta["firstAvailableOffset"],offset);
+            if returned > 0 {
+                let retry = invoke("get_more_search_results",&args);
+                assert_eq!(retry["structuredContent"]["nextOffset"],next);
+                assert_eq!(retry["structuredContent"]["returnedCount"],returned);
+                let rows = page["content"][0]["text"].as_str().unwrap().lines()
+                    .filter(|s|s.starts_with("📄")).collect::<Vec<_>>();
+                let repeated = retry["content"][0]["text"].as_str().unwrap().lines()
+                    .filter(|s|s.starts_with("📄")).collect::<Vec<_>>();
+                assert_eq!(rows,repeated);
+                for (i,row) in rows.iter().enumerate() {
+                    assert!(row.contains(&format!("large.txt:{} - ",offset+i+1)), "{row}");
+                }
+                assert_eq!(rows.len(),returned);
+                offset=next;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let current = searches.sessions.lock().unwrap()[id].clone();
+            let state = current.state.lock().unwrap();
+            assert!(state.rows.len()<=MAX_ROWS && state.bytes<=MAX_RESULT_BYTES);
+            if meta["isComplete"]==true && meta["hasMoreResults"]==false {
+                assert_eq!(meta["outcome"],"completed","{page}");
+                assert_eq!(meta["totalMatches"],count);
+                assert_eq!(offset,count);
+                break;
+            }
+        }
+        // Only delivered rows can be acknowledged: no arbitrary future offset.
+        let forged = invoke("get_more_search_results",&json!({"sessionId":id,"offset":count+1,"ackOffset":count+1}));
+        assert_eq!(forged["isError"],true);
+        let acked = invoke("get_more_search_results",&json!({"sessionId":id,"offset":count,"ackOffset":count}));
+        assert_eq!(acked["structuredContent"]["firstAvailableOffset"],count);
+        let stale = invoke("get_more_search_results",&json!({"sessionId":id,"offset":0}));
+        assert_eq!(stale["isError"],true);
+    }
+
+    #[test]
+    fn streaming_search_matches_legacy_context_encoding_and_explicit_limits() {
+        let root = SyntheticRoot(std::env::temp_dir().join(format!("aic-streaming-parity-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let mut data = vec![0xff,0xfe];
+        for u in "first\n  needle 😀\nmid\nNEEDLE\nlast\n".encode_utf16() { data.extend(u.to_le_bytes()); }
+        std::fs::write(root.0.join("fixture.txt"),data).unwrap();
+        let dir = Dir::open_ambient_dir(&root.0,cap_std::ambient_authority()).unwrap();
+        for max in [1,10] {
+            let q = Query::parse(&json!({"contextLines":1}),"needle","content").unwrap();
+            let mut legacy = session(Duration::ZERO);
+            legacy.time_ms=5000;
+            legacy.max=max;
+            legacy.requested_max=max as u64;
+            let mut streaming = session(Duration::ZERO);
+            streaming.time_ms=5000;
+            streaming.streaming=true;
+            streaming.max=max;
+            streaming.requested_max=max as u64;
+            assert_eq!(scan(&dir,&root.0,Path::new("fixture.txt"),&legacy,&q).unwrap(),
+                scan(&dir,&root.0,Path::new("fixture.txt"),&streaming,&q).unwrap());
+            assert_eq!(legacy.state.lock().unwrap().rows,streaming.state.lock().unwrap().rows);
+        }
+        // Explicit configured file cap remains enforced, but a default
+        // streaming session sees multi-MiB files with ordinary lines.
+        std::fs::write(root.0.join("large.txt"),"plain\n".repeat(200_000)+"needle\n").unwrap();
+        let q = Query::parse(&json!({"contextLines":0}),"needle","content").unwrap();
+        let mut streaming = session(Duration::ZERO);
+        streaming.time_ms=5000;
+        streaming.streaming=true;
+        streaming.explicit_file_limit=true;
+        assert_eq!(scan(&dir,&root.0,Path::new("large.txt"),&streaming,&q).unwrap().0,"partial");
+        assert!(streaming.state.lock().unwrap().rows.is_empty());
+        // Overlong regex input is explicit partial, not falsely completed.
+        std::fs::write(root.0.join("long-line.txt"),"x".repeat(STREAM_LINE_BYTES+1)).unwrap();
+        streaming.explicit_file_limit=false;
+        streaming.started=Instant::now();
+        assert_eq!(scan(&dir,&root.0,Path::new("long-line.txt"),&streaming,&q).unwrap().0,"partial");
+    }
+
+    #[test]
+    fn streaming_full_buffer_cancels_and_idle_expires() {
+        let mut s = session(Duration::ZERO);
+        s.streaming=true;
+        s.time_ms=0;
+        s.max=usize::MAX;
+        {
+            let mut state=s.state.lock().unwrap();
+            state.rows=vec!["x".repeat(MAX_RESULT_BYTES/32);32];
+            state.bytes=MAX_RESULT_BYTES;
+        }
+        std::thread::scope(|scope| {
+            let producer=scope.spawn(||stream_push(&s,"more".into(),true,||Ok(())).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!producer.is_finished());
+            s.cancel.store(true,Ordering::Release);
+            s.changed.notify_all();
+            assert!(matches!(producer.join().unwrap(),FileScanOutcome::Stop("stopped",None)));
+        });
+        s.cancel.store(false,Ordering::Release);
+        *s.last_read.lock().unwrap()=Instant::now()-MAX_SESSION_AGE;
+        assert_eq!(stop(&s),Some("idle_timeout"));
+    }
+
+    #[test]
+    #[ignore = "large filesystem integration fixture; run explicitly on an isolated ordinary-account worker"]
+    fn streaming_search_large_directory_over_legacy_visit_cap() {
+        let root = SyntheticRoot(std::env::temp_dir().join(format!("aic-streaming-large-tree-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        for i in 0..MAX_VISITED+1 { std::fs::File::create(root.0.join(format!("skip-{i:06}.bin"))).unwrap(); }
+        std::fs::write(root.0.join("wanted.txt"),"needle").unwrap();
+        let dir=Dir::open_ambient_dir(&root.0,cap_std::ambient_authority()).unwrap();
+        let mut s=session(Duration::ZERO);
+        s.streaming=true;
+        s.time_ms=0;
+        s.max=usize::MAX;
+        s.requested_max=0;
+        let q=Query::parse(&json!({"earlyTermination":false}),"wanted.txt","files").unwrap();
+        assert_eq!(scan(&dir,&root.0,Path::new("."),&s,&q).unwrap(),("completed",None));
+        assert_eq!(s.state.lock().unwrap().matches,1);
+    }
+
     #[test]
     fn stop_and_deadline_are_separate() {
         let s = session(Duration::from_secs(1));
