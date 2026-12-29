@@ -100,23 +100,32 @@ def measure(exe, root, rounds):
                     samples[name].append(ms)
         # Query the exact child handle directly, without another process or
         # relying on inherited PATH (ordinary-account fixtures isolate it).
-        class Counters(ctypes.Structure):
-            _fields_ = [
-                ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
-                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
-            ]
-        counters = Counters()
-        counters.cb = ctypes.sizeof(counters)
-        query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
-        query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-        query.restype = wintypes.BOOL
-        if not query(int(proc._handle), ctypes.byref(counters), counters.cb):
-            raise ctypes.WinError(ctypes.get_last_error())
-        result["working_set_bytes"] = counters.WorkingSetSize
-        result["peak_working_set_bytes"] = counters.PeakWorkingSetSize
+        if os.name == "posix":
+            fields = {}
+            for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key in ("VmRSS", "VmHWM"):
+                    fields[key] = int(value.split()[0]) * 1024
+            result["working_set_bytes"] = fields["VmRSS"]
+            result["peak_working_set_bytes"] = fields["VmHWM"]
+        else:
+            class Counters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+            counters = Counters()
+            counters.cb = ctypes.sizeof(counters)
+            query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+            query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+            query.restype = wintypes.BOOL
+            if not query(int(proc._handle), ctypes.byref(counters), counters.cb):
+                raise ctypes.WinError(ctypes.get_last_error())
+            result["working_set_bytes"] = counters.WorkingSetSize
+            result["peak_working_set_bytes"] = counters.PeakWorkingSetSize
         proc.stdin.close()
         assert proc.wait(timeout=10) == 0
     result['samples_ms'] = samples
@@ -176,7 +185,7 @@ if __name__ == '__main__':
     payload = json.dumps(report, indent=2)
     if args.output:
         args.output.write_text(payload, encoding="utf8")
-        print("WINDOWS_BENCHMARK_SUMMARY " + json.dumps(report["summary"], separators=(",", ":")))
+        print(("WINDOWS_BENCHMARK_SUMMARY " if os.name == "nt" else "LINUX_BENCHMARK_SUMMARY ") + json.dumps(report["summary"], separators=(",", ":")))
     else:
         print(payload)
     if args.check and not args.baseline:

@@ -192,6 +192,24 @@ jobs:
           name: file-transfer-benchmark-${{ matrix.component }}
           path: ${{ runner.temp }}/file-transfer-benchmark.txt
           if-no-files-found: error
+      - name: Same-host Linux native benchmark against signed published baseline
+        if: matrix.component == 'linux-agent'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python .github/actions/windows-read-benchmark/prepare.py --platform linux --version "$AIC_RELEASE_VERSION" --output "$RUNNER_TEMP/linux-perf-baseline"
+          baseline="$RUNNER_TEMP/linux-perf-baseline"
+          old="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$baseline/verified.json")"
+          "$baseline/agent" version | grep -Fx "AI Commander $old"
+          python tests/windows_mcp_benchmark.py --baseline "$baseline/agent" --exe target/x86_64-unknown-linux-musl/release/agent --baseline-version "$old" --candidate-version "$AIC_RELEASE_VERSION" --rounds 20 --launches 3 --output "$RUNNER_TEMP/linux-native-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: matrix.component == 'linux-agent'
+        with:
+          name: linux-native-benchmark
+          path: ${{ runner.temp }}/linux-native-benchmark.json
+          if-no-files-found: error
       - name: Same-host Windows read benchmark against signed published baseline
         if: matrix.component == 'windows-agent'
         uses: ./.github/actions/windows-read-benchmark

@@ -91,6 +91,10 @@ jobs:
       - name: Run Agent and protocol tests
         run: |
           cargo test --locked --workspace --all-targets
+          cargo test --locked --lib process::tests::actual_native_scrollback_absolute_closed_lines -- --ignored --nocapture | tee "$RUNNER_TEMP/native-scrollback.txt"
+          grep -F '1 passed' "$RUNNER_TEMP/native-scrollback.txt"
+          cargo test --locked --lib streaming_search_large_directory_over_legacy_visit_cap -- --ignored --nocapture | tee "$RUNNER_TEMP/native-large-search.txt"
+          grep -F '1 passed' "$RUNNER_TEMP/native-large-search.txt"
           cargo build --locked --bins --examples
       - uses: actions/setup-python@v5
         with:

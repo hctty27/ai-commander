@@ -6,8 +6,10 @@ import subprocess
 import tempfile
 import time
 import zipfile
+import io
+import tarfile
 
-from prepare import select_baseline, verify_baseline
+from prepare import select_baseline, verify_baseline, verify_linux_baseline
 from build_release_channel import MANIFEST_DOMAIN, digest, openssl, pin, sign
 from release import sequence
 
@@ -71,7 +73,27 @@ def main():
         write_signed()
         reject(lambda: verify_baseline(root, version, public))
         assert not (root / "agent.exe").exists(), "invalid baseline materialized executable"
-    print("PASS strict earlier Windows baseline selection, publisher signature, ZIP and exact Agent/tray/helper pins")
+        linux = root / "linux"
+        linux.mkdir()
+        archive = linux / f"ai-commander-{version}-linux-x86_64-agent.tar.gz"
+        raw = b"fixture-Linux-Agent"
+        with tarfile.open(archive, "w:gz") as tar:
+            item = tarfile.TarInfo("agent")
+            item.size = len(raw)
+            tar.addfile(item, io.BytesIO(raw))
+        artifact = {"platform": "linux", "arch": "x86_64", "archive": pin(archive.read_bytes()), "agent": pin(raw)}
+        root = linux
+        write_signed()
+        assert select_baseline([row("linux-agent-v0.3.10"), row("windows-agent-v0.3.11")], "v0.3.12", "linux") == "v0.3.10"
+        reject(lambda: verify_linux_baseline(linux, version, bytes(32)))
+        assert verify_linux_baseline(linux, version, public) == artifact["agent"]["sha256"]
+        assert (linux / "agent").read_bytes() == raw
+        (linux / "agent").unlink()
+        artifact["agent"] = pin(b"wrong")
+        write_signed()
+        reject(lambda: verify_linux_baseline(linux, version, public))
+        assert not (linux / "agent").exists()
+    print("PASS strict prior Linux and Windows release selection, publisher signature, archives and exact executable pins")
 
 
 if __name__ == "__main__":

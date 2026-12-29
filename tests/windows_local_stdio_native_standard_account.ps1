@@ -193,6 +193,7 @@ try {
         }
         RunTransferHarness 'file_transfer_kernel::tests::actual_native_binary_transfer_guarded' $false
         RunTransferHarness 'file_transfer_direct::tests' $false
+        RunTransferHarness 'process::tests::actual_native_scrollback_absolute_closed_lines' $true
         Write-Output 'PASS actual ordinary-account file transfer kernel and TLS direct tests'
         if (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-benchmark-mode')) {
             RunTransferHarness 'file_transfer_kernel::tests::benchmark_native_binary_10_100_1024_mib' $true
