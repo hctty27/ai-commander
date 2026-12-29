@@ -20,6 +20,15 @@ remain immutable. Older release workflows remain in their original Git tags;
 do not rebuild or replace already published assets. Agent update origin,
 publisher key, package names and public release URLs are unchanged.
 
+Future R2 mirrors write only `agent/linux/vX.Y.Z/...` (Linux newer than
+v0.3.10) or `agent/windows/vX.Y.Z/...` (Windows newer than v0.3.11), including
+the existing platform installer names and `packages/` path. Historical R2
+keys remain where originally published; the new writer refuses all writes
+to those historical component versions. Each put is create-only, and the
+downloaded object's bytes and SHA-256 metadata must match before success.
+The Cloud Worker independently maps the unchanged public `/install/vX.Y.Z/...`
+URLs to the appropriate stored objects.
+
 Agent production builds need only the Agent workspace. Cross-component test
 jobs check out an explicitly pinned public Cloud fixture, proving the real
 authenticated relay/update contract without making the Cloud a build dependency

@@ -196,8 +196,8 @@ def verify_dist(dist,component,version,public=PUBLISHER,published=True):
     channel=verify_channel(dist/"component-channel.tar.gz",platform,version,public)
     require(channel["packages/"+name]==data and channel["official-release.json"]==(dist/"official-release.json").read_bytes(),"component channel differs from published assets")
     for script in SCRIPTS[platform]: files[script]=channel[f"versions/{version}/{script}"]
-    # Installer and archive keys are compatible with existing immutable R2
-    # paths; metadata keys are component-qualified to avoid version collision.
+    # Public URL paths and signed channel names are unchanged. The R2 writer
+    # independently places future assets in the component-specific namespace.
     return files
 
 
@@ -244,7 +244,7 @@ def main():
         if not args.verify_only:
             endpoint=os.environ["AIC_R2_ENDPOINT"]
             require(re.fullmatch(r"https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com",endpoint),"invalid R2 endpoint")
-            upload(endpoint,args.version,files)
+            upload(endpoint,args.component,args.version,files)
 
 if __name__=="__main__":
     main()
