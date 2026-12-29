@@ -368,8 +368,17 @@ mod linux {
         let m = parse_mount("29 23 0:26 /other /sys/fs/cgroup rw - cgroup2 cgroup rw").unwrap();
         assert!(locate("0::/tenant/child", &[m], "memory").is_none());
         assert!(unescape("/a/../b").is_none());
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let t = Scratch(
+            std::env::temp_dir().join(format!("aic-admission-probe-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&t.0).unwrap();
+        let root = t.0.as_path();
         let child = root.join("child");
         fs::create_dir(&child).unwrap();
         for (p, max, current) in [(root, "100", "90"), (child.as_path(), "1000", "10")] {
