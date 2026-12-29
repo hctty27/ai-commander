@@ -52,6 +52,8 @@ const MAX_WAIT_MS: u64 = 3000; // Remote contract: 3s, below relay's 10s ceiling
 const MAX_ACTIVE: usize = 16;
 const MAX_COMPLETED: usize = 32;
 const COMPLETED_AGE: Duration = Duration::from_secs(300);
+#[cfg(test)]
+mod admission_probe;
 mod scrollback;
 
 #[derive(Default)]
@@ -1781,6 +1783,7 @@ mod tests {
     #[test]
     #[ignore = "requires ordinary-account native anonymous/private scratch filesystem support"]
     fn actual_native_scrollback_absolute_closed_lines() {
+        admission_probe::actual_native_pressure_snapshot();
         let mut b = Buffer::default();
         b.scrollback = scrollback::Scrollback::native();
         let line = "x".repeat(1200);
