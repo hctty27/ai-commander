@@ -462,8 +462,26 @@ impl Write for TimedSocket {
     }
 }
 fn server_tls() -> Result<(Arc<ServerConfig>, Vec<u8>)> {
-    let rcgen::CertifiedKey { cert, key_pair } =
-        rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
+    server_tls_for(false)
+}
+fn server_tls_for(public: bool) -> Result<(Arc<ServerConfig>, Vec<u8>)> {
+    let (cert, key_pair) = if public {
+        use chrono::{Datelike, Timelike};
+        let now = chrono::Utc::now();
+        let stamp = rcgen::date_time_ymd(now.year(), now.month() as u8, now.day() as u8)
+            + Duration::from_secs(now.num_seconds_from_midnight() as u64);
+        let mut params = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])?;
+        // A short certificate validity window plus one-use retained private
+        // key/listener. Bounded clock skew, no reuse between transfers.
+        params.not_before = stamp - Duration::from_secs(600);
+        params.not_after = stamp + Duration::from_secs(600);
+        let key_pair = rcgen::KeyPair::generate()?;
+        (params.self_signed(&key_pair)?, key_pair)
+    } else {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
+        (cert, key_pair)
+    };
     let der = cert.der().to_vec();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -713,7 +731,11 @@ fn listen_route<T: TransferIo>(
         addr.ip() == local_ip && addr.port() >= 32768,
         "direct ephemeral port unavailable"
     );
-    let (config, der) = server_tls()?;
+    let (config, der) = if route.is_public() {
+        server_tls_for(true)?
+    } else {
+        server_tls()?
+    };
     ensure!(der.len() <= CERT_MAX, "direct certificate too large");
     let offer = DirectEndpoint {
         address: addr.ip().to_string(),
