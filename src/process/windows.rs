@@ -50,6 +50,62 @@ pub(super) fn spawn_reader(pipe: Arc<OwnedHandle>, output: Arc<Output>, stream: 
     pipe::spawn_reader(pipe, output, stream);
 }
 
+
+// Private current-token scratch, exclusive open, no inherited handles and
+// automatic deletion on close/crash. Never reopen this by name.
+pub(super) fn scrollback_file() -> Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let directory = std::env::temp_dir().canonicalize()?;
+    ensure!(directory.is_absolute() && directory.is_dir(), "scratch unavailable");
+    let path = directory.join(format!(".aic-terminal-{}", uuid::Uuid::new_v4()));
+    let path = wide(path)?;
+    let acl = security::PipeAcl::new()?;
+    let attributes = acl.attributes(false);
+    let h = handle(unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0xc000_0000 | 0x0001_0000, // GENERIC_READ | GENERIC_WRITE | DELETE
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    })?;
+    Ok(std::fs::File::from(h))
+}
+pub(super) fn scrollback_space(file: &std::fs::File) -> Result<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetFinalPathNameByHandleW};
+    // Derive the actually opened file's volume GUID from the handle. A
+    // caller-supplied directory or a later mount-path replacement cannot
+    // change which volume is used for the capacity check.
+    let mut path = vec![0u16; 32768];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0x9)
+    } as usize; // FILE_NAME_OPENED | VOLUME_NAME_GUID
+    let prefix: Vec<_> = r"\\?\Volume{".encode_utf16().collect();
+    let end = prefix.len() + 36;
+    ensure!(
+        len > end + 1 && len < path.len() && path.starts_with(&prefix)
+            && path[end] == b'}' as u16 && path[end + 1] == b'\\' as u16,
+        "scratch volume unavailable"
+    );
+    let id = String::from_utf16(&path[prefix.len()..end])?;
+    ensure!(uuid::Uuid::parse_str(&id).is_ok(), "invalid scratch volume");
+    path.truncate(end + 2);
+    path.push(0);
+    let mut available = 0;
+    let mut capacity = 0;
+    api(
+        unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, &mut capacity, null_mut()) },
+        "query scratch volume",
+    )?;
+    Ok((available, capacity))
+}
+
 pub(super) const SHELL: &str = "powershell.exe";
 pub(super) const SHELL_ERROR: &str = "only trusted system powershell.exe supported on Windows";
 pub(super) const OS_USER_SHELL_ERROR: &str =
