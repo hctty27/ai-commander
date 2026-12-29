@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('same global DCR client uses distinct durable account grants',ai['client_id']==bi['client_id']==shared and ai['account_id']!=bi['account_id'] and ai['account_id']==introspect(oldA)['account_id'])
         # Optional separate relay isolation matrix owns actual WSS and tool
         # actions; account HTTP fixture passes only synthetic credentials.
-        if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
+        if os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1' and not os.environ.get('AIC_TEST_PG_URL'):
             from tenant_relay_matrix import execute
             browser_check=None
             if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
@@ -232,6 +232,11 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('restart preserves own client revocation and independent grants',not introspect(Btoken)['active'] and set(clients(B))=={onlyB} and shared in clients(A) and introspect(A2)['active'])
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
+        if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
+            from tenant_relay_matrix import execute
+            execute(req,issuer,resource,ca_cert,A,currentA['csrf'],B,bcsrf,A2,Btoken,shared,check)
+            check('actual native agent WSS and MCP matrix succeeded on PostgreSQL',True)
+
         check('Google link requires exact Origin/CSRF and current password',account('/account/link/google',{'email':email,'password':password},cs=B,csrf='wrong')[0]==403 and account('/account/link/google',{'email':email,'password':'bad'},cs=B,csrf=bcsrf)[0]==401)
         st,b,h=account('/account/link/google',{'email':email,'password':password},cs=B,csrf=bcsrf)
         check('fresh verified local account can initiate explicit Google link',st==200)
