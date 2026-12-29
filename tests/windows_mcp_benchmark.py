@@ -53,7 +53,12 @@ def measure(exe, root, rounds):
             ('read_multiple_files', dict(paths=list(map(str, paths[:10])))),
             ('list_directory', dict(path=str(files), depth=1)),
         ]
+        search_cases = [
+            ('exact_filename_search', 'files', paths[42].name, paths[42].name),
+            ('exact_content_search', 'content', 'file42 line19', paths[42].name),
+        ]
         samples = {name: [] for name, _ in cases}
+        samples.update({name: [] for name, *_ in search_cases})
         for i in range(rounds + 1):
             for name, args in cases:
                 before = time.perf_counter_ns()
@@ -70,6 +75,27 @@ def measure(exe, root, rounds):
                         assert str(paths[j]) in part and part.split('\n\n', 1)[1] == texts[j]
                 else:
                     assert sorted('\n'.join(parts).splitlines()) == [f'[FILE] {p.name}' for p in paths]
+                if i:
+                    samples[name].append(ms)
+            for name, kind, pattern, expected in search_cases:
+                before = time.perf_counter_ns()
+                first = rpc('tools/call', dict(name='start_search', arguments=dict(
+                    path=str(files), searchType=kind, pattern=pattern,
+                    literalSearch=True, earlyTermination=False, contextLines=0)))
+                session = first['structuredContent']['sessionId']
+                deadline = time.monotonic() + 10
+                while True:
+                    page = rpc('tools/call', dict(name='get_more_search_results',
+                                                  arguments=dict(sessionId=session)))
+                    data = page['structuredContent']
+                    if data['isComplete']:
+                        break
+                    assert time.monotonic() < deadline, 'search completion timed out'
+                    time.sleep(.001)
+                assert data['outcome'] == 'completed' and data['totalMatches'] == 1, page
+                assert expected in json.dumps(page), page
+                rpc('tools/call', dict(name='stop_search', arguments=dict(sessionId=session)))
+                ms = (time.perf_counter_ns() - before) / 1e6
                 if i:
                     samples[name].append(ms)
         # Query the exact child handle directly, without another process or

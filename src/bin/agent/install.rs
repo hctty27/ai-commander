@@ -1327,6 +1327,10 @@ const LINUX_V0310_AGENT_SHA256: &str =
 // against the official released archive before admitting this historical pin.
 const LINUX_V0311_AGENT_SHA256: &str =
     "2251a323cf86d13ed6d8fc55c219da6eaa4d0eeb54b1cbcdf947af14f8bcefcb";
+// linux-agent-v0.4.0: exact publisher-signed inner Agent digest, verified
+// against the official released archive before admitting this historical pin.
+const LINUX_V040_AGENT_SHA256: &str =
+    "ec099381ef956c435c7baa0d6a3cb2dc253555c6e4b032a6f9de9f443d2b0fc8";
 const OS_PAIR_FILE: &str = "os-user-pair.json";
 
 fn known_os_user_upgrade_source(sha: &str) -> bool {
@@ -1346,6 +1350,7 @@ fn known_os_user_upgrade_source(sha: &str) -> bool {
             | LINUX_V039_AGENT_SHA256
             | LINUX_V0310_AGENT_SHA256
             | LINUX_V0311_AGENT_SHA256
+            | LINUX_V040_AGENT_SHA256
     )
 }
 
@@ -1947,6 +1952,7 @@ mod tests {
             LINUX_V039_AGENT_SHA256,
             LINUX_V0310_AGENT_SHA256,
             LINUX_V0311_AGENT_SHA256,
+            LINUX_V040_AGENT_SHA256,
         ] {
             assert!(known_os_user_upgrade_source(pin));
         }
@@ -1962,6 +1968,12 @@ mod tests {
         ));
         assert!(!known_os_user_upgrade_source(
             "2251a323cf86d13ed6d8fc55c219da6eaa4d0eeb54b1cbcdf947af14f8bcefca"
+        ));
+        assert!(known_os_user_upgrade_source(
+            "ec099381ef956c435c7baa0d6a3cb2dc253555c6e4b032a6f9de9f443d2b0fc8"
+        ));
+        assert!(!known_os_user_upgrade_source(
+            "ec099381ef956c435c7baa0d6a3cb2dc253555c6e4b032a6f9de9f443d2b0fc9"
         ));
     }
     #[test]

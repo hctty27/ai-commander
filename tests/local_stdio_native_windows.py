@@ -163,6 +163,30 @@ try:
                 check("native directory creation",(sibling/"newdir").is_dir())
                 client.tool("get_file_info",{"path":str(moved)})
                 client.tool("read_multiple_files",{"paths":[str(ordinary),str(moved)]})
+                batch_paths=[]
+                for n in range(32):
+                    file=sibling/f"batch-{n:02}.txt"
+                    file.write_text(f"batch sentinel {n}")
+                    batch_paths.append(str(file))
+                batch=client.tool("read_multiple_files",{"paths":batch_paths})
+                assert len(batch["content"])==33
+                for n,item in enumerate(batch["content"][1:]):
+                    assert item["text"].endswith(f"batch sentinel {n}")
+                client.tool("read_multiple_files",{"paths":batch_paths+[str(ordinary)]},False)
+                mixed=client.tool("read_multiple_files",{"paths":batch_paths[:10]+[str(control)]})
+                check("native 32-path batch, exact order, overflow and protected path refusal",
+                      "SYNTHETIC PRIVATE CONTROL" not in result_text(mixed) and "Error -" in result_text(mixed))
+                tree=sibling/"dir-tree";tree.mkdir()
+                leaf=tree/"Readme.txt";leaf.write_text("CASE SENTINEL")
+                dest=cwd/"dir-moved"
+                client.tool("move_file",{"source":str(tree),"destination":str(tree/"own-child")},False)
+                client.tool("move_file",{"source":str(tree),"destination":str(dest)})
+                check("directory moved atomically to free same-volume destination",not tree.exists() and (dest/"Readme.txt").read_text()=="CASE SENTINEL")
+                client.tool("move_file",{"source":str(dest),"destination":str(sibling)},False)
+                client.tool("move_file",{"source":str(prefix.parent),"destination":str(cwd/"forbidden")},False)
+                target=dest/"README.txt"
+                client.tool("move_file",{"source":str(dest/"Readme.txt"),"destination":str(target)})
+                check("native case-only same-entry rename uses exact disk spelling", [p.name for p in dest.iterdir()]==["README.txt"] and target.read_text()=="CASE SENTINEL")
                 listing=client.tool("list_directory",{"path":str(sibling)})
                 check("native metadata multiple reads and listing","sentinel.txt" in result_text(listing))
                 search=client.tool("start_search",{"path":str(sibling),"pattern":"sentinel.txt","searchType":"files","timeout_ms":1000})
