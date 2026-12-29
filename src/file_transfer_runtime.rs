@@ -571,6 +571,13 @@ fn error_code(error: &anyhow::Error) -> Code {
         match native.kind() {
             std::io::ErrorKind::PermissionDenied => return Code::PermissionDenied,
             std::io::ErrorKind::NotFound => return Code::NotFound,
+            std::io::ErrorKind::AlreadyExists
+                if native.get_ref().is_some_and(|cause| {
+                    cause.is::<crate::os_user_path::VerifiedTransferDestinationExists>()
+                }) =>
+            {
+                return Code::PendingConflict;
+            }
             _ => {}
         }
     }
@@ -613,6 +620,15 @@ mod error_tests {
         let absent = anyhow::Error::new(Error::new(ErrorKind::NotFound, "native absent"))
             .context("required file or directory");
         assert_eq!(error_code(&absent), Code::NotFound);
+        let occupied = anyhow::Error::new(Error::new(
+            ErrorKind::AlreadyExists,
+            crate::os_user_path::VerifiedTransferDestinationExists,
+        ))
+        .context("destination preparation");
+        assert_eq!(error_code(&occupied), Code::PendingConflict);
+        let unrelated =
+            anyhow::Error::new(Error::new(ErrorKind::AlreadyExists, "scratch collision"));
+        assert_eq!(error_code(&unrelated), Code::IoFailure);
         let denied = anyhow::Error::new(Error::new(ErrorKind::PermissionDenied, "not found"))
             .context("required file or directory");
         assert_eq!(error_code(&denied), Code::PermissionDenied);

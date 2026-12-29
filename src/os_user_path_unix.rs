@@ -738,6 +738,16 @@ impl OsUserPathContext {
             )
             .into());
         }
+        if resolved.relative.components().count() == 1
+            && !resolved.guard.missing
+            && resolved.guard.leaf.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                super::VerifiedTransferDestinationExists,
+            )
+            .into());
+        }
         ensure!(
             resolved.relative.components().count() == 1 && resolved.guard.missing,
             "transfer destination must be one unoccupied leaf"

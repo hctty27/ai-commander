@@ -131,7 +131,7 @@ class Proof:
                             assert control(next_transfer(),'open_read','error',path=str(proof.denied_source))['code']=='permission_denied'
                         old=proof.path.read_bytes()
                         result=control(next_transfer(),'open_write','error',path=str(proof.path),size=0,sha256=digest(b''),overwrite=False)
-                        assert result['code'] in ('pending_conflict','io_failure') and proof.path.read_bytes()==old
+                        assert result['code']=='pending_conflict' and proof.path.read_bytes()==old
                     if proof.scenario=='capacity':
                         # Same installed native entry point, exact opt-in: size
                         # above old 1GiB, old offset replay rejected, bounded
@@ -197,7 +197,7 @@ class Proof:
                     done=control(tid,'finish','finished');assert done['committed'] and done['sha256']==sha and target.read_bytes()==payload
                     assert control(tid,'finish','finished')==done
                     tid=new_id();assert control(tid,'open_write','error',path=str(target),size=size,sha256=sha,overwrite=True)['code']=='unsupported'
-                    tid=new_id();control(tid,'open_write','error',path=str(target),size=size,sha256=sha,overwrite=False);assert target.read_bytes()==payload
+                    tid=new_id();assert control(tid,'open_write','error',path=str(target),size=size,sha256=sha,overwrite=False)['code']=='pending_conflict';assert target.read_bytes()==payload
                     tid=new_id();partial=proof.root/'cwd'/'cancel.bin';control(tid,'open_write','opened',path=str(partial),size=size,sha256=sha,overwrite=False);raw_write(tid,0,payload[:CHUNK]);control(tid,'cancel','cancelled');assert not partial.exists()
                     tid=new_id();bad=proof.root/'cwd'/'bad-hash.bin';control(tid,'open_write','opened',path=str(bad),size=3,sha256=digest(b'yes'),overwrite=False);raw_write(tid,0,b'bad');control(tid,'finish','error');assert not bad.exists();control(tid,'cancel','cancelled')
                     tid=new_id();empty=proof.root/'cwd'/'empty.bin';control(tid,'open_write','opened',path=str(empty),size=0,sha256=digest(b''),overwrite=False);assert control(tid,'finish','finished')['committed'] and empty.read_bytes()==b''

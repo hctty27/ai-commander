@@ -13,6 +13,18 @@ mod platform;
 pub(crate) use platform::WindowsOsUserTextOrigin;
 pub(crate) use platform::{OsUserPathContext, TransferTemp};
 
+/// Only constructed after a transfer destination's occupied leaf has been
+/// established by the existing held resolver and revalidation. Distinct from
+/// unrelated OS AlreadyExists (for example a staging-name collision).
+#[derive(Debug)]
+pub(crate) struct VerifiedTransferDestinationExists;
+impl std::fmt::Display for VerifiedTransferDestinationExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("verified transfer destination exists")
+    }
+}
+impl std::error::Error for VerifiedTransferDestinationExists {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OsUserPathIntent {
     /// Follow existing target links subject to ordinary OS permissions and

@@ -1956,13 +1956,18 @@ fn scan_streaming(
 }
 
 fn stop(s: &Session) -> Option<&'static str> {
+    stop_with_idle_age(s, || s.last_read.lock().unwrap().elapsed())
+}
+// Keep the real monotonic elapsed-time predicate identical; tests inject
+// an age rather than subtracting minutes from a just-booted host's Instant.
+fn stop_with_idle_age(s: &Session, idle_age: impl FnOnce() -> Duration) -> Option<&'static str> {
     if s.cancel.load(Ordering::Acquire) {
         Some("stopped")
     } else if (!s.streaming || s.time_ms != 0)
         && s.started.elapsed() >= Duration::from_millis(s.time_ms)
     {
         Some("timed_out")
-    } else if s.streaming && s.last_read.lock().unwrap().elapsed() >= MAX_SESSION_AGE {
+    } else if s.streaming && idle_age() >= MAX_SESSION_AGE {
         Some("idle_timeout")
     } else {
         None
@@ -4213,8 +4218,18 @@ mod tests {
             ));
         });
         s.cancel.store(false, Ordering::Release);
-        *s.last_read.lock().unwrap() = Instant::now() - MAX_SESSION_AGE;
-        assert_eq!(stop(&s), Some("idle_timeout"));
+        assert_eq!(
+            stop_with_idle_age(&s, || MAX_SESSION_AGE - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            stop_with_idle_age(&s, || MAX_SESSION_AGE),
+            Some("idle_timeout")
+        );
+        assert_eq!(
+            stop_with_idle_age(&s, || MAX_SESSION_AGE + Duration::from_millis(1)),
+            Some("idle_timeout")
+        );
     }
 
     #[test]
