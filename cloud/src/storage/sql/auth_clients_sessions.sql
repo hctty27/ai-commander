@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS auth_clients(id TEXT PRIMARY KEY, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS browser_sessions(hash BYTEA PRIMARY KEY CHECK(length(hash)=32), binding BYTEA NOT NULL CHECK(length(binding)=32), csrf TEXT NOT NULL CHECK(length(csrf)=43), expires BIGINT NOT NULL);

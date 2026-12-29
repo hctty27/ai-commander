@@ -109,7 +109,7 @@ def fixture(tag):
             write(root, path, f'[package]\nname="{name}"\nversion="{version}"\n')
         for component, name in (("agent","ai-commander"),("cloud","ai-commander-cloud")):
             write(root, f"{component}/Cargo.lock", "".join(f'[[package]]\nname="{n}"\nversion="{version}"\n' for n in (name,"ai-commander-protocol")))
-        for path in ("agent/scripts/install-linux.sh","agent/docs/device-install.md","agent/LICENSE","agent/scripts/windows-boot-task.ps1","agent/scripts/windows-os-user-boot-task.ps1","agent/docs/windows-device-install.md","cloud/README.md","cloud/docs/oauth-design.md","cloud/LICENSE"):
+        for path in ("agent/scripts/install-linux.sh","agent/docs/device-install.md","agent/LICENSE","agent/scripts/windows-boot-task.ps1","agent/scripts/windows-os-user-boot-task.ps1","agent/docs/windows-device-install.md","cloud/README.md","cloud/docs/oauth-design.md","cloud/docs/database.md","cloud/LICENSE"):
             write(root,path,"synthetic fixture: "+path+"\n")
         cmd("git","init","-q",cwd=root)
         cmd("git","add",".",cwd=root)

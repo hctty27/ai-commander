@@ -11,9 +11,11 @@ pub mod oauth_issuer;
 pub mod oauth_resource;
 mod oidc_login;
 pub mod relay;
+mod storage;
 pub mod support;
 mod tenant_migration;
 mod tenant_scope;
 pub mod tls;
 
 pub use ai_commander_protocol::{inventory, local_tool_catalog, public_net, tls_client, wire};
+pub use storage::migrate::run as migrate_sqlite_to_postgres;

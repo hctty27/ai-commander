@@ -119,6 +119,20 @@ jobs:
     if: needs.scope.outputs.cloud == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: aic_ci
+          POSTGRES_PASSWORD: aic_disposable_ci
+          POSTGRES_DB: aic_migrate
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U aic_ci -d aic_migrate"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
     defaults:
       run:
         working-directory: cloud
@@ -140,6 +154,34 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --lib
           cargo build --locked --bins
+
+      - name: Test fresh PostgreSQL and offline SQLite migration
+        env:
+          AIC_POSTGRES_TLS: disable
+          AIC_POSTGRES_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_fresh
+          AIC_TEST_PG_URL: postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_migrate
+        run: |
+          set -euo pipefail
+          docker exec "${{ job.services.postgres.id }}" psql -X -v ON_ERROR_STOP=1 -U aic_ci -d aic_migrate -c "CREATE ROLE aic_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'aic_disposable_app'; ALTER DATABASE aic_migrate OWNER TO aic_app;"
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_fresh
+          cargo test --locked --lib storage::postgres_tests::fresh_postgres_tenant_device_persistence_and_scope -- --ignored --nocapture
+          docker exec "${{ job.services.postgres.id }}" createdb -U aic_ci -O aic_app aic_device_migrate
+          AIC_POSTGRES_URL="postgresql://aic_app:aic_disposable_app@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aic_device_migrate" cargo test --locked --lib storage::postgres_tests::populated_sqlite_device_migration -- --ignored --nocapture
+          # The existing published Agent is intentionally unchanged. Pin and
+          # verify the official v0.3.8 executable for actual relay/MCP testing.
+          curl -fsSL --retry 3 https://github.com/hctty27/ai-commander/releases/download/v0.3.8/ai-commander-v0.3.8-linux-x86_64-agent.tar.gz -o "$RUNNER_TEMP/aic-pg-agent.tar.gz"
+          echo "c4950c496e848b927658946fbb7bf7a9d8d8685028e688c3ef801a82d89e24d3  $RUNNER_TEMP/aic-pg-agent.tar.gz" | sha256sum -c -
+          python3 - "$RUNNER_TEMP/aic-pg-agent.tar.gz" <<'PY_AGENT'
+          import hashlib,pathlib,sys,tarfile
+          with tarfile.open(sys.argv[1],"r:gz") as t:
+              rows=[m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="agent"]
+              assert len(rows)==1
+              b=t.extractfile(rows[0]).read()
+          assert hashlib.sha256(b).hexdigest()=="c7ae067e0e6d991c639ffd19399c4eb620b0b75a5fcf044277940798d199d5aa"
+          p=pathlib.Path("target/debug/agent")
+          p.write_bytes(b);p.chmod(0o755)
+          PY_AGENT
+          AIC_TENANT_RELAY_MATRIX=1 python3 tests/tenant_account_http.py
 
   agent-windows:
     needs: scope

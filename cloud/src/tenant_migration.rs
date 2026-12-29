@@ -1,9 +1,9 @@
 //! Offline/dormant migration prototype. No listener or account route invokes
 //! this code. Production integration must retain the existing private file
 //! validation and process locks while passing both SQLite connections here.
+use crate::storage::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{account_auth::AccountId, calls::RecordedCall, support::Case};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -66,11 +66,7 @@ fn v2_identity(domain: &str, old: &[u8; 32], account: AccountId) -> [u8; 32] {
     h.finalize().into()
 }
 fn tx(conn: &mut Connection) -> Result<Transaction<'_>> {
-    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-    ensure!(
-        conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? == 1,
-        "tenant foreign keys required"
-    );
+    conn.enable_foreign_keys()?;
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 fn table(conn: &Connection, name: &str) -> Result<bool> {
@@ -217,11 +213,11 @@ pub(crate) fn prepare_auth(
         now >= 0 && read_identity(&tx, true)? == *cfg.auth_identity,
         "not the exact configured legacy auth DB"
     );
-    tx.execute_batch("
+    tx.execute_schema("
       CREATE TABLE IF NOT EXISTS account_credential_schema(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
       INSERT OR IGNORE INTO account_credential_schema(id,version) VALUES(1,1);
       CREATE TABLE IF NOT EXISTS local_accounts(id TEXT PRIMARY KEY,created INTEGER NOT NULL,auth_version INTEGER NOT NULL CHECK(auth_version>0));
-    ")?;
+    ", include_str!("storage/sql/tenant_account_base.sql"))?;
     ensure!(
         count(&tx, "SELECT count(*) FROM local_accounts")? == 0
             && count(
@@ -289,14 +285,14 @@ pub(crate) fn prepare_auth(
         "INSERT INTO local_accounts(id,created,auth_version) VALUES(?1,?2,1)",
         params![legacy.db(), now],
     )?;
-    tx.execute_batch("
+    tx.execute_schema("
       CREATE TABLE tenant_oidc_identities(issuer TEXT NOT NULL, subject TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES local_accounts(id), PRIMARY KEY(issuer,subject));
       CREATE TABLE tenant_oauth_subjects(subject TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES local_accounts(id));
       CREATE TABLE tenant_auth_migration(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL CHECK(version=2),phase TEXT NOT NULL CHECK(phase IN ('prepared','ready')),legacy_account TEXT NOT NULL REFERENCES local_accounts(id),config_digest BLOB NOT NULL CHECK(length(config_digest)=32),old_identity BLOB NOT NULL CHECK(length(old_identity)=32),legacy_session_binding BLOB NOT NULL CHECK(length(legacy_session_binding)=32),legacy_oauth_subject TEXT NOT NULL,static_client TEXT NOT NULL,static_redirect TEXT NOT NULL);
       ALTER TABLE auth_tokens ADD COLUMN account_id TEXT REFERENCES local_accounts(id);
       ALTER TABLE auth_tokens ADD COLUMN oauth_subject TEXT REFERENCES tenant_oauth_subjects(subject);
       ALTER TABLE browser_sessions ADD COLUMN account_id TEXT REFERENCES local_accounts(id);
-    ")?;
+    ", include_str!("storage/sql/tenant_auth_tables.sql"))?;
     tx.execute(
         "INSERT INTO tenant_oidc_identities(issuer,subject,account_id) VALUES(?1,?2,?3)",
         params![cfg.oidc_issuer, cfg.oidc_subject, legacy.db()],
@@ -331,14 +327,14 @@ pub(crate) fn prepare_auth(
             cfg.static_redirect
         ],
     )?;
-    tx.execute_batch("
+    tx.execute_schema("
       CREATE INDEX tenant_token_account_client ON auth_tokens(account_id,client_id);
       CREATE INDEX tenant_browser_account ON browser_sessions(account_id);
       CREATE TRIGGER tenant_token_insert BEFORE INSERT ON auth_tokens WHEN NEW.account_id IS NULL OR NEW.oauth_subject IS NULL OR NEW.client_id IS NULL OR NEW.redirect_uri IS NULL OR NOT EXISTS(SELECT 1 FROM tenant_oauth_subjects WHERE subject=NEW.oauth_subject AND account_id=NEW.account_id) BEGIN SELECT RAISE(ABORT,'token tenant required'); END;
       CREATE TRIGGER tenant_token_owner_update BEFORE UPDATE OF account_id,oauth_subject ON auth_tokens WHEN NEW.account_id IS NOT OLD.account_id OR NEW.oauth_subject IS NOT OLD.oauth_subject BEGIN SELECT RAISE(ABORT,'token owner immutable'); END;
       CREATE TRIGGER tenant_session_insert BEFORE INSERT ON browser_sessions WHEN NEW.account_id IS NULL OR NOT EXISTS(SELECT 1 FROM local_accounts WHERE id=NEW.account_id) BEGIN SELECT RAISE(ABORT,'session tenant required'); END;
       CREATE TRIGGER tenant_session_owner_update BEFORE UPDATE OF account_id ON browser_sessions WHEN NEW.account_id IS NOT OLD.account_id BEGIN SELECT RAISE(ABORT,'session owner immutable'); END;
-    ")?;
+    ", include_str!("storage/sql/tenant_auth_constraints.sql"))?;
     ensure!(
         tx.execute(
             "UPDATE auth_identity SET identity=?1 WHERE id=1 AND identity=?2",
@@ -486,7 +482,7 @@ pub(crate) fn migrate_relay(
         }
     }
     let legacy = prepared.legacy;
-    tx.execute_batch("
+    tx.execute_schema("
       CREATE TABLE tenant_owners(account_id TEXT PRIMARY KEY);
       CREATE TABLE tenant_relay_migration(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL CHECK(version=2),legacy_account TEXT NOT NULL REFERENCES tenant_owners(account_id),config_digest BLOB NOT NULL CHECK(length(config_digest)=32),old_identity BLOB NOT NULL CHECK(length(old_identity)=32));
       ALTER TABLE devices ADD COLUMN account_id TEXT REFERENCES tenant_owners(account_id);
@@ -495,7 +491,7 @@ pub(crate) fn migrate_relay(
       ALTER TABLE audit ADD COLUMN account_id TEXT REFERENCES tenant_owners(account_id);
       ALTER TABLE support_cases ADD COLUMN account_id TEXT REFERENCES tenant_owners(account_id);
       CREATE TABLE tenant_system_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,event_json TEXT NOT NULL);
-    ")?;
+    ", include_str!("storage/sql/tenant_relay_tables.sql"))?;
     tx.execute(
         "INSERT INTO tenant_owners(account_id) VALUES(?1)",
         [legacy.db()],
@@ -515,7 +511,7 @@ pub(crate) fn migrate_relay(
             cfg.relay_identity.as_slice()
         ],
     )?;
-    tx.execute_batch("
+    tx.execute_schema("
       CREATE INDEX tenant_devices_owner ON devices(account_id);
       CREATE INDEX tenant_calls_owner_created ON remote_calls(account_id,created);
       CREATE INDEX tenant_audit_owner ON audit(account_id,id);
@@ -529,7 +525,7 @@ pub(crate) fn migrate_relay(
       CREATE TRIGGER tenant_audit_owner_update BEFORE UPDATE OF account_id ON audit WHEN NEW.account_id IS NOT OLD.account_id BEGIN SELECT RAISE(ABORT,'audit owner immutable'); END;
       CREATE TRIGGER tenant_support_insert BEFORE INSERT ON support_cases WHEN NEW.account_id IS NULL OR NOT EXISTS(SELECT 1 FROM tenant_owners WHERE account_id=NEW.account_id) BEGIN SELECT RAISE(ABORT,'support tenant required'); END;
       CREATE TRIGGER tenant_support_owner_update BEFORE UPDATE OF account_id ON support_cases WHEN NEW.account_id IS NOT OLD.account_id BEGIN SELECT RAISE(ABORT,'support owner immutable'); END;
-    ")?;
+    ", include_str!("storage/sql/tenant_relay_constraints.sql"))?;
     ensure!(
         tx.execute(
             "UPDATE relay_identity SET identity=?1 WHERE id=1 AND identity=?2",

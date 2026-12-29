@@ -250,7 +250,7 @@ mod tests {
     }
     #[tokio::test]
     async fn actual_bilingual_message_and_same_id_retry_no_network() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = crate::storage::Connection::open_in_memory().unwrap();
         let mut store = AccountStore::open(&mut conn).unwrap();
         let email = EmailAddress::parse("synthetic@example.test").unwrap();
         let item = store

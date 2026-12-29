@@ -1,5 +1,6 @@
 //! Private single-process SQLite store for issued OAuth grants. The database
 //! stores only token digests, family IDs and expiration; no plaintext tokens.
+use crate::storage::{Connection, OptionalExtension, params};
 use crate::{
     account_auth::{AccountId, AccountStore, ChallengeProof, PasswordDigest},
     db::Db,
@@ -9,7 +10,6 @@ use crate::{
     tenant_scope::{BrowserPrincipal, McpPrincipal, google_browser, local_browser, verified_mcp},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, File, OpenOptions},
     os::{
@@ -43,47 +43,60 @@ pub(crate) struct RegisteredClient {
 }
 pub(crate) struct AuthDb {
     conn: Connection,
-    _lock: File,
+    _lock: Option<File>,
     tenant_prepared: bool,
     tenant: Option<TenantReady>,
 }
 impl AuthDb {
     pub fn open(path: &Path, identity: &[u8; 32]) -> Result<Self> {
-        Self::open_inner(path, identity, false)
+        Self::open_inner(path, identity, false, None)
     }
-    fn open_inner(path: &Path, identity: &[u8; 32], tenant_prepared: bool) -> Result<Self> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let meta = fs::symlink_metadata(parent)?;
-        ensure!(
-            meta.is_dir()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.permissions().mode() & 0o077 == 0,
-            "OAuth database requires private owner-controlled directory"
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let meta = file.metadata()?;
-        ensure!(
-            meta.is_file()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.permissions().mode() & 0o077 == 0
-                && meta.nlink() == 1,
-            "OAuth database must be a private regular file"
-        );
-        ensure!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "OAuth database already used by another issuer"
-        );
-        let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS auth_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32)); CREATE TABLE IF NOT EXISTS auth_tokens(kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2), hash BLOB PRIMARY KEY CHECK(length(hash)=32), family TEXT NOT NULL, expires INTEGER NOT NULL);")?;
+    fn open_inner(
+        path: &Path,
+        identity: &[u8; 32],
+        tenant_prepared: bool,
+        postgres: Option<&crate::storage::PostgresConfig>,
+    ) -> Result<Self> {
+        let (conn, file) = if let Some(config) = postgres {
+            (
+                Connection::postgres(config, crate::storage::Schema::Auth)?,
+                None,
+            )
+        } else {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let meta = fs::symlink_metadata(parent)?;
+            ensure!(
+                meta.is_dir()
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.permissions().mode() & 0o077 == 0,
+                "OAuth database requires private owner-controlled directory"
+            );
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file()
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.permissions().mode() & 0o077 == 0
+                    && meta.nlink() == 1,
+                "OAuth database must be a private regular file"
+            );
+            ensure!(
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+                "OAuth database already used by another issuer"
+            );
+            (Connection::open(path)?, Some(file))
+        };
+
+        conn.execute_schema("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS auth_identity(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB NOT NULL CHECK(length(identity)=32)); CREATE TABLE IF NOT EXISTS auth_tokens(kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2), hash BLOB PRIMARY KEY CHECK(length(hash)=32), family TEXT NOT NULL, expires INTEGER NOT NULL);", include_str!("storage/sql/auth_base.sql"))?;
         let current = conn
             .query_row("SELECT identity FROM auth_identity WHERE id=1", [], |row| {
                 row.get::<_, Vec<u8>>(0)
@@ -109,21 +122,22 @@ impl AuthDb {
         }
         // Add per-client bindings to legacy single-client snapshots without
         // discarding old grants; NULL denotes the original configured client.
-        let mut columns = Vec::new();
-        {
-            let mut q = conn.prepare("PRAGMA table_info(auth_tokens)")?;
-            for row in q.query_map([], |r| r.get::<_, String>(1))? {
-                columns.push(row?);
-            }
-        }
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let columns = conn.columns("auth_tokens")?;
+        let tx = conn.unchecked_immediate_transaction()?;
         if !columns.iter().any(|c| c == "client_id") {
-            conn.execute_batch("ALTER TABLE auth_tokens ADD COLUMN client_id TEXT;")?;
+            tx.execute_schema(
+                "ALTER TABLE auth_tokens ADD COLUMN client_id TEXT;",
+                include_str!("storage/sql/auth_client_column.sql"),
+            )?;
         }
         if !columns.iter().any(|c| c == "redirect_uri") {
-            conn.execute_batch("ALTER TABLE auth_tokens ADD COLUMN redirect_uri TEXT;")?;
+            tx.execute_schema(
+                "ALTER TABLE auth_tokens ADD COLUMN redirect_uri TEXT;",
+                include_str!("storage/sql/auth_redirect_column.sql"),
+            )?;
         }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS auth_clients(id TEXT PRIMARY KEY, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS browser_sessions(hash BLOB PRIMARY KEY CHECK(length(hash)=32), binding BLOB NOT NULL CHECK(length(binding)=32), csrf TEXT NOT NULL CHECK(length(csrf)=43), expires INTEGER NOT NULL); COMMIT;")?;
+        tx.execute_schema("CREATE TABLE IF NOT EXISTS auth_clients(id TEXT PRIMARY KEY, record_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS browser_sessions(hash BLOB PRIMARY KEY CHECK(length(hash)=32), binding BLOB NOT NULL CHECK(length(binding)=32), csrf TEXT NOT NULL CHECK(length(csrf)=43), expires INTEGER NOT NULL);", include_str!("storage/sql/auth_clients_sessions.sql"))?;
+        tx.commit()?;
         Ok(Self {
             conn,
             _lock: file,
@@ -139,7 +153,15 @@ impl AuthDb {
         cfg: &LegacyConfig<'_>,
         now: i64,
     ) -> Result<(Self, PreparedTenant)> {
-        let mut db = Self::open_inner(path, cfg.auth_identity, true)?;
+        Self::open_tenant_prepare_backend(path, cfg, now, None)
+    }
+    pub(crate) fn open_tenant_prepare_backend(
+        path: &Path,
+        cfg: &LegacyConfig<'_>,
+        now: i64,
+        postgres: Option<&crate::storage::PostgresConfig>,
+    ) -> Result<(Self, PreparedTenant)> {
+        let mut db = Self::open_inner(path, cfg.auth_identity, true, postgres)?;
         let prepared = prepare_auth(&mut db.conn, cfg, now)?;
         Ok((db, prepared))
     }
@@ -225,7 +247,7 @@ impl AuthDb {
         let account = principal.account_id();
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(crate::storage::TransactionBehavior::Immediate)?;
         let configured: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM tenant_oidc_identities WHERE account_id=?1 AND issuer=?2)",
             params![legacy.db(), issuer],
@@ -351,7 +373,7 @@ impl AuthDb {
         validate_families(rows)?;
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(crate::storage::TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM auth_tokens", [])?;
         {
             let mut stmt=tx.prepare("INSERT INTO auth_tokens(kind,hash,family,expires,client_id,redirect_uri,account_id,oauth_subject) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;

@@ -18,3 +18,5 @@ Cloud-only account HTTP fixture: `python3 tests/tenant_account_http.py` (isolate
 A saved language choice takes priority. For a first visit, the dashboard uses the reverse proxy's `CF-IPCountry` hint. CN, HK, MO and TW select Chinese. Other recognized two-letter country codes select English. Without a usable hint, the first browser language selects Chinese or English. Only a manual selection is persisted. The application makes no IP geolocation request. The country hint has no role in access control.
 
 Until a release includes all four verified installer variants, the copy buttons keep the existing published commands. The language selector cannot enable an unpublished installer.
+
+Database backends and offline migration: [Database configuration](docs/database.md).
