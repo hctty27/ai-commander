@@ -105,6 +105,15 @@ def main():
         for path,component,count in (
             ("agent/releases/linux.version","linux-agent",1),
             ("agent/releases/windows.version","windows-agent",1),
+            (".github/actions/windows-read-benchmark/action.yml","windows-agent",1),
+            (".github/actions/windows-read-benchmark/prepare.py","windows-agent",1),
+            ("agent/tests/windows_mcp_benchmark.py","windows-agent",1),
+            ("agent/tests/windows_local_stdio_native_standard_account.ps1","windows-agent",1),
+            ("agent/src/os_user_path_windows.rs","windows-agent",1),
+            ("agent/src/os_user_file_kernel.rs","agents",2),
+            (".github/actions/unknown/action.yml","all",3),
+            (".github/workflows/component-release.yml","all",3),
+            (".github/scripts/component_release.py","all",3),
             ("cloud/release.version","cloud",1),
             ("agent/protocol/src/wire.rs","all",3),
         ):

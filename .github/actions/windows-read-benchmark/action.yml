@@ -1,0 +1,34 @@
+name: Windows signed-release read benchmark
+description: Compare the exact candidate release binary with a verified earlier published Windows Agent.
+inputs:
+  version:
+    description: Candidate public component version.
+    required: true
+  github-token:
+    description: Read-only repository token for retrieving public release metadata.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Retrieve and verify signed Windows baseline
+      shell: bash
+      env:
+        CANDIDATE_VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        python "$GITHUB_ACTION_PATH/prepare.py" --version "$CANDIDATE_VERSION" --output "$RUNNER_TEMP/windows-perf-baseline"
+    - name: Actual same-host ordinary-account paired benchmark
+      shell: powershell
+      working-directory: agent
+      env:
+        CANDIDATE_VERSION: ${{ inputs.version }}
+      run: |
+        $ErrorActionPreference='Stop'
+        $baseline=Join-Path $env:RUNNER_TEMP 'windows-perf-baseline'
+        $meta=Get-Content -LiteralPath (Join-Path $baseline 'verified.json') -Raw | ConvertFrom-Json
+        $exe=Join-Path $baseline 'agent.exe'
+        if ($meta.version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $meta.candidate -cne $env:CANDIDATE_VERSION -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $meta.agent_sha256) {throw 'Verified baseline identity changed'}
+        if ((& $exe version) -cne "AI Commander $($meta.version)") {throw 'Baseline binary version mismatch'}
+        if ((& (Join-Path $PWD 'target/release/agent.exe') version) -cne "AI Commander $env:CANDIDATE_VERSION") {throw 'Candidate binary version mismatch'}
+        ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -Baseline $exe -BaselineVersion $meta.version -CandidateVersion $env:CANDIDATE_VERSION -BenchmarkOutput (Join-Path $env:RUNNER_TEMP 'windows-read-benchmark.json')

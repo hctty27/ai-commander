@@ -292,7 +292,8 @@ def main():
             components=[c for c in COMPONENTS if mapping[c] in paths] or list(COMPONENTS)
             if len(components)==1: selected=components[0]
         matrix={"include":[{"component":c,"version":validate(ROOT,c,args.tag),"runner":"windows-latest" if c=="windows-agent" else "ubuntu-24.04"} for c in components]}
-        output={"matrix":json.dumps(matrix,separators=(",",":")),"component":selected or "all"}
+        compatibility = selected or ("agents" if set(components) == {"linux-agent", "windows-agent"} else "all")
+        output={"matrix":json.dumps(matrix,separators=(",",":")),"component":compatibility}
         if selected: output.update(version=matrix["include"][0]["version"],sequence=sequence(matrix["include"][0]["version"]))
         print(output)
         if args.github_output:

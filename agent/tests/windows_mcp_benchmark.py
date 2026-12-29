@@ -99,7 +99,7 @@ def measure(exe, root, rounds):
     return result
 
 
-def compare(baseline, candidate, root, rounds, launches):
+def compare(baseline, candidate, root, rounds, launches, baseline_version, candidate_version):
     # Both binaries run under the same ordinary Windows token and exact files.
     # Alternate launch order each pair; no fixed machine-dependent latency limit.
     reports = {"baseline": [], "candidate": []}
@@ -122,8 +122,8 @@ def compare(baseline, candidate, root, rounds, launches):
             "working_set_bytes": statistics.median(r["working_set_bytes"] for r in runs),
             "peak_working_set_bytes": statistics.median(r["peak_working_set_bytes"] for r in runs),
         }
-    assert summary["baseline"]["version"].lstrip("v") == "0.3.10", summary
-    assert summary["candidate"]["version"].lstrip("v") == "0.3.11", summary
+    assert summary["baseline"]["version"].lstrip("v") == baseline_version.lstrip("v"), summary
+    assert summary["candidate"]["version"].lstrip("v") == candidate_version.lstrip("v"), summary
     return {"host": platform.platform(), "cpu_count": os.cpu_count(),
             "rounds_per_launch": rounds, "launches_per_version": launches,
             "summary": summary, "raw": reports}
@@ -134,6 +134,8 @@ if __name__ == '__main__':
     parser.add_argument('--exe', type=Path, default=Path(__file__).resolve().parents[1] / 'target/release/agent.exe')
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-version", default="v0.3.10")
+    parser.add_argument("--candidate-version", default="v0.3.11")
     parser.add_argument("--launches", type=int, default=3)
     parser.add_argument("--output", type=Path)
     parser.add_argument('--check', action='store_true', help='Fail above the first Windows latency targets')
@@ -142,7 +144,7 @@ if __name__ == '__main__':
         parser.error('Requires enabled assertions and at least one timed round')
     with tempfile.TemporaryDirectory() as tmp:
         if args.baseline:
-            report = compare(args.baseline.resolve(strict=True), args.exe.resolve(strict=True), Path(tmp), args.rounds, args.launches)
+            report = compare(args.baseline.resolve(strict=True), args.exe.resolve(strict=True), Path(tmp), args.rounds, args.launches, args.baseline_version, args.candidate_version)
         else:
             report = measure(args.exe.resolve(strict=True), Path(tmp), args.rounds)
     payload = json.dumps(report, indent=2)

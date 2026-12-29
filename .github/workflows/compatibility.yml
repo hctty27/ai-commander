@@ -33,7 +33,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-latest
     timeout-minutes: 35
     defaults:
@@ -123,7 +123,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -189,7 +189,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -442,7 +442,7 @@ jobs:
           if-no-files-found: warn
 
   linux-installer-v2-synthetic-v2:
-    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 24
     defaults:
@@ -479,7 +479,7 @@ jobs:
         run: sudo python3 -u tests/online_install_linux_v2.py target/debug/agent
 
   linux-installer-synthetic-installer:
-    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -746,7 +746,7 @@ jobs:
           if-no-files-found: error
 
   windows-installer-windows:
-    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 12
     steps:
@@ -811,7 +811,7 @@ jobs:
           python3 agent/tests/stage_mixed_workspace.py --output "$RUNNER_TEMP/aic-mixed-stamped" --bin agent --bin server
           python3 -u "$RUNNER_TEMP/aic-mixed-stamped/tests/device_release_notice.py"
       - name: Actual new Linux Agent with frozen published v0.3.9 Cloud
-        if: inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == ''
+        if: inputs.component == 'linux-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == ''
         run: |
           set -euo pipefail
           # Use the previous release's own tests (new account UI contracts
@@ -838,7 +838,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'linux-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -867,7 +867,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 35
     env:
@@ -896,7 +896,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -989,7 +989,7 @@ jobs:
     defaults:
       run:
         working-directory: agent
-    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'all' || inputs.component == '') }}
+    if: ${{ !inputs.real_systemd && (inputs.component == 'windows-agent' || inputs.component == 'agents' || inputs.component == 'all' || inputs.component == '') }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:

@@ -19,6 +19,10 @@ def scope(paths):
             result.add("agent-linux")
         elif path == "agent/releases/windows.version":
             result.add("agent-windows")
+        elif path.startswith(".github/actions/windows-read-benchmark/"):
+            # This explicitly isolated action only builds/tests the Windows
+            # candidate against a signed published Windows release.
+            result.add("agent-windows")
         elif path.startswith("agent/"):
             # Only explicitly target-gated modules/fixtures and the platform
             # version files are scoped to one OS; all unknown/shared native
@@ -59,12 +63,21 @@ def self_test():
         (["unrecognized-path"], ALL),
         (["agent/releases/linux.version"], {"agent-linux"}),
         (["agent/releases/windows.version"], {"agent-windows"}),
+        ([".github/actions/windows-read-benchmark/action.yml"], {"agent-windows"}),
+        ([".github/actions/windows-read-benchmark/prepare.py"], {"agent-windows"}),
+        (["agent/tests/windows_mcp_benchmark.py"], {"agent-windows"}),
+        (["agent/tests/windows_local_stdio_native_standard_account.ps1"], {"agent-windows"}),
+        (["agent/src/os_user_path_windows.rs"], {"agent-windows"}),
+        (["agent/src/os_user_file_kernel.rs"], {"agent-linux", "agent-windows"}),
+        ([".github/actions/unknown/action.yml"], ALL),
+        ([".github/actions/windows-read-benchmark/action.yml", "agent/protocol/src/wire.rs"], {"agent-linux", "agent-windows", "cloud"}),
+        ([".github/scripts/component_release.py"], ALL),
         (["agent/src/bin/agent_tray/update.rs"], {"agent-windows"}),
         (["agent/src/linux_update.rs"], {"agent-linux"}),
     ]
     for paths, expected in cases:
         assert scope(paths)==expected,(paths,scope(paths),expected)
-    print("PASS component selection (14 cases)")
+    print(f"PASS component selection ({len(cases)} cases)")
 
 
 def main():
@@ -72,7 +85,7 @@ def main():
     mode=p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--paths",type=Path)
     mode.add_argument("--all",action="store_true")
-    mode.add_argument("--component",choices=["linux-agent","windows-agent","cloud"])
+    mode.add_argument("--component",choices=["linux-agent","windows-agent","cloud","agents"])
     mode.add_argument("--self-test",action="store_true")
     p.add_argument("--output",type=Path)
     a=p.parse_args()
@@ -82,7 +95,7 @@ def main():
     if a.all:
         selected=ALL
     elif a.component:
-        selected={"linux-agent":{"agent-linux"},"windows-agent":{"agent-windows"},"cloud":{"cloud","frontend"}}[a.component]
+        selected={"linux-agent":{"agent-linux"},"windows-agent":{"agent-windows"},"cloud":{"cloud","frontend"},"agents":{"agent-linux","agent-windows"}}[a.component]
     else:
         raw=a.paths.read_bytes()
         if raw and not raw.endswith(b"\0"):
