@@ -160,6 +160,8 @@ def check_rename(browser,engine,w,locale,scheme):
     page.goto(ORIGIN+"/");expect(page.locator("#app")).to_be_visible()
     row=page.locator(".row").nth(0)
     rename=row.locator(".device-rename")
+    if touch:
+        box=rename.bounding_box();assert box["height"]>=43.5 and box["width"]>=39,box
     act(rename,touch)
     dialog=page.get_by_role("alertdialog",name="重命名设备" if zh else "Rename device",exact=True)
     expect(dialog).to_be_visible()
@@ -178,7 +180,10 @@ def check_rename(browser,engine,w,locale,scheme):
     expect(row.locator(".badge")).to_contain_text("在线" if zh else "Online")
     assert f.calls[-1]==("/device/rename",{"device_id":"fixture-1","alias":"华为服务器"})
     act(rename,touch);expect(field).to_have_value("华为服务器")
-    act(dialog.get_by_role("button",name="恢复原始名称" if zh else "Restore original name"),touch)
+    restore=dialog.get_by_role("button",name="恢复原始名称" if zh else "Restore original name")
+    if touch:
+        box=restore.bounding_box();assert box["height"]>=43.5 and box["width"]>=39,box
+    act(restore,touch)
     expect(field).to_have_value("")
     act(dialog.locator("#device-action-confirm"),touch)
     expect(dialog).to_be_hidden();expect(row.locator(".row-name")).to_have_text(NAME)

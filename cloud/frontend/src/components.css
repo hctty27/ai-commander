@@ -148,4 +148,6 @@ label.client-select, summary { cursor: pointer; }
 .device-alias-meta span { overflow-wrap: anywhere; min-width: 0; }
 .device-alias-meta button { flex: 0 0 auto; padding-inline: 4px; font-size: 12px; }
 .device-alias-field .device-alias-error { color: var(--danger); font-size: 13px; }
-@media (pointer: coarse) { .device-rename.quiet { min-height: 36px; min-width: 36px; } }
+@media (max-width: 800px), (pointer: coarse) {
+  .device-rename.quiet, .device-alias-meta button { min-height: 44px; min-width: 44px; }
+}
