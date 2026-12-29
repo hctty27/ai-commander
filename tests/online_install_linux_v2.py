@@ -115,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="aic-v2-online-proof-") as td:
             n=len(payload);require(n<65536,"bounded fixture frame")
             head=bytes([128|opcode,n]) if n<126 else bytes([128|opcode,126])+struct.pack("!H",n)
             self.wfile.write(head+payload);self.wfile.flush()
-        def receive(self):
+        def receive(self, expected_pong=None):
             # A held active session can accumulate genuine protocol ping/pong
             # frames; handle those instead of mistaking them for tool replies.
             while True:
@@ -128,7 +128,12 @@ with tempfile.TemporaryDirectory(prefix="aic-v2-online-proof-") as td:
                 payload=bytes(v^mask[i%4] for i,v in enumerate(body))
                 if opcode==9:
                     require(n<=125,"bounded ping");self.frame(10,payload);continue
-                if opcode==10:continue
+                if opcode==10:
+                    if expected_pong is not None:
+                        require(payload==expected_pong,"exact held-session heartbeat pong")
+                        return None
+                    continue
+                require(expected_pong is None,"expected held-session heartbeat pong")
                 require(opcode==1 and n>0,"expected tool result frame")
                 return json.loads(payload)
         def call(self,tool,args,label,ok=True,contains=()):
@@ -178,7 +183,16 @@ with tempfile.TemporaryDirectory(prefix="aic-v2-online-proof-") as td:
                     self.call("start_process",{"command":exact_command,"timeout_ms":1000},"separately approved exact harmless command",contains=("approved-local",))
                     self.call("start_process",{"command":"echo not-approved"},"unapproved command denied",False)
                     resume_ready.set()
-                    require(resume_release.wait(120),"held live scope proof timeout")
+                    # The real legacy client has a 25-second receive deadline.
+                    # Keep the artificial installer hold alive with actual
+                    # WebSocket Ping/Pong, rather than starving its heartbeat.
+                    deadline=time.monotonic()+120
+                    while not resume_release.wait(min(5,max(0,deadline-time.monotonic()))):
+                        require(time.monotonic()<deadline,"held live scope proof timeout")
+                        heartbeat=secrets.token_bytes(16)
+                        self.frame(9,heartbeat)
+                        self.receive(expected_pong=heartbeat)
+                    require(time.monotonic()<=deadline,"held live scope proof timeout")
                     self.call("shutdown",{},"confirmed synthetic shutdown")
                     count("shutdown");self.frame(8,struct.pack("!H",4002))
                 else:raise AssertionError("unexpected new connection")

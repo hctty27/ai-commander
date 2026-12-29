@@ -31,11 +31,42 @@ kernel32.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
 kernel32.WaitForSingleObject.restype=wintypes.DWORD
 kernel32.CloseHandle.argtypes=[wintypes.HANDLE]
 kernel32.CloseHandle.restype=wintypes.BOOL
+kernel32.LocalFree.argtypes=[wintypes.HLOCAL]
+kernel32.LocalFree.restype=wintypes.HLOCAL
+advapi=ctypes.WinDLL("advapi32",use_last_error=True)
+advapi.OpenProcessToken.argtypes=[wintypes.HANDLE,wintypes.DWORD,ctypes.POINTER(wintypes.HANDLE)]
+advapi.OpenProcessToken.restype=wintypes.BOOL
+advapi.GetTokenInformation.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPVOID,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD)]
+advapi.GetTokenInformation.restype=wintypes.BOOL
+advapi.ConvertSidToStringSidW.argtypes=[wintypes.LPVOID,ctypes.POINTER(wintypes.LPWSTR)]
+advapi.ConvertSidToStringSidW.restype=wintypes.BOOL
+
+class SidAndAttributes(ctypes.Structure):
+    _fields_=[("sid",wintypes.LPVOID),("attributes",wintypes.DWORD)]
 
 class HeldProcess:
     def __init__(self,pid):
-        self.handle=kernel32.OpenProcess(0x00100000,False,pid) # SYNCHRONIZE only
+        # Same held child handle used for its exact process token and cleanup.
+        self.handle=kernel32.OpenProcess(0x00101000,False,pid) # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
         assert self.handle and kernel32.WaitForSingleObject(self.handle,0)==258,"owned process not live"
+    def sid(self):
+        token=wintypes.HANDLE()
+        if not advapi.OpenProcessToken(self.handle,0x0008,ctypes.byref(token)): # TOKEN_QUERY
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            required=wintypes.DWORD()
+            assert not advapi.GetTokenInformation(token,1,None,0,ctypes.byref(required)) # TokenUser
+            assert ctypes.get_last_error()==122 and ctypes.sizeof(SidAndAttributes)<=required.value<=65536
+            data=ctypes.create_string_buffer(required.value)
+            if not advapi.GetTokenInformation(token,1,data,len(data),ctypes.byref(required)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            user=ctypes.cast(data,ctypes.POINTER(SidAndAttributes)).contents
+            value=wintypes.LPWSTR()
+            if not advapi.ConvertSidToStringSidW(user.sid,ctypes.byref(value)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:return value.value
+            finally:assert not kernel32.LocalFree(ctypes.cast(value,wintypes.HLOCAL))
+        finally:assert kernel32.CloseHandle(token)
     def stopped(self):
         return kernel32.WaitForSingleObject(self.handle,5000)==0
     def close(self):
@@ -201,21 +232,12 @@ try:
                 client.tool("stop_search",{"sessionId":session})
                 client.tool("start_process",{"command":"runas /?","timeout_ms":1000},False)
                 check("same native blocked-command policy",True)
-                # Query the actual child process token directly, avoiding
-                # whoami.exe's locale/account-name and sanitized-env dependencies.
-                command="[Console]::WriteLine('AIC_CHILD_SID=' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
-                proc=client.tool("start_process",{"command":command,"shell":"powershell.exe","timeout_ms":1000})
-                pid=proc["structuredContent"]["pid"]
-                output=result_text(proc)
-                until=time.monotonic()+15
-                expected_sid="AIC_CHILD_SID="+sid
-                while expected_sid not in output.splitlines() and time.monotonic()<until:
-                    output+="\n"+result_text(client.tool("read_process_output",{"pid":pid,"offset":0,"length":100,"timeout_ms":1000}))
-                assert expected_sid in output.splitlines(), (proc["structuredContent"], output[-2048:])
-                check("native local shell runs as exact ordinary Windows SID",True)
+                # Independently inspect the exact live child token rather than
+                # inferring identity from shell text or command policy output.
                 sleeper=client.tool("start_process",{"command":"Start-Sleep -Seconds 120","timeout_ms":1000})
                 child=sleeper["structuredContent"]["pid"]
                 held=HeldProcess(child)
+                check("native local shell runs as exact ordinary Windows SID",held.sid()==sid)
                 client.send(call(1000,"read_process_output",{"pid":child,"timeout_ms":3000}),
                             call(1001,"write_file",{"path":str(cwd/"cancelled.txt"),"content":"must-not-run"}),
                             req(None,"notifications/cancelled",{"requestId":1001}))
