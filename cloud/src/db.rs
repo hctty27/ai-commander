@@ -39,6 +39,7 @@ impl DevicePlatform {
 pub struct SavedDevice {
     pub id: Uuid,
     pub name: String,
+    pub alias: Option<String>,
     pub hash: [u8; 32],
     pub revoked: bool,
     pub(crate) binding: Option<DeviceBinding>,
@@ -113,6 +114,8 @@ impl Db {
         // Optional display metadata does not change the existing device or
         // binding row schema and is never an authorization input.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS device_platforms(device_id TEXT PRIMARY KEY REFERENCES devices(id),platform TEXT NOT NULL CHECK(platform IN ('linux','windows')));")?;
+        // User-facing aliases are independent of the authenticated device identity.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS device_aliases(device_id TEXT PRIMARY KEY REFERENCES devices(id),alias TEXT);")?;
         let orphaned: i64 = conn.query_row("SELECT count(*) FROM device_bindings b LEFT JOIN devices d ON d.id=b.device_id WHERE d.id IS NULL", [], |row| row.get(0))?;
         ensure!(orphaned == 0, "orphaned durable device binding");
         use rusqlite::OptionalExtension;
@@ -478,7 +481,7 @@ impl Db {
     fn load_devices(&self) -> Result<Vec<SavedDevice>> {
         let mut q = self
             .conn
-            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id")?;
+            .prepare("SELECT d.id, d.name, d.token_hash, d.revoked, b.client_id, b.grant_id, b.epoch, b.wire_pending, b.runtime_contract, b.access_mode, p.platform, a.alias FROM devices d LEFT JOIN device_bindings b ON b.device_id=d.id LEFT JOIN device_platforms p ON p.device_id=d.id LEFT JOIN device_aliases a ON a.device_id=d.id")?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -492,12 +495,25 @@ impl Db {
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })?;
         let mut out = vec![];
         for row in rows {
-            let (id, name, h, revoked, client, grant, epoch, pending, contract, mode, platform) =
-                row?;
+            let (
+                id,
+                name,
+                h,
+                revoked,
+                client,
+                grant,
+                epoch,
+                pending,
+                contract,
+                mode,
+                platform,
+                alias,
+            ) = row?;
             let binding = match (client, grant, epoch, pending, contract, mode) {
                 (None, None, None, None, None, None) => None,
                 (Some(client), Some(grant), Some(epoch), Some(pending), contract, Some(mode)) => {
@@ -529,6 +545,7 @@ impl Db {
             out.push(SavedDevice {
                 id: id.parse()?,
                 name,
+                alias,
                 hash: h
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("invalid token hash"))?,
@@ -539,6 +556,31 @@ impl Db {
         }
         Ok(out)
     }
+    pub(crate) fn save_device_alias(
+        &self,
+        account: Option<AccountId>,
+        id: Uuid,
+        alias: Option<&str>,
+    ) -> Result<bool> {
+        let changed = match account {
+            Some(account) => {
+                self.checked_tenant()?;
+                self.conn.execute(
+                    "INSERT INTO device_aliases(device_id,alias) SELECT id,?1 FROM devices WHERE id=?2 AND account_id=?3 AND revoked=0 ON CONFLICT(device_id) DO UPDATE SET alias=excluded.alias",
+                    params![alias, id.to_string(), account.db()],
+                )?
+            }
+            None => {
+                self.legacy_only()?;
+                self.conn.execute(
+                    "INSERT INTO device_aliases(device_id,alias) SELECT id,?1 FROM devices WHERE id=?2 AND revoked=0 ON CONFLICT(device_id) DO UPDATE SET alias=excluded.alias",
+                    params![alias, id.to_string()],
+                )?
+            }
+        };
+        Ok(changed == 1)
+    }
+
     pub(crate) fn save_device_platform(
         &self,
         id: Uuid,

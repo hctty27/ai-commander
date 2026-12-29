@@ -2,7 +2,7 @@
 import { nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { AlertDialogRoot, AlertDialogPortal, AlertDialogOverlay, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from 'reka-ui'
 import PlatformIcon from './PlatformIcon.vue'
-type Device = { update?: { id: string; version: string }; id: string; device_name: string; status: string; release_version?: string; manual_update_version?: string; platform?: string }
+type Device = { update?: { id: string; version: string }; id: string; device_name: string; device_alias?: string; original_device_name?: string; status: string; release_version?: string; manual_update_version?: string; platform?: string }
 type VersionInfo = { label: string; status?: string; href?: string; link?: string }
 type Translate = (key: string, values?: Record<string, unknown>) => string
 const props = defineProps<{
@@ -11,6 +11,7 @@ const props = defineProps<{
   translate: Translate
   version: (device: Device) => VersionInfo
   perform: (kind: 'disconnect' | 'revoke' | 'update', device: Device) => Promise<void>
+  rename: (device: Device, alias: string | null) => Promise<string | null>
 }>()
 const pending = reactive(new Set<string>())
 const key = (kind: string, id: string) => JSON.stringify([kind, id])
@@ -37,14 +38,18 @@ function release(device: Device) {
   void props.locale
   return props.version(device)
 }
-type Selection = { kind: 'disconnect' | 'revoke' | 'update'; device: Device }
+type Selection = { kind: 'disconnect' | 'revoke' | 'update' | 'rename'; device: Device }
 const selection = shallowRef<Selection|null>(null)
 const busy = ref(false)
+const aliasInput = ref('')
+const aliasError = ref('')
+const aliasValid = () => [...aliasInput.value.trim()].length <= 64
 let returnTrigger: HTMLButtonElement|null = null
 function ask(kind: Selection['kind'], device: Device, event: MouseEvent) {
   if (selection.value || busy.value || pending.has(key(kind,device.id))) return
   returnTrigger = event.currentTarget as HTMLButtonElement
   // Snapshot exactly the device the owner clicked. Never infer an alias from its name.
+  if (kind === 'rename') { aliasInput.value = device.device_alias ?? device.device_name; aliasError.value = '' }
   selection.value = {kind, device: {...device}}
 }
 function closeSelection() {
@@ -63,6 +68,14 @@ function closeSelection() {
     }
   },0))
 }
+function focusRename(event: Event) {
+  if (selection.value?.kind !== 'rename') return
+  event.preventDefault()
+  void nextTick(() => {
+    const input = document.getElementById('device-alias-input') as HTMLInputElement | null
+    input?.focus(); input?.select()
+  })
+}
 function dialogOpen(open: boolean) {
   if (!open && !busy.value) closeSelection()
 }
@@ -74,11 +87,20 @@ async function execute() {
   if(pending.has(k))return
   busy.value=true
   pending.add(k)
-  try { await props.perform(item.kind,item.device) }
+  let close = true
+  try {
+    if (item.kind === 'rename') {
+      if (!aliasValid()) { close = false; return }
+      const alias = aliasInput.value.trim() || null
+      const error = await props.rename(item.device, alias)
+      close = error === null
+      aliasError.value = error ?? ''
+    } else await props.perform(item.kind,item.device)
+  }
   finally {
     pending.delete(k)
     busy.value=false
-    if(selection.value===item)closeSelection()
+    if(selection.value===item && (close || !current(item)))closeSelection()
   }
 }
 // If a refresh removes the selected device (including sign-out), close without
@@ -109,7 +131,13 @@ watch(()=>props.devices,()=>{
       <div class="row-info">
         <PlatformIcon :platform="device.platform" class="computer"/>
         <div>
-          <div class="row-name">{{ device.device_name }}</div>
+          <div class="row-name-line">
+            <span class="row-name">{{ device.device_name }}</span>
+            <button type="button" class="quiet device-rename" :aria-label="label('Rename {name}', {name:device.device_name})" :title="label('Rename device')" :disabled="pending.has(key('rename',device.id))" @click="ask('rename',device,$event)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 5 5M4 20l5-1 12-12-5-5L4 14z"/></svg>
+            </button>
+          </div>
+          <div v-if="device.original_device_name && device.original_device_name !== device.device_name" class="row-original">{{ label('Original name: {name}', {name:device.original_device_name}) }}</div>
           <div class="row-id">{{ device.id }}</div>
         </div>
       </div>
@@ -137,20 +165,31 @@ watch(()=>props.devices,()=>{
   <AlertDialogRoot :open="selection!==null" @update:open="dialogOpen">
     <AlertDialogPortal>
       <AlertDialogOverlay class="device-dialog-overlay"/>
-      <AlertDialogContent v-if="selection" class="device-dialog" @close-auto-focus="$event.preventDefault()" @escape-key-down="busy && $event.preventDefault()">
+      <AlertDialogContent v-if="selection" class="device-dialog" @open-auto-focus="focusRename" @close-auto-focus="$event.preventDefault()" @escape-key-down="busy && $event.preventDefault()">
         <div class="device-dialog-mark" :class="{ destructive: selection.kind==='revoke' }" aria-hidden="true">
           <svg viewBox="0 0 24 24" class="icon">
             <path v-if="selection.kind==='revoke'" d="M4 6h16M9 6V3h6v3M6 6l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13m-8 4v7m4-7v7"/>
+            <path v-else-if="selection.kind==='rename'" d="m14 5 5 5M4 20l5-1 12-12-5-5L4 14z"/>
             <path v-else-if="selection.kind==='update'" d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
             <path v-else d="M12 2v10m-5-7a9 9 0 1 0 10 0"/>
           </svg>
         </div>
-        <AlertDialogTitle>{{ label(selection.kind==='update'?'Update device':selection.kind==='revoke'?'Revoke device access':'Disconnect device') }}</AlertDialogTitle>
-        <AlertDialogDescription>{{ label(selection.kind==='update'?'Update {name} to {version}? Remote access will pause while the device restarts.':selection.kind==='revoke'?'Revoke access for {name}? A new pairing will be required.':'Stop remote access to {name}?',{name:selection.device.device_name,version:selection.device.update?.version}) }}</AlertDialogDescription>
+        <AlertDialogTitle>{{ label(selection.kind==='rename'?'Rename device':selection.kind==='update'?'Update device':selection.kind==='revoke'?'Revoke device access':'Disconnect device') }}</AlertDialogTitle>
+        <AlertDialogDescription>{{ label(selection.kind==='rename'?'Only the display name changes. The original device name and permissions stay the same.':selection.kind==='update'?'Update {name} to {version}? Remote access will pause while the device restarts.':selection.kind==='revoke'?'Revoke access for {name}? A new pairing will be required.':'Stop remote access to {name}?',{name:selection.device.device_name,version:selection.device.update?.version}) }}</AlertDialogDescription>
+        <div v-if="selection.kind==='rename'" class="device-alias-field">
+          <label for="device-alias-input">{{ label('Device name') }}</label>
+          <input id="device-alias-input" v-model="aliasInput" @input="aliasError=''" :placeholder="selection.device.original_device_name || selection.device.device_name" autocomplete="off" :disabled="busy" @keydown.enter.prevent="execute"/>
+          <div class="device-alias-meta">
+            <span>{{ label('Original name: {name}', {name:selection.device.original_device_name || selection.device.device_name}) }}</span>
+            <button type="button" class="quiet" :disabled="busy" @click="aliasInput=''; aliasError=''">{{ label('Restore original name') }}</button>
+          </div>
+          <p v-if="!aliasValid()" class="device-alias-error" role="alert">{{ label('Use at most 64 characters.') }}</p>
+          <p v-else-if="aliasError" class="device-alias-error" role="alert">{{ label(aliasError) }}</p>
+        </div>
         <div class="device-dialog-actions">
           <AlertDialogCancel id="device-action-cancel" class="ghost" type="button" :disabled="busy">{{ label('Cancel') }}</AlertDialogCancel>
-          <button id="device-action-confirm" type="button" :class="selection.kind==='revoke'?'destructive-action':'primary'" :disabled="busy" @click="execute">
-            {{ label(selection.kind==='update'?'Update':selection.kind==='revoke'?'Revoke':'Disconnect') }}
+          <button id="device-action-confirm" type="button" :class="selection.kind==='revoke'?'destructive-action':'primary'" :disabled="busy || (selection.kind==='rename' && !aliasValid())" @click="execute">
+            {{ label(selection.kind==='rename'?'Save':selection.kind==='update'?'Update':selection.kind==='revoke'?'Revoke':'Disconnect') }}
           </button>
         </div>
       </AlertDialogContent>
