@@ -18,7 +18,7 @@
 .email-auth-status p { margin:0; overflow-wrap:anywhere; }
 @media(max-width:380px){.email-auth-nav{justify-content:center}}
 
-.account-panel { min-width:0; }
+.account-panel { min-width:0; padding:var(--pad); margin-top:16px; }
 .account-identity { display:flex; gap:12px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
 .account-identity-label { display:grid; gap:4px; min-width:0; flex:1 1 180px; }
 .account-identity-label strong { overflow-wrap:anywhere; }

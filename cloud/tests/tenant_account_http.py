@@ -194,7 +194,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         def clients(cs):
             st,b,_=req('/account/clients',headers={'Cookie':cs})
             assert st==200 and set(b)=={'clients'}
-            assert all(set(c)=={'client_id','client_name_unverified','active_redirect_uris','authorized_at'} and c['authorized_at'] is None for c in b['clients'])
+            assert all(set(c)=={'client_id','client_name_unverified','active_redirect_uris','authorized_at','expires_at','grant_families'} and c['authorized_at'] is None for c in b['clients'])
             return {c['client_id']:c for c in b['clients']}
         def revoke_client(cs,csrf,client,origin=issuer):
             return account('/account/clients/revoke',{'client_id':client},cs=cs,csrf=csrf,origin=origin)
@@ -204,6 +204,17 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         onlyToken,onlyRefresh=exchange(B,onlyB)
         ac,bc=clients(A),clients(B)
         check('authorized client list is actual account grants only, unverified label and unknown time',set(ac)=={shared} and set(bc)=={shared,onlyB} and ac[shared]['client_name_unverified']=='shared synthetic DCR' and ac[shared]['active_redirect_uris']==[redirect])
+        a_grant=ac[shared]['grant_families'][0]
+        b_grant=bc[shared]['grant_families'][0]
+        assert ac[shared]['expires_at']==max(g['expires_at'] for g in ac[shared]['grant_families'])
+        def extend(cs,csrf,client,grant,days=7,origin=issuer):
+            return account('/account/clients/extend',{'client_id':client,'family_id':grant['id'],'expected_expires_at':grant['expires_at'],'days':days},cs=cs,csrf=csrf,origin=origin)
+        check('extension cannot change other account family or wrong csrf and origin',extend(B,bcsrf,shared,a_grant)[0]==409 and extend(A,'wrong',shared,a_grant)[0]==403 and extend(A,currentA['csrf'],shared,a_grant,origin='https://foreign.invalid')[0]==403)
+        check('extension rejects unsupported period',extend(A,currentA['csrf'],shared,a_grant,8)[0]==400)
+        status,extended,_=extend(A,currentA['csrf'],shared,a_grant)
+        check('own exact active family extends seven days without another grant changing',introspect(A2)['exp']==ai['exp'] and status==200 and extended['expires_at']==a_grant['expires_at']+7*86400 and clients(B)[shared]['grant_families']==bc[shared]['grant_families'])
+        check('stale family expiry cannot extend twice',extend(A,currentA['csrf'],shared,a_grant)[0]==409)
+        extended_a={**a_grant,'expires_at':extended['expires_at']}
         check('client grant list requires verified browser, not OAuth bearer or ambiguous sessions',req('/account/clients')[0]==401 and req('/account/clients',headers={'Authorization':'Bearer '+A2})[0]==401 and req('/account/clients',headers={'Cookie':A+'; '+B})[0]==401)
         check('client revocation requires exact current browser origin and CSRF',revoke_client(B,bcsrf,shared,'https://foreign.invalid')[0]==403 and revoke_client(B,'bad',shared)[0]==403 and introspect(Btoken)['active'])
         foreign=revoke_client(A,currentA['csrf'],onlyB)
@@ -213,9 +224,19 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         issued=consent(B,shared)
         st,_,h=decide(B,issued[0],issued[1]);assert st in (302,303)
         code=urllib.parse.parse_qs(urllib.parse.urlparse(h['Location']).query)['code'][0]
-        check('own exact OAuth client revocation durable success',revoke_client(B,bcsrf,shared)[:2]==(200,{'revoked':True}))
+        from concurrent.futures import ThreadPoolExecutor
+        gate=threading.Barrier(2)
+        def race(fn):
+            gate.wait(timeout=10);return fn()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            extension=pool.submit(race,lambda:extend(B,bcsrf,shared,b_grant))
+            revocation=pool.submit(race,lambda:revoke_client(B,bcsrf,shared))
+            extension_result=extension.result(timeout=20)
+            revocation_result=revocation.result(timeout=20)
+        check('concurrent revoke and extension cannot resurrect family',extension_result[0] in (200,409) and revocation_result[:2]==(200,{'revoked':True}))
         check('same shared DCR other account and other client unaffected',introspect(oldA)['active'] and introspect(A2)['active'] and introspect(onlyToken)['active'] and shared in clients(A) and set(clients(B))=={onlyB})
         check('revoked access, refresh, pending consent and already issued code denied',not introspect(Btoken)['active'] and refresh(Brefresh,shared)[0]==400 and decide(B,pendingB[0],pendingB[1])[0] in (400,403) and req('/token',form={'grant_type':'authorization_code','client_id':shared,'redirect_uri':redirect,'resource':resource,'code':code,'code_verifier':issued[3]})[0]==400)
+        check('revoked family cannot extend',extend(B,bcsrf,shared,b_grant)[0]==409)
         check('repeated revoke is generic absence',revoke_client(B,bcsrf,shared)[:2]==(404,{'error':'client_authorization_not_found'}))
         stop(proc);proc=None
         pg_url=os.environ.get('AIC_TEST_PG_URL')
@@ -230,6 +251,9 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
             tenant={**tenant,**pg}
         proc=launch(tenant)
         check('restart preserves own client revocation and independent grants',not introspect(Btoken)['active'] and set(clients(B))=={onlyB} and shared in clients(A) and introspect(A2)['active'])
+        check('extended absolute expiry persisted after restart',extended_a in clients(A)[shared]['grant_families'])
+        status,capped,_=extend(A,currentA['csrf'],shared,extended_a,90)
+        check('90 day extension caps absolute lifetime relative to now',status==200 and capped['expires_at']>extended_a['expires_at'] and capped['expires_at']<=int(time.time())+90*86400)
         Btoken,Brefresh=exchange(B,shared)
         check('explicit fresh consent reauthorizes only own account',shared in clients(B) and introspect(Btoken)['active'] and introspect(A2)['active'])
         if pg_url and os.environ.get('AIC_TENANT_RELAY_MATRIX')=='1':
@@ -258,6 +282,7 @@ with tempfile.TemporaryDirectory(prefix='aic-tenant-http-') as td:
         check('reset old password denied and link replay denied',account('/account/login',{'email':email,'password':password})[0]==401 and account('/account/reset',{'token':reset,'password':new_password})[0]==400)
         Bnew,_=login(new_password)
         stop(proc);proc=launch(tenant)
+        check('capped extension persists after another restart',any(g['id']==extended_a['id'] and g['expires_at']==capped['expires_at'] for g in clients(A)[shared]['grant_families']))
         check('restart preserves independent migrated and email sessions',session(A)['authenticated'] and session(Bnew)['authenticated'] and introspect(oldA)['active'])
         if os.environ.get('AIC_TENANT_BROWSER_MATRIX')=='1':
             from tenant_account_browser import execute as browser_execute

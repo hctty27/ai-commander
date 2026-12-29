@@ -45,6 +45,7 @@ def scenario(browser, language, width):
     expect(page.locator('.row').filter(has_text='Legacy').locator('.version-status')).to_have_text('请先从托盘更新至 v0.3.3' if language=='zh-CN' else 'Use the tray to update once to v0.3.3')
     expect(button).to_have_text('更新至 v0.3.1' if language == 'zh-CN' else 'Update to v0.3.1')
     assert page.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
+    page.locator('.row').filter(has_text='Demo').locator('.device-menu summary').click()
     button.click()
     expect(page.locator('.device-dialog')).to_contain_text('Demo')
     page.locator('#device-action-cancel').click()
