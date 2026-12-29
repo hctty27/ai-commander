@@ -19,6 +19,12 @@ mod excel_read;
 mod file_view;
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
 pub mod full_runtime_client;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod file_transfer_kernel;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod file_transfer_direct;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod file_transfer_runtime;
 #[cfg(feature = "device-runtime")]
 pub mod history;
 #[cfg(feature = "device-runtime")]
