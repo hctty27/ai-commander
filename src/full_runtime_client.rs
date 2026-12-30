@@ -1284,12 +1284,6 @@ async fn run_session(
                     local.validate_current()?;local_recheck()?;
                     let shared=shared_client.as_mut().context("shared native client unavailable")?;
                     shared.refresh_local_withdrawals(paired,families)?;
-                    if let Some(frame)=shared.next_local_revoke(&stamp){
-                        ensure!(frame.valid(),"invalid native local withdrawal");
-                        let raw=serde_json::to_string(&frame)?;
-                        ensure!(raw.len()<=FAMILY_CONTROL_MAX_FRAME,"local withdrawal exceeds bound");
-                        timeout(CONNECT_TIMEOUT,socket.send(Message::Text(raw.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
-                    }
                     continue;
                 },
                 result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
@@ -1328,12 +1322,6 @@ async fn run_session(
                     local.validate_current()?;local_recheck()?;
                     let shared=shared_client.as_mut().context("shared native client unavailable")?;
                     shared.refresh_local_withdrawals(paired,families)?;
-                    if let Some(frame)=shared.next_local_revoke(&stamp){
-                        ensure!(frame.valid(),"invalid native local withdrawal");
-                        let raw=serde_json::to_string(&frame)?;
-                        ensure!(raw.len()<=FAMILY_CONTROL_MAX_FRAME,"local withdrawal exceeds bound");
-                        timeout(CONNECT_TIMEOUT,socket.send(Message::Text(raw.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
-                    }
                     continue;
                 },
                 result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{

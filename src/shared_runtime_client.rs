@@ -22,7 +22,6 @@ pub(super) struct SharedNativeClient {
     applied_withdrawals: HashSet<Uuid>,
     pending_sync: Vec<SharedDeviceConsent>,
     sync_cursor: usize,
-    next_sync: Instant,
     local_blocked: bool,
 }
 impl SharedNativeClient {
@@ -61,7 +60,6 @@ impl SharedNativeClient {
             applied_withdrawals,
             pending_sync,
             sync_cursor: 0,
-            next_sync: Instant::now(),
             local_blocked: false,
         })
     }
@@ -76,7 +74,7 @@ impl SharedNativeClient {
     }
 
     pub(super) fn needs_local_poll(&self) -> bool {
-        !self.local_blocked && (self.state.has_receipts() || !self.pending_sync.is_empty())
+        !self.local_blocked && self.state.has_receipts()
     }
 
     /// Called before every shared admission and periodically while receipts
@@ -118,20 +116,18 @@ impl SharedNativeClient {
         Ok(())
     }
 
-    pub(super) fn next_local_revoke(
-        &mut self,
-        stamp: &FullRuntimeStamp,
-    ) -> Option<SharedConsentFrame> {
-        if self.local_blocked || self.pending_sync.is_empty() || Instant::now() < self.next_sync {
-            return None;
+    fn local_revoke_poll(&mut self, stamp: &FamilyStamp) -> SharedConsentFrame {
+        if self.local_blocked || self.pending_sync.is_empty() {
+            return SharedConsentFrame::LocalRevokeNone {
+                stamp: stamp.clone(),
+            };
         }
         let consent = self.pending_sync[self.sync_cursor % self.pending_sync.len()].clone();
         self.sync_cursor = self.sync_cursor.wrapping_add(1);
-        self.next_sync = Instant::now() + Duration::from_secs(2);
-        Some(SharedConsentFrame::LocalRevoke {
+        SharedConsentFrame::LocalRevoke {
             consent,
-            stamp: FamilyStamp::from_stamp(stamp),
-        })
+            stamp: stamp.clone(),
+        }
     }
 
     pub(super) fn local_revoke_ack(
@@ -162,6 +158,10 @@ impl SharedNativeClient {
     ) -> Result<SharedConsentFrame> {
         let current = FamilyStamp::from_stamp(stamp);
         match frame {
+            SharedConsentFrame::LocalRevokePoll { stamp: offered } => {
+                ensure!(offered == current, "local withdrawal poll generation changed");
+                Ok(self.local_revoke_poll(&current))
+            }
             SharedConsentFrame::Probe { request, expected } => {
                 ensure!(
                     request.stamp == current,
