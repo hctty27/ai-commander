@@ -64,7 +64,10 @@ use uuid::Uuid;
 mod family;
 #[path = "shared_runtime_client.rs"]
 mod shared_runtime_client;
-use ai_commander_protocol::shared_space::{SharedRuntimeEnvelope,SharedFamilyBinding,SHARED_SPACE_HEADER,SHARED_SPACE_VERSION,parse_shared_consent,parse_shared_runtime};
+use ai_commander_protocol::shared_space::{
+    SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedFamilyBinding, SharedRuntimeEnvelope,
+    parse_shared_consent, parse_shared_runtime,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -546,15 +549,28 @@ async fn send_family(
 }
 
 async fn send_shared_envelope(
-    socket:&mut Socket,signals:&mut LocalStop,envelope:SharedRuntimeEnvelope,
-)->Result<()>{
-    ensure!(envelope.valid(),"invalid native delegated response");
-    if let RuntimeFamilyFrame::Reply{reply,..}=&envelope.frame{
-        ensure!(serde_json::to_vec(reply)?.len()<=FULL_RUNTIME_MAX_FRAME,"shared reply exceeds logical bound");
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    envelope: SharedRuntimeEnvelope,
+) -> Result<()> {
+    ensure!(envelope.valid(), "invalid native delegated response");
+    if let RuntimeFamilyFrame::Reply { reply, .. } = &envelope.frame {
+        ensure!(
+            serde_json::to_vec(reply)?.len() <= FULL_RUNTIME_MAX_FRAME,
+            "shared reply exceeds logical bound"
+        );
     }
-    let raw=serde_json::to_string(&envelope)?;
-    ensure!(raw.len()<=if envelope.frame.is_control(){FAMILY_CONTROL_MAX_FRAME}else{FAMILY_DATA_MAX_FRAME+4096},"shared runtime frame exceeds bound");
-    tokio::select!{biased;
+    let raw = serde_json::to_string(&envelope)?;
+    ensure!(
+        raw.len()
+            <= if envelope.frame.is_control() {
+                FAMILY_CONTROL_MAX_FRAME
+            } else {
+                FAMILY_DATA_MAX_FRAME + 4096
+            },
+        "shared runtime frame exceeds bound"
+    );
+    tokio::select! {biased;
         _=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),
         result=timeout(CONNECT_TIMEOUT,socket.send(Message::Text(raw.into())))=>result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error),
     }
@@ -958,12 +974,20 @@ async fn run_session(
     let family_advertised = transfer_advertised;
     // Only isolated synthetic TLS fixtures may negotiate the draft shared
     // runtime. Production releases must not expose an incomplete feature.
-    let mut shared_client=if family_advertised&&cfg!(debug_assertions)&&crate::tls_client::explicit_ca()
-        &&std::env::var("AIC_TEST_SHARED_SPACE").ok().as_deref()==Some("1"){
-        shared_runtime_client::SharedNativeClient::open(local,paired).ok()
-    }else{None};
-    if shared_client.is_some(){
-        request.headers_mut().insert(SHARED_SPACE_HEADER,HeaderValue::from_static(SHARED_SPACE_VERSION));
+    let mut shared_client = if family_advertised
+        && cfg!(debug_assertions)
+        && crate::tls_client::explicit_ca()
+        && std::env::var("AIC_TEST_SHARED_SPACE").ok().as_deref() == Some("1")
+    {
+        shared_runtime_client::SharedNativeClient::open(local, paired).ok()
+    } else {
+        None
+    };
+    if shared_client.is_some() {
+        request.headers_mut().insert(
+            SHARED_SPACE_HEADER,
+            HeaderValue::from_static(SHARED_SPACE_VERSION),
+        );
     }
     if family_advertised {
         request.headers_mut().insert(
@@ -1040,9 +1064,9 @@ async fn run_session(
     }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
-    let max_frame = if shared_client.is_some(){
-        FAMILY_DATA_MAX_FRAME+4096
-    }else if family_advertised {
+    let max_frame = if shared_client.is_some() {
+        FAMILY_DATA_MAX_FRAME + 4096
+    } else if family_advertised {
         FAMILY_DATA_MAX_FRAME
     } else {
         FULL_RUNTIME_MAX_FRAME
@@ -1068,9 +1092,18 @@ async fn run_session(
         !family_negotiated || family_advertised,
         "unsolicited runtime family capability"
     );
-    let shared_negotiated=exact_capability(response.headers(),SHARED_SPACE_HEADER,SHARED_SPACE_VERSION)?;
-    ensure!(!shared_negotiated||(family_negotiated&&shared_client.is_some()),"unsolicited shared runtime capability");
-    if !shared_negotiated{shared_client=None;}
+    let shared_negotiated = exact_capability(
+        response.headers(),
+        SHARED_SPACE_HEADER,
+        SHARED_SPACE_VERSION,
+    )?;
+    ensure!(
+        !shared_negotiated || (family_negotiated && shared_client.is_some()),
+        "unsolicited shared runtime capability"
+    );
+    if !shared_negotiated {
+        shared_client = None;
+    }
     if family_negotiated {
         families.start_supervisor()?;
     } else {

@@ -205,7 +205,10 @@ pub enum SharedConsentFrame {
     #[serde(rename = "shared_consent_cancel_v1")]
     Cancel { request: SharedSpaceConsentRequest },
     #[serde(rename = "shared_consent_cancelled_v1")]
-    Cancelled { request_id: Uuid, stamp: FamilyStamp },
+    Cancelled {
+        request_id: Uuid,
+        stamp: FamilyStamp,
+    },
     #[serde(rename = "shared_consent_revoke_member_v1")]
     RevokeMember {
         consent: SharedDeviceConsent,
