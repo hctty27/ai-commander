@@ -16,7 +16,9 @@ const IDLE: Duration = Duration::from_secs(300);
 // Complete or cancel any stream to use the slot; sequential streams unlimited.
 pub(super) const ACTIVE_PAGE_SLOTS: usize = 8;
 const DIR_PAGE_BYTES: usize = 128 * 1024;
-const DIR_PAGE_ENTRIES: u64 = 128;
+// Larger normal directory pages amortize exact per-page path/identity
+// proofs. The serialized byte and elapsed-time budgets remain unchanged.
+const DIR_PAGE_ENTRIES: u64 = 512;
 const DIR_PAGE_STEPS: usize = 512;
 const BATCH_PAGE_BYTES: usize = 800_000;
 
