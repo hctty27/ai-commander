@@ -1,0 +1,84 @@
+name: Ordinary Windows upstream I/O comparison
+on:
+  push:
+    branches: [test/windows-io-upstream-standard-030e1a4]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+      DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+      - name: Obtain exact already-built candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: component-package-windows-agent
+          run-id: 52760245394
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/windows-io-candidate
+      - name: Verify original and candidate tree, test-only branch and artifact
+        shell: pwsh
+        run: |
+          if ((git -C frozen-upstream rev-parse HEAD) -cne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') {throw 'upstream checkout changed'}
+          $diff=@(git diff --name-only 030e1a47534e39c68ac0c3e193729cadcce890f5 HEAD)
+          if ($diff.Count -ne 2 -or @($diff | Where-Object { $_ -notin @('tests/windows_upstream_standard_account_disposable.ps1','.github/workflows/windows-upstream-standard-disposable.yml') }).Count) {throw 'product checkout changed'}
+          @'
+          import hashlib,json,os,pathlib,subprocess,zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"windows-io-candidate"
+          record=json.loads((root/"windows-agent.record.json").read_text())
+          tree=subprocess.check_output(["git","rev-parse","030e1a47534e39c68ac0c3e193729cadcce890f5^{tree}"],text=True).strip()
+          assert record["source_tree"]==tree and record["validated_ci_run"]==52760245394
+          assert record["version"]=="v0.4.5" and record["artifact_only"] and not record["published"]
+          archive=root/record["name"]
+          digest=lambda data:hashlib.sha256(data).hexdigest()
+          assert archive.stat().st_size==record["size"] and digest(archive.read_bytes())==record["sha256"]
+          with zipfile.ZipFile(archive) as z:
+              assert z.namelist().count("agent.exe")==1
+              raw=z.read("agent.exe")
+          assert len(raw)==record["member_sizes"]["agent.exe"] and digest(raw)==record["members"]["agent.exe"]
+          (root/"agent.exe").write_bytes(raw)
+          print("PASS exact candidate source tree",tree,"SHA",digest(raw))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) {throw 'candidate artifact verification failed'}
+          python -I tests/test_windows_stdio_compare.py
+          if ($LASTEXITCODE -ne 0) {throw 'synthetic harness unit test failed'}
+      - name: Build exact unmodified original
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) {throw 'Original dependency install failed'}
+          npm run build
+          if ($LASTEXITCODE -ne 0) {throw 'Original build failed'}
+      - name: Actual ordinary-account original comparison
+        shell: powershell
+        run: |
+          $candidate=Join-Path $env:RUNNER_TEMP 'windows-io-candidate/agent.exe'
+          ./tests/windows_upstream_standard_account_disposable.ps1 -Agent $candidate -CandidateVersion v0.4.5 -Upstream frozen-upstream -UpstreamOutput (Join-Path $env:RUNNER_TEMP 'windows-io-upstream.json')
+      - name: Preserve report, including validation errors
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-io-upstream-comparison
+          path: ${{ runner.temp }}/windows-io-upstream.json
+          if-no-files-found: ignore
