@@ -26,6 +26,10 @@ impl PrivateFiles for Files {
         self.prefix.recheck_bound_executable(&self.running)?;
         self.prefix.transaction(operation)
     }
+    fn read_transaction<T>(&self, operation: impl Fn() -> Result<T>) -> Result<T> {
+        self.prefix.recheck_bound_executable(&self.running)?;
+        self.prefix.read_shared_space_mailbox(operation)
+    }
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>> {
         self.prefix.recheck_bound_executable(&self.running)?;
         self.prefix.read(record)

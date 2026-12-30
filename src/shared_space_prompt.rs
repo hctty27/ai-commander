@@ -49,6 +49,11 @@ impl Record {
 
 trait PrivateFiles {
     fn transaction<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T>;
+    // Read-only startup snapshot: actual files implementations must not
+    // manufacture a mailbox lock before a Cloud has negotiated sharing.
+    fn read_transaction<T>(&self, operation: impl Fn() -> Result<T>) -> Result<T> {
+        self.transaction(operation)
+    }
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>>;
     fn write(&self, record: Record, bytes: &[u8]) -> Result<()>;
 }
@@ -401,6 +406,17 @@ impl PromptMailbox {
             }
             Ok(())
         })
+    }
+
+    /// Capture the durable state before advertising capability. If no
+    /// mailbox exists yet, this must not create an installation record on
+    /// a peer that may never negotiate sharing. Once sharing is negotiated,
+    /// existing local withdrawal checks still use their normal locked path.
+    pub(crate) fn load_startup_state(
+        &self,
+    ) -> Result<(Vec<LocalShareReceipt>, Vec<LocalWithdrawal>)> {
+        self.files
+            .read_transaction(|| Ok((receipts(&self.files)?, withdrawals(&self.files)?)))
     }
 
     /// Read private receipts only. Runtime must call NativeShareState::restore_local
@@ -1103,6 +1119,12 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing synthetic fixture"))?,
         );
         let mailbox = PromptMailbox::open(&prefix)?;
+        let (receipts, withdrawals) = mailbox.load_startup_state()?;
+        assert!(receipts.is_empty() && withdrawals.is_empty());
+        assert!(
+            !prefix.join(".shared-space-mailbox.lock").exists(),
+            "read-only startup created a mailbox on an unshared device"
+        );
         exercise(&mailbox.files)?;
         simultaneous_decisions(&mailbox.files, &prefix)?;
         exercise_withdrawal(&mailbox.files)?;
@@ -1111,6 +1133,7 @@ mod tests {
         let file = prefix.join(Record::Receipts.name());
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
         assert!(mailbox.load_receipts().is_err());
+        assert!(mailbox.load_startup_state().is_err());
         std::fs::remove_file(&file)?;
         let outside = prefix.join("unrelated-fixture");
         std::fs::write(&outside, b"untouched")?;
@@ -1122,9 +1145,11 @@ mod tests {
         let lock = prefix.join(".shared-space-mailbox.lock");
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))?;
         assert!(mailbox.publish(&request()).is_err());
+        assert!(mailbox.load_startup_state().is_err());
         std::fs::remove_file(&lock)?;
         symlink(&outside, &lock)?;
         assert!(mailbox.publish(&request()).is_err());
+        assert!(mailbox.load_startup_state().is_err());
         assert_eq!(std::fs::read(&outside)?, b"untouched");
         std::fs::remove_file(&lock)?;
         std::fs::hard_link(&outside, &lock)?;
