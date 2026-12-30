@@ -294,40 +294,76 @@ pub fn linux_confirm(prefix: &Path) -> Result<()> {
         "Shared-space consent requires an interactive local terminal"
     );
     let mailbox = PromptMailbox::open(prefix)?;
+    let zh = crate::linux_update::saved_locale(prefix, unsafe { libc::geteuid() })?
+        .unwrap_or_else(crate::linux_update::os_locale)
+        == "zh";
+    let choose = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let Some(prompt) = current_pending(&mailbox.files)? else {
-        println!("No pending shared-space request.");
+        println!(
+            "{}",
+            choose("No pending shared-space request.", "暂无共享申请。")
+        );
         return Ok(());
     };
     let r = prompt.request();
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "Allow access to this device from shared space: {}?",
+        "{} {}",
+        choose(
+            "Allow access to this device from shared space:",
+            "允许以下共享空间访问本设备？"
+        ),
         prompt.space_label()
     )?;
     writeln!(
         out,
-        "Space ID: {}\nOwner account: {}\nDevice ID: {}",
-        r.space_id, r.owner_account_id, r.stamp.device_id
+        "{} {}\n{} {}\n{} {}",
+        choose("Space ID:", "空间 ID："),
+        r.space_id,
+        choose("Owner account:", "所有者账号："),
+        r.owner_account_id,
+        choose("Device ID:", "设备 ID："),
+        r.stamp.device_id
     )?;
     writeln!(
         out,
-        "This lets authorized space members use the currently installed OS account's permissions (including commands and files)."
+        "{}",
+        choose(
+            "This lets authorized space members use the currently installed OS account's permissions (including commands and files).",
+            "授权空间成员可使用当前安装系统账户的权限（包括命令和文件）。"
+        )
     )?;
-    writeln!(out, "Access mode: {}", r.stamp.access_grant.mode().as_str())?;
-    write!(out, "Type yes to approve, or no to decline: ")?;
+    writeln!(
+        out,
+        "{} {}",
+        choose("Access mode:", "授权范围："),
+        r.stamp.access_grant.mode().as_str()
+    )?;
+    write!(
+        out,
+        "{}",
+        choose(
+            "Type yes to approve, or no to decline: ",
+            "输入 yes 授权，或 no 拒绝："
+        )
+    )?;
     out.flush()?;
     let mut line = String::new();
     io::stdin().lock().take(64).read_line(&mut line)?;
     let approved = match line.trim_end() {
         "yes" => true,
         "no" => false,
-        _ => anyhow::bail!("No decision recorded"),
+        _ => anyhow::bail!("{}", choose("No decision recorded", "未记录授权选择")),
     };
     local_decide(&mailbox.files, &prompt, approved)?;
     writeln!(
         out,
-        "Local decision recorded; waiting for the running Agent to verify it."
+        "{}",
+        choose(
+            "Local decision recorded; waiting for the running Agent to verify it.",
+            "本机选择已记录，等待运行中的 Agent 验证。"
+        )
     )?;
     Ok(())
 }

@@ -1530,9 +1530,7 @@ impl WindowsInstallPrefix {
         name: &'static str,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let limit = Self::shared_space_record_limit(name)?;
-        Ok(self
-            .record(name, limit, false)?
-            .map(|r| r.bytes().to_vec()))
+        Ok(self.record(name, limit, false)?.map(|r| r.bytes().to_vec()))
     }
 
     pub(crate) fn write_shared_space_record(
