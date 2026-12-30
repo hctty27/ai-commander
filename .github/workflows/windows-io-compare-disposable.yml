@@ -1,0 +1,68 @@
+name: Disposable Windows upstream I/O comparison
+on:
+  push:
+    branches: [test/windows-io-compare-030e1a4]
+permissions:
+  contents: read
+concurrency:
+  group: windows-io-compare-030e1a4
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+      DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 030e1a47534e39c68ac0c3e193729cadcce890f5
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wonderwhy-er/DesktopCommanderMCP
+          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
+          path: frozen-upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify exact source commits and synthetic harness
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne '030e1a47534e39c68ac0c3e193729cadcce890f5') { throw 'candidate checkout changed' }
+          if ((git -C frozen-upstream rev-parse HEAD) -cne 'f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4') { throw 'upstream checkout changed' }
+          python -I tests/test_windows_stdio_compare.py
+      - name: Build exact unmodified original
+        working-directory: frozen-upstream
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Original dependency install failed' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw 'Original build failed' }
+      - name: Build exact native candidate release profile
+        shell: pwsh
+        run: cargo build --locked --release --bin agent
+      - name: Actual matched stdio workload comparison
+        shell: pwsh
+        run: |
+          $exe=(Resolve-Path target/release/agent.exe).Path
+          $version=(& $exe version)
+          if ($version -notmatch '^AI Commander v([0-9]+\.[0-9]+\.[0-9]+)$') { throw 'candidate version unrecognized' }
+          $nativeVersion=$Matches[1]
+          python -I tests/windows_stdio_compare.py --agent "$exe" --agent-version "$nativeVersion" --upstream frozen-upstream --pairs 4 --rounds 6 --large --output "$env:RUNNER_TEMP/windows-io-upstream.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Harness found validation errors; inspect report, do not rank invalid samples' }
+      - name: Preserve report even on failed validation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-io-upstream-comparison
+          path: ${{ runner.temp }}/windows-io-upstream.json
+          if-no-files-found: ignore
