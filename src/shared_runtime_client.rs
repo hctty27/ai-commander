@@ -274,11 +274,7 @@ impl SharedNativeClient {
         job: &FullRuntimeJob,
     ) -> bool {
         self.state.permits(shared)
-            // Proof only: no persistent background/transfer or owner
-            // configuration tools until complete shared lifecycle verification.
-            &&matches!(job.tool.as_str(),"ping"|"read_file")
-            &&job.args.get("streaming").and_then(Value::as_bool)!=Some(true)
-            &&job.args.get("isUrl").and_then(Value::as_bool)!=Some(true)
+            && ai_commander_protocol::shared_tools::shared_runtime_tool(&job.tool, &job.args)
     }
 }
 
