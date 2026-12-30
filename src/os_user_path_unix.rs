@@ -839,6 +839,56 @@ mod root_profile_tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn native_chain_reopens_named_context_and_control_identities() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        ensure!(unsafe { libc::geteuid() } != 0, "ordinary account required");
+        let fixture = tempfile::tempdir()?;
+        let dir = fixture.path().canonicalize()?;
+        let cwd = dir.join("cwd");
+        let home = dir.join("home");
+        let control = dir.join("control");
+        let work = dir.join("work");
+        for path in [&cwd, &home, &control, &work] {
+            fs::create_dir(path)?;
+        }
+        let candidate = work.join("candidate.txt");
+        fs::write(&candidate, b"ordinary")?;
+        let ctx = OsUserPathContext::new(&cwd, &home, &[control.clone()])?;
+        let resolved = ctx.resolve(&candidate, OsUserPathIntent::Target)?;
+        ctx.revalidate(&resolved)?;
+        for path in [&cwd, &home, &control] {
+            let retained = path.with_extension("retained");
+            fs::rename(path, &retained)?;
+            fs::create_dir(path)?;
+            assert!(
+                ctx.revalidate(&resolved).is_err(),
+                "replacement directory accepted"
+            );
+            fs::remove_dir(path)?;
+            symlink(&retained, path)?;
+            assert!(
+                ctx.revalidate(&resolved).is_err(),
+                "replacement symlink accepted"
+            );
+            fs::remove_file(path)?;
+            fs::rename(&retained, path)?;
+            ctx.revalidate(&resolved)?;
+        }
+        // The protected inventory is current, not cached from construction or
+        // the previous successful validation. This hardlink makes the exact
+        // previously ordinary inode protected.
+        let protected_alias = control.join("new-control");
+        fs::hard_link(&candidate, &protected_alias)?;
+        assert!(
+            ctx.revalidate(&resolved).is_err(),
+            "fresh control inode alias accepted"
+        );
+        fs::remove_file(protected_alias)?;
+        ctx.revalidate(&resolved)?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "disposable root fixture only; never run on a real user host"]
     fn actual_linux_root_held_path_profile() -> Result<()> {
         ensure!(

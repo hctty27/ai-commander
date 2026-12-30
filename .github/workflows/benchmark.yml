@@ -133,6 +133,8 @@ jobs:
             platform: windows
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    env:
+      AIC_RELEASE_VERSION: v0.5.0
     steps:
       - uses: actions/checkout@v4
         with:

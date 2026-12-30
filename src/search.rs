@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 52263)
+Total output lines: 5655
+
 use crate::wire::{fail, ok};
 pub use ai_commander_protocol::inventory::SEARCH_TOOLS;
 use anyhow::{Context, Result, bail, ensure};
@@ -2109,9 +2112,7 @@ fn bounded_single_link_file_into(
             "file exceeds search limit or is not regular"
         );
         let capacity = (size as usize).saturating_add(1).min(max + 1);
-        if buf.capacity() < capacity {
-            buf.reserve(capacity - buf.capacity());
-        }
+        reserve_search_read_capacity(buf, capacity);
         (&mut f).take(max as u64 + 1).read_to_end(buf)?;
         ensure!(buf.len() <= max, "file exceeds search limit");
         Ok(SingleLinkOutcome::Ok)
@@ -2140,9 +2141,7 @@ fn bounded_single_link_file_into(
             "file exceeds search limit or is not regular"
         );
         let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
-        if buf.capacity() < capacity {
-            buf.reserve(capacity - buf.capacity());
-        }
+        reserve_search_read_capacity(buf, capacity);
         f.take(max as u64 + 1).read_to_end(buf)?;
         ensure!(buf.len() <= max, "file exceeds search limit");
         Ok(SingleLinkOutcome::Ok)
@@ -2239,6 +2238,31 @@ fn check_single_link_file(dir: &Dir, leaf: &Path) -> Result<SingleLinkOutcome> {
     }
 }
 
+// The callers have cleared the reusable buffer. Vec::reserve is relative
+// to len(), not capacity(); subtracting the old capacity could accidentally
+// make a growing-file hint a no-op. Never read beyond the actual max+1.
+fn reserve_search_read_capacity(buf: &mut Vec<u8>, capacity: usize) {
+    debug_assert!(buf.is_empty());
+    if buf.capacity() < capacity {
+        buf.reserve(capacity);
+    }
+}
+
+#[test]
+fn search_buffer_growing_hint_preserves_reuse() {
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(b"previous");
+    let old = buf.capacity();
+    buf.clear();
+    let next = old + old / 2;
+    reserve_search_read_capacity(&mut buf, next);
+    assert!(buf.capacity() >= next);
+    let grown = buf.capacity();
+    reserve_search_read_capacity(&mut buf, old);
+    assert_eq!(buf.capacity(), grown);
+    assert!(buf.is_empty());
+}
+
 fn bounded_file_into(dir: &Dir, p: &Path, max: usize, buf: &mut Vec<u8>) -> Result<()> {
     buf.clear();
     let mut opts = OpenOptions::new();
@@ -2258,9 +2282,7 @@ fn bounded_file_into(dir: &Dir, p: &Path, max: usize, buf: &mut Vec<u8>) -> Resu
     // limit. Keep the extra-byte growth check and read-to-EOF semantics if
     // the file changes after metadata was captured.
     let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
-    if buf.capacity() < capacity {
-        buf.reserve(capacity - buf.capacity());
-    }
+    reserve_search_read_capacity(buf, capacity);
     f.take(max as u64 + 1).read_to_end(buf)?;
     ensure!(buf.len() <= max, "file exceeds search limit");
     Ok(())
@@ -2727,309 +2749,7 @@ fn collect_line_matches<'a>(
             // Only compare pointer addresses from slices of the same string.
             offset = lines[first].as_ptr() as usize - base;
             // Dense queries use the original loop; sparse queries skip
-            // nonmatching lines without changing the reported line numbers.
-            if matches.len() == 16 && first <= matches.len() * 8 {
-                break;
-            }
-        }
-        if offset >= text.len() {
-            return Ok(matches);
-        }
-    }
-    for (n, line) in lines.iter().enumerate().skip(first) {
-        if let Some(o) = stop(s) {
-            return Err(o);
-        }
-        if let Some(m) = regex.find(line.strip_suffix('\n').unwrap_or(line)) {
-            matches.push((n, m.as_str()));
-            if matches.len() >= remaining {
-                break;
-            }
-        }
-    }
-    Ok(matches)
-}
-
-// Strictly anchored nonempty matches span a complete LF-delimited line.
-// Count only the skipped prefixes, avoiding the full line index when no
-// context or zero-width fallback is needed. The dense cutoff is unchanged.
-fn anchored_prefix_matches<'a>(
-    text: &'a str,
-    regex: &Regex,
-    whole: &Regex,
-    remaining: usize,
-    check_stop: impl Fn() -> Option<&'static str>,
-) -> std::result::Result<Vec<(usize, &'a str)>, &'static str> {
-    debug_assert!(remaining > 0);
-    let bytes = text.as_bytes();
-    let mut matches = Vec::new();
-    let mut offset = 0;
-    let mut first = 0;
-    while offset < text.len() {
-        if let Some(o) = check_stop() {
-            return Err(o);
-        }
-        let found = whole.find_at(text, offset);
-        if let Some(o) = check_stop() {
-            return Err(o);
-        }
-        let Some(m) = found else {
-            return Ok(matches);
-        };
-        debug_assert!(!m.as_str().is_empty());
-        let n = first
-            + bytes[offset..m.start()]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
-        matches.push((n, m.as_str()));
-        if matches.len() >= remaining {
-            return Ok(matches);
-        }
-        first = n + 1;
-        offset = m.end();
-        if offset < text.len() {
-            debug_assert_eq!(bytes[offset], b'\n');
-            offset += 1;
-        }
-        if matches.len() == 16 && first <= matches.len() * 8 {
-            break;
-        }
-    }
-    for (i, line) in text[offset..].split_inclusive('\n').enumerate() {
-        if let Some(o) = check_stop() {
-            return Err(o);
-        }
-        if let Some(m) = regex.find(line.strip_suffix('\n').unwrap_or(line)) {
-            matches.push((first + i, m.as_str()));
-            if matches.len() >= remaining {
-                break;
-            }
-        }
-    }
-    Ok(matches)
-}
-
-struct FileTask {
-    path: PathBuf,
-    leaf: OsString,
-    known_regular: bool,
-}
-
-struct DirTask {
-    path: PathBuf,
-    pinned_parent: Option<(Arc<Dir>, OsString)>,
-    hidden_parent: bool,
-    rules: Arc<IgnoreRules>,
-    depth: usize,
-    repository: bool,
-}
-
-struct FileBatch {
-    dir: Option<Arc<Dir>>,
-    files: Vec<FileTask>,
-}
-
-struct SharedQueue {
-    dirs: Vec<DirTask>,
-    active_dirs: usize,
-    batches: VecDeque<FileBatch>,
-    closed: bool,
-}
-
-struct ParallelState {
-    queue: Mutex<SharedQueue>,
-    ready: Condvar,
-    abort: AtomicBool,
-    discovered: AtomicUsize,
-    dirs_visited: AtomicUsize,
-    ignore_count: AtomicUsize,
-    fatal: Mutex<Option<(&'static str, Option<String>)>>,
-    partial: Mutex<Option<String>>,
-}
-
-impl ParallelState {
-    fn new(initial_discovered: usize, initial_ignores: usize) -> Self {
-        Self {
-            queue: Mutex::new(SharedQueue {
-                dirs: Vec::new(),
-                active_dirs: 0,
-                batches: VecDeque::new(),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-            abort: AtomicBool::new(false),
-            discovered: AtomicUsize::new(initial_discovered),
-            dirs_visited: AtomicUsize::new(0),
-            ignore_count: AtomicUsize::new(initial_ignores),
-            fatal: Mutex::new(None),
-            partial: Mutex::new(None),
-        }
-    }
-    fn set_fatal(&self, outcome: &'static str, error: Option<String>) {
-        let mut slot = self.fatal.lock().unwrap();
-        if slot.is_none() || matches!(outcome, "stopped" | "timed_out") {
-            *slot = Some((outcome, error));
-        }
-        self.abort.store(true, Ordering::Release);
-        self.ready.notify_all();
-    }
-    fn set_partial(&self, message: String) {
-        let mut slot = self.partial.lock().unwrap();
-        *slot = Some(message);
-    }
-    fn aborted(&self) -> bool {
-        self.abort.load(Ordering::Acquire)
-    }
-}
-
-enum FileScanOutcome {
-    Continue,
-    Stop(&'static str, Option<String>),
-}
-
-fn display_path(base: &Path, p: &Path) -> PathBuf {
-    let mut out = base.to_path_buf();
-    for c in p.components() {
-        if !matches!(c, std::path::Component::CurDir) {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn is_eloop(err: &anyhow::Error) -> bool {
-    #[cfg(unix)]
-    {
-        err.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.raw_os_error() == Some(libc::ELOOP))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = err;
-        false
-    }
-}
-
-fn render_line_rows(
-    file: &str,
-    lines: &[&str],
-    matches: &[(usize, &str)],
-    regex: &Regex,
-    context: usize,
-    remaining: usize,
-    s: &Session,
-) -> std::result::Result<Vec<(String, bool)>, &'static str> {
-    let mut rows = Vec::with_capacity(matches.len().saturating_mul(context * 2 + 1).min(4096));
-    let mut last = None;
-    for (i, (n, _)) in matches.iter().enumerate() {
-        let start = n
-            .saturating_sub(context)
-            .max(last.map_or(0, |x: usize| x + 1));
-        let end = (n + context + 1).min(lines.len());
-        for row in start..end {
-            if let Some(o) = stop(s) {
-                return Err(o);
-            }
-            let m = matches.binary_search_by_key(&row, |x| x.0).ok();
-            let is_match = m.is_some();
-            let text = if let Some(j) = m {
-                let found = matches[j].1;
-                if found.is_empty() { lines[row] } else { found }
-            } else if matches.len() == remaining && row > matches.last().unwrap().0 {
-                regex
-                    .find(lines[row].strip_suffix('\n').unwrap_or(lines[row]))
-                    .map_or_else(
-                        || lines[row].trim_matches(js_whitespace),
-                        |m| {
-                            if m.as_str().is_empty() {
-                                lines[row]
-                            } else {
-                                m.as_str()
-                            }
-                        },
-                    )
-            } else {
-                lines[row].trim_matches(js_whitespace)
-            };
-            let rendered = if is_match {
-                format!("📄 {file}:{} - {}", row + 1, shown(text))
-            } else {
-                format!("   {file}:{} · {}", row + 1, shown(text))
-            };
-            rows.push((rendered, is_match));
-        }
-        if end > 0 {
-            last = Some(last.map_or(end - 1, |x: usize| x.max(end - 1)))
-        }
-        if i + 1 == matches.len() {
-            break;
-        }
-    }
-    Ok(rows)
-}
-
-fn commit_rows(s: &Session, rows: impl IntoIterator<Item = (String, bool)>) -> FileScanOutcome {
-    let mut v = s.state.lock().unwrap();
-    let mut pushed = false;
-    for (row, is_match) in rows {
-        if is_match && v.matches >= s.max {
-            if pushed {
-                s.changed.notify_all();
-            }
-            let (o, e) = max_outcome(s);
-            return FileScanOutcome::Stop(o, e);
-        }
-        if v.rows.len() >= MAX_ROWS || v.bytes + row.len() > MAX_RESULT_BYTES {
-            if pushed {
-                s.changed.notify_all();
-            }
-            return FileScanOutcome::Stop(
-                "partial",
-                Some("internal result size limit reached".into()),
-            );
-        }
-        v.bytes += row.len();
-        v.rows.push(row);
-        v.matches += usize::from(is_match);
-        pushed = true;
-    }
-    if pushed {
-        s.changed.notify_all();
-    }
-    if v.matches >= s.max {
-        let (o, e) = max_outcome(s);
-        return FileScanOutcome::Stop(o, e);
-    }
-    FileScanOutcome::Continue
-}
-
-fn scan_content_file(
-    io: &SearchIo<'_>,
-    sub_dir: Option<&Dir>,
-    task: &FileTask,
-    s: &Session,
-    q: &Query,
-    buf: &mut Vec<u8>,
-    record_partial: &mut dyn FnMut(String),
-) -> Result<FileScanOutcome> {
-    if let Some(o) = stop(s) {
-        return Ok(FileScanOutcome::Stop(o, None));
-    }
-    let max_file = s.max_file_bytes;
-    let held_operand = if task.known_regular && sub_dir.is_some() {
-        let dir = sub_dir.unwrap();
-        if cfg!(unix) && !io.is_held() {
-            if let Err(e) = bounded_file_into(dir, Path::new(&task.leaf), max_file, buf) {
-                if !is_eloop(&e) {
-                    record_partial(format!("file could not be searched: {e}"));
-                }
-                return Ok(FileScanOutcome::Continue);
-            }
-            None
-        } else {
-            match bounded_single_link_file_into(dir, Path::new(&task.leaf), max_file, buf) {
-                Ok(SingleLinkOutcome::Ok) => None,
+            // nonmatching lines without changing the reported lin…2263 tokens truncated…          Ok(SingleLinkOutcome::Ok) => None,
                 Ok(SingleLinkOutcome::Skip) => return Ok(FileScanOutcome::Continue),
                 Ok(SingleLinkOutcome::Fallback) => {
                     let operand = match io.operand(&task.path) {
