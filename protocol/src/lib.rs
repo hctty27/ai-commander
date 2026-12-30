@@ -6,6 +6,7 @@ pub mod local_tool_catalog;
 pub mod official_update;
 pub mod public_net;
 pub mod runtime_family;
+pub mod shared_file_transfer;
 pub mod shared_space;
 pub mod shared_tools;
 #[cfg(feature = "tls-client")]
