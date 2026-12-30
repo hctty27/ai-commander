@@ -52,10 +52,10 @@ mod gui {
         },
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC,
-            CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_GUI_FONT,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetMonitorInfoW, GetStockObject,
-            GetSysColor, GetSysColorBrush, HBITMAP, HBRUSH, HFONT, MONITOR_DEFAULTTONEAREST,
-            MONITORINFO, MonitorFromPoint, SelectObject, SetBkColor, SetTextColor,
+            CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, FillRect, GetMonitorInfoW, GetStockObject, GetSysColor,
+            GetSysColorBrush, HBITMAP, HBRUSH, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint, SelectObject, SetBkColor, SetTextColor,
         },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -69,14 +69,13 @@ mod gui {
             WindowsAndMessaging::{
                 AdjustWindowRectEx, AppendMenuW, BS_DEFPUSHBUTTON, CreatePopupMenu,
                 CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow,
-                DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos,
-                GetMenuItemCount, GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW,
-                GetSystemMetrics, IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW,
-                IsWindow, KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
-                MB_OK, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING,
-                MIIM_BITMAP, MSG, MessageBoxW, PostMessageW,
-                PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-                SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
+                DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetMenuItemCount,
+                GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW, GetSystemMetrics,
+                IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW, IsWindow, KillTimer,
+                LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MENUITEMINFOW,
+                MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MessageBoxW,
+                PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+                SM_CYSMICON, SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
                 SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
                 TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
                 WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
@@ -3367,10 +3366,7 @@ mod gui {
             let focused = button_fill_color(0x0010, false);
             assert_ne!(normal, focused);
             assert_eq!(normal, button_fill_color(0x0010 | 0x0200, false));
-            assert_eq!(
-                button_fill_color(1, false),
-                button_fill_color(0x0011, true)
-            );
+            assert_eq!(button_fill_color(1, false), button_fill_color(0x0011, true));
             unsafe {
                 let dc = CreateCompatibleDC(null_mut());
                 assert!(!dc.is_null());
