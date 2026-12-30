@@ -39,7 +39,10 @@ def run_tray_fixture(proof, space_id, share_epoch, action):
         text=True,
         timeout=15,
     )
-    assert result.returncode == 0, "native Windows tray fixture refused"
+    assert result.returncode == 0, (
+        "native Windows tray fixture refused", action,
+        result.stdout[-500:], result.stderr[-500:]
+    )
     assert "AIC_SYNTHETIC_TRAY_DECISION_OK" in result.stdout, "native tray fixture did not run"
 
 

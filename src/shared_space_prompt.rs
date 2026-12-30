@@ -945,10 +945,11 @@ mod tests {
         let space: Uuid = std::env::var("AIC_TEST_SHARED_WINDOWS_SPACE")?.parse()?;
         let epoch: Uuid = std::env::var("AIC_TEST_SHARED_WINDOWS_EPOCH")?.parse()?;
         let action = std::env::var("AIC_TEST_SHARED_WINDOWS_ACTION")?;
-        let prefix = crate::agent_state::WindowsInstallPrefix::open_existing(&path)?;
+        let mut prefix = crate::agent_state::WindowsInstallPrefix::open_existing(&path)?;
         #[derive(Deserialize)]
         struct Launch {
             relay: String,
+            root: std::path::PathBuf,
             os_user_grant: crate::local_policy::os_user::OsUserReceiptV3,
         }
         let launch: Launch = serde_json::from_slice(&prefix.read_launch()?)?;
@@ -957,6 +958,11 @@ mod tests {
             relay.scheme() == "https" && relay.host_str() == Some("127.0.0.1"),
             "not a local synthetic TLS relay"
         );
+        prefix.bind_dormant_anchor(
+            &launch.root,
+            &relay.origin().ascii_serialization(),
+            &launch.os_user_grant,
+        )?;
         let held = prefix.dormant_pair_record()?;
         let pair: OsUserPairRecord = serde_json::from_slice(held.bytes())?;
         pair.validate_local_binding(&launch.os_user_grant)?;
@@ -1045,14 +1051,29 @@ mod tests {
             let locked =
                 unsafe { libc::flock(install_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             ensure!(locked == 0, "fixture cannot take native installation lock");
-            let result = Command::new(agent)
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "shared_space_prompt::tests::linux_fixture_child",
-                ])
-                .env("AIC_PRIVATE_SHARE_FIXTURE", &prefix)
-                .status()?;
+            let started = Instant::now();
+            let result = loop {
+                match Command::new(&agent)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "shared_space_prompt::tests::linux_fixture_child",
+                    ])
+                    .env("AIC_PRIVATE_SHARE_FIXTURE", &prefix)
+                    .status()
+                {
+                    // The workspace's parallel spawn/fork tests can
+                    // transiently retain a just-closed copy's writer.
+                    // Retry only a failed exec (no child ran).
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ETXTBSY)
+                            && started.elapsed() < Duration::from_secs(1) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    other => break other?,
+                }
+            };
             ensure!(result.success(), "native private mailbox fixture failed");
             drop(install_lock);
             Ok(())

@@ -151,6 +151,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'paired benchmark fixture returned failure' }
         Write-Output 'PASS actual ordinary-account same-host release benchmark'
     } elseif (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-mode')) {
+        if (Test-Path -LiteralPath (Join-Path $lab 'shared-space-proof-mode')) {
+            $env:NO_PROXY='127.0.0.1'
+            & $python -I -B (Join-Path $lab 'tests\windows_shared_space_runtime.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'transfer-tls') --harness (Join-Path $lab 'target\debug\file-transfer-tests.exe')
+            if ($LASTEXITCODE -ne 0) { throw 'actual ordinary-account shared WSS fixture returned failure' }
+        }
+
         # Run the actual local MCP entry point with the same isolated ordinary
         # account before the independent TLS transfer fixture; it cleans its
         # real-profile synthetic controls before entering the next proof.
@@ -162,10 +168,6 @@ try {
     } elseif (-not (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-harness-mode'))) {
         & $python -I -B (Join-Path $lab 'tests\local_stdio_native_windows.py') $actualProfile '__SID__' (Join-Path $lab 'denied.txt')
         if ($LASTEXITCODE -ne 0) { throw 'local stdio fixture returned failure' }
-    }
-    if (Test-Path -LiteralPath (Join-Path $lab 'shared-space-proof-mode')) {
-        & $python -I -B (Join-Path $lab 'tests\windows_shared_space_runtime.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'transfer-tls') --harness (Join-Path $lab 'target\debug\file-transfer-tests.exe')
-        if ($LASTEXITCODE -ne 0) { throw 'actual ordinary-account shared WSS fixture returned failure' }
     }
     if (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-harness-mode')) {
         $transferHarness=Join-Path $lab 'target\debug\file-transfer-tests.exe'
