@@ -13,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const MAILBOX_LOCK: &std::ffi::CStr = c".shared-space-mailbox.lock";
+
 pub(super) struct Files {
     owner: Owner,
 }
@@ -21,6 +23,72 @@ impl Files {
         Ok(Self {
             owner: Owner::open(prefix)?,
         })
+    }
+
+    fn open_mailbox_lock(&self) -> Result<File> {
+        self.owner.revalidate()?;
+        let dir = self.owner.dir.as_raw_fd();
+        let flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let raw = unsafe {
+            libc::openat(
+                dir,
+                MAILBOX_LOCK.as_ptr(),
+                flags | libc::O_CREAT | libc::O_EXCL,
+                0o600,
+            )
+        };
+        let guard = if raw >= 0 {
+            let file = unsafe { File::from_raw_fd(raw) };
+            // Only the exclusively created inode may have its mode changed.
+            if unsafe { libc::fchmod(raw, 0o600) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            file
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+            let raw = unsafe { libc::openat(dir, MAILBOX_LOCK.as_ptr(), flags) };
+            if raw < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            unsafe { File::from_raw_fd(raw) }
+        };
+        self.verify_mailbox_lock(&guard)?;
+        Ok(guard)
+    }
+
+    fn verify_mailbox_lock(&self, guard: &File) -> Result<()> {
+        self.owner.revalidate()?;
+        let raw = unsafe {
+            libc::openat(
+                self.owner.dir.as_raw_fd(),
+                MAILBOX_LOCK.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let named = unsafe { File::from_raw_fd(raw) };
+        let actual = guard.metadata()?;
+        let expected = named.metadata()?;
+        for m in [&actual, &expected] {
+            ensure!(
+                m.is_file()
+                    && m.uid() == self.owner.uid
+                    && m.nlink() == 1
+                    && m.mode() & 0o7777 == 0o600
+                    && m.len() == 0,
+                "invalid private shared-space mailbox lock"
+            );
+        }
+        ensure!(
+            (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()),
+            "shared-space mailbox lock identity changed"
+        );
+        Ok(())
     }
 
     fn read_held(&self, record: Record) -> Result<Option<File>> {
@@ -56,27 +124,12 @@ impl Files {
 
 impl PrivateFiles for Files {
     fn transaction<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.owner.revalidate()?;
-        // Open a fresh file description of the held private directory.
-        // flock on the existing shared descriptor (or dup) would not
-        // serialize concurrent calls within the same process.
-        let raw = unsafe {
-            libc::openat(
-                self.owner.dir.as_raw_fd(),
-                c".".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let guard = unsafe { File::from_raw_fd(raw) };
-        let actual = guard.metadata()?;
-        let expected = self.owner.dir.metadata()?;
-        ensure!(
-            (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()),
-            "shared-space mailbox lock directory changed"
-        );
+        // The installed runtime holds its own flock on the prefix directory.
+        // Mailbox operations must not contend with that lifetime lock. Each
+        // transaction instead uses a fresh descriptor of one private lock
+        // file, which cooperating operations never replace or remove.
+        let guard = self.open_mailbox_lock()?;
+        let raw = guard.as_raw_fd();
         let started = std::time::Instant::now();
         loop {
             if unsafe { libc::flock(raw, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -92,8 +145,10 @@ impl PrivateFiles for Files {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        self.owner.revalidate()?;
-        operation()
+        self.verify_mailbox_lock(&guard)?;
+        let result = operation();
+        self.verify_mailbox_lock(&guard)?;
+        result
         // Closing guard releases flock even on error or process exit.
     }
 
