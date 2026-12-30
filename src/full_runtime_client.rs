@@ -1216,13 +1216,13 @@ async fn run_session(
             HeaderValue::from_static(IDLE_HANDOFF_VERSION),
         );
     }
-    // Only isolated synthetic TLS fixtures may negotiate the draft shared
-    // runtime. Production releases must not expose an incomplete feature.
-    let mut shared_client = if family_advertised
-        && cfg!(debug_assertions)
-        && crate::tls_client::explicit_ca()
-        && std::env::var("AIC_TEST_SHARED_SPACE").ok().as_deref() == Some("1")
-    {
+    // Sharing is additive to the authenticated HTTPS runtime. Validate the
+    // real owner-private receipt/tombstone store before advertising; a bad
+    // local store disables only delegated capability, not ordinary owner use.
+    // The normal TLS verifier (including an explicitly configured private CA)
+    // and the peer's exact capability echo still apply. Neither an existing
+    // pairing nor advertising the header is itself a shared-space consent.
+    let mut shared_client = if family_advertised {
         shared_runtime_client::SharedNativeClient::open(local, paired).ok()
     } else {
         None

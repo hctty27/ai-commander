@@ -609,14 +609,25 @@ pub fn linux_confirm(prefix: &Path) -> Result<()> {
         choose("Device ID:", "设备 ID："),
         r.stamp.device_id
     )?;
-    writeln!(
-        out,
-        "{}",
-        choose(
-            "This lets authorized space members use the currently installed OS account's permissions (including commands and files).",
-            "授权空间成员可使用当前安装系统账户的权限（包括命令和文件）。"
-        )
-    )?;
+    if unsafe { libc::geteuid() } == 0 {
+        writeln!(
+            out,
+            "{}",
+            choose(
+                "This lets authorized space members use root (UID 0) permissions, including machine-wide root file and command access.",
+                "授权空间成员可使用 root (UID 0) 权限，包括整台机器的 root 文件和命令权限。"
+            )
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{}",
+            choose(
+                "This lets authorized space members use the currently installed OS account's permissions (including commands and files).",
+                "授权空间成员可使用当前安装系统账户的权限（包括命令和文件）。"
+            )
+        )?;
+    }
     writeln!(
         out,
         "{} {}",
