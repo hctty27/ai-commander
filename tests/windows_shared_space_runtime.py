@@ -167,6 +167,36 @@ def shared_session(handler, proof, stamp):
         assert consent["device_id"] == stamp["device_id"] and consent["access_grant"] == stamp["access_grant"]
         return consent
 
+    handoff = proof.scenario == "shared-space-handoff"
+    def request_handoff(seq, expected):
+        binding = dict(stamp=stamp, sequence=seq)
+        handler.send(dict(type="idle_handoff_request_v1", binding=binding))
+        reply=handler.recv_json()
+        assert reply==dict(type="idle_handoff_reply_v1",binding=binding,outcome=expected),reply
+
+    if handoff and getattr(proof,"handoff_receipt",None) is not None:
+        # Reconnect to a new exact generation with no old runtime leases.
+        assert stamp["session_generation"]!=proof.handoff_generation
+        assert stamp["device_id"]==proof.device and stamp["access_grant"]==proof.grant
+        consent, actor, epoch=proof.handoff_receipt
+        request=dict(request_id=new_id(),owner_account_id=consent["owner_account_id"],space_id=consent["space_id"],space_name="Windows fixture B",share_epoch=consent["share_epoch"],stamp=stamp)
+        handler.send(dict(type="shared_consent_probe_v1",request=request,expected=consent))
+        reply=handler.recv_json()
+        assert reply==dict(type="shared_consent_status_v1",request_id=request["request_id"],decision=dict(type="shared_space_consent_approved_v1",request_id=request["request_id"],consent=consent)),reply
+        member_epochs[(consent["space_id"],actor["account_id"])]=epoch
+        family=open_family(actor,consent)
+        result=call(family,"read_file",{"path":str(proof.root/"cwd"/"sentinel.txt")})
+        assert "PERSONAL SENTINEL" in json.dumps(result)
+        withdraw(family)
+        # Already acknowledged withdrawal never resurrects on a new node.
+        revoked, revoked_actor=proof.handoff_revoked
+        open_family(revoked_actor,revoked,reject=True)
+        handler.send(dict(type="shared_consent_local_revoke_poll_v1",stamp=stamp))
+        assert handler.recv_json()==dict(type="shared_consent_local_revoke_none_v1",stamp=stamp)
+        proof.results.append("actual Windows shared idle handoff reconnect retains exact receipt and denies withdrawn share")
+        handler.send_frame(8,struct.pack("!H",4002))
+        return
+
     owner_account = new_id()
     owner = open_family(authority(owner_account))
     owner_process = process(owner)
@@ -180,6 +210,9 @@ def shared_session(handler, proof, stamp):
     assert "PERSONAL SENTINEL" in json.dumps(result)
     a_process = process(a)
     b_process = process(b)
+    if handoff:
+        request_handoff(1,"busy")
+        assert a_process.alive() and b_process.alive() and owner_process.alive()
     renew(a)
     withdraw(a)
     assert a_process.stopped() and b_process.alive() and owner_process.alive()
@@ -209,6 +242,21 @@ def shared_session(handler, proof, stamp):
     assert b_process.stopped() and owner_process.alive()
     withdraw(owner)
     assert owner_process.stopped()
+    if handoff:
+        # A pending owner consent prompt is also busy, even without a live
+        # process. Aborting that exact request permits a clean handoff.
+        pending=dict(request_id=new_id(),owner_account_id=owner_account,space_id=new_id(),space_name="Windows pending fixture",share_epoch=new_id(),stamp=stamp)
+        handler.send(dict(type="shared_consent_probe_v1",request=pending,expected=None))
+        assert handler.recv_json()==dict(type="shared_consent_status_v1",request_id=pending["request_id"],decision=None)
+        request_handoff(2,"busy")
+        handler.send(dict(type="shared_consent_cancel_v1",request=pending))
+        assert handler.recv_json()==dict(type="shared_consent_cancelled_v1",request_id=pending["request_id"],stamp=stamp)
+        proof.handoff_generation=stamp["session_generation"]
+        proof.handoff_receipt=(share_b,member_b,b["shared"]["member_epoch"])
+        proof.handoff_revoked=(share_a,member_a)
+        request_handoff(3,"idle_closed")
+        proof.results.append("actual Windows shared idle handoff refuses active process and pending consent, then closes cleanly")
+        return
     proof.results.append("actual ordinary Windows native tray API + delegated WSS file/process, exact renew/withdraw and local revoke")
     handler.send_frame(8, struct.pack("!H", 1000))
 
@@ -257,6 +305,18 @@ def main():
             state = json.loads((prefix / "shared-space-withdrawals.json").read_bytes())
             assert len(state["withdrawals"]) == 1 and state["withdrawals"][0]["pending"] is False
             check(True, "actual Windows local tombstone retained after exact Cloud poll acknowledgement")
+            proof.scenario="shared-space-handoff"
+            proof.handoff_receipt=None
+            # A single foreground process must reconnect itself after the
+            # first exact IdleClosed; the second synthetic peer stops it.
+            run([agent,"remote","--resume-os-user","--prefix",prefix])
+            assert not proof.errors,proof.errors
+            assert proof.pairs==1 and proof.sockets==3 and pair.read_bytes()==original
+            for expected in (
+                "actual Windows shared idle handoff refuses active process and pending consent, then closes cleanly",
+                "actual Windows shared idle handoff reconnect retains exact receipt and denies withdrawn share",
+            ):check(expected in proof.results,expected)
+
         finally:
             proof.close()
             for held in proof.family_held:
