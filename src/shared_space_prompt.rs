@@ -94,7 +94,7 @@ impl LocalPrompt {
 // retain this exact in-memory ticket; a pending file is not proof.
 pub struct LocalTicket {
     prompt: LocalPrompt,
-    issued: Instant,
+    deadline: Instant,
     consumed: bool,
 }
 
@@ -171,7 +171,9 @@ fn local_decide(files: &impl PrivateFiles, displayed: &LocalPrompt, approved: bo
 
 fn issue(files: &impl PrivateFiles, request: &SharedSpaceConsentRequest) -> Result<LocalTicket> {
     ensure!(request.valid(), "invalid local consent request");
-    let issued = Instant::now();
+    let deadline = Instant::now()
+        .checked_add(TTL)
+        .ok_or_else(|| anyhow::anyhow!("local consent monotonic deadline overflow"))?;
     let prompt = LocalPrompt {
         version: 1,
         ticket: Uuid::new_v4(),
@@ -183,7 +185,7 @@ fn issue(files: &impl PrivateFiles, request: &SharedSpaceConsentRequest) -> Resu
     write_json(files, Record::Pending, &Some(&prompt))?;
     Ok(LocalTicket {
         prompt,
-        issued,
+        deadline,
         consumed: false,
     })
 }
@@ -206,7 +208,7 @@ fn read_decision(
         "invalid or used local consent ticket"
     );
     ensure!(
-        ticket.issued.elapsed() < TTL && ticket.prompt.live(wall_now()?),
+        Instant::now() < ticket.deadline && ticket.prompt.live(wall_now()?),
         "local consent ticket expired"
     );
     let pending: Option<Option<LocalPrompt>> = read_json(files, Record::Pending)?;
@@ -443,7 +445,7 @@ mod tests {
         assert_eq!(read_decision(files, &r, &mut c)?, Some(true));
         assert!(current_pending(files)?.is_none());
         let mut d = issue(files, &r)?;
-        d.issued -= TTL;
+        d.deadline = Instant::now();
         assert!(read_decision(files, &r, &mut d).is_err());
         Ok(())
     }
