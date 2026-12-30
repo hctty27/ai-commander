@@ -186,6 +186,9 @@ jobs:
           $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
           if ($harness.Count -ne 1) { throw 'expected exact release transfer harness' }
           ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -TransferHarness $harness[0] -TransferBenchmark | Tee-Object -FilePath "$env:RUNNER_TEMP/file-transfer-benchmark.txt"
+          python -B tests/file_transfer_runtime.py target/release/agent.exe --generate-tls --tls-dir "$env:RUNNER_TEMP/shared-release-tls"
+          if ($LASTEXITCODE) { throw 'release-profile shared TLS fixture generation failed' }
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -TransferHarness $harness[0] -FileTransferTls "$env:RUNNER_TEMP/shared-release-tls" -SharedSpaceProof -SharedSpaceOnly | Tee-Object -FilePath "$env:RUNNER_TEMP/file-transfer-benchmark.txt" -Append
       - uses: actions/upload-artifact@v4
         if: steps.transfer-bench-scope.outputs.run == 'true'
         with:
@@ -380,9 +383,13 @@ jobs:
               if row['isDraft'] or row['isPrerelease'] or not row['tagName'].startswith(prefix): continue
               assert numbers(row['tagName'].removeprefix(prefix))<target,'component version must advance'
           PYCODE
+          notes=(--notes "Independent component release. Activation is separate; existing releases and pairings are unchanged.")
+          if [ -f "$GITHUB_WORKSPACE/docs/releases/$tag.md" ]; then
+            notes=(--notes-file "$GITHUB_WORKSPACE/docs/releases/$tag.md")
+          fi
           cd "$RUNNER_TEMP/dist"
           sha256sum -c SHA256SUMS
-          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander $COMPONENT $VERSION" --notes "Independent component release. Activation is separate; existing releases and pairings are unchanged." ./*
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "AI Commander $COMPONENT $VERSION" "${notes[@]}" ./*
           gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --latest=false
 
   mirror-r2:

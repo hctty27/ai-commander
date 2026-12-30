@@ -199,6 +199,16 @@ def shared_session(handler, proof, stamp):
 
     owner_account = new_id()
     owner = open_family(authority(owner_account))
+    if proof.scenario in ("shared-space-legacy-cloud", "shared-space-corrupt-local"):
+        result = call(owner, "read_file", {"path": str(proof.root / "cwd" / "sentinel.txt")})
+        assert "PERSONAL SENTINEL" in json.dumps(result)
+        withdraw(owner)
+        label = ("valid native state advertises but old Cloud without shared echo retains owner use"
+                 if proof.scenario == "shared-space-legacy-cloud" else
+                 "corrupt private shared state never advertises; owner use retained")
+        proof.results.append(label)
+        handler.send_frame(8, struct.pack("!H", 1000))
+        return
     owner_process = process(owner)
     share_a = approve(owner_account, "Windows fixture A")
     share_b = approve(owner_account, "Windows fixture B")
@@ -284,7 +294,10 @@ def main():
         proof.shared_harness = harness
         proof.scenario = "shared-space"
         prefix = root / "install"
-        env = dict(os.environ, AIC_TLS_CA=str(ca.resolve()), AIC_TEST_SHARED_SPACE="1")
+        env = dict(os.environ, AIC_TLS_CA=str(ca.resolve()))
+        # Both actual debug and production-profile binaries must work with
+        # normal verified HTTPS, without any fixture-only sharing opt-in.
+        env.pop("AIC_TEST_SHARED_SPACE", None)
         try:
             def run(command):
                 result = subprocess.run(list(map(str, command)), env=env, capture_output=True, text=True, timeout=120)
@@ -316,6 +329,31 @@ def main():
                 "actual Windows shared idle handoff refuses active process and pending consent, then closes cleanly",
                 "actual Windows shared idle handoff reconnect retains exact receipt and denies withdrawn share",
             ):check(expected in proof.results,expected)
+
+            proof.scenario = "shared-space-legacy-cloud"
+            run([agent, "remote", "--run-os-user", "--prefix", prefix])
+            assert not proof.errors, proof.errors
+            assert proof.pairs == 1 and proof.sockets == 4 and pair.read_bytes() == original
+            check("valid native state advertises but old Cloud without shared echo retains owner use" in proof.results,
+                  "valid native state advertises but old Cloud without shared echo retains owner use")
+
+            # Corrupt only the existing fixture's protected receipt contents,
+            # preserving its original identity/ACL. Invalid sharing state must
+            # fail closed without changing the paired owner's ordinary use.
+            receipt = prefix / "shared-space-receipts.json"
+            valid = receipt.read_bytes()
+            bad = b"not a shared receipt JSON"
+            try:
+                receipt.write_bytes(bad)
+                proof.scenario = "shared-space-corrupt-local"
+                run([agent, "remote", "--run-os-user", "--prefix", prefix])
+                assert not proof.errors, proof.errors
+                assert proof.pairs == 1 and proof.sockets == 5 and pair.read_bytes() == original
+                assert receipt.read_bytes() == bad
+                check("corrupt private shared state never advertises; owner use retained" in proof.results,
+                      "corrupt private shared state never advertises; owner use retained")
+            finally:
+                receipt.write_bytes(valid)
 
         finally:
             proof.close()

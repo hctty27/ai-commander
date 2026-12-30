@@ -1,5 +1,5 @@
-//! Explicit shared-space native WSS consent/lease proof. Enabled only for
-//! isolated debug TLS fixtures until the complete feature is verified.
+//! Explicit shared-space native WSS consent/lease proof. Sharing requires
+//! authenticated HTTPS, exact capability negotiation and current local consent.
 use super::*;
 use crate::{
     shared_space_local::NativeShareState,

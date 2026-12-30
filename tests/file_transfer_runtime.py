@@ -262,17 +262,25 @@ class Proof:
                             self.send_header('x-aic-file-transfer-public-direct','file_transfer_public_direct_v1')
                         if proof.update_manifest is not None:
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
-                        if proof.scenario in ('families','local-idle','shared-space','shared-space-handoff'):
+                        if proof.scenario in ('families','local-idle','shared-space','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local'):
                             assert self.headers.get_all('x-aic-runtime-family-lease')==['runtime_family_lease_v1']
                             self.send_header('x-aic-runtime-family-lease','runtime_family_lease_v1')
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
                         if proof.scenario in ('shared-space','shared-space-handoff'):
                             assert proof.shared_handler is not None
                             assert self.headers.get_all('x-aic-shared-space')==['shared_space_v1']
+                            assert self.headers.get_all('x-aic-shared-file-transfer')==['shared_file_transfer_v1']
                             self.send_header('x-aic-shared-space','shared_space_v1')
                             if proof.scenario=='shared-space-handoff':
                                 assert self.headers.get_all('x-aic-idle-handoff')==['1']
                                 self.send_header('x-aic-idle-handoff','1')
+                        if proof.scenario=='shared-space-legacy-cloud':
+                            assert self.headers.get_all('x-aic-shared-space')==['shared_space_v1']
+                            assert self.headers.get_all('x-aic-shared-file-transfer')==['shared_file_transfer_v1']
+                            # Deliberately do not echo new sharing capabilities.
+                        if proof.scenario=='shared-space-corrupt-local':
+                            assert not self.headers.get_all('x-aic-shared-space')
+                            assert not self.headers.get_all('x-aic-shared-file-transfer')
                         if proof.scenario=='update-busy-negotiated':
                             self.send_header('x-aic-official-update-busy','official_update_busy_v1')
                     self.end_headers();self.close_connection=True;self.connection.settimeout(40)
@@ -283,7 +291,7 @@ class Proof:
                     self.send(dict(challenge,type='full_runtime_ready_ack_v1'))
                     stamp={'device_id':proof.device,'access_grant':proof.grant,'session_generation':generation}
                     if proof.scenario=='families':family_session(self,proof,stamp);return
-                    if proof.scenario in ('shared-space','shared-space-handoff'):proof.shared_handler(self,proof,stamp);return
+                    if proof.scenario in ('shared-space','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local'):proof.shared_handler(self,proof,stamp);return
                     local_idle_lease=None;local_idle_job_seq=0
                     if proof.scenario=='local-idle':
                         offer=self.recv_json()
