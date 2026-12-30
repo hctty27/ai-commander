@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable native stopped-upgrade proof using exact published v0.3.3 bytes.
+"""Disposable native stopped-upgrade proof using exact published v0.3.3/v0.4.3 bytes.
 Run as root on the Linux CI runner. No production pairing, service or socket.
 """
 import hashlib
@@ -13,9 +13,17 @@ import sys
 import tarfile
 import tempfile
 
-OLD_ARCHIVE = "761981ddd44cda8ecb85c5eeea0736ee5bf1a15ad690b9a2d41b9581d3a351c2"
-OLD_AGENT = "79b26c698aab13e86963aa6c7c5e31e148018808c66253951455db4f26fa2fc7"
-URL = "https://github.com/hctty27/ai-commander/releases/download/v0.3.3/ai-commander-v0.3.3-linux-x86_64-agent.tar.gz"
+OLD_IMAGES = {
+    "v0.3.3": ("v0.3.3",
+                 "761981ddd44cda8ecb85c5eeea0736ee5bf1a15ad690b9a2d41b9581d3a351c2",
+                 "79b26c698aab13e86963aa6c7c5e31e148018808c66253951455db4f26fa2fc7"),
+    "v0.4.3": ("linux-agent-v0.4.3",
+                 "642220a10ad4553a0ea67704909525092ef9b262d318bc3ff1a25b62a86c7477",
+                 "a8cd1dbd31c67cc03c2f38c399d5ef52ca669ac347e40d6322b2e7716133a6d8"),
+}
+version = sys.argv[2] if len(sys.argv) == 3 else "v0.3.3"
+tag, OLD_ARCHIVE, OLD_AGENT = OLD_IMAGES[version]
+URL = f"https://github.com/hctty27/ai-commander/releases/download/{tag}/ai-commander-{version}-linux-x86_64-agent.tar.gz"
 assert os.geteuid() == 0
 candidate = Path(sys.argv[1]).resolve()
 
@@ -72,9 +80,9 @@ def install_fixture(lab, old, uid, gid, profile, schema):
     assert set(p.name for p in prefix.iterdir()) == {"agent", "launch.json"}
     assert image.stat().st_uid == uid and image.stat().st_mode & 0o777 == 0o700
     assert receipt.stat().st_uid == uid and receipt.stat().st_mode & 0o777 == 0o600
-    print(f"PASS {profile}: exact v0.3.3 stopped CAS -> candidate, receipt values preserved; bad source rejected", flush=True)
+    print(f"PASS {profile}: exact {version} stopped CAS -> candidate, receipt values preserved; bad source rejected", flush=True)
 
-with tempfile.TemporaryDirectory(prefix="aic-v033-source-") as td:
+with tempfile.TemporaryDirectory(prefix="aic-historical-source-") as td:
     archive = Path(td) / "agent.tar.gz"
     subprocess.run(["curl", "-fLSs", "--proto", "=https", "--proto-redir", "=https",
                     "--max-time", "120", "-o", str(archive), URL], check=True)
@@ -82,8 +90,8 @@ with tempfile.TemporaryDirectory(prefix="aic-v033-source-") as td:
     with tarfile.open(archive, "r:gz") as tf:
         old = tf.extractfile("agent").read()
     assert hashlib.sha256(old).hexdigest() == OLD_AGENT
-    with tempfile.TemporaryDirectory(prefix="aic-root-v033-", dir="/root") as root_lab:
+    with tempfile.TemporaryDirectory(prefix="aic-root-historical-", dir="/root") as root_lab:
         install_fixture(Path(root_lab), old, 0, 0, "linux-root", 4)
     account = pwd.getpwnam("nobody")
-    with tempfile.TemporaryDirectory(prefix="aic-user-v033-") as user_lab:
+    with tempfile.TemporaryDirectory(prefix="aic-user-historical-") as user_lab:
         install_fixture(Path(user_lab), old, account.pw_uid, account.pw_gid, "os-user", 3)
