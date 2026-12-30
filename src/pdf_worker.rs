@@ -826,6 +826,43 @@ struct WindowsWorkerChild {
 
 #[cfg(windows)]
 impl WindowsWorkerChild {
+    fn spawn() -> Result<Self> {
+        use std::{
+            os::windows::{io::AsRawHandle, process::CommandExt},
+            process::{Command, Stdio},
+        };
+        use windows_sys::Win32::System::{
+            JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW,
+        };
+        let job = new_worker_job()?;
+        let exe = std::env::current_exe()?;
+        let mut cmd = Command::new(&exe);
+        cmd.arg(MODE)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        // Keep only trusted SystemRoot for Windows system DLL loading; never pass
+        // user credentials, relay tokens, or ambient PATH.
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", &sysroot);
+            cmd.current_dir(&sysroot);
+        } else if let Some(parent) = exe.parent() {
+            cmd.current_dir(parent);
+        }
+        let mut child = cmd.spawn().context("start bounded PDF worker")?;
+        // Assign to the resource-limited Job Object before sending any untrusted
+        // input bytes over stdin (child blocks on stdin until we write).
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("assign PDF worker to Job object");
+        }
+        Ok(Self { child, job })
+    }
+
     fn terminate(&mut self) {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -1073,20 +1110,111 @@ impl Drop for PersistentWindowsWorker {
     }
 }
 
+// Only the producer fills this slot; a child leaves it before receiving any input.
+#[cfg(windows)]
+mod standby {
+    use super::WindowsWorkerChild;
+    use std::{
+        sync::{Condvar, Mutex},
+        time::Duration,
+    };
+
+    enum Slot {
+        Idle,
+        Starting,
+        Ready(WindowsWorkerChild),
+    }
+    struct Standby {
+        slot: Mutex<Slot>,
+        taken: Condvar,
+    }
+
+    pub(super) fn acquire() -> anyhow::Result<WindowsWorkerChild> {
+        static STANDBY: Standby = Standby::new();
+        if let Some(worker) = STANDBY.take() {
+            return Ok(worker);
+        }
+        // Don't let speculative startup get ahead of the first real request.
+        let worker = WindowsWorkerChild::spawn()?;
+        let mut slot = STANDBY.slot.lock().unwrap();
+        if matches!(*slot, Slot::Idle)
+            && std::thread::Builder::new()
+                .spawn(|| STANDBY.replenish())
+                .is_ok()
+        {
+            *slot = Slot::Starting;
+        }
+        Ok(worker)
+    }
+
+    impl Standby {
+        const fn new() -> Self {
+            Self {
+                slot: Mutex::new(Slot::Idle),
+                taken: Condvar::new(),
+            }
+        }
+
+        fn replenish(&self) {
+            loop {
+                let Ok(worker) = WindowsWorkerChild::spawn() else {
+                    *self.slot.lock().unwrap() = Slot::Idle;
+                    return;
+                };
+                let mut slot = self.slot.lock().unwrap();
+                *slot = Slot::Ready(worker);
+                let (mut slot, _) = self
+                    .taken
+                    .wait_timeout_while(slot, Duration::from_secs(30), |s| {
+                        matches!(s, Slot::Ready(_))
+                    })
+                    .unwrap();
+                if matches!(*slot, Slot::Ready(_)) {
+                    let unused = std::mem::replace(&mut *slot, Slot::Idle);
+                    drop(slot);
+                    drop(unused);
+                    return;
+                }
+            }
+        }
+
+        fn take(&self) -> Option<WindowsWorkerChild> {
+            let mut slot = self.slot.lock().unwrap();
+            let mut worker = match std::mem::replace(&mut *slot, Slot::Starting) {
+                Slot::Ready(worker) => worker,
+                other => {
+                    *slot = other;
+                    return None;
+                }
+            };
+            drop(slot);
+            self.taken.notify_one();
+            matches!(worker.child.try_wait(), Ok(None)).then_some(worker)
+        }
+    }
+
+    #[test]
+    fn checkout_is_one_shot_and_rejects_exited_children() {
+        static TEST: Standby = Standby::new();
+        let worker = super::windows_tests::stalled_worker();
+        let pid = worker.child.id();
+        *TEST.slot.lock().unwrap() = Slot::Ready(worker);
+        let mut worker = TEST.take().unwrap();
+        assert_eq!(worker.child.id(), pid);
+        assert!(TEST.take().is_none());
+        worker.terminate();
+        *TEST.slot.lock().unwrap() = Slot::Ready(worker);
+        assert!(TEST.take().is_none());
+    }
+}
+
 #[cfg(windows)]
 fn run_controlled(
     request: Request,
     duration: std::time::Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Value> {
-    use std::{
-        os::windows::{io::AsRawHandle, process::CommandExt},
-        process::{Command, Stdio},
-        time::{Duration, Instant},
-    };
-    use windows_sys::Win32::System::{
-        JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW,
-    };
+    use std::time::{Duration, Instant};
     let input = serde_json::to_vec(&request)?;
     ensure!(input.len() <= MAX_INPUT, "PDF worker input limit");
     let until = Instant::now() + duration.min(Duration::from_secs(6));
@@ -1108,33 +1236,11 @@ fn run_controlled(
         }
         output
     } else {
-        let job = new_worker_job()?;
-        let exe = std::env::current_exe()?;
-        let mut cmd = Command::new(&exe);
-        cmd.arg(MODE)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
-        // Keep only trusted SystemRoot for Windows system DLL loading; never pass
-        // user credentials, relay tokens, or ambient PATH.
-        if let Some(sysroot) = std::env::var_os("SystemRoot") {
-            cmd.env("SystemRoot", &sysroot);
-            cmd.current_dir(&sysroot);
-        } else if let Some(parent) = exe.parent() {
-            cmd.current_dir(parent);
-        }
-        let mut child = cmd.spawn().context("start bounded PDF worker")?;
-        // Assign to the resource-limited Job Object before sending any untrusted
-        // input bytes over stdin (child blocks on stdin until we write).
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-            let err = std::io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err).context("assign PDF worker to Job object");
-        }
-        transfer_child_windows(WindowsWorkerChild { child, job }, &input, until, cancelled)?
+        let worker = match request {
+            Request::Read { .. } => standby::acquire()?,
+            _ => WindowsWorkerChild::spawn()?,
+        };
+        transfer_child_windows(worker, &input, until, cancelled)?
     };
     match serde_json::from_slice::<Response>(&output).context("invalid PDF worker response")? {
         Response::Ok { result } => Ok(result),
@@ -1149,9 +1255,14 @@ fn transfer_child_windows(
     until: std::time::Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>> {
+    use std::os::windows::io::AsRawHandle;
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
+    };
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::WaitForSingleObject,
     };
     let oversized = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -1206,11 +1317,24 @@ fn transfer_child_windows(
                 worker.terminate();
                 bail!("PDF worker output limit");
             }
-            if let Some(exit) = worker.child.try_wait()? {
-                status = Some(exit);
-                break;
+            // Wake at exit, retaining the short cancellation polling interval.
+            let wait = until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(2));
+            match unsafe {
+                WaitForSingleObject(worker.child.as_raw_handle(), wait.as_millis() as u32)
+            } {
+                WAIT_OBJECT_0 => {
+                    ensure!(
+                        Instant::now() < until,
+                        "PDF worker exceeded wall time limit"
+                    );
+                    status = Some(worker.child.wait()?);
+                    break;
+                }
+                WAIT_TIMEOUT => continue,
+                _ => return Err(std::io::Error::last_os_error()).context("wait for PDF worker"),
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
         let Some(status) = status else {
             worker.terminate();
@@ -1399,12 +1523,12 @@ mod tests {
 mod windows_tests {
     use super::*;
 
-    #[test]
-    fn windows_worker_job_creation_and_cancel_cleanup() {
+    use std::time::{Duration, Instant};
+
+    pub(super) fn stalled_worker() -> WindowsWorkerChild {
         use std::{
             os::windows::{io::AsRawHandle, process::CommandExt},
             process::{Command, Stdio},
-            time::{Duration, Instant},
         };
         use windows_sys::Win32::System::{
             JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW,
@@ -1422,13 +1546,31 @@ mod windows_tests {
             unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) },
             0
         );
+        WindowsWorkerChild { child, job }
+    }
+
+    #[test]
+    fn stalled_windows_worker_respects_wall_deadline() {
+        let worker = stalled_worker();
         let start = Instant::now();
         let err = transfer_child_windows(
-            WindowsWorkerChild { child, job },
-            b"small",
-            start + Duration::from_secs(6),
-            &|| start.elapsed() > Duration::from_millis(30),
+            worker,
+            &vec![0; MIB],
+            start + Duration::from_millis(100),
+            &|| false,
         )
+        .unwrap_err();
+        assert!(err.to_string().contains("wall time limit"), "{err:#}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn windows_worker_job_creation_and_cancel_cleanup() {
+        let worker = stalled_worker();
+        let start = Instant::now();
+        let err = transfer_child_windows(worker, b"small", start + Duration::from_secs(6), &|| {
+            start.elapsed() > Duration::from_millis(30)
+        })
         .unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err:#}");
         assert!(start.elapsed() < Duration::from_secs(2));

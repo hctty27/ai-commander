@@ -395,7 +395,7 @@ pub(crate) fn text_read_held(
         ));
     }
     let enc = encoding(&s);
-    if size > META_SCAN {
+    if size >= META_SCAN {
         return text_read_large(&mut f, size, enc, offset, length);
     }
     let mut start = if offset < 0 {
@@ -1526,6 +1526,12 @@ mod ordinary_read_extension_tests {
             assert!(tail.contains("line-159995-"));
             assert!(tail.contains("line-159999-"));
             assert!(!tail.contains("line-159994-"));
+
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(META_SCAN)?;
+            assert_eq!(text_read(&dir, Path::new("huge.log"), 0, 3)?, head);
 
             // 5. UTF-16LE > 10 MiB forward skip & reverse tail.
             let u16_path = root.join("huge_utf16.log");

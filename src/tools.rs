@@ -1065,9 +1065,18 @@ impl Executor {
                 // Publish a new image without clobbering an entry that raced
                 // into existence after the initial metadata check.
                 self.dir.hard_link(&tmp, &self.dir, path)?;
-                self.dir
-                    .remove_file(&tmp)
-                    .context("image published but temporary cleanup failed")?;
+                if let Err(e) = self.dir.remove_file(&tmp) {
+                    #[cfg(windows)]
+                    if self.bound_os_user_path.is_some()
+                        && image_ext.is_none()
+                        && max_bytes == MAX_TEXT_BYTES
+                    {
+                        return Err(e)
+                            .context("file published but temporary cleanup failed")
+                            .context(crate::os_user_path::TextWriteFailure::Indeterminate);
+                    }
+                    return Err(e).context("image published but temporary cleanup failed");
+                }
             } else {
                 self.dir.rename(&tmp, &self.dir, path)?;
             }
@@ -1857,6 +1866,11 @@ impl Executor {
                     Err(e) => return Err(e.into()),
                 };
                 #[cfg(windows)]
+                ensure!(
+                    self.bound_os_user_path.is_none() || held.is_some() == original.is_some(),
+                    "held text target existence changed"
+                );
+                #[cfg(windows)]
                 if original.is_some() {
                     let origin = match held.take() {
                         Some(origin) => WindowsMutationOrigin::Held(origin),
@@ -2152,10 +2166,8 @@ impl Executor {
     )> {
         let path = a["path"].as_str().context("missing path")?;
         let p = self.relative(path)?;
-        let metadata = match &opened {
-            Some(file) => file.metadata()?,
-            None => self.dir.metadata(&p)?,
-        };
+        // Held callers supply only verified non-directory handles.
+        let is_dir = opened.is_none() && self.dir.metadata(&p)?.is_dir();
         if let Some(value) = a.get("isUrl") {
             ensure!(value.is_boolean(), "isUrl must be boolean");
         }
@@ -2169,7 +2181,7 @@ impl Executor {
         if let Some(value) = a.get("length") {
             ensure!(value.is_number(), "length must be a non-negative integer");
         }
-        if metadata.is_dir() {
+        if is_dir {
             let listing = file_view::list(&self.dir, &p, 2)?;
             let mut result = ok(if ui {
                 listing
@@ -2243,13 +2255,12 @@ impl Executor {
                 None,
             ));
         }
-        let default = self.config.read_limit();
         let offset = match a.get("offset") {
             None => 0,
             Some(value) => value.as_i64().context("offset must be integer")?,
         };
         let length = match a.get("length") {
-            None => default,
+            None => self.config.read_limit(),
             Some(value) => value
                 .as_u64()
                 .context("length must be a non-negative integer")?,
@@ -2334,12 +2345,12 @@ impl Executor {
         let mut prior_items = Vec::new();
         let mut example_edits = Vec::new();
         let allow_shrink = known_excel_shrink_arguments(a, &["paths"]);
-        let read_limit = self.config.read_limit();
+        let mut args = json!({"path":null,"length":self.config.read_limit()});
         for path in paths {
             let path = path.as_str().context("path must be string")?;
-            let args = json!({"path":path,"length":read_limit});
+            args["path"] = Value::from(path);
             let result = read_one(path, &args, allow_shrink);
-            let (result, ext, prior, example) = match result {
+            let (mut result, ext, prior, example) = match result {
                 Ok(v) => v,
                 Err(e) => {
                     summary.push(format!("{path}: Error - {e:#}"));
@@ -2356,10 +2367,12 @@ impl Executor {
                 continue;
             }
             let before = items.len();
-            let mut file_items = result["content"]
-                .as_array()
-                .context("missing file result")?
-                .clone();
+            let mut file_items = std::mem::take(
+                result
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
+                    .context("missing file result")?,
+            );
             let header = format!("\n--- {path} contents: ---\n");
             if ext == "pdf"
                 && file_items
@@ -2388,7 +2401,7 @@ impl Executor {
                     }
                     items.push(v)
                 }
-            } else if let Some(img) = file_items.iter().find(|v| v["type"] == "image") {
+            } else if let Some(img) = file_items.iter_mut().find(|v| v["type"] == "image") {
                 summary.push(format!(
                     "{path}: {} (image)",
                     img["mimeType"]
@@ -2396,7 +2409,7 @@ impl Executor {
                         .unwrap_or("application/octet-stream")
                 ));
                 items.push(json!({"type":"text","text":header}));
-                items.push(img.clone());
+                items.push(img.take());
             } else {
                 let text = file_items
                     .first()
@@ -2455,7 +2468,8 @@ impl Executor {
         size.append(&items[0])?;
         size.check(850000)?;
         size.check_with_prior_extra(850000, prior_extra)?;
-        let mut result = json!({"content":items});
+        let mut result = json!({"content":null});
+        result["content"] = Value::Array(items);
         if !prior_items.is_empty() {
             let actual = serialized_value_size(&result)?;
             let prior = actual
@@ -2840,6 +2854,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn batch_preserves_mixed_items_and_stops_before_later_paths() -> Result<()> {
+        let exec = Executor::new(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let image = json!({"type":"image","mimeType":"image/png","data":"AAAA"});
+        let read = |path: &str, args: &Value, _: bool| {
+            assert_eq!(args["path"], path);
+            let value = match path {
+                "missing" => bail!("not found"),
+                "image" => json!({"content":[image]}),
+                "text" => ok("hello"),
+                "large" => ok("\"".repeat(400_000)),
+                _ => panic!("read past aggregate limit"),
+            };
+            Ok((value, String::new(), None, None))
+        };
+        let paths = json!({"paths":["text","missing","image","text"]});
+        let result = exec.read_multi_with(&paths, 10, read)?;
+        let items = result["content"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(
+            items[0]["text"].as_str().unwrap().lines().nth(1),
+            Some("missing: Error - not found")
+        );
+        assert_eq!(items[1], items[4]);
+        assert_eq!(items[3], image);
+        let paths = json!({"paths":["large","never"]});
+        let err = exec.read_multi_with(&paths, 10, read).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "aggregate file response exceeds preview limit"
+        );
+        Ok(())
     }
 
     #[test]

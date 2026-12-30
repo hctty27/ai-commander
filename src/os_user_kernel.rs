@@ -44,6 +44,8 @@ impl<'a> CheckedNativeCall<'a> {
 }
 
 pub(super) struct NativeExecutionCore {
+    #[cfg(windows)]
+    launch_cwd: ResolvedOsUserPath,
     context: Arc<OsUserPathContext>,
     executor: Executor,
     resources: resource_stream::Resources,
@@ -107,6 +109,8 @@ impl NativeExecutionCore {
         }
         let history = std::sync::Mutex::new(crate::history::History::open_for_store(None)?);
         Ok(Self {
+            #[cfg(windows)]
+            launch_cwd: current,
             context,
             executor,
             resources: resource_stream::Resources::new(),
@@ -271,10 +275,16 @@ impl NativeExecutionCore {
                     return Ok(());
                 }
             }
-            let cwd = self
-                .context
-                .resolve(self.context.cwd(), OsUserPathIntent::Target)?;
-            self.context.revalidate(&cwd)?;
+            // Re-resolve and compare to the original held identity, not a newly opened baseline.
+            #[cfg(windows)]
+            self.context.revalidate(&self.launch_cwd)?;
+            #[cfg(not(windows))]
+            {
+                let cwd = self
+                    .context
+                    .resolve(self.context.cwd(), OsUserPathIntent::Target)?;
+                self.context.revalidate(&cwd)?;
+            }
             Ok(())
         })();
         let result = match checked {

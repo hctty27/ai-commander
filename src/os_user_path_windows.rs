@@ -15,7 +15,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, RawHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, mpsc},
 };
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -125,11 +125,203 @@ fn file_id(handle: RawHandle) -> Result<FileId> {
     Ok(id)
 }
 
+fn handle_attributes(file: &File) -> io::Result<u32> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo};
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo as u32,
+            (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of_val(&tag) as u32,
+        )
+    };
+    if ok == 0 {
+        return Ok(file.metadata()?.file_attributes());
+    }
+    Ok(tag.FileAttributes)
+}
+
+// Reuse a bounded number of threads, never a previous invocation's authorization or results.
+fn check_async<T: Send + 'static>(
+    lane: usize,
+    check: impl FnOnce() -> Result<T> + Send + 'static,
+) -> mpsc::Receiver<Result<T>> {
+    type Work = Box<dyn FnOnce() + Send>;
+    static WORKERS: OnceLock<Vec<mpsc::SyncSender<Work>>> = OnceLock::new();
+    let workers = WORKERS.get_or_init(|| {
+        (0..10)
+            .filter_map(|_| {
+                let (tx, rx) = mpsc::sync_channel::<Work>(1);
+                std::thread::Builder::new()
+                    .name("path-check".into())
+                    .spawn(move || {
+                        while let Ok(work) = rx.recv() {
+                            work();
+                        }
+                    })
+                    .ok()
+                    .map(|_| tx)
+            })
+            .collect()
+    });
+    let (tx, rx) = mpsc::channel();
+    let work: Work = Box::new(move || {
+        let _ = tx.send(check());
+    });
+    if let Some(worker) = workers.get(lane) {
+        if let Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) =
+            worker.try_send(work)
+        {
+            job();
+        }
+    } else {
+        work();
+    }
+    rx
+}
+
+#[test]
+fn windows_check_workers_drain_on_failure_and_isolate_requests() {
+    let (tx, rx) = mpsc::channel();
+    let failure = check_async(0, || bail!("synthetic identity mismatch"));
+    let success = check_async(1, move || {
+        tx.send(7)?;
+        Ok(())
+    });
+    assert!(finish_checks([failure, success]).is_err());
+    assert_eq!(rx.try_recv().unwrap(), 7);
+    let results: Vec<_> = (0..32).map(|i| check_async(0, move || Ok(i))).collect();
+    for (i, result) in results.into_iter().enumerate() {
+        assert_eq!(result.recv().unwrap().unwrap(), i);
+    }
+}
+
+fn finish_checks<const N: usize>(checks: [mpsc::Receiver<Result<()>>; N]) -> Result<()> {
+    let mut result = Ok(());
+    for check in checks {
+        result = result.and(check.recv().context("pin worker stopped").and_then(|v| v));
+    }
+    result
+}
+
+type DirectoryIds = std::collections::HashMap<std::ffi::OsString, [u8; 16]>;
+
+struct ListingSnapshot {
+    ids: DirectoryIds,
+    nt_parent: Option<PathBuf>,
+}
+
+// Read exact names and full 128-bit IDs from the pinned directory, never a wildcard path.
+fn directory_ids(parent: &Pin, wanted: &[std::ffi::OsString]) -> Option<DirectoryIds> {
+    use std::{mem::offset_of, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_EXTD_DIR_INFO as Entry, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
+    };
+    let mut buf = vec![0u64; 8192];
+    let mut class = FileIdExtdDirectoryRestartInfo;
+    let mut found = DirectoryIds::new();
+    let mut count = 0;
+    loop {
+        buf.fill(0);
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                parent.file.as_raw_handle(),
+                class as u32,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(buf.as_slice()) as u32,
+            )
+        };
+        if ok == 0 {
+            return (io::Error::last_os_error().raw_os_error() == Some(18)).then_some(found);
+        }
+        class = FileIdExtdDirectoryInfo;
+        let mut data = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(buf.as_slice()),
+            )
+        };
+        loop {
+            count += 1;
+            if count > crate::file_view::MAX_COUNT + 2 {
+                return None;
+            }
+            let field = |at| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+            let next = field(offset_of!(Entry, NextEntryOffset))? as usize;
+            let len = field(offset_of!(Entry, FileNameLength))? as usize;
+            let start = offset_of!(Entry, FileName);
+            if len == 0 || len > 510 || len % 2 != 0 || (next != 0 && next < start + len) {
+                return None;
+            }
+            let attrs = field(offset_of!(Entry, FileAttributes))?;
+            if attrs & (REPARSE | DIRECTORY) == 0 {
+                let wide: Vec<_> = data
+                    .get(start..start + len)?
+                    .chunks_exact(2)
+                    .map(|v| u16::from_le_bytes([v[0], v[1]]))
+                    .collect();
+                let name = std::ffi::OsString::from_wide(&wide);
+                if wanted.binary_search(&name).is_ok() {
+                    let at = offset_of!(Entry, FileId);
+                    let id = data.get(at..at + 16)?.try_into().ok()?;
+                    if found.insert(name, id).is_some() {
+                        return None;
+                    }
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            data = data.get(next..)?;
+        }
+    }
+}
+
 struct Pin {
     path: PathBuf,
     file: File,
     id: FileId,
     attributes: u32,
+}
+
+#[test]
+fn windows_relative_listing_binds_exact_parent_and_leaf() -> Result<()> {
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&base)?;
+    let root = base.canonicalize()?;
+    let leaf = std::ffi::OsStr::new("Δ旧.txt");
+    let other = root.join("other");
+    fs::create_dir(&other)?;
+    fs::write(root.join(leaf), "a")?;
+    fs::write(other.join(leaf), "b")?;
+    {
+        let parent = Pin::directory(&root)?;
+        let child = parent.open_child(leaf, FILE_READ_ATTRIBUTES)?;
+        assert_eq!(child.id, Pin::open(&root.join(leaf), true)?.id);
+        assert_ne!(child.id, Pin::open(&other.join(leaf), true)?.id);
+        let nt = parent.nt_path()?;
+        child.check_child_name(Some(&nt), leaf)?;
+        assert!(
+            child
+                .check_child_name(Some(&nt.join("other")), leaf)
+                .is_err()
+        );
+        assert!(
+            child
+                .check_child_name(Some(&nt), std::ffi::OsStr::new("δ旧.txt"))
+                .is_err()
+        );
+        for invalid in ["..", "other\\file", "x:meta", "NUL", "a."] {
+            assert!(
+                parent
+                    .open_child(std::ffi::OsStr::new(invalid), FILE_READ_ATTRIBUTES)
+                    .is_err()
+            );
+        }
+    }
+    fs::remove_dir_all(base)?;
+    Ok(())
 }
 
 impl Pin {
@@ -148,14 +340,95 @@ impl Pin {
             .share_mode(share)
             .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
             .open(path)?;
-        let attributes = file.metadata()?.file_attributes();
+        Self::from_file(path.to_owned(), file)
+    }
+
+    fn from_file(path: PathBuf, file: File) -> Result<Self> {
+        let attributes = handle_attributes(&file)?;
         let id = file_id(file.as_raw_handle())?;
         Ok(Self {
-            path: path.to_owned(),
+            path,
             file,
             id,
             attributes,
         })
+    }
+
+    fn open_child(&self, name: &std::ffi::OsStr, access: u32) -> Result<Self> {
+        use windows_sys::{
+            Wdk::{
+                Foundation::OBJECT_ATTRIBUTES,
+                Storage::FileSystem::{
+                    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+                },
+            },
+            Win32::{
+                Foundation::UNICODE_STRING, Storage::FileSystem::SYNCHRONIZE,
+                System::IO::IO_STATUS_BLOCK,
+            },
+        };
+        normal_component(name.to_str().context("invalid listing name")?)?;
+        let mut wide: Vec<_> = name.encode_wide().collect();
+        ensure!(wide.len() <= 255, "oversized listing name");
+        let len = (wide.len() * 2) as u16;
+        let leaf = UNICODE_STRING {
+            Length: len,
+            MaximumLength: len,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let attrs = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: self.file.as_raw_handle(),
+            ObjectName: &leaf,
+            ..Default::default()
+        };
+        let mut status = IO_STATUS_BLOCK::default();
+        let mut raw = std::ptr::null_mut();
+        // The single validated component is relative to this live directory, not process cwd.
+        let rc = unsafe {
+            NtOpenFile(
+                &mut raw,
+                access | SYNCHRONIZE,
+                &attrs,
+                &mut status,
+                SHARE_READ | SHARE_WRITE,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+        };
+        if rc < 0 {
+            return Err(
+                io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(rc) } as i32).into(),
+            );
+        }
+        Self::from_file(self.path.join(name), unsafe { File::from_raw_handle(raw) })
+    }
+
+    fn nt_path(&self) -> Result<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
+        let mut buf = vec![0; self.path.as_os_str().len() + 256];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                self.file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                VOLUME_NAME_NT,
+            )
+        } as usize;
+        ensure!(n != 0 && n < buf.len(), "normalized NT name unavailable");
+        Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
+    }
+
+    fn check_child_name(&self, nt_parent: Option<&Path>, name: &std::ffi::OsStr) -> Result<()> {
+        if let Some(parent) = nt_parent {
+            ensure!(
+                self.nt_path()?.as_os_str() == parent.join(name).as_os_str(),
+                "held listing path changed"
+            );
+            Ok(())
+        } else {
+            self.check_final_name()
+        }
     }
 
     fn directory(path: &Path) -> Result<Self> {
@@ -209,6 +482,9 @@ impl Pin {
 }
 
 fn ordinal_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if a == b {
+        return true;
+    }
     let a: Vec<_> = a.encode_wide().collect();
     let b: Vec<_> = b.encode_wide().collect();
     let (Ok(an), Ok(bn)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
@@ -411,7 +687,7 @@ fn recheck_chain(pins: &[Pin]) -> Result<()> {
     for pin in ancestors {
         ensure!(
             file_id(pin.file.as_raw_handle())? == pin.id
-                && pin.file.metadata()?.file_attributes() & (DIRECTORY | REPARSE) == DIRECTORY,
+                && handle_attributes(&pin.file)? & (DIRECTORY | REPARSE) == DIRECTORY,
             "held read ancestor changed"
         );
     }
@@ -808,12 +1084,12 @@ impl Drop for TreeWatch {
 
 struct Protected {
     path: PathBuf,
-    pins: Vec<Pin>,
+    pins: Arc<[Pin]>,
     directory: bool,
 }
 
 pub(crate) struct PathGuard {
-    read_pin: Option<Pin>,
+    read_pin: Option<Arc<Pin>>,
     parent_pins: Arc<[Pin]>,
     expected_leaf: Option<FileId>,
     intent: OsUserPathIntent,
@@ -822,11 +1098,11 @@ pub(crate) struct PathGuard {
 pub(crate) struct OsUserPathContext {
     cwd: PathBuf,
     home: PathBuf,
-    cwd_pins: Vec<Pin>,
-    home_pins: Vec<Pin>,
+    cwd_pins: Arc<[Pin]>,
+    home_pins: Arc<[Pin]>,
     protected: Vec<Protected>,
     allowed_roots: Vec<PathBuf>,
-    seen_protected_ids: Mutex<HashSet<FileId>>,
+    seen_protected_ids: Arc<Mutex<HashSet<FileId>>>,
     read_watches: Mutex<Option<Vec<TreeWatch>>>,
 }
 
@@ -840,18 +1116,48 @@ pub(crate) struct ReadScope<'a> {
 }
 
 impl ReadScope<'_> {
+    // Only an exact sibling can use the read handle itself to prove canonical spelling.
+    fn sibling(&self, requested: &Path) -> Option<Pin> {
+        let parent = self.parent.as_ref()?.0.last()?;
+        let path = parent.path.join(requested.file_name()?);
+        if dos(&path).ok()?.as_os_str() != requested.as_os_str()
+            || !self.ctx.is_disjoint_from_protected(&path)
+        {
+            return None;
+        }
+        self.ctx.check_allowed(&path).ok()?;
+        let pin = parent
+            .open_child(
+                requested.file_name()?,
+                windows_sys::Win32::Foundation::GENERIC_READ,
+            )
+            .ok()?;
+        if pin.attributes & REPARSE != 0 {
+            return None;
+        }
+        pin.check_final_name().ok()?;
+        Some(pin)
+    }
+
     pub(crate) fn resolve(&mut self, path: &Path) -> Result<ResolvedOsUserPath> {
         let requested = requested(&self.ctx.cwd, &self.ctx.home, path)?;
-        let effective = target_path(&requested, 0, 0)?;
+        let sibling = self.sibling(&requested);
+        let effective = match &sibling {
+            Some(pin) => pin.path.clone(),
+            None => target_path(&requested, 0, 0)?,
+        };
         self.ctx.check_allowed(&effective)?;
         if effective.file_name().is_some()
             && dos(&effective)? == requested
             && self.ctx.is_disjoint_from_protected(&effective)
-            && let Ok(pin) = Pin::open_access(
-                &effective,
-                true,
-                windows_sys::Win32::Foundation::GENERIC_READ,
-            )
+            && let Some(pin) = sibling.or_else(|| {
+                Pin::open_access(
+                    &effective,
+                    true,
+                    windows_sys::Win32::Foundation::GENERIC_READ,
+                )
+                .ok()
+            })
             && pin.attributes & REPARSE == 0
             && (pin.attributes & DIRECTORY != 0 || pin.single_link()?)
         {
@@ -878,7 +1184,7 @@ impl ReadScope<'_> {
                     parent_pins: pins.clone(),
                     expected_leaf: Some(pin.id),
                     intent: OsUserPathIntent::Target,
-                    read_pin: Some(pin),
+                    read_pin: Some(Arc::new(pin)),
                 },
             });
         }
@@ -979,18 +1285,18 @@ impl OsUserPathContext {
             snapshot_tree(&path, &mut ids, &mut visits, 0)?;
             controls.push(Protected {
                 path,
-                pins,
+                pins: pins.into(),
                 directory,
             });
         }
         Ok(Self {
             cwd,
             home,
-            cwd_pins,
-            home_pins,
+            cwd_pins: cwd_pins.into(),
+            home_pins: home_pins.into(),
             protected: controls,
             allowed_roots: Vec::new(),
-            seen_protected_ids: Mutex::new(ids),
+            seen_protected_ids: Arc::new(Mutex::new(ids)),
             read_watches: Mutex::new(None),
         })
     }
@@ -1063,9 +1369,24 @@ impl OsUserPathContext {
         let mut now = HashSet::new();
         let mut visits = 0;
         for control in &self.protected {
-            for pin in &control.pins {
-                pin.recheck()?;
-            }
+            // Lanes 7..10 never take the identity mutex held by the caller.
+            let checks = [7, 8, 9].map(|lane| {
+                let pins = control.pins.clone();
+                check_async(lane, move || {
+                    pins.iter()
+                        .skip(lane - 7)
+                        .step_by(4)
+                        .try_for_each(Pin::recheck)
+                })
+            });
+            let local = control
+                .pins
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .try_for_each(Pin::recheck);
+            finish_checks(checks)?;
+            local?;
             // Directory roots are pinned. Explicit file controls may be
             // atomically replaced by the device itself: retain old IDs and
             // add current IDs without holding a no-delete file handle.
@@ -1140,9 +1461,9 @@ impl OsUserPathContext {
 
     pub(crate) fn begin_read(&self) -> Result<ReadScope<'_>> {
         self.check_allowed(&self.cwd)?;
-        for pins in [&self.cwd_pins, &self.home_pins]
+        for pins in [self.cwd_pins.as_ref(), self.home_pins.as_ref()]
             .into_iter()
-            .chain(self.protected.iter().map(|c| &c.pins))
+            .chain(self.protected.iter().map(|c| c.pins.as_ref()))
         {
             recheck_chain(pins)?;
         }
@@ -1175,38 +1496,114 @@ impl OsUserPathContext {
 
     // Only direct single-link files under an already pinned, disjoint directory
     // use this path. Aliases, directories and hard links need full resolution.
-    pub(crate) fn ordinary_child(
-        &self,
-        current: &ResolvedOsUserPath,
+    fn ordinary_child(
+        parent: &Pin,
+        seen: &Mutex<HashSet<FileId>>,
+        directory: Option<&ListingSnapshot>,
         name: &std::ffi::OsStr,
     ) -> Result<Option<ReadListingId>> {
-        let Some(parent) = &current.guard.read_pin else {
-            return Ok(None);
-        };
         if parent.attributes & DIRECTORY == 0
             || name.to_str().is_none_or(|s| normal_component(s).is_err())
         {
             return Ok(None);
         }
-        let path = current.effective.join(name);
+        let path = parent.path.join(name);
         if path.components().count() > MAX_PATH_COMPONENTS || path.as_os_str().len() > 32_767 {
             return Ok(None);
         }
-        let Ok(pin) = Pin::open(&path, true) else {
-            return Ok(None);
+        let snapshot = directory.and_then(|d| Some((d.ids.get(name)?, d.nt_parent.as_deref())));
+        let opened = match snapshot {
+            Some(_) => parent.open_child(name, FILE_READ_ATTRIBUTES),
+            None => Pin::open(&path, true),
         };
+        let Ok(pin) = opened else { return Ok(None) };
         if !pin.single_link()?
-            || self
-                .seen_protected_ids
+            || seen
                 .lock()
                 .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?
                 .contains(&pin.id)
         {
             return Ok(None);
         }
-        pin.recheck()?;
-        pin.check_final_name()?;
+        if let Some((expected, nt_parent)) = snapshot {
+            ensure!(
+                pin.id.volume == parent.id.volume
+                    && pin.id.identifier == *expected
+                    && file_id(pin.file.as_raw_handle())? == pin.id
+                    && pin.single_link()?,
+                "directory entry identity changed"
+            );
+            pin.check_child_name(nt_parent, name)?;
+        } else {
+            pin.recheck()?;
+            pin.check_final_name()?;
+        }
         Ok(Some(ReadListingId(pin.id)))
+    }
+
+    pub(crate) fn ordinary_children(
+        &self,
+        current: &ResolvedOsUserPath,
+        names: &[std::ffi::OsString],
+    ) -> Result<Vec<Option<ReadListingId>>> {
+        let Some(parent) = &current.guard.read_pin else {
+            return Ok(names.iter().map(|_| None).collect());
+        };
+        // Streaming pages are not sorted and must not rescan the directory per page.
+        let directory = (current.guard.intent == OsUserPathIntent::Target
+            && names.len() >= 32
+            && names.is_sorted())
+        .then(|| directory_ids(parent, names))
+        .flatten()
+        .map(|ids| {
+            Arc::new(ListingSnapshot {
+                ids,
+                nt_parent: parent.nt_path().ok(),
+            })
+        });
+        // Bind the normalized NT names to the requested DOS directory across the entire batch.
+        if directory.is_some() {
+            parent.check_final_name()?;
+        }
+        let mut parts = names.chunks(names.len().div_ceil(8).max(16));
+        let first = parts.next().unwrap_or_default();
+        let checks: Vec<_> = parts
+            .enumerate()
+            .map(|(lane, names)| {
+                let names = names.to_vec();
+                let parent = parent.clone();
+                let seen = self.seen_protected_ids.clone();
+                let directory = directory.clone();
+                check_async(lane, move || {
+                    names
+                        .iter()
+                        .map(|name| {
+                            Self::ordinary_child(&parent, &seen, directory.as_deref(), name)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut ids: Result<Vec<_>> = first
+            .iter()
+            .map(|name| {
+                Self::ordinary_child(parent, &self.seen_protected_ids, directory.as_deref(), name)
+            })
+            .collect();
+        for check in checks {
+            let part = check
+                .recv()
+                .context("listing worker stopped")
+                .and_then(|v| v);
+            ids = ids.and_then(|mut out| {
+                out.extend(part?);
+                Ok(out)
+            });
+        }
+        if directory.is_some() {
+            parent.check_final_name()?;
+        }
+        ids
     }
 
     pub(crate) fn validate_list_ids(&self, listed: &[ReadListingId]) -> Result<()> {
@@ -1227,9 +1624,11 @@ impl OsUserPathContext {
         path: &Path,
         intent: OsUserPathIntent,
     ) -> Result<ResolvedOsUserPath> {
-        for pin in self.cwd_pins.iter().chain(&self.home_pins) {
-            pin.recheck()?;
-        }
+        let home = self.home_pins.clone();
+        let home = check_async(1, move || home.iter().try_for_each(Pin::recheck));
+        let cwd = self.cwd_pins.iter().try_for_each(Pin::recheck);
+        finish_checks([home])?;
+        cwd?;
         let requested = requested(&self.cwd, &self.home, path)?;
         let effective = match intent {
             OsUserPathIntent::Target => target_path(&requested, 0, 0)?,
@@ -1364,6 +1763,36 @@ impl OsUserPathContext {
         })
     }
 
+    pub(crate) fn pin_traversal(&self, entry: &mut ResolvedOsUserPath) -> Result<()> {
+        ensure!(
+            entry.guard.intent == OsUserPathIntent::TraversalEntry,
+            "expected traversal entry"
+        );
+        if dos(&entry.effective)? == entry.requested
+            && self.is_disjoint_from_protected(&entry.effective)
+        {
+            let Ok(pin) = Pin::open(&entry.effective, true) else {
+                return Ok(());
+            };
+            ensure!(
+                Some(pin.id) == entry.guard.expected_leaf,
+                "traversal identity changed"
+            );
+            ensure!(
+                pin.attributes & REPARSE == 0,
+                "streaming listing skips reparse entries"
+            );
+            // Noncanonical casing and short names still require full traversal revalidation.
+            if (pin.attributes & DIRECTORY != 0 || pin.single_link()?)
+                && fs::canonicalize(&entry.effective)? == entry.effective
+            {
+                pin.check_final_name()?;
+                entry.guard.read_pin = Some(Arc::new(pin));
+            }
+        }
+        Ok(())
+    }
+
     /// Read-only traversal must skip every final reparse point (including
     /// directory junctions). Inspect a native no-follow handle and compare its
     /// FileID to the exact retained guard; no ambient path fallback.
@@ -1475,12 +1904,16 @@ impl OsUserPathContext {
     /// mutation. The expected old leaf ID does not survive replacement.
     pub(crate) fn revalidate_parent(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
         self.check_allowed(&resolved.effective)?;
-        for pin in self.cwd_pins.iter().chain(&self.home_pins) {
-            pin.recheck()?;
-        }
-        let protected = self.protected_ids()?;
+        let check_all = |lane, pins: Arc<[Pin]>| {
+            check_async(lane, move || pins.iter().try_for_each(Pin::recheck))
+        };
+        let cwd = check_all(0, self.cwd_pins.clone());
+        let home = check_all(1, self.home_pins.clone());
+        let parents = check_all(2, resolved.guard.parent_pins.clone());
+        let protected = self.protected_ids();
+        finish_checks([cwd, home, parents])?;
+        let protected = protected?;
         for pin in resolved.guard.parent_pins.iter() {
-            pin.recheck()?;
             ensure!(
                 !protected.contains(&pin.id),
                 "protected parent identity refused"
@@ -1511,11 +1944,15 @@ impl OsUserPathContext {
                 "read parent changed"
             );
             self.check_allowed(&resolved.effective)?;
-            recheck_chain(&self.cwd_pins)?;
-            recheck_chain(&self.home_pins)?;
-            self.refresh_read_controls()?;
-            recheck_chain(pins)?;
-            pin.recheck()?;
+            let check = |lane, pins: Arc<[Pin]>| check_async(lane, move || recheck_chain(&pins));
+            let cwd = check(0, self.cwd_pins.clone());
+            let home = check(1, self.home_pins.clone());
+            let parent_chain = check(2, pins.clone());
+            let leaf = pin.clone();
+            let identity = check_async(3, move || leaf.recheck());
+            let controls = self.refresh_read_controls();
+            finish_checks([cwd, home, parent_chain, identity])?;
+            controls?;
             ensure!(
                 pin.attributes & DIRECTORY != 0 || pin.single_link()?,
                 "read link changed"

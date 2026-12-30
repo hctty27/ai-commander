@@ -12,6 +12,26 @@ fn held_read_tool(name: &str) -> bool {
     matches!(name, "read_file" | "read_multiple_files" | "list_directory")
 }
 
+#[cfg(windows)]
+fn text_write_error(error: anyhow::Error) -> Value {
+    use crate::os_user_path::TextWriteFailure;
+    let mut result = fail(format!("{error:#}"));
+    result["_meta"]["writeOutcome"] = match error.downcast_ref::<TextWriteFailure>() {
+        Some(TextWriteFailure::RolledBack) => "rolled_back",
+        Some(TextWriteFailure::Indeterminate) => "indeterminate",
+        None => "not_started",
+    }
+    .into();
+    result
+}
+
+fn structured_write(ext: &str) -> bool {
+    matches!(
+        ext,
+        "docx" | "xlsx" | "pdf" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    )
+}
+
 impl Executor {
     // Private, only called by a checked local kernel/proof. This is not
     // a legacy root grant: the view contains exactly one resolved binding.
@@ -42,6 +62,36 @@ impl Executor {
                 display: resolved.requested.clone(),
             }),
         })
+    }
+
+    #[cfg(windows)]
+    fn write_held_text(
+        &self,
+        ctx: &OsUserPathContext,
+        target: &ResolvedOsUserPath,
+        name: &str,
+        args: &Value,
+    ) -> Result<String> {
+        match self.dir.symlink_metadata(&target.relative) {
+            Ok(m) => {
+                ensure!(
+                    m.is_file() && !m.file_type().is_symlink(),
+                    "not an ordinary file"
+                );
+                // The held publisher runs the final checks before releasing its rollback data.
+                let origin = ctx.open_existing_text(target, MAX_TEXT_BYTES as usize)?;
+                let text = self.write_tool_inner(name, args, Some(origin))?;
+                Ok(self.write_tool_response(name, args, text))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" => {
+                let answer = self.execute(name, args)?;
+                // Never delete a published name to undo creation: it may have been replaced.
+                ctx.verify_write_postcondition(target, &target.requested)
+                    .context(crate::os_user_path::TextWriteFailure::Indeterminate)?;
+                Ok(answer)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     // A guarded search owns its context and root lease across the worker.
@@ -139,9 +189,29 @@ impl Executor {
             !(name == "read_file" && args["isUrl"].as_bool() == Some(true)),
             "URL read is not a local held path"
         );
-        let resolved = resolve(input)?;
-        ctx.revalidate(&resolved)?;
-        let view = self.held_os_user_view(&resolved, input)?;
+        let bind = |resolved: ResolvedOsUserPath| -> Result<_> {
+            ctx.revalidate(&resolved)?;
+            let view = self.held_os_user_view(&resolved, input)?;
+            Ok((resolved, view))
+        };
+        #[cfg(windows)]
+        let (resolved, view) = if matches!(name, "write_file" | "edit_block")
+            && !structured_write(&file_view::extension(Path::new(input)))
+        {
+            // Only in-place ordinary writes can keep a no-delete read pin through publication.
+            match ctx
+                .begin_read()
+                .and_then(|mut scope| scope.resolve(Path::new(input)))
+                .and_then(bind)
+            {
+                Ok(bound) => bound,
+                Err(e) => return Ok(text_write_error(e)),
+            }
+        } else {
+            bind(resolve(input)?)?
+        };
+        #[cfg(not(windows))]
+        let (resolved, view) = bind(resolve(input)?)?;
         let p = &resolved.relative;
         let result = match name {
             "read_file" => {
@@ -175,10 +245,7 @@ impl Executor {
             }
             "write_file" | "edit_block" => {
                 let ext = file_view::extension(p);
-                let is_structured = matches!(
-                    ext.as_str(),
-                    "docx" | "xlsx" | "pdf" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
-                );
+                let is_structured = structured_write(&ext);
                 if ext == "pdf" && name == "write_file" {
                     let content = args["content"].as_str().context("missing content")?;
                     let mode = if let Some(value) = args.get("mode") {
@@ -256,6 +323,13 @@ impl Executor {
                     }
                     return Ok(result);
                 }
+                let response = |answer: String| {
+                    let mut result = ok(answer);
+                    if name == "edit_block" && args["origin"].as_str() == Some("ui") {
+                        result["structuredContent"] = view.ui_metadata(p, false, false);
+                    }
+                    result
+                };
                 // Existing atomic replacement must not turn a writable parent
                 // into permission to overwrite a read-only file. Check actual
                 // OS file write access without altering bytes or truncation.
@@ -284,42 +358,18 @@ impl Executor {
                     ctx.revalidate(&resolved)?;
                     view.execute(name, args)?
                 } else {
-                    match view.dir.symlink_metadata(p) {
-                        Ok(m) => {
-                            ensure!(
-                                m.is_file() && !m.file_type().is_symlink(),
-                                "not an ordinary file"
-                            );
-                            // Existing file must be writable by the actual OS
-                            // token; preserve owner/group/DACL and inode rather
-                            // than replacing another owner's file. Native held
-                            // origin validates identity, exact snapshot and ACL.
-                            let origin =
-                                ctx.open_existing_text(&resolved, MAX_TEXT_BYTES as usize)?;
-                            let result = view.write_tool_inner(name, args, Some(origin))?;
-                            view.write_tool_response(name, args, result)
+                    let published = view.write_held_text(ctx, &resolved, name, args);
+                    return Ok(match published {
+                        Ok(answer) => {
+                            let mut result = response(answer);
+                            result["_meta"]["writeOutcome"] = "committed".into();
+                            result
                         }
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::NotFound && name == "write_file" =>
-                        {
-                            view.execute(name, args)?
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
+                        Err(e) => text_write_error(e),
+                    });
                 };
-                ctx.revalidate_parent(&resolved)?;
-                let after = ctx.resolve(Path::new(input), OsUserPathIntent::Target)?;
-                ensure!(
-                    after.effective == resolved.effective
-                        && after.parent.metadata(&after.relative)?.is_file(),
-                    "write postcondition failed"
-                );
-                ctx.revalidate(&after)?;
-                let mut result = ok(answer);
-                if name == "edit_block" && args["origin"].as_str() == Some("ui") {
-                    result["structuredContent"] = view.ui_metadata(p, false, false);
-                }
-                return Ok(result);
+                ctx.verify_write_postcondition(&resolved, Path::new(input))?;
+                return Ok(response(answer));
             }
             "create_directory" => {
                 ctx.revalidate(&resolved)?;
@@ -731,6 +781,8 @@ fn held_walk(
     let mut children = None;
     #[cfg(windows)]
     let mut listed = Vec::new();
+    #[cfg(windows)]
+    let mut checked = ctx.ordinary_children(current, &names[..take])?.into_iter();
     for name in names.into_iter().take(take) {
         if rows.len() >= file_view::MAX_ENTRIES {
             rows.push("[WARNING] directory listing reached bounded result limit".into());
@@ -739,7 +791,7 @@ fn held_walk(
             return Ok(());
         }
         #[cfg(windows)]
-        if let Some(id) = ctx.ordinary_child(current, &name)? {
+        if let Some(id) = checked.next().flatten() {
             listed.push(id);
             rows.push(format!("[FILE] {}", display.join(name).display()));
             continue;
@@ -909,6 +961,147 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_final_write_check_rolls_back_before_returning_an_error() -> Result<()> {
+        use crate::os_user_path::FAIL_WRITE_POSTCHECKS;
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let path = fixture.base.join("work/test.txt");
+        let original = format!("{}old", "x".repeat(8192));
+        fs::write(&path, &original)?;
+        let path = path.canonicalize()?;
+        for (name, args, expected) in [
+            (
+                "write_file",
+                json!({"path":path,"mode":"append","content":"!"}),
+                format!("{original}!"),
+            ),
+            (
+                "write_file",
+                json!({"path":path,"mode":"rewrite","content":"short"}),
+                "short".into(),
+            ),
+            (
+                "edit_block",
+                json!({"file_path":path,"old_string":"old","new_string":"changed","origin":"ui"}),
+                format!("{}changed", "x".repeat(8192)),
+            ),
+        ] {
+            fs::write(&path, &original)?;
+            FAIL_WRITE_POSTCHECKS.set(1);
+            let failed = exec.invoke_held_os_user_file(&ctx, name, &args);
+            assert_eq!(failed["isError"], true, "{failed}");
+            assert!(
+                failed
+                    .to_string()
+                    .contains("injected final write check failure")
+            );
+            assert!(
+                fs::read(&path)? == original.as_bytes(),
+                "{name} left new bytes after a failed postcheck"
+            );
+            assert_eq!(failed["_meta"]["writeOutcome"], "rolled_back");
+            assert!(failed.get("structuredContent").is_none());
+            let retried = exec.invoke_held_os_user_file(&ctx, name, &args);
+            assert_eq!(retried["_meta"]["writeOutcome"], "committed", "{retried}");
+            assert!(fs::read(&path)? == expected.as_bytes());
+            if name == "edit_block" {
+                assert_eq!(retried["structuredContent"]["fileName"], "test.txt");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_final_write_check_distinguishes_unverified_rollback_and_noop() -> Result<()> {
+        use crate::os_user_path::FAIL_WRITE_POSTCHECKS;
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let path = fixture.base.join("work/outcome.txt");
+        fs::write(&path, "original")?;
+        let call = |content| {
+            exec.invoke_held_os_user_file(
+                &ctx,
+                "write_file",
+                &json!({"path":path,"mode":"rewrite","content":content}),
+            )
+        };
+        FAIL_WRITE_POSTCHECKS.set(2);
+        let failed = call("changed");
+        assert_eq!(failed["isError"], true);
+        assert_eq!(failed["_meta"]["writeOutcome"], "indeterminate", "{failed}");
+        assert!(
+            failed["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Do not retry")
+        );
+        assert_eq!(FAIL_WRITE_POSTCHECKS.get(), 0);
+        assert_eq!(fs::read(&path)?, b"original");
+        FAIL_WRITE_POSTCHECKS.set(1);
+        assert_eq!(call("original")["_meta"]["writeOutcome"], "not_started");
+        assert_eq!(FAIL_WRITE_POSTCHECKS.get(), 0);
+        assert_eq!(call("original")["_meta"]["writeOutcome"], "committed");
+        assert_eq!(fs::read(&path)?, b"original");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_final_write_check_after_create_must_not_invite_replay() -> Result<()> {
+        use crate::os_user_path::FAIL_WRITE_POSTCHECKS;
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let path = fixture.base.join("work/new.txt");
+        let args = json!({"path":path,"mode":"append","content":"once"});
+        FAIL_WRITE_POSTCHECKS.set(1);
+        let failed = exec.invoke_held_os_user_file(&ctx, "write_file", &args);
+        assert_eq!(failed["isError"], true);
+        assert_eq!(fs::read(&path)?, b"once");
+        assert_eq!(failed["_meta"]["writeOutcome"], "indeterminate", "{failed}");
+        assert!(
+            failed["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Do not retry")
+        );
+        let denied = exec.invoke_held_os_user_file(
+            &ctx,
+            "write_file",
+            &json!({"path":path,"content":"missing mode"}),
+        );
+        assert_eq!(denied["_meta"]["writeOutcome"], "not_started");
+        assert_eq!(fs::read(&path)?, b"once");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_held_append_rollback_restores_prefix_and_length() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let path = fixture.base.join("work/append.txt");
+        let original = "a".repeat(8193);
+        fs::write(&path, &original)?;
+        let held = ctx.begin_read()?.resolve(&path.canonicalize()?)?;
+        let changed = format!("{original}added");
+        let err = ctx
+            .open_existing_text(&held, 16384)?
+            .publish_injected_for_probe(changed.as_bytes(), 16384)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("original bytes restored"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(&path)?, original);
+        let result = exec.invoke_held_os_user_file(
+            &ctx,
+            "write_file",
+            &json!({"path":path,"mode":"append","content":"added"}),
+        );
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(fs::read_to_string(&path)?, changed);
+        Ok(())
+    }
+
     #[test]
     fn native_batch_beyond_ten_keeps_order_authorization_and_size_limit() -> Result<()> {
         let (fixture, ctx, exec) = allowed_workdir()?;
@@ -1025,6 +1218,59 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_sibling_reads_preserve_parent_and_recheck_protection() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let work = fixture.base.join("work").canonicalize()?;
+        let sub = work.join("nested");
+        fs::create_dir(&sub)?;
+        fs::write(work.join("same.txt"), "top")?;
+        fs::write(sub.join("same.txt"), "nested")?;
+        let hidden = fixture.base.join("control/blocked.txt");
+        fs::write(&hidden, "PRIVATE")?;
+        fs::hard_link(&hidden, work.join("hidden.txt"))?;
+        let result = exec.invoke_held_os_user_file(
+            &ctx,
+            "read_multiple_files",
+            &json!({"paths":[
+                "same.txt", "hidden.txt", "nested/same.txt", "nested/../same.txt", "same.txt"
+            ]}),
+        );
+        assert!(!result.to_string().contains("PRIVATE"));
+        let items = result["content"].as_array().unwrap();
+        assert_eq!(items.len(), 5, "{result}");
+        for (item, expected) in items[1..].iter().zip(["top", "nested", "top", "top"]) {
+            assert!(item["text"].as_str().unwrap().ends_with(expected));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_grouped_listing_checks_multiple_pages_and_protected_links() -> Result<()> {
+        let (fixture, ctx, exec) = allowed_workdir()?;
+        let work = fixture.base.join("work").canonicalize()?;
+        let secret = fixture.base.join("control/secret");
+        fs::write(&secret, "private")?;
+        fs::hard_link(&secret, work.join("hidden"))?;
+        let mut expected = Vec::new();
+        for i in 0..600 {
+            let name = format!("entry-{i:04}-测试-😀.txt");
+            fs::write(work.join(&name), "ok")?;
+            expected.push(format!("[FILE] {name}"));
+        }
+        for _ in 0..2 {
+            let result = exec.invoke_held_os_user_file(
+                &ctx,
+                "list_directory",
+                &json!({"path": work, "depth": 1}),
+            );
+            assert_eq!(result["content"][0]["text"], expected.join("\n"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_read_scope_rechecks_links_history_and_replacements() -> Result<()> {
         let fixture = Fixture {
             base: std::env::temp_dir().join(format!("aic-reads-{}", uuid::Uuid::new_v4())),
@@ -1098,7 +1344,9 @@ mod tests {
         fs::write(&list_candidate, "ordinary before control replacement")?;
         let held_dir = scope.resolve(&work.canonicalize()?)?;
         let listed = ctx
-            .ordinary_child(&held_dir, list_candidate.file_name().unwrap())?
+            .ordinary_children(&held_dir, &[list_candidate.file_name().unwrap().to_owned()])?
+            .pop()
+            .flatten()
             .context("expected fast-listed ordinary file")?;
         fs::remove_file(&control_file)?;
         fs::rename(&list_candidate, &control_file)?;
