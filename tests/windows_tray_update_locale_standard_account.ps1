@@ -94,6 +94,7 @@ Write-Output 'PASS actual locale zh/en atomic private preference, idempotent/inv
 Native $harness @('--exact','agent_tray_update::tests::strict_published_stable_release_no_downgrade_or_arbitrary_origin','--nocapture') 'test result: ok. 1 passed;'
 Native $harness @('--exact','agent_tray_update::tests::actual_metadata_http_fixture_bounds_no_redirect_and_no_credentials','--nocapture') 'test result: ok. 1 passed;'
 Native $harness @('--exact','gui::tests::actual_single_modeless_status_panel_and_native_menu','--nocapture') 'PASS native single-window localized current/latest/update/error views'
+Native $harness @('--exact','gui::tests::button_focus_changes_only_the_fill_and_never_draws_a_border','--nocapture') 'test result: ok. 1 passed;'
 Write-Output 'PASS actual native update metadata/strict versions and distinct origin, modeless localized views'
 $env:AIC_TRAY_GRACEFUL_STOP_FIXTURE='disposable-ci'
 Native $harness @('--exact','gui::tests::actual_owner_bound_graceful_stop_event_refuses_wrong_identity_and_acl','--nocapture') 'PASS actual owner-bound named stop event'
