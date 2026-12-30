@@ -1614,23 +1614,12 @@ impl OsUserPathContext {
 
     pub(crate) fn begin_read(&self) -> Result<ReadScope<'_>> {
         self.check_allowed(&self.cwd)?;
-        // Independent pinned chains require the same fresh identity checks.
-        // Use the existing bounded workers rather than serialize cwd/home
-        // before checking controls. Drain both workers even on failure.
-        let cwd_pins = self.cwd_pins.clone();
-        let home_pins = self.home_pins.clone();
-        let cwd = check_async(0, move || {
-            recheck_chain(&cwd_pins, ControlScan::AllowRebuild)
-        });
-        let home = check_async(1, move || {
-            recheck_chain(&home_pins, ControlScan::AllowRebuild)
-        });
-        let controls = self
-            .protected
-            .iter()
-            .try_for_each(|control| recheck_chain(&control.pins, ControlScan::AllowRebuild));
-        finish_checks([cwd, home])?;
-        controls?;
+        for pins in [self.cwd_pins.as_ref(), self.home_pins.as_ref()]
+            .into_iter()
+            .chain(self.protected.iter().map(|c| c.pins.as_ref()))
+        {
+            recheck_chain(pins, ControlScan::AllowRebuild)?;
+        }
         self.refresh_read_controls(ControlScan::AllowRebuild)?;
         let ids = self
             .seen_protected_ids

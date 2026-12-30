@@ -110,3 +110,21 @@ Core-only frozen upstream p50/p95→candidate: read .7224/.9806→.1086/.1302,
 filename 9.867/16.3885→6.4196/6.8162, content 12.5703/14.8387→8.2728/10.0688,
 terminal 3.4693/4.7871→.5845/.9831; RSS 98.09→4.16MiB. All semantic
 checks passed, independent of the first runner. Compare within pairs only.
+
+### Rejected Windows path-worker trial
+
+Run [52864968101](https://github.com/hctty27/ai-commander/actions/runs/52864968101), head `973aadda118f036f68ead226cfbf037a4acceb60`, compared the signed Windows v0.5.0 release with a trial that parallelized the already-fresh cwd/home path checks. Both ran three launches with 20 measured rounds; the standard-account fixture used explicit native cmd.exe echo and verified exit status. Default PowerShell did not complete within 10 seconds in two prior signed-baseline fixture runs, so no PowerShell latency claim is made. Windows results, in milliseconds (P50 / P95):
+
+| Operation | Signed v0.5.0 | Trial |
+| --- | ---: | ---: |
+| Read file | 1.087 / 1.147 | 1.122 / 1.243 |
+| Batch read | 4.841 / 4.964 | 4.825 / 5.001 |
+| List directory | 3.473 / 3.679 | 3.527 / 3.702 |
+| Filename search | 4.765 / 4.992 | 4.904 / 5.125 |
+| Content search | 7.497 / 8.089 | 7.561 / 8.205 |
+| Mixed content search | 6.132 / 6.331 | 6.248 / 6.578 |
+| Short cmd terminal | 20.360 / 27.643 | 23.345 / 26.306 |
+
+Process CPU was 1031.25→843.75 ms, idle CPU zero for both, working set 12.05→11.98 MiB, peak 14.27→14.86 MiB, startup 42.26→78.00 ms. The trial was rejected: lower CPU did not compensate for worse latency or startup, so the Windows-specific path-worker change is removed. Only the shared buffer correction remains under evaluation; it must not be represented as a demonstrated Windows speedup.
+
+The same run independently reproduced Linux native latency improvements (read 0.843/0.872→0.728/0.757 ms, batch 4.746/4.837→3.956/4.065, directory list 38.269/38.676→30.653/31.173, filename 4.251/4.352→3.643/3.787, content 4.959/5.116→4.356/4.569, mixed 6.377/7.033→5.750/6.257, short terminal 1.984/2.557→1.914/1.954). CPU 1260→1040 ms, working set 14.71→10.36 MiB, peak 15.82→11.19 MiB; idle CPU zero. Startup 2.849→3.067 ms (slightly slower). Linux source did not change in the trial correction.
