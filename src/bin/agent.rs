@@ -577,7 +577,7 @@ fn main() -> Result<()> {
         Some("--help") => {
             #[cfg(unix)]
             println!(
-                "{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}\n\nInstalled Linux commands: ai-commander version | ai-commander update",
+                "{USAGE}\n\n{}\n\n{LOCAL_MCP_USAGE}\n\nInstalled Linux commands: ai-commander version | ai-commander update | ai-commander share",
                 install::HELP
             );
             #[cfg(windows)]
@@ -613,6 +613,13 @@ fn main() -> Result<()> {
         Some("upgrade-tray") => install_windows::upgrade_tray(&args[2..]),
         #[cfg(windows)]
         Some("--set-installer-locale") => install_windows::set_installer_locale(&args[2..]),
+        #[cfg(target_os = "linux")]
+        Some("share") => {
+            ensure!(args.len() == 2, "expected ai-commander share");
+            let binary = std::env::current_exe()?.canonicalize()?;
+            let prefix = binary.parent().context("installed prefix unavailable")?;
+            ai_commander::shared_space_prompt::linux_confirm(prefix)
+        }
         Some("remote") => {
             #[cfg(target_os = "linux")]
             if args.get(2).is_some_and(|arg| arg == "--stop-if-idle") {

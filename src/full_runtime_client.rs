@@ -62,6 +62,9 @@ use uuid::Uuid;
 
 #[path = "full_runtime_family.rs"]
 mod family;
+#[path = "shared_runtime_client.rs"]
+mod shared_runtime_client;
+use ai_commander_protocol::shared_space::{SharedRuntimeEnvelope,SharedFamilyBinding,SHARED_SPACE_HEADER,SHARED_SPACE_VERSION,parse_shared_consent,parse_shared_runtime};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -542,6 +545,21 @@ async fn send_family(
     }
 }
 
+async fn send_shared_envelope(
+    socket:&mut Socket,signals:&mut LocalStop,envelope:SharedRuntimeEnvelope,
+)->Result<()>{
+    ensure!(envelope.valid(),"invalid native delegated response");
+    if let RuntimeFamilyFrame::Reply{reply,..}=&envelope.frame{
+        ensure!(serde_json::to_vec(reply)?.len()<=FULL_RUNTIME_MAX_FRAME,"shared reply exceeds logical bound");
+    }
+    let raw=serde_json::to_string(&envelope)?;
+    ensure!(raw.len()<=if envelope.frame.is_control(){FAMILY_CONTROL_MAX_FRAME}else{FAMILY_DATA_MAX_FRAME+4096},"shared runtime frame exceeds bound");
+    tokio::select!{biased;
+        _=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),
+        result=timeout(CONNECT_TIMEOUT,socket.send(Message::Text(raw.into())))=>result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error),
+    }
+}
+
 async fn recv_family_control(
     socket: &mut Socket,
     signals: &mut LocalStop,
@@ -938,6 +956,15 @@ async fn run_session(
     );
     let transfer_advertised = mode != RuntimeMode::Probe && base.scheme() == "https";
     let family_advertised = transfer_advertised;
+    // Only isolated synthetic TLS fixtures may negotiate the draft shared
+    // runtime. Production releases must not expose an incomplete feature.
+    let mut shared_client=if family_advertised&&cfg!(debug_assertions)&&crate::tls_client::explicit_ca()
+        &&std::env::var("AIC_TEST_SHARED_SPACE").ok().as_deref()==Some("1"){
+        shared_runtime_client::SharedNativeClient::open(local,paired).ok()
+    }else{None};
+    if shared_client.is_some(){
+        request.headers_mut().insert(SHARED_SPACE_HEADER,HeaderValue::from_static(SHARED_SPACE_VERSION));
+    }
     if family_advertised {
         request.headers_mut().insert(
             RUNTIME_FAMILY_LEASE_HEADER,
@@ -1013,7 +1040,9 @@ async fn run_session(
     }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
-    let max_frame = if family_advertised {
+    let max_frame = if shared_client.is_some(){
+        FAMILY_DATA_MAX_FRAME+4096
+    }else if family_advertised {
         FAMILY_DATA_MAX_FRAME
     } else {
         FULL_RUNTIME_MAX_FRAME
@@ -1039,6 +1068,9 @@ async fn run_session(
         !family_negotiated || family_advertised,
         "unsolicited runtime family capability"
     );
+    let shared_negotiated=exact_capability(response.headers(),SHARED_SPACE_HEADER,SHARED_SPACE_VERSION)?;
+    ensure!(!shared_negotiated||(family_negotiated&&shared_client.is_some()),"unsolicited shared runtime capability");
+    if !shared_negotiated{shared_client=None;}
     if family_negotiated {
         families.start_supervisor()?;
     } else {
@@ -1171,6 +1203,7 @@ async fn run_session(
         local.validate_current()?;
         local_recheck()?;
         if family_negotiated {resume_families(&mut socket,signals,families,local,local_recheck,&binding,resource_echo).await?;}
+        if let Some(shared)=shared_client.as_mut(){shared.start(&stamp,families)?;}
         *reached_ready = true;
         if mode == RuntimeMode::Probe {
             return probe_ready(&mut socket, signals, &stamp).await;
@@ -1184,6 +1217,7 @@ async fn run_session(
         });
         println!("Verified native OS-user runtime ready (foreground session).");
         let mut pending_job:Option<tokio::sync::oneshot::Receiver<Result<RuntimeFamilyFrame>>>=None;
+        let mut pending_shared:Option<SharedFamilyBinding>=None;
         loop {
             if family_negotiated{families.check()?;}
             if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
@@ -1214,7 +1248,11 @@ async fn run_session(
                     pending_job.take();
                     local.validate_current()?;local_recheck()?;
                     let frame=families.live_reply(result.context("native family job worker stopped")??)?;
-                    send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    if let Some(shared)=pending_shared.take(){
+                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared,frame}).await?;
+                    }else{
+                        send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    }
                     continue;
                 },
                 result=async{
@@ -1236,7 +1274,11 @@ async fn run_session(
                     pending_job.take();
                     local.validate_current()?;local_recheck()?;
                     let frame=families.live_reply(result.context("native family job worker stopped")??)?;
-                    send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    if let Some(shared)=pending_shared.take(){
+                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared,frame}).await?;
+                    }else{
+                        send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    }
                     continue;
                 },
                 result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
@@ -1252,6 +1294,53 @@ async fn run_session(
                 }
                 Some(Ok(Message::Pong(_)))=>{}
                 Some(Ok(Message::Text(text)))=>{
+                    if let Some(shared)=shared_client.as_mut(){
+                        if let Ok(frame)=parse_shared_consent(text.as_bytes()){
+                            local.validate_current()?;local_recheck()?;
+                            let response=shared.control(frame,paired,&stamp,families)?;
+                            ensure!(response.valid(),"invalid native consent response");
+                            let raw=serde_json::to_string(&response)?;
+                            ensure!(raw.len()<=FAMILY_CONTROL_MAX_FRAME,"consent response exceeds bound");
+                            timeout(CONNECT_TIMEOUT,socket.send(Message::Text(raw.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+                            continue;
+                        }
+                        if let Ok(env)=parse_shared_runtime(text.as_bytes()){
+                            local.validate_current()?;local_recheck()?;
+                            let prepared=updates.as_ref().is_some_and(|channel|channel.pending());
+                            let shared_binding=env.shared.clone();
+                            match env.frame{
+                                frame @ (RuntimeFamilyFrame::Renew{..}|RuntimeFamilyFrame::Withdraw{..})=>{
+                                    let reply=shared.existing_control(SharedRuntimeEnvelope{shared:shared_binding,frame},&stamp,families)?;
+                                    send_shared_envelope(&mut socket,signals,reply).await?;
+                                }
+                                RuntimeFamilyFrame::Open{open_sequence,..}=>{
+                                    ensure!(!prepared,"shared family open not allowed during prepared update");
+                                    let frame=shared.open_family(shared_binding.clone(),open_sequence,paired,&binding,local,resource_echo,families)?;
+                                    send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared:shared_binding,frame}).await?;
+                                }
+                                RuntimeFamilyFrame::Job{lease,job_sequence,job}=>{
+                                    ensure!(serde_json::to_vec(&job)?.len()<=FULL_RUNTIME_MAX_FRAME,"shared logical job exceeds bound");
+                                    if !shared.authorized_job(&shared_binding,&job){
+                                        let frame=RuntimeFamilyFrame::Unavailable{lease,operation:ai_commander_protocol::runtime_family::FamilyOperation::Job,sequence:Some(job_sequence)};
+                                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared:shared_binding,frame}).await?;
+                                        continue;
+                                    }
+                                    let refusal=match transcript.check_job(&job){
+                                        Ok(())=>if prepared{Some("signed update prepared; job was not executed")}else if pending_job.is_some(){Some("previous native invocation pending; job was not executed")}else{None},
+                                        Err(FullRuntimeWireError::DuplicateJob)=>Some("duplicate job ID; not executed again"),
+                                        Err(e)=>return Err(wire_error(e)),
+                                    };
+                                    let task=families.job_shared(lease,job_sequence,VerifiedFullJob{stamp:stamp.clone(),job},refusal,&shared_binding)?;
+                                    if pending_job.is_some()||refusal.is_some(){
+                                        let frame=families.live_reply(task.await.context("shared refusal lost")??)?;
+                                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared:shared_binding,frame}).await?;
+                                    }else{pending_job=Some(task);pending_shared=Some(shared_binding);}
+                                }
+                                _=>anyhow::bail!("unexpected shared runtime frame direction")
+                            }
+                            continue;
+                        }
+                    }
                     if family_negotiated {
                         if let Ok(frame)=parse_runtime_family_frame(text.as_bytes()){
                             local.validate_current()?;local_recheck()?;
