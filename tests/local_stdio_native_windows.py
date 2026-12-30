@@ -245,6 +245,8 @@ try:
                 for path in (native,control,alias/"os-user-pair.json"):
                     value=client.tool("read_file",{"path":str(path)},False)
                     assert "SYNTHETIC PRIVATE CONTROL" not in result_text(value)
+                blocked=client.tool("start_process",{"command":f'& "{native}" update --help',"timeout_ms":1000},False)
+                assert "cannot manage its own installation from MCP" in result_text(blocked)
                 check("native executable and known private control paths/junction alias refused",True)
                 client.tool("read_file",{"path":"https://example.invalid","isUrl":True},False)
                 bad=client.rpc("tools/call",{"name":"read_file","arguments":{"path":str(ordinary),"deviceId":"fake"}})

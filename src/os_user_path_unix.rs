@@ -122,6 +122,7 @@ pub(crate) struct OsUserPathContext {
     cwd_chain: Vec<File>,
     home_chain: Vec<File>,
     protected: Vec<Protected>,
+    startup_paths: Vec<PathBuf>,
     allowed_roots: Vec<PathBuf>,
     uid: libc::uid_t,
     gid: libc::gid_t,
@@ -198,8 +199,10 @@ impl OsUserPathContext {
                 ids: identities,
             });
         }
+        let startup_paths = crate::agent_self_protection::startup_paths(&home, protected);
         let ctx = Self {
             root,
+            startup_paths,
             cwd,
             home,
             cwd_chain,
@@ -289,6 +292,12 @@ impl OsUserPathContext {
         Ok(())
     }
     fn protect_path(&self, path: &Path, entry: bool) -> Result<()> {
+        for startup in &self.startup_paths {
+            ensure!(
+                !path.starts_with(startup) && (!entry || !startup.starts_with(path)),
+                "protected AI Commander startup path"
+            );
+        }
         for x in &self.protected {
             ensure!(
                 !path.starts_with(&x.path),

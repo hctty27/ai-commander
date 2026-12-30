@@ -1,6 +1,8 @@
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
 #[path = "bin/agent/platform.rs"]
 mod agent_platform;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod agent_self_protection;
 #[cfg(feature = "device-runtime")]
 pub mod agent_state;
 #[cfg(feature = "device-runtime")]
