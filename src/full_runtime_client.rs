@@ -24,6 +24,10 @@ use crate::{
         PUBLIC_DIRECT_FILE_TRANSFER_VERSION, fail, file_transfer_sequence, secret,
     },
 };
+use ai_commander_protocol::idle_handoff::{
+    HandoffFrame, HandoffOutcome, IDLE_HANDOFF_HEADER, IDLE_HANDOFF_VERSION, is_handoff_frame,
+    parse_handoff_frame,
+};
 use ai_commander_protocol::local_tool_catalog::{
     RESOURCE_STREAMING_HEADER, RESOURCE_STREAMING_VERSION,
 };
@@ -204,6 +208,7 @@ enum RuntimeExit {
     UpdateStaged,
     Closed,
     CleanClosed,
+    PlannedHandoff,
     Retry,
     Conflict,
 }
@@ -219,6 +224,7 @@ impl std::fmt::Display for RuntimeInterrupted {
             RuntimeExit::UpdateStaged => "staged official signed update; restarting",
             RuntimeExit::Closed => "runtime connection closed",
             RuntimeExit::CleanClosed => "runtime connection closed intentionally",
+            RuntimeExit::PlannedHandoff => "idle Cloud node handoff; reconnecting",
             RuntimeExit::Retry => "transient runtime transport failure",
             RuntimeExit::Conflict => "runtime device already connected",
         })
@@ -938,6 +944,12 @@ async fn run_session(
     );
     let transfer_advertised = mode != RuntimeMode::Probe && base.scheme() == "https";
     let family_advertised = transfer_advertised;
+    let handoff_advertised = family_advertised && mode == RuntimeMode::Resume;
+    if handoff_advertised {
+        request.headers_mut().insert(
+            IDLE_HANDOFF_HEADER, HeaderValue::from_static(IDLE_HANDOFF_VERSION),
+        );
+    }
     if family_advertised {
         request.headers_mut().insert(
             RUNTIME_FAMILY_LEASE_HEADER,
@@ -1039,6 +1051,8 @@ async fn run_session(
         !family_negotiated || family_advertised,
         "unsolicited runtime family capability"
     );
+    let handoff_negotiated = exact_capability(response.headers(), IDLE_HANDOFF_HEADER, IDLE_HANDOFF_VERSION)?;
+    ensure!(!handoff_negotiated || (handoff_advertised && family_negotiated), "unsolicited idle handoff capability");
     if family_negotiated {
         families.start_supervisor()?;
     } else {
@@ -1147,6 +1161,7 @@ async fn run_session(
     let kernel = OsUserKernel::initialize(local, &binding, resource_echo)?;
     // After construction every exit (including malformed/mismatched frames)
     // performs the exact owned process/search cleanup.
+    let mut handoff_cleaned = false;
     let outcome: Result<()> = async {
         ensure!(
             kernel.capabilities().len() == FULL_RUNTIME_CAPABILITIES_V1.len()
@@ -1184,6 +1199,7 @@ async fn run_session(
         });
         println!("Verified native OS-user runtime ready (foreground session).");
         let mut pending_job:Option<tokio::sync::oneshot::Receiver<Result<RuntimeFamilyFrame>>>=None;
+        let mut handoff_sequence = 0u64;
         loop {
             if family_negotiated{families.check()?;}
             if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
@@ -1252,6 +1268,46 @@ async fn run_session(
                 }
                 Some(Ok(Message::Pong(_)))=>{}
                 Some(Ok(Message::Text(text)))=>{
+                    if handoff_negotiated && is_handoff_frame(text.as_bytes()) {
+                            let frame = parse_handoff_frame(text.as_bytes()).map_err(anyhow::Error::msg)?;
+                            let HandoffFrame::Request { binding } = frame else {
+                                anyhow::bail!("unexpected idle handoff response");
+                            };
+                            let next = handoff_sequence.checked_add(1).context("idle handoff sequence exhausted")?;
+                            ensure!(binding.matches(&stamp, next), "invalid idle handoff generation or sequence");
+                            handoff_sequence = next;
+                            local.validate_current()?;
+                            local_recheck()?;
+                            let busy = local_idle_busy(local, &queued, &updates, &transfers, &kernel, families, family_negotiated, pending_job.is_some());
+                            if !busy {
+                                // This is the serialized admission point. No more
+                                // jobs can enter this generation after cleanup.
+                                // A positive reply attests actual cleanup, not
+                                // merely the absence of a Cloud call in flight.
+                                let transfer = transfers.as_mut().map(|t| t.shutdown()).unwrap_or(Ok(()));
+                                let family = families.clear();
+                                let core = kernel.disconnect();
+                                transfer.and(family).and(core)?;
+                                handoff_cleaned = true;
+                                local.validate_current()?;
+                                local_recheck()?;
+                            }
+                            let reply = HandoffFrame::Reply { binding, outcome: if busy { HandoffOutcome::Busy } else { HandoffOutcome::IdleClosed } };
+                            let encoded = serde_json::to_string(&reply)?;
+                            let sent = tokio::select! {
+                                biased;
+                                _ = signals.wait() => return Err(interrupted(RuntimeExit::LocalStop)),
+                                result = timeout(CONNECT_TIMEOUT, socket.send(Message::Text(encoded.into()))) => result,
+                            };
+                            // If the final ACK was lost, the old node has no
+                            // proof and must retain its drain blockers. Native
+                            // cleanup was still definitive; never resume jobs.
+                            if handoff_cleaned {
+                                return Err(interrupted(RuntimeExit::PlannedHandoff));
+                            }
+                            sent.map_err(|_| interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+                            continue;
+                    }
                     if family_negotiated {
                         if let Ok(frame)=parse_runtime_family_frame(text.as_bytes()){
                             local.validate_current()?;local_recheck()?;
@@ -1418,7 +1474,7 @@ async fn run_session(
         }
     }.await;
     transcript.abort();
-    let transfer_cleanup = transfers.as_mut().map(|t| t.shutdown()).unwrap_or(Ok(()));
+    let transfer_cleanup = if handoff_cleaned { Ok(()) } else { transfers.as_mut().map(|t| t.shutdown()).unwrap_or(Ok(())) };
     // Always attempt both cleanups, even if either one fails. Never reconnect
     // with uncertain owned process or transfer state.
     let exit = outcome
@@ -1429,7 +1485,9 @@ async fn run_session(
     let retain = family_negotiated
         && mode == RuntimeMode::Resume
         && matches!(exit, Some(RuntimeExit::Retry | RuntimeExit::Closed));
-    let cleanup = if retain {
+    let cleanup = if handoff_cleaned {
+        Ok(())
+    } else if retain {
         // This legacy core has never admitted a job in negotiated family mode.
         // Do not shut down the global AST helper of retained family contexts.
         families.transport_lost()
@@ -1446,6 +1504,7 @@ async fn run_session(
                 Some(CLOSE_SHUTDOWN)
             }
             Some(RuntimeExit::Revoked) => Some(CLOSE_REVOKED),
+            Some(RuntimeExit::PlannedHandoff) => Some(1012),
             None => Some(1002),
             _ => None,
         };
