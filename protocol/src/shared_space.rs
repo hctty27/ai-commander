@@ -214,7 +214,12 @@ pub enum SharedConsentFrame {
 impl SharedConsentFrame {
     pub fn valid(&self) -> bool {
         match self {
-            Self::Probe { request, expected } => request.valid() && expected.as_ref().is_none_or(|receipt| request.matches_consent(receipt)),
+            Self::Probe { request, expected } => {
+                request.valid()
+                    && expected
+                        .as_ref()
+                        .is_none_or(|receipt| request.matches_consent(receipt))
+            }
             Self::Status {
                 request_id,
                 decision,

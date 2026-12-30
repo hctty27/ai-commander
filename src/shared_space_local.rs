@@ -23,8 +23,12 @@ pub struct LocalShareReceipt {
     consent: SharedDeviceConsent,
 }
 impl LocalShareReceipt {
-    pub fn consent(&self) -> &SharedDeviceConsent { &self.consent }
-    pub fn space_name(&self) -> &str { &self.space_name }
+    pub fn consent(&self) -> &SharedDeviceConsent {
+        &self.consent
+    }
+    pub fn space_name(&self) -> &str {
+        &self.space_name
+    }
 
     fn valid_for(&self, pair: &OsUserPairRecord) -> bool {
         self.version == 1
@@ -133,9 +137,9 @@ impl NativeShareState {
         pair: &OsUserPairRecord,
         request: &SharedSpaceConsentRequest,
     ) -> Option<SharedSpaceConsentDecision> {
-        let key = (request.space_id,request.share_epoch);
-        let receipt=self.receipts.get(&key)?;
-        if self.stamp.as_ref()!=Some(&request.stamp)
+        let key = (request.space_id, request.share_epoch);
+        let receipt = self.receipts.get(&key)?;
+        if self.stamp.as_ref() != Some(&request.stamp)
             || !receipt.valid_for(pair)
             || !request.matches_consent(&receipt.consent)
         {
@@ -257,8 +261,13 @@ impl NativeShareState {
     ) -> Result<LocalRevocation> {
         let key = (consent.space_id, consent.share_epoch);
         ensure!(
-            self.stamp.as_ref().is_some_and(|stamp| consent.matches_device(stamp))
-                && self.receipts.get(&key).is_none_or(|receipt| &receipt.consent == consent),
+            self.stamp
+                .as_ref()
+                .is_some_and(|stamp| consent.matches_device(stamp))
+                && self
+                    .receipts
+                    .get(&key)
+                    .is_none_or(|receipt| &receipt.consent == consent),
             "space revocation does not match local receipt"
         );
         self.receipts.remove(&key);
