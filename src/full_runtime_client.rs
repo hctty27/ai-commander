@@ -841,20 +841,21 @@ async fn dispatch_transfer(
     local_transfer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut close = None;
     let mut cancelled = false;
+    let mut authority_revoked = false;
     let (runtime, mut packet) = loop {
         let next = tokio::select! {biased;
             result=&mut worker=>break result.context("file transfer worker panicked")?,
             _=signals.wait()=>{close=Some(interrupted(RuntimeExit::LocalStop));None},
-            _=local_transfer_tick.tick(), if active_shared.is_some() && !cancelled && !cleanup => {
+            _=local_transfer_tick.tick(), if shared_client.as_ref().is_some_and(|client|client.needs_local_poll()) || (active_shared.is_some() && !cancelled && !cleanup) => {
                 let check=(||->Result<bool>{
                     local.validate_current()?;local_recheck()?;
                     let shared=shared_client.as_deref_mut().context("shared transfer client unavailable")?;
                     shared.refresh_local_withdrawals(paired,families.context("shared family runtime unavailable")?)?;
-                    Ok(shared.permits_transfer(paired,active_shared.as_ref().unwrap()))
+                    Ok(active_shared.as_ref().is_none_or(|binding|shared.permits_transfer(paired,binding)))
                 })();
                 match check {
                     Ok(true)=>{},
-                    Ok(false)=>{cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
+                    Ok(false)=>{authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
                     Err(error)=>{close=Some(error);}
                 }
                 if close.is_some() {
@@ -873,7 +874,7 @@ async fn dispatch_transfer(
                     })();
                     match check {
                         Ok(true)=>{},
-                        Ok(false)=>{cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
+                        Ok(false)=>{authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
                         Err(error)=>close=Some(error),
                     }
                 }
@@ -971,7 +972,7 @@ async fn dispatch_transfer(
                                 local.validate_current()?;local_recheck()?;
                                 shared.refresh_local_withdrawals(paired,family)?;
                                 if active_shared.as_ref().is_some_and(|binding|!shared.permits_transfer(paired,binding)){
-                                    cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
+                                    authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
                                 }
                                 shared.existing_control(env,stamp,family)
                             })();
@@ -992,6 +993,7 @@ async fn dispatch_transfer(
                 // after this worker yields and native cleanup is confirmed.
                 if let (Some(binding), Message::Text(text)) = (&active_shared, &message) {
                     if parse_shared_consent(text.as_bytes()).is_ok_and(|frame| transfer_revocation_matches(binding,&frame)) {
+                        authority_revoked=true;
                         cancelled=true;
                         if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
                     }
@@ -1076,7 +1078,8 @@ async fn dispatch_transfer(
             runtime.cancel_shared_if(|binding|active_shared.as_ref()==Some(binding))?;
         }
     }
-    if (output_revoked || (cancelled && active_id==Some(context.transfer_id) && active_shared==shared_binding)) && !packet.committed() && !cleanup {
+    let matching_active = active_id==Some(context.transfer_id) && active_shared==shared_binding;
+    if !cleanup && (output_revoked || (authority_revoked && matching_active) || (cancelled && matching_active && !packet.committed())) {
         packet = TransferPacket::error(context, FileTransferErrorCode::Stale);
     }
     send_transfer_packet(socket, signals, packet, shared_binding.as_ref()).await
