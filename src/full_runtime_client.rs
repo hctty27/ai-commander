@@ -522,15 +522,24 @@ async fn send_transfer_packet(
 ) -> Result<()> {
     let message = match (packet, shared) {
         (TransferPacket::Json(response), Some(binding)) => {
-            let frame = SharedTransferFrame::Response { binding: binding.clone(), response };
+            let frame = SharedTransferFrame::Response {
+                binding: binding.clone(),
+                response,
+            };
             ensure!(frame.valid(), "invalid delegated transfer response");
             let text = serde_json::to_string(&frame)?;
-            ensure!(text.len() <= SHARED_TRANSFER_CONTROL_MAX_FRAME, "delegated transfer response exceeds bound");
+            ensure!(
+                text.len() <= SHARED_TRANSFER_CONTROL_MAX_FRAME,
+                "delegated transfer response exceeds bound"
+            );
             Message::Text(text.into())
         }
         (TransferPacket::Binary(raw), Some(binding)) => {
             let chunk = SharedTransferBinaryChunk::decode(&raw).map_err(anyhow::Error::msg)?;
-            ensure!(chunk.matches(binding), "delegated transfer output binding changed");
+            ensure!(
+                chunk.matches(binding),
+                "delegated transfer output binding changed"
+            );
             Message::Binary(raw.into())
         }
         (packet, None) => packet.message()?,
@@ -754,14 +763,28 @@ fn local_idle_busy(
         || (family_negotiated && (families.busy() || pending_job))
 }
 
-fn transfer_revocation_matches(binding: &SharedTransferBinding, frame: &SharedConsentFrame) -> bool {
+fn transfer_revocation_matches(
+    binding: &SharedTransferBinding,
+    frame: &SharedConsentFrame,
+) -> bool {
     match frame {
-        SharedConsentFrame::RevokeMember { consent, stamp, account_id, member_epoch } => {
-            binding.consent == *consent && binding.stamp == *stamp
-                && binding.actor.account_id == *account_id && binding.member_epoch == *member_epoch
+        SharedConsentFrame::RevokeMember {
+            consent,
+            stamp,
+            account_id,
+            member_epoch,
+        } => {
+            binding.consent == *consent
+                && binding.stamp == *stamp
+                && binding.actor.account_id == *account_id
+                && binding.member_epoch == *member_epoch
         }
-        SharedConsentFrame::Revoke { consent, stamp } => binding.consent == *consent && binding.stamp == *stamp,
-        SharedConsentFrame::Cancel { request } => request.stamp == binding.stamp && request.matches_consent(&binding.consent),
+        SharedConsentFrame::Revoke { consent, stamp } => {
+            binding.consent == *consent && binding.stamp == *stamp
+        }
+        SharedConsentFrame::Cancel { request } => {
+            request.stamp == binding.stamp && request.matches_consent(&binding.consent)
+        }
         _ => false,
     }
 }
@@ -796,22 +819,38 @@ async fn dispatch_transfer(
     local_recheck()?;
     let cleanup = matches!(&input, TransferInput::Control(request) if request.operation == FileTransferOperation::Cancel);
     if let Some(binding) = &shared_binding {
-        ensure!(binding.matches_context(&context), "delegated transfer session binding refused");
-        let shared = shared_client.as_deref_mut().context("shared transfer not negotiated")?;
+        ensure!(
+            binding.matches_context(&context),
+            "delegated transfer session binding refused"
+        );
+        let shared = shared_client
+            .as_deref_mut()
+            .context("shared transfer not negotiated")?;
         let family = families.context("shared transfer family runtime unavailable")?;
         shared.refresh_local_withdrawals(paired, family)?;
         if !cleanup && !shared.permits_transfer(paired, binding) {
             if let Some(runtime) = transfers.as_mut() {
                 runtime.cancel_shared_if(|active| !shared.permits_transfer(paired, active))?;
             }
-            return send_transfer_packet(socket, signals,
-                TransferPacket::error(context, FileTransferErrorCode::PermissionDenied), Some(binding)).await;
+            return send_transfer_packet(
+                socket,
+                signals,
+                TransferPacket::error(context, FileTransferErrorCode::PermissionDenied),
+                Some(binding),
+            )
+            .await;
         }
     }
     let mut runtime = transfers.take().context("file transfer not negotiated")?;
     if let Err(code) = runtime.prepare(&input, &context, shared_binding.as_ref()) {
         *transfers = Some(runtime);
-        return send_transfer_packet(socket, signals, TransferPacket::error(context, code), shared_binding.as_ref()).await;
+        return send_transfer_packet(
+            socket,
+            signals,
+            TransferPacket::error(context, code),
+            shared_binding.as_ref(),
+        )
+        .await;
     }
     let active_shared = runtime.active_shared_binding().cloned();
     let flag = runtime.flag();
@@ -837,7 +876,8 @@ async fn dispatch_transfer(
         let packet = runtime.execute(input, job_context, job_shared.as_ref());
         (runtime, packet)
     });
-    let mut local_transfer_tick = tokio::time::interval_at(Instant::now(), Duration::from_millis(500));
+    let mut local_transfer_tick =
+        tokio::time::interval_at(Instant::now(), Duration::from_millis(500));
     local_transfer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut close = None;
     let mut cancelled = false;
@@ -967,23 +1007,41 @@ async fn dispatch_transfer(
                     (families, shared_client.as_deref_mut(), &message)
                 {
                     if let Ok(env) = parse_shared_runtime(text.as_bytes()) {
-                        if matches!(&env.frame, RuntimeFamilyFrame::Renew { .. } | RuntimeFamilyFrame::Withdraw { .. }) {
-                            let result = (||->Result<SharedRuntimeEnvelope>{
-                                local.validate_current()?;local_recheck()?;
-                                shared.refresh_local_withdrawals(paired,family)?;
-                                if active_shared.as_ref().is_some_and(|binding|!shared.permits_transfer(paired,binding)){
-                                    authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
+                        if matches!(
+                            &env.frame,
+                            RuntimeFamilyFrame::Renew { .. } | RuntimeFamilyFrame::Withdraw { .. }
+                        ) {
+                            let result = (|| -> Result<SharedRuntimeEnvelope> {
+                                local.validate_current()?;
+                                local_recheck()?;
+                                shared.refresh_local_withdrawals(paired, family)?;
+                                if active_shared.as_ref().is_some_and(|binding| {
+                                    !shared.permits_transfer(paired, binding)
+                                }) {
+                                    authority_revoked = true;
+                                    cancelled = true;
+                                    if let Some(flag) = &flag {
+                                        flag.store(true, Ordering::Release);
+                                    }
                                 }
-                                shared.existing_control(env,stamp,family)
+                                shared.existing_control(env, stamp, family)
                             })();
                             match result {
-                                Ok(response)=> {
-                                    if let Err(error)=send_shared_envelope(socket,signals,response).await{close=Some(error);}
+                                Ok(response) => {
+                                    if let Err(error) =
+                                        send_shared_envelope(socket, signals, response).await
+                                    {
+                                        close = Some(error);
+                                    }
                                 }
-                                Err(error)=>close=Some(error),
+                                Err(error) => close = Some(error),
                             }
-                            if close.is_none(){continue;}
-                            if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
+                            if close.is_none() {
+                                continue;
+                            }
+                            if let Some(flag) = &flag {
+                                flag.store(true, Ordering::Release);
+                            }
                             break worker.await.context("file transfer worker panicked")?;
                         }
                     }
@@ -992,35 +1050,48 @@ async fn dispatch_transfer(
                 // stage. Queue the control itself; its acknowledgement comes
                 // after this worker yields and native cleanup is confirmed.
                 if let (Some(binding), Message::Text(text)) = (&active_shared, &message) {
-                    if parse_shared_consent(text.as_bytes()).is_ok_and(|frame| transfer_revocation_matches(binding,&frame)) {
-                        authority_revoked=true;
-                        cancelled=true;
-                        if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
+                    if parse_shared_consent(text.as_bytes())
+                        .is_ok_and(|frame| transfer_revocation_matches(binding, &frame))
+                    {
+                        authority_revoked = true;
+                        cancelled = true;
+                        if let Some(flag) = &flag {
+                            flag.store(true, Ordering::Release);
+                        }
                     }
                 }
                 // Exact cancellation cannot replay a prior v2 request ID. A
                 // naked owner cancellation cannot address a delegated stage.
                 let observed = match &message {
-                    Message::Text(text) => {
-                        match parse_shared_transfer_frame(text.as_bytes()) {
-                            Ok(SharedTransferFrame::Request{binding,request})=>Some((
-                                request.context, matches!(request.operation, FileTransferOperation::Cancel), Some(binding)
-                            )),
-                            _=>serde_json::from_str::<FileTransferRequest>(text).ok().map(|r|(
-                                r.context,matches!(r.operation,FileTransferOperation::Cancel),None
-                            )),
-                        }
-                    }
+                    Message::Text(text) => match parse_shared_transfer_frame(text.as_bytes()) {
+                        Ok(SharedTransferFrame::Request { binding, request }) => Some((
+                            request.context,
+                            matches!(request.operation, FileTransferOperation::Cancel),
+                            Some(binding),
+                        )),
+                        _ => serde_json::from_str::<FileTransferRequest>(text)
+                            .ok()
+                            .map(|r| {
+                                (
+                                    r.context,
+                                    matches!(r.operation, FileTransferOperation::Cancel),
+                                    None,
+                                )
+                            }),
+                    },
                     Message::Binary(raw) if extended && is_shared_transfer_binary(raw) => {
                         SharedTransferBinaryChunk::decode(raw).ok().and_then(|r| {
-                            let binding=active_shared.as_ref().filter(|binding|r.matches(binding))?.clone();
-                            Some((r.chunk.context,false,Some(binding)))
+                            let binding = active_shared
+                                .as_ref()
+                                .filter(|binding| r.matches(binding))?
+                                .clone();
+                            Some((r.chunk.context, false, Some(binding)))
                         })
                     }
                     Message::Binary(raw) if extended => {
                         crate::wire::FileTransferBinaryChunk::decode_with_capacity(raw, true)
                             .ok()
-                            .map(|r| (r.context, false,None))
+                            .map(|r| (r.context, false, None))
                     }
                     _ => None,
                 };
@@ -1065,21 +1136,28 @@ async fn dispatch_transfer(
     }
     local.validate_current()?;
     local_recheck()?;
-    let mut output_revoked=false;
-    if let (Some(shared),Some(family))=(shared_client.as_deref_mut(),families) {
-        shared.refresh_local_withdrawals(paired,family)?;
-        output_revoked=!cleanup && shared_binding.as_ref().is_some_and(|binding|!shared.permits_transfer(paired,binding));
-        if let Some(runtime)=transfers.as_mut(){
-            runtime.cancel_shared_if(|binding|!shared.permits_transfer(paired,binding))?;
+    let mut output_revoked = false;
+    if let (Some(shared), Some(family)) = (shared_client.as_deref_mut(), families) {
+        shared.refresh_local_withdrawals(paired, family)?;
+        output_revoked = !cleanup
+            && shared_binding
+                .as_ref()
+                .is_some_and(|binding| !shared.permits_transfer(paired, binding));
+        if let Some(runtime) = transfers.as_mut() {
+            runtime.cancel_shared_if(|binding| !shared.permits_transfer(paired, binding))?;
         }
     }
     if cancelled {
-        if let Some(runtime)=transfers.as_mut(){
-            runtime.cancel_shared_if(|binding|active_shared.as_ref()==Some(binding))?;
+        if let Some(runtime) = transfers.as_mut() {
+            runtime.cancel_shared_if(|binding| active_shared.as_ref() == Some(binding))?;
         }
     }
-    let matching_active = active_id==Some(context.transfer_id) && active_shared==shared_binding;
-    if !cleanup && (output_revoked || (authority_revoked && matching_active) || (cancelled && matching_active && !packet.committed())) {
+    let matching_active = active_id == Some(context.transfer_id) && active_shared == shared_binding;
+    if !cleanup
+        && (output_revoked
+            || (authority_revoked && matching_active)
+            || (cancelled && matching_active && !packet.committed()))
+    {
         packet = TransferPacket::error(context, FileTransferErrorCode::Stale);
     }
     send_transfer_packet(socket, signals, packet, shared_binding.as_ref()).await

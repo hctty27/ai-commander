@@ -438,8 +438,7 @@ mod tests {
     #[test]
     fn delegated_transfer_requires_exact_current_receipt_and_member_epoch() -> Result<()> {
         use ai_commander_protocol::{
-            shared_file_transfer::SharedTransferBinding,
-            wire::FileTransferRole,
+            shared_file_transfer::SharedTransferBinding, wire::FileTransferRole,
         };
         let pair = pair();
         let mut state = NativeShareState::default();
@@ -504,5 +503,4 @@ mod tests {
         assert!(!state.permits_transfer(&pair, &first));
         Ok(())
     }
-
 }

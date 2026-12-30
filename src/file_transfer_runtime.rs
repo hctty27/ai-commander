@@ -12,7 +12,9 @@ use crate::{
         FileTransferState, file_transfer_sequence,
     },
 };
-use ai_commander_protocol::shared_file_transfer::{SharedTransferBinaryChunk, SharedTransferBinding};
+use ai_commander_protocol::shared_file_transfer::{
+    SharedTransferBinaryChunk, SharedTransferBinding,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -224,7 +226,9 @@ impl TransferRuntime {
     }
     pub(crate) fn binding_for_binary(&self, raw: &[u8]) -> Result<SharedTransferBinding> {
         let chunk = SharedTransferBinaryChunk::decode(raw).map_err(anyhow::Error::msg)?;
-        let binding = self.active_shared_binding().context("no delegated transfer stage")?;
+        let binding = self
+            .active_shared_binding()
+            .context("no delegated transfer stage")?;
         ensure!(
             chunk.matches(binding) && chunk.chunk.kind == FileTransferBinaryKind::WriteChunk,
             "delegated transfer binary identity changed"
@@ -238,7 +242,9 @@ impl TransferRuntime {
         denied: impl FnOnce(&SharedTransferBinding) -> bool,
     ) -> Result<()> {
         if let Some(active) = self.active.as_mut() {
-            if active.shared.as_ref().is_some_and(denied) && active.state()? == FileTransferState::Active {
+            if active.shared.as_ref().is_some_and(denied)
+                && active.state()? == FileTransferState::Active
+            {
                 active.stop()?;
             }
         }
@@ -271,18 +277,25 @@ impl TransferRuntime {
         ctx: &FileTransferContext,
         shared: Option<&SharedTransferBinding>,
     ) -> std::result::Result<(), Code> {
-        let opening = input.operation().is_some_and(|op| matches!(op, Op::OpenRead { .. } | Op::OpenWrite { .. }));
+        let opening = input
+            .operation()
+            .is_some_and(|op| matches!(op, Op::OpenRead { .. } | Op::OpenWrite { .. }));
         if let Some(binding) = shared {
             if !self.extended
                 || !binding.matches_context(ctx)
-                || input.operation().is_some_and(|op| !binding.matches_operation(op))
+                || input
+                    .operation()
+                    .is_some_and(|op| !binding.matches_operation(op))
             {
                 return Err(Code::PermissionDenied);
             }
             match input {
                 TransferInput::SharedBinary(Message::Binary(raw)) => {
-                    let chunk = SharedTransferBinaryChunk::decode(raw).map_err(|_| Code::InvalidRequest)?;
-                    if !chunk.matches(binding) || chunk.chunk.kind != FileTransferBinaryKind::WriteChunk {
+                    let chunk =
+                        SharedTransferBinaryChunk::decode(raw).map_err(|_| Code::InvalidRequest)?;
+                    if !chunk.matches(binding)
+                        || chunk.chunk.kind != FileTransferBinaryKind::WriteChunk
+                    {
                         return Err(Code::PermissionDenied);
                     }
                 }
@@ -376,7 +389,13 @@ impl TransferRuntime {
                         return Err(Code::IoFailure);
                     }
                     let status = prior.status().ok();
-                    self.retired.insert(prior.id, Retired { shared: prior.shared, status });
+                    self.retired.insert(
+                        prior.id,
+                        Retired {
+                            shared: prior.shared,
+                            status,
+                        },
+                    );
                     if self.extended {
                         self.retired_order.push_back(prior.id);
                     }
@@ -499,12 +518,21 @@ impl TransferRuntime {
                     return Ok(TransferPacket::Binary(
                         match shared {
                             Some(binding) => SharedTransferBinaryChunk::encode(
-                                FileTransferBinaryKind::ReadChunk, binding, ctx, offset, &bytes,
+                                FileTransferBinaryKind::ReadChunk,
+                                binding,
+                                ctx,
+                                offset,
+                                &bytes,
                             ),
                             None => FileTransferBinaryChunk::encode_with_capacity(
-                                FileTransferBinaryKind::ReadChunk, ctx, offset, &bytes, self.extended,
+                                FileTransferBinaryKind::ReadChunk,
+                                ctx,
+                                offset,
+                                &bytes,
+                                self.extended,
                             ),
-                        }.map_err(anyhow::Error::msg)?,
+                        }
+                        .map_err(anyhow::Error::msg)?,
                     ));
                 }
                 Op::Status => a.status()?,

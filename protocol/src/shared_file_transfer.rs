@@ -62,7 +62,9 @@ impl SharedTransferBinding {
                 FileTransferOperation::OpenWrite { overwrite, .. } => {
                     self.role == FileTransferRole::Destination && !overwrite
                 }
-                FileTransferOperation::Status | FileTransferOperation::Finish | FileTransferOperation::Cancel => true,
+                FileTransferOperation::Status
+                | FileTransferOperation::Finish
+                | FileTransferOperation::Cancel => true,
                 _ => false,
             }
     }
@@ -70,9 +72,12 @@ impl SharedTransferBinding {
         self.valid()
             && result.valid_with_capacity(true)
             && match result {
-                FileTransferResult::Opened { role, .. } | FileTransferResult::Status { role, .. } => *role == self.role,
+                FileTransferResult::Opened { role, .. }
+                | FileTransferResult::Status { role, .. } => *role == self.role,
                 FileTransferResult::Ack { .. } => self.role == FileTransferRole::Destination,
-                FileTransferResult::Finished { committed, .. } => *committed == (self.role == FileTransferRole::Destination),
+                FileTransferResult::Finished { committed, .. } => {
+                    *committed == (self.role == FileTransferRole::Destination)
+                }
                 FileTransferResult::Cancelled | FileTransferResult::Error { .. } => true,
                 _ => false,
             }
@@ -81,7 +86,10 @@ impl SharedTransferBinding {
         matches!(
             (self.role, kind),
             (FileTransferRole::Source, FileTransferBinaryKind::ReadChunk)
-                | (FileTransferRole::Destination, FileTransferBinaryKind::WriteChunk)
+                | (
+                    FileTransferRole::Destination,
+                    FileTransferBinaryKind::WriteChunk
+                )
         )
     }
 }
@@ -112,10 +120,12 @@ impl SharedTransferFrame {
     pub fn valid(&self) -> bool {
         match self {
             Self::Request { binding, request } => {
-                binding.matches_context(&request.context) && binding.matches_operation(&request.operation)
+                binding.matches_context(&request.context)
+                    && binding.matches_operation(&request.operation)
             }
             Self::Response { binding, response } => {
-                binding.matches_context(&response.context) && binding.matches_result(&response.result)
+                binding.matches_context(&response.context)
+                    && binding.matches_result(&response.result)
             }
             Self::Progress { binding, progress } => {
                 binding.matches_context(&progress.context)
@@ -157,7 +167,8 @@ impl<'a> SharedTransferBinaryChunk<'a> {
         if !binding.matches_context(context) || !binding.matches_kind(kind) {
             return Err("shared transfer binary binding mismatch");
         }
-        let inner = FileTransferBinaryChunk::encode_with_capacity(kind, context, offset, payload, true)?;
+        let inner =
+            FileTransferBinaryChunk::encode_with_capacity(kind, context, offset, payload, true)?;
         let mut out = Vec::with_capacity(PREFIX + inner.len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(binding.binding_id.as_bytes());
@@ -165,10 +176,14 @@ impl<'a> SharedTransferBinaryChunk<'a> {
         Ok(out)
     }
     pub fn decode(raw: &'a [u8]) -> Result<Self, &'static str> {
-        if raw.len() <= PREFIX || raw.len() > SHARED_TRANSFER_MAX_FRAME || !is_shared_transfer_binary(raw) {
+        if raw.len() <= PREFIX
+            || raw.len() > SHARED_TRANSFER_MAX_FRAME
+            || !is_shared_transfer_binary(raw)
+        {
             return Err("invalid shared transfer binary envelope");
         }
-        let binding_id = Uuid::from_slice(&raw[8..PREFIX]).map_err(|_| "invalid shared transfer binding ID")?;
+        let binding_id =
+            Uuid::from_slice(&raw[8..PREFIX]).map_err(|_| "invalid shared transfer binding ID")?;
         if binding_id.is_nil() {
             return Err("invalid shared transfer binding ID");
         }
@@ -190,7 +205,13 @@ mod tests {
     fn fixture(role: FileTransferRole) -> (SharedTransferBinding, FileTransferContext) {
         let stamp = FamilyStamp {
             device_id: Uuid::new_v4(),
-            access_grant: AccessGrant::new(AccessMode::FullCurrentAccountV1, Uuid::new_v4(), 1, "a".repeat(64)).unwrap(),
+            access_grant: AccessGrant::new(
+                AccessMode::FullCurrentAccountV1,
+                Uuid::new_v4(),
+                1,
+                "a".repeat(64),
+            )
+            .unwrap(),
             session_generation: Uuid::new_v4(),
         };
         let binding = SharedTransferBinding {
@@ -228,13 +249,25 @@ mod tests {
         let (binding, context) = fixture(FileTransferRole::Source);
         let frame = SharedTransferFrame::Request {
             binding: binding.clone(),
-            request: FileTransferRequest::new(context.clone(), FileTransferOperation::OpenRead { path: "fixture".into() }),
+            request: FileTransferRequest::new(
+                context.clone(),
+                FileTransferOperation::OpenRead {
+                    path: "fixture".into(),
+                },
+            ),
         };
         let raw = serde_json::to_vec(&frame).unwrap();
         assert_eq!(parse_shared_transfer_frame(&raw).unwrap(), frame);
         assert!(serde_json::from_slice::<FileTransferRequest>(&raw).is_err());
 
-        let data = SharedTransferBinaryChunk::encode(FileTransferBinaryKind::ReadChunk, &binding, &context, 0, b"fixture").unwrap();
+        let data = SharedTransferBinaryChunk::encode(
+            FileTransferBinaryKind::ReadChunk,
+            &binding,
+            &context,
+            0,
+            b"fixture",
+        )
+        .unwrap();
         assert!(is_shared_transfer_binary(&data));
         assert!(FileTransferBinaryChunk::decode_with_capacity(&data, true).is_err());
         let parsed = SharedTransferBinaryChunk::decode(&data).unwrap();
@@ -246,7 +279,16 @@ mod tests {
         wrong = binding.clone();
         wrong.stamp.session_generation = Uuid::new_v4();
         assert!(!parsed.matches(&wrong));
-        assert!(SharedTransferBinaryChunk::encode(FileTransferBinaryKind::WriteChunk, &binding, &context, 0, b"fixture").is_err());
+        assert!(
+            SharedTransferBinaryChunk::encode(
+                FileTransferBinaryKind::WriteChunk,
+                &binding,
+                &context,
+                0,
+                b"fixture"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -254,10 +296,19 @@ mod tests {
         let (mut binding, _) = fixture(FileTransferRole::Destination);
         assert!(binding.matches_operation(&FileTransferOperation::Cancel));
         assert!(!binding.matches_operation(&FileTransferOperation::DirectAbort));
-        assert!(!binding.matches_operation(&FileTransferOperation::OpenWrite {
-            path: "fixture".into(), size: 1, sha256: "a".repeat(64), overwrite: true,
-        }));
-        assert!(!binding.matches_operation(&FileTransferOperation::OpenRead { path: "fixture".into() }));
+        assert!(
+            !binding.matches_operation(&FileTransferOperation::OpenWrite {
+                path: "fixture".into(),
+                size: 1,
+                sha256: "a".repeat(64),
+                overwrite: true,
+            })
+        );
+        assert!(
+            !binding.matches_operation(&FileTransferOperation::OpenRead {
+                path: "fixture".into()
+            })
+        );
         binding.actor.account_id = binding.consent.owner_account_id;
         assert!(!binding.valid());
     }
