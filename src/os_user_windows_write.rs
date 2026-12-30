@@ -189,11 +189,12 @@ fn shared_prefix(before: &[u8], after: &[u8]) -> usize {
         .take_while(|(a, b)| a == b)
         .map(|(a, _)| a.len())
         .sum::<usize>();
-    blocks + before[blocks..]
-        .iter()
-        .zip(&after[blocks..])
-        .take_while(|(a, b)| a == b)
-        .count()
+    blocks
+        + before[blocks..]
+            .iter()
+            .zip(&after[blocks..])
+            .take_while(|(a, b)| a == b)
+            .count()
 }
 
 #[test]
@@ -351,7 +352,10 @@ impl WindowsOsUserTextOrigin<'_> {
         }
         self.context.revalidate_write(self.target)?;
         ensure!(
-            self.target.parent.metadata(&self.target.relative)?.is_file(),
+            self.target
+                .parent
+                .metadata(&self.target.relative)?
+                .is_file(),
             "write postcondition failed"
         );
         Ok(())

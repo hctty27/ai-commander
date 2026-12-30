@@ -1376,8 +1376,8 @@ mod tests {
         let mut root = ctx.resolve(&work, OsUserPathIntent::TraversalEntry)?;
         ctx.pin_traversal(&mut root)?;
         assert!(root.guard.is_direct_read());
-        let names = ["Z-real.txt", "hidden.txt", "A-real.txt", "missing.txt"]
-            .map(std::ffi::OsString::from);
+        let names =
+            ["Z-real.txt", "hidden.txt", "A-real.txt", "missing.txt"].map(std::ffi::OsString::from);
         let checked = ctx.ordinary_children(&root, &names)?;
         assert!(checked[0].is_some());
         assert!(checked[1].is_none());
