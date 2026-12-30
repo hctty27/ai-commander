@@ -4,6 +4,9 @@ mod agent_platform;
 #[cfg(feature = "device-runtime")]
 pub mod agent_state;
 #[cfg(feature = "device-runtime")]
+#[doc(hidden)]
+pub mod shared_space_local;
+#[cfg(feature = "device-runtime")]
 mod device_config;
 #[cfg(feature = "device-runtime")]
 pub mod documents;

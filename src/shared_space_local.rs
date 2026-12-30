@@ -1,0 +1,315 @@
+//! Native shared-device consent and lease admission state machine. This is
+//! intentionally not registered as a remote tool. The local UI/CLI and
+//! authenticated runtime must integrate it before advertising the capability.
+use crate::agent_state::OsUserPairRecord;
+use ai_commander_protocol::{
+    runtime_family::FamilyStamp,
+    shared_space::{SharedDeviceConsent, SharedFamilyBinding, SharedSpaceConsentDecision,
+        SharedSpaceConsentRequest},
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalShareReceipt {
+    version: u32,
+    pairing_commitment: [u8; 32],
+    consent: SharedDeviceConsent,
+}
+impl LocalShareReceipt {
+    fn valid_for(&self, pair: &OsUserPairRecord) -> bool {
+        self.version == 1
+            && self.consent.valid()
+            && self.consent.device_id == pair.device_id()
+            && &self.consent.access_grant == pair.access_grant()
+            && pair.shared_space_pairing_commitment().is_ok_and(|v| v == self.pairing_commitment)
+    }
+}
+
+type ShareKey = (Uuid, Uuid);
+type MemberKey = (Uuid, Uuid, Uuid, Uuid);
+
+/// State must be scoped to one exact authenticated generation. Persist receipts
+/// through the private native install state only, before returning consent.
+/// Do not persist or carry delegated leases across disconnection.
+#[derive(Default)]
+pub struct NativeShareState {
+    receipts: HashMap<ShareKey, LocalShareReceipt>,
+    revoked: HashSet<ShareKey>,
+    closed_members: HashSet<MemberKey>,
+    active: HashMap<Uuid, SharedFamilyBinding>,
+    seen: HashSet<Uuid>,
+    last_sequence: u64,
+    stamp: Option<FamilyStamp>,
+}
+
+pub struct LocalRevocation {
+    pub cancel: Vec<Uuid>,
+    pub persisted: bool,
+}
+
+impl NativeShareState {
+    pub fn start(&mut self, current: FamilyStamp) -> Result<Vec<Uuid>> {
+        ensure!(current.valid(), "invalid active session");
+        if self.stamp.as_ref() == Some(&current) {
+            return Ok(Vec::new());
+        }
+        let cancel = self.active.drain().map(|(id, _)| id).collect();
+        self.closed_members.clear();
+        self.seen.clear();
+        self.last_sequence = 0;
+        self.stamp = Some(current);
+        Ok(cancel)
+    }
+
+    /// Call from the local confirmation handler only, after the exact space,
+    /// owner and OS account access have been displayed and explicitly approved.
+    /// Neither browser membership nor a Cloud frame can invoke this as consent.
+    pub fn approve_locally(
+        &mut self,
+        pair: &OsUserPairRecord,
+        request: &SharedSpaceConsentRequest,
+        persist: impl FnOnce(&[LocalShareReceipt]) -> Result<()>,
+    ) -> Result<SharedSpaceConsentDecision> {
+        ensure!(
+            request.valid()
+                && self.stamp.as_ref() == Some(&request.stamp)
+                && pair.device_id() == request.stamp.device_id
+                && pair.access_grant() == &request.stamp.access_grant,
+            "request does not match the current paired local device"
+        );
+        let key = (request.space_id, request.share_epoch);
+        ensure!(!self.revoked.contains(&key), "revoked share epoch");
+        if let Some(existing) = self.receipts.get(&key) {
+            ensure!(
+                existing.valid_for(pair) && request.matches_consent(&existing.consent),
+                "share request identity changed"
+            );
+            return Ok(SharedSpaceConsentDecision::Approved {
+                request_id: request.request_id,
+                consent: existing.consent.clone(),
+            });
+        }
+        let consent = SharedDeviceConsent {
+            device_id: pair.device_id(),
+            owner_account_id: request.owner_account_id,
+            space_id: request.space_id,
+            share_epoch: request.share_epoch,
+            local_consent_id: Uuid::new_v4(),
+            access_grant: pair.access_grant().clone(),
+        };
+        let receipt = LocalShareReceipt {
+            version: 1,
+            pairing_commitment: pair.shared_space_pairing_commitment()?,
+            consent: consent.clone(),
+        };
+        let mut next = self.local_receipts();
+        next.push(receipt.clone());
+        persist(&next)?;
+        self.receipts.insert(key, receipt);
+        Ok(SharedSpaceConsentDecision::Approved {
+            request_id: request.request_id,
+            consent,
+        })
+    }
+
+    /// Exports private state for a protected native state writer (not wire).
+    pub fn local_receipts(&self) -> Vec<LocalShareReceipt> {
+        self.receipts.values().cloned().collect()
+    }
+
+    /// Restoring a receipt is not an activation or a lease. A future fresh
+    /// Cloud authorization and exact-generation binding are still mandatory.
+    pub fn restore_local(
+        &mut self,
+        pair: &OsUserPairRecord,
+        receipt: LocalShareReceipt,
+    ) -> Result<()> {
+        let key = (receipt.consent.space_id, receipt.consent.share_epoch);
+        ensure!(
+            receipt.valid_for(pair) && !self.revoked.contains(&key)
+                && !self.receipts.contains_key(&key),
+            "invalid, stale or duplicate local shared-device receipt"
+        );
+        self.receipts.insert(key, receipt);
+        Ok(())
+    }
+
+    /// This is the native admission gate for a *fresh, authenticated* Cloud
+    /// Open. It never substitutes the owner's account/client for the actor.
+    pub fn open(
+        &mut self,
+        pair: &OsUserPairRecord,
+        binding: SharedFamilyBinding,
+        sequence: u64,
+    ) -> Result<()> {
+        let key = (binding.consent.space_id, binding.consent.share_epoch);
+        let member = (key.0, key.1, binding.actor.account_id, binding.member_epoch);
+        let current = self.stamp.as_ref().ok_or_else(|| anyhow::anyhow!("no active session"))?;
+        let receipt = self.receipts.get(&key).ok_or_else(|| anyhow::anyhow!("no local share consent"))?;
+        ensure!(
+            receipt.valid_for(pair)
+                && binding.matches_local(&receipt.consent, current)
+                && !self.revoked.contains(&key)
+                && !self.closed_members.contains(&member)
+                && sequence > self.last_sequence
+                && !self.seen.contains(&binding.lease_id),
+            "invalid, revoked or replayed delegated authorization"
+        );
+        self.last_sequence = sequence;
+        self.seen.insert(binding.lease_id);
+        self.active.insert(binding.lease_id, binding);
+        Ok(())
+    }
+
+    pub fn permits(&self, binding: &SharedFamilyBinding) -> bool {
+        self.active.get(&binding.lease_id) == Some(binding)
+    }
+
+    pub fn withdraw(&mut self, binding: &SharedFamilyBinding) -> bool {
+        if !self.permits(binding) {
+            return false;
+        }
+        self.active.remove(&binding.lease_id);
+        true
+    }
+
+    pub fn revoke_member(
+        &mut self,
+        consent: &SharedDeviceConsent,
+        stamp: &FamilyStamp,
+        account: Uuid,
+        epoch: Uuid,
+    ) -> Result<Vec<Uuid>> {
+        let key = (consent.space_id, consent.share_epoch);
+        ensure!(
+            self.stamp.as_ref() == Some(stamp)
+                && self.receipts.get(&key).is_some_and(|receipt| &receipt.consent == consent)
+                && !account.is_nil() && account != consent.owner_account_id && !epoch.is_nil(),
+            "member revocation does not match local receipt"
+        );
+        self.closed_members.insert((key.0, key.1, account, epoch));
+        let ids: Vec<_> = self.active.iter()
+            .filter(|(_, binding)| binding.matches_member_revocation(key.0, key.1, account, epoch))
+            .map(|(id, _)| *id).collect();
+        for id in &ids {
+            self.active.remove(id);
+        }
+        Ok(ids)
+    }
+
+    /// Deny new work immediately, even if private state persistence fails.
+    /// Cancel all returned work handles before acknowledging. When persistence
+    /// fails, the integration must not acknowledge and must stay fail-closed.
+    pub fn revoke_space(
+        &mut self,
+        consent: &SharedDeviceConsent,
+        persist: impl FnOnce(&[LocalShareReceipt]) -> Result<()>,
+    ) -> Result<LocalRevocation> {
+        let key = (consent.space_id, consent.share_epoch);
+        ensure!(
+            self.receipts.get(&key).is_some_and(|receipt| &receipt.consent == consent),
+            "space revocation does not match local receipt"
+        );
+        self.receipts.remove(&key);
+        self.revoked.insert(key);
+        let ids: Vec<_> = self.active.iter()
+            .filter(|(_, binding)| binding.matches_share_revocation(key.0, key.1))
+            .map(|(id, _)| *id).collect();
+        for id in &ids {
+            self.active.remove(id);
+        }
+        let persisted = persist(&self.local_receipts()).is_ok();
+        Ok(LocalRevocation {
+            cancel: ids,
+            persisted,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_commander_protocol::runtime_family::RuntimeFamilyAuthority;
+
+    fn pair() -> OsUserPairRecord {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        serde_json::from_value(serde_json::json!({
+            "version":1,
+            "local_receipt":{"access_mode":"os-user","consent_version":1,
+                "consent_subject":"uid:1000","cwd":"/tmp","relay_origin":"https://example.invalid"},
+            "device_id":Uuid::new_v4(),
+            "device_token":URL_SAFE_NO_PAD.encode([7;32]),
+            "access_grant":{"mode":"full_current_account_v1","grant_id":Uuid::new_v4(),
+                "epoch":1,"client_id_digest":"a".repeat(64)}
+        })).unwrap()
+    }
+
+    #[test]
+    fn shared_state_requires_local_consent_and_exact_member_revocation() -> Result<()> {
+        let pair = pair();
+        let mut state = NativeShareState::default();
+        let stamp = FamilyStamp {
+            device_id: pair.device_id(),
+            access_grant: pair.access_grant().clone(),
+            session_generation: Uuid::new_v4(),
+        };
+        state.start(stamp.clone())?;
+        let request = SharedSpaceConsentRequest {
+            request_id: Uuid::new_v4(),
+            owner_account_id: Uuid::new_v4(),
+            space_id: Uuid::new_v4(),
+            space_name: "Synthetic space".into(),
+            share_epoch: Uuid::new_v4(),
+            stamp: stamp.clone(),
+        };
+        let forged = SharedDeviceConsent {
+            device_id: pair.device_id(),
+            owner_account_id: request.owner_account_id,
+            space_id: request.space_id,
+            share_epoch: request.share_epoch,
+            local_consent_id: Uuid::new_v4(),
+            access_grant: pair.access_grant().clone(),
+        };
+        let mut binding = SharedFamilyBinding {
+            stamp: stamp.clone(),
+            consent: forged,
+            actor: RuntimeFamilyAuthority {
+                account_id: Uuid::new_v4(),
+                client_id_digest: [8;32],
+                oauth_family_id: Uuid::new_v4(),
+            },
+            member_epoch: Uuid::new_v4(),
+            lease_id: Uuid::new_v4(),
+        };
+        assert!(state.open(&pair,binding.clone(),1).is_err());
+        assert!(state.approve_locally(&pair, &request, |_| anyhow::bail!("write failed")).is_err());
+        assert!(state.local_receipts().is_empty());
+        let decision = state.approve_locally(&pair,&request, |_| Ok(()))?;
+        assert!(decision.matches_request(&request));
+        assert!(state.open(&pair,binding.clone(),1).is_err());
+        let SharedSpaceConsentDecision::Approved{consent,..}=decision else { unreachable!() };
+        binding.consent=consent.clone();
+        state.open(&pair,binding.clone(),1)?;
+        assert!(state.permits(&binding));
+        let mut sibling=binding.clone();
+        sibling.actor.account_id=Uuid::new_v4();
+        sibling.member_epoch=Uuid::new_v4();
+        sibling.lease_id=Uuid::new_v4();
+        state.open(&pair,sibling.clone(),2)?;
+        assert_eq!(state.revoke_member(&consent,&stamp,binding.actor.account_id,binding.member_epoch)?,vec![binding.lease_id]);
+        assert!(!state.permits(&binding));
+        assert!(state.permits(&sibling));
+        binding.lease_id=Uuid::new_v4();
+        assert!(state.open(&pair,binding.clone(),3).is_err());
+        let revoked = state.revoke_space(&consent, |_| anyhow::bail!("write failed"))?;
+        assert_eq!(revoked.cancel, vec![sibling.lease_id]);
+        assert!(!revoked.persisted);
+        assert!(!state.permits(&sibling));
+        assert!(state.approve_locally(&pair,&request, |_| Ok(())).is_err());
+        Ok(())
+    }
+}

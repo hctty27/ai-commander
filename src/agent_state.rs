@@ -83,6 +83,17 @@ pub const WEB_UPDATE_CONSENT_FILE: &str = "web-update-consent";
 pub const WEB_UPDATE_CONSENT_LIMIT: u64 = 68;
 
 impl OsUserPairRecord {
+    // Private native receipt binding. Never returned to the Cloud or written
+    // to logs. Re-pairing, changed OS subject, or changed grant invalidates it.
+    pub(crate) fn shared_space_pairing_commitment(&self) -> anyhow::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::new()
+            .chain_update(b"ai-commander/shared-space-consent/v1\0")
+            .chain_update(self.private_bytes(&self.local_receipt)?)
+            .finalize()
+            .into())
+    }
+
     // Bind an explicit opt-in record to the entire credential and OS grant.
     // The executable hash is intentionally excluded so an upgrade keeps it.
     pub fn web_update_decision(&self, enabled: bool) -> anyhow::Result<Vec<u8>> {

@@ -38,6 +38,68 @@ impl SharedDeviceConsent {
     }
 }
 
+/// The Cloud may request a one-time local decision, never manufacture it.
+/// The native UI displays the exact space name and existing OS privilege scope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSpaceConsentRequest {
+    pub request_id: Uuid,
+    pub owner_account_id: Uuid,
+    pub space_id: Uuid,
+    pub space_name: String,
+    pub share_epoch: Uuid,
+    pub stamp: FamilyStamp,
+}
+
+impl SharedSpaceConsentRequest {
+    pub fn valid(&self) -> bool {
+        !self.request_id.is_nil()
+            && !self.owner_account_id.is_nil()
+            && !self.space_id.is_nil()
+            && !self.share_epoch.is_nil()
+            && self.stamp.valid()
+            && !self.space_name.trim().is_empty()
+            && self.space_name.chars().count() <= 80
+            && !self.space_name.chars().any(char::is_control)
+    }
+
+    pub fn matches_consent(&self, consent: &SharedDeviceConsent) -> bool {
+        self.valid()
+            && consent.matches_device(&self.stamp)
+            && consent.owner_account_id == self.owner_account_id
+            && consent.space_id == self.space_id
+            && consent.share_epoch == self.share_epoch
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum SharedSpaceConsentDecision {
+    #[serde(rename = "shared_space_consent_approved_v1")]
+    Approved {
+        request_id: Uuid,
+        consent: SharedDeviceConsent,
+    },
+    #[serde(rename = "shared_space_consent_declined_v1")]
+    Declined { request_id: Uuid },
+    #[serde(rename = "shared_space_consent_revoked_v1")]
+    Revoked { consent: SharedDeviceConsent },
+}
+
+impl SharedSpaceConsentDecision {
+    pub fn matches_request(&self, request: &SharedSpaceConsentRequest) -> bool {
+        request.valid()
+            && match self {
+                Self::Approved {
+                    request_id,
+                    consent,
+                } => *request_id == request.request_id && request.matches_consent(consent),
+                Self::Declined { request_id } => *request_id == request.request_id,
+                Self::Revoked { .. } => false,
+            }
+    }
+}
+
 // A delegated actor always retains their original identity/family. The owner
 // identity is only part of the share binding, never a substitute credential.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -97,12 +159,30 @@ pub enum SharedSpaceFrame {
     },
     #[serde(rename = "shared_space_withdraw_v1")]
     Withdraw { binding: SharedFamilyBinding },
+    #[serde(rename = "shared_space_revoke_member_v1")]
+    RevokeMember {
+        consent: SharedDeviceConsent,
+        stamp: FamilyStamp,
+        account_id: Uuid,
+        member_epoch: Uuid,
+    },
 }
 impl SharedSpaceFrame {
     pub fn valid(&self) -> bool {
         match self {
             Self::Open { binding, sequence } => binding.valid() && *sequence > 0,
             Self::Withdraw { binding } => binding.valid(),
+            Self::RevokeMember {
+                consent,
+                stamp,
+                account_id,
+                member_epoch,
+            } => {
+                consent.matches_device(stamp)
+                    && !account_id.is_nil()
+                    && *account_id != consent.owner_account_id
+                    && !member_epoch.is_nil()
+            }
         }
     }
 }
