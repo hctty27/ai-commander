@@ -83,7 +83,10 @@ impl LocalPrompt {
         self.version == 1
             && !self.ticket.is_nil()
             && self.request.valid()
-            && self.expires.checked_sub(now).is_some_and(|n| n > 0 && n <= TTL.as_secs())
+            && self
+                .expires
+                .checked_sub(now)
+                .is_some_and(|n| n > 0 && n <= TTL.as_secs())
     }
 }
 
@@ -120,12 +123,18 @@ fn read_json<T: serde::de::DeserializeOwned>(
     let Some(bytes) = files.read(record)? else {
         return Ok(None);
     };
-    ensure!(bytes.len() <= record.limit(), "private shared-space file too large");
+    ensure!(
+        bytes.len() <= record.limit(),
+        "private shared-space file too large"
+    );
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 fn write_json<T: Serialize>(files: &impl PrivateFiles, record: Record, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= record.limit(), "private shared-space file too large");
+    ensure!(
+        bytes.len() <= record.limit(),
+        "private shared-space file too large"
+    );
     files.write(record, &bytes)
 }
 
@@ -166,24 +175,36 @@ fn issue(files: &impl PrivateFiles, request: &SharedSpaceConsentRequest) -> Resu
     let prompt = LocalPrompt {
         version: 1,
         ticket: Uuid::new_v4(),
-        expires: wall_now()?.checked_add(TTL.as_secs()).ok_or_else(|| anyhow::anyhow!("consent request expiry overflow"))?,
+        expires: wall_now()?
+            .checked_add(TTL.as_secs())
+            .ok_or_else(|| anyhow::anyhow!("consent request expiry overflow"))?,
         request: request.clone(),
     };
     write_json(files, Record::Pending, &Some(&prompt))?;
-    Ok(LocalTicket { prompt, issued, consumed: false })
+    Ok(LocalTicket {
+        prompt,
+        issued,
+        consumed: false,
+    })
 }
 fn read_decision(
     files: &impl PrivateFiles,
     request: &SharedSpaceConsentRequest,
     ticket: &mut LocalTicket,
 ) -> Result<Option<bool>> {
-    ensure!(!ticket.consumed && &ticket.prompt.request == request, "invalid or used local consent ticket");
+    ensure!(
+        !ticket.consumed && &ticket.prompt.request == request,
+        "invalid or used local consent ticket"
+    );
     ensure!(
         ticket.issued.elapsed() < TTL && ticket.prompt.live(wall_now()?),
         "local consent ticket expired"
     );
     let pending: Option<Option<LocalPrompt>> = read_json(files, Record::Pending)?;
-    ensure!(pending.flatten().as_ref() == Some(&ticket.prompt), "local consent ticket was cancelled or replaced");
+    ensure!(
+        pending.flatten().as_ref() == Some(&ticket.prompt),
+        "local consent ticket was cancelled or replaced"
+    );
     let previous: Option<Decision> = read_json(files, Record::Decision)?;
     let Some(decision) = previous.filter(|d| d.version == 1 && d.prompt == ticket.prompt) else {
         return Ok(None);
@@ -203,14 +224,20 @@ impl PromptMailbox {
     /// and pairing guards. This constructor checks the installed image and
     /// owner-private native state before every filesystem operation.
     pub fn open(prefix: &Path) -> Result<Self> {
-        Ok(Self { files: platform::Files::open(prefix)? })
+        Ok(Self {
+            files: platform::Files::open(prefix)?,
+        })
     }
 
     pub fn publish(&self, request: &SharedSpaceConsentRequest) -> Result<LocalTicket> {
         issue(&self.files, request)
     }
 
-    pub fn poll(&self, request: &SharedSpaceConsentRequest, ticket: &mut LocalTicket) -> Result<Option<bool>> {
+    pub fn poll(
+        &self,
+        request: &SharedSpaceConsentRequest,
+        ticket: &mut LocalTicket,
+    ) -> Result<Option<bool>> {
         read_decision(&self.files, request, ticket)
     }
 
@@ -233,19 +260,29 @@ impl PromptMailbox {
         }
     }
     pub fn save_receipts(&self, receipts: &[LocalShareReceipt]) -> Result<()> {
-        write_json(&self.files, Record::Receipts, &ReceiptFile {
-            version: 1,
-            receipts: receipts.to_vec(),
-        })
+        write_json(
+            &self.files,
+            Record::Receipts,
+            &ReceiptFile {
+                version: 1,
+                receipts: receipts.to_vec(),
+            },
+        )
     }
 }
 
 #[cfg(windows)]
-pub fn tray_pending(prefix: &crate::agent_state::WindowsInstallPrefix) -> Result<Option<LocalPrompt>> {
+pub fn tray_pending(
+    prefix: &crate::agent_state::WindowsInstallPrefix,
+) -> Result<Option<LocalPrompt>> {
     current_pending(prefix)
 }
 #[cfg(windows)]
-pub fn tray_decide(prefix: &crate::agent_state::WindowsInstallPrefix, displayed: &LocalPrompt, approved: bool) -> Result<()> {
+pub fn tray_decide(
+    prefix: &crate::agent_state::WindowsInstallPrefix,
+    displayed: &LocalPrompt,
+    approved: bool,
+) -> Result<()> {
     local_decide(prefix, displayed, approved)
 }
 
@@ -263,9 +300,20 @@ pub fn linux_confirm(prefix: &Path) -> Result<()> {
     };
     let r = prompt.request();
     let mut out = io::stdout().lock();
-    writeln!(out, "Allow access to this device from shared space: {}?", prompt.space_label())?;
-    writeln!(out, "Space ID: {}\nOwner account: {}\nDevice ID: {}", r.space_id, r.owner_account_id, r.stamp.device_id)?;
-    writeln!(out, "This lets authorized space members use the currently installed OS account's permissions (including commands and files).")?;
+    writeln!(
+        out,
+        "Allow access to this device from shared space: {}?",
+        prompt.space_label()
+    )?;
+    writeln!(
+        out,
+        "Space ID: {}\nOwner account: {}\nDevice ID: {}",
+        r.space_id, r.owner_account_id, r.stamp.device_id
+    )?;
+    writeln!(
+        out,
+        "This lets authorized space members use the currently installed OS account's permissions (including commands and files)."
+    )?;
     writeln!(out, "Access mode: {}", r.stamp.access_grant.mode().as_str())?;
     write!(out, "Type yes to approve, or no to decline: ")?;
     out.flush()?;
@@ -277,14 +325,20 @@ pub fn linux_confirm(prefix: &Path) -> Result<()> {
         _ => anyhow::bail!("No decision recorded"),
     };
     local_decide(&mailbox.files, &prompt, approved)?;
-    writeln!(out, "Local decision recorded; waiting for the running Agent to verify it.")?;
+    writeln!(
+        out,
+        "Local decision recorded; waiting for the running Agent to verify it."
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ai_commander_protocol::{runtime_family::FamilyStamp, wire::{AccessGrant, AccessMode}};
+    use ai_commander_protocol::{
+        runtime_family::FamilyStamp,
+        wire::{AccessGrant, AccessMode},
+    };
     use std::cell::RefCell;
     #[derive(Default)]
     struct Memory(RefCell<std::collections::HashMap<&'static str, Vec<u8>>>);
@@ -306,9 +360,15 @@ mod tests {
             share_epoch: Uuid::new_v4(),
             stamp: FamilyStamp {
                 device_id: Uuid::new_v4(),
-                access_grant: AccessGrant::new(AccessMode::FullCurrentAccountV1, Uuid::new_v4(), 1, "a".repeat(64)).unwrap(),
+                access_grant: AccessGrant::new(
+                    AccessMode::FullCurrentAccountV1,
+                    Uuid::new_v4(),
+                    1,
+                    "a".repeat(64),
+                )
+                .unwrap(),
                 session_generation: Uuid::new_v4(),
-            }
+            },
         }
     }
 
@@ -367,7 +427,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn actual_private_mailbox_requires_installed_identity_and_refuses_links() -> Result<()> {
-        use std::{fs, os::unix::fs::{DirBuilderExt, PermissionsExt}, process::Command};
+        use std::{
+            fs,
+            os::unix::fs::{DirBuilderExt, PermissionsExt},
+            process::Command,
+        };
         let root = unsafe { libc::geteuid() } == 0;
         let home = crate::os_user_identity::actual_home(root)?;
         let prefix = home.join(format!(".aic-share-test-{}", Uuid::new_v4()));
@@ -376,8 +440,18 @@ mod tests {
             let agent = prefix.join("agent");
             fs::copy(std::env::current_exe()?, &agent)?;
             fs::set_permissions(&agent, fs::Permissions::from_mode(0o700))?;
-            ensure!(PromptMailbox::open(&prefix).is_err(), "non-installed executable was accepted");
-            let result = Command::new(agent).args(["--ignored", "--exact", "shared_space_prompt::tests::linux_fixture_child"]).env("AIC_PRIVATE_SHARE_FIXTURE", &prefix).status()?;
+            ensure!(
+                PromptMailbox::open(&prefix).is_err(),
+                "non-installed executable was accepted"
+            );
+            let result = Command::new(agent)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "shared_space_prompt::tests::linux_fixture_child",
+                ])
+                .env("AIC_PRIVATE_SHARE_FIXTURE", &prefix)
+                .status()?;
             ensure!(result.success(), "native private mailbox fixture failed");
             Ok(())
         })();
@@ -390,7 +464,10 @@ mod tests {
     #[ignore]
     fn linux_fixture_child() -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let prefix = std::path::PathBuf::from(std::env::var_os("AIC_PRIVATE_SHARE_FIXTURE").ok_or_else(|| anyhow::anyhow!("missing synthetic fixture"))?);
+        let prefix = std::path::PathBuf::from(
+            std::env::var_os("AIC_PRIVATE_SHARE_FIXTURE")
+                .ok_or_else(|| anyhow::anyhow!("missing synthetic fixture"))?,
+        );
         let mailbox = PromptMailbox::open(&prefix)?;
         exercise(&mailbox.files)?;
         mailbox.save_receipts(&[])?;

@@ -71,17 +71,18 @@ mod gui {
                 AdjustWindowRectEx, AppendMenuW, BS_DEFPUSHBUTTON, CreatePopupMenu,
                 CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow,
                 DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetMenuItemCount,
-                GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW, GetSystemMetrics, InsertMenuW,
-                IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW, IsWindow, KillTimer,
-                LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MENUITEMINFOW,
-                MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MessageBoxW,
-                PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-                SM_CYSMICON, SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
-                SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
-                TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-                WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
-                WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
-                WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+                GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW, GetSystemMetrics,
+                IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, InsertMenuW, IsDialogMessageW, IsWindow,
+                KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK,
+                MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG,
+                MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+                SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOWNORMAL, SendMessageW,
+                SetForegroundWindow, SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow,
+                TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+                WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+                WM_NCDESTROY, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT, WM_TIMER,
+                WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU,
+                WS_TABSTOP, WS_VISIBLE,
             },
         },
     };
@@ -1131,14 +1132,19 @@ mod gui {
                 && self.share_prompt.is_none()
         }
         fn pending_share(&self) -> Option<LocalPrompt> {
-            if !self.can_share() { return None; }
+            if !self.can_share() {
+                return None;
+            }
             let prompt = shared_space_prompt::tray_pending(&self.prefix).ok()??;
             let held = self.prefix.dormant_pair_record().ok()?;
             let pair: OsUserPairRecord = serde_json::from_slice(held.bytes()).ok()?;
-            pair.validate_local_binding(&self.launch.os_user_grant).ok()?;
+            pair.validate_local_binding(&self.launch.os_user_grant)
+                .ok()?;
             self.prefix.recheck_dormant_pair(&held).ok()?;
             let stamp = &prompt.request().stamp;
-            if stamp.device_id != pair.device_id() || &stamp.access_grant != pair.access_grant() { return None; }
+            if stamp.device_id != pair.device_id() || &stamp.access_grant != pair.access_grant() {
+                return None;
+            }
             Some(prompt)
         }
         fn ask_pair_action(&mut self, action: PairAction) {
@@ -1154,9 +1160,13 @@ mod gui {
             }
         }
         fn decide_share(&mut self, approved: bool) {
-            let Some(prompt) = self.share_prompt.take() else { return; };
-            self.share_notice = Some(self.pending_share().as_ref() == Some(&prompt)
-                && shared_space_prompt::tray_decide(&self.prefix, &prompt, approved).is_ok());
+            let Some(prompt) = self.share_prompt.take() else {
+                return;
+            };
+            self.share_notice = Some(
+                self.pending_share().as_ref() == Some(&prompt)
+                    && shared_space_prompt::tray_decide(&self.prefix, &prompt, approved).is_ok(),
+            );
         }
         fn accept_or_cancel_pair(&mut self) {
             if self.share_prompt.is_some() {
@@ -1188,7 +1198,13 @@ mod gui {
         fn view(&self) -> PairView {
             if let Some(prompt) = &self.share_prompt {
                 let r = prompt.request();
-                return PairView::ShareConfirm(format!("{}\nSpace: {}\nOwner: {}\nMode: {}", prompt.space_label(), r.space_id, r.owner_account_id, r.stamp.access_grant.mode().as_str()));
+                return PairView::ShareConfirm(format!(
+                    "{}\nSpace: {}\nOwner: {}\nMode: {}",
+                    prompt.space_label(),
+                    r.space_id,
+                    r.owner_account_id,
+                    r.stamp.access_grant.mode().as_str()
+                ));
             }
             if let Some(recorded) = self.share_notice {
                 return PairView::ShareNotice(recorded);
@@ -1761,13 +1777,13 @@ mod gui {
         if draw.control_type != 4 {
             return false;
         }
-        let panel =
-            PANEL.with(|slot| {
-                slot.borrow().as_ref().and_then(|p| {
-                    (p.custom_buttons && (draw.hwnd == p.close || draw.hwnd == p.action || draw.hwnd == p.decline))
-                        .then_some((p.hover == draw.hwnd, p.dark_brush, p.body_font))
-                })
-            });
+        let panel = PANEL.with(|slot| {
+            slot.borrow().as_ref().and_then(|p| {
+                (p.custom_buttons
+                    && (draw.hwnd == p.close || draw.hwnd == p.action || draw.hwnd == p.decline))
+                    .then_some((p.hover == draw.hwnd, p.dark_brush, p.body_font))
+            })
+        });
         let Some((hover, dark, font)) = panel else {
             return false;
         };
@@ -1844,19 +1860,27 @@ mod gui {
         if msg.message != 0x0100 {
             return false;
         } // WM_KEYDOWN
-        let handles =
-            PANEL.with(|slot| slot.borrow().as_ref().map(|p| (p.hwnd, p.close, p.action, p.decline)));
+        let handles = PANEL.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|p| (p.hwnd, p.close, p.action, p.decline))
+        });
         let Some((panel, close, action, decline)) = handles else {
             return false;
         };
         let focus = unsafe { GetFocus() };
-        if msg.wParam == 0x0d && !focus.is_null() && (focus == close || focus == action || focus == decline) {
+        if msg.wParam == 0x0d
+            && !focus.is_null()
+            && (focus == close || focus == action || focus == decline)
+        {
             unsafe {
                 SendMessageW(focus, 0x00f5, 0, 0);
             } // BM_CLICK
             return true;
         }
-        if msg.wParam == 0x1b && (focus == panel || focus == close || focus == action || focus == decline) {
+        if msg.wParam == 0x1b
+            && (focus == panel || focus == close || focus == action || focus == decline)
+        {
             unsafe {
                 SendMessageW(panel, WM_COMMAND, IDCANCEL as WPARAM, 0);
             }
@@ -1972,12 +1996,20 @@ mod gui {
             ),
             PairView::ShareNotice(true) => (
                 choose(zh, "Local decision recorded", "本机选择已记录"),
-                choose(zh, "Waiting for the running Agent to verify your decision.", "等待运行中的 Agent 验证本机选择。"),
+                choose(
+                    zh,
+                    "Waiting for the running Agent to verify your decision.",
+                    "等待运行中的 Agent 验证本机选择。",
+                ),
                 "",
             ),
             PairView::ShareNotice(false) => (
                 choose(zh, "Sharing request unavailable", "共享申请已失效"),
-                choose(zh, "No approval recorded. Review a current request from the tray again.", "未记录授权。请从托盘重新查看当前申请。"),
+                choose(
+                    zh,
+                    "No approval recorded. Review a current request from the tray again.",
+                    "未记录授权。请从托盘重新查看当前申请。",
+                ),
                 "",
             ),
             PairView::ShareConfirm(identities) => (
@@ -2002,14 +2034,31 @@ mod gui {
                 help,
                 wide(choose(
                     zh,
-                    if matches!(view, PairView::ShareConfirm(_)) { "Members can use your OS account: commands and files." } else { "Pairing changes require your local confirmation." },
-                    if matches!(view, PairView::ShareConfirm(_)) { "空间成员可使用当前系统账户的命令和文件权限。" } else { "修改配对需要你在本机明确确认。" },
+                    if matches!(view, PairView::ShareConfirm(_)) {
+                        "Members can use your OS account: commands and files."
+                    } else {
+                        "Pairing changes require your local confirmation."
+                    },
+                    if matches!(view, PairView::ShareConfirm(_)) {
+                        "空间成员可使用当前系统账户的命令和文件权限。"
+                    } else {
+                        "修改配对需要你在本机明确确认。"
+                    },
                 ))
                 .as_ptr(),
             );
             SetWindowTextW(action, wide(button).as_ptr());
             ShowWindow(action, if button.is_empty() { 0 } else { SW_SHOWNORMAL });
-            if !decline.is_null() { ShowWindow(decline, if matches!(view, PairView::ShareConfirm(_)) { SW_SHOWNORMAL } else { 0 }); }
+            if !decline.is_null() {
+                ShowWindow(
+                    decline,
+                    if matches!(view, PairView::ShareConfirm(_)) {
+                        SW_SHOWNORMAL
+                    } else {
+                        0
+                    },
+                );
+            }
         }
     }
     fn update_visible() -> bool {
@@ -2154,11 +2203,15 @@ mod gui {
                 let sharing = controller.share_prompt.is_some();
                 controller.accept_or_cancel_pair();
                 sharing
-            } else { false }
+            } else {
+                false
+            }
         });
         if sharing {
             let view = CONTROLLER.with(|slot| slot.borrow().as_ref().map(Controller::view));
-            if let Some(view) = view { update_pair_panel(&view); }
+            if let Some(view) = view {
+                update_pair_panel(&view);
+            }
         }
     }
     unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2170,7 +2223,9 @@ mod gui {
                     c.decide_share(false);
                     Some(c.view())
                 });
-                if let Some(view) = view { update_pair_panel(&view); }
+                if let Some(view) = view {
+                    update_pair_panel(&view);
+                }
                 0
             }
             WM_COMMAND if (wp & 0xffff) == PAIR_ACTION => {
@@ -2313,7 +2368,11 @@ mod gui {
             "Could not register status panel."
         );
         let dpi = owner_dpi(owner);
-        let share_layout = CONTROLLER.with(|slot| slot.borrow().as_ref().is_some_and(|c| c.share_prompt.is_some() || c.share_notice.is_some()));
+        let share_layout = CONTROLLER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|c| c.share_prompt.is_some() || c.share_notice.is_some())
+        });
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut bounds = RECT {
             left: 0,
@@ -2440,7 +2499,12 @@ mod gui {
                 ),
                 0,
                 105,
-                (24, if share_layout { 342 } else { 204 }, 412, if share_layout { 36 } else { 28 }),
+                (
+                    24,
+                    if share_layout { 342 } else { 204 },
+                    412,
+                    if share_layout { 36 } else { 28 },
+                ),
                 dpi,
                 panel.body_font,
             )?;
@@ -2458,7 +2522,16 @@ mod gui {
                 ShowWindow(panel.action, 0);
             }
             if share_layout {
-                panel.decline = child_control(hwnd, "BUTTON", choose(zh, "Decline", "拒绝"), button_style(panel.custom_buttons, false) | WS_TABSTOP, SHARE_DECLINE, (24, 384, 114, 30), dpi, panel.body_font)?;
+                panel.decline = child_control(
+                    hwnd,
+                    "BUTTON",
+                    choose(zh, "Decline", "拒绝"),
+                    button_style(panel.custom_buttons, false) | WS_TABSTOP,
+                    SHARE_DECLINE,
+                    (24, 384, 114, 30),
+                    dpi,
+                    panel.body_font,
+                )?;
             }
             panel.close = child_control(
                 hwnd,
@@ -2491,9 +2564,19 @@ mod gui {
         Ok(hwnd)
     }
     fn show_panel(owner: HWND, status: u8) -> Result<HWND> {
-        let share_layout = CONTROLLER.with(|slot| slot.borrow().as_ref().is_some_and(|c| c.share_prompt.is_some()));
-        let different = PANEL.with(|slot| slot.borrow().as_ref().is_some_and(|p| p.share_layout != share_layout));
-        if different { close_panel(); }
+        let share_layout = CONTROLLER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|c| c.share_prompt.is_some())
+        });
+        let different = PANEL.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|p| p.share_layout != share_layout)
+        });
+        if different {
+            close_panel();
+        }
         let existing = panel_hwnd().filter(|h| unsafe { IsWindow(*h) != 0 });
         let hwnd = if let Some(hwnd) = existing {
             hwnd
@@ -2733,13 +2816,20 @@ mod gui {
                 .map(|c| (c.pair, !c.can_pair_action(PairAction::Status)))
                 .unwrap_or((PairState::Unknown, true))
         });
-        let share = CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Controller::pending_share));
+        let share =
+            CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Controller::pending_share));
         let result = create_tray_menu(chinese(), pair, busy);
         match result {
             Ok((menu, bitmap)) => unsafe {
                 if share.is_some() {
                     let label = wide(choose(chinese(), "Review sharing request", "查看共享申请"));
-                    let _ = InsertMenuW(menu, 2, MF_BYPOSITION | MF_STRING, SHARE_DEVICE, label.as_ptr());
+                    let _ = InsertMenuW(
+                        menu,
+                        2,
+                        MF_BYPOSITION | MF_STRING,
+                        SHARE_DEVICE,
+                        label.as_ptr(),
+                    );
                 }
                 let mut point: POINT = std::mem::zeroed();
                 GetCursorPos(&mut point);

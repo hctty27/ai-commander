@@ -36,10 +36,13 @@ impl PrivateFiles for Files {
 // It cannot grant; the exact runtime consumes its own ticket once.
 impl PrivateFiles for WindowsInstallPrefix {
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>> {
-        self.read_shared_space_record(record)
+        self.read_shared_space_record(record.name())
     }
     fn write(&self, record: Record, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.len() <= record.limit(), "shared-space record exceeds size bound");
-        self.write_shared_space_record(record, bytes)
+        ensure!(
+            bytes.len() <= record.limit(),
+            "shared-space record exceeds size bound"
+        );
+        self.write_shared_space_record(record.name(), bytes)
     }
 }
