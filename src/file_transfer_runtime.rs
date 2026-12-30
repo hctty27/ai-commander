@@ -12,6 +12,9 @@ use crate::{
         FileTransferState, file_transfer_sequence,
     },
 };
+use ai_commander_protocol::shared_file_transfer::{
+    SharedTransferBinaryChunk, SharedTransferBinding,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -29,6 +32,7 @@ const MAX_RETIRED_TRANSFERS: usize = 256;
 pub(crate) enum TransferInput {
     Control(FileTransferRequest),
     Binary(Message),
+    SharedBinary(Message),
 }
 impl TransferInput {
     pub(crate) fn context(&self, extended: bool) -> Result<FileTransferContext> {
@@ -42,6 +46,15 @@ impl TransferInput {
                     "unexpected transfer binary direction"
                 );
                 Ok(chunk.context)
+            }
+            Self::SharedBinary(Message::Binary(raw)) => {
+                ensure!(extended, "shared binary requires transfer v2");
+                let shared = SharedTransferBinaryChunk::decode(raw).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    shared.chunk.kind == FileTransferBinaryKind::WriteChunk,
+                    "unexpected delegated binary direction"
+                );
+                Ok(shared.chunk.context)
             }
             _ => anyhow::bail!("unexpected transfer input"),
         }
@@ -74,6 +87,7 @@ impl TransferPacket {
 }
 struct Active {
     id: Uuid,
+    shared: Option<SharedTransferBinding>,
     kernel: Arc<Mutex<TransferKernel>>,
     flag: Arc<AtomicBool>,
     progress: Arc<TransferProgress>,
@@ -134,6 +148,11 @@ impl Active {
         Ok(())
     }
 }
+struct Retired {
+    shared: Option<SharedTransferBinding>,
+    status: Option<Reply>,
+}
+
 pub(crate) struct TransferRuntime {
     local: ValidatedOsUserLaunch,
     local_ip: Option<IpAddr>,
@@ -141,7 +160,7 @@ pub(crate) struct TransferRuntime {
     public_direct_allowed: bool,
     extended: bool,
     active: Option<Active>,
-    retired: HashMap<Uuid, Option<Reply>>,
+    retired: HashMap<Uuid, Retired>,
     requests: HashSet<Uuid>,
     last_request: u64,
     last_transfer: u64,
@@ -202,6 +221,35 @@ impl TransferRuntime {
     pub(crate) fn active_id(&self) -> Option<Uuid> {
         self.active.as_ref().map(|a| a.id)
     }
+    pub(crate) fn active_shared_binding(&self) -> Option<&SharedTransferBinding> {
+        self.active.as_ref()?.shared.as_ref()
+    }
+    pub(crate) fn binding_for_binary(&self, raw: &[u8]) -> Result<SharedTransferBinding> {
+        let chunk = SharedTransferBinaryChunk::decode(raw).map_err(anyhow::Error::msg)?;
+        let binding = self
+            .active_shared_binding()
+            .context("no delegated transfer stage")?;
+        ensure!(
+            chunk.matches(binding) && chunk.chunk.kind == FileTransferBinaryKind::WriteChunk,
+            "delegated transfer binary identity changed"
+        );
+        Ok(binding.clone())
+    }
+    /// Shared receipt/member loss stops only its exact active stage, never
+    /// an ordinary owner transfer or an unrelated shared binding.
+    pub(crate) fn cancel_shared_if(
+        &mut self,
+        denied: impl FnOnce(&SharedTransferBinding) -> bool,
+    ) -> Result<()> {
+        if let Some(active) = self.active.as_mut() {
+            if active.shared.as_ref().is_some_and(denied)
+                && active.state()? == FileTransferState::Active
+            {
+                active.stop()?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn expire(&mut self) -> Result<()> {
         if let Some(a) = self.active.as_mut() {
             if (if self.extended {
@@ -227,7 +275,48 @@ impl TransferRuntime {
         &mut self,
         input: &TransferInput,
         ctx: &FileTransferContext,
+        shared: Option<&SharedTransferBinding>,
     ) -> std::result::Result<(), Code> {
+        let opening = input
+            .operation()
+            .is_some_and(|op| matches!(op, Op::OpenRead { .. } | Op::OpenWrite { .. }));
+        if let Some(binding) = shared {
+            if !self.extended
+                || !binding.matches_context(ctx)
+                || input
+                    .operation()
+                    .is_some_and(|op| !binding.matches_operation(op))
+            {
+                return Err(Code::PermissionDenied);
+            }
+            match input {
+                TransferInput::SharedBinary(Message::Binary(raw)) => {
+                    let chunk =
+                        SharedTransferBinaryChunk::decode(raw).map_err(|_| Code::InvalidRequest)?;
+                    if !chunk.matches(binding)
+                        || chunk.chunk.kind != FileTransferBinaryKind::WriteChunk
+                    {
+                        return Err(Code::PermissionDenied);
+                    }
+                }
+                TransferInput::Control(_) => {}
+                _ => return Err(Code::PermissionDenied),
+            }
+        } else if matches!(input, TransferInput::SharedBinary(_)) {
+            return Err(Code::PermissionDenied);
+        }
+        // Transfer IDs are global to the physical socket. An existing ID
+        // never changes its ordinary/delegated authority, even after retirement.
+        let active = self.active.as_ref().filter(|a| a.id == ctx.transfer_id);
+        let retired = self.retired.get(&ctx.transfer_id);
+        if active.is_some_and(|a| a.shared.as_ref() != shared)
+            || retired.is_some_and(|a| a.shared.as_ref() != shared)
+        {
+            return Err(Code::PermissionDenied);
+        }
+        if shared.is_some() && !opening && active.is_none() && retired.is_none() {
+            return Err(Code::Stale);
+        }
         if self.extended {
             let request = file_transfer_sequence(ctx.request_id).ok_or(Code::InvalidRequest)?;
             if !ctx.capacity_sequence_ids() || request <= self.last_request {
@@ -299,7 +388,14 @@ impl TransferRuntime {
                         self.active = Some(prior);
                         return Err(Code::IoFailure);
                     }
-                    self.retired.insert(prior.id, prior.status().ok());
+                    let status = prior.status().ok();
+                    self.retired.insert(
+                        prior.id,
+                        Retired {
+                            shared: prior.shared,
+                            status,
+                        },
+                    );
                     if self.extended {
                         self.retired_order.push_back(prior.id);
                     }
@@ -313,6 +409,7 @@ impl TransferRuntime {
                 }
                 self.active = Some(Active {
                     id: ctx.transfer_id,
+                    shared: shared.cloned(),
                     kernel: Arc::new(Mutex::new(kernel)),
                     flag,
                     progress,
@@ -334,8 +431,9 @@ impl TransferRuntime {
         &mut self,
         input: TransferInput,
         ctx: FileTransferContext,
+        shared: Option<&SharedTransferBinding>,
     ) -> TransferPacket {
-        let result = self.execute_inner(input, &ctx);
+        let result = self.execute_inner(input, &ctx, shared);
         match result {
             Ok(packet) => packet,
             Err(error) => TransferPacket::error(ctx, error_code(&error)),
@@ -345,9 +443,13 @@ impl TransferRuntime {
         &mut self,
         input: TransferInput,
         ctx: &FileTransferContext,
+        shared: Option<&SharedTransferBinding>,
     ) -> Result<TransferPacket> {
         if let Some(retired) = self.retired.get(&ctx.transfer_id) {
-            let reply = match (input.operation(), retired) {
+            if retired.shared.as_ref() != shared {
+                return Ok(TransferPacket::error(ctx.clone(), Code::PermissionDenied));
+            }
+            let reply = match (input.operation(), &retired.status) {
                 (Some(Op::Status), Some(s)) => s.clone(),
                 (
                     Some(Op::Finish | Op::Cancel),
@@ -381,6 +483,9 @@ impl TransferRuntime {
             };
             return Ok(TransferPacket::error(ctx.clone(), code));
         };
+        if a.shared.as_ref() != shared {
+            return Ok(TransferPacket::error(ctx.clone(), Code::PermissionDenied));
+        }
         if (if self.extended {
             a.progress.expired()
         } else {
@@ -411,13 +516,22 @@ impl TransferRuntime {
                     let bytes = a.lock()?.read(offset, limit)?;
                     ensure!(!bytes.is_empty(), "transfer read offset at EOF");
                     return Ok(TransferPacket::Binary(
-                        FileTransferBinaryChunk::encode_with_capacity(
-                            FileTransferBinaryKind::ReadChunk,
-                            ctx,
-                            offset,
-                            &bytes,
-                            self.extended,
-                        )
+                        match shared {
+                            Some(binding) => SharedTransferBinaryChunk::encode(
+                                FileTransferBinaryKind::ReadChunk,
+                                binding,
+                                ctx,
+                                offset,
+                                &bytes,
+                            ),
+                            None => FileTransferBinaryChunk::encode_with_capacity(
+                                FileTransferBinaryKind::ReadChunk,
+                                ctx,
+                                offset,
+                                &bytes,
+                                self.extended,
+                            ),
+                        }
                         .map_err(anyhow::Error::msg)?,
                     ));
                 }
@@ -647,6 +761,21 @@ impl TransferRuntime {
                     }
                 }
             },
+            TransferInput::SharedBinary(Message::Binary(raw)) => {
+                a.ensure_idle()?;
+                let binding = shared.context("delegated binary lacks exact binding")?;
+                let chunk = SharedTransferBinaryChunk::decode(&raw).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    a.role == FileTransferRole::Destination
+                        && chunk.matches(binding)
+                        && chunk.chunk.kind == FileTransferBinaryKind::WriteChunk
+                        && chunk.chunk.context == *ctx,
+                    "delegated transfer data frame mismatch"
+                );
+                Reply::Ack {
+                    offset: a.lock()?.write(chunk.chunk.offset, chunk.chunk.payload)?,
+                }
+            }
             TransferInput::Binary(Message::Binary(raw)) => {
                 a.ensure_idle()?;
                 ensure!(

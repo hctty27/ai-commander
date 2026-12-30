@@ -100,15 +100,15 @@ fn peer(fd: RawFd) -> Result<libc::ucred> {
     Ok(value)
 }
 
-struct Owner {
+pub(crate) struct Owner {
     prefix: PathBuf,
-    dir: File,
+    pub(crate) dir: File,
     binary: File,
-    uid: u32,
+    pub(crate) uid: u32,
     gid: u32,
 }
 impl Owner {
-    fn open(prefix: &Path) -> Result<Self> {
+    pub(crate) fn open(prefix: &Path) -> Result<Self> {
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         ensure!(
             unsafe { libc::getuid() == uid && libc::getgid() == gid } && (uid == 0) == (gid == 0),
@@ -137,7 +137,7 @@ impl Owner {
         owner.revalidate()?;
         Ok(owner)
     }
-    fn revalidate(&self) -> Result<()> {
+    pub(crate) fn revalidate(&self) -> Result<()> {
         ensure!(
             unsafe {
                 libc::geteuid() == self.uid

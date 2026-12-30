@@ -25,6 +25,8 @@ mod gui {
             MappedArtifact, OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject,
         },
         local_policy::os_user::{LegacyScope, OsUserReceiptV3},
+        shared_space_local::LocalShareReceipt,
+        shared_space_prompt::{self, LocalPrompt},
     };
     use anyhow::{Context, Result, ensure};
     use serde::Deserialize;
@@ -71,16 +73,17 @@ mod gui {
                 CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow,
                 DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetMenuItemCount,
                 GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW, GetSystemMetrics,
-                IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW, IsWindow, KillTimer,
-                LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MENUITEMINFOW,
-                MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MessageBoxW,
-                PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-                SM_CYSMICON, SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
-                SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
-                TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-                WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
-                WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
-                WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+                IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, InsertMenuW, IsDialogMessageW, IsWindow,
+                KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK,
+                MENUITEMINFOW, MF_BYPOSITION, MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG,
+                MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+                SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOWNORMAL, SendMessageW,
+                SetForegroundWindow, SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow,
+                TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+                WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+                WM_NCDESTROY, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT, WM_TIMER,
+                WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU,
+                WS_TABSTOP, WS_VISIBLE,
             },
         },
     };
@@ -96,7 +99,10 @@ mod gui {
     const CHECK_PAIR: usize = 5;
     const CHECK_UPDATE: usize = 6;
     const FORCE_EXIT: usize = 7;
+    const SHARE_DEVICE: usize = 8;
+    const SHARE_REVOKE_BASE: usize = 1000;
     const PAIR_ACTION: usize = 106;
+    const SHARE_DECLINE: usize = 107;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CONNECTING: u8 = 0;
     const READY: u8 = 1;
@@ -812,6 +818,10 @@ mod gui {
         Confirm(PairAction),
         Waiting(PairAction),
         Code(String),
+        ShareConfirm(String),
+        ShareNotice(bool),
+        ShareRevokeConfirm(String),
+        ShareRevokeNotice(bool),
         Cancelling,
     }
     use ai_commander::tray_idle_control::{self, Outcome as IdleOutcome, Request as IdleRequest};
@@ -911,6 +921,10 @@ mod gui {
         pending: Option<PairAction>,
         control: Option<PairControl>,
         shown_pair: PairView,
+        share_prompt: Option<LocalPrompt>,
+        share_notice: Option<bool>,
+        share_revoke: Option<LocalShareReceipt>,
+        share_revoke_notice: Option<bool>,
         refresh_after_stop: bool,
         update_handoff: Option<bool>,
     }
@@ -938,6 +952,10 @@ mod gui {
                 pending: None,
                 control: None,
                 shown_pair: PairView::Idle(PairState::Unknown),
+                share_prompt: None,
+                share_notice: None,
+                share_revoke: None,
+                share_revoke_notice: None,
                 refresh_after_stop: false,
                 update_handoff: None,
             };
@@ -1104,6 +1122,8 @@ mod gui {
             !self.exiting
                 && self.idle_notice != Some(IdleNotice::Pending)
                 && self.confirm.is_none()
+                && self.share_prompt.is_none()
+                && self.share_revoke.is_none()
                 && self.pending.is_none()
                 && self.control.is_none()
                 && match action {
@@ -1114,8 +1134,63 @@ mod gui {
                     }
                 }
         }
+        fn can_share(&self) -> bool {
+            self.pair == PairState::Paired
+                && self.status.load(Ordering::Acquire) == READY
+                && self.can_pair_action(PairAction::Status)
+                && self.share_prompt.is_none()
+                && self.share_revoke.is_none()
+        }
+        fn pending_share(&self) -> Option<LocalPrompt> {
+            if !self.can_share() {
+                return None;
+            }
+            let prompt = shared_space_prompt::tray_pending(&self.prefix).ok()??;
+            let held = self.prefix.dormant_pair_record().ok()?;
+            let pair: OsUserPairRecord = serde_json::from_slice(held.bytes()).ok()?;
+            pair.validate_local_binding(&self.launch.os_user_grant)
+                .ok()?;
+            self.prefix.recheck_dormant_pair(&held).ok()?;
+            let stamp = &prompt.request().stamp;
+            if stamp.device_id != pair.device_id() || &stamp.access_grant != pair.access_grant() {
+                return None;
+            }
+            Some(prompt)
+        }
+        fn local_pair_for_shares(&self) -> Option<OsUserPairRecord> {
+            let held = self.prefix.dormant_pair_record().ok()?;
+            let pair: OsUserPairRecord = serde_json::from_slice(held.bytes()).ok()?;
+            pair.validate_local_binding(&self.launch.os_user_grant)
+                .ok()?;
+            self.prefix.recheck_dormant_pair(&held).ok()?;
+            Some(pair)
+        }
+
+        fn withdrawable_shares(&self) -> Vec<LocalShareReceipt> {
+            if self.pair != PairState::Paired || !self.can_pair_action(PairAction::Status) {
+                return Vec::new();
+            }
+            self.local_pair_for_shares()
+                .and_then(|pair| shared_space_prompt::tray_withdrawable(&self.prefix, &pair).ok())
+                .unwrap_or_default()
+        }
+
+        fn decide_share_revoke(&mut self) {
+            let Some(receipt) = self.share_revoke.take() else {
+                return;
+            };
+            self.share_revoke_notice = Some(
+                self.withdrawable_shares().iter().any(|r| r == &receipt)
+                    && self.local_pair_for_shares().is_some_and(|pair| {
+                        shared_space_prompt::tray_withdraw(&self.prefix, &pair, &receipt).is_ok()
+                    }),
+            );
+        }
+
         fn ask_pair_action(&mut self, action: PairAction) {
             if self.can_pair_action(action) {
+                self.share_notice = None;
+                self.share_revoke_notice = None;
                 if action == PairAction::Status {
                     if self.start_control(action).is_err() {
                         self.pair = PairState::Unknown;
@@ -1125,7 +1200,24 @@ mod gui {
                 }
             }
         }
+        fn decide_share(&mut self, approved: bool) {
+            let Some(prompt) = self.share_prompt.take() else {
+                return;
+            };
+            self.share_notice = Some(
+                self.pending_share().as_ref() == Some(&prompt)
+                    && shared_space_prompt::tray_decide(&self.prefix, &prompt, approved).is_ok(),
+            );
+        }
         fn accept_or_cancel_pair(&mut self) {
+            if self.share_revoke.is_some() {
+                self.decide_share_revoke();
+                return;
+            }
+            if self.share_prompt.is_some() {
+                self.decide_share(true);
+                return;
+            }
             if let Some(action) = self.confirm.take() {
                 if self.can_pair_action(action) {
                     self.pending = Some(action);
@@ -1138,6 +1230,10 @@ mod gui {
             }
         }
         fn dismiss_pair_panel(&mut self) {
+            self.share_prompt = None;
+            self.share_notice = None;
+            self.share_revoke = None;
+            self.share_revoke_notice = None;
             self.confirm = None;
             if self.pending == Some(PairAction::Repair) {
                 self.pending = None;
@@ -1147,6 +1243,30 @@ mod gui {
             }
         }
         fn view(&self) -> PairView {
+            if let Some(receipt) = &self.share_revoke {
+                return PairView::ShareRevokeConfirm(format!(
+                    "{}\nSpace: {}\nOwner: {}",
+                    shared_space_prompt::display_space_label(receipt.space_name()),
+                    receipt.consent().space_id,
+                    receipt.consent().owner_account_id
+                ));
+            }
+            if let Some(recorded) = self.share_revoke_notice {
+                return PairView::ShareRevokeNotice(recorded);
+            }
+            if let Some(prompt) = &self.share_prompt {
+                let r = prompt.request();
+                return PairView::ShareConfirm(format!(
+                    "{}\nSpace: {}\nOwner: {}\nMode: {}",
+                    prompt.space_label(),
+                    r.space_id,
+                    r.owner_account_id,
+                    r.stamp.access_grant.mode().as_str()
+                ));
+            }
+            if let Some(recorded) = self.share_notice {
+                return PairView::ShareNotice(recorded);
+            }
             if let Some(action) = self.confirm {
                 return PairView::Confirm(action);
             }
@@ -1552,6 +1672,7 @@ mod gui {
         detail: HWND,
         close: HWND,
         action: HWND,
+        decline: HWND,
         help: HWND,
         heading_font: HFONT,
         body_font: HFONT,
@@ -1559,6 +1680,7 @@ mod gui {
         dark_brush: HBRUSH,
         hover: HWND,
         custom_buttons: bool,
+        share_layout: bool,
     }
     impl Drop for StatusPanel {
         fn drop(&mut self) {
@@ -1713,13 +1835,13 @@ mod gui {
         if draw.control_type != 4 {
             return false;
         }
-        let panel =
-            PANEL.with(|slot| {
-                slot.borrow().as_ref().and_then(|p| {
-                    (p.custom_buttons && (draw.hwnd == p.close || draw.hwnd == p.action))
-                        .then_some((p.hover == draw.hwnd, p.dark_brush, p.body_font))
-                })
-            });
+        let panel = PANEL.with(|slot| {
+            slot.borrow().as_ref().and_then(|p| {
+                (p.custom_buttons
+                    && (draw.hwnd == p.close || draw.hwnd == p.action || draw.hwnd == p.decline))
+                    .then_some((p.hover == draw.hwnd, p.dark_brush, p.body_font))
+            })
+        });
         let Some((hover, dark, font)) = panel else {
             return false;
         };
@@ -1775,7 +1897,7 @@ mod gui {
             if !p.custom_buttons {
                 return None;
             }
-            let next = if at == p.close || at == p.action {
+            let next = if at == p.close || at == p.action || at == p.decline {
                 at
             } else {
                 null_mut()
@@ -1796,19 +1918,27 @@ mod gui {
         if msg.message != 0x0100 {
             return false;
         } // WM_KEYDOWN
-        let handles =
-            PANEL.with(|slot| slot.borrow().as_ref().map(|p| (p.hwnd, p.close, p.action)));
-        let Some((panel, close, action)) = handles else {
+        let handles = PANEL.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|p| (p.hwnd, p.close, p.action, p.decline))
+        });
+        let Some((panel, close, action, decline)) = handles else {
             return false;
         };
         let focus = unsafe { GetFocus() };
-        if msg.wParam == 0x0d && (focus == close || focus == action) {
+        if msg.wParam == 0x0d
+            && !focus.is_null()
+            && (focus == close || focus == action || focus == decline)
+        {
             unsafe {
                 SendMessageW(focus, 0x00f5, 0, 0);
             } // BM_CLICK
             return true;
         }
-        if msg.wParam == 0x1b && (focus == panel || focus == close || focus == action) {
+        if msg.wParam == 0x1b
+            && (focus == panel || focus == close || focus == action || focus == decline)
+        {
             unsafe {
                 SendMessageW(panel, WM_COMMAND, IDCANCEL as WPARAM, 0);
             }
@@ -1820,9 +1950,9 @@ mod gui {
         let handles = PANEL.with(|slot| {
             slot.borrow()
                 .as_ref()
-                .map(|p| (p.state, p.detail, p.help, p.action, p.zh))
+                .map(|p| (p.state, p.detail, p.help, p.action, p.decline, p.zh))
         });
-        let Some((state, detail, help, action, zh)) = handles else {
+        let Some((state, detail, help, action, decline, zh)) = handles else {
             return;
         };
         let (label, description, button): (&str, &str, &str) = match view {
@@ -1922,6 +2052,48 @@ mod gui {
                 ),
                 choose(zh, "Cancel pairing", "取消配对"),
             ),
+            PairView::ShareNotice(true) => (
+                choose(zh, "Local decision recorded", "本机选择已记录"),
+                choose(
+                    zh,
+                    "Waiting for the running Agent to verify your decision.",
+                    "等待运行中的 Agent 验证本机选择。",
+                ),
+                "",
+            ),
+            PairView::ShareNotice(false) => (
+                choose(zh, "Sharing request unavailable", "共享申请已失效"),
+                choose(
+                    zh,
+                    "No approval recorded. Review a current request from the tray again.",
+                    "未记录授权。请从托盘重新查看当前申请。",
+                ),
+                "",
+            ),
+            PairView::ShareRevokeConfirm(identities) => (
+                choose(zh, "Revoke device sharing?", "撤销设备共享？"),
+                identities.as_str(),
+                choose(zh, "Revoke sharing", "撤销共享"),
+            ),
+            PairView::ShareRevokeNotice(true) => (
+                choose(zh, "Local withdrawal recorded", "本机撤销已记录"),
+                choose(
+                    zh,
+                    "Cloud synchronization may be pending.",
+                    "云端同步可能尚未完成。",
+                ),
+                "",
+            ),
+            PairView::ShareRevokeNotice(false) => (
+                choose(zh, "Sharing receipt unavailable", "共享授权已变化"),
+                choose(zh, "No withdrawal recorded.", "未记录撤销。"),
+                "",
+            ),
+            PairView::ShareConfirm(identities) => (
+                choose(zh, "Allow device sharing?", "允许共享设备？"),
+                identities.as_str(),
+                choose(zh, "Allow sharing", "允许共享"),
+            ),
             PairView::Cancelling => (
                 choose(zh, "Cancelling safely", "正在取消配对"),
                 choose(
@@ -1939,13 +2111,35 @@ mod gui {
                 help,
                 wide(choose(
                     zh,
-                    "Pairing changes require your local confirmation.",
-                    "修改配对需要你在本机明确确认。",
+                    if matches!(view, PairView::ShareConfirm(_)) {
+                        "Members can use your OS account: commands and files."
+                    } else if matches!(view, PairView::ShareRevokeConfirm(_)) {
+                        "Only the selected space loses access; other shares remain."
+                    } else {
+                        "Pairing changes require your local confirmation."
+                    },
+                    if matches!(view, PairView::ShareConfirm(_)) {
+                        "空间成员可使用当前系统账户的命令和文件权限。"
+                    } else if matches!(view, PairView::ShareRevokeConfirm(_)) {
+                        "仅撤销所选空间的访问，不影响其他共享。"
+                    } else {
+                        "修改配对需要你在本机明确确认。"
+                    },
                 ))
                 .as_ptr(),
             );
             SetWindowTextW(action, wide(button).as_ptr());
             ShowWindow(action, if button.is_empty() { 0 } else { SW_SHOWNORMAL });
+            if !decline.is_null() {
+                ShowWindow(
+                    decline,
+                    if matches!(view, PairView::ShareConfirm(_)) {
+                        SW_SHOWNORMAL
+                    } else {
+                        0
+                    },
+                );
+            }
         }
     }
     fn update_visible() -> bool {
@@ -2085,14 +2279,37 @@ mod gui {
             refresh_update_view();
             return;
         }
-        CONTROLLER.with(|slot| {
+        let sharing = CONTROLLER.with(|slot| {
             if let Some(controller) = slot.borrow_mut().as_mut() {
+                let sharing =
+                    controller.share_prompt.is_some() || controller.share_revoke.is_some();
                 controller.accept_or_cancel_pair();
+                sharing
+            } else {
+                false
             }
         });
+        if sharing {
+            let view = CONTROLLER.with(|slot| slot.borrow().as_ref().map(Controller::view));
+            if let Some(view) = view {
+                update_pair_panel(&view);
+            }
+        }
     }
     unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
+            WM_COMMAND if (wp & 0xffff) == SHARE_DECLINE => {
+                let view = CONTROLLER.with(|slot| {
+                    let mut c = slot.borrow_mut();
+                    let c = c.as_mut()?;
+                    c.decide_share(false);
+                    Some(c.view())
+                });
+                if let Some(view) = view {
+                    update_pair_panel(&view);
+                }
+                0
+            }
             WM_COMMAND if (wp & 0xffff) == PAIR_ACTION => {
                 pair_panel_action();
                 0
@@ -2233,12 +2450,20 @@ mod gui {
             "Could not register status panel."
         );
         let dpi = owner_dpi(owner);
+        let share_layout = CONTROLLER.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|c| {
+                c.share_prompt.is_some()
+                    || c.share_notice.is_some()
+                    || c.share_revoke.is_some()
+                    || c.share_revoke_notice.is_some()
+            })
+        });
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut bounds = RECT {
             left: 0,
             top: 0,
             right: scale(460, dpi),
-            bottom: scale(278, dpi),
+            bottom: scale(if share_layout { 426 } else { 278 }, dpi),
         };
         unsafe {
             AdjustWindowRectEx(&mut bounds, style, 0, WS_EX_CONTROLPARENT);
@@ -2280,12 +2505,14 @@ mod gui {
             detail: null_mut(),
             close: null_mut(),
             action: null_mut(),
+            decline: null_mut(),
             help: null_mut(),
             heading_font: panel_font(dpi, 23, 600),
             body_font: panel_font(dpi, 16, 400),
             zh,
             hover: null_mut(),
             custom_buttons: !high_contrast(),
+            share_layout,
             dark_brush: if dark_apps() {
                 unsafe { CreateSolidBrush(0x00202020) }
             } else {
@@ -2343,7 +2570,7 @@ mod gui {
                 description,
                 0,
                 104,
-                (24, 137, 412, 62),
+                (24, 137, 412, if share_layout { 200 } else { 62 }),
                 dpi,
                 panel.body_font,
             )?;
@@ -2357,7 +2584,12 @@ mod gui {
                 ),
                 0,
                 105,
-                (24, 204, 412, 28),
+                (
+                    24,
+                    if share_layout { 342 } else { 204 },
+                    412,
+                    if share_layout { 36 } else { 28 },
+                ),
                 dpi,
                 panel.body_font,
             )?;
@@ -2367,12 +2599,24 @@ mod gui {
                 "",
                 button_style(panel.custom_buttons, false) | WS_TABSTOP,
                 PAIR_ACTION,
-                (150, 236, 173, 30),
+                (150, if share_layout { 384 } else { 236 }, 173, 30),
                 dpi,
                 panel.body_font,
             )?;
             unsafe {
                 ShowWindow(panel.action, 0);
+            }
+            if share_layout {
+                panel.decline = child_control(
+                    hwnd,
+                    "BUTTON",
+                    choose(zh, "Decline", "拒绝"),
+                    button_style(panel.custom_buttons, false) | WS_TABSTOP,
+                    SHARE_DECLINE,
+                    (24, 384, 114, 30),
+                    dpi,
+                    panel.body_font,
+                )?;
             }
             panel.close = child_control(
                 hwnd,
@@ -2380,7 +2624,7 @@ mod gui {
                 choose(zh, "Close", "关闭"),
                 button_style(panel.custom_buttons, true) | WS_TABSTOP,
                 IDOK as usize,
-                (335, 236, 101, 30),
+                (335, if share_layout { 384 } else { 236 }, 101, 30),
                 dpi,
                 panel.body_font,
             )?;
@@ -2405,6 +2649,19 @@ mod gui {
         Ok(hwnd)
     }
     fn show_panel(owner: HWND, status: u8) -> Result<HWND> {
+        let share_layout = CONTROLLER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|c| c.share_prompt.is_some() || c.share_revoke.is_some())
+        });
+        let different = PANEL.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|p| p.share_layout != share_layout)
+        });
+        if different {
+            close_panel();
+        }
         let existing = panel_hwnd().filter(|h| unsafe { IsWindow(*h) != 0 });
         let hwnd = if let Some(hwnd) = existing {
             hwnd
@@ -2644,9 +2901,65 @@ mod gui {
                 .map(|c| (c.pair, !c.can_pair_action(PairAction::Status)))
                 .unwrap_or((PairState::Unknown, true))
         });
+        let share =
+            CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Controller::pending_share));
+        let revocable = CONTROLLER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(Controller::withdrawable_shares)
+                .unwrap_or_default()
+        });
         let result = create_tray_menu(chinese(), pair, busy);
         match result {
             Ok((menu, bitmap)) => unsafe {
+                if share.is_some() {
+                    let label = wide(choose(chinese(), "Review sharing request", "查看共享申请"));
+                    let _ = InsertMenuW(
+                        menu,
+                        2,
+                        MF_BYPOSITION | MF_STRING,
+                        SHARE_DEVICE,
+                        label.as_ptr(),
+                    );
+                }
+                if !revocable.is_empty() {
+                    let submenu = CreatePopupMenu();
+                    if !submenu.is_null() {
+                        let mut added = 0;
+                        for (index, receipt) in revocable.iter().enumerate() {
+                            if SHARE_REVOKE_BASE + index > u16::MAX as usize {
+                                break;
+                            }
+                            let label = wide(&format!(
+                                "{} ({})",
+                                shared_space_prompt::display_space_label(receipt.space_name())
+                                    .replace('&', "&&"),
+                                receipt.consent().space_id
+                            ));
+                            if AppendMenuW(
+                                submenu,
+                                MF_STRING,
+                                SHARE_REVOKE_BASE + index,
+                                label.as_ptr(),
+                            ) != 0
+                            {
+                                added += 1;
+                            }
+                        }
+                        let label = wide(choose(chinese(), "Revoke sharing", "撤销共享"));
+                        if added == 0
+                            || InsertMenuW(
+                                menu,
+                                2,
+                                MF_BYPOSITION | MF_POPUP,
+                                submenu as usize,
+                                label.as_ptr(),
+                            ) == 0
+                        {
+                            DestroyMenu(submenu);
+                        }
+                    }
+                }
                 let mut point: POINT = std::mem::zeroed();
                 GetCursorPos(&mut point);
                 SetForegroundWindow(hwnd);
@@ -2665,6 +2978,30 @@ mod gui {
                     REPAIR => ask_pair(hwnd, PairAction::Repair),
                     CHECK_PAIR => ask_pair(hwnd, PairAction::Status),
                     CHECK_UPDATE => show_update(hwnd),
+                    SHARE_DEVICE => {
+                        CONTROLLER.with(|slot| {
+                            if let Some(c) = slot.borrow_mut().as_mut() {
+                                c.share_notice = None;
+                                c.share_revoke_notice = None;
+                                c.share_prompt = c.pending_share();
+                            }
+                        });
+                        show_status(hwnd);
+                    }
+                    id if id >= SHARE_REVOKE_BASE => {
+                        if let Some(receipt) = revocable.get(id - SHARE_REVOKE_BASE) {
+                            CONTROLLER.with(|slot| {
+                                if let Some(c) = slot.borrow_mut().as_mut() {
+                                    c.share_notice = None;
+                                    c.share_revoke_notice = None;
+                                    if c.withdrawable_shares().iter().any(|r| r == receipt) {
+                                        c.share_revoke = Some(receipt.clone());
+                                    }
+                                }
+                            });
+                            show_status(hwnd);
+                        }
+                    }
                     _ => {}
                 }
             },

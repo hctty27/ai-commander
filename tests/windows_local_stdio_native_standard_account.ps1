@@ -1,8 +1,9 @@
-param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput,[string]$BaselineVersion="v0.3.10",[string]$CandidateVersion="v0.3.11",[string]$FileTransferTls,[string]$TransferHarness,[switch]$TransferBenchmark)
+param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput,[string]$BaselineVersion="v0.3.10",[string]$CandidateVersion="v0.3.11",[string]$FileTransferTls,[string]$TransferHarness,[switch]$TransferBenchmark,[switch]$SharedSpaceProof)
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
 if ($Baseline -and ($FileTransferTls -or $TransferHarness -or $TransferBenchmark)) { throw 'fixture proof modes are mutually exclusive' }
 if ($TransferBenchmark -and -not $TransferHarness) { throw 'transfer benchmark harness required' }
+if ($SharedSpaceProof -and (-not $FileTransferTls -or -not $TransferHarness -or $TransferBenchmark -or $Baseline)) { throw 'shared WSS fixture requires debug Agent, TLS and exact native harness' }
 $nonce=[Guid]::NewGuid().ToString('N')
 $fixture=Join-Path "$env:SystemDrive\" ("aic-native-local-"+$nonce)
 $userName="aic"+$nonce.Substring(0,12)
@@ -51,6 +52,10 @@ try {
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath $TransferHarness) -Destination (Join-Path $target 'file-transfer-tests.exe')
         [IO.File]::WriteAllText((Join-Path $fixture 'file-transfer-harness-mode'),'exact native test executable')
         if ($TransferBenchmark) { [IO.File]::WriteAllText((Join-Path $fixture 'file-transfer-benchmark-mode'),'explicit release proof') }
+    }
+    if ($SharedSpaceProof) {
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/windows_shared_space_runtime.py') -Destination (Join-Path $tests 'windows_shared_space_runtime.py')
+        [IO.File]::WriteAllText((Join-Path $fixture 'shared-space-proof-mode'),'isolated ordinary native WSS proof')
     }
     # Ordinary token must really be refused a synthetic other-owner file.
     $denied=Join-Path $fixture 'denied.txt'
@@ -146,6 +151,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'paired benchmark fixture returned failure' }
         Write-Output 'PASS actual ordinary-account same-host release benchmark'
     } elseif (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-mode')) {
+        if (Test-Path -LiteralPath (Join-Path $lab 'shared-space-proof-mode')) {
+            $env:NO_PROXY='127.0.0.1'
+            & $python -I -B (Join-Path $lab 'tests\windows_shared_space_runtime.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'transfer-tls') --harness (Join-Path $lab 'target\debug\file-transfer-tests.exe')
+            if ($LASTEXITCODE -ne 0) { throw 'actual ordinary-account shared WSS fixture returned failure' }
+        }
+
         # Run the actual local MCP entry point with the same isolated ordinary
         # account before the independent TLS transfer fixture; it cleans its
         # real-profile synthetic controls before entering the next proof.
@@ -234,6 +245,7 @@ try {
     } elseif ($FileTransferTls -or $TransferHarness) {
         if ($FileTransferTls -and (-not ($lines -contains 'PASS actual installed ordinary-account binary file transfer proof') -or -not ($lines -contains 'PASS original pairing retained, exact legacy and v2 native TLS sessions') -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases'))) { throw 'incomplete native file transfer assertions' }
         if ($TransferHarness -and -not ($lines -contains 'PASS actual ordinary-account file transfer kernel and TLS direct tests')) {throw 'missing ordinary-user native direct proof'}
+        if ($SharedSpaceProof -and (-not ($lines -contains 'PASS actual ordinary Windows native tray API + delegated WSS file/process, exact renew/withdraw and local revoke') -or -not ($lines -contains 'PASS actual Windows local tombstone retained after exact Cloud poll acknowledgement'))) { throw 'missing actual ordinary Windows shared WSS proof' }
         if ($TransferBenchmark -and -not ($lines -contains 'PASS actual ordinary-account release file transfer benchmarks')) {throw 'missing ordinary-user release transfer benchmark'}
     } elseif (@($lines | Where-Object { $_ -like 'PASS *' }).Count -ne 26 -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases') -or -not ($lines -contains 'PASS native local profile synthetic control files removed')) { throw 'incomplete real stdio assertions' }
     if (Test-Path -LiteralPath (Join-Path $fixture 'ordinary-private')) {throw 'synthetic scratch retained'}

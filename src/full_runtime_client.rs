@@ -66,6 +66,17 @@ use uuid::Uuid;
 
 #[path = "full_runtime_family.rs"]
 mod family;
+#[path = "shared_runtime_client.rs"]
+mod shared_runtime_client;
+use ai_commander_protocol::shared_file_transfer::{
+    SHARED_FILE_TRANSFER_HEADER, SHARED_FILE_TRANSFER_VERSION, SHARED_TRANSFER_CONTROL_MAX_FRAME,
+    SHARED_TRANSFER_MAX_FRAME, SharedTransferBinaryChunk, SharedTransferBinding,
+    SharedTransferFrame, is_shared_transfer_binary, parse_shared_transfer_frame,
+};
+use ai_commander_protocol::shared_space::{
+    SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedConsentFrame, SharedFamilyBinding,
+    SharedRuntimeEnvelope, parse_shared_consent, parse_shared_runtime,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -513,8 +524,32 @@ async fn send_transfer_packet(
     socket: &mut Socket,
     signals: &mut LocalStop,
     packet: TransferPacket,
+    shared: Option<&SharedTransferBinding>,
 ) -> Result<()> {
-    let message = packet.message()?;
+    let message = match (packet, shared) {
+        (TransferPacket::Json(response), Some(binding)) => {
+            let frame = SharedTransferFrame::Response {
+                binding: binding.clone(),
+                response,
+            };
+            ensure!(frame.valid(), "invalid delegated transfer response");
+            let text = serde_json::to_string(&frame)?;
+            ensure!(
+                text.len() <= SHARED_TRANSFER_CONTROL_MAX_FRAME,
+                "delegated transfer response exceeds bound"
+            );
+            Message::Text(text.into())
+        }
+        (TransferPacket::Binary(raw), Some(binding)) => {
+            let chunk = SharedTransferBinaryChunk::decode(&raw).map_err(anyhow::Error::msg)?;
+            ensure!(
+                chunk.matches(binding),
+                "delegated transfer output binding changed"
+            );
+            Message::Binary(raw.into())
+        }
+        (packet, None) => packet.message()?,
+    };
     tokio::select! {biased;_=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),result=timeout(Duration::from_secs(60),socket.send(message))=>{result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)}}
 }
 async fn send_family(
@@ -545,6 +580,34 @@ async fn send_family(
     tokio::select! {biased;
         _=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),
         result=timeout_at(deadline,socket.send(Message::Text(text.into())))=>result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error),
+    }
+}
+
+async fn send_shared_envelope(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    envelope: SharedRuntimeEnvelope,
+) -> Result<()> {
+    ensure!(envelope.valid(), "invalid native delegated response");
+    if let RuntimeFamilyFrame::Reply { reply, .. } = &envelope.frame {
+        ensure!(
+            serde_json::to_vec(reply)?.len() <= FULL_RUNTIME_MAX_FRAME,
+            "shared reply exceeds logical bound"
+        );
+    }
+    let raw = serde_json::to_string(&envelope)?;
+    ensure!(
+        raw.len()
+            <= if envelope.frame.is_control() {
+                FAMILY_CONTROL_MAX_FRAME
+            } else {
+                FAMILY_DATA_MAX_FRAME + 4096
+            },
+        "shared runtime frame exceeds bound"
+    );
+    tokio::select! {biased;
+        _=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),
+        result=timeout(CONNECT_TIMEOUT,socket.send(Message::Text(raw.into())))=>result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error),
     }
 }
 
@@ -706,6 +769,32 @@ fn local_idle_busy(
         || (family_negotiated && (families.busy() || pending_job))
 }
 
+fn transfer_revocation_matches(
+    binding: &SharedTransferBinding,
+    frame: &SharedConsentFrame,
+) -> bool {
+    match frame {
+        SharedConsentFrame::RevokeMember {
+            consent,
+            stamp,
+            account_id,
+            member_epoch,
+        } => {
+            binding.consent == *consent
+                && binding.stamp == *stamp
+                && binding.actor.account_id == *account_id
+                && binding.member_epoch == *member_epoch
+        }
+        SharedConsentFrame::Revoke { consent, stamp } => {
+            binding.consent == *consent && binding.stamp == *stamp
+        }
+        SharedConsentFrame::Cancel { request } => {
+            request.stamp == binding.stamp && request.matches_consent(&binding.consent)
+        }
+        _ => false,
+    }
+}
+
 // Disk/hash operations run on the blocking pool. Preserve a small bounded
 // queue for independently arriving runtime frames and immediately propagate
 // close/local stop or an exact transfer cancellation to the kernel flag.
@@ -718,6 +807,9 @@ async fn dispatch_transfer(
     transfers: &mut Option<TransferRuntime>,
     queued: &mut VecDeque<Message>,
     families: Option<&RuntimeFamilies>,
+    paired: &OsUserPairRecord,
+    mut shared_client: Option<&mut shared_runtime_client::SharedNativeClient>,
+    shared_binding: Option<SharedTransferBinding>,
     input: TransferInput,
 ) -> Result<()> {
     let extended = transfers
@@ -731,14 +823,49 @@ async fn dispatch_transfer(
     );
     local.validate_current()?;
     local_recheck()?;
-    let mut runtime = transfers.take().context("file transfer not negotiated")?;
-    if let Err(code) = runtime.prepare(&input, &context) {
-        *transfers = Some(runtime);
-        return send_transfer_packet(socket, signals, TransferPacket::error(context, code)).await;
+    let cleanup = matches!(&input, TransferInput::Control(request) if request.operation == FileTransferOperation::Cancel);
+    if let Some(binding) = &shared_binding {
+        ensure!(
+            binding.matches_context(&context),
+            "delegated transfer session binding refused"
+        );
+        let shared = shared_client
+            .as_deref_mut()
+            .context("shared transfer not negotiated")?;
+        let family = families.context("shared transfer family runtime unavailable")?;
+        shared.refresh_local_withdrawals(paired, family)?;
+        if !cleanup && !shared.permits_transfer(paired, binding) {
+            if let Some(runtime) = transfers.as_mut() {
+                runtime.cancel_shared_if(|active| !shared.permits_transfer(paired, active))?;
+            }
+            return send_transfer_packet(
+                socket,
+                signals,
+                TransferPacket::error(context, FileTransferErrorCode::PermissionDenied),
+                Some(binding),
+            )
+            .await;
+        }
     }
+    let mut runtime = transfers.take().context("file transfer not negotiated")?;
+    if let Err(code) = runtime.prepare(&input, &context, shared_binding.as_ref()) {
+        *transfers = Some(runtime);
+        return send_transfer_packet(
+            socket,
+            signals,
+            TransferPacket::error(context, code),
+            shared_binding.as_ref(),
+        )
+        .await;
+    }
+    let active_shared = runtime.active_shared_binding().cloned();
     let flag = runtime.flag();
     let active_id = runtime.active_id();
-    let progress = runtime.progress();
+    let progress = if active_id == Some(context.transfer_id) {
+        runtime.progress()
+    } else {
+        None
+    };
     if let Some(p) = &progress {
         p.reset();
     }
@@ -750,22 +877,62 @@ async fn dispatch_transfer(
     progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut queued_request = file_transfer_sequence(context.request_id).unwrap_or(0);
     let job_context = context.clone();
+    let job_shared = shared_binding.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
-        let packet = runtime.execute(input, job_context);
+        let packet = runtime.execute(input, job_context, job_shared.as_ref());
         (runtime, packet)
     });
+    let mut local_transfer_tick =
+        tokio::time::interval_at(Instant::now(), Duration::from_millis(500));
+    local_transfer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut close = None;
     let mut cancelled = false;
+    let mut authority_revoked = false;
     let (runtime, mut packet) = loop {
         let next = tokio::select! {biased;
             result=&mut worker=>break result.context("file transfer worker panicked")?,
             _=signals.wait()=>{close=Some(interrupted(RuntimeExit::LocalStop));None},
-            _=progress_tick.tick(), if extended && progress.is_some()=>{
+            _=local_transfer_tick.tick(), if shared_client.as_ref().is_some_and(|client|client.needs_local_poll()) || (active_shared.is_some() && !cancelled && !cleanup) => {
+                let check=(||->Result<bool>{
+                    local.validate_current()?;local_recheck()?;
+                    let shared=shared_client.as_deref_mut().context("shared transfer client unavailable")?;
+                    shared.refresh_local_withdrawals(paired,families.context("shared family runtime unavailable")?)?;
+                    Ok(active_shared.as_ref().is_none_or(|binding|shared.permits_transfer(paired,binding)))
+                })();
+                match check {
+                    Ok(true)=>{},
+                    Ok(false)=>{authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
+                    Err(error)=>{close=Some(error);}
+                }
+                if close.is_some() {
+                    if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
+                    break worker.await.context("file transfer worker panicked")?;
+                }
+                continue;
+            },
+            _=progress_tick.tick(), if extended && progress.is_some() && !cancelled=>{
                 if let Err(error)=local.validate_current().and_then(|()|local_recheck()) { close=Some(error); }
-                if close.is_none() && let Some((processed,total))=progress.as_ref().and_then(|p|p.snapshot())
+                if close.is_none() && !cleanup && let Some(binding)=&shared_binding {
+                    let check=(||->Result<bool>{
+                        let shared=shared_client.as_deref_mut().context("shared transfer client unavailable")?;
+                        shared.refresh_local_withdrawals(paired,families.context("shared family runtime unavailable")?)?;
+                        Ok(shared.permits_transfer(paired,binding))
+                    })();
+                    match check {
+                        Ok(true)=>{},
+                        Ok(false)=>{authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
+                        Err(error)=>close=Some(error),
+                    }
+                }
+                if close.is_none() && !cancelled && let Some((processed,total))=progress.as_ref().and_then(|p|p.snapshot())
                     && processed>last_progress && processed<=total {
                     let frame=FileTransferProgress::new(context.clone(),processed,total);
-                    match serde_json::to_string(&frame) {
+                    let encoded:Result<String>=if let Some(binding)=&shared_binding{
+                        let wrapped=SharedTransferFrame::Progress{binding:binding.clone(),progress:frame};
+                        if wrapped.valid(){serde_json::to_string(&wrapped).map_err(Into::into)}
+                        else{Err(anyhow::anyhow!("invalid delegated transfer progress"))}
+                    }else{serde_json::to_string(&frame).map_err(Into::into)};
+                    match encoded {
                         Ok(text)=>match timeout(CONNECT_TIMEOUT,socket.send(Message::Text(text.into()))).await {
                             Ok(Ok(()))=>last_progress=processed,
                             Ok(Err(error))=>close=Some(transport_error(error)),
@@ -840,26 +1007,103 @@ async fn dispatch_transfer(
                         break worker.await.context("file transfer worker panicked")?;
                     }
                 }
-                // Immediate cancellation cannot replay a prior v2 request ID.
-                // Queued messages otherwise remain in original wire order.
+                // Shared renew/withdraw for unrelated delegated background
+                // families may safely complete while the transfer worker hashes.
+                if let (Some(family), Some(shared), Message::Text(text)) =
+                    (families, shared_client.as_deref_mut(), &message)
+                {
+                    if let Ok(env) = parse_shared_runtime(text.as_bytes()) {
+                        if matches!(
+                            &env.frame,
+                            RuntimeFamilyFrame::Renew { .. } | RuntimeFamilyFrame::Withdraw { .. }
+                        ) {
+                            let result = (|| -> Result<SharedRuntimeEnvelope> {
+                                local.validate_current()?;
+                                local_recheck()?;
+                                shared.refresh_local_withdrawals(paired, family)?;
+                                if active_shared.as_ref().is_some_and(|binding| {
+                                    !shared.permits_transfer(paired, binding)
+                                }) {
+                                    authority_revoked = true;
+                                    cancelled = true;
+                                    if let Some(flag) = &flag {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                }
+                                shared.existing_control(env, stamp, family)
+                            })();
+                            match result {
+                                Ok(response) => {
+                                    if let Err(error) =
+                                        send_shared_envelope(socket, signals, response).await
+                                    {
+                                        close = Some(error);
+                                    }
+                                }
+                                Err(error) => close = Some(error),
+                            }
+                            if close.is_none() {
+                                continue;
+                            }
+                            if let Some(flag) = &flag {
+                                flag.store(true, Ordering::Release);
+                            }
+                            break worker.await.context("file transfer worker panicked")?;
+                        }
+                    }
+                }
+                // Immediate delegated revocation closes only the exact active
+                // stage. Queue the control itself; its acknowledgement comes
+                // after this worker yields and native cleanup is confirmed.
+                if let (Some(binding), Message::Text(text)) = (&active_shared, &message) {
+                    if parse_shared_consent(text.as_bytes())
+                        .is_ok_and(|frame| transfer_revocation_matches(binding, &frame))
+                    {
+                        authority_revoked = true;
+                        cancelled = true;
+                        if let Some(flag) = &flag {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                // Exact cancellation cannot replay a prior v2 request ID. A
+                // naked owner cancellation cannot address a delegated stage.
                 let observed = match &message {
-                    Message::Text(text) => serde_json::from_str::<FileTransferRequest>(text)
-                        .ok()
-                        .map(|r| {
-                            (
-                                r.context,
-                                matches!(r.operation, FileTransferOperation::Cancel),
-                            )
-                        }),
+                    Message::Text(text) => match parse_shared_transfer_frame(text.as_bytes()) {
+                        Ok(SharedTransferFrame::Request { binding, request }) => Some((
+                            request.context,
+                            matches!(request.operation, FileTransferOperation::Cancel),
+                            Some(binding),
+                        )),
+                        _ => serde_json::from_str::<FileTransferRequest>(text)
+                            .ok()
+                            .map(|r| {
+                                (
+                                    r.context,
+                                    matches!(r.operation, FileTransferOperation::Cancel),
+                                    None,
+                                )
+                            }),
+                    },
+                    Message::Binary(raw) if extended && is_shared_transfer_binary(raw) => {
+                        SharedTransferBinaryChunk::decode(raw).ok().and_then(|r| {
+                            let binding = active_shared
+                                .as_ref()
+                                .filter(|binding| r.matches(binding))?
+                                .clone();
+                            Some((r.chunk.context, false, Some(binding)))
+                        })
+                    }
                     Message::Binary(raw) if extended => {
                         crate::wire::FileTransferBinaryChunk::decode_with_capacity(raw, true)
                             .ok()
-                            .map(|r| (r.context, false))
+                            .map(|r| (r.context, false, None))
                     }
                     _ => None,
                 };
-                if let Some((request, cancel)) = observed
+                if let Some((request, cancel, offered)) = observed
                     && request.matches_stamp(stamp)
+                    && offered == active_shared
                 {
                     let fresh = !extended
                         || (request.capacity_sequence_ids()
@@ -898,10 +1142,31 @@ async fn dispatch_transfer(
     }
     local.validate_current()?;
     local_recheck()?;
-    if cancelled && !packet.committed() {
+    let mut output_revoked = false;
+    if let (Some(shared), Some(family)) = (shared_client.as_deref_mut(), families) {
+        shared.refresh_local_withdrawals(paired, family)?;
+        output_revoked = !cleanup
+            && shared_binding
+                .as_ref()
+                .is_some_and(|binding| !shared.permits_transfer(paired, binding));
+        if let Some(runtime) = transfers.as_mut() {
+            runtime.cancel_shared_if(|binding| !shared.permits_transfer(paired, binding))?;
+        }
+    }
+    if cancelled {
+        if let Some(runtime) = transfers.as_mut() {
+            runtime.cancel_shared_if(|binding| active_shared.as_ref() == Some(binding))?;
+        }
+    }
+    let matching_active = active_id == Some(context.transfer_id) && active_shared == shared_binding;
+    if !cleanup
+        && (output_revoked
+            || (authority_revoked && matching_active)
+            || (cancelled && matching_active && !packet.committed()))
+    {
         packet = TransferPacket::error(context, FileTransferErrorCode::Stale);
     }
-    send_transfer_packet(socket, signals, packet).await
+    send_transfer_packet(socket, signals, packet, shared_binding.as_ref()).await
 }
 
 async fn run_session(
@@ -949,6 +1214,27 @@ async fn run_session(
         request.headers_mut().insert(
             IDLE_HANDOFF_HEADER,
             HeaderValue::from_static(IDLE_HANDOFF_VERSION),
+        );
+    }
+    // Only isolated synthetic TLS fixtures may negotiate the draft shared
+    // runtime. Production releases must not expose an incomplete feature.
+    let mut shared_client = if family_advertised
+        && cfg!(debug_assertions)
+        && crate::tls_client::explicit_ca()
+        && std::env::var("AIC_TEST_SHARED_SPACE").ok().as_deref() == Some("1")
+    {
+        shared_runtime_client::SharedNativeClient::open(local, paired).ok()
+    } else {
+        None
+    };
+    if shared_client.is_some() {
+        request.headers_mut().insert(
+            SHARED_SPACE_HEADER,
+            HeaderValue::from_static(SHARED_SPACE_VERSION),
+        );
+        request.headers_mut().insert(
+            SHARED_FILE_TRANSFER_HEADER,
+            HeaderValue::from_static(SHARED_FILE_TRANSFER_VERSION),
         );
     }
     if family_advertised {
@@ -1026,7 +1312,9 @@ async fn run_session(
     }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
-    let max_frame = if family_advertised {
+    let max_frame = if shared_client.is_some() {
+        FAMILY_DATA_MAX_FRAME + 4096
+    } else if family_advertised {
         FAMILY_DATA_MAX_FRAME
     } else {
         FULL_RUNTIME_MAX_FRAME
@@ -1061,6 +1349,18 @@ async fn run_session(
         !handoff_negotiated || (handoff_advertised && family_negotiated),
         "unsolicited idle handoff capability"
     );
+    let shared_negotiated = exact_capability(
+        response.headers(),
+        SHARED_SPACE_HEADER,
+        SHARED_SPACE_VERSION,
+    )?;
+    ensure!(
+        !shared_negotiated || (family_negotiated && shared_client.is_some()),
+        "unsolicited shared runtime capability"
+    );
+    if !shared_negotiated {
+        shared_client = None;
+    }
     if family_negotiated {
         families.start_supervisor()?;
     } else {
@@ -1124,6 +1424,15 @@ async fn run_session(
     ensure!(
         !capacity_echo || transfer_negotiated,
         "unsolicited transfer capacity capability"
+    );
+    let shared_transfer_negotiated = exact_capability(
+        response.headers(),
+        SHARED_FILE_TRANSFER_HEADER,
+        SHARED_FILE_TRANSFER_VERSION,
+    )?;
+    ensure!(
+        !shared_transfer_negotiated || (shared_negotiated && transfer_negotiated && capacity_echo),
+        "unsolicited delegated transfer capability"
     );
     let mut transfers = transfer_negotiated.then(|| {
         TransferRuntime::new(
@@ -1194,6 +1503,7 @@ async fn run_session(
         local.validate_current()?;
         local_recheck()?;
         if family_negotiated {resume_families(&mut socket,signals,families,local,local_recheck,&binding,resource_echo).await?;}
+        if let Some(shared)=shared_client.as_mut(){shared.start(&stamp,families)?;}
         *reached_ready = true;
         if mode == RuntimeMode::Probe {
             return probe_ready(&mut socket, signals, &stamp).await;
@@ -1208,15 +1518,25 @@ async fn run_session(
         println!("Verified native OS-user runtime ready (foreground session).");
         let mut pending_job:Option<tokio::sync::oneshot::Receiver<Result<RuntimeFamilyFrame>>>=None;
         let mut handoff_sequence = 0u64;
+        let mut pending_shared:Option<SharedFamilyBinding>=None;
+        let mut local_share_tick=tokio::time::interval_at(Instant::now(),Duration::from_millis(500));
+        local_share_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut heartbeat_deadline=Instant::now()+HEARTBEAT_TIMEOUT;
         loop {
             if family_negotiated{families.check()?;}
-            if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
+            if let Some(t)=transfers.as_mut(){
+                t.expire()?;
+                if let Some(shared)=shared_client.as_ref(){
+                    t.cancel_shared_if(|binding|!shared.permits_transfer(paired,binding))?;
+                }
+                if t.has_active(){local.validate_current()?;local_recheck()?;}
+            }
             // Private local idle stop is an atomic decision at this only
             // native admission point. Include independent family cores,
             // pending async invocation, and queued transfer frames.
             if let Some(request)=IdleControl::poll(idle) {
                 local.validate_current()?;local_recheck()?;
-                let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
+                let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some() || pending_shared.is_some()) || shared_client.as_ref().is_some_and(|s|s.busy_for_handoff());
                 if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
             }
             #[cfg(target_os="linux")]
@@ -1228,21 +1548,40 @@ async fn run_session(
                     else{std::future::pending().await}
                 }=>{
                     local.validate_current()?;local_recheck()?;
-                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
+                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some() || pending_shared.is_some()) || shared_client.as_ref().is_some_and(|s|s.busy_for_handoff());
                     if linux_idle_control.as_ref().context("idle control unavailable")?.decide(request,busy).await{
                         return Err(interrupted(RuntimeExit::LocalStop));
+                    }
+                    continue;
+                },
+                _=local_share_tick.tick(),if shared_client.as_ref().is_some_and(|client|client.needs_local_poll())=>{
+                    local.validate_current()?;local_recheck()?;
+                    let shared=shared_client.as_mut().context("shared native client unavailable")?;
+                    shared.refresh_local_withdrawals(paired,families)?;
+                    if let Some(runtime)=transfers.as_mut(){
+                        runtime.cancel_shared_if(|binding|!shared.permits_transfer(paired,binding))?;
                     }
                     continue;
                 },
                 result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
                     pending_job.take();
                     local.validate_current()?;local_recheck()?;
+                    if pending_shared.is_some(){
+                        if let Some(shared)=shared_client.as_mut(){
+                            shared.refresh_local_withdrawals(paired,families)?;
+                        }
+                    }
                     let frame=families.live_reply(result.context("native family job worker stopped")??)?;
-                    send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    if let Some(shared)=pending_shared.take(){
+                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared,frame}).await?;
+                    }else{
+                        send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    }
                     continue;
                 },
                 result=async{
                     if let Some(message)=queued.pop_front(){Ok(Some(Ok(message)))}
+                    else if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
                     else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
                 }=>result.map_err(|_|interrupted(RuntimeExit::Retry))?,
             };
@@ -1252,19 +1591,41 @@ async fn run_session(
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
                 request=IdleControl::next(idle)=>{
                     local.validate_current()?;local_recheck()?;
-                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
+                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some() || pending_shared.is_some()) || shared_client.as_ref().is_some_and(|s|s.busy_for_handoff());
                     if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
+                    continue;
+                },
+                _=local_share_tick.tick(),if shared_client.as_ref().is_some_and(|client|client.needs_local_poll())=>{
+                    local.validate_current()?;local_recheck()?;
+                    let shared=shared_client.as_mut().context("shared native client unavailable")?;
+                    shared.refresh_local_withdrawals(paired,families)?;
+                    if let Some(runtime)=transfers.as_mut(){
+                        runtime.cancel_shared_if(|binding|!shared.permits_transfer(paired,binding))?;
+                    }
                     continue;
                 },
                 result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
                     pending_job.take();
                     local.validate_current()?;local_recheck()?;
+                    if pending_shared.is_some(){
+                        if let Some(shared)=shared_client.as_mut(){
+                            shared.refresh_local_withdrawals(paired,families)?;
+                        }
+                    }
                     let frame=families.live_reply(result.context("native family job worker stopped")??)?;
-                    send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    if let Some(shared)=pending_shared.take(){
+                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared,frame}).await?;
+                    }else{
+                        send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    }
                     continue;
                 },
-                result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
+                result=async{
+                    if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
+                    else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
+                }=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
             }};
+            heartbeat_deadline=Instant::now()+HEARTBEAT_TIMEOUT;
             match next {
                 None=>return Err(interrupted(RuntimeExit::Closed)),
                 Some(Ok(Message::Close(frame)))=>return Err(session_close_error(frame.map(|f|u16::from(f.code)),family_negotiated)),
@@ -1286,7 +1647,11 @@ async fn run_session(
                             handoff_sequence = next;
                             local.validate_current()?;
                             local_recheck()?;
-                            let busy = local_idle_busy(local, &queued, &updates, &transfers, &kernel, families, family_negotiated, pending_job.is_some());
+                            if let Some(shared)=shared_client.as_mut(){
+                                shared.refresh_local_withdrawals(paired,families)?;
+                                if let Some(runtime)=transfers.as_mut(){runtime.cancel_shared_if(|binding|!shared.permits_transfer(paired,binding))?;}
+                            }
+                            let busy = local_idle_busy(local, &queued, &updates, &transfers, &kernel, families, family_negotiated, pending_job.is_some() || pending_shared.is_some()) || shared_client.as_ref().is_some_and(|s|s.busy_for_handoff());
                             if !busy {
                                 // This is the serialized admission point. No more
                                 // jobs can enter this generation after cleanup.
@@ -1315,6 +1680,71 @@ async fn run_session(
                             }
                             sent.map_err(|_| interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
                             continue;
+                    }
+                    if let Ok(frame)=parse_shared_transfer_frame(text.as_bytes()){
+                        ensure!(shared_transfer_negotiated,"delegated transfer not negotiated");
+                        let SharedTransferFrame::Request{binding:shared_binding,request}=frame else{anyhow::bail!("unexpected delegated transfer direction")};
+                        ensure!(pending_job.is_none(),"delegated transfer while family invocation pending");
+                        ensure!(!updates.as_ref().is_some_and(|channel|channel.pending()) || request.operation==FileTransferOperation::Cancel,"expected update commit");
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,
+                            family_negotiated.then_some(&*families),paired,shared_client.as_mut(),Some(shared_binding),TransferInput::Control(request)).await?;
+                        continue;
+                    }
+                    if let Some(shared)=shared_client.as_mut(){
+                        if let Ok(frame)=parse_shared_consent(text.as_bytes()){
+                            local.validate_current()?;local_recheck()?;
+                            shared.refresh_local_withdrawals(paired,families)?;
+                            if let SharedConsentFrame::LocalRevokeAck{consent,stamp:offered}=&frame{
+                                shared.local_revoke_ack(consent,offered,paired,&stamp)?;
+                                continue;
+                            }
+                            let response=shared.control(frame,paired,&stamp,families)?;
+                            if let Some(runtime)=transfers.as_mut(){
+                                runtime.cancel_shared_if(|binding|!shared.permits_transfer(paired,binding))?;
+                            }
+                            ensure!(response.valid(),"invalid native consent response");
+                            let raw=serde_json::to_string(&response)?;
+                            ensure!(raw.len()<=FAMILY_CONTROL_MAX_FRAME,"consent response exceeds bound");
+                            timeout(CONNECT_TIMEOUT,socket.send(Message::Text(raw.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+                            continue;
+                        }
+                        if let Ok(env)=parse_shared_runtime(text.as_bytes()){
+                            local.validate_current()?;local_recheck()?;
+                            shared.refresh_local_withdrawals(paired,families)?;
+                            let prepared=updates.as_ref().is_some_and(|channel|channel.pending());
+                            let shared_binding=env.shared.clone();
+                            match env.frame{
+                                frame @ (RuntimeFamilyFrame::Renew{..}|RuntimeFamilyFrame::Withdraw{..})=>{
+                                    let reply=shared.existing_control(SharedRuntimeEnvelope{shared:shared_binding,frame},&stamp,families)?;
+                                    send_shared_envelope(&mut socket,signals,reply).await?;
+                                }
+                                RuntimeFamilyFrame::Open{open_sequence,..}=>{
+                                    ensure!(!prepared,"shared family open not allowed during prepared update");
+                                    let frame=shared.open_family(shared_binding.clone(),open_sequence,paired,&binding,local,resource_echo,families)?;
+                                    send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared:shared_binding,frame}).await?;
+                                }
+                                RuntimeFamilyFrame::Job{lease,job_sequence,job}=>{
+                                    ensure!(serde_json::to_vec(&job)?.len()<=FULL_RUNTIME_MAX_FRAME,"shared logical job exceeds bound");
+                                    if !shared.authorized_job(&shared_binding,&job){
+                                        let frame=RuntimeFamilyFrame::Unavailable{lease,operation:ai_commander_protocol::runtime_family::FamilyOperation::Job,sequence:Some(job_sequence)};
+                                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared:shared_binding,frame}).await?;
+                                        continue;
+                                    }
+                                    let refusal=match transcript.check_job(&job){
+                                        Ok(())=>if prepared{Some("signed update prepared; job was not executed")}else if pending_job.is_some(){Some("previous native invocation pending; job was not executed")}else{None},
+                                        Err(FullRuntimeWireError::DuplicateJob)=>Some("duplicate job ID; not executed again"),
+                                        Err(e)=>return Err(wire_error(e)),
+                                    };
+                                    let task=families.job_shared(lease,job_sequence,VerifiedFullJob{stamp:stamp.clone(),job},refusal,&shared_binding)?;
+                                    if pending_job.is_some()||refusal.is_some(){
+                                        let frame=families.live_reply(task.await.context("shared refusal lost")??)?;
+                                        send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared:shared_binding,frame}).await?;
+                                    }else{pending_job=Some(task);pending_shared=Some(shared_binding);}
+                                }
+                                _=>anyhow::bail!("unexpected shared runtime frame direction")
+                            }
+                            continue;
+                        }
                     }
                     if family_negotiated {
                         if let Ok(frame)=parse_runtime_family_frame(text.as_bytes()){
@@ -1451,7 +1881,7 @@ async fn run_session(
                     if let Ok(request)=serde_json::from_str::<FileTransferRequest>(&text) {
                         ensure!(transfer_negotiated&&text.len()<=16*1024,"file transfer control not negotiated or too large");
                         ensure!(pending_job.is_none(),"file transfer while family invocation pending");
-                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),TransferInput::Control(request)).await?;
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),paired,shared_client.as_mut(),None,TransferInput::Control(request)).await?;
                         continue;
                     }
                     ensure!(!family_negotiated,"familyless job during negotiated runtime");
@@ -1472,10 +1902,18 @@ async fn run_session(
                     reply(&mut socket,signals,&stamp,verified.id(),result).await?;
                 }
                 Some(Ok(Message::Binary(raw)))=>{
+                    if is_shared_transfer_binary(&raw) {
+                        ensure!(shared_transfer_negotiated&&raw.len()<=SHARED_TRANSFER_MAX_FRAME,"delegated transfer binary not negotiated or too large");
+                        ensure!(!updates.as_ref().is_some_and(|channel|channel.pending()) && pending_job.is_none(),"delegated transfer while runtime busy");
+                        let shared_binding=transfers.as_ref().context("delegated transfer not negotiated")?.binding_for_binary(&raw)?;
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,
+                            family_negotiated.then_some(&*families),paired,shared_client.as_mut(),Some(shared_binding),TransferInput::SharedBinary(Message::Binary(raw))).await?;
+                        continue;
+                    }
                     ensure!(transfer_negotiated&&raw.len()<=FILE_TRANSFER_MAX_FRAME,"file transfer binary not negotiated or too large");
                     if updates.as_ref().is_some_and(|channel|channel.pending()){anyhow::bail!("expected update commit");}
                     ensure!(pending_job.is_none(),"binary transfer while family invocation pending");
-                    dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),TransferInput::Binary(Message::Binary(raw))).await?;
+                    dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),paired,shared_client.as_mut(),None,TransferInput::Binary(Message::Binary(raw))).await?;
                 }
                 _=>anyhow::bail!("runtime connection or frame failed"),
             }

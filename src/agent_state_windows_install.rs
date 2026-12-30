@@ -1517,6 +1517,84 @@ impl WindowsInstallPrefix {
         }))
     }
 
+    fn shared_space_record_limit(name: &str) -> anyhow::Result<usize> {
+        match name {
+            "shared-space-pending.json" | "shared-space-decision.json" => Ok(16 * 1024),
+            "shared-space-receipts.json" | "shared-space-withdrawals.json" => Ok(8 * 1024 * 1024),
+            _ => anyhow::bail!("invalid shared-space record name"),
+        }
+    }
+
+    /// Owner-private byte-range lock, held on a fixed relative file that
+    /// cannot be renamed/deleted by another cooperating mailbox operation.
+    pub(crate) fn with_shared_space_mailbox_lock<T>(
+        &self,
+        operation: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        const NAME: &str = ".shared-space-mailbox.lock";
+        let access = GENERIC_READ | GENERIC_WRITE;
+        let share = SHARE_READ | SHARE_WRITE;
+        let handle = match maybe_file(self.parent(), NAME, &self.sid, access, share)? {
+            Some(handle) => handle,
+            None => match relative_file(self.parent(), NAME, &self.sid, access, share, true) {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    relative_file(self.parent(), NAME, &self.sid, access, share, false)?
+                }
+                Err(error) => return Err(error.into()),
+            },
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match lock(&handle) {
+                Ok(()) => break,
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(32 | 33))
+                        && started.elapsed() < std::time::Duration::from_secs(1) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        operation()
+        // Closing handle releases the byte-range lock.
+    }
+
+    pub(crate) fn read_shared_space_record(
+        &self,
+        name: &'static str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let limit = Self::shared_space_record_limit(name)?;
+        Ok(self.record(name, limit, false)?.map(|r| r.bytes().to_vec()))
+    }
+
+    pub(crate) fn write_shared_space_record(
+        &self,
+        name: &'static str,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let limit = Self::shared_space_record_limit(name)?;
+        ensure!(
+            bytes.len() <= limit,
+            "shared-space record exceeds size bound"
+        );
+        let old = self.record(name, limit, true)?;
+        self.stage(name, false, old.map(|r| r.file), |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(
+                read_bytes(temp, limit)? == bytes,
+                "shared-space staged bytes changed"
+            );
+            Ok(())
+        })?;
+        ensure!(
+            self.read_shared_space_record(name)?.as_deref() == Some(bytes),
+            "shared-space record not saved"
+        );
+        Ok(())
+    }
+
     pub fn read_web_update_consent(&self) -> anyhow::Result<Option<Vec<u8>>> {
         let record = self.record(crate::agent_state::WEB_UPDATE_CONSENT_FILE, 68, false)?;
         Ok(record.map(|r| r.bytes().to_vec()))
