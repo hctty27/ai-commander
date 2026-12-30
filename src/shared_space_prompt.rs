@@ -187,6 +187,15 @@ fn issue(files: &impl PrivateFiles, request: &SharedSpaceConsentRequest) -> Resu
         consumed: false,
     })
 }
+#[cfg(windows)]
+fn sharing_conflict(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| matches!(io.raw_os_error(), Some(32 | 33)))
+    })
+}
+
 fn read_decision(
     files: &impl PrivateFiles,
     request: &SharedSpaceConsentRequest,
@@ -205,7 +214,12 @@ fn read_decision(
         pending.flatten().as_ref() == Some(&ticket.prompt),
         "local consent ticket was cancelled or replaced"
     );
-    let previous: Option<Decision> = read_json(files, Record::Decision)?;
+    let previous: Option<Decision> = match read_json(files, Record::Decision) {
+        Ok(value) => value,
+        #[cfg(windows)]
+        Err(error) if sharing_conflict(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let Some(decision) = previous.filter(|d| d.version == 1 && d.prompt == ticket.prompt) else {
         return Ok(None);
     };

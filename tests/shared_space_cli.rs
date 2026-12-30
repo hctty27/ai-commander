@@ -107,7 +107,10 @@ fn installed_share_command_requires_tty_and_records_exact_decision() -> Result<(
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        assert!(accepted, "actual installed share terminal entry point failed");
+        assert!(
+            accepted,
+            "actual installed share terminal entry point failed"
+        );
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(decision)?)?;
         assert_eq!(saved["version"], 1);
         assert_eq!(saved["approved"], true);
