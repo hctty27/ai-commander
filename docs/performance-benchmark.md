@@ -57,3 +57,56 @@ The readiness poll improved terminal p50 from 5.531ms to 0.910ms (upstream 4.275
 
 
 Verified second runtime comparison: [run 51520505247](https://github.com/hctty27/ai-commander/actions/runs/51520505247), artifact 17741059010, AMD EPYC 9V74 two pinned CPUs. Three launches each; before admission-only / optimized / frozen Node upstream p50,p95 ms: content 65.608,81.437 / 33.648,44.197 / 24.958,27.806; terminal 5.581,6.762 / 1.849,1.956 / 4.492,6.310; exact filename 12.997,16.198 / 13.036,18.010 / 11.789,13.006; small read 0.0989,0.1329 / 0.1351,0.1735 / 1.2456,2.4414. Startup-to-first-read 1.878 / 1.708 / 405.574 ms and warm RSS 3.82 / 3.62 / 99.21 MiB. Each launch completed 36 searches without refusal. Eight content scans yielded 147488 -> 33812 read syscalls in separate strace diagnostics. Focused CI run 51521086454 passed 8 search + 6 terminal tests at matching formatted source 13c87563. Content search remains slower than original; filename p95 variation remains slower; small reads remain faster than original but should be watched. Isolated loopback startup SIGSEGV remains a diagnostic issue, not a WAN comparison. Separate transport diagnostic continues; actual production service unchanged.
+
+## v0.5.2 native-path validation measurements
+
+The explicit `bench/v052-agent-native` workflow compares the publisher-signed
+v0.5.0 Agent with the candidate in the same Rust 1.91.1 release profile.
+Both use actual ordinary-account local MCP, generated files and alternating
+three launch pairs with verified output. The timed workload includes 20
+read/batch/list/name/content/short-terminal calls and 10 mixed-size content
+searches per launch. One second idle CPU and total workload CPU measure only
+the Agent process, not terminal children. No cloud/vendor network latency.
+
+Linux native [run 52862588922](https://github.com/hctty27/ai-commander/actions/runs/52862588922)
+job 163647660104, artifact 18287042406, source e17ac962b6313a5319c6a6bad5bb15bc7c5c0dce:
+
+| Operation (ms) | v0.5.0 p50/p95 | Candidate p50/p95 |
+|---|---:|---:|
+| Read 32 lines | 0.365/0.385 | 0.328/0.349 |
+| Batch 10 files | 1.809/1.854 | 1.559/1.598 |
+| List 100 files | 13.247/13.374 | 10.864/11.077 |
+| Exact filename | 1.809/1.868 | 1.615/1.686 |
+| Exact content | 2.394/2.571 | 2.217/2.375 |
+| Mixed content | 2.726/2.870 | 2.537/2.739 |
+| Short terminal | 1.195/1.319 | 1.179/1.236 |
+
+Median workload CPU 490→420ms; idle CPU 0ms sampled in both; working RSS
+14.69→10.34MiB and peak 15.82→11.45MiB; startup first read modestly slower
+2.333→2.477ms. Linux fresh named path/control checks remain intact:
+only duplicate metadata on the same immutable pinned descriptor is reused.
+The search buffer allocation hint uses length-relative reserve without
+changing bounds or EOF/identity validation.
+
+Separate actual frozen original core-only reference, same runner Intel Xeon
+6975P-C, four pinned CPUs, no-egress namespace, Node22.12.0/ripgrep14.1.0,
+2,000-file/6,720,550-byte corpus with 25 matches. Original v0.3.9 vs candidate
+Rust core p50/p95 ms: read .6023/1.1426 vs .0534/.0724; filename
+7.6521/8.4336 vs 5.9810/6.1945; content 9.5269/9.8241 vs 8.7944/9.6321;
+terminal 2.0980/2.6386 vs .5558/.6076; settled tree RSS 98.02 vs 4.16MiB;
+all three launches accepted 36 searches. Core-only measurements omit the
+actual OS-account path guards and remote transport; do not conflate the tables.
+
+Independent matched repeat on AMD EPYC 9V45,
+[run 52863744723](https://github.com/hctty27/ai-commander/actions/runs/52863744723)
+artifact 18288270826 (source 292d4dd073f6e223c54810868ec5289c89fb83c0):
+P50/P95 ms v0.5.0→candidate read .636/.662→.568/.600,
+batch 3.547/3.728→3.056/3.191, list 28.765/30.302→24.059/25.100,
+filename 3.190/3.360→2.865/3.040, content 3.819/3.998→3.441/3.605,
+mixed 5.185/5.790→4.832/5.170, terminal 1.749/2.805→1.697/1.784.
+Agent workload CPU 960→820ms; idle CPU sampled 0ms in both; RSS 14.73→10.37MiB
+and peak 15.72→11.25MiB; validated first-read startup 3.090→3.383ms.
+Core-only frozen upstream p50/p95→candidate: read .7224/.9806→.1086/.1302,
+filename 9.867/16.3885→6.4196/6.8162, content 12.5703/14.8387→8.2728/10.0688,
+terminal 3.4693/4.7871→.5845/.9831; RSS 98.09→4.16MiB. All semantic
+checks passed, independent of the first runner. Compare within pairs only.

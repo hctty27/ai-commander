@@ -139,10 +139,9 @@ def measure(exe, root, rounds):
             # A known benign short process in this synthetic, ordinary-account
             # MCP fixture. Do not infer process success from the start response.
             before = time.perf_counter_ns()
-            command = "Write-Output 'AIC_NATIVE_TERMINAL_OK'" if os.name == "nt" else "printf 'AIC_NATIVE_TERMINAL_OK\\n'"
+            command = "echo AIC_NATIVE_TERMINAL_OK" if os.name == "nt" else "printf 'AIC_NATIVE_TERMINAL_OK\\n'"
             args = dict(command=command, timeout_ms=1000)
-            if os.name == "posix":
-                args["shell"] = "/bin/sh"
+            args["shell"] = "cmd.exe" if os.name == "nt" else "/bin/sh"
             first = rpc("tools/call", dict(name="start_process", arguments=args))
             pid = first["structuredContent"]["pid"]
             output = "\n".join(c["text"] for c in first["content"])
