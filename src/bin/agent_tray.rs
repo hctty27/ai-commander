@@ -73,13 +73,13 @@ mod gui {
                 GetMenuItemCount, GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW,
                 GetSystemMetrics, IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW,
                 IsWindow, KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
-                MB_OK, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MIIM_BITMAP,
-                MIM_STYLE, MNS_NOCHECK, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-                RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_RESTORE,
-                SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetMenuInfo, SetMenuItemInfoW,
-                SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TrackPopupMenu,
-                TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
-                WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
+                MB_OK, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING,
+                MIIM_BITMAP, MIM_STYLE, MNS_NOCHECK, MSG, MessageBoxW, PostMessageW,
+                PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+                SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetMenuInfo,
+                SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
+                TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
+                WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
                 WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
                 WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
             },
@@ -3183,11 +3183,7 @@ mod gui {
                         (5, choose(zh, "Exit", "退出")),
                         (
                             6,
-                            choose(
-                                zh,
-                                "Force exit (interrupt tasks)",
-                                "强制退出（中断任务）",
-                            ),
+                            choose(zh, "Force exit (interrupt tasks)", "强制退出（中断任务）"),
                         ),
                     ] {
                         let mut label = [0u16; 128];
