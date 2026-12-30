@@ -163,11 +163,15 @@ impl Executor {
                 |path, read_args, allow_shrink| {
                     // The view remains bound to one operand even when siblings share pins.
                     let resolved = resolve(path)?;
-                    ctx.revalidate(&resolved)?;
+                    #[cfg(windows)]
+                    let recheck = || ctx.revalidate_batch(&resolved);
+                    #[cfg(not(windows))]
+                    let recheck = || ctx.revalidate(&resolved);
+                    recheck()?;
                     let view = self.held_os_user_view(&resolved, path)?;
                     let result =
                         held_read_local_typed(ctx, &resolved, &view, read_args, allow_shrink)?;
-                    ctx.revalidate(&resolved)?;
+                    recheck()?;
                     Ok(result)
                 },
             );
@@ -963,6 +967,79 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_control_snapshot_rebuilds_once_and_keeps_protected_history() -> Result<()> {
+        use crate::os_user_path::WATCH_RESULTS;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        let (fixture, ctx, _) = allowed_workdir()?;
+        let private = fixture.base.join("control/new.txt");
+        fs::write(&private, "private")?;
+        WATCH_RESULTS.set([WAIT_OBJECT_0].into());
+        ctx.begin_read()?;
+        let former = fixture.base.join("work/former.txt");
+        fs::rename(private, &former)?;
+        WATCH_RESULTS.set([WAIT_OBJECT_0; 3].into());
+        let err = ctx
+            .begin_read()
+            .err()
+            .context("accepted unstable snapshot")?;
+        assert_eq!(
+            err.to_string(),
+            "control tree changed during snapshot (root=0, stage=scan, attempts=2)"
+        );
+        assert!(WATCH_RESULTS.with_borrow(|q| q.is_empty()));
+        assert!(ctx.begin_read()?.resolve(&former).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_snapshot_wait_failure_discards_cache_without_retry() -> Result<()> {
+        use crate::os_user_path::WATCH_RESULTS;
+        use windows_sys::Win32::Foundation::WAIT_FAILED;
+        let (_fixture, ctx, _) = allowed_workdir()?;
+        ctx.begin_read()?;
+        for stage in ["cache", "scan"] {
+            WATCH_RESULTS.set([WAIT_FAILED].into());
+            let err = ctx.begin_read().err().context("accepted watch failure")?;
+            assert_eq!(
+                err.to_string(),
+                format!("control watch wait failed (root=0, stage={stage}, code=6)")
+            );
+        }
+        WATCH_RESULTS.set([128].into());
+        let err = ctx
+            .begin_read()
+            .err()
+            .context("accepted unexpected status")?;
+        assert_eq!(
+            err.to_string(),
+            "unexpected control watch status (root=0, stage=scan, status=128)"
+        );
+        ctx.begin_read()?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_snapshot_write_postcheck_does_not_retry() -> Result<()> {
+        use crate::os_user_path::WATCH_RESULTS;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        let (fixture, ctx, _) = allowed_workdir()?;
+        let path = fixture.base.join("work/test.txt");
+        fs::write(&path, "original")?;
+        let held = ctx.begin_read()?.resolve(&path.canonicalize()?)?;
+        assert!(held.guard.is_direct_read());
+        WATCH_RESULTS.set([WAIT_OBJECT_0; 2].into());
+        let err = ctx.verify_write_postcondition(&held, &path).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "control tree changed during snapshot (root=0, stage=scan, attempts=1)"
+        );
+        ctx.verify_write_postcondition(&held, &path)
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_final_write_check_rolls_back_before_returning_an_error() -> Result<()> {
         use crate::os_user_path::FAIL_WRITE_POSTCHECKS;
         let (fixture, ctx, exec) = allowed_workdir()?;
@@ -1213,6 +1290,48 @@ mod tests {
         ctx.revalidate(&replaced)?;
         fs::hard_link(&path, fixture.base.join("control/protected.txt"))?;
         assert!(ctx.revalidate(&replaced).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_batch_rechecks_each_operand_before_and_after_read() -> Result<()> {
+        use crate::os_user_path::WATCH_RESULTS;
+        use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_TIMEOUT};
+        let (fixture, _, exec) = allowed_workdir()?;
+        let work = fixture.base.join("work").canonicalize()?;
+        let explicit = fixture.base.join("explicit.txt");
+        fs::write(&explicit, "private")?;
+        let ctx = OsUserPathContext::new(
+            &work,
+            &fixture.base,
+            &[fixture.base.join("control"), explicit],
+        )?
+        .with_allowed_roots(std::slice::from_ref(&work))?;
+        let paths = ["first", "middle", "last"].map(|s| work.join(format!("{s}.txt")));
+        for (path, body) in paths.iter().zip(["alpha", "discard-me", "omega"]) {
+            fs::write(path, body)?;
+        }
+        // One scope poll and two polls per operand. Fail the middle operand on either side of I/O.
+        for fail_at in [3, 4] {
+            let mut statuses = vec![WAIT_TIMEOUT; if fail_at == 3 { 6 } else { 7 }];
+            statuses[fail_at] = WAIT_FAILED;
+            WATCH_RESULTS.set(statuses.into());
+            let batch =
+                exec.invoke_held_os_user_file(&ctx, "read_multiple_files", &json!({"paths":paths}));
+            assert!(WATCH_RESULTS.with_borrow(|q| q.is_empty()));
+            let parts = batch["content"].as_array().unwrap();
+            assert_eq!(parts.len(), 3, "{batch}");
+            assert!(
+                parts[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("middle.txt: Error - control watch wait failed")
+            );
+            assert!(!batch.to_string().contains("discard-me"));
+            assert!(parts[1]["text"].as_str().unwrap().ends_with("alpha"));
+            assert!(parts[2]["text"].as_str().unwrap().ends_with("omega"));
+        }
         Ok(())
     }
 

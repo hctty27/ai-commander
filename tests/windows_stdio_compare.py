@@ -224,6 +224,42 @@ def directory(c, folder, n, stream):
     return rows
 
 
+def batch_reason(message):
+    for token, category in [('control tree changed during snapshot', 'snapshot'),
+                            ('control watch wait failed', 'watch_wait'),
+                            ('control watch arm failed', 'watch_arm'),
+                            ('unexpected control watch status', 'watch_status'),
+                            ('os error 2)', 'missing'), ('ENOENT', 'missing'),
+                            ('os error 5)', 'denied'), ('EACCES', 'denied')]:
+        if token in message:
+            return category
+    return 'other'
+
+
+def check_batch(group, small, content):
+    # Both servers omit failed operands from the bodies, not from the summary.
+    assert content and all(isinstance(part, dict) and part.get('type') == 'text'
+                           and isinstance(part.get('text'), str) for part in content), 'invalid batch response'
+    lines = content[0]['text'].splitlines()
+    assert len(lines) == len(group), 'batch summary count mismatch'
+    successes, failures = [], []
+    for i, (p, line) in enumerate(zip(group, lines, strict=True)):
+        prefix = f'{p}: '
+        if line == prefix + 'text/plain (text)':
+            successes.append((i, p))
+        elif line.startswith(prefix + 'Error - '):
+            failures.append(f'{i}={batch_reason(line[len(prefix):])}')
+        else:
+            raise AssertionError(f'batch summary mismatch at index {i}')
+    assert len(content) == len(successes) + 1, 'batch body count mismatch'
+    for (i, p), part in zip(successes, content[1:], strict=True):
+        header, sep, body = part['text'].partition('\n\n')
+        assert header.startswith(f'\n--- {p} contents: ---\n') and sep and body == small[p], \
+            f'batch body mismatch at index {i}'
+    if failures:
+        raise AssertionError('batch failures: ' + ', '.join(failures))
+
+
 def run_case(c, name, engine, root, small, matches):
     paths = list(small)
     target = root / 'edit.txt'
@@ -244,7 +280,10 @@ def run_case(c, name, engine, root, small, matches):
         replies = c.rpc('tools/call', [dict(name='read_file', arguments=dict(path=str(p), length=32)) for p in group])
     elif name.startswith('batch_'):
         group = paths[:int(name.split('_')[1])]
-        r = c.call('read_multiple_files', paths=list(map(str, group)))
+        try:
+            r = c.call('read_multiple_files', paths=list(map(str, group)))
+        except ValueError as error:
+            raise AssertionError('batch request failed: ' + batch_reason(str(error))) from None
     elif name.startswith('list_'):
         rows = directory(c, folder, n, n == 10000 and engine == 'rust')
     elif name.startswith('find_'):
@@ -271,8 +310,7 @@ def run_case(c, name, engine, root, small, matches):
         for p, reply in zip(group, replies, strict=True):
             assert text(reply).split('\n\n', 1)[-1].splitlines() == small[p].splitlines()[:32]
     elif name.startswith('batch_'):
-        for p, part in zip(group, r['content'][1:], strict=True):
-            assert str(p) in part['text'] and part['text'].split('\n\n', 1)[-1] == small[p], part['text'][:120]
+        check_batch(group, small, r['content'])
     elif name.startswith('list_'):
         assert sorted(rows) == ['[FILE] '+s for s in names], (len(rows), rows[:1], rows[-1:])
     elif name in ('append', 'edit', 'rewrite'):
@@ -327,10 +365,16 @@ def launch(opts, pair, engine, root, home, small, matches):
                         sample = run_case(c, name, engine, root, small, matches)
                         run['samples' if i else 'warmup'].append(dict(case=name, round=i, **sample))
                     except (ValueError, AssertionError, KeyError, TypeError, IndexError) as e:
-                        msg = ascii(e).replace(ascii(str(root.parent))[1:-1], '<temp>')[:420]
+                        if name.startswith('batch_'):
+                            msg = str(e) if isinstance(e, AssertionError) else 'invalid batch response'
+                        else:
+                            msg = ascii(e).replace(ascii(str(root.parent))[1:-1], '<temp>')[:420]
                         if not any(x['case'] == name for x in run['errors']):
-                            print(engine, name, msg, flush=True)
+                            print(f'pair={pair} round={i}', engine, name, msg, flush=True)
                         run['errors'].append(dict(case=name, round=i, error=msg))
+                    except BaseException as error:
+                        print(f'interrupted: pair={pair} round={i}', engine, name, type(error).__name__, flush=True)
+                        raise
                 if i == 0:
                     run['warm'] = job.snapshot()
             run['after'] = job.snapshot()

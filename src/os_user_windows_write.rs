@@ -284,7 +284,7 @@ impl WindowsOsUserTextOrigin<'_> {
         self.original.is_empty()
     }
     fn check_identity_descriptor(&self) -> Result<()> {
-        self.context.revalidate(self.target)?;
+        self.context.revalidate_write(self.target)?;
         ensure!(
             ordinary(&self.pin)?.1 == self.id
                 && security_snapshot(&self.pin.file)? == self.security,

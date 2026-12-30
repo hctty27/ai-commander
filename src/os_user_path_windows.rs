@@ -324,6 +324,41 @@ fn windows_relative_listing_binds_exact_parent_and_leaf() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn windows_batch_pin_reopens_current_name_without_following_reparse_points() -> Result<()> {
+    let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&base)?;
+    let root = base.canonicalize()?;
+    let path = root.join("批读-Δ.txt");
+    fs::write(&path, "first")?;
+    let first = Pin::reopen(&path, ControlScan::BatchRead)?;
+    assert_eq!(first.id, Pin::open(&path, false)?.id);
+    fs::rename(&path, root.join("former"))?;
+    assert!(Pin::reopen(&path, ControlScan::BatchRead).is_err());
+    fs::write(&path, "second")?;
+    assert!(first.check_named(ControlScan::BatchRead).is_err());
+    let current = Pin::reopen(&path, ControlScan::BatchRead)?;
+    assert_eq!(current.id, Pin::open(&path, false)?.id);
+    assert_ne!(current.id, first.id);
+    let dir = root.join("target");
+    let link = root.join("junction");
+    fs::create_dir(&dir)?;
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(base.join("junction"))
+        .arg(base.join("target"))
+        .output()?;
+    assert!(out.status.success());
+    let alias = Pin::reopen(&link, ControlScan::BatchRead)?;
+    assert_ne!(alias.attributes & REPARSE, 0);
+    assert_eq!(alias.id, Pin::open(&link, false)?.id);
+    assert_ne!(alias.id, Pin::open(&dir, false)?.id);
+    drop((first, current, alias));
+    fs::remove_dir(&link)?;
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
 impl Pin {
     fn open(path: &Path, no_delete: bool) -> Result<Self> {
         Self::open_access(path, no_delete, FILE_READ_ATTRIBUTES)
@@ -355,44 +390,80 @@ impl Pin {
     }
 
     fn open_child(&self, name: &std::ffi::OsStr, access: u32) -> Result<Self> {
+        normal_component(name.to_str().context("invalid listing name")?)?;
+        let mut wide: Vec<_> = name.encode_wide().collect();
+        ensure!(wide.len() <= 255, "oversized listing name");
+        let file = Self::open_native(Some(self), &mut wide, access)?;
+        Self::from_file(self.path.join(name), file)
+    }
+
+    fn reopen(path: &Path, scan: ControlScan) -> Result<Self> {
+        if !matches!(scan, ControlScan::BatchRead)
+            || !path.is_absolute()
+            || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+        {
+            return Self::open(path, false);
+        }
+        // Only an already canonical local \\?\X:\... pin maps directly to NT \??\X:\... .
+        let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        ensure!(
+            path.as_os_str().as_encoded_bytes().starts_with(br"\\?\") && !wide.contains(&0),
+            "invalid canonical pin path"
+        );
+        wide[1] = b'?' as u16;
+        let file = Self::open_native(None, &mut wide, FILE_READ_ATTRIBUTES)?;
+        Self::from_file(path.to_owned(), file)
+    }
+
+    fn open_native(parent: Option<&Self>, wide: &mut [u16], access: u32) -> Result<File> {
         use windows_sys::{
             Wdk::{
                 Foundation::OBJECT_ATTRIBUTES,
                 Storage::FileSystem::{
-                    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+                    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+                    FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
                 },
             },
             Win32::{
-                Foundation::UNICODE_STRING, Storage::FileSystem::SYNCHRONIZE,
+                Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING},
+                Storage::FileSystem::SYNCHRONIZE,
                 System::IO::IO_STATUS_BLOCK,
             },
         };
-        normal_component(name.to_str().context("invalid listing name")?)?;
-        let mut wide: Vec<_> = name.encode_wide().collect();
-        ensure!(wide.len() <= 255, "oversized listing name");
+        ensure!(wide.len() <= 32_767, "oversized native name");
         let len = (wide.len() * 2) as u16;
-        let leaf = UNICODE_STRING {
+        let name = UNICODE_STRING {
             Length: len,
             MaximumLength: len,
             Buffer: wide.as_mut_ptr(),
         };
+        // Relative children must remain pinned; a fresh absolute check must allow replacement.
+        let (root, flags, share, extra) = match parent {
+            Some(dir) => (dir.file.as_raw_handle(), 0, SHARE_READ | SHARE_WRITE, 0),
+            None => (
+                std::ptr::null_mut(),
+                OBJ_CASE_INSENSITIVE,
+                SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+                FILE_OPEN_FOR_BACKUP_INTENT,
+            ),
+        };
         let attrs = OBJECT_ATTRIBUTES {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: self.file.as_raw_handle(),
-            ObjectName: &leaf,
+            RootDirectory: root,
+            Attributes: flags,
+            ObjectName: &name,
             ..Default::default()
         };
         let mut status = IO_STATUS_BLOCK::default();
         let mut raw = std::ptr::null_mut();
-        // The single validated component is relative to this live directory, not process cwd.
         let rc = unsafe {
             NtOpenFile(
                 &mut raw,
                 access | SYNCHRONIZE,
                 &attrs,
                 &mut status,
-                SHARE_READ | SHARE_WRITE,
-                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                share,
+                FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | extra,
             )
         };
         if rc < 0 {
@@ -400,7 +471,7 @@ impl Pin {
                 io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(rc) } as i32).into(),
             );
         }
-        Self::from_file(self.path.join(name), unsafe { File::from_raw_handle(raw) })
+        Ok(unsafe { File::from_raw_handle(raw) })
     }
 
     fn nt_path(&self) -> Result<PathBuf> {
@@ -468,11 +539,15 @@ impl Pin {
     }
 
     fn recheck(&self) -> Result<()> {
+        self.check_named(ControlScan::Single)
+    }
+
+    fn check_named(&self, scan: ControlScan) -> Result<()> {
         ensure!(
             file_id(self.file.as_raw_handle())? == self.id,
             "OS-user held identity changed"
         );
-        let named = Self::open(&self.path, false)?;
+        let named = Self::reopen(&self.path, scan)?;
         ensure!(
             named.id == self.id && named.attributes & REPARSE == self.attributes & REPARSE,
             "OS-user named identity changed"
@@ -682,7 +757,7 @@ fn target_path(path: &Path, depth: usize, links: usize) -> Result<PathBuf> {
     }
 }
 
-fn recheck_chain(pins: &[Pin]) -> Result<()> {
+fn recheck_chain(pins: &[Pin], scan: ControlScan) -> Result<()> {
     let (last, ancestors) = pins.split_last().context("missing pinned directory")?;
     for pin in ancestors {
         ensure!(
@@ -691,7 +766,7 @@ fn recheck_chain(pins: &[Pin]) -> Result<()> {
             "held read ancestor changed"
         );
     }
-    last.recheck()
+    last.check_named(scan)
 }
 
 fn pin_chain(directory: &Path) -> Result<Vec<Pin>> {
@@ -1043,12 +1118,15 @@ impl OsUserPathContext {
 
 // This is a change-notification handle, not a file HANDLE. It must be
 // closed with FindCloseChangeNotification, including on failed snapshots.
-struct TreeWatch(usize);
+struct TreeWatch {
+    handle: usize,
+    root: usize,
+}
 
 impl TreeWatch {
-    fn arm(path: &Path) -> Option<Self> {
+    fn arm(root: usize, path: &Path, required: bool) -> Result<Option<Self>> {
         use windows_sys::Win32::{
-            Foundation::INVALID_HANDLE_VALUE,
+            Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE},
             Storage::FileSystem::{
                 FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
                 FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SECURITY,
@@ -1061,14 +1139,50 @@ impl TreeWatch {
             | FILE_NOTIFY_CHANGE_ATTRIBUTES
             | FILE_NOTIFY_CHANGE_SECURITY;
         let h = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 1, filter) };
-        (h != INVALID_HANDLE_VALUE).then(|| Self(h as usize))
+        if h == INVALID_HANDLE_VALUE {
+            let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            if !required && matches!(code, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+                return Ok(None);
+            }
+            bail!("control watch arm failed (root={root}, stage=arm, code={code})");
+        }
+        Ok(Some(Self {
+            handle: h as usize,
+            root,
+        }))
     }
 
-    fn unchanged(&self) -> bool {
-        use windows_sys::Win32::{
-            Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject,
+    fn poll(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(status) = super::WATCH_RESULTS.with_borrow_mut(|q| q.pop_front()) {
+            unsafe { windows_sys::Win32::Foundation::SetLastError(6) };
+            return status;
+        }
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(self.handle as RawHandle, 0)
+        }
+    }
+
+    fn changed(watches: &[Self], stage: &str) -> Result<Option<usize>> {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
         };
-        unsafe { WaitForSingleObject(self.0 as RawHandle, 0) == WAIT_TIMEOUT }
+        let mut changed = None;
+        for watch in watches {
+            let root = watch.root;
+            match watch.poll() {
+                WAIT_TIMEOUT => {}
+                WAIT_OBJECT_0 => changed = Some(root),
+                WAIT_FAILED => {
+                    let code = unsafe { GetLastError() };
+                    bail!("control watch wait failed (root={root}, stage={stage}, code={code})");
+                }
+                status => bail!(
+                    "unexpected control watch status (root={root}, stage={stage}, status={status})"
+                ),
+            }
+        }
+        Ok(changed)
     }
 }
 
@@ -1076,10 +1190,31 @@ impl Drop for TreeWatch {
     fn drop(&mut self) {
         unsafe {
             windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(
-                self.0 as RawHandle,
+                self.handle as RawHandle,
             );
         }
     }
+}
+
+#[test]
+fn windows_control_snapshot_arm_error_redacts_path() {
+    let absent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let error = TreeWatch::arm(7, &absent, false)
+        .err()
+        .expect("absent root");
+    let message = error.to_string();
+    let code = message
+        .strip_prefix("control watch arm failed (root=7, stage=arm, code=")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap();
+    assert_ne!(code.parse::<u32>().unwrap(), 0);
+}
+
+#[derive(Clone, Copy)]
+enum ControlScan {
+    Single,
+    AllowRebuild,
+    BatchRead,
 }
 
 struct Protected {
@@ -1403,10 +1538,7 @@ impl OsUserPathContext {
         Ok(seen.clone())
     }
 
-    // Arm before enumerating. A signalled/failed watch is never reset in
-    // place: changes during a scan must also invalidate that scan. If a
-    // volume cannot be watched, use the full identity check on every read.
-    fn refresh_read_controls(&self) -> Result<()> {
+    fn refresh_read_controls(&self, scan: ControlScan) -> Result<()> {
         let mut watches = self
             .read_watches
             .lock()
@@ -1420,9 +1552,9 @@ impl OsUserPathContext {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("protected identity lock poisoned"))?;
             for control in &self.protected {
-                recheck_chain(&control.pins)?;
+                recheck_chain(&control.pins, scan)?;
                 if !control.directory {
-                    let pin = Pin::open(&control.path, false)?;
+                    let pin = Pin::reopen(&control.path, scan)?;
                     ensure!(
                         pin.attributes & (DIRECTORY | REPARSE) == 0,
                         "protected file changed type"
@@ -1435,28 +1567,46 @@ impl OsUserPathContext {
                 "protected identity history exceeds bound"
             );
         }
-        if watches
-            .as_ref()
-            .is_some_and(|v| v.iter().all(TreeWatch::unchanged))
+        let mut require_watch = watches.is_some();
+        if let Some(cached) = watches.take()
+            && TreeWatch::changed(&cached, "cache")?.is_none()
         {
+            *watches = Some(cached);
             return Ok(());
         }
-        *watches = None;
-        let armed = self
-            .protected
-            .iter()
-            .filter(|c| c.directory)
-            .map(|c| TreeWatch::arm(&c.path))
-            .collect::<Option<Vec<_>>>();
-        self.protected_ids()?;
-        ensure!(
-            armed
-                .as_ref()
-                .is_none_or(|v| v.iter().all(TreeWatch::unchanged)),
-            "control tree changed during snapshot"
-        );
-        *watches = armed;
-        Ok(())
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let mut armed = Vec::new();
+            let mut complete = true;
+            for (root, control) in self
+                .protected
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.directory)
+            {
+                match TreeWatch::arm(root, &control.path, require_watch)? {
+                    Some(watch) => armed.push(watch),
+                    // Unsupported volumes require an uncached full scan, never a downgrade after a signal.
+                    None => complete = false,
+                }
+            }
+            // Keep IDs observed even in a discarded scan: a protected file can move out.
+            self.protected_ids()?;
+            let Some(root) = TreeWatch::changed(&armed, "scan")? else {
+                if complete {
+                    *watches = Some(armed);
+                }
+                return Ok(());
+            };
+            ensure!(
+                complete
+                    && attempts == 1
+                    && matches!(scan, ControlScan::AllowRebuild | ControlScan::BatchRead),
+                "control tree changed during snapshot (root={root}, stage=scan, attempts={attempts})"
+            );
+            require_watch = true;
+        }
     }
 
     pub(crate) fn begin_read(&self) -> Result<ReadScope<'_>> {
@@ -1465,9 +1615,9 @@ impl OsUserPathContext {
             .into_iter()
             .chain(self.protected.iter().map(|c| c.pins.as_ref()))
         {
-            recheck_chain(pins)?;
+            recheck_chain(pins, ControlScan::AllowRebuild)?;
         }
-        self.refresh_read_controls()?;
+        self.refresh_read_controls(ControlScan::AllowRebuild)?;
         let ids = self
             .seen_protected_ids
             .lock()
@@ -1607,7 +1757,8 @@ impl OsUserPathContext {
     }
 
     pub(crate) fn validate_list_ids(&self, listed: &[ReadListingId]) -> Result<()> {
-        self.refresh_read_controls()?;
+        // The listing retains IDs, not no-delete handles for every child.
+        self.refresh_read_controls(ControlScan::Single)?;
         let seen = self
             .seen_protected_ids
             .lock()
@@ -1936,6 +2087,18 @@ impl OsUserPathContext {
     /// recheck fails. A mutation must instead bind its actual opened target
     /// and use the existing atomic kernel; path pre/post alone cannot undo I/O.
     pub(crate) fn revalidate(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
+        self.revalidate_with_scan(resolved, ControlScan::AllowRebuild)
+    }
+
+    pub(crate) fn revalidate_batch(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
+        self.revalidate_with_scan(resolved, ControlScan::BatchRead)
+    }
+
+    pub(super) fn revalidate_write(&self, resolved: &ResolvedOsUserPath) -> Result<()> {
+        self.revalidate_with_scan(resolved, ControlScan::Single)
+    }
+
+    fn revalidate_with_scan(&self, resolved: &ResolvedOsUserPath, scan: ControlScan) -> Result<()> {
         if let Some(pin) = &resolved.guard.read_pin {
             let pins = &resolved.guard.parent_pins;
             let parent = pins.last().context("missing read parent")?;
@@ -1944,13 +2107,14 @@ impl OsUserPathContext {
                 "read parent changed"
             );
             self.check_allowed(&resolved.effective)?;
-            let check = |lane, pins: Arc<[Pin]>| check_async(lane, move || recheck_chain(&pins));
+            let check =
+                |lane, pins: Arc<[Pin]>| check_async(lane, move || recheck_chain(&pins, scan));
             let cwd = check(0, self.cwd_pins.clone());
             let home = check(1, self.home_pins.clone());
             let parent_chain = check(2, pins.clone());
             let leaf = pin.clone();
-            let identity = check_async(3, move || leaf.recheck());
-            let controls = self.refresh_read_controls();
+            let identity = check_async(3, move || leaf.check_named(scan));
+            let controls = self.refresh_read_controls(scan);
             finish_checks([cwd, home, parent_chain, identity])?;
             controls?;
             ensure!(

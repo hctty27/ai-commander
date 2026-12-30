@@ -59,6 +59,7 @@ impl std::fmt::Display for TextWriteFailure {
 #[cfg(all(windows, test))]
 std::thread_local! {
     pub(crate) static FAIL_WRITE_POSTCHECKS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    pub(crate) static WATCH_RESULTS: std::cell::RefCell<std::collections::VecDeque<u32>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 impl OsUserPathContext {
@@ -75,7 +76,7 @@ impl OsUserPathContext {
         }
         #[cfg(windows)]
         if target.guard.is_direct_read() {
-            self.revalidate(target)?;
+            self.revalidate_write(target)?;
             anyhow::ensure!(
                 target.parent.metadata(&target.relative)?.is_file(),
                 "write postcondition failed"
