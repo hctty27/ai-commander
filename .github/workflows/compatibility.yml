@@ -767,14 +767,22 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+            target/release
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-legacy-archive-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
-      - run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-legacy-archive-
+      - run: cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent
+      # The historical immutable installer rejects archive members above 32 MiB.
+      # Test the current production-profile binary, not the larger unoptimized CI build.
+      - name: Verify historical archive member fits immutable limit
+        shell: powershell
+        run: |
+          $size = (Get-Item -LiteralPath target/release/agent.exe).Length
+          Write-Host "Candidate release agent bytes: $size"
+          if ($size -ge 32MB) { throw 'Current production agent exceeds historical archive member limit' }
       - name: Native standard-account repeat and conditional guarded upgrade
         shell: powershell
-        run: .\tests\windows_online_upgrade.ps1 -CasAgent target/debug/agent.exe
+        run: .\tests\windows_online_upgrade.ps1 -CasAgent target/release/agent.exe
 
   windows-case-rename-original-and-native:
     defaults:
@@ -904,18 +912,26 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/debug
-          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
+            target/release
+          key: aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-legacy-archive-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'protocol/Cargo.toml') }}
           restore-keys: |
-            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-debug-nosymbols-
+            aic-agent-root-v1-${{ runner.os }}-${{ runner.arch }}-rust1.91.1-release-legacy-archive-
       - run: cargo +1.91.1 fmt --all --check
       - name: Compile actual native agent
-        run: cargo +1.91.1 build --locked --no-default-features --features device-runtime --bin agent
+        run: cargo +1.91.1 build --locked --release --no-default-features --features device-runtime --bin agent
+      # The historical immutable installer rejects archive members above 32 MiB.
+      # Test the current production-profile binary, not the larger unoptimized CI build.
+      - name: Verify historical archive member fits immutable limit
+        shell: powershell
+        run: |
+          $size = (Get-Item -LiteralPath target/release/agent.exe).Length
+          Write-Host "Candidate release agent bytes: $size"
+          if ($size -ge 32MB) { throw 'Current production agent exceeds historical archive member limit' }
       - name: Synthetic static pins, isolated validated HTTPS and actual ordinary-account PS5 v2 native WSS
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          & tests/windows_oneclick_v2.ps1 -Agent target/debug/agent.exe
+          & tests/windows_oneclick_v2.ps1 -Agent target/release/agent.exe
           if (-not $?) { exit 1 }
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { exit 1 }
