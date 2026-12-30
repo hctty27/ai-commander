@@ -966,7 +966,7 @@ async fn dispatch_transfer(
                 }
                 continue;
             },
-            _=progress_tick.tick(), if extended && progress.is_some() && !cancelled=>{
+            _=progress_tick.tick(), if extended && progress.is_some() && !cancelled && (!heartbeat_required || Instant::now() < *heartbeat_deadline)=>{
                 if let Err(error)=local.validate_current().and_then(|()|local_recheck()) { close=Some(error.context("native transfer local validation")); }
                 if close.is_none() && !cleanup && let Some(binding)=&shared_binding {
                     let check=(||->Result<bool>{
@@ -992,7 +992,7 @@ async fn dispatch_transfer(
                         Ok(text)=>match timeout_at(if heartbeat_required {(*heartbeat_deadline).min(Instant::now()+CONNECT_TIMEOUT)} else {Instant::now()+CONNECT_TIMEOUT},socket.send(Message::Text(text.into()))).await {
                             Ok(Ok(()))=>last_progress=processed,
                             Ok(Err(error))=>close=Some(transport_error(error).context("native transfer progress send")),
-                            Err(_)=>close=Some(interrupted(RuntimeExit::Retry).context("native transfer progress send")),
+                            Err(_)=>close=Some(interrupted(RuntimeExit::Retry).context(if heartbeat_required && Instant::now() >= *heartbeat_deadline { "native transfer heartbeat deadline" } else { "native transfer progress send" })),
                         },
                         Err(error)=>close=Some(error.into()),
                     }
@@ -1239,7 +1239,7 @@ async fn dispatch_transfer(
             || (authority_revoked && matching_active)
             || (cancelled && matching_active && !packet.committed()))
     {
-        packet = TransferPacket::error(context, FileTransferErrorCode::Stale);
+        packet = TransferPacket::error(context.clone(), FileTransferErrorCode::Stale);
     }
     let result = send_transfer_packet(socket, signals, packet, shared_binding.as_ref())
         .await
@@ -1667,7 +1667,7 @@ async fn run_session(
                             else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await};
                         result.map(|frame|(frame,Instant::now()))
                     }
-                }=>result.map_err(|_|interrupted(RuntimeExit::Retry))?,
+                }=>result.map_err(|_|interrupted(RuntimeExit::Retry).context("native runtime heartbeat deadline"))?,
             };
             #[cfg(not(target_os="linux"))]
             let next=if let Some((message,received_at))=queued.pop_front(){(Some(Ok(message)),received_at)}else{tokio::select! {
@@ -1708,7 +1708,7 @@ async fn run_session(
                     let result=if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
                         else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await};
                     result.map(|frame|(frame,Instant::now()))
-                }=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
+                }=>result.map_err(|_| interrupted(RuntimeExit::Retry).context("native runtime heartbeat deadline"))?,
             }};
             let (next, received_at) = next;
             if matches!(&next, Some(Ok(_))) {
@@ -2134,8 +2134,16 @@ pub async fn run(
                     let exit = error
                         .downcast_ref::<RuntimeInterrupted>()
                         .map(|value| value.0);
+                    let stage = if error
+                        .chain()
+                        .any(|cause| cause.to_string() == "native runtime heartbeat deadline")
+                    {
+                        "runtime_heartbeat_deadline"
+                    } else {
+                        "session_exit"
+                    };
                     eprintln!(
-                        "AIC_SYNTHETIC_NATIVE_RUNTIME exit={exit:?} reached_ready={reached_ready}"
+                        "AIC_SYNTHETIC_NATIVE_RUNTIME stage={stage} exit={exit:?} reached_ready={reached_ready}"
                     );
                 }
                 let Some(exit) = error
