@@ -612,12 +612,6 @@ pub fn linux_confirm(prefix: &Path) -> Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         writeln!(
             out,
-            "{} {}",
-            choose("Share epoch:", "共享授权标识："),
-            r.share_epoch
-        )?;
-        writeln!(
-            out,
             "{}",
             choose(
                 "This lets authorized space members use root (UID 0) permissions, including machine-wide root file and command access.",
