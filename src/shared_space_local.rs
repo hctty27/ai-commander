@@ -235,6 +235,26 @@ impl NativeShareState {
         Ok(())
     }
 
+    /// Transfer handles use the same exact local receipt and current member
+    /// epoch as delegated families, but own their separate native transfer
+    /// identity and lifecycle. A receipt alone is never a runnable handle.
+    pub fn permits_transfer(
+        &self,
+        pair: &OsUserPairRecord,
+        binding: &ai_commander_protocol::shared_file_transfer::SharedTransferBinding,
+    ) -> bool {
+        let key = (binding.consent.space_id, binding.consent.share_epoch);
+        let member = (key.0, key.1, binding.actor.account_id, binding.member_epoch);
+        self.stamp.as_ref().is_some_and(|current| {
+            self.receipts.get(&key).is_some_and(|receipt| {
+                receipt.valid_for(pair)
+                    && binding.matches_local(&receipt.consent, current)
+                    && !self.revoked.contains(&key)
+                    && !self.closed_members.contains(&member)
+            })
+        })
+    }
+
     pub fn permits(&self, binding: &SharedFamilyBinding) -> bool {
         self.active.get(&binding.lease_id) == Some(binding)
     }
