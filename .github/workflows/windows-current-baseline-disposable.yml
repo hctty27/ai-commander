@@ -56,7 +56,7 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'candidate or signed baseline verification failed' }
       - name: Matched ordinary Windows account benchmark
-        shell: pwsh
+        shell: powershell
         run: |
           $candidate=Join-Path $env:RUNNER_TEMP 'windows-io-candidate/agent.exe'
           $baseline=Join-Path $env:RUNNER_TEMP 'current-baseline/agent.exe'
