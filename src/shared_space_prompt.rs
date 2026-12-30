@@ -979,7 +979,8 @@ mod tests {
                 let receipt = tray_withdrawable(&prefix, &pair)?
                     .into_iter()
                     .find(|receipt| {
-                        receipt.consent().space_id == space && receipt.consent().share_epoch == epoch
+                        receipt.consent().space_id == space
+                            && receipt.consent().share_epoch == epoch
                     })
                     .ok_or_else(|| anyhow::anyhow!("no exact synthetic withdrawal receipt"))?;
                 tray_withdraw(&prefix, &pair, &receipt)?;
