@@ -376,6 +376,14 @@ impl SharedNativeClient {
         Ok(SharedRuntimeEnvelope { shared, frame })
     }
 
+    pub(super) fn permits_transfer(
+        &self,
+        paired: &OsUserPairRecord,
+        binding: &ai_commander_protocol::shared_file_transfer::SharedTransferBinding,
+    ) -> bool {
+        !self.local_blocked && self.state.permits_transfer(paired, binding)
+    }
+
     pub(super) fn authorized_job(
         &self,
         shared: &SharedFamilyBinding,
