@@ -230,6 +230,16 @@ pub enum SharedConsentFrame {
     },
     #[serde(rename = "shared_consent_revoked_v1")]
     Revoked { consent: SharedDeviceConsent },
+    #[serde(rename = "shared_consent_local_revoke_v1")]
+    LocalRevoke {
+        consent: SharedDeviceConsent,
+        stamp: FamilyStamp,
+    },
+    #[serde(rename = "shared_consent_local_revoke_ack_v1")]
+    LocalRevokeAck {
+        consent: SharedDeviceConsent,
+        stamp: FamilyStamp,
+    },
 }
 
 impl SharedConsentFrame {
@@ -276,7 +286,9 @@ impl SharedConsentFrame {
                     && *account_id != consent.owner_account_id
                     && !member_epoch.is_nil()
             }
-            Self::Revoke { consent, stamp } => consent.matches_device(stamp),
+            Self::Revoke { consent, stamp }
+            | Self::LocalRevoke { consent, stamp }
+            | Self::LocalRevokeAck { consent, stamp } => consent.matches_device(stamp),
             Self::Revoked { consent } => consent.valid(),
         }
     }
