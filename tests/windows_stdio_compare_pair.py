@@ -194,7 +194,7 @@ def search(c, root, matches, case):
 def directory(c, folder, n, stream):
     args = dict(path=str(folder), depth=1)
     if stream:
-        args.update(streaming=True, length=128)
+        args.update(streaming=True, length=512)
     rows = []
     # The service may close a page early when its time budget expires.
     for _ in range(n + 1):
@@ -319,9 +319,7 @@ def run_case(c, name, engine, root, small, matches):
     return dict(ms=elapsed, calls=c.seq-seq, response_bytes=c.rx-rx)
 
 
-CASES = ('read_0 read_1 read_10 read_100 batch_10 batch_32 parallel_4 parallel_16 list_100 '
-         'list_1000 find_name find_text find_regex find_none edit rewrite append cmd '
-         'sheet.xlsx text.docx pages.pdf').split()
+CASES = ['list_10000']
 
 
 def launch(opts, pair, engine, root, home, small, matches):
@@ -370,9 +368,6 @@ def launch(opts, pair, engine, root, home, small, matches):
                 if i == 0:
                     run['warm'] = job.snapshot()
             run['after'] = job.snapshot()
-            if opts.large:
-                run['large'] = run_case(c, 'list_10000', engine, root, small, matches)
-                print('10000 entries:', run['large'], flush=True)
             proc.stdin.close()
             run['exit_code'] = proc.wait(timeout=10)
             assert run['exit_code'] == 0
@@ -408,7 +403,8 @@ def summarize(runs):
             s[case] = dict(errors=errors, n=0)
             if samples:
                 s[case].update(stats([x['ms'] for x in samples]),
-                               bytes_median=statistics.median(x['response_bytes'] for x in samples))
+                               bytes_median=statistics.median(x['response_bytes'] for x in samples),
+                               calls_median=statistics.median(x['calls'] for x in samples))
         if 'large' in group[0]:
             s['list_10000'] = stats([r['large']['ms'] for r in group])
         summary[engine] = s
