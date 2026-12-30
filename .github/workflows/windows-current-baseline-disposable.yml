@@ -1,0 +1,70 @@
+name: Windows current published baseline comparison
+on:
+  push:
+    branches: [test/windows-io-current-baseline-030e1a4]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 030e1a47534e39c68ac0c3e193729cadcce890f5
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Obtain exact already-built candidate (no rebuild)
+        uses: actions/download-artifact@v4
+        with:
+          name: component-package-windows-agent
+          run-id: 52760245394
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/windows-io-candidate
+      - name: Verify source tree and candidate artifact; fetch exact signed current baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'windows-io-candidate'
+          $baseline=Join-Path $env:RUNNER_TEMP 'current-baseline'
+          New-Item -ItemType Directory -Path $baseline | Out-Null
+          gh release download windows-agent-v0.4.5 -R hctty27/ai-commander -D $baseline -p official-release.json -p ai-commander-v0.4.5-windows-x64-agent.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Signed baseline retrieval failed' }
+          @'
+          import hashlib,json,os,pathlib,runpy,subprocess,zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"windows-io-candidate"
+          base=pathlib.Path(os.environ["RUNNER_TEMP"])/"current-baseline"
+          record=json.loads((root/"windows-agent.record.json").read_text())
+          tree=subprocess.check_output(["git","rev-parse","HEAD^{tree}"],text=True).strip()
+          assert record["source_tree"]==tree and record["validated_ci_run"]==52760245394
+          assert record["version"]=="v0.4.5" and record["artifact_only"] and not record["published"]
+          archive=root/record["name"]
+          digest=lambda data:hashlib.sha256(data).hexdigest()
+          assert archive.stat().st_size==record["size"] and digest(archive.read_bytes())==record["sha256"]
+          with zipfile.ZipFile(archive) as z:
+              assert z.namelist().count("agent.exe")==1
+              raw=z.read("agent.exe")
+          assert len(raw)==record["member_sizes"]["agent.exe"] and digest(raw)==record["members"]["agent.exe"]
+          (root/"agent.exe").write_bytes(raw)
+          verify=runpy.run_path(".github/actions/windows-read-benchmark/prepare.py")["verify_baseline"]
+          print("PASS exact published v0.4.5 baseline SHA",verify(base,"v0.4.5"))
+          print("PASS exact candidate source tree",tree,"SHA",digest(raw))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'candidate or signed baseline verification failed' }
+      - name: Matched ordinary Windows account benchmark
+        shell: pwsh
+        run: |
+          $candidate=Join-Path $env:RUNNER_TEMP 'windows-io-candidate/agent.exe'
+          $baseline=Join-Path $env:RUNNER_TEMP 'current-baseline/agent.exe'
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent $candidate -Baseline $baseline -BaselineVersion v0.4.5 -CandidateVersion v0.4.5 -BenchmarkOutput (Join-Path $env:RUNNER_TEMP 'windows-current-comparison.json')
+      - name: Retain actual benchmark result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-current-comparison
+          path: ${{ runner.temp }}/windows-current-comparison.json
+          if-no-files-found: ignore
