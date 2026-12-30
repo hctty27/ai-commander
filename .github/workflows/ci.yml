@@ -122,6 +122,7 @@ jobs:
             chmod 0644 /run/aic-disposable-root-proof
             runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
             runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/file_transfer_runtime.py /proof/target/debug/agent
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/shared_heartbeat_runtime.py /proof/target/debug/agent
             runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/file_transfer_runtime.py /proof/target/debug/agent --local-idle
             env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
             env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/file_transfer_runtime.py /proof/target/debug/agent --local-idle

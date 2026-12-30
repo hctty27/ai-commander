@@ -17,9 +17,9 @@ use crate::{
         FILE_TRANSFER_CAPACITY_VERSION, FILE_TRANSFER_HEADER, FILE_TRANSFER_MAX_FRAME,
         FILE_TRANSFER_VERSION, FULL_GRANT_HANDSHAKE_HEADER, FULL_RUNTIME_CAPABILITIES_V1,
         FULL_RUNTIME_HANDSHAKE_MAX_FRAME, FULL_RUNTIME_HANDSHAKE_TIMEOUT_SECS,
-        FULL_RUNTIME_HANDSHAKE_VERSION, FULL_RUNTIME_MAX_FRAME, FileTransferErrorCode,
-        FileTransferOperation, FileTransferProgress, FileTransferRequest, FullRuntimeContract,
-        FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
+        FULL_RUNTIME_HANDSHAKE_VERSION, FULL_RUNTIME_MAX_FRAME, FileTransferContext,
+        FileTransferErrorCode, FileTransferOperation, FileTransferProgress, FileTransferRequest,
+        FullRuntimeContract, FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
         FullRuntimeTranscript, FullRuntimeWireError, PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
         PUBLIC_DIRECT_FILE_TRANSFER_VERSION, fail, file_transfer_sequence, secret,
     },
@@ -81,6 +81,48 @@ use ai_commander_protocol::shared_space::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type QueuedRuntimeMessage = (Message, Instant);
+
+fn note_runtime_inbound(deadline: &mut Instant, received_at: Instant) {
+    // A deferred frame retains its actual receive time, not the time the
+    // native worker happened to yield and the main loop processed it.
+    *deadline = (*deadline).max(received_at + HEARTBEAT_TIMEOUT);
+}
+
+fn synthetic_runtime_trace_enabled() -> bool {
+    cfg!(debug_assertions)
+        && crate::tls_client::explicit_ca()
+        && std::env::var("AIC_TEST_SHARED_CLUSTER_TRACE")
+            .ok()
+            .as_deref()
+            == Some("1")
+}
+
+fn trace_transfer_exit(context: &FileTransferContext, operation: &str, error: &anyhow::Error) {
+    if !synthetic_runtime_trace_enabled() {
+        return;
+    }
+    let tags = [
+        "native transfer heartbeat deadline",
+        "native transfer queue bound",
+        "native transfer local validation",
+        "native transfer ordinary control",
+        "native transfer shared control",
+        "native transfer progress send",
+        "native transfer response send",
+    ];
+    let stage = tags
+        .into_iter()
+        .find(|tag| error.chain().any(|cause| cause.to_string() == *tag))
+        .unwrap_or("other_transfer_error");
+    let exit = error
+        .downcast_ref::<RuntimeInterrupted>()
+        .map(|value| value.0);
+    eprintln!(
+        "AIC_SYNTHETIC_NATIVE_TRANSFER stage={stage} operation={operation} transfer={} request={} generation={} exit={exit:?}",
+        context.transfer_id, context.request_id, context.session_generation
+    );
+}
 
 #[derive(Clone)]
 pub struct ValidatedOsUserLaunch {
@@ -750,7 +792,7 @@ fn family_existing_control(
 /// stop. Used by both private Windows tray and Linux same-owner controls.
 fn local_idle_busy(
     local: &ValidatedOsUserLaunch,
-    queued: &VecDeque<Message>,
+    queued: &VecDeque<QueuedRuntimeMessage>,
     updates: &Option<web_update::Channel>,
     transfers: &Option<TransferRuntime>,
     kernel: &OsUserKernel,
@@ -805,7 +847,8 @@ async fn dispatch_transfer(
     local: &ValidatedOsUserLaunch,
     local_recheck: &mut impl FnMut() -> Result<()>,
     transfers: &mut Option<TransferRuntime>,
-    queued: &mut VecDeque<Message>,
+    queued: &mut VecDeque<QueuedRuntimeMessage>,
+    heartbeat_deadline: &mut Instant,
     families: Option<&RuntimeFamilies>,
     paired: &OsUserPairRecord,
     mut shared_client: Option<&mut shared_runtime_client::SharedNativeClient>,
@@ -817,6 +860,19 @@ async fn dispatch_transfer(
         .context("file transfer not negotiated")?
         .extended();
     let context = input.context(extended)?;
+    let heartbeat_required = shared_client.is_some();
+    let operation = match &input {
+        TransferInput::Control(request) => match &request.operation {
+            FileTransferOperation::OpenRead { .. } => "open_read",
+            FileTransferOperation::OpenWrite { .. } => "open_write",
+            FileTransferOperation::Read { .. } => "read",
+            FileTransferOperation::Finish => "finish",
+            FileTransferOperation::Cancel => "cancel",
+            FileTransferOperation::Status => "status",
+            _ => "other_control",
+        },
+        _ => "write_chunk",
+    };
     ensure!(
         context.matches_stamp(stamp),
         "file transfer session binding refused"
@@ -902,7 +958,7 @@ async fn dispatch_transfer(
                 match check {
                     Ok(true)=>{},
                     Ok(false)=>{authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
-                    Err(error)=>{close=Some(error);}
+                    Err(error)=>{close=Some(error.context("native transfer local validation"));}
                 }
                 if close.is_some() {
                     if let Some(flag)=&flag{flag.store(true,Ordering::Release);}
@@ -911,7 +967,7 @@ async fn dispatch_transfer(
                 continue;
             },
             _=progress_tick.tick(), if extended && progress.is_some() && !cancelled=>{
-                if let Err(error)=local.validate_current().and_then(|()|local_recheck()) { close=Some(error); }
+                if let Err(error)=local.validate_current().and_then(|()|local_recheck()) { close=Some(error.context("native transfer local validation")); }
                 if close.is_none() && !cleanup && let Some(binding)=&shared_binding {
                     let check=(||->Result<bool>{
                         let shared=shared_client.as_deref_mut().context("shared transfer client unavailable")?;
@@ -921,7 +977,7 @@ async fn dispatch_transfer(
                     match check {
                         Ok(true)=>{},
                         Ok(false)=>{authority_revoked=true;cancelled=true;if let Some(flag)=&flag{flag.store(true,Ordering::Release);}},
-                        Err(error)=>close=Some(error),
+                        Err(error)=>close=Some(error.context("native transfer local validation")),
                     }
                 }
                 if close.is_none() && !cancelled && let Some((processed,total))=progress.as_ref().and_then(|p|p.snapshot())
@@ -933,10 +989,10 @@ async fn dispatch_transfer(
                         else{Err(anyhow::anyhow!("invalid delegated transfer progress"))}
                     }else{serde_json::to_string(&frame).map_err(Into::into)};
                     match encoded {
-                        Ok(text)=>match timeout(CONNECT_TIMEOUT,socket.send(Message::Text(text.into()))).await {
+                        Ok(text)=>match timeout_at(if heartbeat_required {(*heartbeat_deadline).min(Instant::now()+CONNECT_TIMEOUT)} else {Instant::now()+CONNECT_TIMEOUT},socket.send(Message::Text(text.into()))).await {
                             Ok(Ok(()))=>last_progress=processed,
-                            Ok(Err(error))=>close=Some(transport_error(error)),
-                            Err(_)=>close=Some(interrupted(RuntimeExit::Retry)),
+                            Ok(Err(error))=>close=Some(transport_error(error).context("native transfer progress send")),
+                            Err(_)=>close=Some(interrupted(RuntimeExit::Retry).context("native transfer progress send")),
                         },
                         Err(error)=>close=Some(error.into()),
                     }
@@ -948,9 +1004,18 @@ async fn dispatch_transfer(
                 continue;
             },
             message=socket.next()=>message,
+            // In a negotiated shared session, both its owner and delegated
+            // operations must preserve the same heartbeat deadline while
+            // real disk/hash work is active. A silent relay is not kept alive
+            // by local progress or outbound responses.
+            _=tokio::time::sleep_until(*heartbeat_deadline), if heartbeat_required => {
+                close=Some(interrupted(RuntimeExit::Retry).context("native transfer heartbeat deadline"));None
+            },
         };
+        let received_at = Instant::now();
         match next {
             Some(Ok(Message::Ping(p))) => {
+                note_runtime_inbound(heartbeat_deadline, received_at);
                 if let Err(error) = timeout(CONNECT_TIMEOUT, socket.send(Message::Pong(p)))
                     .await
                     .map_err(|_| interrupted(RuntimeExit::Retry))
@@ -959,7 +1024,9 @@ async fn dispatch_transfer(
                     close = Some(error);
                 }
             }
-            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Pong(_))) => {
+                note_runtime_inbound(heartbeat_deadline, received_at);
+            }
             Some(Ok(Message::Close(frame))) => {
                 close = Some(session_close_error(
                     frame.map(|f| u16::from(f.code)),
@@ -985,6 +1052,7 @@ async fn dispatch_transfer(
                             .and_then(|()| family_existing_control(families, frame, stamp));
                         match result {
                             Ok(response) => {
+                                note_runtime_inbound(heartbeat_deadline, received_at);
                                 if let Err(e) = send_family(
                                     socket,
                                     signals,
@@ -993,10 +1061,10 @@ async fn dispatch_transfer(
                                 )
                                 .await
                                 {
-                                    close = Some(e);
+                                    close = Some(e.context("native transfer ordinary control"));
                                 }
                             }
-                            Err(e) => close = Some(e),
+                            Err(e) => close = Some(e.context("native transfer ordinary control")),
                         }
                         if close.is_none() {
                             continue;
@@ -1034,13 +1102,17 @@ async fn dispatch_transfer(
                             })();
                             match result {
                                 Ok(response) => {
+                                    note_runtime_inbound(heartbeat_deadline, received_at);
                                     if let Err(error) =
                                         send_shared_envelope(socket, signals, response).await
                                     {
-                                        close = Some(error);
+                                        close =
+                                            Some(error.context("native transfer shared control"));
                                     }
                                 }
-                                Err(error) => close = Some(error),
+                                Err(error) => {
+                                    close = Some(error.context("native transfer shared control"))
+                                }
                             }
                             if close.is_none() {
                                 continue;
@@ -1123,9 +1195,11 @@ async fn dispatch_transfer(
                 // Never consume an unbounded number of queued frames while a
                 // hash is active. Existing tool/update messages retain order.
                 if queued.len() >= 4 {
-                    close = Some(interrupted(RuntimeExit::Retry));
+                    close = Some(
+                        interrupted(RuntimeExit::Retry).context("native transfer queue bound"),
+                    );
                 } else {
-                    queued.push_back(message);
+                    queued.push_back((message, received_at));
                 }
             }
         }
@@ -1138,6 +1212,7 @@ async fn dispatch_transfer(
     };
     *transfers = Some(runtime);
     if let Some(error) = close {
+        trace_transfer_exit(&context, operation, &error);
         return Err(error);
     }
     local.validate_current()?;
@@ -1166,7 +1241,13 @@ async fn dispatch_transfer(
     {
         packet = TransferPacket::error(context, FileTransferErrorCode::Stale);
     }
-    send_transfer_packet(socket, signals, packet, shared_binding.as_ref()).await
+    let result = send_transfer_packet(socket, signals, packet, shared_binding.as_ref())
+        .await
+        .context("native transfer response send");
+    if let Err(error) = &result {
+        trace_transfer_exit(&context, operation, error);
+    }
+    result
 }
 
 async fn run_session(
@@ -1580,13 +1661,16 @@ async fn run_session(
                     continue;
                 },
                 result=async{
-                    if let Some(message)=queued.pop_front(){Ok(Some(Ok(message)))}
-                    else if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
-                    else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
+                    if let Some((message,received_at))=queued.pop_front(){Ok((Some(Ok(message)),received_at))}
+                    else {
+                        let result=if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
+                            else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await};
+                        result.map(|frame|(frame,Instant::now()))
+                    }
                 }=>result.map_err(|_|interrupted(RuntimeExit::Retry))?,
             };
             #[cfg(not(target_os="linux"))]
-            let next=if let Some(message)=queued.pop_front(){Some(Ok(message))}else{tokio::select! {
+            let next=if let Some((message,received_at))=queued.pop_front(){(Some(Ok(message)),received_at)}else{tokio::select! {
                 biased;
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
                 request=IdleControl::next(idle)=>{
@@ -1621,11 +1705,15 @@ async fn run_session(
                     continue;
                 },
                 result=async{
-                    if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
-                    else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
+                    let result=if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
+                        else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await};
+                    result.map(|frame|(frame,Instant::now()))
                 }=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
             }};
-            heartbeat_deadline=Instant::now()+HEARTBEAT_TIMEOUT;
+            let (next, received_at) = next;
+            if matches!(&next, Some(Ok(_))) {
+                note_runtime_inbound(&mut heartbeat_deadline, received_at);
+            }
             match next {
                 None=>return Err(interrupted(RuntimeExit::Closed)),
                 Some(Ok(Message::Close(frame)))=>return Err(session_close_error(frame.map(|f|u16::from(f.code)),family_negotiated)),
@@ -1686,7 +1774,7 @@ async fn run_session(
                         let SharedTransferFrame::Request{binding:shared_binding,request}=frame else{anyhow::bail!("unexpected delegated transfer direction")};
                         ensure!(pending_job.is_none(),"delegated transfer while family invocation pending");
                         ensure!(!updates.as_ref().is_some_and(|channel|channel.pending()) || request.operation==FileTransferOperation::Cancel,"expected update commit");
-                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,&mut heartbeat_deadline,
                             family_negotiated.then_some(&*families),paired,shared_client.as_mut(),Some(shared_binding),TransferInput::Control(request)).await?;
                         continue;
                     }
@@ -1881,7 +1969,7 @@ async fn run_session(
                     if let Ok(request)=serde_json::from_str::<FileTransferRequest>(&text) {
                         ensure!(transfer_negotiated&&text.len()<=16*1024,"file transfer control not negotiated or too large");
                         ensure!(pending_job.is_none(),"file transfer while family invocation pending");
-                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),paired,shared_client.as_mut(),None,TransferInput::Control(request)).await?;
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,&mut heartbeat_deadline,family_negotiated.then_some(&*families),paired,shared_client.as_mut(),None,TransferInput::Control(request)).await?;
                         continue;
                     }
                     ensure!(!family_negotiated,"familyless job during negotiated runtime");
@@ -1906,14 +1994,14 @@ async fn run_session(
                         ensure!(shared_transfer_negotiated&&raw.len()<=SHARED_TRANSFER_MAX_FRAME,"delegated transfer binary not negotiated or too large");
                         ensure!(!updates.as_ref().is_some_and(|channel|channel.pending()) && pending_job.is_none(),"delegated transfer while runtime busy");
                         let shared_binding=transfers.as_ref().context("delegated transfer not negotiated")?.binding_for_binary(&raw)?;
-                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,&mut heartbeat_deadline,
                             family_negotiated.then_some(&*families),paired,shared_client.as_mut(),Some(shared_binding),TransferInput::SharedBinary(Message::Binary(raw))).await?;
                         continue;
                     }
                     ensure!(transfer_negotiated&&raw.len()<=FILE_TRANSFER_MAX_FRAME,"file transfer binary not negotiated or too large");
                     if updates.as_ref().is_some_and(|channel|channel.pending()){anyhow::bail!("expected update commit");}
                     ensure!(pending_job.is_none(),"binary transfer while family invocation pending");
-                    dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),paired,shared_client.as_mut(),None,TransferInput::Binary(Message::Binary(raw))).await?;
+                    dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,&mut heartbeat_deadline,family_negotiated.then_some(&*families),paired,shared_client.as_mut(),None,TransferInput::Binary(Message::Binary(raw))).await?;
                 }
                 _=>anyhow::bail!("runtime connection or frame failed"),
             }
@@ -2042,6 +2130,14 @@ pub async fn run(
                 return Ok(());
             }
             Err(error) => {
+                if synthetic_runtime_trace_enabled() {
+                    let exit = error
+                        .downcast_ref::<RuntimeInterrupted>()
+                        .map(|value| value.0);
+                    eprintln!(
+                        "AIC_SYNTHETIC_NATIVE_RUNTIME exit={exit:?} reached_ready={reached_ready}"
+                    );
+                }
                 let Some(exit) = error
                     .downcast_ref::<RuntimeInterrupted>()
                     .map(|value| value.0)
@@ -2103,6 +2199,25 @@ mod lifecycle_tests {
         error
             .downcast_ref::<RuntimeInterrupted>()
             .map(|value| value.0)
+    }
+
+    #[test]
+    fn runtime_heartbeat_uses_original_inbound_time() {
+        let start = Instant::now();
+        let mut deadline = start + HEARTBEAT_TIMEOUT;
+        note_runtime_inbound(&mut deadline, start + Duration::from_secs(10));
+        assert_eq!(deadline, start + Duration::from_secs(35));
+        // A queued control received earlier must not shift the deadline
+        // backwards or extend it from the later time it was processed.
+        note_runtime_inbound(&mut deadline, start + Duration::from_secs(3));
+        assert_eq!(deadline, start + Duration::from_secs(35));
+        // Typed timeout context must preserve the reconnect classification.
+        assert_eq!(
+            interruption(
+                interrupted(RuntimeExit::Retry).context("native transfer heartbeat deadline")
+            ),
+            Some(RuntimeExit::Retry)
+        );
     }
 
     #[test]
