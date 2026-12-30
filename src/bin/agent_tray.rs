@@ -69,14 +69,14 @@ mod gui {
             WindowsAndMessaging::{
                 AdjustWindowRectEx, AppendMenuW, BS_DEFPUSHBUTTON, CreatePopupMenu,
                 CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow,
-                DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetMenuInfo,
+                DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos,
                 GetMenuItemCount, GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW,
                 GetSystemMetrics, IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW,
                 IsWindow, KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
-                MB_OK, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING,
-                MIIM_BITMAP, MIM_STYLE, MNS_CHECKORBMP, MSG, MessageBoxW, PostMessageW,
+                MB_OK, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING,
+                MIIM_BITMAP, MSG, MessageBoxW, PostMessageW,
                 PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-                SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetMenuInfo,
+                SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
                 SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
                 TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
                 WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
@@ -2590,22 +2590,14 @@ mod gui {
             let menu = CreatePopupMenu();
             ensure!(!menu.is_null(), "Could not create tray menu.");
             let status = wide(choose(zh, "Status", "查看状态"));
-            let exit = wide(choose(zh, "Exit AI Commander", "退出 AI Commander"));
+            let exit = wide(choose(zh, "Exit", "退出"));
             let force_exit = wide(choose(
                 zh,
-                "Force exit (interrupt active work)",
-                "强制退出（中断进行中的任务）",
+                "Force exit (interrupt tasks)",
+                "强制退出（中断任务）",
             ));
-            // Preserve the original native menu and icon beside Status. Share
-            // the checkmark and bitmap gutter instead of allocating both.
-            let mut info: MENUINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MENUINFO>() as u32;
-            info.fMask = MIM_STYLE;
-            info.dwStyle = MNS_CHECKORBMP;
-            if SetMenuInfo(menu, &info) == 0 {
-                DestroyMenu(menu);
-                anyhow::bail!("Could not configure compact tray menu.");
-            }
+            // Preserve the original native icon column and padding. Shorter
+            // labels reduce the width naturally without changing left spacing.
             let update = wide(choose(zh, "Check for updates", "检查更新"));
             let (pair_id, label) = match pair {
                 PairState::Paired => (UNPAIR, choose(zh, "Unpair device", "解除配对")),
@@ -3162,11 +3154,6 @@ mod gui {
                     let (menu, bitmap) = create_tray_menu(zh, PairState::Paired, false).unwrap();
                     assert_eq!(GetMenuItemCount(menu), 6);
                     assert_eq!(GetMenuState(menu, STATUS as u32, 0) & 1, 0);
-                    let mut info: MENUINFO = std::mem::zeroed();
-                    info.cbSize = std::mem::size_of::<MENUINFO>() as u32;
-                    info.fMask = MIM_STYLE;
-                    assert_ne!(GetMenuInfo(menu, &mut info), 0);
-                    assert_ne!(info.dwStyle & MNS_CHECKORBMP, 0);
                     let mut item: MENUITEMINFOW = std::mem::zeroed();
                     item.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
                     item.fMask = MIIM_BITMAP;
@@ -3178,14 +3165,10 @@ mod gui {
                         (0, choose(zh, "Status", "查看状态")),
                         (1, choose(zh, "Unpair device", "解除配对")),
                         (2, choose(zh, "Check for updates", "检查更新")),
-                        (4, choose(zh, "Exit AI Commander", "退出 AI Commander")),
+                        (4, choose(zh, "Exit", "退出")),
                         (
                             5,
-                            choose(
-                                zh,
-                                "Force exit (interrupt active work)",
-                                "强制退出（中断进行中的任务）",
-                            ),
+                            choose(zh, "Force exit (interrupt tasks)", "强制退出（中断任务）"),
                         ),
                     ] {
                         let mut label = [0u16; 128];
