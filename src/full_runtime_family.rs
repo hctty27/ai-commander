@@ -716,17 +716,14 @@ impl RuntimeFamilies {
         );
         ensure!(
             !state.entries.contains_key(&lease_id)
-                && !state
-                    .entries
-                    .values()
-                    .any(|e| {
-                        same_family_scope(
-                            &e.lease.authority,
-                            e.shared.as_ref(),
-                            &authority,
-                            shared.as_ref(),
-                        )
-                    }),
+                && !state.entries.values().any(|e| {
+                    same_family_scope(
+                        &e.lease.authority,
+                        e.shared.as_ref(),
+                        &authority,
+                        shared.as_ref(),
+                    )
+                }),
             "duplicate runtime family lease"
         );
         // Do not hold the lease registry through filesystem/native context
@@ -744,17 +741,14 @@ impl RuntimeFamilies {
         ensure!(
             state.open_sequence == open_sequence
                 && !state.entries.contains_key(&lease_id)
-                && !state
-                    .entries
-                    .values()
-                    .any(|e| {
-                        same_family_scope(
-                            &e.lease.authority,
-                            e.shared.as_ref(),
-                            &authority,
-                            shared.as_ref(),
-                        )
-                    }),
+                && !state.entries.values().any(|e| {
+                    same_family_scope(
+                        &e.lease.authority,
+                        e.shared.as_ref(),
+                        &authority,
+                        shared.as_ref(),
+                    )
+                }),
             "runtime family open admission changed"
         );
         state.owner = Some(expected_owner);
@@ -1136,13 +1130,14 @@ impl Drop for RuntimeFamilies {
     }
 }
 
-
 #[cfg(test)]
 mod shared_scope_tests {
     use super::*;
     use crate::shared_space_local::NativeShareState;
     use ai_commander_protocol::{
-        shared_space::{SharedDeviceConsent, SharedSpaceConsentDecision, SharedSpaceConsentRequest},
+        shared_space::{
+            SharedDeviceConsent, SharedSpaceConsentDecision, SharedSpaceConsentRequest,
+        },
         wire::{AccessGrant, AccessMode},
     };
 
@@ -1288,12 +1283,7 @@ mod shared_scope_tests {
         registry.open(&pair, second.clone(), 2)?;
         assert!(registry.permits(&first) && registry.permits(&second));
         assert_eq!(
-            registry.revoke_member(
-                &first.consent,
-                &stamp,
-                actor.account_id,
-                first.member_epoch,
-            )?,
+            registry.revoke_member(&first.consent, &stamp, actor.account_id, first.member_epoch,)?,
             vec![first.lease_id],
         );
         assert!(!registry.permits(&first));
