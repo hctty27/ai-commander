@@ -16,7 +16,9 @@ const IDLE: Duration = Duration::from_secs(300);
 // Complete or cancel any stream to use the slot; sequential streams unlimited.
 pub(super) const ACTIVE_PAGE_SLOTS: usize = 8;
 const DIR_PAGE_BYTES: usize = 128 * 1024;
-const DIR_PAGE_ENTRIES: u64 = 128;
+// Larger normal directory pages amortize exact per-page path/identity
+// proofs. The serialized byte and elapsed-time budgets remain unchanged.
+const DIR_PAGE_ENTRIES: u64 = 512;
 const DIR_PAGE_STEPS: usize = 512;
 const BATCH_PAGE_BYTES: usize = 800_000;
 
@@ -154,7 +156,7 @@ impl Text {
     }
 }
 struct DirFrame {
-    resolved: ResolvedOsUserPath,
+    resolved: std::sync::Arc<ResolvedOsUserPath>,
     entries: ReadDir,
     display: PathBuf,
     remaining: u64,
@@ -163,7 +165,7 @@ struct DirFrame {
 impl DirFrame {
     fn new(
         ctx: &OsUserPathContext,
-        resolved: ResolvedOsUserPath,
+        resolved: std::sync::Arc<ResolvedOsUserPath>,
         display: PathBuf,
         remaining: u64,
     ) -> Result<Self> {
@@ -199,6 +201,12 @@ impl DirFrame {
 }
 fn traversal(ctx: &OsUserPathContext, path: &Path) -> Result<(ResolvedOsUserPath, bool)> {
     let entry = ctx.resolve(path, OsUserPathIntent::TraversalEntry)?;
+    #[cfg(windows)]
+    let entry = {
+        let mut entry = entry;
+        ctx.pin_traversal(&mut entry)?;
+        entry
+    };
     ctx.revalidate(&entry)?;
     let m = entry.parent.symlink_metadata(&entry.relative)?;
     ensure!(!m.file_type().is_symlink(), "streaming listing skips links");
@@ -215,7 +223,7 @@ fn traversal(ctx: &OsUserPathContext, path: &Path) -> Result<(ResolvedOsUserPath
     Ok((entry, m.is_dir()))
 }
 struct Directory {
-    root: ResolvedOsUserPath,
+    root: std::sync::Arc<ResolvedOsUserPath>,
     root_mark: Mark,
     depth: u64,
     stack: Vec<DirFrame>,
@@ -231,12 +239,11 @@ impl Directory {
             dir,
             "streaming list_directory requires an ordinary directory"
         );
+        let root = std::sync::Arc::new(root);
         let root_mark = Mark::from(root.parent.metadata(&root.relative)?)?;
         let mut stack = Vec::new();
         if depth > 0 {
-            let (frame, dir) = traversal(ctx, &root.requested)?;
-            ensure!(dir, "directory changed during open");
-            stack.push(DirFrame::new(ctx, frame, PathBuf::new(), depth)?);
+            stack.push(DirFrame::new(ctx, root.clone(), PathBuf::new(), depth)?);
         }
         Ok(Self {
             root,
@@ -256,7 +263,9 @@ impl Directory {
             "directory changed during listing; restart explicitly"
         );
         for frame in &self.stack {
-            frame.validate(ctx)?;
+            if !std::sync::Arc::ptr_eq(&frame.resolved, &self.root) {
+                frame.validate(ctx)?;
+            }
         }
         Ok(())
     }
@@ -269,11 +278,34 @@ impl Directory {
         }
         Ok(())
     }
+    #[cfg(windows)]
+    fn check_page_files(
+        &mut self,
+        ctx: &OsUserPathContext,
+        lines: &mut Vec<String>,
+        pending: Vec<(usize, std::ffi::OsString)>,
+    ) -> Result<()> {
+        let (indices, names): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+        let checked = ctx.ordinary_children(&self.root, &names)?;
+        let mut listed = Vec::new();
+        for (index, id) in indices.into_iter().zip(checked).rev() {
+            if let Some(id) = id {
+                listed.push(id);
+            } else if !matches!(traversal(ctx, &self.cached_paths[index]), Ok((_, false))) {
+                self.cached_paths.remove(index);
+                lines.remove(index);
+                self.skipped = self.skipped.saturating_add(1);
+            }
+        }
+        ctx.validate_list_ids(&listed)
+    }
     fn page(&mut self, ctx: &OsUserPathContext, length: u64) -> Result<(Value, bool)> {
         self.validate(ctx)?;
         self.cached_paths.clear();
         let start = self.emitted;
         let mut lines = Vec::new();
+        #[cfg(windows)]
+        let mut pending_files = Vec::new();
         let mut bytes = 0usize;
         let page_start = Instant::now();
         let max = length.min(DIR_PAGE_ENTRIES) as usize;
@@ -304,6 +336,22 @@ impl Directory {
                 let display = frame.display.join(&name);
                 let path = frame.resolved.requested.join(&name);
                 let remaining = frame.remaining;
+                #[cfg(windows)]
+                if std::sync::Arc::ptr_eq(&frame.resolved, &self.root)
+                    && self.root.guard.is_direct_read()
+                    && entry.file_type().is_ok_and(|t| t.is_file())
+                {
+                    // Directory metadata is only a hint. No row is published before handle validation.
+                    let row = format!("[FILE] {}", display.display());
+                    let size = serde_json::to_vec(&row)?.len() + 1;
+                    if bytes + size <= DIR_PAGE_BYTES {
+                        pending_files.push((lines.len(), name));
+                        self.cached_paths.push(path);
+                        bytes += size;
+                        lines.push(row);
+                        continue;
+                    }
+                }
                 match traversal(ctx, &path) {
                     Ok((child, dir)) => (child, display, dir, remaining),
                     Err(_) => {
@@ -332,19 +380,30 @@ impl Directory {
             self.cached_paths.push(child.requested.clone());
             bytes += row_bytes;
             lines.push(row);
-            self.emitted = self
-                .emitted
-                .checked_add(1)
-                .context("directory result index overflow")?;
             if dir && remaining > 1 {
-                match DirFrame::new(ctx, child, display, remaining - 1) {
+                match DirFrame::new(ctx, std::sync::Arc::new(child), display, remaining - 1) {
                     Ok(frame) => self.stack.push(frame),
                     Err(_) => self.skipped = self.skipped.saturating_add(1),
                 }
             }
         }
         self.validate(ctx)?;
+        #[cfg(windows)]
+        {
+            let mut fast = pending_files.iter().peekable();
+            for (i, path) in self.cached_paths.iter().enumerate() {
+                if fast.next_if(|(idx, _)| *idx == i).is_none() {
+                    traversal(ctx, path)?;
+                }
+            }
+            self.check_page_files(ctx, &mut lines, pending_files)?;
+            self.validate(ctx)?;
+        }
+        #[cfg(not(windows))]
         self.validate_retry(ctx)?;
+        self.emitted = start
+            .checked_add(lines.len() as u64)
+            .context("directory result index overflow")?;
         let complete = self.stack.is_empty() && self.pending.is_none();
         Ok((
             json!({"content":[{"type":"text","text":lines.join("\n")}],
@@ -354,6 +413,57 @@ impl Directory {
         ))
     }
 }
+#[cfg(all(test, windows))]
+#[test]
+fn windows_directory_checks_fast_rows_and_retry() -> Result<()> {
+    use std::fs;
+    let base = std::env::temp_dir().join(format!("aic-page-{}", uuid::Uuid::new_v4()));
+    let work = base.join("work");
+    let private = base.join("control");
+    fs::create_dir_all(&work)?;
+    let result = (|| -> Result<()> {
+        fs::create_dir(&private)?;
+        fs::write(private.join("secret"), "private")?;
+        fs::hard_link(private.join("secret"), work.join("hidden"))?;
+        for i in 0..140 {
+            fs::write(work.join(format!("visible-{i}")), "ok")?;
+        }
+        let ctx = OsUserPathContext::new(&work, &base, &[private])?
+            .with_allowed_roots(&[work.clone()])?;
+        let mut d = Directory::new(&ctx, work.canonicalize()?.to_str().unwrap(), 1)?;
+        assert!(d.root.guard.is_direct_read());
+        let mut names = Vec::new();
+        loop {
+            let (page, done) = d.page(&ctx, 64)?;
+            let meta = &page["structuredContent"];
+            assert_eq!(meta["firstOffset"], names.len());
+            names.extend(
+                page["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned),
+            );
+            assert_eq!(meta["nextOffset"], names.len());
+            d.validate_retry(&ctx)?;
+            if done {
+                assert_eq!(meta["skippedUnverifiable"], 1);
+                assert_eq!(meta["outcome"], "partial");
+                break;
+            }
+        }
+        names.sort();
+        let mut expected: Vec<_> = (0..140).map(|i| format!("[FILE] visible-{i}")).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        fs::remove_file(&d.cached_paths[0])?;
+        assert!(d.validate_retry(&ctx).is_err());
+        Ok(())
+    })();
+    fs::remove_dir_all(base)?;
+    result
+}
+
 enum State {
     Text(Text),
     Directory(Directory),

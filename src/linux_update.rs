@@ -114,7 +114,7 @@ fn trusted_root_ancestors(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn saved_locale(prefix: &Path, uid: u32) -> Result<Option<&'static str>> {
+pub(crate) fn saved_locale(prefix: &Path, uid: u32) -> Result<Option<&'static str>> {
     let path = prefix.join("installer-locale");
     let named = match fs::symlink_metadata(&path) {
         Ok(value) => value,
@@ -155,7 +155,7 @@ fn saved_locale(prefix: &Path, uid: u32) -> Result<Option<&'static str>> {
         _ => bail!("unsupported installed language preference"),
     }
 }
-fn os_locale() -> &'static str {
+pub(crate) fn os_locale() -> &'static str {
     let selected = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|s| !s.is_empty()))

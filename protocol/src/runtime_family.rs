@@ -157,6 +157,7 @@ impl FamilyResumeOffer {
 #[serde(rename_all = "snake_case")]
 pub enum FamilyOpenRejection {
     Capacity,
+    SharedAuthorization,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

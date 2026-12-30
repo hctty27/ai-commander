@@ -70,6 +70,19 @@ def resource_fixture(client,base,control):
         args["cursor"]=m["nextCursor"]
     else:raise AssertionError("directory continuation did not finish")
     assert len(seen)==1101 and len(set(seen))==1101 and m["nextOffset"]==1101
+    wide=[]
+    args_wide={"path":str(directory),"streaming":True,"length":512}
+    for _ in range(50):
+        page=client.tool("list_directory",args_wide)
+        wm=page["structuredContent"]
+        values=page["content"][1]["text"].splitlines()
+        assert wm["firstOffset"]==len(wide) and wm["returnedCount"]==len(values)<=512
+        wide.extend(values)
+        assert wm["nextOffset"]==len(wide) and not wm["skippedUnverifiable"]
+        if wm["isComplete"]:break
+        args_wide["cursor"]=wm["nextCursor"]
+    else:raise AssertionError("wide directory continuation did not finish")
+    assert sorted(wide)==sorted(seen) and wm["nextOffset"]==1101
     check("native directory continuation beyond legacy 1000 entries",True)
     args={"paths":paths[:80],"offset":0,"length":25}
     for _ in range(4):
@@ -191,6 +204,8 @@ try:
             for path in (native,control_file,cwd/"protected-alias"):
                 value=client.tool("read_file",{"path":str(path)},False)
                 assert "SYNTHETIC PRIVATE CONTROL" not in text(value)
+            blocked=client.tool("start_process",{"command":f'"{native}" update --help',"timeout_ms":1000},False)
+            assert "cannot manage its own installation from MCP" in text(blocked)
             check("actual executable and known private control path/alias refused",True)
             client.tool("read_file",{"path":"https://example.invalid","isUrl":True},False)
             bad=client.rpc("tools/call",{"name":"read_file","arguments":{"path":str(ordinary),"deviceId":"fake"}})

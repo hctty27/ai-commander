@@ -197,6 +197,7 @@ class Proof:
         self.root=root;self.denied_source=denied_source;self.update_manifest=update_manifest;self.device=new_id();self.token=secret();self.code=secret();self.challenge=None
         self.grant={'mode':'full_linux_root_v1' if root_access else 'full_current_account_v1','grant_id':new_id(),'epoch':1,'client_id_digest':digest(b'*')}
         self.scenario=None;self.errors=[];self.results=[];self.pairs=0;self.sockets=0
+        self.shared_handler=None
         self.family_phase=0;self.family_block_until=0;self.family_account=new_id();self.family_leases={};self.family_sequences={};self.family_last_renewal={};self.family_held=[]
         self.data=(bytes(range(256))*4096)*2+b'\x00\xff\x80\x00tail'
         self.path=root/'cwd'/'source.bin';self.path.write_bytes(self.data)
@@ -254,17 +255,33 @@ class Proof:
                     self.send_response(101);self.send_header('Upgrade','websocket');self.send_header('Connection','Upgrade');self.send_header('Sec-WebSocket-Accept',accept)
                     if proof.scenario!='old':
                         self.send_header('x-aic-file-transfer','file_transfer_v1');self.send_header('x-aic-file-transfer-binary','file_transfer_binary_v1')
-                        if proof.scenario in ('capacity','families'):self.send_header('x-aic-file-transfer-capacity','file_transfer_capacity_v2')
+                        if proof.scenario in ('capacity','families','shared-heartbeat'):self.send_header('x-aic-file-transfer-capacity','file_transfer_capacity_v2')
                         if proof.scenario in ('direct-old','public-denied'):
                             self.send_header('x-aic-file-transfer-direct','file_transfer_direct_v1')
                         if proof.scenario=='public-denied':
                             self.send_header('x-aic-file-transfer-public-direct','file_transfer_public_direct_v1')
                         if proof.update_manifest is not None:
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
-                        if proof.scenario in ('families','local-idle'):
+                        if proof.scenario in ('families','local-idle','shared-space','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local','shared-heartbeat'):
                             assert self.headers.get_all('x-aic-runtime-family-lease')==['runtime_family_lease_v1']
                             self.send_header('x-aic-runtime-family-lease','runtime_family_lease_v1')
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
+                        if proof.scenario in ('shared-space','shared-space-handoff','shared-heartbeat'):
+                            assert proof.shared_handler is not None
+                            assert self.headers.get_all('x-aic-shared-space')==['shared_space_v1']
+                            assert self.headers.get_all('x-aic-shared-file-transfer')==['shared_file_transfer_v1']
+                            self.send_header('x-aic-shared-space','shared_space_v1')
+                            if proof.scenario=='shared-heartbeat':self.send_header('x-aic-shared-file-transfer','shared_file_transfer_v1')
+                            if proof.scenario=='shared-space-handoff':
+                                assert self.headers.get_all('x-aic-idle-handoff')==['1']
+                                self.send_header('x-aic-idle-handoff','1')
+                        if proof.scenario=='shared-space-legacy-cloud':
+                            assert self.headers.get_all('x-aic-shared-space')==['shared_space_v1']
+                            assert self.headers.get_all('x-aic-shared-file-transfer')==['shared_file_transfer_v1']
+                            # Deliberately do not echo new sharing capabilities.
+                        if proof.scenario=='shared-space-corrupt-local':
+                            assert not self.headers.get_all('x-aic-shared-space')
+                            assert not self.headers.get_all('x-aic-shared-file-transfer')
                         if proof.scenario=='update-busy-negotiated':
                             self.send_header('x-aic-official-update-busy','official_update_busy_v1')
                     self.end_headers();self.close_connection=True;self.connection.settimeout(40)
@@ -275,6 +292,7 @@ class Proof:
                     self.send(dict(challenge,type='full_runtime_ready_ack_v1'))
                     stamp={'device_id':proof.device,'access_grant':proof.grant,'session_generation':generation}
                     if proof.scenario=='families':family_session(self,proof,stamp);return
+                    if proof.scenario in ('shared-space','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local','shared-heartbeat'):proof.shared_handler(self,proof,stamp);return
                     local_idle_lease=None;local_idle_job_seq=0
                     if proof.scenario=='local-idle':
                         offer=self.recv_json()

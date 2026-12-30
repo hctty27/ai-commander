@@ -1,6 +1,8 @@
 #[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
 #[path = "bin/agent/platform.rs"]
 mod agent_platform;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+mod agent_self_protection;
 #[cfg(feature = "device-runtime")]
 pub mod agent_state;
 #[cfg(feature = "device-runtime")]
@@ -52,6 +54,12 @@ pub mod pdf_worker;
 pub mod process;
 #[cfg(feature = "device-runtime")]
 pub mod search;
+#[cfg(feature = "device-runtime")]
+#[doc(hidden)]
+pub mod shared_space_local;
+#[cfg(all(feature = "device-runtime", any(target_os = "linux", windows)))]
+#[doc(hidden)]
+pub mod shared_space_prompt;
 #[cfg(feature = "device-runtime")]
 pub mod tools;
 #[cfg(feature = "device-runtime")]

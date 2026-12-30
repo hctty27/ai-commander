@@ -8,7 +8,8 @@ use super::{
     ByHandleInfo, DIRECTORY, FileId, GetFileInformationByHandle, OsUserPathContext,
     OsUserPathIntent, Pin, READONLY, REPARSE, ResolvedOsUserPath, SHARE_READ, file_id,
 };
-use anyhow::{Context, Result, bail, ensure};
+use crate::os_user_path::TextWriteFailure;
+use anyhow::{Context, Result, ensure};
 use std::{
     ffi::c_void,
     fs::File,
@@ -170,7 +171,7 @@ fn read_bounded(file: &mut File, limit: usize) -> Result<Vec<u8>> {
     let len = file.metadata()?.len();
     ensure!(len <= limit as u64, "existing text file exceeds bound");
     file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::with_capacity(len as usize);
+    let mut bytes = Vec::with_capacity(len as usize + 1);
     file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     ensure!(
@@ -179,16 +180,51 @@ fn read_bounded(file: &mut File, limit: usize) -> Result<Vec<u8>> {
     );
     Ok(bytes)
 }
+fn shared_prefix(before: &[u8], after: &[u8]) -> usize {
+    let len = before.len().min(after.len());
+    let (before, after) = (&before[..len], &after[..len]);
+    let blocks = before
+        .chunks(4096)
+        .zip(after.chunks(4096))
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len())
+        .sum::<usize>();
+    blocks
+        + before[blocks..]
+            .iter()
+            .zip(&after[blocks..])
+            .take_while(|(a, b)| a == b)
+            .count()
+}
+
+#[test]
+fn windows_write_common_prefix_includes_partial_block() {
+    let before = vec![b'x'; 8193];
+    let mut after = before.clone();
+    after.push(b'!');
+    assert_eq!(shared_prefix(&before, &after), before.len());
+    assert_eq!(shared_prefix(&after, &before), before.len());
+    after[8192] = b'y';
+    assert_eq!(shared_prefix(&before, &after), 8192);
+    assert_eq!(shared_prefix(b"", b"x"), 0);
+}
+
 fn write_exact(
     file: &mut File,
     bytes: &[u8],
+    unchanged: usize,
+    truncate: bool,
     after_write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     // Never truncate before all intended replacement bytes are written.
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(bytes)?;
+    file.seek(SeekFrom::Start(unchanged as u64))?;
+    file.write_all(&bytes[unchanged..])?;
     after_write()?;
-    file.set_len(bytes.len() as u64)?;
+    // An append/extension writes the new EOF itself; avoid a redundant
+    // SetEndOfFile and metadata flush. Recovery always sets exact length.
+    if truncate {
+        file.set_len(bytes.len() as u64)?;
+    }
     file.sync_all()?;
     Ok(())
 }
@@ -282,7 +318,7 @@ impl WindowsOsUserTextOrigin<'_> {
         self.original.is_empty()
     }
     fn check_identity_descriptor(&self) -> Result<()> {
-        self.context.revalidate(self.target)?;
+        self.context.revalidate_write(self.target)?;
         ensure!(
             ordinary(&self.pin)?.1 == self.id
                 && security_snapshot(&self.pin.file)? == self.security,
@@ -295,7 +331,34 @@ impl WindowsOsUserTextOrigin<'_> {
             read_bounded(&mut self.pin.file, limit)? == bytes,
             "held text readback mismatch"
         );
-        self.check_identity_descriptor()
+        // Recheck descriptor first, then the exact original path and identity.
+        // Unlike creation, this is the same retained native file: its
+        // original guard includes the complete parent/leaf proof.
+        ensure!(
+            ordinary(&self.pin)?.1 == self.id
+                && security_snapshot(&self.pin.file)? == self.security,
+            "held text owner/group/DACL or identity changed"
+        );
+        self.verify_existing_postcondition()
+    }
+    fn verify_existing_postcondition(&self) -> Result<()> {
+        // Preserve the full protected-identity snapshot at the write boundary.
+        self.context.revalidate_parent(self.target)?;
+        #[cfg(test)]
+        if crate::os_user_path::FAIL_WRITE_POSTCHECKS.get() != 0 {
+            crate::os_user_path::FAIL_WRITE_POSTCHECKS
+                .set(crate::os_user_path::FAIL_WRITE_POSTCHECKS.get() - 1);
+            anyhow::bail!("injected final write check failure");
+        }
+        self.context.revalidate_write(self.target)?;
+        ensure!(
+            self.target
+                .parent
+                .metadata(&self.target.relative)?
+                .is_file(),
+            "write postcondition failed"
+        );
+        Ok(())
     }
     pub(crate) fn publish(self, bytes: &[u8], limit: usize) -> Result<()> {
         self.publish_checked(bytes, limit, || Ok(()))
@@ -310,6 +373,9 @@ impl WindowsOsUserTextOrigin<'_> {
             limit <= MAX_TEXT_BYTES && bytes.len() <= limit && self.original.len() <= limit,
             "text exceeds write bound"
         );
+        if self.target.guard.is_direct_read() {
+            self.context.revalidate_parent(self.target)?;
+        }
         self.check_identity_descriptor()?;
         ensure!(
             ordinary(&self.pin)?.0 == self.attrs,
@@ -320,32 +386,33 @@ impl WindowsOsUserTextOrigin<'_> {
             "existing text bytes changed before mutation"
         );
         if bytes == self.original {
-            return Ok(());
+            return self.verify_existing_postcondition();
         }
-        let result = write_exact(&mut self.pin.file, bytes, after_write)
+        // Only skip bytes verified on the exclusive writer; recovery always restores the full snapshot.
+        let unchanged = shared_prefix(&self.original, bytes);
+        let truncate = bytes.len() < self.original.len();
+        let result = write_exact(&mut self.pin.file, bytes, unchanged, truncate, after_write)
             .and_then(|_| self.verify_content(bytes, limit));
         if let Err(primary) = result {
             // A synchronous failure may have changed some data. Restore
             // exact original bytes on the SAME still-held file. Never
             // chmod/chown/replace/rename a path as a rollback.
             let original = std::mem::take(&mut self.original);
-            let rollback = write_exact(&mut self.pin.file, &original, || Ok(()))
+            let rollback = write_exact(&mut self.pin.file, &original, 0, true, || Ok(()))
                 .and_then(|_| self.verify_content(&original, limit));
-            match rollback {
-                Ok(()) => bail!(
-                    "existing text write failed; original bytes restored on held identity: {primary:#}"
-                ),
-                Err(rollback) => bail!(
-                    "existing text write failed and original-byte rollback could not be verified; file may be changed ({primary:#}; rollback: {rollback:#})"
-                ),
-            }
+            return Err(match rollback {
+                Ok(()) => primary.context(TextWriteFailure::RolledBack),
+                Err(rollback) => primary
+                    .context(format!("original-byte rollback could not be verified ({rollback:#}); original error"))
+                    .context(TextWriteFailure::Indeterminate),
+            });
         }
         Ok(())
     }
     #[cfg(test)]
     pub(crate) fn publish_injected_for_probe(self, bytes: &[u8], limit: usize) -> Result<()> {
         self.publish_checked(bytes, limit, || {
-            bail!("synthetic failure after write before final length")
+            anyhow::bail!("synthetic failure after write before final length")
         })
     }
 }

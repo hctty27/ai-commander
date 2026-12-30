@@ -9,7 +9,7 @@ current authenticated connection; an old peer remains usable with old arguments.
 | Tool | Optional scalable form |
 | --- | --- |
 | read_file | `streaming:true`, initial UTF-8/UTF-16 LE character-aligned `byteOffset`, requested `byteLength` (up to 32 KiB of raw input per page), then returned opaque `nextCursor` with same path. |
-| list_directory | `streaming:true`, normal root/depth, requested `length` (up to 128 entries), next cursor. Live traversal order, not a sorted snapshot. No link/reparse traversal; unverifiable entries explicitly count as partial. |
+| list_directory | `streaming:true`, normal root/depth, requested `length` (up to 512 entries, default 512; the existing 128 KiB and time budgets may end a page earlier), next cursor. Live traversal order, not a sorted snapshot. No link/reparse traversal; unverifiable entries explicitly count as partial. |
 | read_multiple_files | Repeat the same `paths` list and use `offset`/`length` and returned `nextOffset`. At most 32 files and a bounded serialized response per page, not a total path count. |
 | start_search / get_more_search_results | Start with `streaming:true`; advance `offset` and acknowledge only rows actually consumed with `ackOffset`. Bounded producer queue applies backpressure instead of silently discarding rows. Explicit caller limits still apply. |
 | read_process_output | `absoluteOffset` rather than legacy relative/automatic cursor. Reports closed-line ranges, next absolute offset, total closed lines, archive state and any exact missing range. |

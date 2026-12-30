@@ -895,6 +895,11 @@ pub(super) fn parse_os_user_command(root: &Path, source: &str) -> Result<serde_j
 }
 
 impl OwnedChild {
+    pub(super) fn exit_waiter(&self) -> Option<impl Fn() -> Result<bool> + Send + 'static + use<>> {
+        let process = self.process.try_clone().ok()?;
+        Some(move || wait(&process, 50))
+    }
+
     pub(super) fn poll_end(&mut self) -> Result<Option<ExitStatus>> {
         // Never use a caller-supplied PID for liveness or termination.
         if !wait(&self.process, 0)? {
@@ -1026,6 +1031,25 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn windows_exit_waiter_preserves_real_cmd_status() -> Result<()> {
+        let temp = Temp::new();
+        let root = temp.0.canonicalize()?;
+        let mut spawned = spawn_os_user(&root, &root, "cmd.exe", "exit /b 17")?;
+        let signaled = spawned
+            .child
+            .exit_waiter()
+            .context("duplicate process handle")?;
+        until(|| signaled().unwrap());
+        let mut status = None;
+        until(|| {
+            status = spawned.child.poll_end().unwrap();
+            status.is_some()
+        });
+        assert_eq!(status.unwrap().code(), Some(17));
+        Ok(())
+    }
+
     struct Sentinel(Child);
     impl Drop for Sentinel {
         fn drop(&mut self) {

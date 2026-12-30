@@ -25,6 +25,9 @@ pub(crate) struct ResolvedOsUserPath {
     pub(crate) relative: PathBuf,
     pub(crate) guard: platform::PathGuard,
 }
+#[allow(dead_code)]
+#[path = "../src/agent_self_protection.rs"]
+mod agent_self_protection;
 #[path = "../src/os_user_path_unix.rs"]
 mod platform;
 use platform::OsUserPathContext;

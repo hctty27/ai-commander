@@ -1346,6 +1346,8 @@ impl Processes {
         } else {
             platform::spawn(&self.root, cmd)?
         };
+        #[cfg(windows)]
+        let mut wait_exit = child.exit_waiter();
         let output = Arc::new(Output::new_for_process(os_user));
         let s = Arc::new(Session {
             pid: id,
@@ -1371,6 +1373,18 @@ impl Processes {
                     break;
                 }
                 drop(session);
+                #[cfg(windows)]
+                if let Some(wait) = &wait_exit {
+                    // Root exit wakes the reaper, but only refresh can confirm Job and pipe drain.
+                    match wait() {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            wait_exit = None;
+                            continue;
+                        }
+                        Err(_) => wait_exit = None,
+                    }
+                }
                 thread::sleep(Duration::from_millis(50));
             }
         });
