@@ -3,8 +3,8 @@
 //! and retain the LocalTicket in memory; reading files never grants access.
 //! Same-account OS trust is unchanged; this is not isolation from root or
 //! other arbitrary code authorized to execute with the installation owner.
-use crate::shared_space_local::LocalShareReceipt;
-use ai_commander_protocol::shared_space::SharedSpaceConsentRequest;
+use crate::{agent_state::OsUserPairRecord, shared_space_local::LocalShareReceipt};
+use ai_commander_protocol::shared_space::{SharedDeviceConsent, SharedSpaceConsentRequest};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +22,9 @@ pub(crate) enum Record {
     Pending,
     Decision,
     Receipts,
+    Withdrawals,
+    #[cfg(target_os = "linux")]
+    Pairing,
 }
 impl Record {
     pub(crate) fn name(self) -> &'static str {
@@ -29,12 +32,17 @@ impl Record {
             Self::Pending => "shared-space-pending.json",
             Self::Decision => "shared-space-decision.json",
             Self::Receipts => "shared-space-receipts.json",
+            Self::Withdrawals => "shared-space-withdrawals.json",
+            #[cfg(target_os = "linux")]
+            Self::Pairing => "os-user-pair.json",
         }
     }
     pub(crate) fn limit(self) -> usize {
         match self {
             Self::Pending | Self::Decision => SMALL,
-            Self::Receipts => RECEIPTS,
+            Self::Receipts | Self::Withdrawals => RECEIPTS,
+            #[cfg(target_os = "linux")]
+            Self::Pairing => 8192,
         }
     }
 }
@@ -111,6 +119,113 @@ struct Decision {
 struct ReceiptFile {
     version: u32,
     receipts: Vec<LocalShareReceipt>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalWithdrawal {
+    pub(crate) receipt: LocalShareReceipt,
+    pub(crate) pending: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawalFile {
+    version: u32,
+    withdrawals: Vec<LocalWithdrawal>,
+}
+
+fn receipts(files: &impl PrivateFiles) -> Result<Vec<LocalShareReceipt>> {
+    match read_json::<ReceiptFile>(files, Record::Receipts)? {
+        None => Ok(Vec::new()),
+        Some(file) if file.version == 1 => Ok(file.receipts),
+        Some(_) => anyhow::bail!("unsupported shared-space receipt file"),
+    }
+}
+
+fn withdrawals(files: &impl PrivateFiles) -> Result<Vec<LocalWithdrawal>> {
+    match read_json::<WithdrawalFile>(files, Record::Withdrawals)? {
+        None => Ok(Vec::new()),
+        Some(file) if file.version == 1 => {
+            let mut epochs = std::collections::HashSet::new();
+            for item in &file.withdrawals {
+                let consent = item.receipt.consent();
+                ensure!(
+                    consent.valid() && epochs.insert((consent.space_id, consent.share_epoch)),
+                    "invalid or duplicate local share withdrawal"
+                );
+            }
+            Ok(file.withdrawals)
+        }
+        Some(_) => anyhow::bail!("unsupported shared-space withdrawal file"),
+    }
+}
+
+fn save_withdrawals(files: &impl PrivateFiles, values: Vec<LocalWithdrawal>) -> Result<()> {
+    write_json(
+        files,
+        Record::Withdrawals,
+        &WithdrawalFile {
+            version: 1,
+            withdrawals: values,
+        },
+    )
+}
+
+fn withdrawable(
+    files: &impl PrivateFiles,
+    pair: &OsUserPairRecord,
+) -> Result<Vec<LocalShareReceipt>> {
+    let denied = withdrawals(files)?;
+    let mut available: Vec<_> = receipts(files)?
+        .into_iter()
+        .filter(|receipt| {
+            receipt.valid_for(pair)
+                && !denied.iter().any(|d| {
+                    d.receipt.consent().space_id == receipt.consent().space_id
+                        && d.receipt.consent().share_epoch == receipt.consent().share_epoch
+                })
+        })
+        .collect();
+    available.sort_by_key(|r| (r.space_name().to_owned(), r.consent().space_id));
+    Ok(available)
+}
+
+fn record_withdrawal(
+    files: &impl PrivateFiles,
+    pair: &OsUserPairRecord,
+    displayed: &LocalShareReceipt,
+) -> Result<()> {
+    files.transaction(|| {
+        ensure!(
+            withdrawable(files, pair)?.iter().any(|r| r == displayed),
+            "shared-space receipt changed or was already withdrawn"
+        );
+        let mut values = withdrawals(files)?;
+        values.push(LocalWithdrawal {
+            receipt: displayed.clone(),
+            pending: true,
+        });
+        save_withdrawals(files, values)
+    })
+}
+
+fn sync_ack(
+    files: &impl PrivateFiles,
+    pair: &OsUserPairRecord,
+    consent: &SharedDeviceConsent,
+) -> Result<()> {
+    files.transaction(|| {
+        let mut values = withdrawals(files)?;
+        let item = values
+            .iter_mut()
+            .find(|d| d.receipt.valid_for(pair) && d.receipt.consent() == consent)
+            .ok_or_else(|| anyhow::anyhow!("unknown local share withdrawal acknowledgement"))?;
+        if item.pending {
+            item.pending = false;
+            save_withdrawals(files, values)?;
+        }
+        Ok(())
+    })
 }
 
 fn wall_now() -> Result<u64> {
@@ -291,21 +406,31 @@ impl PromptMailbox {
     /// Read private receipts only. Runtime must call NativeShareState::restore_local
     /// against its exact active pairing before accepting any authority.
     pub fn load_receipts(&self) -> Result<Vec<LocalShareReceipt>> {
-        match read_json::<ReceiptFile>(&self.files, Record::Receipts)? {
-            None => Ok(Vec::new()),
-            Some(file) if file.version == 1 => Ok(file.receipts),
-            Some(_) => anyhow::bail!("unsupported shared-space receipt file"),
-        }
+        receipts(&self.files)
     }
     pub fn save_receipts(&self, receipts: &[LocalShareReceipt]) -> Result<()> {
-        write_json(
-            &self.files,
-            Record::Receipts,
-            &ReceiptFile {
-                version: 1,
-                receipts: receipts.to_vec(),
-            },
-        )
+        self.files.transaction(|| {
+            write_json(
+                &self.files,
+                Record::Receipts,
+                &ReceiptFile {
+                    version: 1,
+                    receipts: receipts.to_vec(),
+                },
+            )
+        })
+    }
+
+    pub(crate) fn load_withdrawals(&self) -> Result<Vec<LocalWithdrawal>> {
+        self.files.transaction(|| withdrawals(&self.files))
+    }
+
+    pub(crate) fn acknowledge_withdrawal(
+        &self,
+        pair: &OsUserPairRecord,
+        consent: &SharedDeviceConsent,
+    ) -> Result<()> {
+        sync_ack(&self.files, pair, consent)
     }
 }
 
@@ -322,6 +447,123 @@ pub fn tray_decide(
     approved: bool,
 ) -> Result<()> {
     local_decide(prefix, displayed, approved)
+}
+
+#[cfg(windows)]
+pub fn tray_withdrawable(
+    prefix: &crate::agent_state::WindowsInstallPrefix,
+    pair: &OsUserPairRecord,
+) -> Result<Vec<LocalShareReceipt>> {
+    prefix.transaction(|| withdrawable(prefix, pair))
+}
+
+#[cfg(windows)]
+pub fn tray_withdraw(
+    prefix: &crate::agent_state::WindowsInstallPrefix,
+    pair: &OsUserPairRecord,
+    receipt: &LocalShareReceipt,
+) -> Result<()> {
+    record_withdrawal(prefix, pair, receipt)
+}
+
+pub fn display_space_label(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c as u32, 0x061c | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff)
+            {
+                '�'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_withdraw(prefix: &Path) -> Result<()> {
+    use std::io::{self, BufRead, IsTerminal, Read, Write};
+    ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "Shared-space withdrawal requires an interactive local terminal"
+    );
+    let mailbox = PromptMailbox::open(prefix)?;
+    let pair: OsUserPairRecord = read_json(&mailbox.files, Record::Pairing)?
+        .ok_or_else(|| anyhow::anyhow!("no current pairing"))?;
+    let available = mailbox
+        .files
+        .transaction(|| withdrawable(&mailbox.files, &pair))?;
+    let zh = crate::linux_update::saved_locale(prefix, unsafe { libc::geteuid() })?
+        .unwrap_or_else(crate::linux_update::os_locale)
+        == "zh";
+    let choose = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let mut output = io::stdout().lock();
+    if available.is_empty() {
+        writeln!(
+            output,
+            "{}",
+            choose("No active local shares.", "暂无本机共享授权。")
+        )?;
+        return Ok(());
+    }
+    for (index, receipt) in available.iter().enumerate() {
+        writeln!(
+            output,
+            "{}. {} ({})",
+            index + 1,
+            display_space_label(receipt.space_name()),
+            receipt.consent().space_id
+        )?;
+    }
+    write!(
+        output,
+        "{}",
+        choose(
+            "Select a share to revoke (number): ",
+            "请选择要撤销的共享（序号）："
+        )
+    )?;
+    output.flush()?;
+    let mut line = String::new();
+    io::stdin().lock().take(64).read_line(&mut line)?;
+    let index = line
+        .trim()
+        .parse::<usize>()?
+        .checked_sub(1)
+        .ok_or_else(|| anyhow::anyhow!("invalid share selection"))?;
+    let receipt = available
+        .get(index)
+        .ok_or_else(|| anyhow::anyhow!("invalid share selection"))?;
+    writeln!(
+        output,
+        "{} {} ({})",
+        choose("Revoke device access for", "撤销该空间对设备的访问："),
+        display_space_label(receipt.space_name()),
+        receipt.consent().space_id
+    )?;
+    write!(
+        output,
+        "{}",
+        choose("Type yes to revoke: ", "输入 yes 撤销：")
+    )?;
+    output.flush()?;
+    line.clear();
+    io::stdin().lock().take(64).read_line(&mut line)?;
+    if line.trim_end() != "yes" {
+        anyhow::bail!("{}", choose("No withdrawal recorded", "未记录撤销"));
+    }
+    let current: OsUserPairRecord = read_json(&mailbox.files, Record::Pairing)?
+        .ok_or_else(|| anyhow::anyhow!("no current pairing"))?;
+    record_withdrawal(&mailbox.files, &current, receipt)?;
+    writeln!(
+        output,
+        "{}",
+        choose(
+            "Local withdrawal recorded. Cloud synchronization may be pending.",
+            "本机撤销已记录，云端同步可能尚未完成。"
+        )
+    )?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -459,6 +701,73 @@ mod tests {
                 session_generation: Uuid::new_v4(),
             },
         }
+    }
+
+    fn exercise_withdrawal(files: &impl PrivateFiles) -> Result<()> {
+        use crate::shared_space_local::NativeShareState;
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let pair: OsUserPairRecord = serde_json::from_value(serde_json::json!({
+            "version":1,
+            "local_receipt":{"access_mode":"os-user","consent_version":1,
+                "consent_subject":"uid:1000","cwd":"/tmp","relay_origin":"https://example.invalid"},
+            "device_id":Uuid::new_v4(),
+            "device_token":URL_SAFE_NO_PAD.encode([7;32]),
+            "access_grant":{"mode":"full_current_account_v1","grant_id":Uuid::new_v4(),
+                "epoch":1,"client_id_digest":"a".repeat(64)}
+        }))?;
+        let mut request = request();
+        request.stamp.device_id = pair.device_id();
+        request.stamp.access_grant = pair.access_grant().clone();
+        let mut state = NativeShareState::default();
+        state.start(request.stamp.clone())?;
+        state.approve_locally(&pair, &request, |current| {
+            write_json(
+                files,
+                Record::Receipts,
+                &ReceiptFile {
+                    version: 1,
+                    receipts: current.to_vec(),
+                },
+            )
+        })?;
+        let receipt = withdrawable(files, &pair)?.pop().unwrap();
+        assert_eq!(receipt.consent().share_epoch, request.share_epoch);
+        record_withdrawal(files, &pair, &receipt)?;
+        assert!(withdrawable(files, &pair)?.is_empty());
+        assert!(record_withdrawal(files, &pair, &receipt).is_err());
+        let pending = withdrawals(files)?;
+        assert!(pending.len() == 1 && pending[0].pending && pending[0].receipt == receipt);
+        // Restart: stale original receipt remains on disk, but tombstone
+        // always overrides it, even after acknowledgement.
+        let mut restored = NativeShareState::default();
+        restored.start(request.stamp.clone())?;
+        restored.restore_local(&pair, receipt.clone())?;
+        restored.restore_withdrawal(&pair, &pending[0].receipt)?;
+        assert!(
+            restored
+                .approve_locally(&pair, &request, |_| Ok(()))
+                .is_err()
+        );
+        let mut wrong = receipt.consent().clone();
+        wrong.local_consent_id = Uuid::new_v4();
+        assert!(sync_ack(files, &pair, &wrong).is_err());
+        sync_ack(files, &pair, receipt.consent())?;
+        sync_ack(files, &pair, receipt.consent())?;
+        assert!(!withdrawals(files)?[0].pending);
+        assert!(withdrawable(files, &pair)?.is_empty());
+        request.share_epoch = Uuid::new_v4();
+        assert!(
+            restored
+                .approve_locally(&pair, &request, |_| Ok(()))
+                .is_ok()
+        );
+        assert!(!withdrawals(files)?[0].pending);
+        Ok(())
+    }
+
+    #[test]
+    fn durable_withdrawal_survives_restart_and_ack() -> Result<()> {
+        exercise_withdrawal(&Memory::default())
     }
 
     fn exercise(files: &impl PrivateFiles) -> Result<()> {
@@ -623,6 +932,7 @@ mod tests {
             let prefix = crate::agent_state::WindowsInstallPrefix::create(&path, &root)?;
             exercise(&prefix)?;
             simultaneous_decisions(&prefix, &path)?;
+            exercise_withdrawal(&prefix)?;
             let request = request();
             let mut ticket = issue(&prefix, &request)?;
             let displayed = tray_pending(&prefix)?.unwrap();
@@ -693,6 +1003,7 @@ mod tests {
         let mailbox = PromptMailbox::open(&prefix)?;
         exercise(&mailbox.files)?;
         simultaneous_decisions(&mailbox.files, &prefix)?;
+        exercise_withdrawal(&mailbox.files)?;
         mailbox.save_receipts(&[])?;
         assert!(mailbox.load_receipts()?.is_empty());
         let file = prefix.join(Record::Receipts.name());

@@ -230,6 +230,20 @@ pub enum SharedConsentFrame {
     },
     #[serde(rename = "shared_consent_revoked_v1")]
     Revoked { consent: SharedDeviceConsent },
+    #[serde(rename = "shared_consent_local_revoke_poll_v1")]
+    LocalRevokePoll { stamp: FamilyStamp },
+    #[serde(rename = "shared_consent_local_revoke_none_v1")]
+    LocalRevokeNone { stamp: FamilyStamp },
+    #[serde(rename = "shared_consent_local_revoke_v1")]
+    LocalRevoke {
+        consent: SharedDeviceConsent,
+        stamp: FamilyStamp,
+    },
+    #[serde(rename = "shared_consent_local_revoke_ack_v1")]
+    LocalRevokeAck {
+        consent: SharedDeviceConsent,
+        stamp: FamilyStamp,
+    },
 }
 
 impl SharedConsentFrame {
@@ -276,7 +290,10 @@ impl SharedConsentFrame {
                     && *account_id != consent.owner_account_id
                     && !member_epoch.is_nil()
             }
-            Self::Revoke { consent, stamp } => consent.matches_device(stamp),
+            Self::LocalRevokePoll { stamp } | Self::LocalRevokeNone { stamp } => stamp.valid(),
+            Self::Revoke { consent, stamp }
+            | Self::LocalRevoke { consent, stamp }
+            | Self::LocalRevokeAck { consent, stamp } => consent.matches_device(stamp),
             Self::Revoked { consent } => consent.valid(),
         }
     }
@@ -400,6 +417,37 @@ mod tests {
             lease_id: Uuid::new_v4(),
         };
         (consent, stamp, binding)
+    }
+
+    #[test]
+    fn local_revoke_frames_bind_exact_device_and_generation() {
+        let (consent, stamp, _) = fixture();
+        let poll = SharedConsentFrame::LocalRevokePoll {
+            stamp: stamp.clone(),
+        };
+        let none = SharedConsentFrame::LocalRevokeNone {
+            stamp: stamp.clone(),
+        };
+        assert!(parse_shared_consent(&serde_json::to_vec(&poll).unwrap()).is_ok());
+        assert!(parse_shared_consent(&serde_json::to_vec(&none).unwrap()).is_ok());
+        let frame = SharedConsentFrame::LocalRevoke {
+            consent: consent.clone(),
+            stamp: stamp.clone(),
+        };
+        let raw = serde_json::to_vec(&frame).unwrap();
+        assert!(matches!(
+            parse_shared_consent(&raw).unwrap(),
+            SharedConsentFrame::LocalRevoke { consent: c, stamp: s } if c == consent && s == stamp
+        ));
+        let mut wrong = stamp.clone();
+        wrong.device_id = Uuid::new_v4();
+        let ack = SharedConsentFrame::LocalRevokeAck {
+            consent: consent.clone(),
+            stamp: wrong,
+        };
+        assert!(!ack.valid());
+        let ack = SharedConsentFrame::LocalRevokeAck { consent, stamp };
+        assert!(parse_shared_consent(&serde_json::to_vec(&ack).unwrap()).is_ok());
     }
 
     #[test]

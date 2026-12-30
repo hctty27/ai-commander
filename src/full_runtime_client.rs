@@ -65,8 +65,8 @@ mod family;
 #[path = "shared_runtime_client.rs"]
 mod shared_runtime_client;
 use ai_commander_protocol::shared_space::{
-    SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedFamilyBinding, SharedRuntimeEnvelope,
-    parse_shared_consent, parse_shared_runtime,
+    SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedConsentFrame, SharedFamilyBinding,
+    SharedRuntimeEnvelope, parse_shared_consent, parse_shared_runtime,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -1251,6 +1251,9 @@ async fn run_session(
         println!("Verified native OS-user runtime ready (foreground session).");
         let mut pending_job:Option<tokio::sync::oneshot::Receiver<Result<RuntimeFamilyFrame>>>=None;
         let mut pending_shared:Option<SharedFamilyBinding>=None;
+        let mut local_share_tick=tokio::time::interval_at(Instant::now(),Duration::from_millis(500));
+        local_share_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut heartbeat_deadline=Instant::now()+HEARTBEAT_TIMEOUT;
         loop {
             if family_negotiated{families.check()?;}
             if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
@@ -1277,9 +1280,20 @@ async fn run_session(
                     }
                     continue;
                 },
+                _=local_share_tick.tick(),if shared_client.as_ref().is_some_and(|client|client.needs_local_poll())=>{
+                    local.validate_current()?;local_recheck()?;
+                    let shared=shared_client.as_mut().context("shared native client unavailable")?;
+                    shared.refresh_local_withdrawals(paired,families)?;
+                    continue;
+                },
                 result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
                     pending_job.take();
                     local.validate_current()?;local_recheck()?;
+                    if pending_shared.is_some(){
+                        if let Some(shared)=shared_client.as_mut(){
+                            shared.refresh_local_withdrawals(paired,families)?;
+                        }
+                    }
                     let frame=families.live_reply(result.context("native family job worker stopped")??)?;
                     if let Some(shared)=pending_shared.take(){
                         send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared,frame}).await?;
@@ -1290,6 +1304,7 @@ async fn run_session(
                 },
                 result=async{
                     if let Some(message)=queued.pop_front(){Ok(Some(Ok(message)))}
+                    else if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
                     else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
                 }=>result.map_err(|_|interrupted(RuntimeExit::Retry))?,
             };
@@ -1303,9 +1318,20 @@ async fn run_session(
                     if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
                     continue;
                 },
+                _=local_share_tick.tick(),if shared_client.as_ref().is_some_and(|client|client.needs_local_poll())=>{
+                    local.validate_current()?;local_recheck()?;
+                    let shared=shared_client.as_mut().context("shared native client unavailable")?;
+                    shared.refresh_local_withdrawals(paired,families)?;
+                    continue;
+                },
                 result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
                     pending_job.take();
                     local.validate_current()?;local_recheck()?;
+                    if pending_shared.is_some(){
+                        if let Some(shared)=shared_client.as_mut(){
+                            shared.refresh_local_withdrawals(paired,families)?;
+                        }
+                    }
                     let frame=families.live_reply(result.context("native family job worker stopped")??)?;
                     if let Some(shared)=pending_shared.take(){
                         send_shared_envelope(&mut socket,signals,SharedRuntimeEnvelope{shared,frame}).await?;
@@ -1314,8 +1340,12 @@ async fn run_session(
                     }
                     continue;
                 },
-                result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
+                result=async{
+                    if shared_client.is_some(){timeout_at(heartbeat_deadline,socket.next()).await}
+                    else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
+                }=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
             }};
+            heartbeat_deadline=Instant::now()+HEARTBEAT_TIMEOUT;
             match next {
                 None=>return Err(interrupted(RuntimeExit::Closed)),
                 Some(Ok(Message::Close(frame)))=>return Err(session_close_error(frame.map(|f|u16::from(f.code)),family_negotiated)),
@@ -1330,6 +1360,11 @@ async fn run_session(
                     if let Some(shared)=shared_client.as_mut(){
                         if let Ok(frame)=parse_shared_consent(text.as_bytes()){
                             local.validate_current()?;local_recheck()?;
+                            shared.refresh_local_withdrawals(paired,families)?;
+                            if let SharedConsentFrame::LocalRevokeAck{consent,stamp:offered}=&frame{
+                                shared.local_revoke_ack(consent,offered,paired,&stamp)?;
+                                continue;
+                            }
                             let response=shared.control(frame,paired,&stamp,families)?;
                             ensure!(response.valid(),"invalid native consent response");
                             let raw=serde_json::to_string(&response)?;
@@ -1339,6 +1374,7 @@ async fn run_session(
                         }
                         if let Ok(env)=parse_shared_runtime(text.as_bytes()){
                             local.validate_current()?;local_recheck()?;
+                            shared.refresh_local_withdrawals(paired,families)?;
                             let prepared=updates.as_ref().is_some_and(|channel|channel.pending());
                             let shared_binding=env.shared.clone();
                             match env.frame{
