@@ -1236,6 +1236,7 @@ pub(crate) struct OsUserPathContext {
     cwd_pins: Arc<[Pin]>,
     home_pins: Arc<[Pin]>,
     protected: Vec<Protected>,
+    startup_paths: Vec<PathBuf>,
     allowed_roots: Vec<PathBuf>,
     seen_protected_ids: Arc<Mutex<HashSet<FileId>>>,
     read_watches: Mutex<Option<Vec<TreeWatch>>>,
@@ -1424,9 +1425,11 @@ impl OsUserPathContext {
                 directory,
             });
         }
+        let startup_paths = crate::agent_self_protection::startup_paths(&home, protected);
         Ok(Self {
             cwd,
             home,
+            startup_paths,
             cwd_pins: cwd_pins.into(),
             home_pins: home_pins.into(),
             protected: controls,
@@ -1790,6 +1793,15 @@ impl OsUserPathContext {
         validate_components(&effective)?;
         self.check_allowed(&effective)?;
         let protected_ids = self.protected_ids()?;
+        use crate::agent_self_protection::within;
+        for startup in &self.startup_paths {
+            ensure!(
+                !within(startup, &requested)
+                    && !within(startup, &effective)
+                    && (!matches!(intent, OsUserPathIntent::Entry) || !within(&effective, startup)),
+                "protected AI Commander startup path"
+            );
+        }
         for control in &self.protected {
             ensure!(
                 !contains(&control.path, &effective),

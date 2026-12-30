@@ -12,6 +12,22 @@ pub(crate) enum OsUserPathIntent {
     // Match the native module's read-only traversal intent.
     TraversalEntry,
 }
+// The resolver probe includes the same production path and identity modules.
+// Preserve real current-token identity rather than fabricating a fixture SID.
+#[cfg(windows)]
+pub use ai_commander::{agent_state, local_policy};
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/bin/agent/platform.rs"]
+mod agent_platform;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/agent_self_protection.rs"]
+mod agent_self_protection;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/os_user_identity.rs"]
+mod os_user_identity;
 #[cfg(windows)]
 #[path = "../src/os_user_path_windows.rs"]
 mod platform;

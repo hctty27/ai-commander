@@ -47,6 +47,7 @@ pub(super) struct NativeExecutionCore {
     #[cfg(windows)]
     launch_cwd: ResolvedOsUserPath,
     context: Arc<OsUserPathContext>,
+    self_protection: crate::agent_self_protection::AgentSelfProtection,
     executor: Executor,
     resources: resource_stream::Resources,
     history: std::sync::Mutex<crate::history::History>,
@@ -108,10 +109,16 @@ impl NativeExecutionCore {
                 .update("fileWriteLineLimit", &json!(snap.file_write_line_limit));
         }
         let history = std::sync::Mutex::new(crate::history::History::open_for_store(None)?);
+        let self_protection = crate::agent_self_protection::AgentSelfProtection::new(
+            context.cwd(),
+            context.home(),
+            protected,
+        );
         Ok(Self {
             #[cfg(windows)]
             launch_cwd: current,
             context,
+            self_protection,
             executor,
             resources: resource_stream::Resources::new(),
             history,
@@ -264,6 +271,7 @@ impl NativeExecutionCore {
                 self.capabilities().contains(&call.tool()),
                 "OS-account tool not yet supported by the verified native kernel"
             );
+            self.self_protection.check(call.tool(), call.arguments())?;
             #[cfg(windows)]
             {
                 // File reads and search starts open their own checked read scope.
