@@ -1517,6 +1517,30 @@ impl WindowsInstallPrefix {
         }))
     }
 
+    pub(crate) fn read_shared_space_record(
+        &self,
+        record: crate::shared_space_prompt::Record,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.record(record.name(), record.limit(), false)?.map(|r| r.bytes().to_vec()))
+    }
+
+    pub(crate) fn write_shared_space_record(
+        &self,
+        record: crate::shared_space_prompt::Record,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let limit = record.limit();
+        ensure!(bytes.len() <= limit, "shared-space record exceeds size bound");
+        let old = self.record(record.name(), limit, true)?;
+        self.stage(record.name(), false, old.map(|r| r.file), |temp| {
+            write_bytes(temp, bytes)?;
+            ensure!(read_bytes(temp, limit)? == bytes, "shared-space staged bytes changed");
+            Ok(())
+        })?;
+        ensure!(self.read_shared_space_record(record)?.as_deref() == Some(bytes), "shared-space record not saved");
+        Ok(())
+    }
+
     pub fn read_web_update_consent(&self) -> anyhow::Result<Option<Vec<u8>>> {
         let record = self.record(crate::agent_state::WEB_UPDATE_CONSENT_FILE, 68, false)?;
         Ok(record.map(|r| r.bytes().to_vec()))
