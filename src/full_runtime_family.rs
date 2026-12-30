@@ -623,7 +623,16 @@ impl RuntimeFamilies {
         local: &ValidatedOsUserLaunch,
         resource_streaming: bool,
     ) -> Result<RuntimeFamilyFrame> {
-        self.open_inner(stamp,authority,lease_id,open_sequence,binding,local,resource_streaming,None)
+        self.open_inner(
+            stamp,
+            authority,
+            lease_id,
+            open_sequence,
+            binding,
+            local,
+            resource_streaming,
+            None,
+        )
     }
 
     // Caller must additionally pass NativeShareState's exact local receipt
@@ -638,8 +647,14 @@ impl RuntimeFamilies {
     ) -> Result<RuntimeFamilyFrame> {
         ensure!(shared.valid(), "invalid delegated binding");
         self.open_inner(
-            shared.stamp.clone(),shared.actor.clone(),shared.lease_id,open_sequence,
-            binding,local,resource_streaming,Some(shared),
+            shared.stamp.clone(),
+            shared.actor.clone(),
+            shared.lease_id,
+            open_sequence,
+            binding,
+            local,
+            resource_streaming,
+            Some(shared),
         )
     }
 
@@ -658,7 +673,9 @@ impl RuntimeFamilies {
             stamp.matches(binding.stamp()) && authority.valid() && !lease_id.is_nil(),
             "runtime family open refused"
         );
-        let expected_owner = shared.as_ref().map_or(authority.account_id, |proof| proof.consent.owner_account_id);
+        let expected_owner = shared
+            .as_ref()
+            .map_or(authority.account_id, |proof| proof.consent.owner_account_id);
         let reject = || RuntimeFamilyFrame::OpenRejected {
             stamp: stamp.clone(),
             authority: authority.clone(),
@@ -673,9 +690,7 @@ impl RuntimeFamilies {
         );
         state.open_sequence = open_sequence;
         ensure!(
-            state
-                .owner
-                .is_none_or(|owner| owner == expected_owner),
+            state.owner.is_none_or(|owner| owner == expected_owner),
             "runtime family account changed"
         );
         ensure!(
@@ -741,7 +756,7 @@ impl RuntimeFamilies {
         sequence: u64,
         stamp: &FullRuntimeStamp,
     ) -> Result<RuntimeFamilyFrame> {
-        self.renew_inner(lease,sequence,stamp,None)
+        self.renew_inner(lease, sequence, stamp, None)
     }
     pub(super) fn renew_shared(
         &self,
@@ -750,7 +765,7 @@ impl RuntimeFamilies {
         stamp: &FullRuntimeStamp,
         proof: &SharedFamilyBinding,
     ) -> Result<RuntimeFamilyFrame> {
-        self.renew_inner(lease,sequence,stamp,Some(proof))
+        self.renew_inner(lease, sequence, stamp, Some(proof))
     }
     fn renew_inner(
         &self,
@@ -765,7 +780,10 @@ impl RuntimeFamilies {
         );
         let mut state = self.state()?;
         let ok = if let Some(e) = state.entries.get_mut(&lease.lease_id) {
-            ensure!(e.lease == lease && e.shared.as_ref()==proof, "runtime family renewal authority refused");
+            ensure!(
+                e.lease == lease && e.shared.as_ref() == proof,
+                "runtime family renewal authority refused"
+            );
             if e.deadline > LeaseInstant::now() && sequence > e.last_renewal {
                 e.last_renewal = sequence;
                 e.deadline = LeaseInstant::now() + LEASE;
@@ -795,7 +813,7 @@ impl RuntimeFamilies {
         lease: FamilyLeaseBinding,
         stamp: &FullRuntimeStamp,
     ) -> Result<RuntimeFamilyFrame> {
-        self.withdraw_inner(lease,stamp,None)
+        self.withdraw_inner(lease, stamp, None)
     }
     pub(super) fn withdraw_shared(
         &self,
@@ -803,7 +821,7 @@ impl RuntimeFamilies {
         stamp: &FullRuntimeStamp,
         proof: &SharedFamilyBinding,
     ) -> Result<RuntimeFamilyFrame> {
-        self.withdraw_inner(lease,stamp,Some(proof))
+        self.withdraw_inner(lease, stamp, Some(proof))
     }
     fn withdraw_inner(
         &self,
@@ -819,7 +837,7 @@ impl RuntimeFamilies {
             let mut state = self.state()?;
             if let Some(e) = state.entries.get(&lease.lease_id) {
                 ensure!(
-                    e.lease == lease && e.shared.as_ref()==proof,
+                    e.lease == lease && e.shared.as_ref() == proof,
                     "runtime family withdrawal authority refused"
                 );
             }
@@ -849,8 +867,12 @@ impl RuntimeFamilies {
         let mut state = self.state()?;
         let mut entries = Vec::new();
         for id in ids {
-            if state.entries.get(id).is_some_and(|entry| entry.shared.is_some()) {
-                if let Some(entry)=remove(&mut state,*id) {
+            if state
+                .entries
+                .get(id)
+                .is_some_and(|entry| entry.shared.is_some())
+            {
+                if let Some(entry) = remove(&mut state, *id) {
                     entries.push(entry);
                 }
             }
@@ -888,7 +910,7 @@ impl RuntimeFamilies {
         job: VerifiedFullJob,
         refusal: Option<&str>,
     ) -> Result<oneshot::Receiver<Result<RuntimeFamilyFrame>>> {
-        self.job_inner(lease,sequence,job,refusal,None)
+        self.job_inner(lease, sequence, job, refusal, None)
     }
     pub(super) fn job_shared(
         &self,
@@ -898,7 +920,7 @@ impl RuntimeFamilies {
         refusal: Option<&str>,
         proof: &SharedFamilyBinding,
     ) -> Result<oneshot::Receiver<Result<RuntimeFamilyFrame>>> {
-        self.job_inner(lease,sequence,job,refusal,Some(proof))
+        self.job_inner(lease, sequence, job, refusal, Some(proof))
     }
     fn job_inner(
         &self,
@@ -934,7 +956,10 @@ impl RuntimeFamilies {
             let _ = tx.send(Ok(unavailable()));
             return Ok(rx);
         };
-        ensure!(e.lease == lease && e.shared.as_ref()==proof, "runtime family job authority refused");
+        ensure!(
+            e.lease == lease && e.shared.as_ref() == proof,
+            "runtime family job authority refused"
+        );
         if e.deadline <= LeaseInstant::now() {
             let _ = tx.send(Ok(unavailable()));
             return Ok(rx);

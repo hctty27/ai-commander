@@ -19,11 +19,18 @@ use uuid::Uuid;
 pub struct LocalShareReceipt {
     version: u32,
     pairing_commitment: [u8; 32],
+    space_name: String,
     consent: SharedDeviceConsent,
 }
 impl LocalShareReceipt {
+    pub fn consent(&self) -> &SharedDeviceConsent { &self.consent }
+    pub fn space_name(&self) -> &str { &self.space_name }
+
     fn valid_for(&self, pair: &OsUserPairRecord) -> bool {
         self.version == 1
+            && !self.space_name.trim().is_empty()
+            && self.space_name.chars().count() <= 80
+            && !self.space_name.chars().any(char::is_control)
             && self.consent.valid()
             && self.consent.device_id == pair.device_id()
             && &self.consent.access_grant == pair.access_grant()
@@ -108,6 +115,7 @@ impl NativeShareState {
         let receipt = LocalShareReceipt {
             version: 1,
             pairing_commitment: pair.shared_space_pairing_commitment()?,
+            space_name: request.space_name.clone(),
             consent: consent.clone(),
         };
         let mut next = self.local_receipts();
@@ -117,6 +125,25 @@ impl NativeShareState {
         Ok(SharedSpaceConsentDecision::Approved {
             request_id: request.request_id,
             consent,
+        })
+    }
+
+    pub fn existing_decision(
+        &self,
+        pair: &OsUserPairRecord,
+        request: &SharedSpaceConsentRequest,
+    ) -> Option<SharedSpaceConsentDecision> {
+        let key = (request.space_id,request.share_epoch);
+        let receipt=self.receipts.get(&key)?;
+        if self.stamp.as_ref()!=Some(&request.stamp)
+            || !receipt.valid_for(pair)
+            || !request.matches_consent(&receipt.consent)
+        {
+            return None;
+        }
+        Some(SharedSpaceConsentDecision::Approved {
+            request_id: request.request_id,
+            consent: receipt.consent.clone(),
         })
     }
 
@@ -230,9 +257,8 @@ impl NativeShareState {
     ) -> Result<LocalRevocation> {
         let key = (consent.space_id, consent.share_epoch);
         ensure!(
-            self.receipts
-                .get(&key)
-                .is_some_and(|receipt| &receipt.consent == consent),
+            self.stamp.as_ref().is_some_and(|stamp| consent.matches_device(stamp))
+                && self.receipts.get(&key).is_none_or(|receipt| &receipt.consent == consent),
             "space revocation does not match local receipt"
         );
         self.receipts.remove(&key);

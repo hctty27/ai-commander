@@ -193,7 +193,10 @@ impl SharedSpaceFrame {
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum SharedConsentFrame {
     #[serde(rename = "shared_consent_probe_v1")]
-    Probe { request: SharedSpaceConsentRequest },
+    Probe {
+        request: SharedSpaceConsentRequest,
+        expected: Option<SharedDeviceConsent>,
+    },
     #[serde(rename = "shared_consent_status_v1")]
     Status {
         request_id: Uuid,
@@ -211,19 +214,23 @@ pub enum SharedConsentFrame {
 impl SharedConsentFrame {
     pub fn valid(&self) -> bool {
         match self {
-            Self::Probe { request } => request.valid(),
+            Self::Probe { request, expected } => request.valid() && expected.as_ref().is_none_or(|receipt| request.matches_consent(receipt)),
             Self::Status {
                 request_id,
                 decision,
-            } => !request_id.is_nil()
-                && decision.as_ref().is_none_or(|d| match d {
-                    SharedSpaceConsentDecision::Approved {
-                        request_id: echoed,
-                        consent,
-                    } => echoed == request_id && consent.valid(),
-                    SharedSpaceConsentDecision::Declined { request_id: echoed } => echoed == request_id,
-                    SharedSpaceConsentDecision::Revoked { consent } => consent.valid(),
-                }),
+            } => {
+                !request_id.is_nil()
+                    && decision.as_ref().is_none_or(|d| match d {
+                        SharedSpaceConsentDecision::Approved {
+                            request_id: echoed,
+                            consent,
+                        } => echoed == request_id && consent.valid(),
+                        SharedSpaceConsentDecision::Declined { request_id: echoed } => {
+                            echoed == request_id
+                        }
+                        SharedSpaceConsentDecision::Revoked { consent } => consent.valid(),
+                    })
+            }
             Self::Revoke { consent, stamp } => consent.matches_device(stamp),
             Self::Revoked { consent } => consent.valid(),
         }
@@ -264,23 +271,34 @@ impl SharedRuntimeEnvelope {
                 && lease.lease_id == self.shared.lease_id
         };
         match &self.frame {
-            Frame::Open {stamp,authority,lease_id,..}
-            | Frame::OpenRejected {stamp,authority,lease_id,..} =>
+            Frame::Open {
+                stamp,
+                authority,
+                lease_id,
+                ..
+            }
+            | Frame::OpenRejected {
+                stamp,
+                authority,
+                lease_id,
+                ..
+            } => {
                 stamp == &self.shared.stamp
                     && authority == &self.shared.actor
-                    && *lease_id == self.shared.lease_id,
-            Frame::Opened {lease,..}
-            | Frame::Renew {lease,..}
-            | Frame::Renewed {lease,..}
-            | Frame::Withdraw {lease}
-            | Frame::Withdrawn {lease}
-            | Frame::Unavailable {lease,..}
-            | Frame::Job {lease,..}
-            | Frame::Reply {lease,..} => matches(lease),
+                    && *lease_id == self.shared.lease_id
+            }
+            Frame::Opened { lease, .. }
+            | Frame::Renew { lease, .. }
+            | Frame::Renewed { lease, .. }
+            | Frame::Withdraw { lease }
+            | Frame::Withdrawn { lease }
+            | Frame::Unavailable { lease, .. }
+            | Frame::Job { lease, .. }
+            | Frame::Reply { lease, .. } => matches(lease),
             // No shared-family offline retention or implicit owner resume.
-            Frame::ResumeOffer {..}
-            | Frame::ResumeDecision {..}
-            | Frame::ResumeReady {..} => false,
+            Frame::ResumeOffer { .. }
+            | Frame::ResumeDecision { .. }
+            | Frame::ResumeReady { .. } => false,
         }
     }
 }
@@ -380,21 +398,21 @@ mod tests {
     #[test]
     fn delegated_envelope_cannot_be_downgraded_or_change_actor() {
         use crate::runtime_family::RuntimeFamilyFrame;
-        let (_,_,binding)=fixture();
-        let envelope=SharedRuntimeEnvelope {
-            frame:RuntimeFamilyFrame::Open {
-                stamp:binding.stamp.clone(),
-                authority:binding.actor.clone(),
-                lease_id:binding.lease_id,
-                open_sequence:1,
+        let (_, _, binding) = fixture();
+        let envelope = SharedRuntimeEnvelope {
+            frame: RuntimeFamilyFrame::Open {
+                stamp: binding.stamp.clone(),
+                authority: binding.actor.clone(),
+                lease_id: binding.lease_id,
+                open_sequence: 1,
             },
-            shared:binding,
+            shared: binding,
         };
-        let raw=serde_json::to_vec(&envelope).unwrap();
+        let raw = serde_json::to_vec(&envelope).unwrap();
         assert!(parse_shared_runtime(&raw).is_ok());
         assert!(crate::runtime_family::parse_runtime_family_frame(&raw).is_err());
-        let mut wrong=serde_json::to_value(envelope).unwrap();
-        wrong["shared"]["actor"]["account_id"]=serde_json::json!(Uuid::new_v4());
+        let mut wrong = serde_json::to_value(envelope).unwrap();
+        wrong["shared"]["actor"]["account_id"] = serde_json::json!(Uuid::new_v4());
         assert!(parse_shared_runtime(&serde_json::to_vec(&wrong).unwrap()).is_err());
     }
 
