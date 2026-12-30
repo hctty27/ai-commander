@@ -922,6 +922,82 @@ mod tests {
         Ok(())
     }
 
+    /// Separate native tray API fixture for the real ordinary-account WSS
+    /// test. Never compiled as a runtime command; only the disposable test
+    /// prefix and loopback TLS relay are accepted.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_actual_wss_tray_fixture() -> Result<()> {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("AIC_TEST_SHARED_WINDOWS_PREFIX")
+                .ok_or_else(|| anyhow::anyhow!("missing synthetic Windows fixture"))?,
+        );
+        ensure!(
+            path.file_name().and_then(|name| name.to_str()) == Some("install")
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("aic-file-transfer-test-")),
+            "not a synthetic installed prefix"
+        );
+        let space: Uuid = std::env::var("AIC_TEST_SHARED_WINDOWS_SPACE")?.parse()?;
+        let epoch: Uuid = std::env::var("AIC_TEST_SHARED_WINDOWS_EPOCH")?.parse()?;
+        let action = std::env::var("AIC_TEST_SHARED_WINDOWS_ACTION")?;
+        let mut prefix = crate::agent_state::WindowsInstallPrefix::open_existing(&path)?;
+        #[derive(Deserialize)]
+        struct Launch {
+            relay: String,
+            root: std::path::PathBuf,
+            os_user_grant: crate::local_policy::os_user::OsUserReceiptV3,
+        }
+        let launch: Launch = serde_json::from_slice(&prefix.read_launch()?)?;
+        let relay = reqwest::Url::parse(&launch.relay)?;
+        ensure!(
+            relay.scheme() == "https" && relay.host_str() == Some("127.0.0.1"),
+            "not a local synthetic TLS relay"
+        );
+        prefix.bind_dormant_anchor(
+            &launch.root,
+            &relay.origin().ascii_serialization(),
+            &launch.os_user_grant,
+        )?;
+        let held = prefix.dormant_pair_record()?;
+        let pair: OsUserPairRecord = serde_json::from_slice(held.bytes())?;
+        pair.validate_local_binding(&launch.os_user_grant)?;
+        prefix.recheck_dormant_pair(&held)?;
+        match action.as_str() {
+            "approve" => {
+                let prompt = tray_pending(&prefix)?
+                    .ok_or_else(|| anyhow::anyhow!("no verified native pending prompt"))?;
+                let request = prompt.request();
+                ensure!(
+                    request.space_id == space
+                        && request.share_epoch == epoch
+                        && request.stamp.device_id == pair.device_id()
+                        && &request.stamp.access_grant == pair.access_grant(),
+                    "synthetic pending prompt changed"
+                );
+                tray_decide(&prefix, &prompt, true)?;
+            }
+            "revoke" => {
+                let receipt = tray_withdrawable(&prefix, &pair)?
+                    .into_iter()
+                    .find(|receipt| {
+                        receipt.consent().space_id == space
+                            && receipt.consent().share_epoch == epoch
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("no exact synthetic withdrawal receipt"))?;
+                tray_withdraw(&prefix, &pair, &receipt)?;
+            }
+            _ => anyhow::bail!("invalid synthetic tray action"),
+        }
+        prefix.recheck_dormant_pair(&held)?;
+        println!("AIC_SYNTHETIC_TRAY_DECISION_OK");
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_native_private_record_and_tray_decision() -> Result<()> {
@@ -975,14 +1051,29 @@ mod tests {
             let locked =
                 unsafe { libc::flock(install_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             ensure!(locked == 0, "fixture cannot take native installation lock");
-            let result = Command::new(agent)
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "shared_space_prompt::tests::linux_fixture_child",
-                ])
-                .env("AIC_PRIVATE_SHARE_FIXTURE", &prefix)
-                .status()?;
+            let started = Instant::now();
+            let result = loop {
+                match Command::new(&agent)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "shared_space_prompt::tests::linux_fixture_child",
+                    ])
+                    .env("AIC_PRIVATE_SHARE_FIXTURE", &prefix)
+                    .status()
+                {
+                    // The workspace's parallel spawn/fork tests can
+                    // transiently retain a just-closed copy's writer.
+                    // Retry only a failed exec (no child ran).
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ETXTBSY)
+                            && started.elapsed() < Duration::from_secs(1) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    other => break other?,
+                }
+            };
             ensure!(result.success(), "native private mailbox fixture failed");
             drop(install_lock);
             Ok(())

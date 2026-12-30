@@ -235,6 +235,26 @@ impl NativeShareState {
         Ok(())
     }
 
+    /// Transfer handles use the same exact local receipt and current member
+    /// epoch as delegated families, but own their separate native transfer
+    /// identity and lifecycle. A receipt alone is never a runnable handle.
+    pub fn permits_transfer(
+        &self,
+        pair: &OsUserPairRecord,
+        binding: &ai_commander_protocol::shared_file_transfer::SharedTransferBinding,
+    ) -> bool {
+        let key = (binding.consent.space_id, binding.consent.share_epoch);
+        let member = (key.0, key.1, binding.actor.account_id, binding.member_epoch);
+        self.stamp.as_ref().is_some_and(|current| {
+            self.receipts.get(&key).is_some_and(|receipt| {
+                receipt.valid_for(pair)
+                    && binding.matches_local(&receipt.consent, current)
+                    && !self.revoked.contains(&key)
+                    && !self.closed_members.contains(&member)
+            })
+        })
+    }
+
     pub fn permits(&self, binding: &SharedFamilyBinding) -> bool {
         self.active.get(&binding.lease_id) == Some(binding)
     }
@@ -413,6 +433,74 @@ mod tests {
         assert!(!revoked.persisted);
         assert!(!state.permits(&sibling));
         assert!(state.approve_locally(&pair, &request, |_| Ok(())).is_err());
+        Ok(())
+    }
+    #[test]
+    fn delegated_transfer_requires_exact_current_receipt_and_member_epoch() -> Result<()> {
+        use ai_commander_protocol::{
+            shared_file_transfer::SharedTransferBinding, wire::FileTransferRole,
+        };
+        let pair = pair();
+        let mut state = NativeShareState::default();
+        let stamp = FamilyStamp {
+            device_id: pair.device_id(),
+            access_grant: pair.access_grant().clone(),
+            session_generation: Uuid::new_v4(),
+        };
+        state.start(stamp.clone())?;
+        let owner = Uuid::new_v4();
+        let actor = RuntimeFamilyAuthority {
+            account_id: Uuid::new_v4(),
+            client_id_digest: [3; 32],
+            oauth_family_id: Uuid::new_v4(),
+        };
+        let mut create = || -> Result<SharedTransferBinding> {
+            let request = SharedSpaceConsentRequest {
+                request_id: Uuid::new_v4(),
+                owner_account_id: owner,
+                space_id: Uuid::new_v4(),
+                space_name: "Synthetic transfer".into(),
+                share_epoch: Uuid::new_v4(),
+                stamp: stamp.clone(),
+            };
+            let forged = SharedTransferBinding {
+                stamp: stamp.clone(),
+                consent: SharedDeviceConsent {
+                    device_id: pair.device_id(),
+                    owner_account_id: owner,
+                    space_id: request.space_id,
+                    share_epoch: request.share_epoch,
+                    local_consent_id: Uuid::new_v4(),
+                    access_grant: pair.access_grant().clone(),
+                },
+                actor: actor.clone(),
+                member_epoch: Uuid::new_v4(),
+                transfer_id: Uuid::from_u128(1),
+                role: FileTransferRole::Source,
+                binding_id: Uuid::new_v4(),
+            };
+            assert!(!state.permits_transfer(&pair, &forged));
+            let SharedSpaceConsentDecision::Approved { consent, .. } =
+                state.approve_locally(&pair, &request, |_| Ok(()))?
+            else {
+                anyhow::bail!("expected explicit fixture approval");
+            };
+            assert!(!state.permits_transfer(&pair, &forged));
+            Ok(SharedTransferBinding { consent, ..forged })
+        };
+        let first = create()?;
+        let second = create()?;
+        assert!(state.permits_transfer(&pair, &first));
+        assert!(state.permits_transfer(&pair, &second));
+        state.revoke_member(&first.consent, &stamp, actor.account_id, first.member_epoch)?;
+        assert!(!state.permits_transfer(&pair, &first));
+        assert!(state.permits_transfer(&pair, &second));
+        state.revoke_space(&second.consent, |_| Ok(()))?;
+        assert!(!state.permits_transfer(&pair, &second));
+        let mut next = stamp.clone();
+        next.session_generation = Uuid::new_v4();
+        state.start(next)?;
+        assert!(!state.permits_transfer(&pair, &first));
         Ok(())
     }
 }
