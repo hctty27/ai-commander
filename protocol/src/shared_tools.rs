@@ -1,13 +1,14 @@
 //! Explicit delegated native tool policy. Cloud and native admission must
 //! use the same positive list; adding a new owner tool never implicitly
 //! grants it to a shared-space member.
-use crate::{local_tool_catalog::requires_resource_streaming, wire::FULL_RUNTIME_CAPABILITIES_V1};
+use crate::wire::FULL_RUNTIME_CAPABILITIES_V1;
 use serde_json::Value;
 
 /// Only independently authorized, ordinary-account native tools whose
-/// family-scoped resources have a defined lease lifecycle. URL reads,
-/// streaming/cursor options and owner control/configuration remain outside
-/// this first persistent shared runtime contract.
+/// family-scoped resources have a defined lease lifecycle. Streaming and
+/// continuation arguments still require the exact device session's
+/// negotiated resource-streaming flag at Cloud and native admission.
+/// URL reads and owner control/configuration remain outside this policy.
 pub const SHARED_RUNTIME_TOOLS: &[&str] = &[
     "read_file",
     "read_multiple_files",
@@ -38,7 +39,6 @@ pub fn shared_runtime_tool(tool: &str, args: &Value) -> bool {
         && SHARED_RUNTIME_TOOLS.contains(&tool)
         && FULL_RUNTIME_CAPABILITIES_V1.contains(&tool)
         && !(tool == "read_file" && args.get("isUrl").is_some_and(|v| v != &Value::Bool(false)))
-        && !requires_resource_streaming(tool, args)
 }
 
 #[cfg(test)]
@@ -77,7 +77,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_url_and_unproved_streaming_arguments() {
+    fn rejects_url_but_allows_family_scoped_negotiated_resource_arguments() {
+        use crate::local_tool_catalog::requires_resource_streaming;
         assert!(shared_runtime_tool("read_file", &json!({"isUrl": false})));
         for url in [json!(true), json!(null), json!("false"), json!(1)] {
             assert!(!shared_runtime_tool("read_file", &json!({"isUrl": url})));
@@ -92,8 +93,16 @@ mod tests {
             ("get_more_search_results", json!({"ackOffset": 1})),
             ("read_process_output", json!({"absoluteOffset": 0})),
         ] {
-            assert!(!shared_runtime_tool(tool, &args));
+            // Positive tool policy does not negotiate capability or
+            // authorize a handle; both runtime entry points retain that check.
+            assert!(requires_resource_streaming(tool, &args));
+            assert!(shared_runtime_tool(tool, &args));
         }
+        assert!(!shared_runtime_tool(
+            "read_file",
+            &json!({"isUrl": true, "streaming": true})
+        ));
+        assert!(!shared_runtime_tool("set_config_value", &json!({"streaming": true})));
         assert!(!shared_runtime_tool("start_process", &json!("bad")));
     }
 }
