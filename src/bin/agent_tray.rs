@@ -52,7 +52,7 @@ mod gui {
         },
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC,
-            CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT,
+            CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_GUI_FONT,
             DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetMonitorInfoW, GetStockObject,
             GetSysColor, GetSysColorBrush, HBITMAP, HBRUSH, HFONT, MONITOR_DEFAULTTONEAREST,
             MONITORINFO, MonitorFromPoint, SelectObject, SetBkColor, SetTextColor,
@@ -74,7 +74,7 @@ mod gui {
                 GetSystemMetrics, IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW,
                 IsWindow, KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
                 MB_OK, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING,
-                MIIM_BITMAP, MIM_STYLE, MNS_NOCHECK, MSG, MessageBoxW, PostMessageW,
+                MIIM_BITMAP, MIM_STYLE, MNS_CHECKORBMP, MSG, MessageBoxW, PostMessageW,
                 PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
                 SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetMenuInfo,
                 SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
@@ -97,7 +97,6 @@ mod gui {
     const CHECK_PAIR: usize = 5;
     const CHECK_UPDATE: usize = 6;
     const FORCE_EXIT: usize = 7;
-    const MENU_HEADER: usize = 8;
     const PAIR_ACTION: usize = 106;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CONNECTING: u8 = 0;
@@ -1663,10 +1662,48 @@ mod gui {
         ) -> i32;
         fn SetBkMode(dc: windows_sys::Win32::Graphics::Gdi::HDC, mode: i32) -> i32;
     }
-    // A keyboard focus cue belongs on the pill outline, not inside the
-    // label as a second dotted Win32 rectangle. Respect hidden-focus state.
-    fn button_focus_outline(state: u32) -> bool {
-        state & 0x0010 != 0 && state & 0x0200 == 0 // ODS_FOCUS | ODS_NOFOCUSRECT
+    // A focus cue changes the fill, never introduces a black/dotted frame.
+    // Respect the native hidden-focus state and preserve high-contrast fallback.
+    fn button_fill_color(state: u32, hover: bool) -> u32 {
+        if state & 0x0001 != 0 {
+            0x00f093a3 // ODS_SELECTED
+        } else if state & 0x0010 != 0 && state & 0x0200 == 0 {
+            0x00ed88a0 // ODS_FOCUS, without ODS_NOFOCUSRECT
+        } else if hover {
+            0x00ffbfca
+        } else {
+            0x00ffaab6
+        }
+    }
+    fn paint_button_surface(
+        dc: windows_sys::Win32::Graphics::Gdi::HDC,
+        bounds: &RECT,
+        background: HBRUSH,
+        color: u32,
+    ) -> bool {
+        unsafe {
+            FillRect(dc, bounds, background);
+            let brush = CreateSolidBrush(color);
+            if brush.is_null() {
+                return false;
+            }
+            let old_brush = SelectObject(dc, brush as _);
+            let old_pen = SelectObject(dc, GetStockObject(8)); // NULL_PEN in every state
+            let corner = (bounds.bottom - bounds.top).max(2) / 2;
+            let painted = RoundRect(
+                dc,
+                bounds.left,
+                bounds.top,
+                bounds.right,
+                bounds.bottom,
+                corner,
+                corner,
+            );
+            SelectObject(dc, old_pen);
+            SelectObject(dc, old_brush);
+            DeleteObject(brush as _);
+            painted != 0
+        }
     }
     fn draw_button(raw: LPARAM) -> bool {
         if raw == 0 {
@@ -1693,50 +1730,14 @@ mod gui {
             } else {
                 dark
             };
-            FillRect(draw.dc, &draw.bounds, background);
-            // #B6AAFF, hover and pressed variants, brand ink #20194A.
-            let color = if draw.state & 0x0001 != 0 {
-                0x00f093a3
-            } else if hover {
-                0x00ffbfca
-            } else {
-                0x00ffaab6
-            };
-            let brush = CreateSolidBrush(color);
-            if brush.is_null() {
+            if !paint_button_surface(
+                draw.dc,
+                &draw.bounds,
+                background,
+                button_fill_color(draw.state, hover),
+            ) {
                 return false;
             }
-            let old_brush = SelectObject(draw.dc, brush as _);
-            let focus_pen = if button_focus_outline(draw.state) {
-                // PS_SOLID, dark brand ink; single outer rounded outline.
-                CreatePen(0, 1, 0x004a1920)
-            } else {
-                null_mut()
-            };
-            let old_pen = SelectObject(
-                draw.dc,
-                if focus_pen.is_null() {
-                    GetStockObject(8) // NULL_PEN
-                } else {
-                    focus_pen as _
-                },
-            );
-            let corner = (draw.bounds.bottom - draw.bounds.top).max(2) / 2;
-            RoundRect(
-                draw.dc,
-                draw.bounds.left,
-                draw.bounds.top,
-                draw.bounds.right,
-                draw.bounds.bottom,
-                corner,
-                corner,
-            );
-            SelectObject(draw.dc, old_pen);
-            SelectObject(draw.dc, old_brush);
-            if !focus_pen.is_null() {
-                DeleteObject(focus_pen as _);
-            }
-            DeleteObject(brush as _);
             let mut text = [0u16; 128];
             let n = GetWindowTextW(draw.hwnd, text.as_mut_ptr(), text.len() as i32);
             let saved_font = if font.is_null() {
@@ -2588,20 +2589,19 @@ mod gui {
         unsafe {
             let menu = CreatePopupMenu();
             ensure!(!menu.is_null(), "Could not create tray menu.");
-            // The header identifies the app; keep action labels concise. The
-            // native popup measures its width from the longest visible label.
-            let header = wide("AI Commander");
             let status = wide(choose(zh, "Status", "查看状态"));
-            let exit = wide(choose(zh, "Exit", "退出"));
+            let exit = wide(choose(zh, "Exit AI Commander", "退出 AI Commander"));
             let force_exit = wide(choose(
                 zh,
-                "Force exit (interrupt tasks)",
-                "强制退出（中断任务）",
+                "Force exit (interrupt active work)",
+                "强制退出（中断进行中的任务）",
             ));
+            // Preserve the original native menu and icon beside Status. Share
+            // the checkmark and bitmap gutter instead of allocating both.
             let mut info: MENUINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<MENUINFO>() as u32;
             info.fMask = MIM_STYLE;
-            info.dwStyle = MNS_NOCHECK;
+            info.dwStyle = MNS_CHECKORBMP;
             if SetMenuInfo(menu, &info) == 0 {
                 DestroyMenu(menu);
                 anyhow::bail!("Could not configure compact tray menu.");
@@ -2619,8 +2619,7 @@ mod gui {
             };
             let pair_label = wide(label);
             let disabled = if busy { 0x0001 } else { 0 }; // MF_GRAYED
-            if AppendMenuW(menu, MF_STRING | 0x0001, MENU_HEADER, header.as_ptr()) == 0
-                || AppendMenuW(menu, MF_STRING, STATUS, status.as_ptr()) == 0
+            if AppendMenuW(menu, MF_STRING, STATUS, status.as_ptr()) == 0
                 || AppendMenuW(menu, MF_STRING | disabled, pair_id, pair_label.as_ptr()) == 0
                 || AppendMenuW(menu, MF_STRING | disabled, CHECK_UPDATE, update.as_ptr()) == 0
                 || AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0
@@ -2636,7 +2635,7 @@ mod gui {
                 item.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
                 item.fMask = MIIM_BITMAP;
                 item.hbmpItem = bitmap;
-                if SetMenuItemInfoW(menu, MENU_HEADER as u32, 0, &item) == 0 {
+                if SetMenuItemInfoW(menu, STATUS as u32, 0, &item) == 0 {
                     DeleteObject(bitmap as _);
                     bitmap = null_mut();
                 }
@@ -3161,29 +3160,32 @@ mod gui {
                     assert!(panel_hwnd().is_none());
                     assert_eq!(IsWindow(owner), 1);
                     let (menu, bitmap) = create_tray_menu(zh, PairState::Paired, false).unwrap();
-                    assert_eq!(GetMenuItemCount(menu), 7);
-                    assert_ne!(GetMenuState(menu, MENU_HEADER as u32, 0) & 1, 0);
+                    assert_eq!(GetMenuItemCount(menu), 6);
+                    assert_eq!(GetMenuState(menu, STATUS as u32, 0) & 1, 0);
                     let mut info: MENUINFO = std::mem::zeroed();
                     info.cbSize = std::mem::size_of::<MENUINFO>() as u32;
                     info.fMask = MIM_STYLE;
                     assert_ne!(GetMenuInfo(menu, &mut info), 0);
-                    assert_ne!(info.dwStyle & MNS_NOCHECK, 0);
+                    assert_ne!(info.dwStyle & MNS_CHECKORBMP, 0);
                     let mut item: MENUITEMINFOW = std::mem::zeroed();
                     item.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
                     item.fMask = MIIM_BITMAP;
-                    assert_ne!(GetMenuItemInfoW(menu, MENU_HEADER as u32, 0, &mut item), 0);
-                    assert_eq!(item.hbmpItem, bitmap);
                     assert_ne!(GetMenuItemInfoW(menu, STATUS as u32, 0, &mut item), 0);
+                    assert_eq!(item.hbmpItem, bitmap);
+                    assert_ne!(GetMenuItemInfoW(menu, UNPAIR as u32, 0, &mut item), 0);
                     assert!(item.hbmpItem.is_null());
                     for (position, expected) in [
-                        (0, "AI Commander"),
-                        (1, choose(zh, "Status", "查看状态")),
-                        (2, choose(zh, "Unpair device", "解除配对")),
-                        (3, choose(zh, "Check for updates", "检查更新")),
-                        (5, choose(zh, "Exit", "退出")),
+                        (0, choose(zh, "Status", "查看状态")),
+                        (1, choose(zh, "Unpair device", "解除配对")),
+                        (2, choose(zh, "Check for updates", "检查更新")),
+                        (4, choose(zh, "Exit AI Commander", "退出 AI Commander")),
                         (
-                            6,
-                            choose(zh, "Force exit (interrupt tasks)", "强制退出（中断任务）"),
+                            5,
+                            choose(
+                                zh,
+                                "Force exit (interrupt active work)",
+                                "强制退出（中断进行中的任务）",
+                            ),
                         ),
                     ] {
                         let mut label = [0u16; 128];
@@ -3199,7 +3201,7 @@ mod gui {
                             expected
                         );
                     }
-                    assert_ne!(GetMenuState(menu, 4, MF_BYPOSITION) & MF_SEPARATOR, 0);
+                    assert_ne!(GetMenuState(menu, 3, MF_BYPOSITION) & MF_SEPARATOR, 0);
                     DestroyMenu(menu);
                     if !bitmap.is_null() {
                         DeleteObject(bitmap as _);
@@ -3376,11 +3378,56 @@ mod gui {
             assert_eq!(logout.verified(PairAction::Logout, true), None); // duplicate marker
         }
         #[test]
-        fn compact_button_focus_uses_outer_outline_only_when_visible() {
-            assert!(!button_focus_outline(0));
-            assert!(button_focus_outline(0x0010));
-            assert!(!button_focus_outline(0x0010 | 0x0200));
-            assert!(!button_focus_outline(0x0200));
+        fn button_focus_changes_only_the_fill_and_never_draws_a_border() {
+            use windows_sys::Win32::Graphics::Gdi::GetPixel;
+            let normal = button_fill_color(0, false);
+            let focused = button_fill_color(0x0010, false);
+            assert_ne!(normal, focused);
+            assert_eq!(normal, button_fill_color(0x0010 | 0x0200, false));
+            assert_eq!(
+                button_fill_color(1, false),
+                button_fill_color(0x0011, true)
+            );
+            unsafe {
+                let dc = CreateCompatibleDC(null_mut());
+                assert!(!dc.is_null());
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
+                info.bmiHeader.biWidth = 100;
+                info.bmiHeader.biHeight = -30;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                info.bmiHeader.biCompression = BI_RGB;
+                let mut bits = null_mut();
+                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                assert!(!bitmap.is_null() && !bits.is_null());
+                let old = SelectObject(dc, bitmap as _);
+                let background = CreateSolidBrush(0x00ffffff);
+                assert!(!background.is_null());
+                let bounds = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 30,
+                };
+                for state in [0, 0x0010, 0x0010 | 0x0200, 1] {
+                    let fill = button_fill_color(state, false);
+                    assert!(paint_button_surface(dc, &bounds, background, fill));
+                    assert_eq!(GetPixel(dc, 50, 15), fill);
+                    // Inspect the actual native GDI surface: every pixel must
+                    // be background or fill, with no extra dark focus border.
+                    for y in 0..30 {
+                        for x in 0..100 {
+                            let pixel = GetPixel(dc, x, y);
+                            assert!(pixel == fill || pixel == 0x00ffffff);
+                        }
+                    }
+                }
+                SelectObject(dc, old);
+                DeleteObject(background as _);
+                DeleteObject(bitmap as _);
+                DeleteDC(dc);
+            }
         }
 
         #[test]
