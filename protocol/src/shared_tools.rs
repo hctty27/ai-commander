@@ -61,8 +61,17 @@ mod tests {
                 !matches!(*tool, "get_config" | "set_config_value")
             );
         }
-        for name in ["ping", "shutdown", "get_config", "set_config_value",
-            "device_update", "unpair", "pair", "upload_file", "unknown_future_tool"] {
+        for name in [
+            "ping",
+            "shutdown",
+            "get_config",
+            "set_config_value",
+            "device_update",
+            "unpair",
+            "pair",
+            "upload_file",
+            "unknown_future_tool",
+        ] {
             assert!(!shared_runtime_tool(name, &json!({})));
         }
     }
