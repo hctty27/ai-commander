@@ -55,6 +55,49 @@ impl Files {
 }
 
 impl PrivateFiles for Files {
+    fn transaction<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.owner.revalidate()?;
+        // Open a fresh file description of the held private directory.
+        // flock on the existing shared descriptor (or dup) would not
+        // serialize concurrent calls within the same process.
+        let raw = unsafe {
+            libc::openat(
+                self.owner.dir.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let guard = unsafe { File::from_raw_fd(raw) };
+        let actual = guard.metadata()?;
+        let expected = self.owner.dir.metadata()?;
+        ensure!(
+            (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()),
+            "shared-space mailbox lock directory changed"
+        );
+        let started = std::time::Instant::now();
+        loop {
+            if unsafe { libc::flock(raw, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+                || started.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                return Err(error.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.owner.revalidate()?;
+        operation()
+        // Closing guard releases flock even on error or process exit.
+    }
+
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>> {
         let Some(file) = self.read_held(record)? else {
             return Ok(None);

@@ -22,6 +22,10 @@ impl Files {
 }
 
 impl PrivateFiles for Files {
+    fn transaction<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.prefix.recheck_bound_executable(&self.running)?;
+        self.prefix.transaction(operation)
+    }
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>> {
         self.prefix.recheck_bound_executable(&self.running)?;
         self.prefix.read(record)
@@ -35,6 +39,9 @@ impl PrivateFiles for Files {
 // Used only by the already verified, same-account installed tray controller.
 // It cannot grant; the exact runtime consumes its own ticket once.
 impl PrivateFiles for WindowsInstallPrefix {
+    fn transaction<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.with_shared_space_mailbox_lock(operation)
+    }
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>> {
         self.read_shared_space_record(record.name())
     }

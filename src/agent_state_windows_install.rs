@@ -1525,6 +1525,42 @@ impl WindowsInstallPrefix {
         }
     }
 
+    /// Owner-private byte-range lock, held on a fixed relative file that
+    /// cannot be renamed/deleted by another cooperating mailbox operation.
+    pub(crate) fn with_shared_space_mailbox_lock<T>(
+        &self,
+        operation: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        const NAME: &str = ".shared-space-mailbox.lock";
+        let access = GENERIC_READ | GENERIC_WRITE;
+        let share = SHARE_READ | SHARE_WRITE;
+        let handle = match maybe_file(self.parent(), NAME, &self.sid, access, share)? {
+            Some(handle) => handle,
+            None => match relative_file(self.parent(), NAME, &self.sid, access, share, true) {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    relative_file(self.parent(), NAME, &self.sid, access, share, false)?
+                }
+                Err(error) => return Err(error.into()),
+            },
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match lock(&handle) {
+                Ok(()) => break,
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(32 | 33))
+                        && started.elapsed() < std::time::Duration::from_secs(1) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        operation()
+        // Closing handle releases the byte-range lock.
+    }
+
     pub(crate) fn read_shared_space_record(
         &self,
         name: &'static str,

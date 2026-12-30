@@ -40,6 +40,7 @@ impl Record {
 }
 
 trait PrivateFiles {
+    fn transaction<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T>;
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>>;
     fn write(&self, record: Record, bytes: &[u8]) -> Result<()>;
 }
@@ -154,19 +155,21 @@ fn current_pending(files: &impl PrivateFiles) -> Result<Option<LocalPrompt>> {
 }
 
 fn local_decide(files: &impl PrivateFiles, displayed: &LocalPrompt, approved: bool) -> Result<()> {
-    ensure!(
-        current_pending(files)?.as_ref() == Some(displayed),
-        "local consent request changed or expired"
-    );
-    write_json(
-        files,
-        Record::Decision,
-        &Decision {
-            version: 1,
-            prompt: displayed.clone(),
-            approved,
-        },
-    )
+    files.transaction(|| {
+        ensure!(
+            current_pending(files)?.as_ref() == Some(displayed),
+            "local consent request changed or expired"
+        );
+        write_json(
+            files,
+            Record::Decision,
+            &Decision {
+                version: 1,
+                prompt: displayed.clone(),
+                approved,
+            },
+        )
+    })
 }
 
 fn issue(files: &impl PrivateFiles, request: &SharedSpaceConsentRequest) -> Result<LocalTicket> {
@@ -182,7 +185,7 @@ fn issue(files: &impl PrivateFiles, request: &SharedSpaceConsentRequest) -> Resu
             .ok_or_else(|| anyhow::anyhow!("consent request expiry overflow"))?,
         request: request.clone(),
     };
-    write_json(files, Record::Pending, &Some(&prompt))?;
+    files.transaction(|| write_json(files, Record::Pending, &Some(&prompt)))?;
     Ok(LocalTicket {
         prompt,
         deadline,
@@ -211,25 +214,41 @@ fn read_decision(
         Instant::now() < ticket.deadline && ticket.prompt.live(wall_now()?),
         "local consent ticket expired"
     );
-    let pending: Option<Option<LocalPrompt>> = read_json(files, Record::Pending)?;
-    ensure!(
-        pending.flatten().as_ref() == Some(&ticket.prompt),
-        "local consent ticket was cancelled or replaced"
-    );
-    let previous: Option<Decision> = match read_json(files, Record::Decision) {
-        Ok(value) => value,
-        #[cfg(windows)]
-        Err(error) if sharing_conflict(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let Some(decision) = previous.filter(|d| d.version == 1 && d.prompt == ticket.prompt) else {
+    let result = files.transaction(|| {
+        ensure!(
+            Instant::now() < ticket.deadline && ticket.prompt.live(wall_now()?),
+            "local consent ticket expired"
+        );
+        let pending: Option<Option<LocalPrompt>> = read_json(files, Record::Pending)?;
+        ensure!(
+            pending.flatten().as_ref() == Some(&ticket.prompt),
+            "local consent ticket was cancelled or replaced"
+        );
+        let previous: Option<Decision> = read_json(files, Record::Decision)?;
+        let Some(decision) = previous.filter(|d| d.version == 1 && d.prompt == ticket.prompt) else {
+            return Ok(None);
+        };
+        // A transient failure before the clear is published must not consume
+        // the ticket. A clear that cannot be independently verified fails closed.
+        write_json(files, Record::Pending, &Option::<LocalPrompt>::None)?;
+        ticket.consumed = true;
+        Ok(Some(decision.approved))
+    });
+    #[cfg(target_os = "linux")]
+    if result.as_ref().is_err_and(|error| {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+        })
+    }) {
         return Ok(None);
-    };
-    // Consume before returning. A later failure may require a fresh local
-    // decision, never re-use authority from this ticket.
-    ticket.consumed = true;
-    write_json(files, Record::Pending, &Option::<LocalPrompt>::None)?;
-    Ok(Some(decision.approved))
+    }
+    #[cfg(windows)]
+    if result.as_ref().is_err_and(sharing_conflict) {
+        return Ok(None);
+    }
+    result
 }
 
 pub struct PromptMailbox {
@@ -259,11 +278,13 @@ impl PromptMailbox {
 
     pub fn cancel(&self, ticket: &mut LocalTicket) -> Result<()> {
         ticket.consumed = true;
-        let pending: Option<Option<LocalPrompt>> = read_json(&self.files, Record::Pending)?;
-        if pending.flatten().as_ref() == Some(&ticket.prompt) {
-            write_json(&self.files, Record::Pending, &Option::<LocalPrompt>::None)?;
-        }
-        Ok(())
+        self.files.transaction(|| {
+            let pending: Option<Option<LocalPrompt>> = read_json(&self.files, Record::Pending)?;
+            if pending.flatten().as_ref() == Some(&ticket.prompt) {
+                write_json(&self.files, Record::Pending, &Option::<LocalPrompt>::None)?;
+            }
+            Ok(())
+        })
     }
 
     /// Read private receipts only. Runtime must call NativeShareState::restore_local
@@ -291,7 +312,7 @@ impl PromptMailbox {
 pub fn tray_pending(
     prefix: &crate::agent_state::WindowsInstallPrefix,
 ) -> Result<Option<LocalPrompt>> {
-    current_pending(prefix)
+    prefix.transaction(|| current_pending(prefix))
 }
 #[cfg(windows)]
 pub fn tray_decide(
@@ -314,7 +335,7 @@ pub fn linux_confirm(prefix: &Path) -> Result<()> {
         .unwrap_or_else(crate::linux_update::os_locale)
         == "zh";
     let choose = |en: &'static str, cn: &'static str| if zh { cn } else { en };
-    let Some(prompt) = current_pending(&mailbox.files)? else {
+    let Some(prompt) = mailbox.files.transaction(|| current_pending(&mailbox.files))? else {
         println!(
             "{}",
             choose("No pending shared-space request.", "暂无共享申请。")
@@ -393,12 +414,24 @@ mod tests {
     };
     use std::cell::RefCell;
     #[derive(Default)]
-    struct Memory(RefCell<std::collections::HashMap<&'static str, Vec<u8>>>);
+    struct Memory(
+        RefCell<std::collections::HashMap<&'static str, Vec<u8>>>,
+        std::cell::Cell<bool>,
+    );
     impl PrivateFiles for Memory {
+        fn transaction<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+            operation()
+        }
         fn read(&self, record: Record) -> Result<Option<Vec<u8>>> {
             Ok(self.0.borrow().get(record.name()).cloned())
         }
         fn write(&self, record: Record, bytes: &[u8]) -> Result<()> {
+            if matches!(record, Record::Pending) && self.1.replace(false) {
+                #[cfg(windows)]
+                return Err(std::io::Error::from_raw_os_error(32).into());
+                #[cfg(not(windows))]
+                anyhow::bail!("synthetic transient clear failure");
+            }
             self.0.borrow_mut().insert(record.name(), bytes.to_vec());
             Ok(())
         }
@@ -455,6 +488,130 @@ mod tests {
         exercise(&Memory::default())
     }
 
+    #[test]
+    fn transient_pending_clear_preserves_exact_ticket() -> Result<()> {
+        let files = Memory::default();
+        let request = request();
+        let mut ticket = issue(&files, &request)?;
+        let shown = current_pending(&files)?.unwrap();
+        local_decide(&files, &shown, true)?;
+        files.1.set(true);
+        #[cfg(windows)]
+        assert_eq!(read_decision(&files, &request, &mut ticket)?, None);
+        #[cfg(not(windows))]
+        assert!(read_decision(&files, &request, &mut ticket).is_err());
+        assert!(!ticket.consumed);
+        assert_eq!(read_decision(&files, &request, &mut ticket)?, Some(true));
+        assert!(read_decision(&files, &request, &mut ticket).is_err());
+        Ok(())
+    }
+
+    // Two actual processes see the same exact prompt. Hold the native
+    // transaction lock while they attempt opposing decisions; neither can
+    // publish until the lock is released, and the loser cannot overwrite.
+    fn simultaneous_decisions(files: &impl PrivateFiles, path: &Path) -> Result<()> {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            process::{Command, Stdio},
+        };
+        let request = request();
+        let mut ticket = issue(files, &request)?;
+        let displayed = current_pending(files)?.unwrap();
+        let mut children = Vec::new();
+        for approved in [true, false] {
+            let mut child = Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "shared_space_prompt::tests::native_decision_child",
+                    "--nocapture",
+                ])
+                .env("AIC_PRIVATE_SHARE_RACE_FIXTURE", path)
+                .env(
+                    "AIC_PRIVATE_SHARE_RACE_PROMPT",
+                    serde_json::to_string(&displayed)?,
+                )
+                .env("AIC_PRIVATE_SHARE_RACE_APPROVED", approved.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                ensure!(
+                    output.read_line(&mut line)? > 0,
+                    "decision fixture did not start"
+                );
+                if line.contains("AIC_FIXTURE_READY") {
+                    break;
+                }
+                line.clear();
+            }
+            children.push((child, output, approved));
+        }
+        files.transaction(|| {
+            for (child, _, _) in &mut children {
+                child.stdin.take().unwrap().write_all(b"go\n")?;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            for (child, _, _) in &mut children {
+                ensure!(
+                    child.try_wait()?.is_none(),
+                    "decision bypassed native lock"
+                );
+            }
+            Ok(())
+        })?;
+        let mut winner = None;
+        for (mut child, mut output, approved) in children {
+            let mut rest = String::new();
+            output.read_to_string(&mut rest)?;
+            ensure!(child.wait()?.success(), "decision fixture failed: {rest}");
+            if rest.contains("AIC_FIXTURE_WON") {
+                ensure!(winner.replace(approved).is_none(), "two local decisions won");
+            } else {
+                ensure!(
+                    rest.contains("AIC_FIXTURE_LOST"),
+                    "missing decision result"
+                );
+            }
+        }
+        ensure!(winner.is_some(), "no local decision won");
+        assert_eq!(read_decision(files, &request, &mut ticket)?, winner);
+        assert!(read_decision(files, &request, &mut ticket).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore]
+    fn native_decision_child() -> Result<()> {
+        use std::io::{BufRead, Write};
+        let path = std::path::PathBuf::from(
+            std::env::var_os("AIC_PRIVATE_SHARE_RACE_FIXTURE")
+                .ok_or_else(|| anyhow::anyhow!("missing synthetic fixture"))?,
+        );
+        let shown: LocalPrompt =
+            serde_json::from_str(&std::env::var("AIC_PRIVATE_SHARE_RACE_PROMPT")?)?;
+        let approved: bool = std::env::var("AIC_PRIVATE_SHARE_RACE_APPROVED")?.parse()?;
+        #[cfg(windows)]
+        let files = crate::agent_state::WindowsInstallPrefix::open_existing(&path)?;
+        #[cfg(target_os = "linux")]
+        let files = platform::Files::open(&path)?;
+        println!("AIC_FIXTURE_READY");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        ensure!(line.trim() == "go", "missing synthetic fixture gate");
+        match local_decide(&files, &shown, approved) {
+            Ok(()) => println!("AIC_FIXTURE_WON"),
+            Err(error) if error.to_string() == "local consent request changed or expired" => {
+                println!("AIC_FIXTURE_LOST")
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_native_private_record_and_tray_decision() -> Result<()> {
@@ -464,6 +621,7 @@ mod tests {
         let result = (|| -> Result<()> {
             let prefix = crate::agent_state::WindowsInstallPrefix::create(&path, &root)?;
             exercise(&prefix)?;
+            simultaneous_decisions(&prefix, &path)?;
             let request = request();
             let mut ticket = issue(&prefix, &request)?;
             let displayed = tray_pending(&prefix)?.unwrap();
@@ -522,6 +680,7 @@ mod tests {
         );
         let mailbox = PromptMailbox::open(&prefix)?;
         exercise(&mailbox.files)?;
+        simultaneous_decisions(&mailbox.files, &prefix)?;
         mailbox.save_receipts(&[])?;
         assert!(mailbox.load_receipts()?.is_empty());
         let file = prefix.join(Record::Receipts.name());
