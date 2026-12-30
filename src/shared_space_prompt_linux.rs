@@ -86,8 +86,7 @@ impl PrivateFiles for Files {
             if !matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            )
-                || started.elapsed() >= std::time::Duration::from_secs(1)
+            ) || started.elapsed() >= std::time::Duration::from_secs(1)
             {
                 return Err(error.into());
             }

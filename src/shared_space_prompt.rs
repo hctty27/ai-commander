@@ -225,7 +225,8 @@ fn read_decision(
             "local consent ticket was cancelled or replaced"
         );
         let previous: Option<Decision> = read_json(files, Record::Decision)?;
-        let Some(decision) = previous.filter(|d| d.version == 1 && d.prompt == ticket.prompt) else {
+        let Some(decision) = previous.filter(|d| d.version == 1 && d.prompt == ticket.prompt)
+        else {
             return Ok(None);
         };
         // A transient failure before the clear is published must not consume
@@ -335,7 +336,10 @@ pub fn linux_confirm(prefix: &Path) -> Result<()> {
         .unwrap_or_else(crate::linux_update::os_locale)
         == "zh";
     let choose = |en: &'static str, cn: &'static str| if zh { cn } else { en };
-    let Some(prompt) = mailbox.files.transaction(|| current_pending(&mailbox.files))? else {
+    let Some(prompt) = mailbox
+        .files
+        .transaction(|| current_pending(&mailbox.files))?
+    else {
         println!(
             "{}",
             choose("No pending shared-space request.", "暂无共享申请。")
@@ -555,10 +559,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
             for (child, _, _) in &mut children {
-                ensure!(
-                    child.try_wait()?.is_none(),
-                    "decision bypassed native lock"
-                );
+                ensure!(child.try_wait()?.is_none(), "decision bypassed native lock");
             }
             Ok(())
         })?;
@@ -568,12 +569,12 @@ mod tests {
             output.read_to_string(&mut rest)?;
             ensure!(child.wait()?.success(), "decision fixture failed: {rest}");
             if rest.contains("AIC_FIXTURE_WON") {
-                ensure!(winner.replace(approved).is_none(), "two local decisions won");
-            } else {
                 ensure!(
-                    rest.contains("AIC_FIXTURE_LOST"),
-                    "missing decision result"
+                    winner.replace(approved).is_none(),
+                    "two local decisions won"
                 );
+            } else {
+                ensure!(rest.contains("AIC_FIXTURE_LOST"), "missing decision result");
             }
         }
         ensure!(winner.is_some(), "no local decision won");
