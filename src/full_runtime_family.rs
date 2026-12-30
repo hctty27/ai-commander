@@ -46,6 +46,27 @@ struct Entry {
     // Held only while this actual authenticated family is live.
     core: Arc<Owned>,
 }
+// A family belongs to one exact authority path. A delegated actor can
+// legitimately hold independent leases for two space/member/consent
+// epochs on the same device; the lease ID itself is not a scope key.
+fn same_family_scope(
+    existing_authority: &RuntimeFamilyAuthority,
+    existing_shared: Option<&SharedFamilyBinding>,
+    authority: &RuntimeFamilyAuthority,
+    shared: Option<&SharedFamilyBinding>,
+) -> bool {
+    existing_authority == authority
+        && match (existing_shared, shared) {
+            (None, None) => true,
+            (Some(existing), Some(current)) => {
+                existing.stamp == current.stamp
+                    && existing.consent == current.consent
+                    && existing.member_epoch == current.member_epoch
+            }
+            _ => false,
+        }
+}
+
 struct State {
     entries: HashMap<Uuid, Entry>,
     owner: Option<Uuid>,
@@ -698,7 +719,14 @@ impl RuntimeFamilies {
                 && !state
                     .entries
                     .values()
-                    .any(|e| e.lease.authority == authority),
+                    .any(|e| {
+                        same_family_scope(
+                            &e.lease.authority,
+                            e.shared.as_ref(),
+                            &authority,
+                            shared.as_ref(),
+                        )
+                    }),
             "duplicate runtime family lease"
         );
         // Do not hold the lease registry through filesystem/native context
@@ -719,7 +747,14 @@ impl RuntimeFamilies {
                 && !state
                     .entries
                     .values()
-                    .any(|e| e.lease.authority == authority),
+                    .any(|e| {
+                        same_family_scope(
+                            &e.lease.authority,
+                            e.shared.as_ref(),
+                            &authority,
+                            shared.as_ref(),
+                        )
+                    }),
             "runtime family open admission changed"
         );
         state.owner = Some(expected_owner);
@@ -971,6 +1006,17 @@ impl RuntimeFamilies {
             return Ok(rx);
         }
         e.last_job = sequence;
+        if proof.is_some()
+            && !ai_commander_protocol::shared_tools::shared_runtime_tool(
+                job.tool(),
+                job.arguments(),
+            )
+        {
+            let _ = tx.send(Ok(make_reply(fail(
+                "tool unavailable in delegated runtime",
+            ))));
+            return Ok(rx);
+        }
         if let Some(reason) = refusal {
             let _ = tx.send(Ok(make_reply(fail(reason))));
             return Ok(rx);
@@ -1087,5 +1133,180 @@ impl Drop for RuntimeFamilies {
         if let Some(reaper) = self.reaper.take() {
             let _ = reaper.join();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod shared_scope_tests {
+    use super::*;
+    use crate::shared_space_local::NativeShareState;
+    use ai_commander_protocol::{
+        shared_space::{SharedDeviceConsent, SharedSpaceConsentDecision, SharedSpaceConsentRequest},
+        wire::{AccessGrant, AccessMode},
+    };
+
+    fn pair() -> OsUserPairRecord {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "local_receipt": {
+                "access_mode": "os-user",
+                "consent_version": 1,
+                "consent_subject": "uid:1000",
+                "cwd": "/tmp",
+                "relay_origin": "https://example.invalid"
+            },
+            "device_id": Uuid::new_v4(),
+            "device_token": URL_SAFE_NO_PAD.encode([7; 32]),
+            "access_grant": {
+                "mode": "full_current_account_v1",
+                "grant_id": Uuid::new_v4(),
+                "epoch": 1,
+                "client_id_digest": "a".repeat(64)
+            }
+        }))
+        .unwrap()
+    }
+
+    fn authority() -> RuntimeFamilyAuthority {
+        RuntimeFamilyAuthority {
+            account_id: Uuid::new_v4(),
+            client_id_digest: [8; 32],
+            oauth_family_id: Uuid::new_v4(),
+        }
+    }
+
+    fn grant() -> AccessGrant {
+        AccessGrant::new(
+            AccessMode::FullCurrentAccountV1,
+            Uuid::new_v4(),
+            1,
+            "a".repeat(64),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exact_scope_is_not_actor_only_or_lease_id() {
+        let actor = authority();
+        let stamp = FamilyStamp {
+            device_id: Uuid::new_v4(),
+            access_grant: grant(),
+            session_generation: Uuid::new_v4(),
+        };
+        let first = SharedFamilyBinding {
+            stamp: stamp.clone(),
+            consent: SharedDeviceConsent {
+                device_id: stamp.device_id,
+                access_grant: stamp.access_grant.clone(),
+                owner_account_id: Uuid::new_v4(),
+                space_id: Uuid::new_v4(),
+                share_epoch: Uuid::new_v4(),
+                local_consent_id: Uuid::new_v4(),
+            },
+            actor: actor.clone(),
+            member_epoch: Uuid::new_v4(),
+            lease_id: Uuid::new_v4(),
+        };
+        let same = |other: &SharedFamilyBinding| {
+            same_family_scope(&actor, Some(&first), &other.actor, Some(other))
+        };
+        let mut second = first.clone();
+        second.lease_id = Uuid::new_v4();
+        assert!(same(&second));
+
+        second = first.clone();
+        second.consent.space_id = Uuid::new_v4();
+        assert!(!same(&second));
+        second = first.clone();
+        second.consent.share_epoch = Uuid::new_v4();
+        assert!(!same(&second));
+        second = first.clone();
+        second.consent.local_consent_id = Uuid::new_v4();
+        assert!(!same(&second));
+        second = first.clone();
+        second.member_epoch = Uuid::new_v4();
+        assert!(!same(&second));
+        second = first.clone();
+        second.actor.oauth_family_id = Uuid::new_v4();
+        assert!(!same(&second));
+        second = first.clone();
+        second.actor.client_id_digest = [4; 32];
+        assert!(!same(&second));
+        second = first.clone();
+        second.actor.account_id = Uuid::new_v4();
+        assert!(!same(&second));
+        assert!(!same_family_scope(&actor, Some(&first), &actor, None));
+        assert!(!same_family_scope(&actor, None, &actor, Some(&first)));
+        assert!(same_family_scope(&actor, None, &actor, None));
+    }
+
+    #[test]
+    fn same_actor_two_native_receipts_revoke_only_exact_lease() -> Result<()> {
+        let pair = pair();
+        let stamp = FamilyStamp {
+            device_id: pair.device_id(),
+            access_grant: pair.access_grant().clone(),
+            session_generation: Uuid::new_v4(),
+        };
+        let owner = Uuid::new_v4();
+        let actor = authority();
+        let mut registry = NativeShareState::default();
+        registry.start(stamp.clone())?;
+        let mut authorize = || -> Result<SharedFamilyBinding> {
+            let request = SharedSpaceConsentRequest {
+                request_id: Uuid::new_v4(),
+                owner_account_id: owner,
+                space_id: Uuid::new_v4(),
+                space_name: "Synthetic sibling".into(),
+                share_epoch: Uuid::new_v4(),
+                stamp: stamp.clone(),
+            };
+            let SharedSpaceConsentDecision::Approved { consent, .. } =
+                registry.approve_locally(&pair, &request, |_| Ok(()))?
+            else {
+                anyhow::bail!("expected exact synthetic local receipt");
+            };
+            Ok(SharedFamilyBinding {
+                stamp: stamp.clone(),
+                consent,
+                actor: actor.clone(),
+                member_epoch: Uuid::new_v4(),
+                lease_id: Uuid::new_v4(),
+            })
+        };
+        let first = authorize()?;
+        let second = authorize()?;
+        assert!(!same_family_scope(
+            &first.actor,
+            Some(&first),
+            &second.actor,
+            Some(&second),
+        ));
+        registry.open(&pair, first.clone(), 1)?;
+        registry.open(&pair, second.clone(), 2)?;
+        assert!(registry.permits(&first) && registry.permits(&second));
+        assert_eq!(
+            registry.revoke_member(
+                &first.consent,
+                &stamp,
+                actor.account_id,
+                first.member_epoch,
+            )?,
+            vec![first.lease_id],
+        );
+        assert!(!registry.permits(&first));
+        assert!(registry.permits(&second));
+
+        let mut stale = first.clone();
+        stale.lease_id = Uuid::new_v4();
+        assert!(registry.open(&pair, stale, 3).is_err());
+
+        let mut new_generation = stamp.clone();
+        new_generation.session_generation = Uuid::new_v4();
+        assert_eq!(registry.start(new_generation)?, vec![second.lease_id]);
+        assert!(!registry.permits(&second));
+        Ok(())
     }
 }
