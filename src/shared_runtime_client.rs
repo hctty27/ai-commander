@@ -159,7 +159,10 @@ impl SharedNativeClient {
         let current = FamilyStamp::from_stamp(stamp);
         match frame {
             SharedConsentFrame::LocalRevokePoll { stamp: offered } => {
-                ensure!(offered == current, "local withdrawal poll generation changed");
+                ensure!(
+                    offered == current,
+                    "local withdrawal poll generation changed"
+                );
                 Ok(self.local_revoke_poll(&current))
             }
             SharedConsentFrame::Probe { request, expected } => {

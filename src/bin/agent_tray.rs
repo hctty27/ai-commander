@@ -2113,11 +2113,15 @@ mod gui {
                     zh,
                     if matches!(view, PairView::ShareConfirm(_)) {
                         "Members can use your OS account: commands and files."
+                    } else if matches!(view, PairView::ShareRevokeConfirm(_)) {
+                        "Only the selected space loses access; other shares remain."
                     } else {
                         "Pairing changes require your local confirmation."
                     },
                     if matches!(view, PairView::ShareConfirm(_)) {
                         "空间成员可使用当前系统账户的命令和文件权限。"
+                    } else if matches!(view, PairView::ShareRevokeConfirm(_)) {
+                        "仅撤销所选空间的访问，不影响其他共享。"
                     } else {
                         "修改配对需要你在本机明确确认。"
                     },
