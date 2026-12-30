@@ -187,6 +187,118 @@ impl SharedSpaceFrame {
     }
 }
 
+/// Authenticated device-local consent control. The Cloud polls only exact
+/// durable share requests, never sends a command to fake local confirmation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum SharedConsentFrame {
+    #[serde(rename = "shared_consent_probe_v1")]
+    Probe { request: SharedSpaceConsentRequest },
+    #[serde(rename = "shared_consent_status_v1")]
+    Status {
+        request_id: Uuid,
+        decision: Option<SharedSpaceConsentDecision>,
+    },
+    #[serde(rename = "shared_consent_revoke_v1")]
+    Revoke {
+        consent: SharedDeviceConsent,
+        stamp: FamilyStamp,
+    },
+    #[serde(rename = "shared_consent_revoked_v1")]
+    Revoked { consent: SharedDeviceConsent },
+}
+
+impl SharedConsentFrame {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Probe { request } => request.valid(),
+            Self::Status {
+                request_id,
+                decision,
+            } => !request_id.is_nil()
+                && decision.as_ref().is_none_or(|d| match d {
+                    SharedSpaceConsentDecision::Approved {
+                        request_id: echoed,
+                        consent,
+                    } => echoed == request_id && consent.valid(),
+                    SharedSpaceConsentDecision::Declined { request_id: echoed } => echoed == request_id,
+                    SharedSpaceConsentDecision::Revoked { consent } => consent.valid(),
+                }),
+            Self::Revoke { consent, stamp } => consent.matches_device(stamp),
+            Self::Revoked { consent } => consent.valid(),
+        }
+    }
+}
+
+pub fn parse_shared_consent(raw: &[u8]) -> Result<SharedConsentFrame, &'static str> {
+    if raw.len() > crate::runtime_family::FAMILY_CONTROL_MAX_FRAME {
+        return Err("shared consent frame too large");
+    }
+    let frame: SharedConsentFrame =
+        serde_json::from_slice(raw).map_err(|_| "invalid shared consent frame")?;
+    if !frame.valid() {
+        return Err("invalid shared consent frame");
+    }
+    Ok(frame)
+}
+
+/// Retain existing family job/lease semantics, with a mandatory distinct
+/// envelope carrying the member's actual authorization and local receipt.
+/// A naked owner RuntimeFamilyFrame is never a delegated frame.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedRuntimeEnvelope {
+    pub shared: SharedFamilyBinding,
+    pub frame: crate::runtime_family::RuntimeFamilyFrame,
+}
+
+impl SharedRuntimeEnvelope {
+    pub fn valid(&self) -> bool {
+        use crate::runtime_family::RuntimeFamilyFrame as Frame;
+        if !self.shared.valid() || !self.frame.valid() {
+            return false;
+        }
+        let matches = |lease: &crate::runtime_family::FamilyLeaseBinding| {
+            lease.stamp == self.shared.stamp
+                && lease.authority == self.shared.actor
+                && lease.lease_id == self.shared.lease_id
+        };
+        match &self.frame {
+            Frame::Open {stamp,authority,lease_id,..}
+            | Frame::OpenRejected {stamp,authority,lease_id,..} =>
+                stamp == &self.shared.stamp
+                    && authority == &self.shared.actor
+                    && *lease_id == self.shared.lease_id,
+            Frame::Opened {lease,..}
+            | Frame::Renew {lease,..}
+            | Frame::Renewed {lease,..}
+            | Frame::Withdraw {lease}
+            | Frame::Withdrawn {lease}
+            | Frame::Unavailable {lease,..}
+            | Frame::Job {lease,..}
+            | Frame::Reply {lease,..} => matches(lease),
+            // No shared-family offline retention or implicit owner resume.
+            Frame::ResumeOffer {..}
+            | Frame::ResumeDecision {..}
+            | Frame::ResumeReady {..} => false,
+        }
+    }
+}
+
+pub fn parse_shared_runtime(raw: &[u8]) -> Result<SharedRuntimeEnvelope, &'static str> {
+    // Identical logical job/reply limit; wrapper only adds bounded metadata.
+    use crate::runtime_family::{FAMILY_CONTROL_MAX_FRAME, FAMILY_DATA_MAX_FRAME};
+    if raw.len() > FAMILY_DATA_MAX_FRAME + 4096 {
+        return Err("shared runtime frame too large");
+    }
+    let frame: SharedRuntimeEnvelope =
+        serde_json::from_slice(raw).map_err(|_| "invalid shared runtime frame")?;
+    if (frame.frame.is_control() && raw.len() > FAMILY_CONTROL_MAX_FRAME) || !frame.valid() {
+        return Err("invalid shared runtime frame");
+    }
+    Ok(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +375,27 @@ mod tests {
         assert!(binding.matches_share_revocation(local.space_id, local.share_epoch));
         assert!(!binding.matches_share_revocation(Uuid::new_v4(), local.share_epoch));
         assert!(!binding.matches_share_revocation(local.space_id, Uuid::new_v4()));
+    }
+
+    #[test]
+    fn delegated_envelope_cannot_be_downgraded_or_change_actor() {
+        use crate::runtime_family::RuntimeFamilyFrame;
+        let (_,_,binding)=fixture();
+        let envelope=SharedRuntimeEnvelope {
+            frame:RuntimeFamilyFrame::Open {
+                stamp:binding.stamp.clone(),
+                authority:binding.actor.clone(),
+                lease_id:binding.lease_id,
+                open_sequence:1,
+            },
+            shared:binding,
+        };
+        let raw=serde_json::to_vec(&envelope).unwrap();
+        assert!(parse_shared_runtime(&raw).is_ok());
+        assert!(crate::runtime_family::parse_runtime_family_frame(&raw).is_err());
+        let mut wrong=serde_json::to_value(envelope).unwrap();
+        wrong["shared"]["actor"]["account_id"]=serde_json::json!(Uuid::new_v4());
+        assert!(parse_shared_runtime(&serde_json::to_vec(&wrong).unwrap()).is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use ai_commander_protocol::runtime_family::{
     FAMILY_LEASE_SECS, FamilyLeaseBinding, FamilyOpenRejection, FamilyOperation, FamilyResumeOffer,
     FamilyStamp, RuntimeFamilyAuthority, RuntimeFamilyFrame,
 };
+use ai_commander_protocol::shared_space::SharedFamilyBinding;
 use std::{
     collections::HashMap,
     sync::{Arc, Condvar, Mutex, RwLock, atomic::AtomicBool},
@@ -38,6 +39,7 @@ impl Owned {
 }
 struct Entry {
     lease: FamilyLeaseBinding,
+    shared: Option<SharedFamilyBinding>,
     deadline: LeaseInstant,
     last_job: u64,
     last_renewal: u64,
@@ -471,7 +473,7 @@ impl RuntimeFamilies {
             let ids: Vec<_> = state
                 .entries
                 .iter()
-                .filter(|(_, e)| e.core.working.load(Ordering::Acquire))
+                .filter(|(_, e)| e.shared.is_some() || e.core.working.load(Ordering::Acquire))
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter()
@@ -490,7 +492,8 @@ impl RuntimeFamilies {
                 .entries
                 .iter()
                 .filter(|(_, e)| {
-                    !e.lease.stamp.same_device_grant(&current)
+                    e.shared.is_some()
+                        || !e.lease.stamp.same_device_grant(&current)
                         || e.lease.stamp.session_generation == current.session_generation
                         || e.deadline <= LeaseInstant::now()
                         || e.core.working.load(Ordering::Acquire)
@@ -527,6 +530,7 @@ impl RuntimeFamilies {
         let Some(entry) = state.entries.get(&id) else {
             return Ok(None);
         };
+        ensure!(entry.shared.is_none(), "shared runtime cannot be retained");
         let offer = FamilyResumeOffer {
             previous: entry.lease.clone(),
             next_nonce: secret(),
@@ -619,10 +623,42 @@ impl RuntimeFamilies {
         local: &ValidatedOsUserLaunch,
         resource_streaming: bool,
     ) -> Result<RuntimeFamilyFrame> {
+        self.open_inner(stamp,authority,lease_id,open_sequence,binding,local,resource_streaming,None)
+    }
+
+    // Caller must additionally pass NativeShareState's exact local receipt
+    // admission gate. The actor remains their own actual OAuth identity.
+    pub(super) fn open_shared(
+        &self,
+        shared: SharedFamilyBinding,
+        open_sequence: u64,
+        binding: &VerifiedCurrentAccessGrant,
+        local: &ValidatedOsUserLaunch,
+        resource_streaming: bool,
+    ) -> Result<RuntimeFamilyFrame> {
+        ensure!(shared.valid(), "invalid delegated binding");
+        self.open_inner(
+            shared.stamp.clone(),shared.actor.clone(),shared.lease_id,open_sequence,
+            binding,local,resource_streaming,Some(shared),
+        )
+    }
+
+    fn open_inner(
+        &self,
+        stamp: FamilyStamp,
+        authority: RuntimeFamilyAuthority,
+        lease_id: Uuid,
+        open_sequence: u64,
+        binding: &VerifiedCurrentAccessGrant,
+        local: &ValidatedOsUserLaunch,
+        resource_streaming: bool,
+        shared: Option<SharedFamilyBinding>,
+    ) -> Result<RuntimeFamilyFrame> {
         ensure!(
             stamp.matches(binding.stamp()) && authority.valid() && !lease_id.is_nil(),
             "runtime family open refused"
         );
+        let expected_owner = shared.as_ref().map_or(authority.account_id, |proof| proof.consent.owner_account_id);
         let reject = || RuntimeFamilyFrame::OpenRejected {
             stamp: stamp.clone(),
             authority: authority.clone(),
@@ -639,7 +675,7 @@ impl RuntimeFamilies {
         ensure!(
             state
                 .owner
-                .is_none_or(|owner| owner == authority.account_id),
+                .is_none_or(|owner| owner == expected_owner),
             "runtime family account changed"
         );
         ensure!(
@@ -671,7 +707,7 @@ impl RuntimeFamilies {
                     .any(|e| e.lease.authority == authority),
             "runtime family open admission changed"
         );
-        state.owner = Some(authority.account_id);
+        state.owner = Some(expected_owner);
         let lease = FamilyLeaseBinding {
             stamp,
             authority,
@@ -682,6 +718,7 @@ impl RuntimeFamilies {
             lease_id,
             Entry {
                 lease: lease.clone(),
+                shared,
                 deadline: LeaseInstant::now() + LEASE,
                 last_job: 0,
                 last_renewal: 0,
@@ -704,13 +741,31 @@ impl RuntimeFamilies {
         sequence: u64,
         stamp: &FullRuntimeStamp,
     ) -> Result<RuntimeFamilyFrame> {
+        self.renew_inner(lease,sequence,stamp,None)
+    }
+    pub(super) fn renew_shared(
+        &self,
+        lease: FamilyLeaseBinding,
+        sequence: u64,
+        stamp: &FullRuntimeStamp,
+        proof: &SharedFamilyBinding,
+    ) -> Result<RuntimeFamilyFrame> {
+        self.renew_inner(lease,sequence,stamp,Some(proof))
+    }
+    fn renew_inner(
+        &self,
+        lease: FamilyLeaseBinding,
+        sequence: u64,
+        stamp: &FullRuntimeStamp,
+        proof: Option<&SharedFamilyBinding>,
+    ) -> Result<RuntimeFamilyFrame> {
         ensure!(
             lease.matches(stamp) && sequence > 0,
             "runtime family renewal binding refused"
         );
         let mut state = self.state()?;
         let ok = if let Some(e) = state.entries.get_mut(&lease.lease_id) {
-            ensure!(e.lease == lease, "runtime family renewal authority refused");
+            ensure!(e.lease == lease && e.shared.as_ref()==proof, "runtime family renewal authority refused");
             if e.deadline > LeaseInstant::now() && sequence > e.last_renewal {
                 e.last_renewal = sequence;
                 e.deadline = LeaseInstant::now() + LEASE;
@@ -740,6 +795,22 @@ impl RuntimeFamilies {
         lease: FamilyLeaseBinding,
         stamp: &FullRuntimeStamp,
     ) -> Result<RuntimeFamilyFrame> {
+        self.withdraw_inner(lease,stamp,None)
+    }
+    pub(super) fn withdraw_shared(
+        &self,
+        lease: FamilyLeaseBinding,
+        stamp: &FullRuntimeStamp,
+        proof: &SharedFamilyBinding,
+    ) -> Result<RuntimeFamilyFrame> {
+        self.withdraw_inner(lease,stamp,Some(proof))
+    }
+    fn withdraw_inner(
+        &self,
+        lease: FamilyLeaseBinding,
+        stamp: &FullRuntimeStamp,
+        proof: Option<&SharedFamilyBinding>,
+    ) -> Result<RuntimeFamilyFrame> {
         ensure!(
             lease.matches(stamp),
             "runtime family withdrawal binding refused"
@@ -748,7 +819,7 @@ impl RuntimeFamilies {
             let mut state = self.state()?;
             if let Some(e) = state.entries.get(&lease.lease_id) {
                 ensure!(
-                    e.lease == lease,
+                    e.lease == lease && e.shared.as_ref()==proof,
                     "runtime family withdrawal authority refused"
                 );
             }
@@ -772,6 +843,22 @@ impl RuntimeFamilies {
             }
         })
     }
+    /// Remove and cancel only currently delegated handles returned from
+    /// the native receipt registry. Never cancel an ordinary owner lease.
+    pub(super) fn revoke_shared(&self, ids: &[Uuid]) -> Result<()> {
+        let mut state = self.state()?;
+        let mut entries = Vec::new();
+        for id in ids {
+            if state.entries.get(id).is_some_and(|entry| entry.shared.is_some()) {
+                if let Some(entry)=remove(&mut state,*id) {
+                    entries.push(entry);
+                }
+            }
+        }
+        drop(state);
+        cleanup_all(&self.shared, entries)
+    }
+
     pub(super) fn live_reply(&self, frame: RuntimeFamilyFrame) -> Result<RuntimeFamilyFrame> {
         if let RuntimeFamilyFrame::Reply {
             lease,
@@ -801,6 +888,26 @@ impl RuntimeFamilies {
         job: VerifiedFullJob,
         refusal: Option<&str>,
     ) -> Result<oneshot::Receiver<Result<RuntimeFamilyFrame>>> {
+        self.job_inner(lease,sequence,job,refusal,None)
+    }
+    pub(super) fn job_shared(
+        &self,
+        lease: FamilyLeaseBinding,
+        sequence: u64,
+        job: VerifiedFullJob,
+        refusal: Option<&str>,
+        proof: &SharedFamilyBinding,
+    ) -> Result<oneshot::Receiver<Result<RuntimeFamilyFrame>>> {
+        self.job_inner(lease,sequence,job,refusal,Some(proof))
+    }
+    fn job_inner(
+        &self,
+        lease: FamilyLeaseBinding,
+        sequence: u64,
+        job: VerifiedFullJob,
+        refusal: Option<&str>,
+        proof: Option<&SharedFamilyBinding>,
+    ) -> Result<oneshot::Receiver<Result<RuntimeFamilyFrame>>> {
         ensure!(
             lease.matches(job.stamp()) && sequence > 0,
             "runtime family job binding refused"
@@ -827,7 +934,7 @@ impl RuntimeFamilies {
             let _ = tx.send(Ok(unavailable()));
             return Ok(rx);
         };
-        ensure!(e.lease == lease, "runtime family job authority refused");
+        ensure!(e.lease == lease && e.shared.as_ref()==proof, "runtime family job authority refused");
         if e.deadline <= LeaseInstant::now() {
             let _ = tx.send(Ok(unavailable()));
             return Ok(rx);
