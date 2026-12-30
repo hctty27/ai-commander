@@ -640,7 +640,10 @@ mod tests {
     fn actual_private_mailbox_requires_installed_identity_and_refuses_links() -> Result<()> {
         use std::{
             fs,
-            os::unix::fs::{DirBuilderExt, PermissionsExt},
+            os::{
+                fd::AsRawFd,
+                unix::fs::{DirBuilderExt, PermissionsExt},
+            },
             process::Command,
         };
         let root = unsafe { libc::geteuid() } == 0;
@@ -655,6 +658,13 @@ mod tests {
                 PromptMailbox::open(&prefix).is_err(),
                 "non-installed executable was accepted"
             );
+            // Mirror the actual running Linux Agent's install-prefix flock,
+            // held by this separate process throughout the fixture. The
+            // mailbox must not lock the same directory inode.
+            let install_lock = fs::File::open(&prefix)?;
+            let locked =
+                unsafe { libc::flock(install_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            ensure!(locked == 0, "fixture cannot take native installation lock");
             let result = Command::new(agent)
                 .args([
                     "--ignored",
@@ -664,6 +674,7 @@ mod tests {
                 .env("AIC_PRIVATE_SHARE_FIXTURE", &prefix)
                 .status()?;
             ensure!(result.success(), "native private mailbox fixture failed");
+            drop(install_lock);
             Ok(())
         })();
         let _ = fs::remove_dir_all(prefix);
@@ -692,6 +703,19 @@ mod tests {
         std::fs::write(&outside, b"untouched")?;
         symlink(&outside, &file)?;
         assert!(mailbox.save_receipts(&[]).is_err());
+        assert_eq!(std::fs::read(&outside)?, b"untouched");
+
+        // Refuse lock-file links and loose modes without changing their target.
+        let lock = prefix.join(".shared-space-mailbox.lock");
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))?;
+        assert!(mailbox.publish(&request()).is_err());
+        std::fs::remove_file(&lock)?;
+        symlink(&outside, &lock)?;
+        assert!(mailbox.publish(&request()).is_err());
+        assert_eq!(std::fs::read(&outside)?, b"untouched");
+        std::fs::remove_file(&lock)?;
+        std::fs::hard_link(&outside, &lock)?;
+        assert!(mailbox.publish(&request()).is_err());
         assert_eq!(std::fs::read(&outside)?, b"untouched");
         Ok(())
     }
