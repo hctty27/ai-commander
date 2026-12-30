@@ -947,7 +947,8 @@ async fn run_session(
     let handoff_advertised = family_advertised && mode == RuntimeMode::Resume;
     if handoff_advertised {
         request.headers_mut().insert(
-            IDLE_HANDOFF_HEADER, HeaderValue::from_static(IDLE_HANDOFF_VERSION),
+            IDLE_HANDOFF_HEADER,
+            HeaderValue::from_static(IDLE_HANDOFF_VERSION),
         );
     }
     if family_advertised {
@@ -1051,8 +1052,15 @@ async fn run_session(
         !family_negotiated || family_advertised,
         "unsolicited runtime family capability"
     );
-    let handoff_negotiated = exact_capability(response.headers(), IDLE_HANDOFF_HEADER, IDLE_HANDOFF_VERSION)?;
-    ensure!(!handoff_negotiated || (handoff_advertised && family_negotiated), "unsolicited idle handoff capability");
+    let handoff_negotiated = exact_capability(
+        response.headers(),
+        IDLE_HANDOFF_HEADER,
+        IDLE_HANDOFF_VERSION,
+    )?;
+    ensure!(
+        !handoff_negotiated || (handoff_advertised && family_negotiated),
+        "unsolicited idle handoff capability"
+    );
     if family_negotiated {
         families.start_supervisor()?;
     } else {
@@ -1474,7 +1482,11 @@ async fn run_session(
         }
     }.await;
     transcript.abort();
-    let transfer_cleanup = if handoff_cleaned { Ok(()) } else { transfers.as_mut().map(|t| t.shutdown()).unwrap_or(Ok(())) };
+    let transfer_cleanup = if handoff_cleaned {
+        Ok(())
+    } else {
+        transfers.as_mut().map(|t| t.shutdown()).unwrap_or(Ok(()))
+    };
     // Always attempt both cleanups, even if either one fails. Never reconnect
     // with uncertain owned process or transfer state.
     let exit = outcome
