@@ -7,6 +7,7 @@ pub mod official_update;
 pub mod public_net;
 pub mod runtime_family;
 pub mod shared_space;
+pub mod shared_tools;
 #[cfg(feature = "tls-client")]
 pub mod tls_client;
 pub mod wire;
