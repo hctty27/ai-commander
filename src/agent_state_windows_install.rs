@@ -1544,6 +1544,13 @@ impl WindowsInstallPrefix {
                 Err(error) => return Err(error.into()),
             },
         };
+        Self::held_shared_space_mailbox_lock(handle, operation)
+    }
+
+    fn held_shared_space_mailbox_lock<T>(
+        handle: OwnedHandle,
+        operation: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let started = std::time::Instant::now();
         loop {
             match lock(&handle) {
@@ -1557,8 +1564,37 @@ impl WindowsInstallPrefix {
                 Err(error) => return Err(error.into()),
             }
         }
-        operation()
+        ensure!(
+            read_bytes(&handle, 0)?.is_empty(),
+            "invalid shared-space mailbox lock"
+        );
+        let result = operation();
+        ensure!(
+            read_bytes(&handle, 0)?.is_empty(),
+            "invalid shared-space mailbox lock"
+        );
+        result
         // Closing handle releases the byte-range lock.
+    }
+
+    /// Take an existing private mailbox lock if present; a fresh installation
+    /// must not acquire a persistent record just to advertise a capability.
+    pub(crate) fn read_shared_space_mailbox<T>(
+        &self,
+        operation: impl Fn() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        const NAME: &str = ".shared-space-mailbox.lock";
+        let access = GENERIC_READ | GENERIC_WRITE;
+        let share = SHARE_READ | SHARE_WRITE;
+        let existing = || maybe_file(self.parent(), NAME, &self.sid, access, share);
+        if let Some(handle) = existing()? {
+            return Self::held_shared_space_mailbox_lock(handle, operation);
+        }
+        let value = operation()?;
+        if let Some(handle) = existing()? {
+            return Self::held_shared_space_mailbox_lock(handle, operation);
+        }
+        Ok(value)
     }
 
     pub(crate) fn read_shared_space_record(

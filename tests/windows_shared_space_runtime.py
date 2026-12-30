@@ -311,10 +311,18 @@ def main():
             run([agent, "remote", "--pair-os-user", "--prefix", prefix])
             pair = prefix / "os-user-pair.json"
             original = pair.read_bytes()
+            original_names = {p.name for p in prefix.iterdir()}
+            proof.scenario = "shared-space-legacy-cloud"
+            run([agent, "remote", "--run-os-user", "--prefix", prefix])
+            assert not proof.errors and proof.pairs == 1 and proof.sockets == 1
+            assert pair.read_bytes() == original and {p.name for p in prefix.iterdir()} == original_names
+            check(True, "old Cloud on fresh native created no shared mailbox or receipt")
+            proof.scenario = "shared-space"
             run([agent, "remote", "--run-os-user", "--prefix", prefix])
             assert not proof.errors, proof.errors
-            assert pair.read_bytes() == original and proof.pairs == 1 and proof.sockets == 1
-            check(bool(proof.results), proof.results[0])
+            assert pair.read_bytes() == original and proof.pairs == 1 and proof.sockets == 2
+            expected = "actual ordinary Windows native tray API + delegated WSS file/process, exact renew/withdraw and local revoke"
+            check(expected in proof.results, expected)
             state = json.loads((prefix / "shared-space-withdrawals.json").read_bytes())
             assert len(state["withdrawals"]) == 1 and state["withdrawals"][0]["pending"] is False
             check(True, "actual Windows local tombstone retained after exact Cloud poll acknowledgement")
@@ -324,7 +332,7 @@ def main():
             # first exact IdleClosed; the second synthetic peer stops it.
             run([agent,"remote","--resume-os-user","--prefix",prefix])
             assert not proof.errors,proof.errors
-            assert proof.pairs==1 and proof.sockets==3 and pair.read_bytes()==original
+            assert proof.pairs==1 and proof.sockets==4 and pair.read_bytes()==original
             for expected in (
                 "actual Windows shared idle handoff refuses active process and pending consent, then closes cleanly",
                 "actual Windows shared idle handoff reconnect retains exact receipt and denies withdrawn share",
@@ -333,7 +341,7 @@ def main():
             proof.scenario = "shared-space-legacy-cloud"
             run([agent, "remote", "--run-os-user", "--prefix", prefix])
             assert not proof.errors, proof.errors
-            assert proof.pairs == 1 and proof.sockets == 4 and pair.read_bytes() == original
+            assert proof.pairs == 1 and proof.sockets == 5 and pair.read_bytes() == original
             check("valid native state advertises but old Cloud without shared echo retains owner use" in proof.results,
                   "valid native state advertises but old Cloud without shared echo retains owner use")
 
@@ -348,7 +356,7 @@ def main():
                 proof.scenario = "shared-space-corrupt-local"
                 run([agent, "remote", "--run-os-user", "--prefix", prefix])
                 assert not proof.errors, proof.errors
-                assert proof.pairs == 1 and proof.sockets == 5 and pair.read_bytes() == original
+                assert proof.pairs == 1 and proof.sockets == 6 and pair.read_bytes() == original
                 assert receipt.read_bytes() == bad
                 check("corrupt private shared state never advertises; owner use retained" in proof.results,
                       "corrupt private shared state never advertises; owner use retained")

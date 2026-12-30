@@ -59,6 +59,54 @@ impl Files {
         Ok(guard)
     }
 
+    fn existing_mailbox_lock(&self) -> Result<Option<File>> {
+        self.owner.revalidate()?;
+        let raw = unsafe {
+            libc::openat(
+                self.owner.dir.as_raw_fd(),
+                MAILBOX_LOCK.as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if raw < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+        let guard = unsafe { File::from_raw_fd(raw) };
+        self.verify_mailbox_lock(&guard)?;
+        Ok(Some(guard))
+    }
+
+    fn with_mailbox_lock<T>(
+        &self,
+        guard: File,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let raw = guard.as_raw_fd();
+        let started = std::time::Instant::now();
+        loop {
+            if unsafe { libc::flock(raw, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || started.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                return Err(error.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.verify_mailbox_lock(&guard)?;
+        let result = operation();
+        self.verify_mailbox_lock(&guard)?;
+        result
+    }
+
     fn verify_mailbox_lock(&self, guard: &File) -> Result<()> {
         self.owner.revalidate()?;
         let raw = unsafe {
@@ -128,28 +176,21 @@ impl PrivateFiles for Files {
         // Mailbox operations must not contend with that lifetime lock. Each
         // transaction instead uses a fresh descriptor of one private lock
         // file, which cooperating operations never replace or remove.
-        let guard = self.open_mailbox_lock()?;
-        let raw = guard.as_raw_fd();
-        let started = std::time::Instant::now();
-        loop {
-            if unsafe { libc::flock(raw, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if !matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) || started.elapsed() >= std::time::Duration::from_secs(1)
-            {
-                return Err(error.into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        self.with_mailbox_lock(self.open_mailbox_lock()?, operation)
+    }
+
+    fn read_transaction<T>(&self, operation: impl Fn() -> Result<T>) -> Result<T> {
+        if let Some(guard) = self.existing_mailbox_lock()? {
+            return self.with_mailbox_lock(guard, operation);
         }
-        self.verify_mailbox_lock(&guard)?;
-        let result = operation();
-        self.verify_mailbox_lock(&guard)?;
-        result
-        // Closing guard releases flock even on error or process exit.
+        // First contact with an unshared installation is read-only. If a
+        // cooperating writer creates the lock during this snapshot, redo the
+        // read under that exact lock; never remove or replace the lock inode.
+        let value = operation()?;
+        if let Some(guard) = self.existing_mailbox_lock()? {
+            return self.with_mailbox_lock(guard, operation);
+        }
+        Ok(value)
     }
 
     fn read(&self, record: Record) -> Result<Option<Vec<u8>>> {

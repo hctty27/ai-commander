@@ -31,8 +31,9 @@ impl SharedNativeClient {
             .first()
             .context("private install prefix unavailable")?;
         let mailbox = PromptMailbox::open(prefix)?;
+        let (receipts, withdrawals) = mailbox.load_startup_state()?;
         let mut state = NativeShareState::default();
-        for receipt in mailbox.load_receipts()? {
+        for receipt in receipts {
             // A stale receipt from an older pairing is not authorization.
             // Never auto-activate it or manufacture a replacement.
             let _ = state.restore_local(paired, receipt);
@@ -40,7 +41,7 @@ impl SharedNativeClient {
         let mut declined = HashSet::new();
         let mut applied_withdrawals = HashSet::new();
         let mut pending_sync = Vec::new();
-        for withdrawal in mailbox.load_withdrawals()? {
+        for withdrawal in withdrawals {
             if !withdrawal.receipt.valid_for(paired) {
                 continue;
             }
