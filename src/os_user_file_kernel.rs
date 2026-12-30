@@ -1365,6 +1365,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_unsorted_stream_page_retains_exact_relative_identity() -> Result<()> {
+        let (fixture, ctx, _) = allowed_workdir()?;
+        let work = fixture.base.join("work").canonicalize()?;
+        let secret = fixture.base.join("control/secret");
+        fs::write(&secret, "private")?;
+        fs::write(work.join("Z-real.txt"), "z")?;
+        fs::write(work.join("A-real.txt"), "a")?;
+        fs::hard_link(&secret, work.join("hidden.txt"))?;
+        let mut root = ctx.resolve(&work, OsUserPathIntent::TraversalEntry)?;
+        ctx.pin_traversal(&mut root)?;
+        assert!(root.guard.is_direct_read());
+        let names = ["Z-real.txt", "hidden.txt", "A-real.txt", "missing.txt"]
+            .map(std::ffi::OsString::from);
+        let checked = ctx.ordinary_children(&root, &names)?;
+        assert!(checked[0].is_some());
+        assert!(checked[1].is_none());
+        assert!(checked[2].is_some());
+        assert!(checked[3].is_none());
+        ctx.validate_list_ids(&checked.into_iter().flatten().collect::<Vec<_>>())?;
+        ctx.revalidate(&root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_grouped_listing_checks_multiple_pages_and_protected_links() -> Result<()> {
         let (fixture, ctx, exec) = allowed_workdir()?;
         let work = fixture.base.join("work").canonicalize()?;

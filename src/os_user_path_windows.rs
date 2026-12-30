@@ -208,7 +208,7 @@ fn finish_checks<const N: usize>(checks: [mpsc::Receiver<Result<()>>; N]) -> Res
 type DirectoryIds = std::collections::HashMap<std::ffi::OsString, [u8; 16]>;
 
 struct ListingSnapshot {
-    ids: DirectoryIds,
+    ids: Option<DirectoryIds>,
     nt_parent: Option<PathBuf>,
 }
 
@@ -1661,12 +1661,18 @@ impl OsUserPathContext {
         if path.components().count() > MAX_PATH_COMPONENTS || path.as_os_str().len() > 32_767 {
             return Ok(None);
         }
-        let snapshot = directory.and_then(|d| Some((d.ids.get(name)?, d.nt_parent.as_deref())));
-        let opened = match snapshot {
-            Some(_) => parent.open_child(name, FILE_READ_ATTRIBUTES),
-            None => Pin::open(&path, true),
+        let expected = match directory.and_then(|d| d.ids.as_ref()) {
+            Some(ids) => match ids.get(name) {
+                Some(id) => Some(id),
+                None => return Ok(None),
+            },
+            None => None,
         };
-        let Ok(pin) = opened else { return Ok(None) };
+        // The already canonical, no-delete parent pins the exact directory.
+        // Native relative open is exact-case and does not follow the leaf.
+        let Ok(pin) = parent.open_child(name, FILE_READ_ATTRIBUTES) else {
+            return Ok(None);
+        };
         if !pin.single_link()?
             || seen
                 .lock()
@@ -1675,19 +1681,14 @@ impl OsUserPathContext {
         {
             return Ok(None);
         }
-        if let Some((expected, nt_parent)) = snapshot {
-            ensure!(
-                pin.id.volume == parent.id.volume
-                    && pin.id.identifier == *expected
-                    && file_id(pin.file.as_raw_handle())? == pin.id
-                    && pin.single_link()?,
-                "directory entry identity changed"
-            );
-            pin.check_child_name(nt_parent, name)?;
-        } else {
-            pin.recheck()?;
-            pin.check_final_name()?;
-        }
+        ensure!(
+            pin.id.volume == parent.id.volume
+                && expected.is_none_or(|id| pin.id.identifier == *id)
+                && file_id(pin.file.as_raw_handle())? == pin.id
+                && pin.single_link()?,
+            "directory entry identity changed"
+        );
+        pin.check_child_name(directory.and_then(|d| d.nt_parent.as_deref()), name)?;
         Ok(Some(ReadListingId(pin.id)))
     }
 
@@ -1700,21 +1701,18 @@ impl OsUserPathContext {
             return Ok(names.iter().map(|_| None).collect());
         };
         // Streaming pages are not sorted and must not rescan the directory per page.
-        let directory = (current.guard.intent == OsUserPathIntent::Target
+        let ids = (current.guard.intent == OsUserPathIntent::Target
             && names.len() >= 32
             && names.is_sorted())
         .then(|| directory_ids(parent, names))
-        .flatten()
-        .map(|ids| {
-            Arc::new(ListingSnapshot {
-                ids,
-                nt_parent: parent.nt_path().ok(),
-            })
-        });
-        // Bind the normalized NT names to the requested DOS directory across the entire batch.
-        if directory.is_some() {
-            parent.check_final_name()?;
-        }
+        .flatten();
+        // Both ordinary listings and unsorted streaming pages use the same
+        // exact pinned-directory open; no rescanning per page.
+        parent.check_final_name()?;
+        let directory = Some(Arc::new(ListingSnapshot {
+            ids,
+            nt_parent: parent.nt_path().ok(),
+        }));
         let mut parts = names.chunks(names.len().div_ceil(8).max(16));
         let first = parts.next().unwrap_or_default();
         let checks: Vec<_> = parts
@@ -1750,9 +1748,7 @@ impl OsUserPathContext {
                 Ok(out)
             });
         }
-        if directory.is_some() {
-            parent.check_final_name()?;
-        }
+        parent.check_final_name()?;
         ids
     }
 
