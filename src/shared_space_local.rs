@@ -229,10 +229,11 @@ impl NativeShareState {
         let key = (consent.space_id, consent.share_epoch);
         ensure!(
             self.stamp.as_ref() == Some(stamp)
+                && consent.matches_device(stamp)
                 && self
                     .receipts
                     .get(&key)
-                    .is_some_and(|receipt| &receipt.consent == consent)
+                    .is_none_or(|receipt| &receipt.consent == consent)
                 && !account.is_nil()
                 && account != consent.owner_account_id
                 && !epoch.is_nil(),

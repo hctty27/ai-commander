@@ -99,6 +99,12 @@ impl SharedNativeClient {
                 self.declined.insert(request.share_epoch);
                 Ok(SharedConsentFrame::Cancelled{request_id:request.request_id,stamp:current})
             }
+            SharedConsentFrame::RevokeMember{consent,stamp:offered,account_id,member_epoch}=>{
+                ensure!(offered==current,"shared member revoke generation changed");
+                let ids=self.state.revoke_member(&consent,&current,account_id,member_epoch)?;
+                families.revoke_shared(&ids)?;
+                Ok(SharedConsentFrame::MemberRevoked{consent,stamp:current,account_id,member_epoch})
+            }
             SharedConsentFrame::Revoke{consent,stamp:offered}=>{
                 ensure!(offered==current,"shared revoke generation changed");
                 let revoked=self.state.revoke_space(&consent,|receipts|self.mailbox.save_receipts(receipts))?;
