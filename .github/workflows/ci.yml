@@ -174,7 +174,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'native transfer harness build failed' }
           $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
           if ($harness.Count -ne 1) { throw 'expected exact transfer harness' }
-          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls" -TransferHarness $harness[0]
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls" -TransferHarness $harness[0] -SharedSpaceProof
 
   ci-result:
     if: always()
