@@ -257,7 +257,7 @@ pub fn parse_shared_consent(raw: &[u8]) -> Result<SharedConsentFrame, &'static s
 /// Retain existing family job/lease semantics, with a mandatory distinct
 /// envelope carrying the member's actual authorization and local receipt.
 /// A naked owner RuntimeFamilyFrame is never a delegated frame.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedRuntimeEnvelope {
     pub shared: SharedFamilyBinding,
