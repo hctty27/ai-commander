@@ -1,0 +1,74 @@
+name: Ordinary Windows directory 512-entry comparison
+on:
+  push:
+    branches: [test/windows-io-directory-pages-0ed177e]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Obtain exact previously tested baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: component-package-windows-agent
+          run-id: 52764872782
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/windows-io-before
+      - name: Obtain exact optimized candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: component-package-windows-agent
+          run-id: 52770230833
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/windows-io-after
+      - name: Verify both provenance trees and binary hashes
+        shell: pwsh
+        run: |
+          $diff=@(git diff --name-only 030e1a47534e39c68ac0c3e193729cadcce890f5 HEAD)
+          if ($diff.Count -ne 3 -or @($diff | Where-Object { $_ -notin @('tests/windows_stdio_compare_pair.py','tests/windows_io_pair_standard_disposable.ps1','.github/workflows/windows-io-directory-pages-disposable.yml') }).Count) {throw 'unexpected test-only source difference'}
+          @'
+          import hashlib,json,os,pathlib,zipfile
+          digest=lambda data:hashlib.sha256(data).hexdigest()
+          for folder,tree,run,expected in [
+              ("windows-io-before","6f6b8a4d16dfdea6d3b3864edface8a1e60b74d9",52764872782,"e170eb67fc380a44ab861f1b08b32b9619f40dc674ad0ffb661562fefeffb0e9"),
+              ("windows-io-after","38a19001ff400b9a32d5d569922eb1463f502441",52770230833,None)]:
+              root=pathlib.Path(os.environ["RUNNER_TEMP"])/folder
+              record=json.loads((root/"windows-agent.record.json").read_text())
+              assert record["source_tree"]==tree and record["validated_ci_run"]==run
+              assert record["version"]=="v0.4.5" and record["artifact_only"] and not record["published"]
+              archive=root/record["name"]
+              assert archive.stat().st_size==record["size"] and digest(archive.read_bytes())==record["sha256"]
+              with zipfile.ZipFile(archive) as z:
+                  assert z.namelist().count("agent.exe")==1
+                  raw=z.read("agent.exe")
+              assert len(raw)==record["member_sizes"]["agent.exe"] and digest(raw)==record["members"]["agent.exe"]
+              if expected: assert digest(raw)==expected
+              (root/"agent.exe").write_bytes(raw)
+              print("PASS exact benchmark binary",folder,tree,digest(raw))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) {throw 'artifact verification failed'}
+          python -m py_compile tests/windows_stdio_compare_pair.py
+          if ($LASTEXITCODE -ne 0) {throw 'harness syntax failed'}
+      - name: Actual ordinary-account before-after comparison
+        shell: powershell
+        run: |
+          $before=Join-Path $env:RUNNER_TEMP 'windows-io-before/agent.exe'
+          $after=Join-Path $env:RUNNER_TEMP 'windows-io-after/agent.exe'
+          ./tests/windows_io_pair_standard_disposable.ps1 -Agent $after -PreviousAgent $before -CandidateVersion v0.4.5 -PairOutput (Join-Path $env:RUNNER_TEMP 'windows-io-pair.json')
+      - name: Preserve report including validation errors
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-io-directory-pages-comparison
+          path: ${{ runner.temp }}/windows-io-pair.json
+          if-no-files-found: ignore
