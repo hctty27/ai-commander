@@ -81,9 +81,7 @@ impl SharedFamilyBinding {
     }
 
     pub fn matches_share_revocation(&self, space_id: Uuid, share_epoch: Uuid) -> bool {
-        self.valid()
-            && self.consent.space_id == space_id
-            && self.consent.share_epoch == share_epoch
+        self.valid() && self.consent.space_id == space_id && self.consent.share_epoch == share_epoch
     }
 }
 
@@ -98,9 +96,7 @@ pub enum SharedSpaceFrame {
         sequence: u64,
     },
     #[serde(rename = "shared_space_withdraw_v1")]
-    Withdraw {
-        binding: SharedFamilyBinding,
-    },
+    Withdraw { binding: SharedFamilyBinding },
 }
 impl SharedSpaceFrame {
     pub fn valid(&self) -> bool {
