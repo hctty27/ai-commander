@@ -415,6 +415,29 @@ mod tests {
     }
 
     #[test]
+    fn local_revoke_frames_bind_exact_device_and_generation() {
+        let (consent, stamp, _) = fixture();
+        let frame = SharedConsentFrame::LocalRevoke {
+            consent: consent.clone(),
+            stamp: stamp.clone(),
+        };
+        let raw = serde_json::to_vec(&frame).unwrap();
+        assert!(matches!(
+            parse_shared_consent(&raw).unwrap(),
+            SharedConsentFrame::LocalRevoke { consent: c, stamp: s } if c == consent && s == stamp
+        ));
+        let mut wrong = stamp.clone();
+        wrong.device_id = Uuid::new_v4();
+        let ack = SharedConsentFrame::LocalRevokeAck {
+            consent: consent.clone(),
+            stamp: wrong,
+        };
+        assert!(!ack.valid());
+        let ack = SharedConsentFrame::LocalRevokeAck { consent, stamp };
+        assert!(parse_shared_consent(&serde_json::to_vec(&ack).unwrap()).is_ok());
+    }
+
+    #[test]
     fn requires_exact_local_consent_actor_and_session() {
         let (local, stamp, binding) = fixture();
         assert!(binding.matches_local(&local, &stamp));

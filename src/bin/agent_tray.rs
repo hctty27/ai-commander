@@ -1160,7 +1160,8 @@ mod gui {
         fn local_pair_for_shares(&self) -> Option<OsUserPairRecord> {
             let held = self.prefix.dormant_pair_record().ok()?;
             let pair: OsUserPairRecord = serde_json::from_slice(held.bytes()).ok()?;
-            pair.validate_local_binding(&self.launch.os_user_grant).ok()?;
+            pair.validate_local_binding(&self.launch.os_user_grant)
+                .ok()?;
             self.prefix.recheck_dormant_pair(&held).ok()?;
             Some(pair)
         }
@@ -2076,7 +2077,11 @@ mod gui {
             ),
             PairView::ShareRevokeNotice(true) => (
                 choose(zh, "Local withdrawal recorded", "本机撤销已记录"),
-                choose(zh, "Cloud synchronization may be pending.", "云端同步可能尚未完成。"),
+                choose(
+                    zh,
+                    "Cloud synchronization may be pending.",
+                    "云端同步可能尚未完成。",
+                ),
                 "",
             ),
             PairView::ShareRevokeNotice(false) => (
@@ -2272,7 +2277,8 @@ mod gui {
         }
         let sharing = CONTROLLER.with(|slot| {
             if let Some(controller) = slot.borrow_mut().as_mut() {
-                let sharing = controller.share_prompt.is_some() || controller.share_revoke.is_some();
+                let sharing =
+                    controller.share_prompt.is_some() || controller.share_revoke.is_some();
                 controller.accept_or_cancel_pair();
                 sharing
             } else {
@@ -2441,9 +2447,12 @@ mod gui {
         );
         let dpi = owner_dpi(owner);
         let share_layout = CONTROLLER.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|c| c.share_prompt.is_some() || c.share_notice.is_some() || c.share_revoke.is_some() || c.share_revoke_notice.is_some())
+            slot.borrow().as_ref().is_some_and(|c| {
+                c.share_prompt.is_some()
+                    || c.share_notice.is_some()
+                    || c.share_revoke.is_some()
+                    || c.share_revoke_notice.is_some()
+            })
         });
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut bounds = RECT {
@@ -2919,15 +2928,30 @@ mod gui {
                             }
                             let label = wide(&format!(
                                 "{} ({})",
-                                shared_space_prompt::display_space_label(receipt.space_name()).replace('&', "&&"),
+                                shared_space_prompt::display_space_label(receipt.space_name())
+                                    .replace('&', "&&"),
                                 receipt.consent().space_id
                             ));
-                            if AppendMenuW(submenu, MF_STRING, SHARE_REVOKE_BASE + index, label.as_ptr()) != 0 {
+                            if AppendMenuW(
+                                submenu,
+                                MF_STRING,
+                                SHARE_REVOKE_BASE + index,
+                                label.as_ptr(),
+                            ) != 0
+                            {
                                 added += 1;
                             }
                         }
                         let label = wide(choose(chinese(), "Revoke sharing", "撤销共享"));
-                        if added == 0 || InsertMenuW(menu, 2, MF_BYPOSITION | MF_POPUP, submenu as usize, label.as_ptr()) == 0 {
+                        if added == 0
+                            || InsertMenuW(
+                                menu,
+                                2,
+                                MF_BYPOSITION | MF_POPUP,
+                                submenu as usize,
+                                label.as_ptr(),
+                            ) == 0
+                        {
                             DestroyMenu(submenu);
                         }
                     }

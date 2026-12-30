@@ -150,8 +150,7 @@ fn withdrawals(files: &impl PrivateFiles) -> Result<Vec<LocalWithdrawal>> {
             for item in &file.withdrawals {
                 let consent = item.receipt.consent();
                 ensure!(
-                    consent.valid()
-                        && epochs.insert((consent.space_id, consent.share_epoch)),
+                    consent.valid() && epochs.insert((consent.space_id, consent.share_epoch)),
                     "invalid or duplicate local share withdrawal"
                 );
             }
@@ -228,7 +227,6 @@ fn sync_ack(
         Ok(())
     })
 }
-
 
 fn wall_now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -501,7 +499,11 @@ pub fn linux_withdraw(prefix: &Path) -> Result<()> {
     let choose = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let mut output = io::stdout().lock();
     if available.is_empty() {
-        writeln!(output, "{}", choose("No active local shares.", "暂无本机共享授权。"))?;
+        writeln!(
+            output,
+            "{}",
+            choose("No active local shares.", "暂无本机共享授权。")
+        )?;
         return Ok(());
     }
     for (index, receipt) in available.iter().enumerate() {
@@ -516,14 +518,21 @@ pub fn linux_withdraw(prefix: &Path) -> Result<()> {
     write!(
         output,
         "{}",
-        choose("Select a share to revoke (number): ", "请选择要撤销的共享（序号）：")
+        choose(
+            "Select a share to revoke (number): ",
+            "请选择要撤销的共享（序号）："
+        )
     )?;
     output.flush()?;
     let mut line = String::new();
     io::stdin().lock().take(64).read_line(&mut line)?;
-    let index = line.trim().parse::<usize>()?.checked_sub(1)
+    let index = line
+        .trim()
+        .parse::<usize>()?
+        .checked_sub(1)
         .ok_or_else(|| anyhow::anyhow!("invalid share selection"))?;
-    let receipt = available.get(index)
+    let receipt = available
+        .get(index)
         .ok_or_else(|| anyhow::anyhow!("invalid share selection"))?;
     writeln!(
         output,
@@ -532,7 +541,11 @@ pub fn linux_withdraw(prefix: &Path) -> Result<()> {
         display_space_label(receipt.space_name()),
         receipt.consent().space_id
     )?;
-    write!(output, "{}", choose("Type yes to revoke: ", "输入 yes 撤销："))?;
+    write!(
+        output,
+        "{}",
+        choose("Type yes to revoke: ", "输入 yes 撤销：")
+    )?;
     output.flush()?;
     line.clear();
     io::stdin().lock().take(64).read_line(&mut line)?;
@@ -730,7 +743,11 @@ mod tests {
         restored.start(request.stamp.clone())?;
         restored.restore_local(&pair, receipt.clone())?;
         restored.restore_withdrawal(&pair, &pending[0].receipt)?;
-        assert!(restored.approve_locally(&pair, &request, |_| Ok(())).is_err());
+        assert!(
+            restored
+                .approve_locally(&pair, &request, |_| Ok(()))
+                .is_err()
+        );
         let mut wrong = receipt.consent().clone();
         wrong.local_consent_id = Uuid::new_v4();
         assert!(sync_ack(files, &pair, &wrong).is_err());
@@ -739,7 +756,11 @@ mod tests {
         assert!(!withdrawals(files)?[0].pending);
         assert!(withdrawable(files, &pair)?.is_empty());
         request.share_epoch = Uuid::new_v4();
-        assert!(restored.approve_locally(&pair, &request, |_| Ok(())).is_ok());
+        assert!(
+            restored
+                .approve_locally(&pair, &request, |_| Ok(()))
+                .is_ok()
+        );
         assert!(!withdrawals(files)?[0].pending);
         Ok(())
     }

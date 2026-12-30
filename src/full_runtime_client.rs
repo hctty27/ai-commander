@@ -66,8 +66,7 @@ mod family;
 mod shared_runtime_client;
 use ai_commander_protocol::shared_space::{
     SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedConsentFrame, SharedFamilyBinding,
-    SharedRuntimeEnvelope,
-    parse_shared_consent, parse_shared_runtime,
+    SharedRuntimeEnvelope, parse_shared_consent, parse_shared_runtime,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);

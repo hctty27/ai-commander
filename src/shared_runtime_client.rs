@@ -9,8 +9,7 @@ use ai_commander_protocol::{
     runtime_family::{FamilyOpenRejection, FamilyOperation},
     shared_space::{
         SharedConsentFrame, SharedDeviceConsent, SharedFamilyBinding, SharedRuntimeEnvelope,
-        SharedSpaceConsentDecision,
-        SharedSpaceConsentRequest,
+        SharedSpaceConsentDecision, SharedSpaceConsentRequest,
     },
 };
 use std::collections::HashSet;
@@ -119,7 +118,10 @@ impl SharedNativeClient {
         Ok(())
     }
 
-    pub(super) fn next_local_revoke(&mut self, stamp: &FullRuntimeStamp) -> Option<SharedConsentFrame> {
+    pub(super) fn next_local_revoke(
+        &mut self,
+        stamp: &FullRuntimeStamp,
+    ) -> Option<SharedConsentFrame> {
         if self.local_blocked || self.pending_sync.is_empty() || Instant::now() < self.next_sync {
             return None;
         }
@@ -166,73 +168,72 @@ impl SharedNativeClient {
                     "shared consent request generation changed"
                 );
                 let request_id = request.request_id;
-                let decision =
-                    if self.local_blocked {
-                        None
-                    } else if let Some(decision) = self.state.existing_decision(paired, &request) {
-                        match (&expected, &decision) {
-                            (
-                                Some(expected),
-                                SharedSpaceConsentDecision::Approved { consent, .. },
-                            ) if expected != consent => None,
-                            _ => Some(decision),
-                        }
-                    } else if expected.is_some() {
-                        // Missing/replaced local receipt never recreates a prior
-                        // approval. The owner must explicitly request a new epoch.
-                        None
-                    } else if self.declined.contains(&request.share_epoch) {
-                        Some(SharedSpaceConsentDecision::Declined { request_id })
-                    } else {
-                        if self
-                            .pending
-                            .as_ref()
-                            .is_some_and(|(old, _)| old != &request)
+                let decision = if self.local_blocked {
+                    None
+                } else if let Some(decision) = self.state.existing_decision(paired, &request) {
+                    match (&expected, &decision) {
+                        (Some(expected), SharedSpaceConsentDecision::Approved { consent, .. })
+                            if expected != consent =>
                         {
-                            let (_, mut ticket) = self.pending.take().unwrap();
-                            self.mailbox.cancel(&mut ticket)?;
+                            None
                         }
-                        if self.pending.is_none() {
-                            let ticket = self.mailbox.publish(&request)?;
-                            self.pending = Some((request.clone(), ticket));
-                        }
-                        let poll = {
-                            let (_, ticket) = self.pending.as_mut().unwrap();
-                            self.mailbox.poll(&request, ticket)
-                        };
-                        match poll {
-                            Ok(None) => None,
-                            Ok(Some(true)) => {
-                                self.pending.take();
-                                Some(self.state.approve_locally(paired, &request, |receipts| {
-                                    self.mailbox.save_receipts(receipts)
-                                })?)
-                            }
-                            Err(ref e)
-                                if e.chain().any(|cause| {
-                                    cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                                        matches!(
-                                            io.kind(),
-                                            std::io::ErrorKind::WouldBlock
-                                                | std::io::ErrorKind::Interrupted
-                                        ) || cfg!(windows)
-                                            && matches!(io.raw_os_error(), Some(32 | 33))
-                                    })
-                                }) =>
-                            {
-                                None
-                            }
-                            Ok(Some(false)) | Err(_) => {
-                                // No automatic retry after a declined/stale/expired
-                                // prompt. A new owner-request epoch is necessary.
-                                if let Some((_, mut ticket)) = self.pending.take() {
-                                    let _ = self.mailbox.cancel(&mut ticket);
-                                }
-                                self.declined.insert(request.share_epoch);
-                                Some(SharedSpaceConsentDecision::Declined { request_id })
-                            }
-                        }
+                        _ => Some(decision),
+                    }
+                } else if expected.is_some() {
+                    // Missing/replaced local receipt never recreates a prior
+                    // approval. The owner must explicitly request a new epoch.
+                    None
+                } else if self.declined.contains(&request.share_epoch) {
+                    Some(SharedSpaceConsentDecision::Declined { request_id })
+                } else {
+                    if self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(old, _)| old != &request)
+                    {
+                        let (_, mut ticket) = self.pending.take().unwrap();
+                        self.mailbox.cancel(&mut ticket)?;
+                    }
+                    if self.pending.is_none() {
+                        let ticket = self.mailbox.publish(&request)?;
+                        self.pending = Some((request.clone(), ticket));
+                    }
+                    let poll = {
+                        let (_, ticket) = self.pending.as_mut().unwrap();
+                        self.mailbox.poll(&request, ticket)
                     };
+                    match poll {
+                        Ok(None) => None,
+                        Ok(Some(true)) => {
+                            self.pending.take();
+                            Some(self.state.approve_locally(paired, &request, |receipts| {
+                                self.mailbox.save_receipts(receipts)
+                            })?)
+                        }
+                        Err(ref e)
+                            if e.chain().any(|cause| {
+                                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                    matches!(
+                                        io.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::Interrupted
+                                    ) || cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33))
+                                })
+                            }) =>
+                        {
+                            None
+                        }
+                        Ok(Some(false)) | Err(_) => {
+                            // No automatic retry after a declined/stale/expired
+                            // prompt. A new owner-request epoch is necessary.
+                            if let Some((_, mut ticket)) = self.pending.take() {
+                                let _ = self.mailbox.cancel(&mut ticket);
+                            }
+                            self.declined.insert(request.share_epoch);
+                            Some(SharedSpaceConsentDecision::Declined { request_id })
+                        }
+                    }
+                };
                 Ok(SharedConsentFrame::Status {
                     request_id,
                     decision,
