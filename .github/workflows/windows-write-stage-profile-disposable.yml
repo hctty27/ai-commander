@@ -1,0 +1,70 @@
+name: Windows disposable write-stage profile
+on:
+  push:
+    branches: [test/windows-io-write-stage-profile-c297f2d]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  profile:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build isolated instrumented candidate
+        shell: pwsh
+        run: |
+          $expected=@('src/os_user_windows_write.rs','tests/windows_stdio_compare_pair.py','tests/windows_io_pair_standard_disposable.ps1','.github/workflows/windows-write-stage-profile-disposable.yml')
+          $diff=@(git diff --name-only c297f2d081e93558b58057f6bf21bfb7dcdc4a54 HEAD)
+          if($diff.Count -ne 4 -or @($diff | Where-Object {$_ -notin $expected}).Count){throw 'unexpected source change'}
+          $env:AIC_RELEASE_VERSION=(Get-Content -LiteralPath releases/windows.version -Raw).Trim()
+          cargo build --locked --release --bin agent
+          if ($LASTEXITCODE -ne 0) {throw 'profile binary build failed'}
+      - name: Get exact uninstrumented first-round binary
+        uses: actions/download-artifact@v4
+        with:
+          name: component-package-windows-agent
+          run-id: 52764872782
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/windows-reference
+      - name: Verify uninstrumented binary provenance
+        shell: pwsh
+        run: |
+          @'
+          import hashlib,json,os,pathlib,zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"windows-reference"
+          record=json.loads((root/"windows-agent.record.json").read_text())
+          assert record["source_tree"]=="6f6b8a4d16dfdea6d3b3864edface8a1e60b74d9" and record["validated_ci_run"]==52764872782
+          assert record["version"]=="v0.4.5" and record["artifact_only"] and not record["published"]
+          archive=root/record["name"]
+          digest=lambda data:hashlib.sha256(data).hexdigest()
+          assert archive.stat().st_size==record["size"] and digest(archive.read_bytes())==record["sha256"]
+          with zipfile.ZipFile(archive) as z:
+              assert z.namelist().count("agent.exe")==1
+              raw=z.read("agent.exe")
+          assert len(raw)==record["member_sizes"]["agent.exe"] and digest(raw)==record["members"]["agent.exe"]=="e170eb67fc380a44ab861f1b08b32b9619f40dc674ad0ffb661562fefeffb0e9"
+          (root/"agent.exe").write_bytes(raw)
+          print("PASS exact uninstrumented reference")
+          '@ | python -
+          if($LASTEXITCODE -ne 0){throw 'reference verification failed'}
+      - name: Actual ordinary-account stage profile
+        shell: powershell
+        run: |
+          $before=Join-Path $env:RUNNER_TEMP 'windows-reference/agent.exe'
+          $after=(Resolve-Path target/release/agent.exe).Path
+          ./tests/windows_io_pair_standard_disposable.ps1 -Agent $after -PreviousAgent $before -CandidateVersion v0.4.5 -PairOutput (Join-Path $env:RUNNER_TEMP 'windows-write-stage-profile.json')
+      - name: Preserve synthetic profiling report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-write-stage-profile
+          path: ${{ runner.temp }}/windows-write-stage-profile.json
+          if-no-files-found: ignore

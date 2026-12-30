@@ -217,15 +217,21 @@ fn write_exact(
     after_write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     // Never truncate before all intended replacement bytes are written.
+    let profile_t0=std::time::Instant::now();
     file.seek(SeekFrom::Start(unchanged as u64))?;
     file.write_all(&bytes[unchanged..])?;
     after_write()?;
+    let profile_write=profile_t0.elapsed().as_micros();
+    let profile_t1=std::time::Instant::now();
     // An append/extension writes the new EOF itself; avoid a redundant
     // SetEndOfFile and metadata flush. Recovery always sets exact length.
     if truncate {
         file.set_len(bytes.len() as u64)?;
     }
+    let profile_truncate=profile_t1.elapsed().as_micros();
+    let profile_t2=std::time::Instant::now();
     file.sync_all()?;
+    eprintln!("AIC_WRITE_PROFILE native write={} truncate={} flush={}",profile_write,profile_truncate,profile_t2.elapsed().as_micros());
     Ok(())
 }
 
@@ -253,7 +259,10 @@ impl OsUserPathContext {
             matches!(target.guard.intent, OsUserPathIntent::Target),
             "existing write requires target resolution"
         );
+        let profile_t0=std::time::Instant::now();
         self.revalidate(target)?;
+        let profile_first=profile_t0.elapsed().as_micros();
+        let profile_t1=std::time::Instant::now();
         let expected = target
             .guard
             .expected_leaf
@@ -270,11 +279,14 @@ impl OsUserPathContext {
         ensure!(id == expected, "existing text target identity changed");
         let security = security_snapshot(&pin.file)?;
         let original = read_bounded(&mut pin.file, limit)?;
+        let profile_open=profile_t1.elapsed().as_micros();
+        let profile_t2=std::time::Instant::now();
         self.revalidate(target)?;
         ensure!(
             ordinary(&pin)? == (attrs, id) && security_snapshot(&pin.file)? == security,
             "existing text descriptor or identity changed"
         );
+        eprintln!("AIC_WRITE_PROFILE open validate={} native_read={} final_validate={}",profile_first,profile_open,profile_t2.elapsed().as_micros());
         Ok(WindowsOsUserTextOrigin {
             context: self,
             target,
@@ -373,14 +385,19 @@ impl WindowsOsUserTextOrigin<'_> {
             limit <= MAX_TEXT_BYTES && bytes.len() <= limit && self.original.len() <= limit,
             "text exceeds write bound"
         );
+        let profile_t0=std::time::Instant::now();
         if self.target.guard.is_direct_read() {
             self.context.revalidate_parent(self.target)?;
         }
+        let profile_parent=profile_t0.elapsed().as_micros();
+        let profile_t1=std::time::Instant::now();
         self.check_identity_descriptor()?;
         ensure!(
             ordinary(&self.pin)?.0 == self.attrs,
             "held ordinary file attributes changed before write"
         );
+        let profile_security=profile_t1.elapsed().as_micros();
+        let profile_t2=std::time::Instant::now();
         ensure!(
             read_bounded(&mut self.pin.file, limit)? == self.original,
             "existing text bytes changed before mutation"
@@ -391,8 +408,14 @@ impl WindowsOsUserTextOrigin<'_> {
         // Only skip bytes verified on the exclusive writer; recovery always restores the full snapshot.
         let unchanged = shared_prefix(&self.original, bytes);
         let truncate = bytes.len() < self.original.len();
-        let result = write_exact(&mut self.pin.file, bytes, unchanged, truncate, after_write)
-            .and_then(|_| self.verify_content(bytes, limit));
+        let profile_copy=profile_t2.elapsed().as_micros();
+        let operation=if unchanged==self.original.len() && bytes.len()>self.original.len() {"append"} else if bytes.len()<self.original.len()/10 {"rewrite"} else {"edit"};
+        let profile_t3=std::time::Instant::now();
+        let result = write_exact(&mut self.pin.file, bytes, unchanged, truncate, after_write);
+        let profile_io=profile_t3.elapsed().as_micros();
+        let profile_t4=std::time::Instant::now();
+        let result=result.and_then(|_| self.verify_content(bytes, limit));
+        eprintln!("AIC_WRITE_PROFILE publish kind={} parent={} security={} snapshot_prefix={} io={} post={}",operation,profile_parent,profile_security,profile_copy,profile_io,profile_t4.elapsed().as_micros());
         if let Err(primary) = result {
             // A synchronous failure may have changed some data. Restore
             // exact original bytes on the SAME still-held file. Never
