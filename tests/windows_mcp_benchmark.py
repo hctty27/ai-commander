@@ -146,10 +146,17 @@ def measure(exe, root, rounds):
             first = rpc("tools/call", dict(name="start_process", arguments=args))
             pid = first["structuredContent"]["pid"]
             output = "\n".join(c["text"] for c in first["content"])
-            page = rpc("tools/call", dict(name="read_process_output",
-                       arguments=dict(pid=pid, timeout_ms=1000, offset=-10, length=10)))
-            output += "\n" + "\n".join(c["text"] for c in page["content"])
-            assert "AIC_NATIVE_TERMINAL_OK" in output and "exit code 0" in output, output
+            # A slow default shell may outlive the initial bounded wait.
+            # Poll the same PID to verified completion; never replay a command.
+            deadline = time.monotonic() + 10
+            while True:
+                page = rpc("tools/call", dict(name="read_process_output",
+                           arguments=dict(pid=pid, timeout_ms=1000, offset=-10, length=10)))
+                observed = "\n".join(c["text"] for c in page["content"])
+                if "AIC_NATIVE_TERMINAL_OK" in (output + observed) and "exit code 0" in observed:
+                    break
+                assert time.monotonic() < deadline, (output, observed)
+                time.sleep(.003)
             ms = (time.perf_counter_ns() - before) / 1e6
             if i:
                 samples["terminal_short"].append(ms)

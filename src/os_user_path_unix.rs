@@ -842,8 +842,16 @@ mod root_profile_tests {
     fn native_chain_reopens_named_context_and_control_identities() -> Result<()> {
         use std::os::unix::fs::symlink;
         ensure!(unsafe { libc::geteuid() } != 0, "ordinary account required");
-        let fixture = tempfile::tempdir()?;
-        let dir = fixture.path().canonicalize()?;
+        let dir = std::env::temp_dir().join(format!("aic-chain-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let dir = dir.canonicalize()?;
         let cwd = dir.join("cwd");
         let home = dir.join("home");
         let control = dir.join("control");
