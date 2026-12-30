@@ -98,11 +98,10 @@ mod tests {
             assert!(requires_resource_streaming(tool, &args));
             assert!(shared_runtime_tool(tool, &args));
         }
-        assert!(!shared_runtime_tool(
-            "read_file",
-            &json!({"isUrl": true, "streaming": true})
-        ));
-        assert!(!shared_runtime_tool("set_config_value", &json!({"streaming": true})));
+        let url_stream = json!({"isUrl": true, "streaming": true});
+        let owner_stream = json!({"streaming": true});
+        assert!(!shared_runtime_tool("read_file", &url_stream));
+        assert!(!shared_runtime_tool("set_config_value", &owner_stream));
         assert!(!shared_runtime_tool("start_process", &json!("bad")));
     }
 }
