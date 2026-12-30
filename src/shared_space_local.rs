@@ -4,8 +4,10 @@
 use crate::agent_state::OsUserPairRecord;
 use ai_commander_protocol::{
     runtime_family::FamilyStamp,
-    shared_space::{SharedDeviceConsent, SharedFamilyBinding, SharedSpaceConsentDecision,
-        SharedSpaceConsentRequest},
+    shared_space::{
+        SharedDeviceConsent, SharedFamilyBinding, SharedSpaceConsentDecision,
+        SharedSpaceConsentRequest,
+    },
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,9 @@ impl LocalShareReceipt {
             && self.consent.valid()
             && self.consent.device_id == pair.device_id()
             && &self.consent.access_grant == pair.access_grant()
-            && pair.shared_space_pairing_commitment().is_ok_and(|v| v == self.pairing_commitment)
+            && pair
+                .shared_space_pairing_commitment()
+                .is_ok_and(|v| v == self.pairing_commitment)
     }
 }
 
@@ -130,7 +134,8 @@ impl NativeShareState {
     ) -> Result<()> {
         let key = (receipt.consent.space_id, receipt.consent.share_epoch);
         ensure!(
-            receipt.valid_for(pair) && !self.revoked.contains(&key)
+            receipt.valid_for(pair)
+                && !self.revoked.contains(&key)
                 && !self.receipts.contains_key(&key),
             "invalid, stale or duplicate local shared-device receipt"
         );
@@ -148,8 +153,14 @@ impl NativeShareState {
     ) -> Result<()> {
         let key = (binding.consent.space_id, binding.consent.share_epoch);
         let member = (key.0, key.1, binding.actor.account_id, binding.member_epoch);
-        let current = self.stamp.as_ref().ok_or_else(|| anyhow::anyhow!("no active session"))?;
-        let receipt = self.receipts.get(&key).ok_or_else(|| anyhow::anyhow!("no local share consent"))?;
+        let current = self
+            .stamp
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no active session"))?;
+        let receipt = self
+            .receipts
+            .get(&key)
+            .ok_or_else(|| anyhow::anyhow!("no local share consent"))?;
         ensure!(
             receipt.valid_for(pair)
                 && binding.matches_local(&receipt.consent, current)
@@ -187,14 +198,22 @@ impl NativeShareState {
         let key = (consent.space_id, consent.share_epoch);
         ensure!(
             self.stamp.as_ref() == Some(stamp)
-                && self.receipts.get(&key).is_some_and(|receipt| &receipt.consent == consent)
-                && !account.is_nil() && account != consent.owner_account_id && !epoch.is_nil(),
+                && self
+                    .receipts
+                    .get(&key)
+                    .is_some_and(|receipt| &receipt.consent == consent)
+                && !account.is_nil()
+                && account != consent.owner_account_id
+                && !epoch.is_nil(),
             "member revocation does not match local receipt"
         );
         self.closed_members.insert((key.0, key.1, account, epoch));
-        let ids: Vec<_> = self.active.iter()
+        let ids: Vec<_> = self
+            .active
+            .iter()
             .filter(|(_, binding)| binding.matches_member_revocation(key.0, key.1, account, epoch))
-            .map(|(id, _)| *id).collect();
+            .map(|(id, _)| *id)
+            .collect();
         for id in &ids {
             self.active.remove(id);
         }
@@ -211,14 +230,19 @@ impl NativeShareState {
     ) -> Result<LocalRevocation> {
         let key = (consent.space_id, consent.share_epoch);
         ensure!(
-            self.receipts.get(&key).is_some_and(|receipt| &receipt.consent == consent),
+            self.receipts
+                .get(&key)
+                .is_some_and(|receipt| &receipt.consent == consent),
             "space revocation does not match local receipt"
         );
         self.receipts.remove(&key);
         self.revoked.insert(key);
-        let ids: Vec<_> = self.active.iter()
+        let ids: Vec<_> = self
+            .active
+            .iter()
             .filter(|(_, binding)| binding.matches_share_revocation(key.0, key.1))
-            .map(|(id, _)| *id).collect();
+            .map(|(id, _)| *id)
+            .collect();
         for id in &ids {
             self.active.remove(id);
         }
@@ -245,7 +269,8 @@ mod tests {
             "device_token":URL_SAFE_NO_PAD.encode([7;32]),
             "access_grant":{"mode":"full_current_account_v1","grant_id":Uuid::new_v4(),
                 "epoch":1,"client_id_digest":"a".repeat(64)}
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -279,37 +304,51 @@ mod tests {
             consent: forged,
             actor: RuntimeFamilyAuthority {
                 account_id: Uuid::new_v4(),
-                client_id_digest: [8;32],
+                client_id_digest: [8; 32],
                 oauth_family_id: Uuid::new_v4(),
             },
             member_epoch: Uuid::new_v4(),
             lease_id: Uuid::new_v4(),
         };
-        assert!(state.open(&pair,binding.clone(),1).is_err());
-        assert!(state.approve_locally(&pair, &request, |_| anyhow::bail!("write failed")).is_err());
+        assert!(state.open(&pair, binding.clone(), 1).is_err());
+        assert!(
+            state
+                .approve_locally(&pair, &request, |_| anyhow::bail!("write failed"))
+                .is_err()
+        );
         assert!(state.local_receipts().is_empty());
-        let decision = state.approve_locally(&pair,&request, |_| Ok(()))?;
+        let decision = state.approve_locally(&pair, &request, |_| Ok(()))?;
         assert!(decision.matches_request(&request));
-        assert!(state.open(&pair,binding.clone(),1).is_err());
-        let SharedSpaceConsentDecision::Approved{consent,..}=decision else { unreachable!() };
-        binding.consent=consent.clone();
-        state.open(&pair,binding.clone(),1)?;
+        assert!(state.open(&pair, binding.clone(), 1).is_err());
+        let SharedSpaceConsentDecision::Approved { consent, .. } = decision else {
+            unreachable!()
+        };
+        binding.consent = consent.clone();
+        state.open(&pair, binding.clone(), 1)?;
         assert!(state.permits(&binding));
-        let mut sibling=binding.clone();
-        sibling.actor.account_id=Uuid::new_v4();
-        sibling.member_epoch=Uuid::new_v4();
-        sibling.lease_id=Uuid::new_v4();
-        state.open(&pair,sibling.clone(),2)?;
-        assert_eq!(state.revoke_member(&consent,&stamp,binding.actor.account_id,binding.member_epoch)?,vec![binding.lease_id]);
+        let mut sibling = binding.clone();
+        sibling.actor.account_id = Uuid::new_v4();
+        sibling.member_epoch = Uuid::new_v4();
+        sibling.lease_id = Uuid::new_v4();
+        state.open(&pair, sibling.clone(), 2)?;
+        assert_eq!(
+            state.revoke_member(
+                &consent,
+                &stamp,
+                binding.actor.account_id,
+                binding.member_epoch
+            )?,
+            vec![binding.lease_id]
+        );
         assert!(!state.permits(&binding));
         assert!(state.permits(&sibling));
-        binding.lease_id=Uuid::new_v4();
-        assert!(state.open(&pair,binding.clone(),3).is_err());
+        binding.lease_id = Uuid::new_v4();
+        assert!(state.open(&pair, binding.clone(), 3).is_err());
         let revoked = state.revoke_space(&consent, |_| anyhow::bail!("write failed"))?;
         assert_eq!(revoked.cancel, vec![sibling.lease_id]);
         assert!(!revoked.persisted);
         assert!(!state.permits(&sibling));
-        assert!(state.approve_locally(&pair,&request, |_| Ok(())).is_err());
+        assert!(state.approve_locally(&pair, &request, |_| Ok(())).is_err());
         Ok(())
     }
 }
