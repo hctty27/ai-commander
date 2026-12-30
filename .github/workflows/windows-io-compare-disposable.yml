@@ -49,7 +49,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Original build failed' }
       - name: Build exact native candidate release profile
         shell: pwsh
-        run: cargo build --locked --release --bin agent
+        run: |
+          $env:AIC_RELEASE_VERSION=(Get-Content -LiteralPath releases/windows.version -Raw).Trim()
+          cargo build --locked --release --bin agent
+          if ($LASTEXITCODE -ne 0) { throw 'candidate build failed' }
       - name: Actual matched stdio workload comparison
         shell: pwsh
         run: |
