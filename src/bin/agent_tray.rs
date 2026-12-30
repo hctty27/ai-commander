@@ -52,10 +52,10 @@ mod gui {
         },
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC,
-            CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
-            DeleteDC, DeleteObject, FillRect, GetMonitorInfoW, GetStockObject, GetSysColor,
-            GetSysColorBrush, HBITMAP, HBRUSH, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromPoint, SelectObject, SetBkColor, SetTextColor,
+            CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetMonitorInfoW, GetStockObject,
+            GetSysColor, GetSysColorBrush, HBITMAP, HBRUSH, HFONT, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MonitorFromPoint, SelectObject, SetBkColor, SetTextColor,
         },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -69,13 +69,14 @@ mod gui {
             WindowsAndMessaging::{
                 AdjustWindowRectEx, AppendMenuW, BS_DEFPUSHBUTTON, CreatePopupMenu,
                 CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyMenu, DestroyWindow,
-                DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetMenuItemCount,
-                GetMenuState, GetMenuStringW, GetMessageW, GetSystemMetrics, IDC_ARROW, IDCANCEL,
-                IDOK, IMAGE_ICON, IsDialogMessageW, IsWindow, KillTimer, LR_SHARED, LoadCursorW,
-                LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MENUITEMINFOW, MF_BYPOSITION,
-                MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MessageBoxW, PostMessageW,
-                PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-                SW_RESTORE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetMenuItemInfoW,
+                DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetMenuInfo,
+                GetMenuItemCount, GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW,
+                GetSystemMetrics, IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, IsDialogMessageW,
+                IsWindow, KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
+                MB_OK, MENUINFO, MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MIIM_BITMAP,
+                MIM_STYLE, MNS_NOCHECK, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+                RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_RESTORE,
+                SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetMenuInfo, SetMenuItemInfoW,
                 SetTimer, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TrackPopupMenu,
                 TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
                 WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
@@ -96,6 +97,7 @@ mod gui {
     const CHECK_PAIR: usize = 5;
     const CHECK_UPDATE: usize = 6;
     const FORCE_EXIT: usize = 7;
+    const MENU_HEADER: usize = 8;
     const PAIR_ACTION: usize = 106;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CONNECTING: u8 = 0;
@@ -1643,7 +1645,6 @@ mod gui {
             rect: *mut RECT,
             flags: u32,
         ) -> i32;
-        fn DrawFocusRect(dc: windows_sys::Win32::Graphics::Gdi::HDC, rect: *const RECT) -> i32;
         fn GetFocus() -> HWND;
         fn WindowFromPoint(point: POINT) -> HWND;
         fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
@@ -1661,6 +1662,11 @@ mod gui {
             height: i32,
         ) -> i32;
         fn SetBkMode(dc: windows_sys::Win32::Graphics::Gdi::HDC, mode: i32) -> i32;
+    }
+    // A keyboard focus cue belongs on the pill outline, not inside the
+    // label as a second dotted Win32 rectangle. Respect hidden-focus state.
+    fn button_focus_outline(state: u32) -> bool {
+        state & 0x0010 != 0 && state & 0x0200 == 0 // ODS_FOCUS | ODS_NOFOCUSRECT
     }
     fn draw_button(raw: LPARAM) -> bool {
         if raw == 0 {
@@ -1701,7 +1707,20 @@ mod gui {
                 return false;
             }
             let old_brush = SelectObject(draw.dc, brush as _);
-            let old_pen = SelectObject(draw.dc, GetStockObject(8)); // NULL_PEN
+            let focus_pen = if button_focus_outline(draw.state) {
+                // PS_SOLID, dark brand ink; single outer rounded outline.
+                CreatePen(0, 1, 0x004a1920)
+            } else {
+                null_mut()
+            };
+            let old_pen = SelectObject(
+                draw.dc,
+                if focus_pen.is_null() {
+                    GetStockObject(8) // NULL_PEN
+                } else {
+                    focus_pen as _
+                },
+            );
             let corner = (draw.bounds.bottom - draw.bounds.top).max(2) / 2;
             RoundRect(
                 draw.dc,
@@ -1714,6 +1733,9 @@ mod gui {
             );
             SelectObject(draw.dc, old_pen);
             SelectObject(draw.dc, old_brush);
+            if !focus_pen.is_null() {
+                DeleteObject(focus_pen as _);
+            }
             DeleteObject(brush as _);
             let mut text = [0u16; 128];
             let n = GetWindowTextW(draw.hwnd, text.as_mut_ptr(), text.len() as i32);
@@ -1736,14 +1758,6 @@ mod gui {
             SetTextColor(draw.dc, old_color);
             if !saved_font.is_null() {
                 SelectObject(draw.dc, saved_font);
-            }
-            if draw.state & 0x0010 != 0 {
-                // ODS_FOCUS
-                bounds.left += 4;
-                bounds.top += 4;
-                bounds.right -= 4;
-                bounds.bottom -= 4;
-                DrawFocusRect(draw.dc, &bounds);
             }
         }
         true
@@ -2574,13 +2588,24 @@ mod gui {
         unsafe {
             let menu = CreatePopupMenu();
             ensure!(!menu.is_null(), "Could not create tray menu.");
+            // The header identifies the app; keep action labels concise. The
+            // native popup measures its width from the longest visible label.
+            let header = wide("AI Commander");
             let status = wide(choose(zh, "Status", "查看状态"));
-            let exit = wide(choose(zh, "Exit AI Commander", "退出 AI Commander"));
+            let exit = wide(choose(zh, "Exit", "退出"));
             let force_exit = wide(choose(
                 zh,
-                "Force exit (interrupt active work)",
-                "强制退出（中断进行中的任务）",
+                "Force exit (interrupt tasks)",
+                "强制退出（中断任务）",
             ));
+            let mut info: MENUINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MENUINFO>() as u32;
+            info.fMask = MIM_STYLE;
+            info.dwStyle = MNS_NOCHECK;
+            if SetMenuInfo(menu, &info) == 0 {
+                DestroyMenu(menu);
+                anyhow::bail!("Could not configure compact tray menu.");
+            }
             let update = wide(choose(zh, "Check for updates", "检查更新"));
             let (pair_id, label) = match pair {
                 PairState::Paired => (UNPAIR, choose(zh, "Unpair device", "解除配对")),
@@ -2594,7 +2619,8 @@ mod gui {
             };
             let pair_label = wide(label);
             let disabled = if busy { 0x0001 } else { 0 }; // MF_GRAYED
-            if AppendMenuW(menu, MF_STRING, STATUS, status.as_ptr()) == 0
+            if AppendMenuW(menu, MF_STRING | 0x0001, MENU_HEADER, header.as_ptr()) == 0
+                || AppendMenuW(menu, MF_STRING, STATUS, status.as_ptr()) == 0
                 || AppendMenuW(menu, MF_STRING | disabled, pair_id, pair_label.as_ptr()) == 0
                 || AppendMenuW(menu, MF_STRING | disabled, CHECK_UPDATE, update.as_ptr()) == 0
                 || AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0
@@ -2610,7 +2636,7 @@ mod gui {
                 item.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
                 item.fMask = MIIM_BITMAP;
                 item.hbmpItem = bitmap;
-                if SetMenuItemInfoW(menu, STATUS as u32, 0, &item) == 0 {
+                if SetMenuItemInfoW(menu, MENU_HEADER as u32, 0, &item) == 0 {
                     DeleteObject(bitmap as _);
                     bitmap = null_mut();
                 }
@@ -3135,18 +3161,32 @@ mod gui {
                     assert!(panel_hwnd().is_none());
                     assert_eq!(IsWindow(owner), 1);
                     let (menu, bitmap) = create_tray_menu(zh, PairState::Paired, false).unwrap();
-                    assert_eq!(GetMenuItemCount(menu), 6);
+                    assert_eq!(GetMenuItemCount(menu), 7);
+                    assert_ne!(GetMenuState(menu, MENU_HEADER as u32, 0) & 1, 0);
+                    let mut info: MENUINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<MENUINFO>() as u32;
+                    info.fMask = MIM_STYLE;
+                    assert_ne!(GetMenuInfo(menu, &mut info), 0);
+                    assert_ne!(info.dwStyle & MNS_NOCHECK, 0);
+                    let mut item: MENUITEMINFOW = std::mem::zeroed();
+                    item.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+                    item.fMask = MIIM_BITMAP;
+                    assert_ne!(GetMenuItemInfoW(menu, MENU_HEADER as u32, 0, &mut item), 0);
+                    assert_eq!(item.hbmpItem, bitmap);
+                    assert_ne!(GetMenuItemInfoW(menu, STATUS as u32, 0, &mut item), 0);
+                    assert!(item.hbmpItem.is_null());
                     for (position, expected) in [
-                        (0, choose(zh, "Status", "查看状态")),
-                        (1, choose(zh, "Unpair device", "解除配对")),
-                        (2, choose(zh, "Check for updates", "检查更新")),
-                        (4, choose(zh, "Exit AI Commander", "退出 AI Commander")),
+                        (0, "AI Commander"),
+                        (1, choose(zh, "Status", "查看状态")),
+                        (2, choose(zh, "Unpair device", "解除配对")),
+                        (3, choose(zh, "Check for updates", "检查更新")),
+                        (5, choose(zh, "Exit", "退出")),
                         (
-                            5,
+                            6,
                             choose(
                                 zh,
-                                "Force exit (interrupt active work)",
-                                "强制退出（中断进行中的任务）",
+                                "Force exit (interrupt tasks)",
+                                "强制退出（中断任务）",
                             ),
                         ),
                     ] {
@@ -3163,7 +3203,7 @@ mod gui {
                             expected
                         );
                     }
-                    assert_ne!(GetMenuState(menu, 3, MF_BYPOSITION) & MF_SEPARATOR, 0);
+                    assert_ne!(GetMenuState(menu, 4, MF_BYPOSITION) & MF_SEPARATOR, 0);
                     DestroyMenu(menu);
                     if !bitmap.is_null() {
                         DeleteObject(bitmap as _);
@@ -3339,6 +3379,14 @@ mod gui {
             logout.line(b"Verified OS-user device revocation and local unpair. Existing local consent retained.");
             assert_eq!(logout.verified(PairAction::Logout, true), None); // duplicate marker
         }
+        #[test]
+        fn compact_button_focus_uses_outer_outline_only_when_visible() {
+            assert!(!button_focus_outline(0));
+            assert!(button_focus_outline(0x0010));
+            assert!(!button_focus_outline(0x0010 | 0x0200));
+            assert!(!button_focus_outline(0x0200));
+        }
+
         #[test]
         fn dynamic_native_menu_actions_are_typed_and_busy_is_disabled() {
             for zh in [false, true] {
