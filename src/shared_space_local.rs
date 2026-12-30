@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalShareReceipt {
     version: u32,
@@ -30,7 +30,7 @@ impl LocalShareReceipt {
         &self.space_name
     }
 
-    fn valid_for(&self, pair: &OsUserPairRecord) -> bool {
+    pub(crate) fn valid_for(&self, pair: &OsUserPairRecord) -> bool {
         self.version == 1
             && !self.space_name.trim().is_empty()
             && self.space_name.chars().count() <= 80
@@ -172,6 +172,34 @@ impl NativeShareState {
         );
         self.receipts.insert(key, receipt);
         Ok(())
+    }
+
+    /// Restore the durable user-local denial before accepting fresh shared
+    /// leases; this is not an authorization and never affects owner work.
+    pub fn restore_withdrawal(
+        &mut self,
+        pair: &OsUserPairRecord,
+        receipt: &LocalShareReceipt,
+    ) -> Result<()> {
+        ensure!(receipt.valid_for(pair), "stale local share withdrawal");
+        let key = (receipt.consent.space_id, receipt.consent.share_epoch);
+        ensure!(
+            self.receipts
+                .get(&key)
+                .is_none_or(|existing| existing == receipt),
+            "conflicting local share withdrawal"
+        );
+        self.receipts.remove(&key);
+        self.revoked.insert(key);
+        Ok(())
+    }
+
+    pub fn has_receipts(&self) -> bool {
+        !self.receipts.is_empty()
+    }
+
+    pub fn deny_all_active(&mut self) -> Vec<Uuid> {
+        self.active.drain().map(|(id, _)| id).collect()
     }
 
     /// This is the native admission gate for a *fresh, authenticated* Cloud

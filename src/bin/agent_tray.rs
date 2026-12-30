@@ -25,6 +25,7 @@ mod gui {
             MappedArtifact, OsUserPairRecord, WindowsInstallPrefix, current_os_user_subject,
         },
         local_policy::os_user::{LegacyScope, OsUserReceiptV3},
+        shared_space_local::LocalShareReceipt,
         shared_space_prompt::{self, LocalPrompt},
     };
     use anyhow::{Context, Result, ensure};
@@ -74,7 +75,7 @@ mod gui {
                 GetMenuItemInfoW, GetMenuState, GetMenuStringW, GetMessageW, GetSystemMetrics,
                 IDC_ARROW, IDCANCEL, IDOK, IMAGE_ICON, InsertMenuW, IsDialogMessageW, IsWindow,
                 KillTimer, LR_SHARED, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK,
-                MENUITEMINFOW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG,
+                MENUITEMINFOW, MF_BYPOSITION, MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG,
                 MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
                 SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOWNORMAL, SendMessageW,
                 SetForegroundWindow, SetMenuItemInfoW, SetTimer, SetWindowTextW, ShowWindow,
@@ -99,6 +100,7 @@ mod gui {
     const CHECK_UPDATE: usize = 6;
     const FORCE_EXIT: usize = 7;
     const SHARE_DEVICE: usize = 8;
+    const SHARE_REVOKE_BASE: usize = 1000;
     const PAIR_ACTION: usize = 106;
     const SHARE_DECLINE: usize = 107;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -818,6 +820,8 @@ mod gui {
         Code(String),
         ShareConfirm(String),
         ShareNotice(bool),
+        ShareRevokeConfirm(String),
+        ShareRevokeNotice(bool),
         Cancelling,
     }
     use ai_commander::tray_idle_control::{self, Outcome as IdleOutcome, Request as IdleRequest};
@@ -919,6 +923,8 @@ mod gui {
         shown_pair: PairView,
         share_prompt: Option<LocalPrompt>,
         share_notice: Option<bool>,
+        share_revoke: Option<LocalShareReceipt>,
+        share_revoke_notice: Option<bool>,
         refresh_after_stop: bool,
         update_handoff: Option<bool>,
     }
@@ -948,6 +954,8 @@ mod gui {
                 shown_pair: PairView::Idle(PairState::Unknown),
                 share_prompt: None,
                 share_notice: None,
+                share_revoke: None,
+                share_revoke_notice: None,
                 refresh_after_stop: false,
                 update_handoff: None,
             };
@@ -1115,6 +1123,7 @@ mod gui {
                 && self.idle_notice != Some(IdleNotice::Pending)
                 && self.confirm.is_none()
                 && self.share_prompt.is_none()
+                && self.share_revoke.is_none()
                 && self.pending.is_none()
                 && self.control.is_none()
                 && match action {
@@ -1130,6 +1139,7 @@ mod gui {
                 && self.status.load(Ordering::Acquire) == READY
                 && self.can_pair_action(PairAction::Status)
                 && self.share_prompt.is_none()
+                && self.share_revoke.is_none()
         }
         fn pending_share(&self) -> Option<LocalPrompt> {
             if !self.can_share() {
@@ -1147,9 +1157,40 @@ mod gui {
             }
             Some(prompt)
         }
+        fn local_pair_for_shares(&self) -> Option<OsUserPairRecord> {
+            let held = self.prefix.dormant_pair_record().ok()?;
+            let pair: OsUserPairRecord = serde_json::from_slice(held.bytes()).ok()?;
+            pair.validate_local_binding(&self.launch.os_user_grant)
+                .ok()?;
+            self.prefix.recheck_dormant_pair(&held).ok()?;
+            Some(pair)
+        }
+
+        fn withdrawable_shares(&self) -> Vec<LocalShareReceipt> {
+            if self.pair != PairState::Paired || !self.can_pair_action(PairAction::Status) {
+                return Vec::new();
+            }
+            self.local_pair_for_shares()
+                .and_then(|pair| shared_space_prompt::tray_withdrawable(&self.prefix, &pair).ok())
+                .unwrap_or_default()
+        }
+
+        fn decide_share_revoke(&mut self) {
+            let Some(receipt) = self.share_revoke.take() else {
+                return;
+            };
+            self.share_revoke_notice = Some(
+                self.withdrawable_shares().iter().any(|r| r == &receipt)
+                    && self.local_pair_for_shares().is_some_and(|pair| {
+                        shared_space_prompt::tray_withdraw(&self.prefix, &pair, &receipt).is_ok()
+                    }),
+            );
+        }
+
         fn ask_pair_action(&mut self, action: PairAction) {
             if self.can_pair_action(action) {
                 self.share_notice = None;
+                self.share_revoke_notice = None;
                 if action == PairAction::Status {
                     if self.start_control(action).is_err() {
                         self.pair = PairState::Unknown;
@@ -1169,6 +1210,10 @@ mod gui {
             );
         }
         fn accept_or_cancel_pair(&mut self) {
+            if self.share_revoke.is_some() {
+                self.decide_share_revoke();
+                return;
+            }
             if self.share_prompt.is_some() {
                 self.decide_share(true);
                 return;
@@ -1187,6 +1232,8 @@ mod gui {
         fn dismiss_pair_panel(&mut self) {
             self.share_prompt = None;
             self.share_notice = None;
+            self.share_revoke = None;
+            self.share_revoke_notice = None;
             self.confirm = None;
             if self.pending == Some(PairAction::Repair) {
                 self.pending = None;
@@ -1196,6 +1243,17 @@ mod gui {
             }
         }
         fn view(&self) -> PairView {
+            if let Some(receipt) = &self.share_revoke {
+                return PairView::ShareRevokeConfirm(format!(
+                    "{}\nSpace: {}\nOwner: {}",
+                    shared_space_prompt::display_space_label(receipt.space_name()),
+                    receipt.consent().space_id,
+                    receipt.consent().owner_account_id
+                ));
+            }
+            if let Some(recorded) = self.share_revoke_notice {
+                return PairView::ShareRevokeNotice(recorded);
+            }
             if let Some(prompt) = &self.share_prompt {
                 let r = prompt.request();
                 return PairView::ShareConfirm(format!(
@@ -2012,6 +2070,25 @@ mod gui {
                 ),
                 "",
             ),
+            PairView::ShareRevokeConfirm(identities) => (
+                choose(zh, "Revoke device sharing?", "撤销设备共享？"),
+                identities.as_str(),
+                choose(zh, "Revoke sharing", "撤销共享"),
+            ),
+            PairView::ShareRevokeNotice(true) => (
+                choose(zh, "Local withdrawal recorded", "本机撤销已记录"),
+                choose(
+                    zh,
+                    "Cloud synchronization may be pending.",
+                    "云端同步可能尚未完成。",
+                ),
+                "",
+            ),
+            PairView::ShareRevokeNotice(false) => (
+                choose(zh, "Sharing receipt unavailable", "共享授权已变化"),
+                choose(zh, "No withdrawal recorded.", "未记录撤销。"),
+                "",
+            ),
             PairView::ShareConfirm(identities) => (
                 choose(zh, "Allow device sharing?", "允许共享设备？"),
                 identities.as_str(),
@@ -2036,11 +2113,15 @@ mod gui {
                     zh,
                     if matches!(view, PairView::ShareConfirm(_)) {
                         "Members can use your OS account: commands and files."
+                    } else if matches!(view, PairView::ShareRevokeConfirm(_)) {
+                        "Only the selected space loses access; other shares remain."
                     } else {
                         "Pairing changes require your local confirmation."
                     },
                     if matches!(view, PairView::ShareConfirm(_)) {
                         "空间成员可使用当前系统账户的命令和文件权限。"
+                    } else if matches!(view, PairView::ShareRevokeConfirm(_)) {
+                        "仅撤销所选空间的访问，不影响其他共享。"
                     } else {
                         "修改配对需要你在本机明确确认。"
                     },
@@ -2200,7 +2281,8 @@ mod gui {
         }
         let sharing = CONTROLLER.with(|slot| {
             if let Some(controller) = slot.borrow_mut().as_mut() {
-                let sharing = controller.share_prompt.is_some();
+                let sharing =
+                    controller.share_prompt.is_some() || controller.share_revoke.is_some();
                 controller.accept_or_cancel_pair();
                 sharing
             } else {
@@ -2369,9 +2451,12 @@ mod gui {
         );
         let dpi = owner_dpi(owner);
         let share_layout = CONTROLLER.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|c| c.share_prompt.is_some() || c.share_notice.is_some())
+            slot.borrow().as_ref().is_some_and(|c| {
+                c.share_prompt.is_some()
+                    || c.share_notice.is_some()
+                    || c.share_revoke.is_some()
+                    || c.share_revoke_notice.is_some()
+            })
         });
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut bounds = RECT {
@@ -2567,7 +2652,7 @@ mod gui {
         let share_layout = CONTROLLER.with(|slot| {
             slot.borrow()
                 .as_ref()
-                .is_some_and(|c| c.share_prompt.is_some())
+                .is_some_and(|c| c.share_prompt.is_some() || c.share_revoke.is_some())
         });
         let different = PANEL.with(|slot| {
             slot.borrow()
@@ -2818,6 +2903,12 @@ mod gui {
         });
         let share =
             CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Controller::pending_share));
+        let revocable = CONTROLLER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(Controller::withdrawable_shares)
+                .unwrap_or_default()
+        });
         let result = create_tray_menu(chinese(), pair, busy);
         match result {
             Ok((menu, bitmap)) => unsafe {
@@ -2830,6 +2921,44 @@ mod gui {
                         SHARE_DEVICE,
                         label.as_ptr(),
                     );
+                }
+                if !revocable.is_empty() {
+                    let submenu = CreatePopupMenu();
+                    if !submenu.is_null() {
+                        let mut added = 0;
+                        for (index, receipt) in revocable.iter().enumerate() {
+                            if SHARE_REVOKE_BASE + index > u16::MAX as usize {
+                                break;
+                            }
+                            let label = wide(&format!(
+                                "{} ({})",
+                                shared_space_prompt::display_space_label(receipt.space_name())
+                                    .replace('&', "&&"),
+                                receipt.consent().space_id
+                            ));
+                            if AppendMenuW(
+                                submenu,
+                                MF_STRING,
+                                SHARE_REVOKE_BASE + index,
+                                label.as_ptr(),
+                            ) != 0
+                            {
+                                added += 1;
+                            }
+                        }
+                        let label = wide(choose(chinese(), "Revoke sharing", "撤销共享"));
+                        if added == 0
+                            || InsertMenuW(
+                                menu,
+                                2,
+                                MF_BYPOSITION | MF_POPUP,
+                                submenu as usize,
+                                label.as_ptr(),
+                            ) == 0
+                        {
+                            DestroyMenu(submenu);
+                        }
+                    }
                 }
                 let mut point: POINT = std::mem::zeroed();
                 GetCursorPos(&mut point);
@@ -2853,10 +2982,25 @@ mod gui {
                         CONTROLLER.with(|slot| {
                             if let Some(c) = slot.borrow_mut().as_mut() {
                                 c.share_notice = None;
+                                c.share_revoke_notice = None;
                                 c.share_prompt = c.pending_share();
                             }
                         });
                         show_status(hwnd);
+                    }
+                    id if id >= SHARE_REVOKE_BASE => {
+                        if let Some(receipt) = revocable.get(id - SHARE_REVOKE_BASE) {
+                            CONTROLLER.with(|slot| {
+                                if let Some(c) = slot.borrow_mut().as_mut() {
+                                    c.share_notice = None;
+                                    c.share_revoke_notice = None;
+                                    if c.withdrawable_shares().iter().any(|r| r == receipt) {
+                                        c.share_revoke = Some(receipt.clone());
+                                    }
+                                }
+                            });
+                            show_status(hwnd);
+                        }
                     }
                     _ => {}
                 }

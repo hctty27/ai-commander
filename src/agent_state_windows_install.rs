@@ -1520,7 +1520,7 @@ impl WindowsInstallPrefix {
     fn shared_space_record_limit(name: &str) -> anyhow::Result<usize> {
         match name {
             "shared-space-pending.json" | "shared-space-decision.json" => Ok(16 * 1024),
-            "shared-space-receipts.json" => Ok(8 * 1024 * 1024),
+            "shared-space-receipts.json" | "shared-space-withdrawals.json" => Ok(8 * 1024 * 1024),
             _ => anyhow::bail!("invalid shared-space record name"),
         }
     }

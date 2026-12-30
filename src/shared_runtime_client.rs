@@ -8,8 +8,8 @@ use crate::{
 use ai_commander_protocol::{
     runtime_family::{FamilyOpenRejection, FamilyOperation},
     shared_space::{
-        SharedConsentFrame, SharedFamilyBinding, SharedRuntimeEnvelope, SharedSpaceConsentDecision,
-        SharedSpaceConsentRequest,
+        SharedConsentFrame, SharedDeviceConsent, SharedFamilyBinding, SharedRuntimeEnvelope,
+        SharedSpaceConsentDecision, SharedSpaceConsentRequest,
     },
 };
 use std::collections::HashSet;
@@ -19,6 +19,10 @@ pub(super) struct SharedNativeClient {
     state: NativeShareState,
     pending: Option<(SharedSpaceConsentRequest, LocalTicket)>,
     declined: HashSet<Uuid>,
+    applied_withdrawals: HashSet<Uuid>,
+    pending_sync: Vec<SharedDeviceConsent>,
+    sync_cursor: usize,
+    local_blocked: bool,
 }
 impl SharedNativeClient {
     pub(super) fn open(local: &ValidatedOsUserLaunch, paired: &OsUserPairRecord) -> Result<Self> {
@@ -33,11 +37,30 @@ impl SharedNativeClient {
             // Never auto-activate it or manufacture a replacement.
             let _ = state.restore_local(paired, receipt);
         }
+        let mut declined = HashSet::new();
+        let mut applied_withdrawals = HashSet::new();
+        let mut pending_sync = Vec::new();
+        for withdrawal in mailbox.load_withdrawals()? {
+            if !withdrawal.receipt.valid_for(paired) {
+                continue;
+            }
+            state.restore_withdrawal(paired, &withdrawal.receipt)?;
+            let consent = withdrawal.receipt.consent();
+            declined.insert(consent.share_epoch);
+            applied_withdrawals.insert(consent.local_consent_id);
+            if withdrawal.pending {
+                pending_sync.push(consent.clone());
+            }
+        }
         Ok(Self {
             mailbox,
             state,
             pending: None,
-            declined: HashSet::new(),
+            declined,
+            applied_withdrawals,
+            pending_sync,
+            sync_cursor: 0,
+            local_blocked: false,
         })
     }
 
@@ -50,6 +73,82 @@ impl SharedNativeClient {
         families.revoke_shared(&revoked)
     }
 
+    pub(super) fn needs_local_poll(&self) -> bool {
+        !self.local_blocked && self.state.has_receipts()
+    }
+
+    /// Called before every shared admission and periodically while receipts
+    /// exist. A local state failure blocks only delegated work in this session.
+    pub(super) fn refresh_local_withdrawals(
+        &mut self,
+        paired: &OsUserPairRecord,
+        families: &RuntimeFamilies,
+    ) -> Result<()> {
+        if self.local_blocked {
+            return Ok(());
+        }
+        let applied = (|| -> Result<()> {
+            let mut pending_sync = Vec::new();
+            for withdrawal in self.mailbox.load_withdrawals()? {
+                if !withdrawal.receipt.valid_for(paired) {
+                    continue;
+                }
+                let consent = withdrawal.receipt.consent();
+                if !self.applied_withdrawals.contains(&consent.local_consent_id) {
+                    // The exact durable tombstone was written before this
+                    // cancellation. Keep it even when the receipt is removed.
+                    let revoked = self.state.revoke_space(consent, |_| Ok(()))?;
+                    families.revoke_shared(&revoked.cancel)?;
+                    self.applied_withdrawals.insert(consent.local_consent_id);
+                    self.declined.insert(consent.share_epoch);
+                }
+                if withdrawal.pending {
+                    pending_sync.push(consent.clone());
+                }
+            }
+            self.pending_sync = pending_sync;
+            Ok(())
+        })();
+        if applied.is_err() {
+            self.local_blocked = true;
+            families.revoke_shared(&self.state.deny_all_active())?;
+        }
+        Ok(())
+    }
+
+    fn local_revoke_poll(&mut self, stamp: &FamilyStamp) -> SharedConsentFrame {
+        if self.local_blocked || self.pending_sync.is_empty() {
+            return SharedConsentFrame::LocalRevokeNone {
+                stamp: stamp.clone(),
+            };
+        }
+        let consent = self.pending_sync[self.sync_cursor % self.pending_sync.len()].clone();
+        self.sync_cursor = self.sync_cursor.wrapping_add(1);
+        SharedConsentFrame::LocalRevoke {
+            consent,
+            stamp: stamp.clone(),
+        }
+    }
+
+    pub(super) fn local_revoke_ack(
+        &mut self,
+        consent: &SharedDeviceConsent,
+        offered: &FamilyStamp,
+        paired: &OsUserPairRecord,
+        stamp: &FullRuntimeStamp,
+    ) -> Result<()> {
+        ensure!(
+            offered == &FamilyStamp::from_stamp(stamp),
+            "local share withdrawal acknowledgement generation changed"
+        );
+        // If durable acknowledgement cannot be recorded, keep the exact
+        // pending tombstone and retry; never restore access or interrupt owner work.
+        if self.mailbox.acknowledge_withdrawal(paired, consent).is_ok() {
+            self.pending_sync.retain(|pending| pending != consent);
+        }
+        Ok(())
+    }
+
     pub(super) fn control(
         &mut self,
         frame: SharedConsentFrame,
@@ -59,77 +158,85 @@ impl SharedNativeClient {
     ) -> Result<SharedConsentFrame> {
         let current = FamilyStamp::from_stamp(stamp);
         match frame {
+            SharedConsentFrame::LocalRevokePoll { stamp: offered } => {
+                ensure!(
+                    offered == current,
+                    "local withdrawal poll generation changed"
+                );
+                Ok(self.local_revoke_poll(&current))
+            }
             SharedConsentFrame::Probe { request, expected } => {
                 ensure!(
                     request.stamp == current,
                     "shared consent request generation changed"
                 );
                 let request_id = request.request_id;
-                let decision =
-                    if let Some(decision) = self.state.existing_decision(paired, &request) {
-                        match (&expected, &decision) {
-                            (
-                                Some(expected),
-                                SharedSpaceConsentDecision::Approved { consent, .. },
-                            ) if expected != consent => None,
-                            _ => Some(decision),
-                        }
-                    } else if expected.is_some() {
-                        // Missing/replaced local receipt never recreates a prior
-                        // approval. The owner must explicitly request a new epoch.
-                        None
-                    } else if self.declined.contains(&request.share_epoch) {
-                        Some(SharedSpaceConsentDecision::Declined { request_id })
-                    } else {
-                        if self
-                            .pending
-                            .as_ref()
-                            .is_some_and(|(old, _)| old != &request)
+                let decision = if self.local_blocked {
+                    None
+                } else if let Some(decision) = self.state.existing_decision(paired, &request) {
+                    match (&expected, &decision) {
+                        (Some(expected), SharedSpaceConsentDecision::Approved { consent, .. })
+                            if expected != consent =>
                         {
-                            let (_, mut ticket) = self.pending.take().unwrap();
-                            self.mailbox.cancel(&mut ticket)?;
+                            None
                         }
-                        if self.pending.is_none() {
-                            let ticket = self.mailbox.publish(&request)?;
-                            self.pending = Some((request.clone(), ticket));
-                        }
-                        let poll = {
-                            let (_, ticket) = self.pending.as_mut().unwrap();
-                            self.mailbox.poll(&request, ticket)
-                        };
-                        match poll {
-                            Ok(None) => None,
-                            Ok(Some(true)) => {
-                                self.pending.take();
-                                Some(self.state.approve_locally(paired, &request, |receipts| {
-                                    self.mailbox.save_receipts(receipts)
-                                })?)
-                            }
-                            Err(ref e)
-                                if e.chain().any(|cause| {
-                                    cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                                        matches!(
-                                            io.kind(),
-                                            std::io::ErrorKind::WouldBlock
-                                                | std::io::ErrorKind::Interrupted
-                                        ) || cfg!(windows)
-                                            && matches!(io.raw_os_error(), Some(32 | 33))
-                                    })
-                                }) =>
-                            {
-                                None
-                            }
-                            Ok(Some(false)) | Err(_) => {
-                                // No automatic retry after a declined/stale/expired
-                                // prompt. A new owner-request epoch is necessary.
-                                if let Some((_, mut ticket)) = self.pending.take() {
-                                    let _ = self.mailbox.cancel(&mut ticket);
-                                }
-                                self.declined.insert(request.share_epoch);
-                                Some(SharedSpaceConsentDecision::Declined { request_id })
-                            }
-                        }
+                        _ => Some(decision),
+                    }
+                } else if expected.is_some() {
+                    // Missing/replaced local receipt never recreates a prior
+                    // approval. The owner must explicitly request a new epoch.
+                    None
+                } else if self.declined.contains(&request.share_epoch) {
+                    Some(SharedSpaceConsentDecision::Declined { request_id })
+                } else {
+                    if self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(old, _)| old != &request)
+                    {
+                        let (_, mut ticket) = self.pending.take().unwrap();
+                        self.mailbox.cancel(&mut ticket)?;
+                    }
+                    if self.pending.is_none() {
+                        let ticket = self.mailbox.publish(&request)?;
+                        self.pending = Some((request.clone(), ticket));
+                    }
+                    let poll = {
+                        let (_, ticket) = self.pending.as_mut().unwrap();
+                        self.mailbox.poll(&request, ticket)
                     };
+                    match poll {
+                        Ok(None) => None,
+                        Ok(Some(true)) => {
+                            self.pending.take();
+                            Some(self.state.approve_locally(paired, &request, |receipts| {
+                                self.mailbox.save_receipts(receipts)
+                            })?)
+                        }
+                        Err(ref e)
+                            if e.chain().any(|cause| {
+                                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                    matches!(
+                                        io.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::Interrupted
+                                    ) || cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33))
+                                })
+                            }) =>
+                        {
+                            None
+                        }
+                        Ok(Some(false)) | Err(_) => {
+                            // No automatic retry after a declined/stale/expired
+                            // prompt. A new owner-request epoch is necessary.
+                            if let Some((_, mut ticket)) = self.pending.take() {
+                                let _ = self.mailbox.cancel(&mut ticket);
+                            }
+                            self.declined.insert(request.share_epoch);
+                            Some(SharedSpaceConsentDecision::Declined { request_id })
+                        }
+                    }
+                };
                 Ok(SharedConsentFrame::Status {
                     request_id,
                     decision,
@@ -211,10 +318,11 @@ impl SharedNativeClient {
         resource_streaming: bool,
         families: &RuntimeFamilies,
     ) -> Result<RuntimeFamilyFrame> {
-        if self
-            .state
-            .open(paired, shared.clone(), open_sequence)
-            .is_err()
+        if self.local_blocked
+            || self
+                .state
+                .open(paired, shared.clone(), open_sequence)
+                .is_err()
         {
             return Ok(RuntimeFamilyFrame::OpenRejected {
                 stamp: shared.stamp.clone(),
@@ -249,7 +357,7 @@ impl SharedNativeClient {
                 lease,
                 renewal_sequence,
             } => {
-                if self.state.permits(&shared) {
+                if !self.local_blocked && self.state.permits(&shared) {
                     families.renew_shared(lease, renewal_sequence, stamp, &shared)?
                 } else {
                     RuntimeFamilyFrame::Unavailable {
@@ -273,7 +381,8 @@ impl SharedNativeClient {
         shared: &SharedFamilyBinding,
         job: &FullRuntimeJob,
     ) -> bool {
-        self.state.permits(shared)
+        !self.local_blocked
+            && self.state.permits(shared)
             && ai_commander_protocol::shared_tools::shared_runtime_tool(&job.tool, &job.args)
     }
 }
