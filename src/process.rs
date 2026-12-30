@@ -49,9 +49,10 @@ const MAX_LINE: usize = 32 * 1024;
 const MAX_PAGE: usize = 128 * 1024;
 const MAX_START_TRACE_EVENTS: usize = 128;
 const MAX_WAIT_MS: u64 = 3000; // Remote contract: 3s, below relay's 10s ceiling.
-const MAX_ACTIVE: usize = 16;
+pub(crate) const MAX_ACTIVE: usize = 16;
 const MAX_COMPLETED: usize = 32;
 const COMPLETED_AGE: Duration = Duration::from_secs(300);
+mod scrollback;
 
 #[derive(Default)]
 struct StreamTail {
@@ -218,6 +219,7 @@ struct Buffer {
     read_error: bool,
     split_lines: usize,
     start_trace: Option<StartTrace>,
+    scrollback: scrollback::Scrollback,
 }
 impl Default for Buffer {
     fn default() -> Self {
@@ -234,8 +236,21 @@ impl Default for Buffer {
             read_error: false,
             split_lines: 0,
             start_trace: None,
+            scrollback: scrollback::Scrollback::default(),
         }
     }
+}
+struct AbsolutePage {
+    text: String,
+    from: u64,
+    count: u64,
+    next: u64,
+    total: u64,
+    first: u64,
+    ranges: Value,
+    gap: Option<(u64, u64)>,
+    output_complete: bool,
+    archive_status: &'static str,
 }
 struct Page {
     text: String,
@@ -295,8 +310,13 @@ impl Buffer {
                 self.bytes += ch.len_utf8();
             }
         }
+        let mut evicted = Vec::new();
         while (self.bytes > MAX_OUTPUT || self.lines.len() > MAX_LINES) && self.lines.len() > 1 {
-            let n = self.lines.pop_front().unwrap().len() + 1;
+            let line = self.lines.pop_front().unwrap();
+            let n = line.len() + 1;
+            if self.scrollback.capture() {
+                evicted.push(line);
+            }
             self.bytes -= n;
             self.evicted_bytes = self.evicted_bytes.saturating_add(n as u64);
             self.evicted_lines = self.evicted_lines.saturating_add(1);
@@ -305,6 +325,75 @@ impl Buffer {
             } else {
                 self.cursor -= 1
             }
+        }
+        self.scrollback.append(&evicted);
+    }
+    /// Stable global line offsets use closed lines only. At EOF the final
+    /// non-newline-terminated line becomes stable too.
+    fn absolute_total(&self) -> u64 {
+        (self.evicted_lines as u64)
+            .saturating_add(self.open_index() as u64)
+            .saturating_add(u64::from(
+                self.readers == 0 && !self.lines.back().unwrap().is_empty(),
+            ))
+    }
+    fn absolute_page(&mut self, from: u64, length: usize) -> AbsolutePage {
+        let total = self.absolute_total();
+        let retained = self.evicted_lines as u64;
+        let mut text = String::new();
+        let mut count = 0u64;
+        let mut next = from;
+        let mut gap = None;
+        if from < self.scrollback.lines() {
+            if let Some((page, n)) = self.scrollback.read(from, length) {
+                text = page;
+                count = n;
+                next = from.saturating_add(n);
+            }
+        } else if from >= retained && from < total {
+            let desired = (total - from).min(length as u64) as usize;
+            for line in self
+                .lines
+                .iter()
+                .skip((from - retained) as usize)
+                .take(desired)
+            {
+                if text.len() + line.len() + usize::from(count > 0) > MAX_PAGE {
+                    break;
+                }
+                if count > 0 {
+                    text.push('\n');
+                }
+                text.push_str(line);
+                count += 1;
+            }
+            next = from.saturating_add(count);
+        }
+        let archived = self.scrollback.lines();
+        if count == 0 && from >= archived && from < retained {
+            // Archive may contain an earlier readable prefix, and the ring
+            // a newer suffix. Do not assert the missing range is contiguous.
+            gap = Some((from, retained));
+            next = retained;
+        }
+        let mut ranges = Vec::with_capacity(2);
+        if archived > 0 {
+            ranges.push(json!({"start":0,"end":archived}));
+        }
+        if retained < total {
+            ranges.push(json!({"start":retained,"end":total}));
+        }
+        AbsolutePage {
+            text,
+            from,
+            count,
+            next,
+            total,
+            first: if archived > 0 { 0 } else { retained },
+            ranges: json!(ranges),
+            gap,
+            output_complete: self.readers == 0,
+            archive_status: self.scrollback.status(),
         }
     }
     fn total(&self) -> usize {
@@ -629,8 +718,15 @@ struct Output {
 }
 impl Output {
     fn new() -> Self {
+        Self::new_for_process(false)
+    }
+    fn new_for_process(native: bool) -> Self {
+        let mut buffer = Buffer::default();
+        if native {
+            buffer.scrollback = scrollback::Scrollback::native();
+        }
         Self {
-            buffer: Mutex::new(Buffer::default()),
+            buffer: Mutex::new(buffer),
             changed: Condvar::new(),
             closing: AtomicBool::new(false),
         }
@@ -664,6 +760,7 @@ pub struct Processes {
     allowed: Vec<String>,
     review_commands: Vec<String>,
     sessions: Mutex<HashMap<u32, Arc<Session>>>,
+    family_closed: AtomicBool,
     max_wait_ms: u64,
     os_user_home: Option<PathBuf>,
 }
@@ -857,6 +954,7 @@ impl Processes {
             allowed: vec![],
             review_commands: vec![],
             sessions: Mutex::new(HashMap::new()),
+            family_closed: AtomicBool::new(false),
             max_wait_ms: MAX_WAIT_MS,
             os_user_home: None,
         }
@@ -879,6 +977,30 @@ impl Processes {
     /// command set and capability root. Do not reconnect if a child could not
     /// be confirmed terminated; retain its ownership for Drop's final attempt.
     pub fn disconnect(&self) -> Result<()> {
+        self.disconnect_owned(true)
+    }
+    /// Close only this authenticated family's admission before collecting
+    /// its owned processes. Never tear down the process-global AST worker.
+    pub(crate) fn close_family_admission(&self) {
+        self.family_closed.store(true, Ordering::Release);
+    }
+    pub(crate) fn disconnect_family(&self) -> Result<()> {
+        self.close_family_admission();
+        self.disconnect_owned(false)
+    }
+    pub(crate) fn active_count(&self) -> usize {
+        match self.sessions.try_lock() {
+            Ok(sessions) => sessions
+                .values()
+                .filter(|s| match s.child.try_lock() {
+                    Ok(child) => child.end.is_none(),
+                    Err(_) => true,
+                })
+                .count(),
+            Err(_) => MAX_ACTIVE,
+        }
+    }
+    fn disconnect_owned(&self, shutdown_global: bool) -> Result<()> {
         let sessions = self
             .sessions
             .lock()
@@ -897,7 +1019,11 @@ impl Processes {
         }
         self.sessions.lock().unwrap().clear();
         #[cfg(windows)]
-        platform::shutdown_ast_worker();
+        if shutdown_global {
+            platform::shutdown_ast_worker();
+        }
+        #[cfg(not(windows))]
+        let _ = shutdown_global;
         Ok(())
     }
     pub fn is_allowed(&self) -> bool {
@@ -964,6 +1090,10 @@ impl Processes {
             ensure!(
                 self.allowed.is_empty() && self.review_commands.is_empty(),
                 "legacy authority must not be mixed into the OS-account kernel"
+            );
+            ensure!(
+                !self.family_closed.load(Ordering::Acquire),
+                "runtime family admission closed"
             );
             self.cleanup()?;
             match name {
@@ -1114,6 +1244,13 @@ impl Processes {
         result
     }
 
+    /// A signed update may not stop a live owned remote child. An
+    /// unconfirmed child state is busy (fail closed), not permission to exit.
+    pub(crate) fn busy_for_update(&self) -> bool {
+        self.sessions_snapshot()
+            .iter()
+            .any(|s| !matches!(s.refresh(), Ok(Some(_))))
+    }
     fn sessions_snapshot(&self) -> Vec<Arc<Session>> {
         self.sessions.lock().unwrap().values().cloned().collect()
     }
@@ -1189,6 +1326,10 @@ impl Processes {
         os_user: bool,
     ) -> Result<Value> {
         let mut m = self.sessions.lock().unwrap();
+        ensure!(
+            !self.family_closed.load(Ordering::Acquire),
+            "runtime family admission closed"
+        );
         let active = m
             .values()
             .filter(|s| s.child.lock().unwrap().end.is_none())
@@ -1205,7 +1346,7 @@ impl Processes {
         } else {
             platform::spawn(&self.root, cmd)?
         };
-        let output = Arc::new(Output::new());
+        let output = Arc::new(Output::new_for_process(os_user));
         let s = Arc::new(Session {
             pid: id,
             child: Mutex::new(ChildState { child, end: None }),
@@ -1319,6 +1460,77 @@ impl Processes {
             "verbose_timing must be boolean"
         );
         let verbose = boolean(a, "verbose_timing", false)?;
+        if let Some(absolute) = a.get("absoluteOffset") {
+            ensure!(
+                a.get("offset").is_none(),
+                "absoluteOffset and legacy offset are mutually exclusive"
+            );
+            let absolute = absolute
+                .as_u64()
+                .context("absoluteOffset must be a non-negative integer")?;
+            ensure!(
+                s.output.buffer.lock().unwrap().scrollback.enabled(),
+                "absoluteOffset is available only for native process sessions"
+            );
+            let pending = absolute >= s.output.buffer.lock().unwrap().absolute_total();
+            let (end, capped) = if pending && length > 0 {
+                let (end, capped, _) =
+                    s.wait(timeout, self.max_wait_ms, |b| b.absolute_total() > absolute)?;
+                (end, capped)
+            } else {
+                (s.refresh()?, false)
+            };
+            if end.is_some() {
+                s.output.drain_wait()
+            }
+            let mut b = s.output.buffer.lock().unwrap();
+            let p = b.absolute_page(absolute, length);
+            let mut text = format!(
+                "[Reading {} closed lines from absolute line {} ({} closed lines total)]",
+                p.count, p.from, p.total
+            );
+            if let Some((start, end)) = p.gap {
+                text += &format!(
+                    "\n[WARNING: absolute lines {start}..{end} unavailable; next available offset {end}.]"
+                );
+            }
+            if p.archive_status == "unavailable" {
+                text += "\n[WARNING: private scrollback unavailable or disk pressure reached; only the listed available ranges can be read.]";
+            }
+            if b.split_lines > 0 {
+                text += "\n[WARNING: long output lines were split at the per-line limit.]";
+            }
+            if b.read_error {
+                text += "\n[WARNING: an output pipe could not be fully read.]";
+            }
+            text += "\n\n";
+            text += if p.count == 0 {
+                "(No closed output in requested range)"
+            } else {
+                &p.text
+            };
+            if let Some(end) = end {
+                text += &format!(
+                    "\n✅ Process completed with {} (runtime: {:.2}s)",
+                    platform::ending(end.status),
+                    end.at.saturating_duration_since(s.started).as_secs_f64()
+                );
+            } else if let Some(prompt) = b.prompt_kind(None) {
+                text += &format!("\n🔄 {}", waiting_message(id, prompt));
+            }
+            text += &timing(begin, verbose);
+            let mut facts = json!({"pid":id,"absoluteOffset":p.from,"firstAvailableOffset":p.first,"nextAbsoluteOffset":p.next,"availableRanges":p.ranges,"totalClosedLines":p.total,"shownLines":p.count,"outputComplete":p.output_complete,"archiveStatus":p.archive_status});
+            if let Some((start, end)) = p.gap {
+                facts["gap"] = json!({"start":start,"end":end});
+            }
+            facts.as_object_mut().unwrap().extend(
+                wait_fields(capped, self.max_wait_ms)
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            return Ok(response(text, facts));
+        }
         let end = if offset == 0 {
             s.wait(timeout, self.max_wait_ms, |b| b.unread())?.0
         } else {
@@ -1585,6 +1797,74 @@ impl Drop for Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_absolute_offset_gap_and_final_open_line() {
+        let mut b = Buffer::default();
+        b.scrollback = scrollback::Scrollback::native();
+        b.scrollback.simulate_pressure();
+        let line = "x".repeat(1200);
+        for n in 0..1200 {
+            b.append(0, &format!("{n:04}:{line}\n"));
+        }
+        let retained = b.evicted_lines as u64;
+        assert!(retained > 0);
+        let p = b.absolute_page(0, 1);
+        assert_eq!(p.gap, Some((0, retained)));
+        assert_eq!(p.next, retained);
+        assert_eq!(p.ranges, json!([{"start":retained,"end":1200}]));
+        let p = b.absolute_page(retained, 1);
+        assert_eq!(p.text, format!("{retained:04}:{line}"));
+        assert_eq!(p.next, retained + 1);
+        b.append(1, "open");
+        assert_eq!(b.absolute_total(), 1200);
+        assert_eq!(b.absolute_page(1200, 1).count, 0);
+        b.readers = 0;
+        assert_eq!(b.absolute_total(), 1201);
+        assert_eq!(b.absolute_page(1200, 1).text, "open");
+    }
+
+    #[test]
+    #[ignore = "requires ordinary-account native anonymous/private scratch filesystem support"]
+    fn actual_native_scrollback_absolute_closed_lines() {
+        let mut b = Buffer::default();
+        b.scrollback = scrollback::Scrollback::native();
+        let line = "x".repeat(1200);
+        for n in 0..1200 {
+            b.append(0, &format!("{n:04}:{line}\n"));
+        }
+        let archived = b.scrollback.lines();
+        assert!(archived > 0, "native scratch unexpectedly unavailable");
+        assert_eq!(archived, b.evicted_lines as u64);
+        assert!(b.bytes <= MAX_OUTPUT);
+        let _ = b.page(0, 2);
+        let cursor = b.cursor;
+        let p = b.absolute_page(0, 2);
+        assert_eq!(p.text, format!("0000:{line}\n0001:{line}"));
+        assert_eq!(p.next, 2);
+        assert_eq!(p.first, 0);
+        assert_eq!(
+            b.cursor, cursor,
+            "absolute read must not consume legacy cursor"
+        );
+        b.scrollback.simulate_pressure();
+        for n in 1200..2400 {
+            b.append(0, &format!("{n:04}:{line}\n"));
+        }
+        let retained = b.evicted_lines as u64;
+        assert!(retained > archived);
+        let p = b.absolute_page(archived, 1);
+        assert_eq!(p.gap, Some((archived, retained)));
+        assert_eq!(
+            p.ranges,
+            json!([{"start":0,"end":archived},{"start":retained,"end":2400}])
+        );
+        assert_eq!(b.absolute_page(0, 1).text, format!("0000:{line}"));
+        assert_eq!(
+            b.absolute_page(retained, 1).text,
+            format!("{retained:04}:{line}")
+        );
+    }
+
     #[test]
     fn start_timing_trace_is_opt_in_bounded_and_detached_from_raw_buffer() {
         let mut b = Buffer::default();

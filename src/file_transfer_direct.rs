@@ -1,8 +1,12 @@
-//! A single authenticated private-LAN transfer. No internet listener, probing,
-//! persistent socket, path negotiation, or destination commit happens here.
+//! A single authenticated direct transfer. Private LAN and separately
+//! negotiated attested public route; no persistent listener or generic dial.
+//! Destination commit remains solely in the native transfer kernel.
 use crate::{
     file_transfer_kernel::TransferKernel,
-    wire::{DirectEndpoint, DirectStatus},
+    wire::{
+        DirectEndpoint, DirectStatus, PublicDirectEndpoint, public_direct_addresses,
+        public_direct_ip,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{
@@ -271,6 +275,67 @@ fn same_lan(local: IpAddr, peer: IpAddr) -> bool {
         _ => false,
     }
 }
+#[derive(Clone, Copy)]
+enum Route {
+    Lan(IpAddr),
+    Public {
+        local: IpAddr,
+        expected_peer: IpAddr,
+    },
+}
+impl Route {
+    fn local(self) -> IpAddr {
+        match self {
+            Self::Lan(ip) | Self::Public { local: ip, .. } => ip,
+        }
+    }
+    fn admits_peer(self, peer: IpAddr) -> bool {
+        match self {
+            Self::Lan(local) => same_lan(local, peer),
+            Self::Public { expected_peer, .. } => peer == expected_peer,
+        }
+    }
+    fn is_public(self) -> bool {
+        matches!(self, Self::Public { .. })
+    }
+}
+// Public source must actually own the exact independently attested global IP.
+// Destination may bind the ordinary local outbound WSS interface behind NAT;
+// exact attested public egress is enforced by the source, not guessed here.
+fn public_route(local: IpAddr, source: &str, destination: &str, is_source: bool) -> Result<Route> {
+    let (src, dst) = public_direct_addresses(source, destination)
+        .context("public direct peer identity refused")?;
+    if is_source {
+        ensure!(
+            local == src,
+            "public listener must own attested source interface"
+        );
+        return Ok(Route::Public {
+            local,
+            expected_peer: dst,
+        });
+    }
+    ensure!(
+        local.is_ipv4() == src.is_ipv4(),
+        "public direct local address family changed"
+    );
+    let private_outbound = match local {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            ip.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    };
+    ensure!(
+        local == dst || private_outbound,
+        "public destination local interface not eligible"
+    );
+    ensure!(local != src, "public direct cannot dial own interface");
+    Ok(Route::Public {
+        local,
+        expected_peer: src,
+    })
+}
 fn decode_secret(secret: &str) -> Result<[u8; SECRET_BYTES]> {
     ensure!(secret.len() == 43, "invalid direct credential");
     let bytes = URL_SAFE_NO_PAD
@@ -397,8 +462,26 @@ impl Write for TimedSocket {
     }
 }
 fn server_tls() -> Result<(Arc<ServerConfig>, Vec<u8>)> {
-    let rcgen::CertifiedKey { cert, key_pair } =
-        rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
+    server_tls_for(false)
+}
+fn server_tls_for(public: bool) -> Result<(Arc<ServerConfig>, Vec<u8>)> {
+    let (cert, key_pair) = if public {
+        use chrono::{Datelike, Timelike};
+        let now = chrono::Utc::now();
+        let stamp = rcgen::date_time_ymd(now.year(), now.month() as u8, now.day() as u8)
+            + Duration::from_secs(now.num_seconds_from_midnight() as u64);
+        let mut params = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])?;
+        // A short certificate validity window plus one-use retained private
+        // key/listener. Bounded clock skew, no reuse between transfers.
+        params.not_before = stamp - Duration::from_secs(600);
+        params.not_after = stamp + Duration::from_secs(600);
+        let key_pair = rcgen::KeyPair::generate()?;
+        (params.self_signed(&key_pair)?, key_pair)
+    } else {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
+        (cert, key_pair)
+    };
     let der = cert.der().to_vec();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -428,21 +511,30 @@ fn receive<const N: usize>(stream: &mut impl Read) -> Result<[u8; N]> {
     stream.read_exact(&mut buf)?;
     Ok(buf)
 }
-fn accept_peer(
-    listener: &TcpListener,
-    local_ip: IpAddr,
-    control: &WorkerControl,
-) -> Result<TcpStream> {
+fn accept_peer(listener: &TcpListener, route: Route, control: &WorkerControl) -> Result<TcpStream> {
     let deadline = Instant::now() + ACCEPT_TIMEOUT;
+    let mut rejected = 0u8;
     loop {
         control.check()?;
         ensure!(Instant::now() < deadline, "direct connection unavailable");
         match listener.accept() {
             Ok((stream, addr)) => {
-                ensure!(
-                    same_lan(local_ip, addr.ip()),
-                    "direct peer outside local subnet"
-                );
+                if route.is_public() {
+                    if !route.admits_peer(addr.ip()) || stream.local_addr()?.ip() != route.local() {
+                        // An unrelated connect cannot consume the authenticated
+                        // slot or get TLS/data. Bound even invalid accepts.
+                        drop(stream);
+                        rejected = rejected.saturating_add(1);
+                        ensure!(rejected < 8, "public direct peer refused");
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                } else {
+                    ensure!(
+                        route.admits_peer(addr.ip()),
+                        "direct peer outside local subnet"
+                    );
+                }
                 configure_socket(&stream)?;
                 return Ok(stream);
             }
@@ -609,6 +701,26 @@ fn listen_with<T: TransferIo>(
         same_lan(local_ip, local_ip),
         "direct transfer requires private local interface"
     );
+    listen_route(
+        Route::Lan(local_ip),
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        extended,
+    )
+}
+fn listen_route<T: TransferIo>(
+    route: Route,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    secret: &str,
+    kernel: Arc<Mutex<T>>,
+    extended: bool,
+) -> Result<(DirectEndpoint, DirectTask)> {
+    let local_ip = route.local();
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
     lock_meta(&kernel, true, extended)?;
@@ -619,7 +731,11 @@ fn listen_with<T: TransferIo>(
         addr.ip() == local_ip && addr.port() >= 32768,
         "direct ephemeral port unavailable"
     );
-    let (config, der) = server_tls()?;
+    let (config, der) = if route.is_public() {
+        server_tls_for(true)?
+    } else {
+        server_tls()?
+    };
     ensure!(der.len() <= CERT_MAX, "direct certificate too large");
     let offer = DirectEndpoint {
         address: addr.ip().to_string(),
@@ -627,7 +743,7 @@ fn listen_with<T: TransferIo>(
         certificate_der_base64: STANDARD.encode(&der),
     };
     let task = spawn(extended, move |control| {
-        let tcp = accept_peer(&listener, local_ip, control)?;
+        let tcp = accept_peer(&listener, route, control)?;
         let mut tcp = TimedSocket::handshake(tcp, control);
         drop(listener); // exactly one connection, no further listening
         let mut tls = ServerConnection::new(config)?;
@@ -660,6 +776,35 @@ fn connect_with<T: TransferIo>(
             && endpoint.port >= 32768,
         "direct peer outside local subnet"
     );
+    connect_route(
+        Route::Lan(local_ip),
+        transfer_id,
+        source_id,
+        dest_id,
+        endpoint,
+        secret,
+        kernel,
+        extended,
+    )
+}
+fn connect_route<T: TransferIo>(
+    route: Route,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    endpoint: DirectEndpoint,
+    secret: &str,
+    kernel: Arc<Mutex<T>>,
+    extended: bool,
+) -> Result<DirectTask> {
+    let local_ip = route.local();
+    let peer_ip: IpAddr = endpoint.address.parse()?;
+    ensure!(
+        route.admits_peer(peer_ip)
+            && endpoint.address == peer_ip.to_string()
+            && endpoint.port >= 32768,
+        "direct endpoint identity refused"
+    );
     let ids = exact_ids(transfer_id, source_id, dest_id)?;
     let secret = decode_secret(secret)?;
     lock_meta(&kernel, false, extended)?;
@@ -680,7 +825,22 @@ fn connect_with<T: TransferIo>(
     let addr = SocketAddr::new(peer_ip, endpoint.port);
     spawn(extended, move |control| {
         control.check()?;
-        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+        let tcp = if route.is_public() {
+            use socket2::{Domain, Protocol, Socket, Type};
+            let domain = if addr.is_ipv4() {
+                Domain::IPV4
+            } else {
+                Domain::IPV6
+            };
+            let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+            // Bind the exact local address before emitting any packet; no
+            // DNS, wildcard dial, route probing or alternative peer.
+            socket.bind(&SocketAddr::new(local_ip, 0).into())?;
+            socket.connect_timeout(&addr.into(), CONNECT_TIMEOUT)?;
+            TcpStream::from(socket)
+        } else {
+            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?
+        };
         ensure!(
             tcp.peer_addr()? == addr && tcp.local_addr()?.ip() == local_ip,
             "direct peer interface changed"
@@ -786,6 +946,73 @@ pub fn connect_with_capacity(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn listen_public_with_capacity(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    source_address: &str,
+    destination_address: &str,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+    extended: bool,
+) -> Result<(PublicDirectEndpoint, DirectTask)> {
+    let route = public_route(local_ip, source_address, destination_address, true)?;
+    let (endpoint, task) = listen_route(
+        route,
+        transfer_id,
+        source_id,
+        dest_id,
+        secret,
+        kernel,
+        extended,
+    )?;
+    let endpoint = PublicDirectEndpoint {
+        address: endpoint.address,
+        port: endpoint.port,
+        certificate_der_base64: endpoint.certificate_der_base64,
+    };
+    ensure!(
+        endpoint.valid() && public_direct_ip(&endpoint.address) == Some(local_ip),
+        "public offered endpoint refused"
+    );
+    Ok((endpoint, task))
+}
+#[allow(clippy::too_many_arguments)]
+pub fn connect_public_with_capacity(
+    local_ip: IpAddr,
+    transfer_id: Uuid,
+    source_id: Uuid,
+    dest_id: Uuid,
+    source_address: &str,
+    destination_address: &str,
+    endpoint: PublicDirectEndpoint,
+    secret: &str,
+    kernel: Arc<Mutex<TransferKernel>>,
+    extended: bool,
+) -> Result<DirectTask> {
+    let route = public_route(local_ip, source_address, destination_address, false)?;
+    ensure!(
+        endpoint.valid() && endpoint.address == source_address,
+        "public offered endpoint changed"
+    );
+    connect_route(
+        route,
+        transfer_id,
+        source_id,
+        dest_id,
+        DirectEndpoint {
+            address: endpoint.address,
+            port: endpoint.port,
+            certificate_der_base64: endpoint.certificate_der_base64,
+        },
+        secret,
+        kernel,
+        extended,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,6 +1088,317 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
     }
+
+    #[test]
+    fn public_direct_route_requires_exact_attested_interfaces() {
+        let src = "11.11.1.2";
+        let dst = "12.12.2.2";
+        let source = public_route(src.parse().unwrap(), src, dst, true).unwrap();
+        assert!(source.is_public());
+        assert!(source.admits_peer(dst.parse().unwrap()));
+        assert!(!source.admits_peer("12.12.2.3".parse().unwrap()));
+        for bad in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.1.2.3",
+            "172.16.1.2",
+            "192.168.1.2",
+            "100.64.1.2",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "198.18.1.2",
+            "224.1.2.3",
+            "255.255.255.255",
+            "168.63.129.16",
+            "12.12.2.0",
+            "12.12.2.255",
+            "::1",
+            "fe80::1",
+            "fd42::1",
+            "::ffff:11.11.1.2",
+            "2600:100::",
+        ] {
+            assert!(
+                public_route(src.parse().unwrap(), src, bad, true).is_err(),
+                "{bad}"
+            );
+            assert!(
+                public_route(dst.parse().unwrap(), bad, dst, false).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(public_route("11.11.1.3".parse().unwrap(), src, dst, true).is_err());
+        assert!(public_route("10.1.2.3".parse().unwrap(), src, dst, true).is_err());
+        assert!(public_route(dst.parse().unwrap(), src, src, false).is_err());
+        assert!(public_route(dst.parse().unwrap(), "011.11.1.2", dst, false).is_err());
+        for local in [
+            dst,
+            "10.2.1.2",
+            "192.168.99.3",
+            "172.16.2.3",
+            "100.64.0.2",
+            "100.127.255.254",
+        ] {
+            let route = public_route(local.parse().unwrap(), src, dst, false).unwrap();
+            assert!(route.admits_peer(src.parse().unwrap()));
+            assert!(!route.admits_peer("11.11.1.3".parse().unwrap()));
+            assert_eq!(route.local(), local.parse::<IpAddr>().unwrap());
+        }
+        for local in [
+            "12.12.2.3",
+            "127.0.0.1",
+            "169.254.2.3",
+            "100.63.1.2",
+            "100.128.1.2",
+            "fd42::1",
+        ] {
+            assert!(
+                public_route(local.parse().unwrap(), src, dst, false).is_err(),
+                "{local}"
+            );
+        }
+        let src6 = "2600:100::1";
+        let dst6 = "2601:200::2";
+        assert!(public_route(src6.parse().unwrap(), src6, dst6, true).is_ok());
+        assert!(public_route("fd42::9".parse().unwrap(), src6, dst6, false).is_ok());
+        assert!(public_route("10.1.2.3".parse().unwrap(), src6, dst6, false).is_err());
+        assert!(public_route(dst6.parse().unwrap(), "2600:0100::1", dst6, false).is_err());
+    }
+
+    // The driver creates isolated namespaces with only host routes to each
+    // other, then runs this same ignored test binary as a non-root runner
+    // user in each namespace. No public address from this fixture is ever
+    // configured on the runner's ordinary network interfaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "explicit GitHub runner netns fixture; run tests/public_direct_network.py"]
+    fn public_direct_cross_namespace_actor() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::path::Path;
+        const SRC: &str = "11.11.1.2";
+        const DST: &str = "12.12.2.2";
+        const BYTES: usize = CHUNK * 12 + 127;
+        ensure!(
+            std::env::var("GITHUB_ACTIONS")?.as_str() == "true",
+            "isolated GitHub fixture required"
+        );
+        actual_subject(false).context("ordinary fixture account required")?;
+        ensure!(
+            unsafe { libc::geteuid() } != 0,
+            "fixture must not run as root"
+        );
+        let namespace = fs::read_link("/proc/self/ns/net")?;
+        ensure!(
+            namespace == PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_NAMESPACE")?),
+            "fixture network namespace mismatch"
+        );
+        ensure!(
+            namespace != PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_HOST_NAMESPACE")?),
+            "fixture must not run in host namespace"
+        );
+        let routes = fs::read_to_string("/proc/net/route")?;
+        ensure!(
+            !routes
+                .lines()
+                .skip(1)
+                .any(|line| line.split_whitespace().nth(1) == Some("00000000")),
+            "fixture network has a default route"
+        );
+        let role = std::env::var("AIC_PUBLIC_DIRECT_ROLE")?;
+        let case = std::env::var("AIC_PUBLIC_DIRECT_CASE")?;
+        ensure!(
+            matches!(
+                case.as_str(),
+                "success"
+                    | "resume"
+                    | "wrong_cert"
+                    | "wrong_secret"
+                    | "wrong_identity"
+                    | "wrong_peer"
+                    | "cancel"
+                    | "timeout"
+                    | "no_clobber"
+            ),
+            "unknown fixture case"
+        );
+        let coord = PathBuf::from(std::env::var("AIC_PUBLIC_DIRECT_COORD")?).canonicalize()?;
+        let offer_path = coord.join("offer.json");
+        let cancel_path = coord.join("cancelled");
+        let wait_for = |path: &Path| -> Result<()> {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !path.exists() {
+                ensure!(Instant::now() < until, "fixture coordination timeout");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        let data: Vec<u8> = (0..BYTES)
+            .map(|i| ((i * 37 + i / 127) % 256) as u8)
+            .collect();
+        let sha = format!("{:x}", Sha256::digest(&data));
+        let lab = Lab::new()?;
+        let positive = matches!(case.as_str(), "success" | "resume" | "no_clobber");
+        if role == "source" {
+            fs::write(lab.root.join("source.bin"), &data)?;
+            let mut source = TransferKernel::new_with_capacity(&lab.local, true)?;
+            let m = source.open_read("source.bin")?;
+            assert_eq!(m.size, BYTES as u64);
+            assert_eq!(m.sha256, sha);
+            if case == "resume" {
+                assert_eq!(source.read(0, CHUNK as u32)?, data[..CHUNK]);
+            }
+            let source = Arc::new(Mutex::new(source));
+            let (transfer_id, source_id, dest_id, secret) = identity();
+            // The wrong-peer case leaves the actual only available peer at
+            // DST, but attests a different global-shaped address. Listener
+            // must reject its TCP connection before any TLS/data.
+            let expected_dest = if case == "wrong_peer" {
+                "12.12.2.3"
+            } else {
+                DST
+            };
+            let (endpoint, mut task) = listen_public_with_capacity(
+                SRC.parse()?,
+                transfer_id,
+                source_id,
+                dest_id,
+                SRC,
+                expected_dest,
+                &secret,
+                Arc::clone(&source),
+                true,
+            )?;
+            let temporary = coord.join("offer.tmp");
+            fs::write(
+                &temporary,
+                serde_json::to_vec(&serde_json::json!({
+                    "transfer":transfer_id,"source":source_id,"destination":dest_id,
+                    "endpoint":endpoint,"secret":secret,"size":m.size,"sha256":m.sha256
+                }))?,
+            )?;
+            fs::rename(temporary, &offer_path)?;
+            if case == "cancel" {
+                task.cancel()?;
+                assert_eq!(task.status(), DirectStatus::Cancelled);
+                fs::write(&cancel_path, b"cancelled")?;
+                assert_eq!(source.lock().unwrap().status().unwrap().offset, 0);
+                source.lock().unwrap().cancel()?;
+                return Ok(());
+            }
+            let result = wait(&task)?;
+            task.cancel()?;
+            if positive {
+                assert_eq!(result, DirectStatus::Complete);
+                let m = source.lock().unwrap().finish()?;
+                assert_eq!(m.sha256, sha);
+                assert_eq!(m.size, BYTES as u64);
+            } else {
+                assert_eq!(result, DirectStatus::Failed);
+                assert_eq!(source.lock().unwrap().status().unwrap().offset, 0);
+                source.lock().unwrap().cancel()?;
+            }
+        } else if role == "destination" {
+            ensure!(case != "timeout", "timeout case has no destination actor");
+            wait_for(&offer_path)?;
+            if case == "cancel" {
+                wait_for(&cancel_path)?;
+            }
+            let offer: serde_json::Value = serde_json::from_slice(&fs::read(&offer_path)?)?;
+            let transfer_id: Uuid = serde_json::from_value(offer["transfer"].clone())?;
+            let source_id: Uuid = serde_json::from_value(offer["source"].clone())?;
+            let mut dest_id: Uuid = serde_json::from_value(offer["destination"].clone())?;
+            let mut endpoint: PublicDirectEndpoint =
+                serde_json::from_value(offer["endpoint"].clone())?;
+            let mut secret = offer["secret"]
+                .as_str()
+                .context("fixture offer credential missing")?
+                .to_owned();
+            assert_eq!(offer["size"], BYTES as u64);
+            assert_eq!(offer["sha256"].as_str(), Some(sha.as_str()));
+            let mut sink = TransferKernel::new_with_capacity(&lab.local, true)?;
+            sink.open_write("sink.bin", BYTES as u64, &sha, false)?;
+            if case == "resume" {
+                assert_eq!(sink.write(0, &data[..CHUNK])?, CHUNK as u64);
+            }
+            let sink = Arc::new(Mutex::new(sink));
+            if case == "wrong_cert" {
+                endpoint.certificate_der_base64 = STANDARD.encode(server_tls()?.1);
+            }
+            if case == "wrong_secret" {
+                secret = URL_SAFE_NO_PAD.encode([0x99; SECRET_BYTES]);
+            }
+            if case == "wrong_identity" {
+                dest_id = Uuid::new_v4();
+            }
+            let start = Instant::now();
+            let mut task = connect_public_with_capacity(
+                DST.parse()?,
+                transfer_id,
+                source_id,
+                dest_id,
+                SRC,
+                DST,
+                endpoint,
+                &secret,
+                Arc::clone(&sink),
+                true,
+            )?;
+            let result = wait(&task)?;
+            let elapsed = start.elapsed();
+            task.cancel()?;
+            assert!(
+                !lab.root.join("sink.bin").exists(),
+                "direct worker must only stage"
+            );
+            if positive {
+                assert_eq!(result, DirectStatus::Complete);
+                assert_eq!(sink.lock().unwrap().status().unwrap().offset, BYTES as u64);
+                let transferred = BYTES - if case == "resume" { CHUNK } else { 0 };
+                eprintln!(
+                    "PUBLIC_DIRECT_TRANSFER case={case} bytes={transferred} elapsed_ms={:.3} throughput_mib_s={:.3}",
+                    elapsed.as_secs_f64() * 1000.0,
+                    transferred as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64()
+                );
+                if case == "no_clobber" {
+                    fs::write(lab.root.join("sink.bin"), b"existing destination")?;
+                    assert!(sink.lock().unwrap().finish().is_err());
+                    assert_eq!(
+                        fs::read(lab.root.join("sink.bin"))?,
+                        b"existing destination"
+                    );
+                    sink.lock().unwrap().cancel()?;
+                } else {
+                    let m = sink.lock().unwrap().finish()?;
+                    assert_eq!(m.sha256, sha);
+                    assert_eq!(m.size, BYTES as u64);
+                    assert_eq!(fs::read(lab.root.join("sink.bin"))?, data);
+                }
+            } else {
+                assert_eq!(result, DirectStatus::Failed);
+                assert_eq!(sink.lock().unwrap().status().unwrap().offset, 0);
+                if case == "wrong_secret" {
+                    // Model the coordinator falling back to authenticated
+                    // relay chunks on this same staged kernel after join.
+                    let mut k = sink.lock().unwrap();
+                    let mut offset = 0;
+                    for chunk in data.chunks(CHUNK) {
+                        offset = k.write(offset, chunk)?;
+                    }
+                    assert_eq!(offset, BYTES as u64);
+                    assert_eq!(k.finish()?.sha256, sha);
+                    assert_eq!(fs::read(lab.root.join("sink.bin"))?, data);
+                } else {
+                    sink.lock().unwrap().cancel()?;
+                }
+            }
+        } else {
+            bail!("invalid fixture actor");
+        }
+        Ok(())
+    }
+
     #[test]
     fn direct_rejects_public_metadata_and_nonlocal_peers() {
         let local: IpAddr = "192.168.10.12".parse().unwrap();

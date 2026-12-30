@@ -5,6 +5,7 @@ pub mod local_tool_catalog;
 #[cfg(feature = "official-update")]
 pub mod official_update;
 pub mod public_net;
+pub mod runtime_family;
 #[cfg(feature = "tls-client")]
 pub mod tls_client;
 pub mod wire;

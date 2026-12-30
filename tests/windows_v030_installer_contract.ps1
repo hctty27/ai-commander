@@ -54,3 +54,41 @@ $download=$raw.IndexOf('$stage=DownloadPackage',$approval)
 $stop=$raw.IndexOf('if($existing){StopApprovedTrayAfterConsent}',$approval)
 Assert ($approval -gt 0 -and $download -gt $approval -and $stop -gt $download) 'actual canonical update stages package then requests graceful stop only after local confirmation'
 Assert (!$raw.Contains('Stop-Process') -and !$raw.Contains('TerminateProcess') -and !$raw.Contains('.Stop(')) 'no forced task/process termination in candidate setup'
+
+# Parse and execute ONLY the generated future synthetic confirmation helper.
+# Never execute the generated installer body or access an actual release URL.
+if($env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_TEMP){
+ $future=Join-Path $env:RUNNER_TEMP ('aic-warning-fixture-'+[Guid]::NewGuid().ToString('N')+'.ps1')
+ try{
+  @'
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(".github/scripts").resolve()))
+from build_release_channel import pin,render_windows
+artifact={name:pin(("fixture "+name).encode()) for name in ("archive","agent","tray","boot_helper")}
+old=[("v0.3.0","11"*32,1024,"22"*32,1024,True)]
+raw,_=render_windows("v0.4.3",artifact,"ab"*20,old)
+Path(sys.argv[1]).write_bytes(raw)
+'@ | python - $future
+  if($LASTEXITCODE -ne 0){throw 'future synthetic installer generation failed'}
+  $futureText=[IO.File]::ReadAllText($future,[Text.UTF8Encoding]::new($false,$true))
+  $futureTokens=$null;$futureErrors=$null
+  $futureAst=[Management.Automation.Language.Parser]::ParseInput($futureText,[ref]$futureTokens,[ref]$futureErrors)
+  if($futureErrors.Count){foreach($e in $futureErrors){Write-Output ('PARSE '+$e.Extent.StartLineNumber+': '+$e.ErrorId+' '+$e.Message)};throw 'future installer syntax invalid'}
+  $confirm=@($futureAst.FindAll({param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'ConfirmLocalOperation'},$true))
+  if($confirm.Count -ne 1){throw 'future warning helper count mismatch'}
+  . ([ScriptBlock]::Create($confirm[0].Extent.Text))
+  foreach($locale in @('zh','en')){
+   $script:chosenLocale=$locale
+   $warning=if($locale -ceq 'zh'){'可能中断正在执行的任务'}else{'Existing active tasks may be interrupted'}
+   foreach($op in @('INSTALL','UPGRADE','RECOVER','REPAIR')){
+    foreach($answer in @('y','n','')){
+     $global:FixturePrompts=0;$global:FixtureAnswer=$answer;$global:FixtureEof=$false;$accepted=$false
+     try{ConfirmLocalOperation $op;$accepted=$true}catch{}
+     if($global:FixturePrompts -ne 1 -or $accepted -ne ($answer -ceq 'y') -or !$global:FixturePrompt.Contains('[y/N]') -or $global:FixturePrompt.Contains($warning) -ne ($op -cne 'INSTALL')){throw 'future explicit active-task warning confirmation mismatch'}
+    }
+   }
+  }
+  Assert $true 'actual generated future installer PowerShell syntax and single y/N: active-task interruption disclosed in upgrade/recover/repair, not fresh install'
+ }finally{if(Test-Path -LiteralPath $future){Remove-Item -LiteralPath $future -Force}}
+}

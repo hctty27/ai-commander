@@ -316,6 +316,29 @@ pub(crate) fn read_with_prior(
     read_with_prior_bounded(bytes, a, allow_shrink, 1024 * 1024)
 }
 
+// Exact JSON byte accounting, with no temporary serialized cell allocation.
+// The final serializer still enforces the existing response cap and typed
+// numeric/ISO/text-proof rules.
+#[derive(Default)]
+struct PayloadCounter(usize);
+impl std::io::Write for PayloadCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("Excel cell JSON size overflow"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn cell_json_bytes(value: &Value) -> Result<usize> {
+    let mut count = PayloadCounter::default();
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
+}
+
 pub(crate) fn read_with_prior_bounded(
     bytes: &[u8],
     a: &Value,
@@ -349,6 +372,7 @@ pub(crate) fn read_with_prior_bounded(
     let mut pair_places = Vec::new();
     let mut total = 0u64;
     let mut first_row = 1u64;
+    let mut page_shortened = false;
     if !names.is_empty() {
         let (current, dates) = layout_for_read(bytes, &sheet)?;
         let mut start = (1, 1);
@@ -383,18 +407,26 @@ pub(crate) fn read_with_prior_bounded(
         }
         first_row = first - range_start + 1;
         if first <= last && start.1 <= end.1 {
-            let count = (last - first + 1) * (end.1 - start.1 + 1) as u64;
+            let width = (end.1 - start.1 + 1) as u64;
+            // This bounds the page's working set, not the spreadsheet's
+            // total extent. The independent dense calamine guard remains.
+            let max_rows = MAX_CELLS / width;
             ensure!(
-                count <= MAX_CELLS,
-                "Excel read range exceeds preview cell limit; use pagination"
+                max_rows > 0,
+                "Excel row exceeds page cell budget; use a narrower range"
             );
+            let page_last = last.min(first + max_rows - 1);
+            page_shortened = page_last < last;
             let (dates, formulas, mut text_source) = dates.values()?;
             let mut book = open_workbook_auto_from_rs(Cursor::new(bytes))?;
             let data = book.worksheet_range(&sheet)?;
             let mut escape_candidates = BTreeMap::new();
-            let mut escape_places = Vec::new();
-            for r in first..=last {
-                let mut row = Vec::new();
+            // Hold only references to the already validated workbook data,
+            // at most one page of cells. Resolve text corrections before
+            // measuring exact output bytes so earlier successful pages
+            // (including source-proven shrink cases) stay byte-identical.
+            let mut selected = Vec::new();
+            for r in first..=page_last {
                 for c in start.1..=end.1 {
                     let pos = (r as u32, c);
                     let mut p = pos;
@@ -404,67 +436,93 @@ pub(crate) fn read_with_prior_bounded(
                             break;
                         }
                     }
-                    if let Some((serial, epoch)) = dates.get(&p) {
-                        row.push(date_iso(
-                            serial
-                                .parse::<f64>()
-                                .context("invalid numeric Excel date cache")?,
-                            *epoch,
-                        )?);
-                        continue;
-                    }
                     let has_formula = formulas.contains(&p);
                     let value = data.get_value((p.0 - 1, p.1 - 1));
-                    if allow_shrink
+                    if !dates.contains_key(&p)
                         && !has_formula
-                        && p == pos
-                        && !current.merges.iter().any(|(lo, _)| *lo == p)
-                        && let Some(Data::DateTimeIso(s)) = value
-                        && let Some(year) = text_source.iso_year(p, s)
-                    {
-                        iso_places.push((rows.len(), row.len(), year));
-                    }
-                    if !has_formula
                         && let Some(Data::String(s)) = value
                         && text_source.needs_correction(s)
                     {
                         escape_candidates.insert(p, s.as_str());
-                        escape_places.push((rows.len(), row.len(), p));
                     }
-                    row.push(value.map(|v| val(v, has_formula)).unwrap_or_else(|| {
-                        if has_formula {
-                            json!("[object Object]")
-                        } else {
-                            Value::Null
-                        }
-                    }));
+                    selected.push((pos, p, has_formula, value));
                 }
-                rows.push(row);
             }
-            // No ZIP reopen or worksheet reinflation. Ordinary strings
-            // require no extra XML traversal. For selected exceptional text,
-            // inspect the same already validated worksheet and archive.
-            if !escape_candidates.is_empty() {
-                let replacements = text_source.corrections(&escape_candidates);
-                for (r, c, pos) in escape_places {
-                    if let Some(value) = replacements.get(&pos) {
-                        rows[r][c] = match value {
-                            TextCorrection::Paired(value) => {
-                                if allow_shrink {
-                                    pair_places.push((r, c, value.clone()));
+            let replacements = if escape_candidates.is_empty() {
+                BTreeMap::new()
+            } else {
+                // Same already validated archive and worksheet, no new
+                // ZIP inflation. Shared string corrections are Arc-backed.
+                text_source.corrections(&escape_candidates)
+            };
+            let mut payload_bytes = 2usize; // enclosing JSON array
+            'page: for cells in selected.chunks_exact(width as usize) {
+                let mut row = Vec::new();
+                let mut row_iso = Vec::new();
+                let mut row_pairs = Vec::new();
+                let mut row_bytes = 2usize; // enclosing row array
+                for &(pos, p, has_formula, value) in cells {
+                    let v = if let Some((serial, epoch)) = dates.get(&p) {
+                        date_iso(
+                            serial
+                                .parse::<f64>()
+                                .context("invalid numeric Excel date cache")?,
+                            *epoch,
+                        )?
+                    } else {
+                        if allow_shrink
+                            && !has_formula
+                            && p == pos
+                            && !current.merges.iter().any(|(lo, _)| *lo == p)
+                            && let Some(Data::DateTimeIso(s)) = value
+                            && let Some(year) = text_source.iso_year(p, s)
+                        {
+                            row_iso.push((rows.len(), row.len(), year));
+                        }
+                        match replacements.get(&p) {
+                            Some(TextCorrection::Text(value)) => json!(value.as_ref()),
+                            Some(TextCorrection::Null) => Value::Null,
+                            other => {
+                                if allow_shrink && let Some(TextCorrection::Paired(value)) = other {
+                                    row_pairs.push((rows.len(), row.len(), value.clone()));
                                 }
-                                continue;
+                                value.map(|v| val(v, has_formula)).unwrap_or_else(|| {
+                                    if has_formula {
+                                        json!("[object Object]")
+                                    } else {
+                                        Value::Null
+                                    }
+                                })
                             }
-                            TextCorrection::Text(value) => json!(value.as_ref()),
-                            TextCorrection::Null => Value::Null,
-                        };
+                        }
+                    };
+                    let bytes = cell_json_bytes(&v)?;
+                    row_bytes = row_bytes
+                        .saturating_add(usize::from(!row.is_empty()))
+                        .saturating_add(bytes);
+                    if payload_bytes
+                        .saturating_add(usize::from(!rows.is_empty()))
+                        .saturating_add(row_bytes)
+                        > PAYLOAD_LIMIT
+                    {
+                        ensure!(
+                            !rows.is_empty(),
+                            "Excel read response exceeds preview limit"
+                        );
+                        page_shortened = true;
+                        break 'page;
                     }
+                    row.push(v);
                 }
+                payload_bytes += usize::from(!rows.is_empty()) + row_bytes;
+                rows.push(row);
+                iso_places.extend(row_iso);
+                pair_places.extend(row_pairs);
             }
         }
     }
     let count = rows.len() as u64;
-    let pagination = if total <= count {
+    let mut pagination = if total <= count {
         String::new()
     } else if count > 0 {
         format!(
@@ -476,6 +534,12 @@ pub(crate) fn read_with_prior_bounded(
             "\n[No rows returned: row {first_row} is past the end ({total} rows total). Use offset/length to paginate.]"
         )
     };
+    if page_shortened {
+        pagination.push_str(&format!(
+            "\n[Page shortened to fit the response budget. Continue with offset={}.]",
+            first_row + count - 1
+        ));
+    }
     let example = if sheet.chars().any(char::is_whitespace) {
         sheet.as_str()
     } else {
@@ -727,5 +791,51 @@ mod numeric_lexeme_tests {
                 assert_eq!(new_len <= limit, target + growth <= limit);
             }
         }
+    }
+    #[test]
+    fn adaptive_native_workbook_pages_preserve_every_row() {
+        let input: Vec<Vec<Value>> = (0..800)
+            .map(|n| vec![json!(format!("{n:04}-{}", "界".repeat(250)))])
+            .collect();
+        let bytes =
+            crate::excel_edit::write(None, &serde_json::to_string(&input).unwrap(), 1024 * 1024)
+                .unwrap();
+        for allow_shrink in [false, true] {
+            let mut offset = 0usize;
+            let mut combined = Vec::<Vec<Value>>::new();
+            loop {
+                let a = json!({"path":"sheet.xlsx","offset":offset,"length":1000});
+                let result =
+                    read_with_prior_bounded(&bytes, &a, allow_shrink, 1024 * 1024).unwrap();
+                let text = result.value["content"][0]["text"].as_str().unwrap();
+                let (header, payload) = text.split_once("\n\n").unwrap();
+                assert!(payload.len() <= PAYLOAD_LIMIT);
+                let rows: Vec<Vec<Value>> = serde_json::from_str(payload).unwrap();
+                assert!(!rows.is_empty());
+                offset += rows.len();
+                combined.extend(rows);
+                if offset == input.len() {
+                    assert!(!header.contains("Page shortened"));
+                    break;
+                }
+                assert!(offset < input.len());
+                assert!(header.contains(&format!("Continue with offset={offset}.")));
+            }
+            assert_eq!(combined, input);
+        }
+    }
+
+    #[test]
+    fn adaptive_page_still_refuses_one_oversized_row() {
+        let rows = vec![vec![json!("x".repeat(30000)); 20]];
+        let bytes =
+            crate::excel_edit::write(None, &serde_json::to_string(&rows).unwrap(), 1024 * 1024)
+                .unwrap();
+        assert_eq!(
+            read(&bytes, &json!({"path":"sheet.xlsx"}))
+                .unwrap_err()
+                .to_string(),
+            "Excel read response exceeds preview limit"
+        );
     }
 }

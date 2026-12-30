@@ -12,6 +12,7 @@ PREFIX = ROOT / "good"
 MODE = "full_current_account_v1"
 SCENARIOS = ["old", "new"]
 GRACEFUL_STOP = len(sys.argv)==3 and sys.argv[2]=="--tray-graceful-stop"
+if GRACEFUL_STOP: SCENARIOS=["old","idle","new"]
 TRAY_CONTROLLER = GRACEFUL_STOP or (len(sys.argv)==3 and sys.argv[2]=="--tray-controller")
 COMPONENT_UPDATE = len(sys.argv)==3 and sys.argv[2]=="--component-update"
 assert len(sys.argv)==2 or TRAY_CONTROLLER or COMPONENT_UPDATE
@@ -113,7 +114,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             key=self.headers["Sec-WebSocket-Key"]
             accept=base64.b64encode(hashlib.sha1((key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
             self.protocol_version="HTTP/1.1"
-            self.send_response(101);self.send_header("Upgrade","websocket");self.send_header("Connection","Upgrade");self.send_header("Sec-WebSocket-Accept",accept);self.end_headers()
+            self.send_response(101);self.send_header("Upgrade","websocket");self.send_header("Connection","Upgrade");self.send_header("Sec-WebSocket-Accept",accept)
+            if COMPONENT_UPDATE:
+                assert self.headers.get_all("x-aic-official-update-busy")==["official_update_busy_v1"]
+                self.send_header("x-aic-official-update-busy","official_update_busy_v1")
+            self.end_headers()
             self.close_connection=True;self.connection.settimeout(30)
             def read_exact(n):
                 data=self.rfile.read(n)
@@ -181,8 +186,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return result,identifier
             result,_=job("read_file",{"path":"sentinel.txt"})
             assert "UPGRADE-SENTINEL" in "\n".join(x.get("text","") for x in result.get("content",[]))
-            if GRACEFUL_STOP:
-                assert name=="old","no extra runtime generation permitted"
+            if GRACEFUL_STOP and name=="old":
                 owned,_=job("start_process",{"command":"Start-Sleep -Seconds 60","timeout_ms":1000})
                 pid=owned["structuredContent"]["pid"]
                 assert isinstance(pid,int) and pid>0
@@ -193,11 +197,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert self.headers.get_all("x-aic-release-version")==["v0.3.10"]
                 offer=json.loads((LAB/"offer.json").read_text())
                 archive_sha=offer.pop("archive_sha256")
+                owned,_=job("start_process",{"command":"Start-Sleep -Seconds 60","timeout_ms":1000})
+                pid=owned["structuredContent"]["pid"]
+                busy=dict(stamp,**offer,request_id=uid("windows-component-busy"),deadline_unix=int(time.time())+60)
+                send({"type":"official_update_prepare_v1","intent":busy})
+                check(recv()=={"type":"official_update_final_v1","intent":busy,"outcome":"busy"},
+                      "actual signed update refuses while owned Windows process remains active")
+                sessions,_=job("list_sessions",{})
+                assert any(s["pid"]==pid for s in sessions["structuredContent"]["sessions"])
+                job("force_terminate",{"pid":pid})
+                phase["component_busy"]=True;save()
                 intent=dict(stamp,**offer,request_id=uid("windows-component-update"),deadline_unix=int(time.time())+60)
                 send({"type":"official_update_prepare_v1","intent":intent})
                 prepared=recv()
                 check(prepared=={"type":"official_update_prepared_v1","intent":intent,"archive_sha256":archive_sha},
                       "actual Windows runtime prepares exact independently signed Windows archive")
+                blocked=uid("blocked-during-preparation")
+                job("start_process",{"command":"Start-Sleep -Seconds 60","timeout_ms":1000},success=False,job_id=blocked)
+                phase["blocked_during_prepare"]=True;save()
                 send({"type":"official_update_commit_v1","intent":intent,"archive_sha256":archive_sha})
                 marker=LAB.parent/"component-handoff"
                 deadline=time.monotonic()+10
@@ -207,14 +224,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 check(marker.read_text()==intent["request_id"],"actual Windows signed commit and current grant reach exact handoff")
                 result,_=job("read_file",{"path":"sentinel.txt"})
                 assert "UPGRADE-SENTINEL" in "\n".join(x.get("text","") for x in result.get("content",[]))
+                sessions,_=job("list_sessions",{})
+                assert not sessions["structuredContent"]["sessions"]
+                job("start_process",{"command":"Start-Sleep -Seconds 60","timeout_ms":1000},success=False,job_id=blocked)
                 send(struct.pack("!H",4002)+b"synthetic owner disconnect",8)
                 assert recv() is None
                 phase["component_handoff"]=True;save()
                 check(True,"actual Windows runtime remains functional after inert exact signed handoff")
             elif GRACEFUL_STOP:
                 assert recv() is None
-                phase["local_stop"]=True;save()
-                check(True,"actual exact named-stop helper closed the native runtime")
+                if name=="idle":
+                    phase["idle_stop"]=True;save()
+                    check(True,"actual idle-only private control closed the idle native session")
+                else:
+                    assert name=="old"
+                    phase["local_stop"]=True;save()
+                    check(True,"actual exact named-stop helper closed the native runtime")
             elif TRAY_CONTROLLER:
                 if name=="old":
                     until=time.monotonic()+20

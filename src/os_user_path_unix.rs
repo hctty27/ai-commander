@@ -608,9 +608,87 @@ impl TransferTemp {
         Ok(())
     }
 }
+/// Only constructed after a transfer destination's occupied leaf has been
+/// established by the existing held resolver and revalidation. Distinct from
+/// unrelated OS AlreadyExists (for example a staging-name collision).
+#[derive(Debug)]
+pub(crate) struct VerifiedTransferDestinationExists;
+impl std::fmt::Display for VerifiedTransferDestinationExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("verified transfer destination exists")
+    }
+}
+impl std::error::Error for VerifiedTransferDestinationExists {}
+
 impl OsUserPathContext {
+    /// Open a read stream from the exact ordinary file resolved by the
+    /// retained O_PATH guard. A transient replacement of the directory
+    /// entry must not supply bytes even when the original name is restored
+    /// before the final path revalidation.
+    pub(crate) fn open_regular_read(
+        &self,
+        resolved: &ResolvedOsUserPath,
+    ) -> Result<cap_std::fs::File> {
+        self.revalidate(resolved)?;
+        let file = self.open_regular_read_between_validations(resolved)?;
+        self.revalidate(resolved)?;
+        Ok(file)
+    }
+    /// Leaf identity pin for the held one-shot decoder. The caller must
+    /// revalidate the same ResolvedOsUserPath immediately before decoding and
+    /// after decoding before emitting any result. Streaming callers use the
+    /// full checked open_regular_read wrapper above.
+    pub(crate) fn open_regular_read_between_validations(
+        &self,
+        resolved: &ResolvedOsUserPath,
+    ) -> Result<cap_std::fs::File> {
+        ensure!(
+            !resolved.guard.entry && resolved.relative.components().count() == 1,
+            "read requires one resolved regular file leaf"
+        );
+        let expected = resolved
+            .guard
+            .leaf
+            .as_ref()
+            .context("read source missing")?;
+        let expected_meta = expected.metadata()?;
+        ensure!(expected_meta.is_file(), "not an ordinary file");
+        let parent = resolved
+            .guard
+            .handles
+            .last()
+            .context("missing held ancestor")?;
+        let name = CString::new(resolved.relative.as_os_str().as_bytes())?;
+        // Follow no final link: resolve already followed permitted links and
+        // bound their effective ordinary target. Nonblocking avoids hanging
+        // on a replaced FIFO. Check identity before reading any user bytes.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let opened_meta = file.metadata()?;
+        ensure!(
+            opened_meta.is_file()
+                && (opened_meta.dev(), opened_meta.ino())
+                    == (expected_meta.dev(), expected_meta.ino()),
+            "resolved regular read identity changed"
+        );
+        Ok(cap_std::fs::File::from_std(file))
+    }
     pub(crate) fn open_transfer_source(&self, resolved: &ResolvedOsUserPath) -> Result<File> {
         self.revalidate(resolved)?;
+        // The native resolver and revalidation observed an absent entry/tail.
+        // Keep all preceding identity/permission checks; no text inference.
+        if resolved.guard.missing {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "transfer source missing").into());
+        }
         ensure!(
             resolved.relative.components().count() == 1,
             "transfer requires one regular file leaf"
@@ -663,6 +741,25 @@ impl OsUserPathContext {
         resolved: &ResolvedOsUserPath,
     ) -> Result<TransferTemp> {
         self.revalidate(resolved)?;
+        // A multi-component absent tail means its parent was not found.
+        // Do not create directories or classify existing/refused entries as missing.
+        if resolved.guard.missing && resolved.relative.components().count() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "transfer destination parent missing",
+            )
+            .into());
+        }
+        if resolved.relative.components().count() == 1
+            && !resolved.guard.missing
+            && resolved.guard.leaf.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                VerifiedTransferDestinationExists,
+            )
+            .into());
+        }
         ensure!(
             resolved.relative.components().count() == 1 && resolved.guard.missing,
             "transfer destination must be one unoccupied leaf"

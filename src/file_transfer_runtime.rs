@@ -81,6 +81,7 @@ struct Active {
     started: Instant,
     direct: Option<DirectTask>,
     direct_attempted: bool,
+    public_direct_attempted: bool,
 }
 impl Active {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, TransferKernel>> {
@@ -137,6 +138,7 @@ pub(crate) struct TransferRuntime {
     local: ValidatedOsUserLaunch,
     local_ip: Option<IpAddr>,
     direct_allowed: bool,
+    public_direct_allowed: bool,
     extended: bool,
     active: Option<Active>,
     retired: HashMap<Uuid, Option<Reply>>,
@@ -150,12 +152,14 @@ impl TransferRuntime {
         local: &ValidatedOsUserLaunch,
         local_ip: Option<IpAddr>,
         direct_allowed: bool,
+        public_direct_allowed: bool,
         extended: bool,
     ) -> Self {
         Self {
             local: local.clone(),
             local_ip,
             direct_allowed,
+            public_direct_allowed,
             extended,
             active: None,
             retired: HashMap::new(),
@@ -163,6 +167,22 @@ impl TransferRuntime {
             last_request: 0,
             last_transfer: 0,
             retired_order: VecDeque::new(),
+        }
+    }
+    /// Update admission is conservative even if a worker/lock has not
+    /// confirmed cleanup. A failed unopened request holds no file stage.
+    pub(crate) fn busy_for_update(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        if active.direct.is_some() {
+            return true;
+        }
+        match active.kernel.try_lock() {
+            Ok(kernel) => {
+                !kernel.is_finished() && !kernel.is_cancelled() && kernel.status().is_some()
+            }
+            Err(_) => true,
         }
     }
     pub(crate) fn has_active(&self) -> bool {
@@ -227,6 +247,9 @@ impl TransferRuntime {
                 return Err(Code::InvalidRequest);
             }
             if op.is_direct() && !self.direct_allowed {
+                return Err(Code::Unsupported);
+            }
+            if op.is_public_direct() && !self.public_direct_allowed {
                 return Err(Code::Unsupported);
             }
             if matches!(
@@ -301,6 +324,7 @@ impl TransferRuntime {
                     started: Instant::now(),
                     direct: None,
                     direct_attempted: false,
+                    public_direct_attempted: false,
                 });
             }
         }
@@ -436,7 +460,7 @@ impl TransferRuntime {
                             && peer_device_id != ctx.device_id,
                         "direct source role or peer refused"
                     );
-                    if a.direct_attempted {
+                    if a.direct_attempted || a.public_direct_attempted {
                         return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
                     }
                     a.direct_attempted = true;
@@ -472,7 +496,7 @@ impl TransferRuntime {
                             && peer_device_id != ctx.device_id,
                         "direct destination role or peer refused"
                     );
-                    if a.direct_attempted {
+                    if a.direct_attempted || a.public_direct_attempted {
                         return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
                     }
                     a.direct_attempted = true;
@@ -494,6 +518,101 @@ impl TransferRuntime {
                         ctx.transfer_id,
                         peer_device_id,
                         ctx.device_id,
+                        endpoint,
+                        &secret,
+                        Arc::clone(&a.kernel),
+                        self.extended,
+                    ) {
+                        Ok(d) => {
+                            let state = d.status();
+                            a.direct = Some(d);
+                            Reply::DirectState {
+                                state,
+                                offset: a.metadata()?.offset,
+                            }
+                        }
+                        Err(_) => Reply::Error {
+                            code: Code::Unsupported,
+                        },
+                    }
+                }
+                Op::PublicDirectListen {
+                    peer_device_id,
+                    source_address,
+                    destination_address,
+                    secret,
+                } => {
+                    ensure!(
+                        a.role == FileTransferRole::Source
+                            && a.state()? == FileTransferState::Active
+                            && peer_device_id != ctx.device_id
+                            && a.direct.is_none(),
+                        "public direct source role, peer or prior worker refused"
+                    );
+                    if a.public_direct_attempted {
+                        return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
+                    }
+                    a.public_direct_attempted = true;
+                    let Some(ip) = self.local_ip else {
+                        return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
+                    };
+                    match file_transfer_direct::listen_public_with_capacity(
+                        ip,
+                        ctx.transfer_id,
+                        ctx.device_id,
+                        peer_device_id,
+                        &source_address,
+                        &destination_address,
+                        &secret,
+                        Arc::clone(&a.kernel),
+                        self.extended,
+                    ) {
+                        Ok((endpoint, d)) => {
+                            a.direct = Some(d);
+                            Reply::PublicDirectOffered { endpoint }
+                        }
+                        Err(_) => Reply::Error {
+                            code: Code::Unsupported,
+                        },
+                    }
+                }
+                Op::PublicDirectConnect {
+                    peer_device_id,
+                    source_address,
+                    destination_address,
+                    secret,
+                    endpoint,
+                } => {
+                    ensure!(
+                        a.role == FileTransferRole::Destination
+                            && a.state()? == FileTransferState::Active
+                            && peer_device_id != ctx.device_id
+                            && a.direct.is_none(),
+                        "public direct destination role, peer or prior worker refused"
+                    );
+                    if a.public_direct_attempted {
+                        return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
+                    }
+                    a.public_direct_attempted = true;
+                    if cfg!(debug_assertions)
+                        && crate::tls_client::explicit_ca()
+                        && std::env::var("AIC_TEST_FILE_TRANSFER_DIRECT_FAIL")
+                            .ok()
+                            .as_deref()
+                            == Some("1")
+                    {
+                        return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
+                    }
+                    let Some(ip) = self.local_ip else {
+                        return Ok(TransferPacket::error(ctx.clone(), Code::Unsupported));
+                    };
+                    match file_transfer_direct::connect_public_with_capacity(
+                        ip,
+                        ctx.transfer_id,
+                        peer_device_id,
+                        ctx.device_id,
+                        &source_address,
+                        &destination_address,
                         endpoint,
                         &secret,
                         Arc::clone(&a.kernel),
@@ -567,11 +686,19 @@ fn opened(role: FileTransferRole, m: TransferMetadata) -> Reply {
 }
 // Return safe diagnostic categories, never local paths, content or credential material.
 fn error_code(error: &anyhow::Error) -> Code {
-    if error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-    {
-        return Code::PermissionDenied;
+    if let Some(native) = error.downcast_ref::<std::io::Error>() {
+        match native.kind() {
+            std::io::ErrorKind::PermissionDenied => return Code::PermissionDenied,
+            std::io::ErrorKind::NotFound => return Code::NotFound,
+            std::io::ErrorKind::AlreadyExists
+                if native.get_ref().is_some_and(|cause| {
+                    cause.is::<crate::os_user_path::VerifiedTransferDestinationExists>()
+                }) =>
+            {
+                return Code::PendingConflict;
+            }
+            _ => {}
+        }
     }
     let message = format!("{error:#}").to_ascii_lowercase();
     if message.contains("hash") || message.contains("digest") {
@@ -599,5 +726,42 @@ fn error_code(error: &anyhow::Error) -> Code {
         Code::PermissionDenied
     } else {
         Code::IoFailure
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn not_found_requires_typed_native_absence() {
+        let absent = anyhow::Error::new(Error::new(ErrorKind::NotFound, "native absent"))
+            .context("required file or directory");
+        assert_eq!(error_code(&absent), Code::NotFound);
+        let occupied = anyhow::Error::new(Error::new(
+            ErrorKind::AlreadyExists,
+            crate::os_user_path::VerifiedTransferDestinationExists,
+        ))
+        .context("destination preparation");
+        assert_eq!(error_code(&occupied), Code::PendingConflict);
+        let unrelated =
+            anyhow::Error::new(Error::new(ErrorKind::AlreadyExists, "scratch collision"));
+        assert_eq!(error_code(&unrelated), Code::IoFailure);
+        let denied = anyhow::Error::new(Error::new(ErrorKind::PermissionDenied, "not found"))
+            .context("required file or directory");
+        assert_eq!(error_code(&denied), Code::PermissionDenied);
+        assert_eq!(
+            error_code(&anyhow::anyhow!("path not found")),
+            Code::IoFailure
+        );
+        assert_eq!(
+            error_code(&anyhow::anyhow!("protected path refused")),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            error_code(&anyhow::anyhow!("no-clobber destination exists")),
+            Code::PendingConflict
+        );
     }
 }

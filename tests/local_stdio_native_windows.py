@@ -72,6 +72,70 @@ class HeldProcess:
     def close(self):
         if self.handle:kernel32.CloseHandle(self.handle);self.handle=None
 
+def resource_fixture(client,base,control):
+    # This is the real independent native stdio entrypoint under the same OS user.
+    f=base/"resource-large.txt"
+    with f.open("wb") as dst:
+        dst.write(b"start-"+b"a"*1024)
+        dst.seek(270*1024*1024)
+        dst.write(("BEGIN-"+("汉😀"*80)+"-END").encode())
+    t0=time.monotonic()
+    a=client.tool("read_file",{"path":str(f),"streaming":True,"byteOffset":270*1024*1024,"byteLength":32})
+    elapsed=(time.monotonic()-t0)*1000
+    assert a["structuredContent"]["byteOffset"]==270*1024*1024 and a["content"][1]["text"].startswith("BEGIN-")
+    c=a["structuredContent"]["nextCursor"]
+    args={"path":str(f),"streaming":True,"cursor":c,"byteLength":32}
+    b=client.tool("read_file",args)
+    assert client.tool("read_file",args)==b,"same continuation must retry exactly"
+    text=a["content"][1]["text"]+b["content"][1]["text"]
+    while (c:=b["structuredContent"]["nextCursor"]) is not None:
+        b=client.tool("read_file",{"path":str(f),"streaming":True,"cursor":c,"byteLength":32})
+        text+=b["content"][1]["text"]
+    assert text=="BEGIN-"+("汉😀"*80)+"-END"
+    client.tool("read_file",{"path":str(control),"streaming":True},False)
+    client.tool("read_file",{"path":str(f),"streaming":True,"cursor":"2907bd13-9f03-40c5-8798-569629e3de27"},False)
+    check("native 270MiB byte seek, exact Unicode page/retry and protected cursor refusal",True)
+    print("RESOURCE FAR_BYTE_PAGE_MS",round(elapsed,3),flush=True)
+    directory=base/"resource-dir";directory.mkdir()
+    paths=[]
+    for i in range(1101):
+        p=directory/f"entry-{i:04}.txt";p.write_text("ordinary fixture");paths.append(str(p))
+    seen=[]
+    args={"path":str(directory),"streaming":True,"length":128}
+    for _ in range(50):
+        page=client.tool("list_directory",args)
+        m=page["structuredContent"]
+        seen.extend(page["content"][1]["text"].splitlines())
+        if m["isComplete"]:break
+        args["cursor"]=m["nextCursor"]
+    else:raise AssertionError("directory continuation did not finish")
+    assert len(seen)==1101 and len(set(seen))==1101 and m["nextOffset"]==1101
+    check("native directory continuation beyond legacy 1000 entries",True)
+    args={"paths":paths[:80],"offset":0,"length":25}
+    for _ in range(4):
+        page=client.tool("read_multiple_files",args)
+        m=page["structuredContent"];assert m["offset"]==args["offset"]
+        args["offset"]=m["nextOffset"]
+        if m["isComplete"]:break
+    assert args["offset"]==80
+    check("native batch continuation beyond legacy 32 paths",True)
+    # A file larger than the old per-file search cap contains one late match.
+    s=base/"resource-search";s.mkdir()
+    with (s/"big.txt").open("wb") as dst:
+        for _ in range(20000):dst.write(b"ordinary synthetic content only "+b"a"*48+b"\n")
+        dst.write(b"unique_resource_search_tail_abc\n")
+    first=client.tool("start_search",{"path":str(s),"pattern":"unique_resource_search_tail_abc","searchType":"content","streaming":True})
+    sid=first["structuredContent"]["sessionId"];offset=0;found=False;deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        page=client.tool("get_more_search_results",{"sessionId":sid,"offset":offset,"ackOffset":offset,"length":100})
+        m=page["structuredContent"];found|="unique_resource_search_tail_abc" in page["content"][0]["text"]
+        offset=m["nextOffset"]
+        if m["isComplete"] and not m["hasMoreResults"]:break
+        time.sleep(0.03)
+    assert found and m["outcome"]=="completed" and m["totalMatches"]==1
+    client.tool("stop_search",{"sessionId":sid})
+    check("native held streaming content search beyond legacy file cap",True)
+
 class Client:
     def __init__(self,argv,env):
         self.err=tempfile.TemporaryFile()
@@ -172,6 +236,7 @@ try:
                 tools=client.rpc("tools/list")["result"]["tools"]
                 expected={"read_file","read_multiple_files","get_file_info","list_directory","write_file","write_pdf","edit_block","create_directory","move_file","start_process","read_process_output","interact_with_process","list_sessions","list_processes","force_terminate","kill_process","start_search","get_more_search_results","list_searches","stop_search","get_config","set_config_value","get_recent_tool_calls","get_usage_stats"}
                 check("actual 24 native tools, no cloud routing or unsupported local tools",{t["name"] for t in tools}==expected and len(tools)==24 and all("deviceId" not in t["inputSchema"]["properties"] for t in tools))
+                resource_fixture(client,base,control)
                 check("actual full native ordinary account reads outside initial cwd","SYNTHETIC NATIVE STDIO" in result_text(client.tool("read_file",{"path":str(ordinary)})))
                 check("actual relative parent resolution","SYNTHETIC NATIVE STDIO" in result_text(client.tool("read_file",{"path":"../outside-cwd/sentinel.txt"})))
                 check("actual token profile home expansion ignores synthetic env","SYNTHETIC REAL HOME" in result_text(client.tool("read_file",{"path":"~/"+home_sentinel.name})))

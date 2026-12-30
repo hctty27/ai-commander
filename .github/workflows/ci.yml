@@ -91,12 +91,18 @@ jobs:
       - name: Run Agent and protocol tests
         run: |
           cargo test --locked --workspace --all-targets
+          cargo test --locked --lib process::tests::actual_native_scrollback_absolute_closed_lines -- --ignored --nocapture | tee "$RUNNER_TEMP/native-scrollback.txt"
+          grep -F '1 passed' "$RUNNER_TEMP/native-scrollback.txt"
+          cargo test --locked --lib streaming_search_large_directory_over_legacy_visit_cap -- --ignored --nocapture | tee "$RUNNER_TEMP/native-large-search.txt"
+          grep -F '1 passed' "$RUNNER_TEMP/native-large-search.txt"
           cargo build --locked --bins --examples
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Run local stdio prototype suite
         run: python3 tests/local_stdio_prototype.py
+      - name: Actual isolated cross-subnet public TLS native transfer
+        run: python3 tests/public_direct_network.py
 
       - name: Actual disposable ordinary and root local stdio
         shell: bash
@@ -116,7 +122,9 @@ jobs:
             chmod 0644 /run/aic-disposable-root-proof
             runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
             runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/file_transfer_runtime.py /proof/target/debug/agent
+            runuser -u aic-proof -- env HOME=/home/aic-proof PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/file_transfer_runtime.py /proof/target/debug/agent --local-idle
             env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/local_stdio_native_linux.py
+            env HOME=/root PYTHONDONTWRITEBYTECODE=1 python3 /proof/tests/file_transfer_runtime.py /proof/target/debug/agent --local-idle
             rm /run/aic-disposable-root-proof
           '
 

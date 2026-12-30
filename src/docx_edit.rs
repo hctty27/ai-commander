@@ -257,11 +257,16 @@ pub(crate) fn raw_read(bytes: &[u8], offset: i64, length: Option<u64>) -> Result
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     archive_parts(&mut archive)?;
     let pretty = pretty(&read_xml(&mut archive, "word/document.xml")?)?;
-    let lines: Vec<_> = pretty.split('\n').collect();
-    // The source reports the requested positive offset in its status
-    // even when Array.slice returns nothing beyond the last XML line.
-    // Keep slice indices bounded separately from that display offset.
-    let total = lines.len() as u64;
+    raw_page(&pretty, offset, length)
+}
+
+const RAW_PAGE_BYTES: usize = 500_000;
+
+// Count and select the same pretty XML lines as the historical display, but
+// retain only complete lines that fit the reply budget. Reuse offset/length:
+// no new cursor state, no false end-of-file, no oversized response allocation.
+fn raw_page(pretty: &str, offset: i64, length: Option<u64>) -> Result<String> {
+    let total = pretty.split('\n').count() as u64;
     let start_display = if offset < 0 {
         total.saturating_sub(offset.unsigned_abs())
     } else {
@@ -269,21 +274,44 @@ pub(crate) fn raw_read(bytes: &[u8], offset: i64, length: Option<u64>) -> Result
     };
     let start = start_display.min(total) as usize;
     let end = if offset < 0 {
-        lines.len()
+        total as usize
     } else {
         start
-            .saturating_add(length.unwrap_or(lines.len() as u64).min(10000) as usize)
-            .min(lines.len())
+            .saturating_add(length.unwrap_or(total).min(10000) as usize)
+            .min(total as usize)
     };
-    let text = lines[start..end].join("\n");
-    ensure!(text.len() <= 500_000, "DOCX XML response exceeds limit");
-    let end_display = i128::from(start_display) + (end - start) as i128;
-    Ok(format!(
-        "[DOCX XML: lines {start_display}-{} of {} ({} remaining)]\n{text}",
+    let mut page = String::new();
+    let mut count = 0usize;
+    for line in pretty.split('\n').skip(start).take(end - start) {
+        let separator = usize::from(count > 0);
+        if page
+            .len()
+            .saturating_add(separator)
+            .saturating_add(line.len())
+            > RAW_PAGE_BYTES
+        {
+            ensure!(count > 0, "DOCX XML response exceeds limit");
+            break;
+        }
+        if count > 0 {
+            page.push('\n');
+        }
+        page.push_str(line);
+        count += 1;
+    }
+    let end_display = i128::from(start_display) + count as i128;
+    let mut result = format!(
+        "[DOCX XML: lines {start_display}-{} of {} ({} remaining)]\n{page}",
         end_display - 1,
-        lines.len(),
-        lines.len() as i128 - end_display
-    ))
+        total,
+        i128::from(total) - end_display
+    );
+    if count < end - start {
+        result.push_str(&format!(
+            "\n[Page shortened to fit the response budget. Continue with offset={end_display}.]"
+        ));
+    }
+    Ok(result)
 }
 
 // Read the original DOCX outline representation, with raw XML fragments
@@ -671,5 +699,80 @@ mod kb_rounding_tests {
         assert_eq!(size_kb(&"中".repeat(256)), "0.3");
         assert_eq!(size_kb(&"🙂".repeat(128)), "0.3");
         assert_eq!(size_kb(&"🙂".repeat(127)), "0.2");
+    }
+}
+
+#[cfg(test)]
+mod adaptive_raw_page_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_and_past_end_displays_are_unchanged() {
+        let xml = "a\nb\nc";
+        assert_eq!(
+            raw_page(xml, 1, Some(2)).unwrap(),
+            "[DOCX XML: lines 1-2 of 3 (0 remaining)]\nb\nc"
+        );
+        assert_eq!(
+            raw_page(xml, -2, Some(1)).unwrap(),
+            "[DOCX XML: lines 1-2 of 3 (0 remaining)]\nb\nc"
+        );
+        assert_eq!(
+            raw_page(xml, 8, Some(4)).unwrap(),
+            "[DOCX XML: lines 8-7 of 3 (-5 remaining)]\n"
+        );
+        assert_eq!(
+            raw_page("", 0, None).unwrap(),
+            "[DOCX XML: lines 0-0 of 1 (0 remaining)]\n"
+        );
+    }
+
+    #[test]
+    fn valid_large_docx_paginates_complete_xml_lines_with_exact_offsets() {
+        let mut document = String::from(
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
+        );
+        for n in 0..700 {
+            document.push_str(&format!(
+                "<w:p><w:r><w:t>{n:04}{}</w:t></w:r></w:p>",
+                "界".repeat(250)
+            ));
+        }
+        document.push_str("</w:body></w:document>");
+        assert!(document.len() < XML_LIMIT);
+        validate_xml(&document).unwrap();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "word/document.xml",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(document.as_bytes()).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let expected = pretty(&document).unwrap();
+        assert!(expected.len() > RAW_PAGE_BYTES);
+        let mut offset = 0i64;
+        let mut collected = Vec::new();
+        loop {
+            let output = raw_read(&bytes, offset, Some(10000)).unwrap();
+            let (_, body) = output.split_once('\n').unwrap();
+            if let Some((page, hint)) = body
+                .rsplit_once("\n[Page shortened to fit the response budget. Continue with offset=")
+            {
+                let next: i64 = hint.strip_suffix(".]").unwrap().parse().unwrap();
+                assert!(next > offset);
+                assert!(page.len() <= RAW_PAGE_BYTES);
+                assert_eq!(page.split('\n').count() as i64, next - offset);
+                collected.push(page.to_owned());
+                offset = next;
+            } else {
+                assert!(body.len() <= RAW_PAGE_BYTES);
+                collected.push(body.to_owned());
+                break;
+            }
+        }
+        assert_eq!(collected.join("\n"), expected);
+        assert!(raw_page(&"x".repeat(RAW_PAGE_BYTES + 1), 0, Some(1)).is_err());
     }
 }

@@ -11,7 +11,7 @@ mod platform;
 mod platform;
 #[cfg(windows)]
 pub(crate) use platform::WindowsOsUserTextOrigin;
-pub(crate) use platform::{OsUserPathContext, TransferTemp};
+pub(crate) use platform::{OsUserPathContext, TransferTemp, VerifiedTransferDestinationExists};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OsUserPathIntent {

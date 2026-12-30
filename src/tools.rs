@@ -2200,6 +2200,12 @@ impl Executor {
         };
         let ext = match resolved.as_deref() {
             Some(target) => file_view::ordinary_held_read_extension(&p, target),
+            None if cfg!(target_os = "linux")
+                && held.is_some()
+                && self.bound_os_user_path.is_some() =>
+            {
+                file_view::ordinary_held_read_extension(&p, &p)
+            }
             None => file_view::ordinary_read_extension(dispatch),
         };
         let read_bytes = |file, max| match file {

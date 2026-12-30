@@ -429,6 +429,8 @@ enum OsUserOperation {
     Resume,
     #[cfg(windows)]
     ResumeStdin,
+    #[cfg(windows)]
+    ResumeIdlePipe,
     Probe,
 }
 #[cfg(any(target_os = "linux", windows))]
@@ -440,6 +442,8 @@ impl OsUserOperation {
             Self::Resume => Some(RuntimeMode::Resume),
             #[cfg(windows)]
             Self::ResumeStdin => Some(RuntimeMode::ResumeStdin),
+            #[cfg(windows)]
+            Self::ResumeIdlePipe => Some(RuntimeMode::ResumeIdlePipe),
             Self::Probe => Some(RuntimeMode::Probe),
             _ => None,
         }
@@ -610,6 +614,10 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("--set-installer-locale") => install_windows::set_installer_locale(&args[2..]),
         Some("remote") => {
+            #[cfg(target_os = "linux")]
+            if args.get(2).is_some_and(|arg| arg == "--stop-if-idle") {
+                return ai_commander::linux_idle_control::stop_if_idle(&args[3..]);
+            }
             if let Some(operation) = match args.get(2).map(String::as_str) {
                 Some("--allow-web-updates") => Some(OsUserOperation::WebUpdates(true)),
                 Some("--disable-web-updates") => Some(OsUserOperation::WebUpdates(false)),
@@ -648,7 +656,9 @@ fn main() -> Result<()> {
                     OsUserOperation::Runtime => "expected remote --run-os-user --prefix ABS",
                     OsUserOperation::Resume => "expected remote --resume-os-user --prefix ABS",
                     #[cfg(windows)]
-                    OsUserOperation::ResumeStdin => unreachable!(),
+                    OsUserOperation::ResumeStdin | OsUserOperation::ResumeIdlePipe => {
+                        unreachable!()
+                    }
                     OsUserOperation::Probe => "expected remote --probe-os-user-ready --prefix ABS",
                 };
                 #[cfg(windows)]
@@ -664,6 +674,11 @@ fn main() -> Result<()> {
                         OsUserOperation::RepairPairStdin
                     };
                     (op, &args[3..5])
+                } else if operation == OsUserOperation::Resume
+                    && args.len() == 6
+                    && args[5] == "--idle-control-pipe"
+                {
+                    (OsUserOperation::ResumeIdlePipe, &args[3..5])
                 } else {
                     (operation, &args[3..])
                 };

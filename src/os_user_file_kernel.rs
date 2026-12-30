@@ -631,6 +631,16 @@ fn held_read_local_typed(
         return view.read_local_with_file(args, allow_shrink, Some(file));
     }
     if !resolved.parent.metadata(p)?.is_dir() {
+        #[cfg(target_os = "linux")]
+        {
+            // Both held single and held batch paths revalidate this exact
+            // operand before constructing the view and after decoding,
+            // before emitting bytes. Avoid repeating both full ancestor/
+            // control-tree validations inside the leaf identity open.
+            let file = ctx.open_regular_read_between_validations(resolved)?;
+            return view.read_local_with_file(args, allow_shrink, Some(file));
+        }
+        #[cfg(not(target_os = "linux"))]
         return view.read_local_typed(args, allow_shrink);
     }
     if let Some(value) = args.get("isUrl") {
@@ -1314,6 +1324,66 @@ mod tests {
             );
         }
         println!("ACTUAL_HELD_DISJOINT_HOME_ALIAS_READ_OK");
+        // Exercise a real ordinary file above the prior whole-text boundary
+        // via the actual held executor, without allocating a file-sized buffer.
+        let large_path = cwd.join("large-held.txt");
+        {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::new(fs::File::create(&large_path)?);
+            let row = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n";
+            for _ in 0..200_000 {
+                writer.write_all(row)?;
+            }
+            writer.write_all(b"LAST-LARGE-HELD\n")?;
+            writer.flush()?;
+        }
+        assert!(fs::metadata(&large_path)?.len() > 10 * 1024 * 1024);
+        let first_page = output(&ok_result(
+            "read_file",
+            json!({"path":large_path,"offset":0,"length":1}),
+        )?);
+        assert!(first_page.contains("0123456789abcdefghijklmnopqrstuvwxyz"));
+        let last_page = output(&ok_result(
+            "read_file",
+            json!({"path":large_path,"offset":-1,"length":1}),
+        )?);
+        assert!(last_page.contains("LAST-LARGE-HELD"));
+        #[cfg(target_os = "linux")]
+        {
+            let pin = ctx.resolve(&large_path, OsUserPathIntent::Target)?;
+            let saved = cwd.join("large-held-saved.txt");
+            fs::rename(&large_path, &saved)?;
+            fs::write(&large_path, b"not the resolved inode")?;
+            assert!(ctx.open_regular_read(&pin).is_err());
+            // The optimized one-shot path still refuses a transient
+            // replacement even if the caller's initial check preceded it.
+            assert!(ctx.open_regular_read_between_validations(&pin).is_err());
+            fs::remove_file(&large_path)?;
+            fs::rename(&saved, &large_path)?;
+
+            // The read capability remains tied to the original inode even
+            // if the name is transiently replaced after opening the stream.
+            let mut opened = ctx.open_regular_read(&pin)?;
+            fs::rename(&large_path, &saved)?;
+            fs::write(&large_path, b"not the resolved inode")?;
+            let mut first = [0u8; 10];
+            std::io::Read::read_exact(&mut opened, &mut first)?;
+            assert_eq!(&first, b"0123456789");
+            assert!(ctx.revalidate(&pin).is_err());
+            fs::remove_file(&large_path)?;
+            fs::rename(&saved, &large_path)?;
+            ctx.revalidate(&pin)?;
+            drop(opened);
+
+            let ordinary_link = cwd.join("large-held-link.txt");
+            fs::hard_link(&large_path, &ordinary_link)?;
+            let ordinary_pin = ctx.resolve(&ordinary_link, OsUserPathIntent::Target)?;
+            assert!(ctx.open_regular_read(&ordinary_pin).is_ok());
+            fs::remove_file(ordinary_link)?;
+        }
+        fs::remove_file(&large_path)?;
+        println!("ACTUAL_HELD_LARGE_PAGE_AND_NATIVE_READ_PIN_OK");
+
         let ordinary = json!({"paths":["sentinel.txt","sentinel.txt"]});
         assert_eq!(
             ok_result("read_multiple_files", ordinary.clone())?,

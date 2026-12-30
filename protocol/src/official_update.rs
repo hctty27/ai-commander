@@ -19,6 +19,9 @@ use uuid::Uuid;
 
 pub const UPDATE_HEADER: &str = "x-aic-update-protocol";
 pub const UPDATE_VERSION: &str = "signed_update_v1";
+/// Optional explicit busy rejection; old peers continue receiving Rejected.
+pub const UPDATE_BUSY_HEADER: &str = "x-aic-official-update-busy";
+pub const UPDATE_BUSY_VERSION: &str = "official_update_busy_v1";
 // Trusted release identity is selected at build time, never by a remote peer.
 pub const OFFICIAL_ORIGIN: &str = match option_env!("AIC_RELEASE_ORIGIN") {
     Some(value) => checked_origin(value),
@@ -423,6 +426,7 @@ pub struct UpdateIntent {
 pub enum UpdateOutcome {
     Installed,
     Rejected,
+    Busy,
     Failed,
     Interrupted,
 }
@@ -1086,5 +1090,21 @@ mod tests {
         value["command"] = json!("arbitrary");
         assert!(parse_update_frame(&serde_json::to_vec(&value).unwrap()).is_err());
         assert!(parse_update_frame(&vec![0; MAX_UPDATE_FRAME + 1]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod busy_outcome_tests {
+    use super::*;
+    #[test]
+    fn busy_outcome_is_additive_to_legacy_v1() {
+        assert_eq!(
+            serde_json::to_string(&UpdateOutcome::Busy).unwrap(),
+            "\"busy\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UpdateOutcome::Rejected).unwrap(),
+            "\"rejected\""
+        );
     }
 }

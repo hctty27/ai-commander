@@ -158,6 +158,35 @@ def render_linux(version, artifact, old_hashes):
             printf '%s\\n' 'If needed, append the CLI PATH to safe Bash startup files for this account only; existing commands are not overridden.' >/dev/tty || fail 'Local terminal required.'
         fi
     fi""")
+    if numbers(version) >= numbers("v0.4.3"):
+        # Future installers never interrupt an active previous runtime.
+        # The installed exact executable owns the serialized local idle
+        # decision. Earlier agents cannot answer this operation: require
+        # an explicit local stop, never fall back to signalling the service.
+        text = replace_exact(text, """    # Release the native runtime lock through its own TERM handler. Do not
+    # use systemctl stop (which can force-kill on timeout) or any SIGKILL.
+    if ! admin systemctl kill --signal=SIGTERM --kill-who=main ai-commander.service; then
+        existing_stopped && return 0
+        return 1
+    fi""", """    # Stop only after the native exact same-account runtime atomically
+    # acknowledges idle admission closure. The timeout applies only to
+    # the local helper process, never the running service.
+    idle_ack=$(timeout --foreground --signal=TERM 8s "$installed" remote --stop-if-idle --prefix "$prefix" --pid "$pid" --start-ticks "$stamp") || return 1
+    [ "$idle_ack" = "Verified local runtime idle stop accepted." ] || return 1""")
+        text = replace_exact(text, 'Keep pairing and permissions; gracefully restart only the verified running service.',
+                             'Keep pairing and permissions; stop the verified service only when idle, then restart it after a successful upgrade.')
+        text = replace_exact(text, '保留配对和权限；仅优雅停止并恢复当前已验证服务。',
+                             '保留配对和权限；仅在当前已验证服务空闲时停止，更新成功后恢复。')
+        old_upgrade = 'The verified service did not stop gracefully. No upgrade performed; stop it locally before retrying.'
+        old_repair = 'The verified service did not stop gracefully; no pairing repair performed.'
+        idle_failure = 'AI Commander is busy or safe local idle stop is unavailable. Retry after tasks finish. Older Agents require an explicit local administrator stop (systemctl stop ai-commander.service); after upgrading, start it locally if needed (systemctl start ai-commander.service). No upgrade or repair performed.'
+        text = replace_exact(text, old_upgrade, idle_failure)
+        text = replace_exact(text, old_repair, idle_failure)
+        zh_case = f"""          '{idle_failure}')
+            printf '%s\\n' 'AI Commander 正在执行任务，或当前版本不支持安全空闲停止。任务完成后重试；旧版本请先以本地管理员权限执行 systemctl stop ai-commander.service，再升级并按需执行 systemctl start ai-commander.service。未执行升级或修复。' >&2 ;;
+"""
+        text = replace_exact(text, "          *) printf '操作未完成：%s\\n' \"$*\" >&2 ;;",
+                             zh_case + "          *) printf '操作未完成：%s\\n' \"$*\" >&2 ;;")
     # Preserve every already-published renderer snapshot (including the
     # historical fixture hashes). Only future Linux versions normalize the
     # footer for installed v0.3.8/v0.3.10 clients' exact ")\n" shape gate.
@@ -302,6 +331,18 @@ def render_windows(version, artifact, source, old):
         text = replace_exact(text, "Relay='https://ai-commander.hcsi.cc'", f"Relay='{RELEASE_ORIGIN}'")
     if numbers(version) >= numbers("v0.3.4"):
         text = add_windows_legacy_acl_migration(text)
+    if numbers(version) >= numbers("v0.4.3"):
+        # The legacy named tray-stop helper is NOT an idle acknowledgement.
+        # Keep a single explicit local confirmation; never label this path
+        # a task-safe stop or silently force unattended execution.
+        text = replace_exact(text,
+            """ Say 'Existing device name, local consent and authorization scope are retained. Exact compatible tray stops safely only after confirmation; no forced stop or automatic revocation.' '保留原设备名称、本机同意及授权范围。仅在确认后安全停止兼容托盘，不强制结束进程或自动撤销配对。'""",
+            """ Say 'Existing device name, local consent and authorization are retained. Manual setup cannot independently verify that tasks are idle. Use tray Exit first (new tray refuses while busy). Continuing explicitly allows the compatible tray to stop and may interrupt active work; no automatic revocation.' '保留原设备名称、本机同意及授权范围。手动安装无法独立确认任务是否空闲，建议先在托盘选择退出（新版有任务时会拒绝退出）。继续即明确允许停止兼容托盘，可能中断正在执行的任务；不会自动撤销配对。'""")
+        text = replace_exact(text,
+            """ $answer=Read-Host (L "Continue $operation? Official signed web updates are on by default (keeps existing setting). Enter cancels [y/N]" "继续${operationZh}？默认允许官方签名网页更新（保留已有设置），回车取消 [y/N]")""",
+            """ $stopWarningEn=if($operation -ceq 'INSTALL'){''}else{' Existing active tasks may be interrupted; choose y only if you accept stopping them.'}
+ $stopWarningZh=if($operation -ceq 'INSTALL'){''}else{' 可能中断正在执行的任务；仅在同意停止时输入 y。'}
+ $answer=Read-Host (L "Continue $operation?${stopWarningEn} Official signed web updates are on by default (keeps existing setting). Enter cancels [y/N]" "继续${operationZh}？${stopWarningZh}默认允许官方签名网页更新（保留已有设置），回车取消 [y/N]")""")
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 

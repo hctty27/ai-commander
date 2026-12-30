@@ -31,6 +31,7 @@ mod gui {
     use sha2::{Digest, Sha256};
     use std::{
         cell::{Cell, RefCell},
+        fs::File,
         io::{Read, Write},
         os::windows::process::CommandExt,
         path::{Path, PathBuf},
@@ -39,7 +40,7 @@ mod gui {
         rc::Rc,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicU8, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -94,6 +95,7 @@ mod gui {
     const REPAIR: usize = 4;
     const CHECK_PAIR: usize = 5;
     const CHECK_UPDATE: usize = 6;
+    const FORCE_EXIT: usize = 7;
     const PAIR_ACTION: usize = 106;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CONNECTING: u8 = 0;
@@ -609,11 +611,36 @@ mod gui {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                if let Some(status) = &status {
+                if status.is_some() || cfg!(test) {
                     for &b in &chunk[..n] {
                         if b == b'\n' {
                             if !oversized {
-                                update_from_line(&line, status);
+                                if let Some(status) = &status {
+                                    update_from_line(&line, status);
+                                }
+                                #[cfg(test)]
+                                {
+                                    // Fixture-only, fixed diagnostic codes;
+                                    // never copy arbitrary child output or credentials.
+                                    let filtered = [
+                                        "private tray pipe process binding unavailable",
+                                        "native controller parent identity unavailable",
+                                        "control endpoint was not connected by the launching controller",
+                                        "cannot isolate private tray control handle",
+                                        "cannot isolate inherited tray control handle",
+                                        "private tray control endpoint is not a pipe",
+                                        "private tray control endpoint does not support bounded nonblocking I/O",
+                                        "local runtime stop",
+                                    ];
+                                    for (i, diagnostic) in filtered.iter().enumerate() {
+                                        if line
+                                            .windows(diagnostic.len())
+                                            .any(|x| x == diagnostic.as_bytes())
+                                        {
+                                            eprintln!("AIC_TRAY_FIXTURE_CHILD_DIAGNOSTIC={i}");
+                                        }
+                                    }
+                                }
                             }
                             line.clear();
                             oversized = false;
@@ -787,12 +814,94 @@ mod gui {
         Code(String),
         Cancelling,
     }
+    use ai_commander::tray_idle_control::{self, Outcome as IdleOutcome, Request as IdleRequest};
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum IdleNotice {
+        Pending,
+        Busy,
+        Unconfirmed,
+    }
+    struct RuntimeControl {
+        writer: File,
+        closing: Arc<AtomicBool>,
+        reply: Arc<Mutex<Option<(IdleRequest, IdleOutcome)>>>,
+        sequence: u64,
+        pending: Option<IdleRequest>,
+    }
+    impl RuntimeControl {
+        fn new(writer: File) -> Result<Self> {
+            let mut reader = tray_idle_control::clone_endpoint(&writer)?;
+            let closing = Arc::new(AtomicBool::new(false));
+            let reply = Arc::new(Mutex::new(None));
+            let close = closing.clone();
+            let result = reply.clone();
+            thread::Builder::new()
+                .name("aic-tray-control-replies".into())
+                .spawn(move || {
+                    while let Ok(Some(frame)) =
+                        tray_idle_control::read_frame(&mut reader, || close.load(Ordering::Acquire))
+                    {
+                        if let Some(reply) = tray_idle_control::read_reply(&frame) {
+                            *result.lock().unwrap() = Some(reply);
+                        }
+                    }
+                })?;
+            Ok(Self {
+                writer,
+                closing,
+                reply,
+                sequence: 0,
+                pending: None,
+            })
+        }
+        fn request(&mut self) -> Result<()> {
+            ensure!(self.pending.is_none(), "Idle stop already pending");
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .context("Idle request sequence exhausted")?;
+            let request = IdleRequest::new(self.sequence).context("Invalid idle request")?;
+            let bytes = request.bytes();
+            ensure!(
+                self.writer.write(&bytes)? == bytes.len(),
+                "Idle stop request not delivered"
+            );
+            self.pending = Some(request);
+            Ok(())
+        }
+        fn poll(&mut self) -> Option<IdleOutcome> {
+            let pending = self.pending?;
+            if let Some((request, outcome)) = self.reply.lock().unwrap().take() {
+                if request == pending {
+                    self.pending = None;
+                    return Some(outcome);
+                }
+            }
+            if pending.expired_after(750) {
+                self.pending = None;
+                return Some(IdleOutcome::Expired);
+            }
+            None
+        }
+        fn force(mut self) {
+            let _ = self.writer.write(&IdleRequest::force_bytes());
+            // Closing *both* owned endpoints is the authenticated orphan
+            // path, even if a force frame was not completely delivered.
+            self.closing.store(true, Ordering::Release);
+        }
+    }
+    impl Drop for RuntimeControl {
+        fn drop(&mut self) {
+            self.closing.store(true, Ordering::Release);
+        }
+    }
     struct Controller {
         prefix: Rc<WindowsInstallPrefix>,
         launch: Launch,
         instance: Instance,
         child: Option<Child>,
-        stop: Option<ChildStdin>,
+        stop: Option<RuntimeControl>,
+        idle_notice: Option<IdleNotice>,
         status: Arc<AtomicU8>,
         shown: u8,
         exiting: bool,
@@ -819,6 +928,7 @@ mod gui {
                 instance,
                 child: None,
                 stop: None,
+                idle_notice: None,
                 status: Arc::new(AtomicU8::new(STOPPED)),
                 shown: CONNECTING,
                 exiting: false,
@@ -859,12 +969,13 @@ mod gui {
             let held = prefix.verify_service_executable(&launch.sha256)?;
             let operation = prefix.lock_dormant_pair(true, &launch_guard)?;
             drop(operation);
+            let (pipe, child_pipe) = tray_idle_control::connected_pair(prefix.owner_sid())?;
             let mut child = Command::new(prefix.path().join("agent.exe"))
                 .args(["remote", "--resume-os-user", "--prefix"])
                 .arg(prefix.path())
-                .arg("--stop-on-stdin")
+                .arg("--idle-control-pipe")
                 .current_dir(prefix.path())
-                .stdin(Stdio::piped())
+                .stdin(child_pipe)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW)
@@ -872,16 +983,16 @@ mod gui {
                 .context("Could not start the exact installed native agent.")?;
             drop(held);
             let status = Arc::new(AtomicU8::new(CONNECTING));
-            let stop = child.stdin.take();
+            let stop = RuntimeControl::new(pipe)?;
             if let Some(stdout) = child.stdout.take() {
                 drain(stdout, Some(status.clone()));
             }
             if let Some(stderr) = child.stderr.take() {
                 drain(stderr, None);
             }
-            ensure!(stop.is_some(), "Native owned-stop pipe unavailable.");
             self.child = Some(child);
-            self.stop = stop;
+            self.stop = Some(stop);
+            self.idle_notice = None;
             self.status = status;
             Ok(())
         }
@@ -942,14 +1053,43 @@ mod gui {
             if self.child.is_some() {
                 self.status.store(STOPPING, Ordering::Release);
                 record_status(&self.prefix, 19, STOPPING);
-                if let Some(mut stop) = self.stop.take() {
-                    let _ = stop.write_all(b"STOP\n");
-                    drop(stop);
+                if let Some(stop) = self.stop.take() {
+                    stop.force();
                 }
+            }
+        }
+        fn request_idle_exit(&mut self) {
+            if self.exiting {
+                return;
+            }
+            if self.confirm.is_some()
+                || self.pending.is_some()
+                || self.control.is_some()
+                || self.update_handoff.is_some()
+            {
+                self.idle_notice = Some(IdleNotice::Busy);
+                return;
+            }
+            if self.child.is_none() {
+                self.request_exit();
+                return;
+            }
+            if let Some(stop) = self.stop.as_mut() {
+                if stop.pending.is_some() {
+                    return;
+                }
+                self.idle_notice = Some(if stop.request().is_ok() {
+                    IdleNotice::Pending
+                } else {
+                    IdleNotice::Unconfirmed
+                });
+            } else {
+                self.idle_notice = Some(IdleNotice::Unconfirmed);
             }
         }
         fn request_exit(&mut self) {
             self.exiting = true;
+            self.idle_notice = None;
             self.confirm = None;
             self.pending = None;
             self.stop_runtime();
@@ -962,6 +1102,7 @@ mod gui {
         }
         fn can_pair_action(&self, action: PairAction) -> bool {
             !self.exiting
+                && self.idle_notice != Some(IdleNotice::Pending)
                 && self.confirm.is_none()
                 && self.pending.is_none()
                 && self.control.is_none()
@@ -1030,6 +1171,21 @@ mod gui {
             PairView::Idle(self.pair)
         }
         fn tick(&mut self) {
+            if !self.exiting {
+                if let Some(outcome) = self.stop.as_mut().and_then(RuntimeControl::poll) {
+                    self.idle_notice = match outcome {
+                        IdleOutcome::Accepted => {
+                            // Native runtime already committed to a clean
+                            // stop; send no force and preserve exact child.
+                            self.exiting = true;
+                            self.status.store(STOPPING, Ordering::Release);
+                            None
+                        }
+                        IdleOutcome::Busy => Some(IdleNotice::Busy),
+                        IdleOutcome::Expired => Some(IdleNotice::Unconfirmed),
+                    };
+                }
+            }
             if !self.exiting && take_stop_request(&self.instance) {
                 // Do not interrupt an in-flight explicit pairing mutation
                 // or confirmation. The installer waits and falls back to
@@ -1056,12 +1212,22 @@ mod gui {
             if let Some(child) = self.child.as_mut() {
                 match child.try_wait() {
                     Ok(Some(code)) => {
+                        // The child may exit just before the dedicated reader
+                        // observes its buffered Accepted reply. Preserve the
+                        // exact child/control identity until the bounded
+                        // pending reply is consumed or its deadline passes.
+                        if !self.exiting
+                            && self.stop.as_ref().is_some_and(|ctl| ctl.pending.is_some())
+                        {
+                            return;
+                        }
                         self.status.store(
                             if code.success() { STOPPED } else { FAILED },
                             Ordering::Release,
                         );
                         self.child = None;
                         self.stop = None;
+                        self.idle_notice = None;
                         runtime_ended = true;
                         use ai_commander::auto_update::{
                             self, TRAY_RECOVER_EXIT_CODE, TRAY_UPDATE_EXIT_CODE,
@@ -1427,6 +1593,29 @@ mod gui {
         let handles = PANEL.with(|slot| slot.borrow().as_ref().map(|p| (p.state, p.detail, p.zh)));
         if let Some((state, detail, zh)) = handles {
             let (label, description) = panel_text(status, zh);
+            let notice = CONTROLLER.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|c| c.as_ref().and_then(|c| c.idle_notice))
+            });
+            let description = match notice {
+                Some(IdleNotice::Pending) => choose(
+                    zh,
+                    "Checking whether work is active. No force stop requested.",
+                    "正在检查是否有任务；不会强制退出。",
+                ),
+                Some(IdleNotice::Busy) => choose(
+                    zh,
+                    "Work is active. Retry Exit when idle, or explicitly choose Force exit.",
+                    "仍有任务运行。空闲时重试退出，或明确选择强制退出。",
+                ),
+                Some(IdleNotice::Unconfirmed) => choose(
+                    zh,
+                    "Exit not confirmed. Retry manually when idle; no delayed stop is scheduled.",
+                    "未确认退出。空闲时手动重试，不会延迟自动退出。",
+                ),
+                None => description,
+            };
             unsafe {
                 SetWindowTextW(state, wide(label).as_ptr());
                 SetWindowTextW(detail, wide(description).as_ptr());
@@ -2263,6 +2452,7 @@ mod gui {
             eprintln!("AIC_TRAY_PANEL_CREATION_REFUSED");
         } else {
             let view = CONTROLLER.with(|slot| slot.borrow().as_ref().map(Controller::view));
+            update_panel(status.unwrap_or(FAILED));
             if let Some(view) = view {
                 update_pair_panel(&view);
             }
@@ -2279,6 +2469,24 @@ mod gui {
             }
         });
         show_status(hwnd);
+    }
+    fn begin_idle_exit(hwnd: HWND) {
+        let finished = CONTROLLER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(c) = slot.as_mut() {
+                c.request_idle_exit();
+                c.exiting && c.idle()
+            } else {
+                true
+            }
+        });
+        if finished {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+        } else {
+            show_status(hwnd);
+        }
     }
     fn begin_exit(hwnd: HWND) {
         let finished = CONTROLLER.with(|slot| {
@@ -2368,6 +2576,11 @@ mod gui {
             ensure!(!menu.is_null(), "Could not create tray menu.");
             let status = wide(choose(zh, "Status", "查看状态"));
             let exit = wide(choose(zh, "Exit AI Commander", "退出 AI Commander"));
+            let force_exit = wide(choose(
+                zh,
+                "Force exit (interrupt active work)",
+                "强制退出（中断进行中的任务）",
+            ));
             let update = wide(choose(zh, "Check for updates", "检查更新"));
             let (pair_id, label) = match pair {
                 PairState::Paired => (UNPAIR, choose(zh, "Unpair device", "解除配对")),
@@ -2386,6 +2599,7 @@ mod gui {
                 || AppendMenuW(menu, MF_STRING | disabled, CHECK_UPDATE, update.as_ptr()) == 0
                 || AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0
                 || AppendMenuW(menu, MF_STRING, EXIT, exit.as_ptr()) == 0
+                || AppendMenuW(menu, MF_STRING, FORCE_EXIT, force_exit.as_ptr()) == 0
             {
                 DestroyMenu(menu);
                 anyhow::bail!("Could not create tray menu actions.");
@@ -2429,7 +2643,8 @@ mod gui {
                 MENU_OPEN.with(|open| open.set(false));
                 match choice as usize {
                     STATUS => show_status(hwnd),
-                    EXIT => begin_exit(hwnd),
+                    EXIT => begin_idle_exit(hwnd),
+                    FORCE_EXIT => begin_exit(hwnd),
                     UNPAIR => ask_pair(hwnd, PairAction::Logout),
                     REPAIR => ask_pair(hwnd, PairAction::Repair),
                     CHECK_PAIR => ask_pair(hwnd, PairAction::Status),
@@ -2478,7 +2693,8 @@ mod gui {
             WM_COMMAND => {
                 match wp & 0xffff {
                     STATUS => show_status(hwnd),
-                    EXIT => begin_exit(hwnd),
+                    EXIT => begin_idle_exit(hwnd),
+                    FORCE_EXIT => begin_exit(hwnd),
                     UNPAIR => ask_pair(hwnd, PairAction::Logout),
                     REPAIR => ask_pair(hwnd, PairAction::Repair),
                     CHECK_PAIR => ask_pair(hwnd, PairAction::Status),
@@ -2493,7 +2709,9 @@ mod gui {
                     let Some(c) = slot.as_mut() else {
                         return (false, false, FAILED, None, false);
                     };
+                    let previous_notice = c.idle_notice;
                     c.tick();
+                    let notice_changed = c.idle_notice != previous_notice;
                     let status = c.status.load(Ordering::Acquire);
                     let changed = c.shown != status;
                     c.shown = status;
@@ -2509,7 +2727,7 @@ mod gui {
                         changed,
                         c.exiting && c.idle(),
                         status,
-                        (changed || pair_changed).then_some(view),
+                        (changed || pair_changed || notice_changed).then_some(view),
                         focus,
                     )
                 });
@@ -2917,12 +3135,20 @@ mod gui {
                     assert!(panel_hwnd().is_none());
                     assert_eq!(IsWindow(owner), 1);
                     let (menu, bitmap) = create_tray_menu(zh, PairState::Paired, false).unwrap();
-                    assert_eq!(GetMenuItemCount(menu), 5);
+                    assert_eq!(GetMenuItemCount(menu), 6);
                     for (position, expected) in [
                         (0, choose(zh, "Status", "查看状态")),
                         (1, choose(zh, "Unpair device", "解除配对")),
                         (2, choose(zh, "Check for updates", "检查更新")),
                         (4, choose(zh, "Exit AI Commander", "退出 AI Commander")),
+                        (
+                            5,
+                            choose(
+                                zh,
+                                "Force exit (interrupt active work)",
+                                "强制退出（中断进行中的任务）",
+                            ),
+                        ),
                     ] {
                         let mut label = [0u16; 128];
                         let len = GetMenuStringW(
@@ -3195,6 +3421,38 @@ mod gui {
                 );
             }
             let prefix = Rc::new(prefix);
+            // Real ordinary-account Win32 pipe semantics: a live empty
+            // PIPE_NOWAIT endpoint must NOT be mistaken for owner EOF.
+            {
+                let (mut probe, peer) =
+                    tray_idle_control::connected_pair(prefix.owner_sid()).unwrap();
+                let start = Instant::now();
+                assert!(
+                    tray_idle_control::read_frame(&mut probe, || start.elapsed()
+                        >= Duration::from_millis(125))
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(
+                    start.elapsed() >= Duration::from_millis(125),
+                    "empty live pipe was falsely reported EOF"
+                );
+                drop(peer);
+                let start = Instant::now();
+                assert!(
+                    tray_idle_control::read_frame(&mut probe, || start.elapsed()
+                        >= Duration::from_secs(2))
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "closed exact peer not recognized"
+                );
+                println!(
+                    "PASS native ordinary-account idle pipe distinguishes empty live channel from disconnected peer"
+                );
+            }
             let paired = prefix.dormant_pair_record().unwrap();
             let before = paired.bytes().to_vec();
             let before_time = std::fs::metadata(prefix_path.join("os-user-pair.json"))
@@ -3340,6 +3598,78 @@ mod gui {
                 });
                 assert!(!process.0.is_null());
                 assert_eq!(unsafe { WaitForSingleObject(process.0, 0) }, 258);
+                let child_id = CONTROLLER
+                    .with(|slot| slot.borrow().as_ref().unwrap().child.as_ref().unwrap().id());
+                CONTROLLER.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let c = slot.as_mut().unwrap();
+                    c.request_idle_exit();
+                    assert!(c.stop.as_ref().unwrap().pending.is_some());
+                });
+                drive(
+                    "native idle-only stop returns Busy while real owned process is alive",
+                    &|c| {
+                        c.idle_notice == Some(IdleNotice::Busy)
+                            && !c.exiting
+                            && c.child.as_ref().is_some_and(|child| child.id() == child_id)
+                    },
+                );
+                assert_eq!(unsafe { WaitForSingleObject(process.0, 0) }, 258);
+                check_preserved();
+                CONTROLLER.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let c = slot.as_mut().unwrap();
+                    let channel = c.stop.as_mut().unwrap();
+                    channel.sequence += 1;
+                    let expired = IdleRequest {
+                        sequence: channel.sequence,
+                        deadline: 1,
+                    };
+                    let bytes = expired.bytes();
+                    assert_eq!(channel.writer.write(&bytes).unwrap(), bytes.len());
+                    channel.pending = Some(expired);
+                    // Retain the fixture outstanding request until the
+                    // actual native exact reply is observed below. Directly
+                    // poll the private reply rather than GUI timeout.
+                });
+                let until = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let response = CONTROLLER.with(|slot| {
+                        let slot = slot.borrow();
+                        let c = slot.as_ref().unwrap();
+                        let ctl = c.stop.as_ref().unwrap();
+                        let response = *ctl.reply.lock().unwrap();
+                        response
+                    });
+                    if let Some((request, IdleOutcome::Expired)) = response {
+                        let expected = CONTROLLER.with(|slot| {
+                            slot.borrow()
+                                .as_ref()
+                                .unwrap()
+                                .stop
+                                .as_ref()
+                                .unwrap()
+                                .pending
+                        });
+                        assert_eq!(Some(request), expected);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "missing exact native expired response"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+                drive(
+                    "expired native idle request never stops the same active child",
+                    &|c| {
+                        !c.exiting
+                            && c.idle_notice == Some(IdleNotice::Unconfirmed)
+                            && c.child.as_ref().is_some_and(|child| child.id() == child_id)
+                    },
+                );
+                assert_eq!(unsafe { WaitForSingleObject(process.0, 0) }, 258);
+                check_preserved();
                 assert_eq!(invoke(&prefix_path, &digest), Some(0));
                 drive(
                     "exact installed owner-bound stop helper gracefully stops actual native runtime",
@@ -3357,6 +3687,32 @@ mod gui {
                 println!(
                     "PASS native owned process stopped, exact pair receipt unchanged and absent endpoint refused"
                 );
+                let InstanceState::Primary(idle_guard) = one_instance(&prefix).unwrap() else {
+                    panic!("fresh idle fixture controller")
+                };
+                let idle_controller =
+                    Controller::launch(&prefix, launch.clone(), idle_guard, true, 0).unwrap();
+                CONTROLLER.with(|slot| *slot.borrow_mut() = Some(idle_controller));
+                drive(
+                    "actual second paired native session ready with no active owned work",
+                    &|c| {
+                        c.status.load(Ordering::Acquire) == READY
+                            && mock.join("idle-active.marker").is_file()
+                            && c.control.is_none()
+                    },
+                );
+                CONTROLLER.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let c = slot.as_mut().unwrap();
+                    c.request_idle_exit();
+                    assert!(c.stop.as_ref().unwrap().pending.is_some());
+                });
+                drive(
+                    "actual idle-only native Accepted shuts down exact child without force",
+                    &|c| c.exiting && c.idle(),
+                );
+                check_preserved();
+                CONTROLLER.with(|slot| *slot.borrow_mut() = None);
                 // Exercise the actual native executable, not a fake marker
                 // process. An inert PE overlay changes bytes without changing
                 // the executable's code or native authorization contract.

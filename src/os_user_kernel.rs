@@ -8,6 +8,8 @@ use crate::full_runtime_client::{
 };
 use crate::local_execution_authority::LocalExecutionAuthority;
 use crate::wire::FullRuntimeStamp;
+#[path = "resource_stream.rs"]
+mod resource_stream;
 
 const FILE_CAPABILITIES: &[&str] = &[
     "read_file",
@@ -44,9 +46,11 @@ impl<'a> CheckedNativeCall<'a> {
 pub(super) struct NativeExecutionCore {
     context: Arc<OsUserPathContext>,
     executor: Executor,
+    resources: resource_stream::Resources,
     history: std::sync::Mutex<crate::history::History>,
     local_config: Option<crate::local_user_config::LocalUserConfig>,
     linux_root: bool,
+    family_closed: std::sync::atomic::AtomicBool,
 }
 impl NativeExecutionCore {
     pub(super) fn initialize(
@@ -105,9 +109,11 @@ impl NativeExecutionCore {
         Ok(Self {
             context,
             executor,
+            resources: resource_stream::Resources::new(),
             history,
             local_config,
             linux_root,
+            family_closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -242,6 +248,12 @@ impl NativeExecutionCore {
     }
 
     pub(super) fn invoke(&self, call: &CheckedNativeCall<'_>) -> Value {
+        if self
+            .family_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return fail("runtime family admission closed");
+        }
         let started = std::time::Instant::now();
         let checked = (|| -> Result<()> {
             ensure!(
@@ -267,7 +279,14 @@ impl NativeExecutionCore {
         })();
         let result = match checked {
             Ok(()) => {
-                if FILE_CAPABILITIES.contains(&call.tool()) {
+                if let Some(result) = self.resources.invoke(
+                    &self.context,
+                    &self.executor,
+                    call.tool(),
+                    call.arguments(),
+                ) {
+                    result
+                } else if FILE_CAPABILITIES.contains(&call.tool()) {
                     self.executor.invoke_held_os_user_file(
                         &self.context,
                         call.tool(),
@@ -319,20 +338,51 @@ impl NativeExecutionCore {
         result
     }
 
+    fn busy_for_update(&self) -> bool {
+        self.executor.processes.busy_for_update()
+            || self.executor.searches.busy_for_update()
+            || self.resources.busy_for_update()
+    }
+
     pub(super) fn disconnect(&self) -> Result<()> {
+        self.resources.clear();
         self.executor.disconnect()
+    }
+    fn family_usage(&self) -> [usize; 3] {
+        [
+            self.executor.processes.active_count(),
+            self.executor.searches.active_count(),
+            self.resources.active_count(),
+        ]
+    }
+    fn close_family_admission(&self) {
+        self.family_closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.executor.processes.close_family_admission();
+        self.executor.searches.close_family_admission();
+        self.resources.close_family_admission();
+    }
+    fn disconnect_family(&self) -> Result<()> {
+        // Close every admission gate before waiting for any one cleanup.
+        self.close_family_admission();
+        let process = self.executor.processes.disconnect_family();
+        let search = self.executor.searches.disconnect_family();
+        self.resources.clear_family();
+        process.and(search)
     }
 }
 
 pub(crate) struct OsUserKernel {
     local: ValidatedOsUserLaunch,
     stamp: FullRuntimeStamp,
+    resource_streaming: bool,
     core: NativeExecutionCore,
 }
 impl OsUserKernel {
     pub(crate) fn initialize(
         local: &ValidatedOsUserLaunch,
         binding: &VerifiedCurrentAccessGrant,
+        resource_streaming: bool,
     ) -> Result<Self> {
         // Unchanged remote authority boundary: actual current token and
         // locally validated receipt plus exact authenticated grant.
@@ -361,10 +411,58 @@ impl OsUserKernel {
         Ok(Self {
             local: local.clone(),
             stamp: binding.stamp().clone(),
+            resource_streaming,
             core,
         })
     }
 
+    pub(crate) fn for_family(
+        local: &ValidatedOsUserLaunch,
+        binding: &VerifiedCurrentAccessGrant,
+        resource_streaming: bool,
+        config: Arc<crate::device_config::DeviceConfig>,
+    ) -> Result<Self> {
+        let mut value = Self::initialize(local, binding, resource_streaming)?;
+        value.core.executor.config = config;
+        value.core.resources.use_family_reaper();
+        Ok(value)
+    }
+    pub(crate) fn rebind_family(
+        &mut self,
+        binding: &VerifiedCurrentAccessGrant,
+        resource_streaming: bool,
+    ) -> Result<()> {
+        self.local.validate_current()?;
+        let current = binding.stamp();
+        ensure!(
+            self.stamp.device_id() == current.device_id()
+                && self.stamp.access_grant() == current.access_grant()
+                && self.stamp.session_generation() != current.session_generation()
+                && self.resource_streaming == resource_streaming,
+            "retained native family grant or capabilities changed"
+        );
+        self.stamp = current.clone();
+        Ok(())
+    }
+    pub(crate) fn family_usage(&self) -> [usize; 3] {
+        self.core.family_usage()
+    }
+    pub(crate) fn family_limits() -> [usize; 3] {
+        [
+            crate::process::MAX_ACTIVE,
+            crate::search::MAX_SESSIONS,
+            resource_stream::ACTIVE_PAGE_SLOTS,
+        ]
+    }
+    pub(crate) fn close_family_admission(&self) {
+        self.core.close_family_admission();
+    }
+    pub(crate) fn prune_family_resources(&self) {
+        let _ = self.core.resources.active_count();
+    }
+    pub(crate) fn disconnect_family(&self) -> Result<()> {
+        self.core.disconnect_family()
+    }
     pub(crate) fn capabilities(&self) -> &'static [&'static str] {
         self.core.capabilities()
     }
@@ -376,6 +474,14 @@ impl OsUserKernel {
                 "OS-account job generation or grant mismatch"
             );
             self.local.validate_current()?;
+            ensure!(
+                self.resource_streaming
+                    || !crate::local_tool_catalog::requires_resource_streaming(
+                        job.tool(),
+                        job.arguments()
+                    ),
+                "resource streaming not negotiated for this device session"
+            );
             Ok(())
         })();
         match checked {
@@ -385,6 +491,10 @@ impl OsUserKernel {
             }),
             Err(error) => fail(format!("{error:#}")),
         }
+    }
+
+    pub(crate) fn busy_for_update(&self) -> bool {
+        self.core.busy_for_update()
     }
 
     pub(crate) fn disconnect(&self) -> Result<()> {

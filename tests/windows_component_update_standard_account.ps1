@@ -98,7 +98,7 @@ try{
  Get-Content -LiteralPath (Join-Path $lab 'worker.out');Get-Content -LiteralPath (Join-Path $lab 'worker.err')
  if($child.ExitCode){throw 'Ordinary Windows component proof failed'}
  $stats=Get-Content -LiteralPath (Join-Path $mockDir 'stats.json') -Raw|ConvertFrom-Json
- if($stats.unexpected -ne 0 -or $stats.start -ne 1 -or @($stats.approved).Count -ne 1 -or @($stats.scenarios).Count -ne 1 -or !$stats.scenarios[0].component_handoff -or $stats.scenarios[0].jobs -ne 2){throw 'Exact native signed runtime transcript mismatch'}
+ if($stats.unexpected -ne 0 -or $stats.start -ne 1 -or @($stats.approved).Count -ne 1 -or @($stats.scenarios).Count -ne 1 -or !$stats.scenarios[0].component_handoff -or !$stats.scenarios[0].component_busy -or !$stats.scenarios[0].blocked_during_prepare -or $stats.scenarios[0].jobs -ne 8){throw 'Exact native signed runtime transcript mismatch'}
  $downloads=@(Get-Content -LiteralPath (Join-Path $Fixture 'downloads.txt'))
  if(($downloads -join '|') -cne '/install/v0.3.11/manifest/windows|/install/v0.3.11/packages/ai-commander-v0.3.11-windows-x64-agent.zip'){throw 'Wrong Windows component download sequence'}
  Write-Output 'PASS real HTTPS independent Windows manifest and archive, exact authenticated standard-user handoff'

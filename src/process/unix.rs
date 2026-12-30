@@ -17,6 +17,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Ephemeral scratch is never assigned a directory entry. O_EXCL with
+// O_TMPFILE also prevents linking the inode into the filesystem.
+#[cfg(target_os = "linux")]
+pub(super) fn scrollback_file() -> Result<std::fs::File> {
+    use std::os::{fd::FromRawFd, unix::fs::OpenOptionsExt};
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(std::env::temp_dir())?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_EXCL | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+#[cfg(not(target_os = "linux"))]
+pub(super) fn scrollback_file() -> Result<std::fs::File> {
+    bail!("anonymous terminal scratch unavailable")
+}
+pub(super) fn scrollback_space(file: &std::fs::File) -> Result<(u64, u64)> {
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut info) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let fragment = info.f_frsize as u64;
+    ensure!(fragment != 0, "unknown scratch volume capacity");
+    Ok((
+        (info.f_bavail as u64).saturating_mul(fragment),
+        (info.f_blocks as u64).saturating_mul(fragment),
+    ))
+}
+
 pub(super) const SHELL: &str = "/bin/sh";
 pub(super) const SHELL_ERROR: &str = "only /bin/sh supported in preview";
 pub(super) const OS_USER_SHELL_ERROR: &str =

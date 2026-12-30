@@ -458,7 +458,7 @@ pub(super) fn dormant_pair_operation(raw_prefix: &Path, operation: OsUserOperati
             use ai_commander::auto_update::{self, WindowsRestart};
             use ai_commander::full_runtime_client::RuntimeMode;
             let restart = match mode {
-                RuntimeMode::ResumeStdin => WindowsRestart::Tray,
+                RuntimeMode::ResumeStdin | RuntimeMode::ResumeIdlePipe => WindowsRestart::Tray,
                 RuntimeMode::Once => WindowsRestart::Once,
                 _ => WindowsRestart::Resume,
             };

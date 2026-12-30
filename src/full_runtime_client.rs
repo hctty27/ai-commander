@@ -10,6 +10,7 @@ use crate::{
     local_policy::os_user::{LegacyScope, OsUserReceiptV3, OsUserSubject},
     os_user_identity::{actual_home, actual_subject},
     tools::OsUserKernel,
+    tray_idle_control::IdleControl,
     wire::{
         CLOSE_REVOKED, CLOSE_SHUTDOWN, DIRECT_FILE_TRANSFER_HEADER, DIRECT_FILE_TRANSFER_VERSION,
         FILE_TRANSFER_BINARY_HEADER, FILE_TRANSFER_BINARY_VERSION, FILE_TRANSFER_CAPACITY_HEADER,
@@ -19,13 +20,24 @@ use crate::{
         FULL_RUNTIME_HANDSHAKE_VERSION, FULL_RUNTIME_MAX_FRAME, FileTransferErrorCode,
         FileTransferOperation, FileTransferProgress, FileTransferRequest, FullRuntimeContract,
         FullRuntimeFrame, FullRuntimeJob, FullRuntimeReply, FullRuntimeStamp,
-        FullRuntimeTranscript, FullRuntimeWireError, fail, file_transfer_sequence, secret,
+        FullRuntimeTranscript, FullRuntimeWireError, PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+        PUBLIC_DIRECT_FILE_TRANSFER_VERSION, fail, file_transfer_sequence, secret,
     },
 };
+use ai_commander_protocol::local_tool_catalog::{
+    RESOURCE_STREAMING_HEADER, RESOURCE_STREAMING_VERSION,
+};
 use ai_commander_protocol::official_update::{
-    UPDATE_HEADER, UPDATE_VERSION, UpdateFrame, parse_update_frame,
+    UPDATE_BUSY_HEADER, UPDATE_BUSY_VERSION, UPDATE_HEADER, UPDATE_VERSION, UpdateFrame,
+    UpdateOutcome, parse_update_frame,
+};
+use ai_commander_protocol::runtime_family::{
+    FAMILY_CONTROL_MAX_FRAME, FAMILY_DATA_MAX_FRAME, FAMILY_RESUME_BATCH, FamilyStamp,
+    RUNTIME_FAMILY_LEASE_HEADER, RUNTIME_FAMILY_LEASE_VERSION, RuntimeFamilyFrame,
+    parse_runtime_family_frame,
 };
 use anyhow::{Context, Result, ensure};
+use family::RuntimeFamilies;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::Value;
@@ -47,6 +59,9 @@ use tokio_tungstenite::{
     },
 };
 use uuid::Uuid;
+
+#[path = "full_runtime_family.rs"]
+mod family;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -176,6 +191,8 @@ pub enum RuntimeMode {
     Resume,
     #[cfg(windows)]
     ResumeStdin,
+    #[cfg(windows)]
+    ResumeIdlePipe,
     Probe,
 }
 
@@ -186,6 +203,7 @@ enum RuntimeExit {
     Shutdown,
     UpdateStaged,
     Closed,
+    CleanClosed,
     Retry,
     Conflict,
 }
@@ -200,6 +218,7 @@ impl std::fmt::Display for RuntimeInterrupted {
             RuntimeExit::Shutdown => "runtime stopped by owner",
             RuntimeExit::UpdateStaged => "staged official signed update; restarting",
             RuntimeExit::Closed => "runtime connection closed",
+            RuntimeExit::CleanClosed => "runtime connection closed intentionally",
             RuntimeExit::Retry => "transient runtime transport failure",
             RuntimeExit::Conflict => "runtime device already connected",
         })
@@ -217,6 +236,14 @@ fn close_error(code: Option<u16>) -> anyhow::Error {
         None | Some(1000 | 1001) => interrupted(RuntimeExit::Closed),
         Some(1006 | 1011 | 1012 | 1013) => interrupted(RuntimeExit::Retry),
         _ => anyhow::anyhow!("runtime connection closed by policy"),
+    }
+}
+
+fn session_close_error(code: Option<u16>, family_negotiated: bool) -> anyhow::Error {
+    if family_negotiated && matches!(code, None | Some(1000 | 1001)) {
+        interrupted(RuntimeExit::CleanClosed)
+    } else {
+        close_error(code)
     }
 }
 
@@ -484,6 +511,195 @@ async fn send_transfer_packet(
     let message = packet.message()?;
     tokio::select! {biased;_=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),result=timeout(Duration::from_secs(60),socket.send(message))=>{result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)}}
 }
+async fn send_family(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    frame: RuntimeFamilyFrame,
+    deadline: Instant,
+) -> Result<()> {
+    ensure!(frame.valid(), "invalid native family response");
+    let text = serde_json::to_string(&frame)?;
+    if text.len() > FULL_RUNTIME_MAX_FRAME {
+        if let RuntimeFamilyFrame::Reply { reply, .. } = &frame {
+            ensure!(
+                serde_json::to_vec(reply)?.len() <= FULL_RUNTIME_MAX_FRAME,
+                "runtime family reply exceeds legacy size bound"
+            );
+        }
+    }
+    ensure!(
+        text.len()
+            <= if frame.is_control() {
+                FAMILY_CONTROL_MAX_FRAME
+            } else {
+                FAMILY_DATA_MAX_FRAME
+            },
+        "runtime family frame exceeds bound"
+    );
+    tokio::select! {biased;
+        _=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),
+        result=timeout_at(deadline,socket.send(Message::Text(text.into())))=>result.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error),
+    }
+}
+
+async fn recv_family_control(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    deadline: Instant,
+) -> Result<RuntimeFamilyFrame> {
+    loop {
+        let next = tokio::select! {biased;
+            _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+            result=timeout_at(deadline,socket.next())=>result.map_err(|_|interrupted(RuntimeExit::Retry))?,
+        };
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                ensure!(
+                    text.len() <= FAMILY_CONTROL_MAX_FRAME,
+                    "runtime family readiness frame too large"
+                );
+                let frame =
+                    parse_runtime_family_frame(text.as_bytes()).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    frame.is_control(),
+                    "unexpected family data before readiness"
+                );
+                return Ok(frame);
+            }
+            Some(Ok(Message::Ping(p))) => timeout_at(deadline, socket.send(Message::Pong(p)))
+                .await
+                .map_err(|_| interrupted(RuntimeExit::Retry))?
+                .map_err(transport_error)?,
+            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Close(c))) => {
+                return Err(session_close_error(c.map(|f| u16::from(f.code)), true));
+            }
+            Some(Err(e)) => return Err(transport_error(e)),
+            None => return Err(interrupted(RuntimeExit::Closed)),
+            _ => anyhow::bail!("unexpected runtime family readiness frame"),
+        }
+    }
+}
+
+async fn resume_families(
+    socket: &mut Socket,
+    signals: &mut LocalStop,
+    families: &RuntimeFamilies,
+    local: &ValidatedOsUserLaunch,
+    local_recheck: &mut impl FnMut() -> Result<()>,
+    binding: &VerifiedCurrentAccessGrant,
+    resource_streaming: bool,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stamp = FamilyStamp::from_stamp(binding.stamp());
+    let ids = families.retained_ids(binding.stamp())?;
+    let mut index = 0usize;
+    let mut sequence = 0u64;
+    loop {
+        local.validate_current()?;
+        local_recheck()?;
+        ensure!(
+            Instant::now() < deadline,
+            "runtime family resume deadline exceeded"
+        );
+        let mut offers = Vec::new();
+        while index < ids.len() && offers.len() < FAMILY_RESUME_BATCH {
+            if let Some(offer) = families.offer(ids[index], &stamp)? {
+                offers.push(offer);
+            }
+            index += 1;
+        }
+        let last = index == ids.len();
+        sequence = sequence
+            .checked_add(1)
+            .context("runtime family batch sequence exhausted")?;
+        send_family(
+            socket,
+            signals,
+            RuntimeFamilyFrame::ResumeOffer {
+                stamp: stamp.clone(),
+                batch_sequence: sequence,
+                last,
+                offers: offers.clone(),
+            },
+            deadline,
+        )
+        .await?;
+        let RuntimeFamilyFrame::ResumeDecision {
+            stamp: received,
+            batch_sequence,
+            last: received_last,
+            accepted,
+        } = recv_family_control(socket, signals, deadline).await?
+        else {
+            anyhow::bail!("expected exact family resume decision");
+        };
+        ensure!(
+            received == stamp && batch_sequence == sequence && received_last == last,
+            "runtime family decision transcript mismatch"
+        );
+        local.validate_current()?;
+        local_recheck()?;
+        families.resume_batch(&offers, &accepted, binding, resource_streaming)?;
+        if last {
+            families.confirm_all_current(binding.stamp())?;
+        }
+        send_family(
+            socket,
+            signals,
+            RuntimeFamilyFrame::ResumeReady {
+                stamp: stamp.clone(),
+                batch_sequence: sequence,
+                last,
+                accepted,
+            },
+            deadline,
+        )
+        .await?;
+        if last {
+            return Ok(());
+        }
+    }
+}
+
+fn family_existing_control(
+    families: &RuntimeFamilies,
+    frame: RuntimeFamilyFrame,
+    stamp: &FullRuntimeStamp,
+) -> Result<RuntimeFamilyFrame> {
+    match frame {
+        RuntimeFamilyFrame::Renew {
+            lease,
+            renewal_sequence,
+        } => families.renew(lease, renewal_sequence, stamp),
+        RuntimeFamilyFrame::Withdraw { lease } => families.withdraw(lease, stamp),
+        _ => anyhow::bail!("unexpected existing runtime family control"),
+    }
+}
+
+/// Only the serialized native admission loop may authorize an idle local
+/// stop. Used by both private Windows tray and Linux same-owner controls.
+fn local_idle_busy(
+    local: &ValidatedOsUserLaunch,
+    queued: &VecDeque<Message>,
+    updates: &Option<web_update::Channel>,
+    transfers: &Option<TransferRuntime>,
+    kernel: &OsUserKernel,
+    families: &RuntimeFamilies,
+    family_negotiated: bool,
+    pending_job: bool,
+) -> bool {
+    !queued.is_empty()
+        || updates.as_ref().is_some_and(|u| u.pending())
+        || local
+            .protected_paths()
+            .first()
+            .is_some_and(|p| crate::auto_update::has_pending_update(p))
+        || transfers.as_ref().is_some_and(|t| t.busy_for_update())
+        || kernel.busy_for_update()
+        || (family_negotiated && (families.busy() || pending_job))
+}
+
 // Disk/hash operations run on the blocking pool. Preserve a small bounded
 // queue for independently arriving runtime frames and immediately propagate
 // close/local stop or an exact transfer cancellation to the kernel flag.
@@ -495,6 +711,7 @@ async fn dispatch_transfer(
     local_recheck: &mut impl FnMut() -> Result<()>,
     transfers: &mut Option<TransferRuntime>,
     queued: &mut VecDeque<Message>,
+    families: Option<&RuntimeFamilies>,
     input: TransferInput,
 ) -> Result<()> {
     let extended = transfers
@@ -571,7 +788,10 @@ async fn dispatch_transfer(
             }
             Some(Ok(Message::Pong(_))) => {}
             Some(Ok(Message::Close(frame))) => {
-                close = Some(close_error(frame.map(|f| u16::from(f.code))))
+                close = Some(session_close_error(
+                    frame.map(|f| u16::from(f.code)),
+                    families.is_some(),
+                ))
             }
             Some(Err(error)) => close = Some(transport_error(error)),
             None => {
@@ -580,6 +800,40 @@ async fn dispatch_transfer(
                 }
             }
             Some(Ok(message)) => {
+                if let (Some(families), Message::Text(text)) = (families, &message) {
+                    if let Ok(
+                        frame @ (RuntimeFamilyFrame::Renew { .. }
+                        | RuntimeFamilyFrame::Withdraw { .. }),
+                    ) = parse_runtime_family_frame(text.as_bytes())
+                    {
+                        let result = local
+                            .validate_current()
+                            .and_then(|()| local_recheck())
+                            .and_then(|()| family_existing_control(families, frame, stamp));
+                        match result {
+                            Ok(response) => {
+                                if let Err(e) = send_family(
+                                    socket,
+                                    signals,
+                                    response,
+                                    Instant::now() + CONNECT_TIMEOUT,
+                                )
+                                .await
+                                {
+                                    close = Some(e);
+                                }
+                            }
+                            Err(e) => close = Some(e),
+                        }
+                        if close.is_none() {
+                            continue;
+                        }
+                        if let Some(flag) = &flag {
+                            flag.store(true, Ordering::Release);
+                        }
+                        break worker.await.context("file transfer worker panicked")?;
+                    }
+                }
                 // Immediate cancellation cannot replay a prior v2 request ID.
                 // Queued messages otherwise remain in original wire order.
                 let observed = match &message {
@@ -650,8 +904,10 @@ async fn run_session(
     paired: &OsUserPairRecord,
     local_recheck: &mut impl FnMut() -> Result<()>,
     signals: &mut LocalStop,
+    idle: &mut Option<IdleControl>,
     mode: RuntimeMode,
     reached_ready: &mut bool,
+    families: &mut RuntimeFamilies,
 ) -> Result<()> {
     local.validate_current()?;
     local_recheck()?;
@@ -681,6 +937,19 @@ async fn run_session(
         HeaderValue::from_static(FULL_RUNTIME_HANDSHAKE_VERSION),
     );
     let transfer_advertised = mode != RuntimeMode::Probe && base.scheme() == "https";
+    let family_advertised = transfer_advertised;
+    if family_advertised {
+        request.headers_mut().insert(
+            RUNTIME_FAMILY_LEASE_HEADER,
+            HeaderValue::from_static(RUNTIME_FAMILY_LEASE_VERSION),
+        );
+    }
+    if transfer_advertised {
+        request.headers_mut().insert(
+            RESOURCE_STREAMING_HEADER,
+            HeaderValue::from_static(RESOURCE_STREAMING_VERSION),
+        );
+    }
     // Synthetic debug fixture only; release binaries ignore this environment variable.
     let direct_advertised = transfer_advertised
         && !(cfg!(debug_assertions)
@@ -706,6 +975,10 @@ async fn run_session(
             request.headers_mut().insert(
                 DIRECT_FILE_TRANSFER_HEADER,
                 HeaderValue::from_static(DIRECT_FILE_TRANSFER_VERSION),
+            );
+            request.headers_mut().insert(
+                PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+                HeaderValue::from_static(PUBLIC_DIRECT_FILE_TRANSFER_VERSION),
             );
         }
     }
@@ -733,12 +1006,21 @@ async fn run_session(
         request
             .headers_mut()
             .insert(UPDATE_HEADER, HeaderValue::from_static(UPDATE_VERSION));
+        request.headers_mut().insert(
+            UPDATE_BUSY_HEADER,
+            HeaderValue::from_static(UPDATE_BUSY_VERSION),
+        );
     }
     // Overall WebSocket allocation bound matches legacy tools. During
     // negotiation every text message has the stricter 8KiB logical bound.
+    let max_frame = if family_advertised {
+        FAMILY_DATA_MAX_FRAME
+    } else {
+        FULL_RUNTIME_MAX_FRAME
+    };
     let config = WebSocketConfig::default()
-        .max_message_size(Some(FULL_RUNTIME_MAX_FRAME))
-        .max_frame_size(Some(FULL_RUNTIME_MAX_FRAME));
+        .max_message_size(Some(max_frame))
+        .max_frame_size(Some(max_frame));
     let connector = crate::tls_client::websocket_connector()?;
     let connected = tokio::select! {
         biased;
@@ -748,6 +1030,35 @@ async fn run_session(
     let (mut socket, response) = connected
         .map_err(|_| interrupted(RuntimeExit::Retry))?
         .map_err(transport_error)?;
+    let family_negotiated = exact_capability(
+        response.headers(),
+        RUNTIME_FAMILY_LEASE_HEADER,
+        RUNTIME_FAMILY_LEASE_VERSION,
+    )?;
+    ensure!(
+        !family_negotiated || family_advertised,
+        "unsolicited runtime family capability"
+    );
+    if family_negotiated {
+        families.start_supervisor()?;
+    } else {
+        families.clear()?;
+    }
+    let update_busy_echo =
+        exact_capability(response.headers(), UPDATE_BUSY_HEADER, UPDATE_BUSY_VERSION)?;
+    ensure!(
+        !update_busy_echo || updates.is_some(),
+        "unsolicited signed update busy capability"
+    );
+    let resource_echo = exact_capability(
+        response.headers(),
+        RESOURCE_STREAMING_HEADER,
+        RESOURCE_STREAMING_VERSION,
+    )?;
+    ensure!(
+        transfer_advertised || !resource_echo,
+        "unsolicited resource streaming capability"
+    );
     let core_echo = exact_capability(
         response.headers(),
         FILE_TRANSFER_HEADER,
@@ -763,13 +1074,19 @@ async fn run_session(
         DIRECT_FILE_TRANSFER_HEADER,
         DIRECT_FILE_TRANSFER_VERSION,
     )?;
+    let public_direct_echo = exact_capability(
+        response.headers(),
+        PUBLIC_DIRECT_FILE_TRANSFER_HEADER,
+        PUBLIC_DIRECT_FILE_TRANSFER_VERSION,
+    )?;
     let capacity_echo = exact_capability(
         response.headers(),
         FILE_TRANSFER_CAPACITY_HEADER,
         FILE_TRANSFER_CAPACITY_VERSION,
     )?;
     ensure!(
-        transfer_advertised || !(core_echo || binary_echo || direct_echo || capacity_echo),
+        transfer_advertised
+            || !(core_echo || binary_echo || direct_echo || capacity_echo || public_direct_echo),
         "unsolicited file transfer capability"
     );
     // Both exact headers are mandatory for transfer: never silently fall back to a text/base64 data plane.
@@ -779,6 +1096,10 @@ async fn run_session(
     );
     let transfer_negotiated = transfer_advertised && core_echo && binary_echo;
     ensure!(
+        !public_direct_echo || (direct_advertised && direct_echo && transfer_negotiated),
+        "unsolicited public direct transfer capability"
+    );
+    ensure!(
         !capacity_echo || transfer_negotiated,
         "unsolicited transfer capacity capability"
     );
@@ -787,6 +1108,7 @@ async fn run_session(
             local,
             transfer_local_ip(&socket),
             direct_echo,
+            public_direct_echo,
             capacity_echo,
         )
     });
@@ -822,7 +1144,7 @@ async fn run_session(
     };
     local.validate_current()?;
     local_recheck()?;
-    let kernel = OsUserKernel::initialize(local, &binding)?;
+    let kernel = OsUserKernel::initialize(local, &binding, resource_echo)?;
     // After construction every exit (including malformed/mismatched frames)
     // performs the exact owned process/search cleanup.
     let outcome: Result<()> = async {
@@ -848,21 +1170,80 @@ async fn run_session(
         ensure!(stamp==binding.stamp,"runtime final binding changed");
         local.validate_current()?;
         local_recheck()?;
+        if family_negotiated {resume_families(&mut socket,signals,families,local,local_recheck,&binding,resource_echo).await?;}
         *reached_ready = true;
         if mode == RuntimeMode::Probe {
             return probe_ready(&mut socket, signals, &stamp).await;
         }
+        #[cfg(target_os = "linux")]
+        let linux_idle_control=local.protected_paths().first().and_then(|prefix|{
+            match crate::linux_idle_control::IdleControl::bind(prefix){
+                Ok(control)=>Some(control),
+                Err(_)=>{eprintln!("Safe local idle control unavailable; use explicit local stop when needed.");None}
+            }
+        });
         println!("Verified native OS-user runtime ready (foreground session).");
+        let mut pending_job:Option<tokio::sync::oneshot::Receiver<Result<RuntimeFamilyFrame>>>=None;
         loop {
+            if family_negotiated{families.check()?;}
             if let Some(t)=transfers.as_mut(){t.expire()?;if t.has_active(){local.validate_current()?;local_recheck()?;}}
+            // Private local idle stop is an atomic decision at this only
+            // native admission point. Include independent family cores,
+            // pending async invocation, and queued transfer frames.
+            if let Some(request)=IdleControl::poll(idle) {
+                local.validate_current()?;local_recheck()?;
+                let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
+                if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
+            }
+            #[cfg(target_os="linux")]
+            let next=tokio::select!{
+                biased;
+                _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                request=async {
+                    if let Some(control)=&linux_idle_control{control.request().await}
+                    else{std::future::pending().await}
+                }=>{
+                    local.validate_current()?;local_recheck()?;
+                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
+                    if linux_idle_control.as_ref().context("idle control unavailable")?.decide(request,busy).await{
+                        return Err(interrupted(RuntimeExit::LocalStop));
+                    }
+                    continue;
+                },
+                result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
+                    pending_job.take();
+                    local.validate_current()?;local_recheck()?;
+                    let frame=families.live_reply(result.context("native family job worker stopped")??)?;
+                    send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    continue;
+                },
+                result=async{
+                    if let Some(message)=queued.pop_front(){Ok(Some(Ok(message)))}
+                    else{timeout(HEARTBEAT_TIMEOUT,socket.next()).await}
+                }=>result.map_err(|_|interrupted(RuntimeExit::Retry))?,
+            };
+            #[cfg(not(target_os="linux"))]
             let next=if let Some(message)=queued.pop_front(){Some(Ok(message))}else{tokio::select! {
                 biased;
                 _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+                request=IdleControl::next(idle)=>{
+                    local.validate_current()?;local_recheck()?;
+                    let busy=local_idle_busy(local,&queued,&updates,&transfers,&kernel,families,family_negotiated,pending_job.is_some());
+                    if idle.as_mut().unwrap().decide(request,busy){return Err(interrupted(RuntimeExit::LocalStop));}
+                    continue;
+                },
+                result=async{pending_job.as_mut().expect("pending family job").await},if pending_job.is_some()=>{
+                    pending_job.take();
+                    local.validate_current()?;local_recheck()?;
+                    let frame=families.live_reply(result.context("native family job worker stopped")??)?;
+                    send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                    continue;
+                },
                 result=timeout(HEARTBEAT_TIMEOUT,socket.next())=>result.map_err(|_| interrupted(RuntimeExit::Retry))?,
             }};
             match next {
                 None=>return Err(interrupted(RuntimeExit::Closed)),
-                Some(Ok(Message::Close(frame)))=>return Err(close_error(frame.map(|f|u16::from(f.code)))),
+                Some(Ok(Message::Close(frame)))=>return Err(session_close_error(frame.map(|f|u16::from(f.code)),family_negotiated)),
                 Some(Err(error))=>return Err(transport_error(error)),
                 Some(Ok(Message::Ping(p)))=>{
                     timeout(CONNECT_TIMEOUT,socket.send(Message::Pong(p))).await
@@ -871,6 +1252,39 @@ async fn run_session(
                 }
                 Some(Ok(Message::Pong(_)))=>{}
                 Some(Ok(Message::Text(text)))=>{
+                    if family_negotiated {
+                        if let Ok(frame)=parse_runtime_family_frame(text.as_bytes()){
+                            local.validate_current()?;local_recheck()?;
+                            let prepared=updates.as_ref().is_some_and(|channel|channel.pending());
+                            match frame{
+                                RuntimeFamilyFrame::Renew{..}|RuntimeFamilyFrame::Withdraw{..}=>{
+                                    let response=family_existing_control(families,frame,&stamp)?;
+                                    send_family(&mut socket,signals,response,Instant::now()+CONNECT_TIMEOUT).await?;
+                                }
+                                RuntimeFamilyFrame::Open{stamp:offered,authority,lease_id,open_sequence}=>{
+                                    ensure!(!prepared,"family open not allowed during prepared update");
+                                    let response=families.open(offered,authority,lease_id,open_sequence,&binding,local,resource_echo)?;
+                                    send_family(&mut socket,signals,response,Instant::now()+CONNECT_TIMEOUT).await?;
+                                }
+                                RuntimeFamilyFrame::Job{lease,job_sequence,job}=>{
+                                    ensure!(text.len()<=FULL_RUNTIME_MAX_FRAME||serde_json::to_vec(&job)?.len()<=FULL_RUNTIME_MAX_FRAME,"runtime family job exceeds legacy bound");
+                                    let refusal=match transcript.check_job(&job){
+                                        Ok(())=>if prepared{Some("signed update prepared; job was not executed")}else if pending_job.is_some(){Some("previous native invocation pending; job was not executed")}else{None},
+                                        Err(FullRuntimeWireError::DuplicateJob)=>Some("duplicate job ID; not executed again"),
+                                        Err(e)=>return Err(wire_error(e)),
+                                    };
+                                    let task=families.job(lease,job_sequence,VerifiedFullJob{stamp:stamp.clone(),job},refusal)?;
+                                    if pending_job.is_some()||refusal.is_some(){
+                                        // This path returns an immediate explicit refusal; never replace the existing task.
+                                        let frame=families.live_reply(task.await.context("family refusal lost")??)?;
+                                        send_family(&mut socket,signals,frame,Instant::now()+CONNECT_TIMEOUT).await?;
+                                    }else{pending_job=Some(task);}
+                                }
+                                _=>anyhow::bail!("unexpected runtime family frame direction"),
+                            }
+                            continue;
+                        }
+                    }
                     ensure!(text.len()<=FULL_RUNTIME_MAX_FRAME,"runtime job exceeds size bound");
                     if let Some(channel) = updates.as_mut() {
                         if let Ok(frame) = parse_update_frame(text.as_bytes()) {
@@ -878,8 +1292,11 @@ async fn run_session(
                             match &frame {
                                 UpdateFrame::Prepare { intent } => {
                                     ensure!(!channel.pending(), "unexpected second update request");
-                                    if transfers.as_ref().is_some_and(|t|t.has_active()) {
-                                        let rejected=UpdateFrame::Final{intent:intent.clone(),outcome:ai_commander_protocol::official_update::UpdateOutcome::Rejected};
+                                    if transfers.as_ref().is_some_and(|t|t.busy_for_update()) || kernel.busy_for_update() || (family_negotiated&&(families.busy()||pending_job.is_some())) {
+                                        let outcome=if update_busy_echo && channel.validate_busy_prepare(local,paired,&stamp,&frame).is_ok(){
+                                            UpdateOutcome::Busy
+                                        }else{UpdateOutcome::Rejected};
+                                        let rejected=UpdateFrame::Final{intent:intent.clone(),outcome};
                                         timeout(CONNECT_TIMEOUT,socket.send(Message::Text(serde_json::to_string(&rejected)?.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
                                         continue;
                                     }
@@ -912,7 +1329,14 @@ async fn run_session(
                                         .map_err(|_| interrupted(RuntimeExit::Retry))?
                                         .map_err(transport_error)?;
                                 }
-                                UpdateFrame::Commit { .. } => {
+                                UpdateFrame::Commit { intent,.. } => {
+                                    if transfers.as_ref().is_some_and(|t|t.busy_for_update()) || kernel.busy_for_update() || (family_negotiated&&(families.busy()||pending_job.is_some())) {
+                                        updates.as_mut().context("update already consumed")?.decline_busy_commit(local,paired,&frame)?;
+                                        let outcome=if update_busy_echo{UpdateOutcome::Busy}else{UpdateOutcome::Rejected};
+                                        let rejected=UpdateFrame::Final{intent:intent.clone(),outcome};
+                                        timeout(CONNECT_TIMEOUT,socket.send(Message::Text(serde_json::to_string(&rejected)?.into()))).await.map_err(|_|interrupted(RuntimeExit::Retry))?.map_err(transport_error)?;
+                                        continue;
+                                    }
                                     let result = updates.take().context("update already consumed")?.commit(local, paired, &frame);
                                     if let Err(error) = result {
                                         if error.downcast_ref::<web_update::StagingFailed>().is_some()
@@ -945,13 +1369,28 @@ async fn run_session(
                             }
                             continue;
                         }
-                        ensure!(!channel.pending(), "expected update commit");
+                        if channel.pending(){
+                            ensure!(!family_negotiated,"familyless job during negotiated runtime");
+                            let job:FullRuntimeJob=serde_json::from_str(&text)
+                                .map_err(|_|anyhow::anyhow!("expected update commit"))?;
+                            local.validate_current()?;
+                            local_recheck()?;
+                            let reason=match transcript.check_job(&job){
+                                Ok(())=>"signed update prepared; job was not executed",
+                                Err(FullRuntimeWireError::DuplicateJob)=>"duplicate job ID; not executed again",
+                                Err(error)=>return Err(wire_error(error)),
+                            };
+                            reply(&mut socket,signals,&stamp,job.id,fail(reason)).await?;
+                            continue;
+                        }
                     }
                     if let Ok(request)=serde_json::from_str::<FileTransferRequest>(&text) {
                         ensure!(transfer_negotiated&&text.len()<=16*1024,"file transfer control not negotiated or too large");
-                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,TransferInput::Control(request)).await?;
+                        ensure!(pending_job.is_none(),"file transfer while family invocation pending");
+                        dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),TransferInput::Control(request)).await?;
                         continue;
                     }
+                    ensure!(!family_negotiated,"familyless job during negotiated runtime");
                     let job: FullRuntimeJob=serde_json::from_str(&text)
                         .map_err(|_|anyhow::anyhow!("invalid full runtime job"))?;
                     local.validate_current()?;
@@ -971,7 +1410,8 @@ async fn run_session(
                 Some(Ok(Message::Binary(raw)))=>{
                     ensure!(transfer_negotiated&&raw.len()<=FILE_TRANSFER_MAX_FRAME,"file transfer binary not negotiated or too large");
                     if updates.as_ref().is_some_and(|channel|channel.pending()){anyhow::bail!("expected update commit");}
-                    dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,TransferInput::Binary(Message::Binary(raw))).await?;
+                    ensure!(pending_job.is_none(),"binary transfer while family invocation pending");
+                    dispatch_transfer(&mut socket,signals,&stamp,local,local_recheck,&mut transfers,&mut queued,family_negotiated.then_some(&*families),TransferInput::Binary(Message::Binary(raw))).await?;
                 }
                 _=>anyhow::bail!("runtime connection or frame failed"),
             }
@@ -981,9 +1421,46 @@ async fn run_session(
     let transfer_cleanup = transfers.as_mut().map(|t| t.shutdown()).unwrap_or(Ok(()));
     // Always attempt both cleanups, even if either one fails. Never reconnect
     // with uncertain owned process or transfer state.
-    let personal_cleanup = kernel.disconnect();
+    let exit = outcome
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<RuntimeInterrupted>())
+        .map(|e| e.0);
+    let retain = family_negotiated
+        && mode == RuntimeMode::Resume
+        && matches!(exit, Some(RuntimeExit::Retry | RuntimeExit::Closed));
+    let cleanup = if retain {
+        // This legacy core has never admitted a job in negotiated family mode.
+        // Do not shut down the global AST helper of retained family contexts.
+        families.transport_lost()
+    } else {
+        let family_cleanup = families.clear();
+        let personal_cleanup = kernel.disconnect();
+        family_cleanup.and(personal_cleanup)
+    };
     transfer_cleanup.context("native file transfer cleanup failed")?;
-    personal_cleanup.context("native runtime owned cleanup failed")?;
+    cleanup.context("native runtime owned cleanup failed")?;
+    if family_negotiated && !retain {
+        let code = match exit {
+            Some(RuntimeExit::LocalStop | RuntimeExit::UpdateStaged | RuntimeExit::Shutdown) => {
+                Some(CLOSE_SHUTDOWN)
+            }
+            Some(RuntimeExit::Revoked) => Some(CLOSE_REVOKED),
+            None => Some(1002),
+            _ => None,
+        };
+        if let Some(code) = code {
+            use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+            let _ = timeout(
+                Duration::from_secs(1),
+                socket.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: "native runtime closed".into(),
+                }))),
+            )
+            .await;
+        }
+    }
     outcome
 }
 
@@ -1015,13 +1492,17 @@ pub async fn run(
     mode: RuntimeMode,
 ) -> Result<()> {
     #[cfg(windows)]
-    let (mut signals, mode) = if mode == RuntimeMode::ResumeStdin {
-        (LocalStop::stdin_pipe()?, RuntimeMode::Resume)
-    } else {
-        (LocalStop::new()?, mode)
+    let (mut signals, mode, mut idle) = match mode {
+        RuntimeMode::ResumeStdin => (LocalStop::stdin_pipe()?, RuntimeMode::Resume, None),
+        RuntimeMode::ResumeIdlePipe => {
+            let (signals, idle) = IdleControl::from_inherited()?;
+            (signals, RuntimeMode::Resume, Some(idle))
+        }
+        _ => (LocalStop::new()?, mode, None),
     };
     #[cfg(not(windows))]
-    let mut signals = LocalStop::new()?;
+    let (mut signals, mut idle) = (LocalStop::new()?, None);
+    let mut families = RuntimeFamilies::new()?;
     let mut delay = Duration::from_secs(1);
     let mut conflicts_since: Option<Instant> = None;
     loop {
@@ -1032,8 +1513,10 @@ pub async fn run(
             paired,
             &mut local_recheck,
             &mut signals,
+            &mut idle,
             mode,
             &mut reached_ready,
+            &mut families,
         )
         .await;
         if reached_ready {
@@ -1069,7 +1552,9 @@ pub async fn run(
                         println!("{}", RuntimeInterrupted(exit));
                         return Ok(());
                     }
-                    RuntimeExit::Closed if mode == RuntimeMode::Once && reached_ready => {
+                    RuntimeExit::Closed | RuntimeExit::CleanClosed
+                        if mode == RuntimeMode::Once && reached_ready =>
+                    {
                         return Ok(());
                     }
                     _ if mode != RuntimeMode::Resume => return Err(error),
