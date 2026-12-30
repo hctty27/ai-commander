@@ -202,6 +202,10 @@ pub enum SharedConsentFrame {
         request_id: Uuid,
         decision: Option<SharedSpaceConsentDecision>,
     },
+    #[serde(rename = "shared_consent_cancel_v1")]
+    Cancel { request:SharedSpaceConsentRequest },
+    #[serde(rename = "shared_consent_cancelled_v1")]
+    Cancelled { request_id:Uuid, stamp:FamilyStamp },
     #[serde(rename = "shared_consent_revoke_v1")]
     Revoke {
         consent: SharedDeviceConsent,
@@ -236,6 +240,8 @@ impl SharedConsentFrame {
                         SharedSpaceConsentDecision::Revoked { consent } => consent.valid(),
                     })
             }
+            Self::Cancel { request } => request.valid(),
+            Self::Cancelled { request_id, stamp } => !request_id.is_nil() && stamp.valid(),
             Self::Revoke { consent, stamp } => consent.matches_device(stamp),
             Self::Revoked { consent } => consent.valid(),
         }
