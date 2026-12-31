@@ -133,3 +133,20 @@ The same run independently reproduced Linux native latency improvements (read 0.
 
 On [run 52865955739](https://github.com/hctty27/ai-commander/actions/runs/52865955739), head `1d8cbe08a8a93439026d1fc8b9980316f35afb4d`, the Windows-specific change was fully reverted; only the shared buffer correction remained in the native Windows runtime. Signed Windows v0.5.0 vs candidate P50/P95 (ms): read 1.079/1.215→1.096/1.203, batch 4.830/5.023→4.800/5.001, directory 3.465/3.675→3.523/3.666, filename 4.805/5.107→4.904/5.163, content 7.531/8.152→7.573/8.155, mixed 6.151/6.340→6.208/6.457, short terminal 24.110/27.607→24.595/27.809. Process CPU 984.375→1296.875 ms, RSS 11.93→12.15 MiB; idle CPU remained zero. These data do not demonstrate a benefit from the shared buffer correction, so it is also removed. Final product source change is Linux-only; Windows does not need a new release. Linux native retest is required against that reduced patch.
 
+### Final Linux-only runtime result
+
+The final product source is `src/os_user_path_unix.rs` only. On [run 52866677557](https://github.com/hctty27/ai-commander/actions/runs/52866677557), head `7b0fbb05e2efdec84e0701feed235c7b259252cf`, the signed Linux v0.5.0 and candidate were compared on one Intel Xeon 6975P-C host, three launches with 20 warm measured rounds each.
+
+| Native operation | Signed v0.5.0 P50/P95 (ms) | Linux candidate P50/P95 (ms) |
+| --- | ---: | ---: |
+| Read file | 0.370 / 0.399 | 0.332 / 0.361 |
+| Batch read | 1.835 / 1.890 | 1.580 / 1.636 |
+| List directory | 13.447 / 13.626 | 11.004 / 11.095 |
+| Filename search | 1.870 / 1.973 | 1.665 / 1.741 |
+| Content search | 2.470 / 2.581 | 2.273 / 2.372 |
+| Mixed content search | 2.920 / 3.099 | 2.688 / 2.922 |
+| Short terminal | 1.337 / 1.425 | 1.317 / 1.514 |
+
+Workload CPU 510→440 ms, RSS 14.70→10.26 MiB, peak 15.95→11.38 MiB; idle CPU zero for both. Startup 1.896→2.095 ms and terminal P95 slightly slower. Actual ordinary-user Windows on the same run passed with unchanged runtime code, so no Windows improvement or release is claimed. A separate frozen DesktopCommanderMCP v0.3.9 core comparison gave read 0.735/1.134→0.071/0.090 ms, filename 7.989/9.433→6.079/6.401 ms, content 9.801/11.376→8.910/10.007 ms, terminal 2.140/2.777→0.578/0.788 ms and settled process-tree RSS 97.78→3.96 MiB. Core excludes the remote network and full production guards.
+
+Evidence: [native CI 52866684586](https://github.com/hctty27/ai-commander/actions/runs/52866684586) and [component compatibility rehearsal 52866684698](https://github.com/hctty27/ai-commander/actions/runs/52866684698). The temporary branch-specific benchmark workflow used to obtain these measurements was restored byte-for-byte to the pre-task workflow; the reusable harness remains. The historical run links retain the exact trial definitions, artifacts, and frozen original reference.

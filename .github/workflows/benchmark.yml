@@ -10,7 +10,6 @@ permissions:
   contents: read
 jobs:
   synthetic:
-    if: github.ref_name != 'bench/v052-agent-native'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -119,111 +118,4 @@ jobs:
             ${{ runner.temp }}/aic-perf/*/summary.json
             ${{ runner.temp }}/aic-perf/*/summary.md
             ${{ runner.temp }}/aic-perf/profile/*.txt
-          if-no-files-found: error
-
-  v052-native:
-    if: github.ref_name == 'bench/v052-agent-native'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux
-          - os: windows-latest
-            platform: windows
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    env:
-      AIC_RELEASE_VERSION: v0.5.0
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.91.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-          key: native-v052-${{ matrix.platform }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Build actual native release candidate (Linux)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup target add x86_64-unknown-linux-musl
-          sudo apt-get install -y --no-install-recommends musl-tools
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --locked --release --target x86_64-unknown-linux-musl --bin agent --example performance_driver
-      - name: Build actual native release candidate (Windows)
-        if: matrix.platform == 'windows'
-        run: cargo build --locked --release --bin agent
-      - name: Retrieve and verify exact signed v0.5.0 baseline
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python .github/actions/windows-read-benchmark/prepare.py --version v0.5.1 --platform "${{ matrix.platform }}" --output "$RUNNER_TEMP/native-baseline"
-          python -c 'import json,sys; assert json.load(open(sys.argv[1]))["version"] == "v0.5.0"' "$RUNNER_TEMP/native-baseline/verified.json"
-      - name: Same-host exact signed release vs candidate (Linux)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          base="$RUNNER_TEMP/native-baseline/agent"
-          candidate=target/x86_64-unknown-linux-musl/release/agent
-          "$base" version | grep -Fx 'AI Commander v0.5.0'
-          "$candidate" version | grep -Fx 'AI Commander v0.5.0'
-          python -I tests/windows_mcp_benchmark.py --baseline "$base" --exe "$candidate" --baseline-version v0.5.0 --candidate-version v0.5.0 --rounds 20 --launches 3 --output "$RUNNER_TEMP/v052-native.json"
-      - name: Same-host exact signed release vs candidate (Windows ordinary account)
-        if: matrix.platform == 'windows'
-        shell: powershell
-        run: |
-          $ErrorActionPreference='Stop'
-          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -Baseline "$env:RUNNER_TEMP/native-baseline/agent.exe" -BaselineVersion v0.5.0 -CandidateVersion v0.5.0 -BenchmarkOutput "$env:RUNNER_TEMP/v052-native.json"
-      - name: Check out frozen original public source
-        if: matrix.platform == 'linux'
-        uses: actions/checkout@v4
-        with:
-          repository: wonderwhy-er/DesktopCommanderMCP
-          ref: f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
-          path: frozen-upstream
-          persist-credentials: false
-      - if: matrix.platform == 'linux'
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22.12.0'
-      - name: Compile frozen original for separate core reference
-        if: matrix.platform == 'linux'
-        working-directory: frozen-upstream
-        env:
-          PUPPETEER_SKIP_DOWNLOAD: 'true'
-          DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
-        run: |
-          test "$(git rev-parse HEAD)" = f293ae3fe2ad17ddee5fa2fdfe0c13caf8834ba4
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run build
-      - name: Separate frozen original core comparison (not remote latency)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y --no-install-recommends ripgrep iproute2
-          mkdir -p "$RUNNER_TEMP/v052-upstream"
-          sudo unshare --net -- bash -ceu '
-            ip link set lo up
-            exec runuser -u "$1" -- env -i PATH="$2" LANG=C.UTF-8 \
-              "$3" "$4/tests/performance_benchmark.py" --upstream "$4/frozen-upstream" \
-              --bin-dir "$4/target/x86_64-unknown-linux-musl/release" --output "$5" --group direct
-          ' _ "$(id -un)" "$PATH" "$(command -v python3)" "$PWD" "$RUNNER_TEMP/v052-upstream"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: v052-native-${{ matrix.platform }}
-          path: |
-            ${{ runner.temp }}/v052-native.json
-            ${{ runner.temp }}/v052-upstream/summary.md
-            ${{ runner.temp }}/v052-upstream/summary.json
-            ${{ runner.temp }}/v052-upstream/raw.json
           if-no-files-found: error
