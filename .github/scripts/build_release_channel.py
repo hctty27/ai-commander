@@ -187,6 +187,15 @@ def render_linux(version, artifact, old_hashes):
 """
         text = replace_exact(text, "          *) printf '操作未完成：%s\\n' \"$*\" >&2 ;;",
                              zh_case + "          *) printf '操作未完成：%s\\n' \"$*\" >&2 ;;")
+    if numbers(version) >= numbers("v0.5.2"):
+        # Disclosure belongs to future generated installers only. Historical
+        # renderer templates/bytes must remain exactly reproducible.
+        text = replace_exact(text, "confirm_local_operation() {", """confirm_local_operation() {
+    if [ "$chinese" = 1 ]; then
+        printf '%s\n' '配对账号所有者可共享设备，成员使用当前系统账户相同的文件和命令权限（UID 0 即整机 root 权限），无需再次本机确认。' >/dev/tty || fail 'Local terminal required.'
+    else
+        printf '%s\n' 'The paired Cloud owner may share this device with members using the same OS account file and command permissions (UID 0 means machine-wide root access), without another local prompt.' >/dev/tty || fail 'Local terminal required.'
+    fi""")
     # Preserve every already-published renderer snapshot (including the
     # historical fixture hashes). Only future Linux versions normalize the
     # footer for installed v0.3.8/v0.3.10 clients' exact ")\n" shape gate.
@@ -343,6 +352,13 @@ def render_windows(version, artifact, source, old):
             """ $stopWarningEn=if($operation -ceq 'INSTALL'){''}else{' Existing active tasks may be interrupted; choose y only if you accept stopping them.'}
  $stopWarningZh=if($operation -ceq 'INSTALL'){''}else{' 可能中断正在执行的任务；仅在同意停止时输入 y。'}
  $answer=Read-Host (L "Continue $operation?${stopWarningEn} Official signed web updates are on by default (keeps existing setting). Enter cancels [y/N]" "继续${operationZh}？${stopWarningZh}默认允许官方签名网页更新（保留已有设置），回车取消 [y/N]")""")
+    if numbers(version) >= numbers("v0.5.1"):
+        # Only new signed Windows installer versions disclose the new
+        # sharing flow before the existing local confirmation.
+        text = replace_exact(text, "\nConfirmLocalOperation $operation\n", """
+Say 'The paired Cloud owner may share this device with members using the same ordinary Windows account file and command permissions without another local prompt.' '配对账号所有者可共享设备；成员使用当前普通 Windows 账户相同的文件和命令权限，无需本机再次确认。'
+ConfirmLocalOperation $operation
+""")
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 

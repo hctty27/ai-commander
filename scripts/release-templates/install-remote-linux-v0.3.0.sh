@@ -560,9 +560,9 @@ if [ "$existing" = 1 ]; then
         'Verified OS-user pairing status: revoked.'|'Verified OS-user pairing status: unpaired.')
             printf '%s\n' "$status" >/dev/tty
             if [ "$chinese" = 1 ]; then
-                printf '\n通过浏览器重新配对，保留当前账户和权限，验证后启动服务。配对账号所有者可将设备共享给成员，无需再次本机确认；成员使用当前系统账户的文件和命令权限。\n' >/dev/tty || fail 'Local terminal required.'
+                printf '\n通过浏览器重新配对，保留当前账户和权限，验证后启动服务。\n' >/dev/tty || fail 'Local terminal required.'
             else
-                printf '\nPair again in the browser; keep current account and permissions, then start the verified service. Its owner can share the device with members using permissions of this OS account without another local prompt.\n' >/dev/tty || fail 'Local terminal required.'
+                printf '\nPair again in the browser; keep current account and permissions, then start the verified service.\n' >/dev/tty || fail 'Local terminal required.'
             fi
             confirm_local_operation 'Cancelled; existing local pairing retained.'
             # Explicit repair consent is required, and no uncertain service
@@ -590,9 +590,9 @@ load=$(systemctl show -p LoadState ai-commander.service 2>/dev/null) || :
 # One explicit local consent. This records dormant intent, not an active
 # file/terminal permission grant; future active policy needs independent proof.
 if [ "$chinese" = 1 ]; then
-    printf '\n安装 AI Commander %s（UID %s）\n目录：%s\n权限：%s\n浏览器配对后，以当前用户后台运行并开机启动；ChatGPT 审批不变。配对账号所有者可共享设备，成员使用上述相同系统权限，无需本机再确认。\n' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
+    printf '\n安装 AI Commander %s（UID %s）\n目录：%s\n权限：%s\n浏览器配对后，以当前用户后台运行并开机启动；ChatGPT 审批不变。\n' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
 else
-    printf '\nInstall AI Commander %s (UID %s)\nWorking directory: %s\nScope: %s\nAfter browser pairing, start in the background at boot as this account; ChatGPT approvals unchanged. The owner can share this device with members using the same OS permissions, without another local prompt.\n' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
+    printf '\nInstall AI Commander %s (UID %s)\nWorking directory: %s\nScope: %s\nAfter browser pairing, start in the background at boot as this account; ChatGPT approvals unchanged.\n' "$version" "$uid" "$cwd" "$scope_notice" >/dev/tty || fail 'Local terminal required.'
 fi
 confirm_local_operation 'Cancelled; no installed state.'
 # Only create ordinary-account parents after consent; native validates and
