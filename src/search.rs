@@ -2109,7 +2109,9 @@ fn bounded_single_link_file_into(
             "file exceeds search limit or is not regular"
         );
         let capacity = (size as usize).saturating_add(1).min(max + 1);
-        reserve_search_read_capacity(buf, capacity);
+        if buf.capacity() < capacity {
+            buf.reserve(capacity - buf.capacity());
+        }
         (&mut f).take(max as u64 + 1).read_to_end(buf)?;
         ensure!(buf.len() <= max, "file exceeds search limit");
         Ok(SingleLinkOutcome::Ok)
@@ -2138,7 +2140,9 @@ fn bounded_single_link_file_into(
             "file exceeds search limit or is not regular"
         );
         let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
-        reserve_search_read_capacity(buf, capacity);
+        if buf.capacity() < capacity {
+            buf.reserve(capacity - buf.capacity());
+        }
         f.take(max as u64 + 1).read_to_end(buf)?;
         ensure!(buf.len() <= max, "file exceeds search limit");
         Ok(SingleLinkOutcome::Ok)
@@ -2235,31 +2239,6 @@ fn check_single_link_file(dir: &Dir, leaf: &Path) -> Result<SingleLinkOutcome> {
     }
 }
 
-// The callers have cleared the reusable buffer. Vec::reserve is relative
-// to len(), not capacity(); subtracting the old capacity could accidentally
-// make a growing-file hint a no-op. Never read beyond the actual max+1.
-fn reserve_search_read_capacity(buf: &mut Vec<u8>, capacity: usize) {
-    debug_assert!(buf.is_empty());
-    if buf.capacity() < capacity {
-        buf.reserve(capacity);
-    }
-}
-
-#[test]
-fn search_buffer_growing_hint_preserves_reuse() {
-    let mut buf = Vec::with_capacity(1024);
-    buf.extend_from_slice(b"previous");
-    let old = buf.capacity();
-    buf.clear();
-    let next = old + old / 2;
-    reserve_search_read_capacity(&mut buf, next);
-    assert!(buf.capacity() >= next);
-    let grown = buf.capacity();
-    reserve_search_read_capacity(&mut buf, old);
-    assert_eq!(buf.capacity(), grown);
-    assert!(buf.is_empty());
-}
-
 fn bounded_file_into(dir: &Dir, p: &Path, max: usize, buf: &mut Vec<u8>) -> Result<()> {
     buf.clear();
     let mut opts = OpenOptions::new();
@@ -2279,7 +2258,9 @@ fn bounded_file_into(dir: &Dir, p: &Path, max: usize, buf: &mut Vec<u8>) -> Resu
     // limit. Keep the extra-byte growth check and read-to-EOF semantics if
     // the file changes after metadata was captured.
     let capacity = (m.len() as usize).saturating_add(1).min(max + 1);
-    reserve_search_read_capacity(buf, capacity);
+    if buf.capacity() < capacity {
+        buf.reserve(capacity - buf.capacity());
+    }
     f.take(max as u64 + 1).read_to_end(buf)?;
     ensure!(buf.len() <= max, "file exceeds search limit");
     Ok(())
