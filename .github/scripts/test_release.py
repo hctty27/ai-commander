@@ -195,9 +195,33 @@ def test_windows_active_task_warning():
     print("PASS future Windows manual installer active-task warning and one explicit local confirmation; historical rendering unchanged")
 
 
+def test_owner_managed_disclosure():
+    from build_release_channel import LINUX_LEGACY, pin, render_linux, render_windows
+    linux_artifact={name:pin(("fixture "+name).encode()) for name in ("archive","agent")}
+    linux_old=render_linux("v0.5.1",linux_artifact,LINUX_LEGACY)
+    linux_new=render_linux("v0.5.2",linux_artifact,LINUX_LEGACY)
+    notice=b"The paired Cloud owner may share this device"
+    assert notice not in linux_old and notice in linux_new
+    assert "无需再次本机确认".encode() in linux_new and b"UID 0 means machine-wide root access" in linux_new
+    with tempfile.TemporaryDirectory() as td:
+        path=Path(td)/"future-sharing.sh"
+        path.write_bytes(linux_new)
+        cmd("sh","-n",path)
+    windows_artifact={name:pin(("fixture "+name).encode()) for name in ("archive","agent","tray","boot_helper")}
+    old=[("v0.3.0","11"*32,1024,"22"*32,1024,True)]
+    old_windows,_=render_windows("v0.5.0",windows_artifact,"ab"*20,old)
+    windows,repair=render_windows("v0.5.1",windows_artifact,"ab"*20,old)
+    assert notice not in old_windows
+    for raw in (windows,repair):
+        assert notice in raw and "无需本机再次确认".encode() in raw
+        assert raw.index(notice)<raw.rindex(b"ConfirmLocalOperation $operation")
+    print("PASS owner-managed sharing disclosure only in future signed installers; previous bytes preserved")
+
+
 def main():
     from build_release_channel import LINUX_LEGACY, pin, render_linux
     test_windows_active_task_warning()
+    test_owner_managed_disclosure()
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
         artifact={"archive":pin(b"fixture archive"),"agent":pin(b"fixture agent")}

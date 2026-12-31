@@ -11,6 +11,26 @@ use uuid::Uuid;
 pub const SHARED_SPACE_HEADER: &str = "x-aic-shared-space";
 pub const SHARED_SPACE_VERSION: &str = "shared_space_v1";
 
+// Additive negotiation on the authenticated full-runtime WSS. A request
+// advertises the Agent capability; the Cloud's response carries the actual
+// tenant owner of the device credential. A body, client claim, legacy
+// connection or ambiguous/malformed response cannot negotiate this mode.
+pub const OWNER_MANAGED_SHARING_HEADER: &str = "x-aic-owner-managed-sharing";
+pub const OWNER_MANAGED_SHARING_VERSION: &str = "owner_managed_sharing_v1";
+
+pub fn owner_managed_sharing_echo(owner: Uuid) -> Option<String> {
+    (!owner.is_nil()).then(|| format!("{OWNER_MANAGED_SHARING_VERSION}/{owner}"))
+}
+
+pub fn parse_owner_managed_sharing_echo(value: &str) -> Option<Uuid> {
+    let (version, owner) = value.split_once('/')?;
+    if version != OWNER_MANAGED_SHARING_VERSION {
+        return None;
+    }
+    let parsed = Uuid::parse_str(owner).ok()?;
+    (!parsed.is_nil() && owner == parsed.to_string()).then_some(parsed)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedDeviceConsent {
@@ -417,6 +437,25 @@ mod tests {
             lease_id: Uuid::new_v4(),
         };
         (consent, stamp, binding)
+    }
+
+    #[test]
+    fn owner_managed_echo_is_exact_canonical_and_nonnil() {
+        let owner = Uuid::new_v4();
+        let valid = owner_managed_sharing_echo(owner).unwrap();
+        assert_eq!(parse_owner_managed_sharing_echo(&valid), Some(owner));
+        assert!(owner_managed_sharing_echo(Uuid::nil()).is_none());
+        for invalid in [
+            OWNER_MANAGED_SHARING_VERSION.to_owned(),
+            format!("{OWNER_MANAGED_SHARING_VERSION}/{}", Uuid::nil()),
+            format!("wrong/{owner}"),
+            valid.to_ascii_uppercase(),
+            format!("{valid}/suffix"),
+            format!(" {valid}"),
+            format!("{valid}, {valid}"),
+        ] {
+            assert_eq!(parse_owner_managed_sharing_echo(&invalid), None);
+        }
     }
 
     #[test]

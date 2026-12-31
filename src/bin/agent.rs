@@ -917,6 +917,18 @@ async fn perform_os_user_pair_async(
         start.valid_for(mode),
         "invalid full-account pairing start response"
     );
+    // Pairing the current OS account also delegates the decision to share
+    // this device to the account that approves the code. No new OS rights
+    // are created; accepted shares use exactly this installed OS account.
+    if mode == ai_commander::wire::AccessMode::FullLinuxRootV1 {
+        println!(
+            "The Cloud owner may share this device with other members without a repeat local prompt. Members then have machine-wide root (UID 0) file and command access."
+        );
+    } else {
+        println!(
+            "The Cloud owner may share this device with other members without a repeat local prompt. Members then have this installed OS account's file and command access."
+        );
+    }
     println!("Pairing code: {}", start.user_code);
     println!(
         "Approve the requested full-account mode and trusted client in the relay owner session. This device remains inactive."

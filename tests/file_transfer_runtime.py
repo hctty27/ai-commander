@@ -262,15 +262,18 @@ class Proof:
                             self.send_header('x-aic-file-transfer-public-direct','file_transfer_public_direct_v1')
                         if proof.update_manifest is not None:
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
-                        if proof.scenario in ('families','local-idle','shared-space','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local','shared-heartbeat'):
+                        if proof.scenario in ('families','local-idle','shared-space','shared-space-owner-managed','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local','shared-heartbeat'):
                             assert self.headers.get_all('x-aic-runtime-family-lease')==['runtime_family_lease_v1']
                             self.send_header('x-aic-runtime-family-lease','runtime_family_lease_v1')
                             self.send_header('x-aic-resource-streaming','resource_streaming_v1')
-                        if proof.scenario in ('shared-space','shared-space-handoff','shared-heartbeat'):
+                        if proof.scenario in ('shared-space','shared-space-owner-managed','shared-space-handoff','shared-heartbeat'):
                             assert proof.shared_handler is not None
                             assert self.headers.get_all('x-aic-shared-space')==['shared_space_v1']
                             assert self.headers.get_all('x-aic-shared-file-transfer')==['shared_file_transfer_v1']
                             self.send_header('x-aic-shared-space','shared_space_v1')
+                            if proof.scenario=='shared-space-owner-managed':
+                                assert self.headers.get_all('x-aic-owner-managed-sharing')==['owner_managed_sharing_v1']
+                                self.send_header('x-aic-owner-managed-sharing','owner_managed_sharing_v1/'+proof.owner_managed_owner)
                             if proof.scenario=='shared-heartbeat':self.send_header('x-aic-shared-file-transfer','shared_file_transfer_v1')
                             if proof.scenario=='shared-space-handoff':
                                 assert self.headers.get_all('x-aic-idle-handoff')==['1']
@@ -292,7 +295,7 @@ class Proof:
                     self.send(dict(challenge,type='full_runtime_ready_ack_v1'))
                     stamp={'device_id':proof.device,'access_grant':proof.grant,'session_generation':generation}
                     if proof.scenario=='families':family_session(self,proof,stamp);return
-                    if proof.scenario in ('shared-space','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local','shared-heartbeat'):proof.shared_handler(self,proof,stamp);return
+                    if proof.scenario in ('shared-space','shared-space-owner-managed','shared-space-handoff','shared-space-legacy-cloud','shared-space-corrupt-local','shared-heartbeat'):proof.shared_handler(self,proof,stamp);return
                     local_idle_lease=None;local_idle_job_seq=0
                     if proof.scenario=='local-idle':
                         offer=self.recv_json()

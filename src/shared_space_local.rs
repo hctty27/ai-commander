@@ -80,10 +80,37 @@ impl NativeShareState {
         Ok(cancel)
     }
 
-    /// Call from the local confirmation handler only, after the exact space,
-    /// owner and OS account access have been displayed and explicitly approved.
-    /// Neither browser membership nor a Cloud frame can invoke this as consent.
+    /// Old peers still require explicit per-space local confirmation.
     pub fn approve_locally(
+        &mut self,
+        pair: &OsUserPairRecord,
+        request: &SharedSpaceConsentRequest,
+        persist: impl FnOnce(&[LocalShareReceipt]) -> Result<()>,
+    ) -> Result<SharedSpaceConsentDecision> {
+        self.issue_receipt(pair, request, persist)
+    }
+
+    /// New peers can authorize sharing on behalf of the existing device
+    /// owner. The owner comes solely from authenticated WSS negotiation,
+    /// not request content. Persist the same native per-space receipt before
+    /// acknowledging; this is never a direct remote invocation.
+    pub(crate) fn approve_owner_managed(
+        &mut self,
+        pair: &OsUserPairRecord,
+        owner: Uuid,
+        request: &SharedSpaceConsentRequest,
+        persist: impl FnOnce(&[LocalShareReceipt]) -> Result<()>,
+    ) -> Result<SharedSpaceConsentDecision> {
+        ensure!(
+            !owner.is_nil()
+                && request.owner_account_id == owner
+                && request.request_id == request.share_epoch,
+            "invalid owner-managed shared request"
+        );
+        self.issue_receipt(pair, request, persist)
+    }
+
+    fn issue_receipt(
         &mut self,
         pair: &OsUserPairRecord,
         request: &SharedSpaceConsentRequest,
@@ -355,6 +382,109 @@ mod tests {
                 "epoch":1,"client_id_digest":"a".repeat(64)}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn current_existing_pair_can_delegate_exact_owner_without_local_prompt() -> Result<()> {
+        // Same v1 pairing structure as deployed old installations; no
+        // receipt field migration/re-pairing is required.
+        let different_pair = pair();
+        let pair = pair();
+        let mut state = NativeShareState::default();
+        let stamp = FamilyStamp {
+            device_id: pair.device_id(),
+            access_grant: pair.access_grant().clone(),
+            session_generation: Uuid::new_v4(),
+        };
+        state.start(stamp.clone())?;
+        let owner = Uuid::new_v4();
+        let first_epoch = Uuid::new_v4();
+        let first = SharedSpaceConsentRequest {
+            request_id: first_epoch,
+            owner_account_id: owner,
+            space_id: Uuid::new_v4(),
+            space_name: "First space".into(),
+            share_epoch: first_epoch,
+            stamp: stamp.clone(),
+        };
+        let mut wrong = first.clone();
+        wrong.owner_account_id = Uuid::new_v4();
+        assert!(
+            state
+                .approve_owner_managed(&pair, owner, &wrong, |_| panic!("must not persist"))
+                .is_err()
+        );
+        wrong = first.clone();
+        wrong.stamp.session_generation = Uuid::new_v4();
+        assert!(
+            state
+                .approve_owner_managed(&pair, owner, &wrong, |_| panic!("must not persist"))
+                .is_err()
+        );
+        wrong = first.clone();
+        wrong.request_id = Uuid::new_v4();
+        assert!(
+            state
+                .approve_owner_managed(&pair, owner, &wrong, |_| panic!("must not persist"))
+                .is_err()
+        );
+        assert!(
+            state
+                .approve_owner_managed(&different_pair, owner, &first, |_| panic!(
+                    "must not persist"
+                ))
+                .is_err()
+        );
+        assert!(
+            state
+                .approve_owner_managed(&pair, owner, &first, |_| anyhow::bail!("write failed"))
+                .is_err()
+        );
+        assert!(state.local_receipts().is_empty());
+
+        let decision = state.approve_owner_managed(&pair, owner, &first, |receipts| {
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0].valid_for(&pair));
+            Ok(())
+        })?;
+        assert!(decision.matches_request(&first));
+        let SharedSpaceConsentDecision::Approved { consent, .. } = decision.clone() else {
+            unreachable!();
+        };
+        assert_eq!(
+            state.approve_owner_managed(&pair, owner, &first, |_| panic!(
+                "existing receipt must not rewrite"
+            ))?,
+            decision
+        );
+
+        let second_epoch = Uuid::new_v4();
+        let second = SharedSpaceConsentRequest {
+            request_id: second_epoch,
+            share_epoch: second_epoch,
+            space_id: Uuid::new_v4(),
+            space_name: "Second space".into(),
+            ..first.clone()
+        };
+        let approved = state.approve_owner_managed(&pair, owner, &second, |receipts| {
+            assert_eq!(receipts.len(), 2);
+            Ok(())
+        })?;
+        assert!(approved.matches_request(&second));
+        let revoked = state.revoke_space(&consent, |receipts| {
+            assert_eq!(receipts.len(), 1);
+            Ok(())
+        })?;
+        assert!(revoked.persisted);
+        assert!(
+            state
+                .approve_owner_managed(&pair, owner, &first, |_| panic!(
+                    "revoked epoch cannot recreate"
+                ))
+                .is_err()
+        );
+        assert_eq!(state.existing_decision(&pair, &second), Some(approved));
+        Ok(())
     }
 
     #[test]
