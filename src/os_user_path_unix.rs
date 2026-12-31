@@ -76,28 +76,34 @@ fn normalized(path: &Path) -> Result<PathBuf> {
     }
     Ok(p)
 }
-fn chain(root: &File, path: &Path) -> Result<Vec<File>> {
+// One metadata observation per newly opened descriptor supplies both its
+// immutable identity and its type for this traversal. Named chains are still
+// reopened on every validation; no authorization or directory state is cached.
+fn chain(root: &File, path: &Path) -> Result<(Vec<File>, Vec<Identity>)> {
     let mut files = vec![root.try_clone()?];
+    let root_meta = root.metadata()?;
+    let mut identities = vec![(root_meta.dev(), root_meta.ino())];
+    let mut current_is_dir = root_meta.is_dir();
     for c in path.components() {
         match c {
             Component::RootDir => (),
             Component::Normal(n) => {
                 let current = files.last().unwrap();
-                ensure!(
-                    current.metadata()?.is_dir(),
-                    "path ancestor is not a directory"
-                );
+                ensure!(current_is_dir, "path ancestor is not a directory");
                 let f = open_at(current, n)?;
+                let meta = f.metadata()?;
                 ensure!(
-                    !f.metadata()?.file_type().is_symlink(),
+                    !meta.file_type().is_symlink(),
                     "canonical path identity changed"
                 );
+                current_is_dir = meta.is_dir();
+                identities.push((meta.dev(), meta.ino()));
                 files.push(f);
             }
             _ => bail!("noncanonical path component"),
         }
     }
-    Ok(files)
+    Ok((files, identities))
 }
 fn ids(files: &[File]) -> Result<Vec<Identity>> {
     files.iter().map(identity).collect()
@@ -119,8 +125,12 @@ pub(crate) struct OsUserPathContext {
     root: File,
     cwd: PathBuf,
     home: PathBuf,
-    cwd_chain: Vec<File>,
-    home_chain: Vec<File>,
+    // Retained descriptors keep these immutable inode identities alive; the
+    // current named paths are freshly traversed and checked each time.
+    _cwd_chain: Vec<File>,
+    _home_chain: Vec<File>,
+    cwd_ids: Vec<Identity>,
+    home_ids: Vec<Identity>,
     protected: Vec<Protected>,
     startup_paths: Vec<PathBuf>,
     allowed_roots: Vec<PathBuf>,
@@ -176,8 +186,8 @@ impl OsUserPathContext {
             return Err(io::Error::last_os_error().into());
         }
         let root = unsafe { File::from_raw_fd(fd) };
-        let cwd_chain = chain(&root, &cwd)?;
-        let home_chain = chain(&root, &home)?;
+        let (cwd_chain, cwd_ids) = chain(&root, &cwd)?;
+        let (home_chain, home_ids) = chain(&root, &home)?;
         let mut held = Vec::new();
         ensure!(
             !protected.is_empty(),
@@ -186,8 +196,7 @@ impl OsUserPathContext {
         for candidate in protected {
             let path = fs::canonicalize(candidate)?;
             ensure!(path != Path::new("/"), "invalid protected root");
-            let files = chain(&root, &path)?;
-            let identities = ids(&files)?;
+            let (files, identities) = chain(&root, &path)?;
             let m = files.last().unwrap().metadata()?;
             ensure!(
                 m.is_dir() || m.is_file(),
@@ -205,8 +214,10 @@ impl OsUserPathContext {
             startup_paths,
             cwd,
             home,
-            cwd_chain,
-            home_chain,
+            _cwd_chain: cwd_chain,
+            _home_chain: home_chain,
+            cwd_ids,
+            home_ids,
             protected: held,
             allowed_roots: Vec::new(),
             uid,
@@ -276,16 +287,16 @@ impl OsUserPathContext {
             "OS-user identity changed"
         );
         ensure!(
-            ids(&chain(&self.root, &self.cwd)?)? == ids(&self.cwd_chain)?,
+            chain(&self.root, &self.cwd)?.1 == self.cwd_ids,
             "cwd identity changed"
         );
         ensure!(
-            ids(&chain(&self.root, &self.home)?)? == ids(&self.home_chain)?,
+            chain(&self.root, &self.home)?.1 == self.home_ids,
             "home identity changed"
         );
         for x in &self.protected {
             ensure!(
-                ids(&chain(&self.root, &x.path)?)? == x.ids,
+                chain(&self.root, &x.path)?.1 == x.ids,
                 "protected identity changed"
             );
         }
@@ -327,8 +338,9 @@ impl OsUserPathContext {
                 "protected identity inventory exceeds bounds"
             );
             *count += 1;
-            out.insert(identity(file)?);
-            if file.metadata()?.is_dir() {
+            let meta = file.metadata()?;
+            out.insert((meta.dev(), meta.ino()));
+            if meta.is_dir() {
                 let dir = Dir::from_std_file(file.try_clone()?);
                 for entry in dir.entries()? {
                     let name = entry?.file_name();
@@ -428,7 +440,7 @@ impl OsUserPathContext {
                 match open_at(current, name) {
                     Ok(child) => {
                         let m = child.metadata()?;
-                        self.protect_id(identity(&child)?, entry && last, &children)?;
+                        self.protect_id((m.dev(), m.ino()), entry && last, &children)?;
                         if m.file_type().is_symlink() && !(nofollow_leaf && last) {
                             links += 1;
                             ensure!(links <= 40, "too many symbolic links");
@@ -481,7 +493,7 @@ impl OsUserPathContext {
             // any mutation source/target and avoid following replacement
             // symlinks. This is not a same-UID process sandbox.
             ensure!(
-                ids(&handles)? == ids(&chain(&self.root, &parent_path)?)?,
+                ids(&handles)? == chain(&self.root, &parent_path)?.1,
                 "resolved parent identity changed"
             );
             if let Some(f) = leaf.as_ref() {
@@ -521,16 +533,9 @@ impl OsUserPathContext {
         self.check_allowed(&resolved.effective)?;
         self.protect_path(&resolved.effective, resolved.guard.entry)?;
         let children = self.protected_children()?;
-        let named_parent = chain(&self.root, &resolved.parent_path)?;
-        ensure!(
-            ids(&named_parent)? == ids(&resolved.guard.handles)?,
-            "resolved parent identity changed"
-        );
-        let held = resolved
-            .guard
-            .handles
-            .last()
-            .context("missing held ancestor")?;
+        let (_named_parent, named_ids) = chain(&self.root, &resolved.parent_path)?;
+        let held_ids = ids(&resolved.guard.handles)?;
+        ensure!(named_ids == held_ids, "resolved parent identity changed");
         // Dir exposes the same fd identity as the retained no-follow handle.
         let actual = unsafe { libc::fcntl(resolved.parent.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if actual < 0 {
@@ -538,11 +543,11 @@ impl OsUserPathContext {
         }
         let actual = unsafe { File::from_raw_fd(actual) };
         ensure!(
-            identity(&actual)? == identity(held)?,
+            Some(identity(&actual)?) == held_ids.last().copied(),
             "parent capability identity changed"
         );
-        for f in &resolved.guard.handles {
-            self.protect_id(identity(f)?, false, &children)?;
+        for id in held_ids {
+            self.protect_id(id, false, &children)?;
         }
         Ok(children)
     }
@@ -587,11 +592,9 @@ impl OsUserPathContext {
         if let Some(f) = resolved.guard.leaf.as_ref() {
             let name = resolved.relative.file_name().context("missing leaf")?;
             let named = open_at(held, name)?;
-            ensure!(
-                identity(f)? == identity(&named)?,
-                "resolved entry identity changed"
-            );
-            self.protect_id(identity(&named)?, resolved.guard.entry, &children)?;
+            let named_id = identity(&named)?;
+            ensure!(identity(f)? == named_id, "resolved entry identity changed");
+            self.protect_id(named_id, resolved.guard.entry, &children)?;
         } else if resolved.guard.missing {
             let first = match resolved.relative.components().next() {
                 Some(Component::Normal(n)) => n,
@@ -834,6 +837,64 @@ impl OsUserPathContext {
 mod root_profile_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn native_chain_reopens_named_context_and_control_identities() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        ensure!(unsafe { libc::geteuid() } != 0, "ordinary account required");
+        let dir = std::env::temp_dir().join(format!("aic-chain-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let dir = dir.canonicalize()?;
+        let cwd = dir.join("cwd");
+        let home = dir.join("home");
+        let control = dir.join("control");
+        let work = dir.join("work");
+        for path in [&cwd, &home, &control, &work] {
+            fs::create_dir(path)?;
+        }
+        let candidate = work.join("candidate.txt");
+        fs::write(&candidate, b"ordinary")?;
+        let ctx = OsUserPathContext::new(&cwd, &home, &[control.clone()])?;
+        let resolved = ctx.resolve(&candidate, OsUserPathIntent::Target)?;
+        ctx.revalidate(&resolved)?;
+        for path in [&cwd, &home, &control] {
+            let retained = path.with_extension("retained");
+            fs::rename(path, &retained)?;
+            fs::create_dir(path)?;
+            assert!(
+                ctx.revalidate(&resolved).is_err(),
+                "replacement directory accepted"
+            );
+            fs::remove_dir(path)?;
+            symlink(&retained, path)?;
+            assert!(
+                ctx.revalidate(&resolved).is_err(),
+                "replacement symlink accepted"
+            );
+            fs::remove_file(path)?;
+            fs::rename(&retained, path)?;
+            ctx.revalidate(&resolved)?;
+        }
+        // The protected inventory is current, not cached from construction or
+        // the previous successful validation. This hardlink makes the exact
+        // previously ordinary inode protected.
+        let protected_alias = control.join("new-control");
+        fs::hard_link(&candidate, &protected_alias)?;
+        assert!(
+            ctx.revalidate(&resolved).is_err(),
+            "fresh control inode alias accepted"
+        );
+        fs::remove_file(protected_alias)?;
+        ctx.revalidate(&resolved)?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "disposable root fixture only; never run on a real user host"]

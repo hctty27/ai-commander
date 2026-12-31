@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable native stopped-upgrade proof using exact published v0.3.3/v0.4.3 bytes.
+"""Disposable native stopped-upgrade proof using exact published v0.3.3/v0.4.3/v0.5.0 bytes.
 Run as root on the Linux CI runner. No production pairing, service or socket.
 """
 import hashlib
@@ -20,6 +20,9 @@ OLD_IMAGES = {
     "v0.4.3": ("linux-agent-v0.4.3",
                  "642220a10ad4553a0ea67704909525092ef9b262d318bc3ff1a25b62a86c7477",
                  "a8cd1dbd31c67cc03c2f38c399d5ef52ca669ac347e40d6322b2e7716133a6d8"),
+    "v0.5.0": ("linux-agent-v0.5.0",
+                 "9a412a7ab47f2c2d4533b9f4b89eda163dda3f54c7856425fc49cb7d14c7240c",
+                 "84a0c98cec734997ad62140cf9a99422875945ce4f4150c82103bd18582615c3"),
 }
 version = sys.argv[2] if len(sys.argv) == 3 else "v0.3.3"
 tag, OLD_ARCHIVE, OLD_AGENT = OLD_IMAGES[version]
@@ -87,9 +90,23 @@ with tempfile.TemporaryDirectory(prefix="aic-historical-source-") as td:
     subprocess.run(["curl", "-fLSs", "--proto", "=https", "--proto-redir", "=https",
                     "--max-time", "120", "-o", str(archive), URL], check=True)
     assert digest(archive) == OLD_ARCHIVE
+    if version == "v0.5.0":
+        # Check the immutable publisher signature independently of digest pins.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
+        from build_release_channel import parse_release, pin
+        from release import PUBLISHER
+        signed = Path(td) / "official-release.json"
+        subprocess.run(["curl", "-fLSs", "--proto", "=https", "--proto-redir", "=https",
+                        "--max-time", "120", "-o", str(signed), URL.rsplit("/", 1)[0] + "/official-release.json"], check=True)
+        artifact = parse_release(signed.read_bytes(), PUBLISHER, version, ("linux",))["linux"]
+        assert artifact["archive"] == pin(archive.read_bytes())
+        assert artifact["agent"]["sha256"] == OLD_AGENT
+        print("PASS publisher-signed Linux v0.5.0 archive and Agent pins", flush=True)
     with tarfile.open(archive, "r:gz") as tf:
         old = tf.extractfile("agent").read()
     assert hashlib.sha256(old).hexdigest() == OLD_AGENT
+    if version == "v0.5.0":
+        assert artifact["agent"] == pin(old)
     with tempfile.TemporaryDirectory(prefix="aic-root-historical-", dir="/root") as root_lab:
         install_fixture(Path(root_lab), old, 0, 0, "linux-root", 4)
     account = pwd.getpwnam("nobody")
