@@ -233,6 +233,12 @@ impl Executor {
                 }
                 selected
             }
+            "get_file_info" if args["memoryMetadataV1"].as_bool() == Some(true) => {
+                let value = file_view::memory_probe(&view.dir, p)?;
+                let mut result = ok("Metadata-only memory verification");
+                result["structuredContent"] = value;
+                result
+            }
             "get_file_info" => ok(file_view::info(&view.dir, p)?),
             "list_directory" => {
                 let depth = match args.get("depth") {
@@ -1697,6 +1703,21 @@ mod tests {
             Ok(result)
         };
         let output = |v: &Value| v["content"][0]["text"].as_str().unwrap_or("").to_owned();
+        let probe = ok_result(
+            "get_file_info",
+            json!({"path":base.join("secondary/sentinel.txt"),"memoryMetadataV1":true}),
+        )?;
+        assert_eq!(probe["structuredContent"]["schema"], "memory_metadata_v1");
+        assert_eq!(probe["structuredContent"]["kind"], "file");
+        assert!(probe["structuredContent"].get("content").is_none());
+        let guarded = invoke(
+            "get_file_info",
+            json!({"path":base.join("protected/secret.txt"),"memoryMetadataV1":true}),
+        );
+        assert_eq!(
+            guarded["isError"], true,
+            "protected metadata not accessible"
+        );
         let sibling = base.join("secondary/sentinel.txt");
         let args = json!({"path":sibling});
         assert_eq!(

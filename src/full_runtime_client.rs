@@ -1345,6 +1345,10 @@ async fn run_session(
     }
     if family_advertised {
         request.headers_mut().insert(
+            "x-aic-memory-metadata",
+            HeaderValue::from_static("memory_metadata_v1"),
+        );
+        request.headers_mut().insert(
             RUNTIME_FAMILY_LEASE_HEADER,
             HeaderValue::from_static(RUNTIME_FAMILY_LEASE_VERSION),
         );
