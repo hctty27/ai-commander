@@ -778,6 +778,9 @@ else{
  Say 'Existing device name, local consent and authorization scope are retained. Exact compatible tray stops safely only after confirmation; no forced stop or automatic revocation.' '保留原设备名称、本机同意及授权范围。仅在确认后安全停止兼容托盘，不强制结束进程或自动撤销配对。'
  if($pairConsent){Say 'The relay confirmed revocation or local absence. Continuing approves a new owner pairing; no pairing is removed on unknown status.' '服务端已确认撤销或本机未配对。继续即同意重新配对；未知状态不会删除现有配对。'}
 }
+if($operation -ceq 'INSTALL' -or $pairConsent -or $operation -cin @('UPGRADE','RECOVER')){
+ Say 'The paired Cloud owner may share this device with members using the same ordinary Windows account permissions without another local prompt.' '配对账号所有者可共享设备；成员使用相同普通 Windows 账户权限，无需本机再次确认。'
+}
 if($mode -ceq 'tray'){
  if($operation -ceq 'INSTALL'){$reopen=ReopenShortcutPath;if(Test-Path -LiteralPath $reopen){ConfirmReopenShortcut $reopen}}
  Say 'The visible notification-area controller starts after this same account signs in (20-second delay), not before sign-in. No UAC/password/rights grant. Use tray Status/Exit.' '同一账户登录 Windows 后，托盘会在 20 秒延迟后自动启动（未登录时不会启动）。不要求 UAC/密码或新增权限；可从托盘查看状态或退出。'

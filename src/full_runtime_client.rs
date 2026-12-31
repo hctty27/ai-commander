@@ -74,8 +74,9 @@ use ai_commander_protocol::shared_file_transfer::{
     SharedTransferFrame, is_shared_transfer_binary, parse_shared_transfer_frame,
 };
 use ai_commander_protocol::shared_space::{
-    SHARED_SPACE_HEADER, SHARED_SPACE_VERSION, SharedConsentFrame, SharedFamilyBinding,
-    SharedRuntimeEnvelope, parse_shared_consent, parse_shared_runtime,
+    OWNER_MANAGED_SHARING_HEADER, OWNER_MANAGED_SHARING_VERSION, SHARED_SPACE_HEADER,
+    SHARED_SPACE_VERSION, SharedConsentFrame, SharedFamilyBinding, SharedRuntimeEnvelope,
+    parse_owner_managed_sharing_echo, parse_shared_consent, parse_shared_runtime,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -555,6 +556,26 @@ fn exact_capability(
         }
     }
 }
+fn negotiated_sharing_owner(
+    headers: &tokio_tungstenite::tungstenite::http::HeaderMap,
+    shared_negotiated: bool,
+) -> Result<Option<Uuid>> {
+    let mut values = headers.get_all(OWNER_MANAGED_SHARING_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        shared_negotiated && values.next().is_none(),
+        "unsolicited or duplicate owner-managed sharing echo"
+    );
+    let owner = value
+        .to_str()
+        .ok()
+        .and_then(parse_owner_managed_sharing_echo)
+        .context("invalid owner-managed sharing echo")?;
+    Ok(Some(owner))
+}
+
 fn transfer_local_ip(socket: &Socket) -> Option<IpAddr> {
     match socket.get_ref() {
         MaybeTlsStream::Plain(tcp) => tcp.local_addr().ok().map(|a| a.ip()),
@@ -1314,6 +1335,10 @@ async fn run_session(
             HeaderValue::from_static(SHARED_SPACE_VERSION),
         );
         request.headers_mut().insert(
+            OWNER_MANAGED_SHARING_HEADER,
+            HeaderValue::from_static(OWNER_MANAGED_SHARING_VERSION),
+        );
+        request.headers_mut().insert(
             SHARED_FILE_TRANSFER_HEADER,
             HeaderValue::from_static(SHARED_FILE_TRANSFER_VERSION),
         );
@@ -1439,8 +1464,13 @@ async fn run_session(
         !shared_negotiated || (family_negotiated && shared_client.is_some()),
         "unsolicited shared runtime capability"
     );
+    let owner_managed = negotiated_sharing_owner(response.headers(), shared_negotiated)?;
     if !shared_negotiated {
         shared_client = None;
+    } else if let Some(owner) = owner_managed {
+        // The ensuing full-runtime handshake independently verifies the
+        // exact device id and access grant before processing any Probe.
+        shared_client.as_mut().unwrap().negotiate_owner(owner)?;
     }
     if family_negotiated {
         families.start_supervisor()?;
@@ -2341,6 +2371,35 @@ mod lifecycle_tests {
         );
         assert!(probe_close_progress(Some(Ok(Message::Text("synthetic job".into())))).is_err());
         assert!(probe_close_progress(Some(Ok(Message::Binary(vec![1].into())))).is_err());
+    }
+
+    #[test]
+    fn owner_managed_sharing_echo_requires_shared_capability_and_single_owner() {
+        use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderValue};
+        let owner = Uuid::new_v4();
+        let mut headers = HeaderMap::new();
+        assert_eq!(negotiated_sharing_owner(&headers, true).unwrap(), None);
+        let echo = ai_commander_protocol::shared_space::owner_managed_sharing_echo(owner).unwrap();
+        headers.insert(
+            OWNER_MANAGED_SHARING_HEADER,
+            HeaderValue::from_str(&echo).unwrap(),
+        );
+        assert!(negotiated_sharing_owner(&headers, false).is_err());
+        assert_eq!(
+            negotiated_sharing_owner(&headers, true).unwrap(),
+            Some(owner)
+        );
+        headers.append(
+            OWNER_MANAGED_SHARING_HEADER,
+            HeaderValue::from_str(&echo).unwrap(),
+        );
+        assert!(negotiated_sharing_owner(&headers, true).is_err());
+        headers.remove(OWNER_MANAGED_SHARING_HEADER);
+        headers.insert(
+            OWNER_MANAGED_SHARING_HEADER,
+            HeaderValue::from_static("owner_managed_sharing_v1"),
+        );
+        assert!(negotiated_sharing_owner(&headers, true).is_err());
     }
 
     #[test]

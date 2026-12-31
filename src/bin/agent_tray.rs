@@ -2011,8 +2011,8 @@ mod gui {
                 choose(zh, "Re-pair this device?", "重新配对当前设备？"),
                 choose(
                     zh,
-                    "A new pairing code requires approval in your authenticated dashboard. Local consent remains unchanged.",
-                    "需要在已登录的管理页面批准新配对码。本机授权设置不变。",
+                    "Approve a new code in your dashboard. Its owner can share this device with members using this Windows account's file and command permissions, without another local prompt.",
+                    "在管理页面批准新配对码。设备所有者可将此设备共享给成员，无需再次本机确认；成员使用当前 Windows 账户的文件和命令权限。",
                 ),
                 choose(zh, "Re-pair", "重新配对"),
             ),

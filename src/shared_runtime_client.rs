@@ -23,6 +23,9 @@ pub(super) struct SharedNativeClient {
     pending_sync: Vec<SharedDeviceConsent>,
     sync_cursor: usize,
     local_blocked: bool,
+    // Set only from the exact authenticated WSS owner echo. This does
+    // not outlive the connection or replace the paired grant/receipt.
+    owner_managed: Option<Uuid>,
 }
 impl SharedNativeClient {
     pub(super) fn open(local: &ValidatedOsUserLaunch, paired: &OsUserPairRecord) -> Result<Self> {
@@ -62,7 +65,17 @@ impl SharedNativeClient {
             pending_sync,
             sync_cursor: 0,
             local_blocked: false,
+            owner_managed: None,
         })
+    }
+
+    pub(super) fn negotiate_owner(&mut self, owner: Uuid) -> Result<()> {
+        ensure!(
+            !owner.is_nil() && self.owner_managed.is_none(),
+            "invalid owner-managed sharing negotiation"
+        );
+        self.owner_managed = Some(owner);
+        Ok(())
     }
 
     pub(super) fn start(
@@ -176,8 +189,11 @@ impl SharedNativeClient {
             }
             SharedConsentFrame::Probe { request, expected } => {
                 ensure!(
-                    request.stamp == current,
-                    "shared consent request generation changed"
+                    request.stamp == current
+                        && self
+                            .owner_managed
+                            .is_none_or(|owner| owner == request.owner_account_id),
+                    "shared consent request owner or generation changed"
                 );
                 let request_id = request.request_id;
                 let decision = if self.local_blocked {
@@ -197,6 +213,17 @@ impl SharedNativeClient {
                     None
                 } else if self.declined.contains(&request.share_epoch) {
                     Some(SharedSpaceConsentDecision::Declined { request_id })
+                } else if let Some(owner) = self.owner_managed {
+                    // A valid current pairing has delegated sharing to its
+                    // authenticated Cloud owner. Keep the per-space native
+                    // receipt, persistence and epoch/revocation gates; only
+                    // the repeat local confirmation is removed.
+                    Some(
+                        self.state
+                            .approve_owner_managed(paired, owner, &request, |receipts| {
+                                self.mailbox.save_receipts(receipts)
+                            })?,
+                    )
                 } else {
                     if self
                         .pending
