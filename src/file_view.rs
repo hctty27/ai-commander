@@ -992,6 +992,29 @@ fn hidden_document_info_source(
     Ok(None)
 }
 
+/// Agent-advertised, metadata-only probe for personal device memory.
+/// Callers supply the already-authorized held directory capability. Never
+/// open/read contents, enumerate directories, execute scripts or follow
+/// a path outside that capability. A failed stat is not proof of deletion
+/// except the exact held leaf's explicit NotFound.
+pub(crate) fn memory_probe(dir: &Dir, p: &Path) -> Result<Value> {
+    let m = match dir.metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"schema":"memory_metadata_v1","state":"missing"}));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let modified = m.modified().ok().map(|t| {
+        let date = chrono::DateTime::<chrono::Utc>::from(t.into_std());
+        date.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    });
+    Ok(json!({"schema":"memory_metadata_v1","state":"present",
+        "kind": if m.is_dir() {"directory"} else if m.is_file() {"file"} else {"other"},
+        "size": if m.is_file() {Some(m.len())} else {None},
+        "modified":modified}))
+}
+
 pub(crate) fn info(dir: &Dir, p: &Path) -> Result<String> {
     // For ordinary non-link leaves, retain the existing metadata-only
     // path (including image/directory info). Follow an internal link only
@@ -1425,6 +1448,35 @@ mod ordinary_read_extension_tests {
                 ordinary_read_extension(path)
             );
         }
+    }
+
+    #[test]
+    fn personal_memory_probe_is_metadata_only_and_distinguishes_missing() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("aic-memory-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+            std::fs::write(root.join("sample.pdf"), b"synthetic, not a real PDF")?;
+            let one = memory_probe(&dir, Path::new("sample.pdf"))?;
+            assert_eq!(one["state"], "present");
+            assert_eq!(one["kind"], "file");
+            assert_eq!(one["size"], b"synthetic, not a real PDF".len());
+            assert!(one.get("content").is_none());
+            let folder = root.join("folder");
+            std::fs::create_dir(&folder)?;
+            assert_eq!(
+                memory_probe(&dir, Path::new("folder"))?["kind"],
+                "directory"
+            );
+            std::fs::remove_file(root.join("sample.pdf"))?;
+            assert_eq!(
+                memory_probe(&dir, Path::new("sample.pdf"))?["state"],
+                "missing"
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
     }
 
     #[cfg(target_os = "linux")]

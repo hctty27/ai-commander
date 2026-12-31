@@ -1351,6 +1351,10 @@ const LINUX_V050_AGENT_SHA256: &str =
 // and exact inner Agent digest; retain all historical source pins.
 const LINUX_V051_AGENT_SHA256: &str =
     "1c2222270373ee2b7ba6d113853e151c4dae539e1e3a2304e901744d7dde5e6a";
+// linux-agent-v0.5.2: publisher-signed manifest and archive independently
+// verified, including the inner executable size and SHA-256.
+const LINUX_V052_AGENT_SHA256: &str =
+    "bbb9f333bc52767f21e329b38d1c87c486436710901dca830672e38f886902f4";
 const OS_PAIR_FILE: &str = "os-user-pair.json";
 
 fn known_os_user_upgrade_source(sha: &str) -> bool {
@@ -1376,6 +1380,7 @@ fn known_os_user_upgrade_source(sha: &str) -> bool {
             | LINUX_V043_AGENT_SHA256
             | LINUX_V050_AGENT_SHA256
             | LINUX_V051_AGENT_SHA256
+            | LINUX_V052_AGENT_SHA256
     )
 }
 
@@ -1981,10 +1986,19 @@ mod tests {
             LINUX_V041_AGENT_SHA256,
             LINUX_V042_AGENT_SHA256,
             LINUX_V043_AGENT_SHA256,
+            LINUX_V050_AGENT_SHA256,
+            LINUX_V051_AGENT_SHA256,
+            LINUX_V052_AGENT_SHA256,
         ] {
             assert!(known_os_user_upgrade_source(pin));
         }
         assert!(!known_os_user_upgrade_source(&"a".repeat(64)));
+        assert!(known_os_user_upgrade_source(
+            "bbb9f333bc52767f21e329b38d1c87c486436710901dca830672e38f886902f4"
+        ));
+        assert!(!known_os_user_upgrade_source(
+            "bbb9f333bc52767f21e329b38d1c87c486436710901dca830672e38f886902f5"
+        ));
         assert!(known_os_user_upgrade_source(
             "9ba7b362e2675203667e5f4d4a6ba6abed1071949c74ff0a1b2074e44296e639"
         ));
