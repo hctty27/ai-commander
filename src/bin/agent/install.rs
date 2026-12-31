@@ -1347,6 +1347,10 @@ const LINUX_V043_AGENT_SHA256: &str =
 // against the official released archive and manifest before admission.
 const LINUX_V050_AGENT_SHA256: &str =
     "84a0c98cec734997ad62140cf9a99422875945ce4f4150c82103bd18582615c3";
+// linux-agent-v0.5.1: independently verified publisher-signed archive
+// and exact inner Agent digest; retain all historical source pins.
+const LINUX_V051_AGENT_SHA256: &str =
+    "1c2222270373ee2b7ba6d113853e151c4dae539e1e3a2304e901744d7dde5e6a";
 const OS_PAIR_FILE: &str = "os-user-pair.json";
 
 fn known_os_user_upgrade_source(sha: &str) -> bool {
@@ -1371,6 +1375,7 @@ fn known_os_user_upgrade_source(sha: &str) -> bool {
             | LINUX_V042_AGENT_SHA256
             | LINUX_V043_AGENT_SHA256
             | LINUX_V050_AGENT_SHA256
+            | LINUX_V051_AGENT_SHA256
     )
 }
 

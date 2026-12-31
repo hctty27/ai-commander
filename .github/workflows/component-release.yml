@@ -176,6 +176,14 @@ jobs:
           PYCODE
           )"
           { /usr/bin/time -v "$harness" file_transfer_kernel::tests::benchmark_native_binary_10_100_1024_mib --ignored --nocapture --test-threads=1; /usr/bin/time -v "$harness" file_transfer_direct::tests::benchmark_direct_10_100_1024_mib --ignored --nocapture --test-threads=1; /usr/bin/time -v "$harness" file_transfer_kernel::tests::actual_v2_binary_over_one_gib --ignored --nocapture --test-threads=1; /usr/bin/time -v "$harness" file_transfer_direct::tests::direct_extended_native_over_one_gib --ignored --nocapture --test-threads=1; } 2>&1 | tee "$RUNNER_TEMP/file-transfer-benchmark.txt"
+      - name: Verify exact prior signed Windows sharing Agent
+        if: matrix.component == 'windows-agent' && steps.transfer-bench-scope.outputs.run == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python .github/actions/windows-read-benchmark/prepare.py --version v0.5.1 --output "$RUNNER_TEMP/windows-sharing-prior"
       - name: Actual Windows ordinary-account release binary transfer and direct TLS benchmarks (10/100/1024 MiB)
         if: matrix.component == 'windows-agent' && steps.transfer-bench-scope.outputs.run == 'true'
         shell: powershell
@@ -188,7 +196,7 @@ jobs:
           ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -TransferHarness $harness[0] -TransferBenchmark | Tee-Object -FilePath "$env:RUNNER_TEMP/file-transfer-benchmark.txt"
           python -B tests/file_transfer_runtime.py target/release/agent.exe --generate-tls --tls-dir "$env:RUNNER_TEMP/shared-release-tls"
           if ($LASTEXITCODE) { throw 'release-profile shared TLS fixture generation failed' }
-          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -TransferHarness $harness[0] -FileTransferTls "$env:RUNNER_TEMP/shared-release-tls" -SharedSpaceProof -SharedSpaceOnly | Tee-Object -FilePath "$env:RUNNER_TEMP/file-transfer-benchmark.txt" -Append
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/release/agent.exe -TransferHarness $harness[0] -FileTransferTls "$env:RUNNER_TEMP/shared-release-tls" -SharedSpaceProof -SharedSpaceOnly -OldSharedAgent "$env:RUNNER_TEMP/windows-sharing-prior/agent.exe" | Tee-Object -FilePath "$env:RUNNER_TEMP/file-transfer-benchmark.txt" -Append
       - uses: actions/upload-artifact@v4
         if: steps.transfer-bench-scope.outputs.run == 'true'
         with:

@@ -139,26 +139,38 @@ def shared_session(handler, proof, stamp):
         proof.family_held.append(handle)
         return handle
 
+    managed = proof.scenario == "shared-space-owner-managed"
     def approve(owner, label):
+        epoch = new_id()
         request = dict(
-            request_id=new_id(), owner_account_id=owner, space_id=new_id(),
-            space_name=label, share_epoch=new_id(), stamp=stamp
+            request_id=epoch if managed else new_id(), owner_account_id=owner, space_id=new_id(),
+            space_name=label, share_epoch=epoch, stamp=stamp
         )
         probe = dict(type="shared_consent_probe_v1", request=request, expected=None)
         handler.send(probe)
-        assert handler.recv_json() == dict(
-            type="shared_consent_status_v1", request_id=request["request_id"], decision=None
-        )
-        run_tray_fixture(proof, request["space_id"], request["share_epoch"], "approve")
-        until = time.monotonic() + 10
-        while True:
-            handler.send(probe)
+        if managed:
             status = handler.recv_json()
             assert status["type"] == "shared_consent_status_v1" and status["request_id"] == request["request_id"]
-            if status["decision"] is not None:
-                break
-            assert time.monotonic() < until, "native approval did not become ready"
-            time.sleep(.05)
+            assert status["decision"] is not None, "owner-managed sharing must not wait for local approval"
+            prefix=proof.root/"install"
+            assert not (prefix/"shared-space-pending.json").exists(), "native Agent published a repeat prompt"
+            assert not (prefix/"shared-space-decision.json").exists(), "native Agent required local approval"
+            saved=json.loads((prefix/"shared-space-receipts.json").read_bytes())["receipts"]
+            assert any(row["consent"]==status["decision"]["consent"] for row in saved)
+        else:
+            assert handler.recv_json() == dict(
+                type="shared_consent_status_v1", request_id=request["request_id"], decision=None
+            )
+            run_tray_fixture(proof, request["space_id"], request["share_epoch"], "approve")
+            until = time.monotonic() + 10
+            while True:
+                handler.send(probe)
+                status = handler.recv_json()
+                assert status["type"] == "shared_consent_status_v1" and status["request_id"] == request["request_id"]
+                if status["decision"] is not None:
+                    break
+                assert time.monotonic() < until, "native approval did not become ready"
+                time.sleep(.05)
         approved = status["decision"]
         assert approved["type"] == "shared_space_consent_approved_v1"
         assert approved["request_id"] == request["request_id"]
@@ -197,7 +209,7 @@ def shared_session(handler, proof, stamp):
         handler.send_frame(8,struct.pack("!H",4002))
         return
 
-    owner_account = new_id()
+    owner_account = proof.owner_managed_owner if managed else new_id()
     owner = open_family(authority(owner_account))
     if proof.scenario in ("shared-space-legacy-cloud", "shared-space-corrupt-local"):
         result = call(owner, "read_file", {"path": str(proof.root / "cwd" / "sentinel.txt")})
@@ -220,6 +232,27 @@ def shared_session(handler, proof, stamp):
     assert "PERSONAL SENTINEL" in json.dumps(result)
     a_process = process(a)
     b_process = process(b)
+    if managed:
+        # Revocation of one exact member must leave independent owner and
+        # share processes alone. Then revoke both exact space receipts via
+        # the Cloud acknowledgement path, without local prompts.
+        member_epoch = a["shared"]["member_epoch"]
+        revocation = dict(type="shared_consent_revoke_member_v1",
+            consent=share_a, stamp=stamp, account_id=member_a["account_id"], member_epoch=member_epoch)
+        handler.send(revocation)
+        assert handler.recv_json() == dict(revocation,type="shared_consent_member_revoked_v1")
+        assert a_process.stopped() and b_process.alive() and owner_process.alive()
+        open_family(member_a,share_a,reject=True)
+        for consent in (share_a, share_b):
+            handler.send(dict(type="shared_consent_revoke_v1",consent=consent,stamp=stamp))
+            assert handler.recv_json()==dict(type="shared_consent_revoked_v1",consent=consent)
+        assert b_process.stopped() and owner_process.alive()
+        open_family(member_b,share_b,reject=True)
+        withdraw(owner)
+        assert owner_process.stopped()
+        proof.results.append("actual ordinary Windows owner-managed sharing: no repeat prompt and exact revocations")
+        handler.send_frame(8,struct.pack("!H",1000))
+        return
     if handoff:
         request_handoff(1,"busy")
         assert a_process.alive() and b_process.alive() and owner_process.alive()
@@ -276,6 +309,7 @@ def main():
     parser.add_argument("agent", type=pathlib.Path)
     parser.add_argument("--tls-dir", type=pathlib.Path, required=True)
     parser.add_argument("--harness", type=pathlib.Path, required=True)
+    parser.add_argument("--old-agent", type=pathlib.Path)
     args = parser.parse_args()
     assert os.name == "nt"
     binary = args.agent.resolve(strict=True)
@@ -302,8 +336,14 @@ def main():
             def run(command):
                 result = subprocess.run(list(map(str, command)), env=env, capture_output=True, text=True, timeout=120)
                 assert result.returncode == 0, (command[1], result.returncode, proof.errors)
+            initial = args.old_agent.resolve(strict=True) if args.old_agent else binary
+            if args.old_agent:
+                # Independently pinned, publisher-verified public Windows
+                # v0.5.0 from the signed-release staging step.
+                assert digest(initial.read_bytes())=="f6adbe1ca69dd2976cd270f789ab461f7bea125fef7261e8bcbd9413b2577300"
+                assert subprocess.check_output([str(initial),"version"],text=True,timeout=10).strip()=="AI Commander v0.5.0"
             run([
-                binary, "install", "--prefix", prefix, "--sha256", digest(binary.read_bytes()),
+                initial, "install", "--prefix", prefix, "--sha256", digest(initial.read_bytes()),
                 "--relay", proof.origin, "--root", cwd, "--name", "shared-windows-native",
                 "--access-mode", "os-user", "--confirm-os-user-access",
             ])
@@ -317,10 +357,22 @@ def main():
             assert not proof.errors and proof.pairs == 1 and proof.sockets == 1
             assert pair.read_bytes() == original and {p.name for p in prefix.iterdir()} == original_names
             check(True, "old Cloud on fresh native created no shared mailbox or receipt")
+            if args.old_agent:
+                run([binary,"upgrade","--prefix",prefix,"--sha256",digest(binary.read_bytes()),
+                     "--from-sha256",digest(initial.read_bytes())])
+                assert pair.read_bytes()==original and proof.pairs==1 and digest(agent.read_bytes())==digest(binary.read_bytes())
+                check(True,"actual signed Windows v0.5.0 stopped upgrade retains original native pairing")
+            proof.scenario = "shared-space-owner-managed"
+            proof.owner_managed_owner = new_id()
+            run([agent,"remote","--run-os-user","--prefix",prefix])
+            assert not proof.errors and proof.pairs==1 and proof.sockets==2 and pair.read_bytes()==original
+            expected="actual ordinary Windows owner-managed sharing: no repeat prompt and exact revocations"
+            check(expected in proof.results,expected)
+            assert not (prefix/"shared-space-pending.json").exists() and not (prefix/"shared-space-decision.json").exists()
             proof.scenario = "shared-space"
             run([agent, "remote", "--run-os-user", "--prefix", prefix])
             assert not proof.errors, proof.errors
-            assert pair.read_bytes() == original and proof.pairs == 1 and proof.sockets == 2
+            assert pair.read_bytes() == original and proof.pairs == 1 and proof.sockets == 3
             expected = "actual ordinary Windows native tray API + delegated WSS file/process, exact renew/withdraw and local revoke"
             check(expected in proof.results, expected)
             state = json.loads((prefix / "shared-space-withdrawals.json").read_bytes())
@@ -332,7 +384,7 @@ def main():
             # first exact IdleClosed; the second synthetic peer stops it.
             run([agent,"remote","--resume-os-user","--prefix",prefix])
             assert not proof.errors,proof.errors
-            assert proof.pairs==1 and proof.sockets==4 and pair.read_bytes()==original
+            assert proof.pairs==1 and proof.sockets==5 and pair.read_bytes()==original
             for expected in (
                 "actual Windows shared idle handoff refuses active process and pending consent, then closes cleanly",
                 "actual Windows shared idle handoff reconnect retains exact receipt and denies withdrawn share",
@@ -341,7 +393,7 @@ def main():
             proof.scenario = "shared-space-legacy-cloud"
             run([agent, "remote", "--run-os-user", "--prefix", prefix])
             assert not proof.errors, proof.errors
-            assert proof.pairs == 1 and proof.sockets == 5 and pair.read_bytes() == original
+            assert proof.pairs == 1 and proof.sockets == 6 and pair.read_bytes() == original
             check("valid native state advertises but old Cloud without shared echo retains owner use" in proof.results,
                   "valid native state advertises but old Cloud without shared echo retains owner use")
 
@@ -356,7 +408,7 @@ def main():
                 proof.scenario = "shared-space-corrupt-local"
                 run([agent, "remote", "--run-os-user", "--prefix", prefix])
                 assert not proof.errors, proof.errors
-                assert proof.pairs == 1 and proof.sockets == 6 and pair.read_bytes() == original
+                assert proof.pairs == 1 and proof.sockets == 7 and pair.read_bytes() == original
                 assert receipt.read_bytes() == bad
                 check("corrupt private shared state never advertises; owner use retained" in proof.results,
                       "corrupt private shared state never advertises; owner use retained")

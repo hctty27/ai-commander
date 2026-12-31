@@ -167,6 +167,13 @@ jobs:
         run: |
           set -euo pipefail
           python -B tests/file_transfer_runtime.py target/debug/agent.exe --generate-tls --tls-dir "$RUNNER_TEMP/transfer-tls"
+      - name: Verify exact prior signed Windows sharing Agent
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python .github/actions/windows-read-benchmark/prepare.py --version v0.5.1 --output "$RUNNER_TEMP/windows-sharing-prior"
       - name: Actual ordinary Windows binary file transfer runtime
         shell: powershell
         run: |
@@ -175,7 +182,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'native transfer harness build failed' }
           $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ai_commander' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
           if ($harness.Count -ne 1) { throw 'expected exact transfer harness' }
-          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls" -TransferHarness $harness[0] -SharedSpaceProof
+          ./tests/windows_local_stdio_native_standard_account.ps1 -Agent target/debug/agent.exe -FileTransferTls "$env:RUNNER_TEMP/transfer-tls" -TransferHarness $harness[0] -SharedSpaceProof -OldSharedAgent "$env:RUNNER_TEMP/windows-sharing-prior/agent.exe"
 
   ci-result:
     if: always()

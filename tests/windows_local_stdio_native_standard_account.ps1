@@ -1,10 +1,11 @@
-param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput,[string]$BaselineVersion="v0.3.10",[string]$CandidateVersion="v0.3.11",[string]$FileTransferTls,[string]$TransferHarness,[switch]$TransferBenchmark,[switch]$SharedSpaceProof,[switch]$SharedSpaceOnly)
+param([Parameter(Mandatory=$true)][string]$Agent,[string]$Baseline,[string]$BenchmarkOutput,[string]$BaselineVersion="v0.3.10",[string]$CandidateVersion="v0.3.11",[string]$FileTransferTls,[string]$TransferHarness,[switch]$TransferBenchmark,[switch]$SharedSpaceProof,[switch]$SharedSpaceOnly,[string]$OldSharedAgent)
 $ErrorActionPreference='Stop'
 if (-not $env:GITHUB_ACTIONS -or -not $env:RUNNER_TEMP) { throw 'CI runner required' }
 if ($Baseline -and ($FileTransferTls -or $TransferHarness -or $TransferBenchmark)) { throw 'fixture proof modes are mutually exclusive' }
 if ($TransferBenchmark -and -not $TransferHarness) { throw 'transfer benchmark harness required' }
 if ($SharedSpaceProof -and (-not $FileTransferTls -or -not $TransferHarness -or $TransferBenchmark -or $Baseline)) { throw 'shared WSS fixture requires native Agent, TLS and exact native harness' }
 if ($SharedSpaceOnly -and -not $SharedSpaceProof) { throw 'shared-only mode requires the actual shared WSS proof' }
+if ($OldSharedAgent -and -not $SharedSpaceProof) { throw 'old shared Agent fixture requires native WSS proof' }
 $nonce=[Guid]::NewGuid().ToString('N')
 $fixture=Join-Path "$env:SystemDrive\" ("aic-native-local-"+$nonce)
 $userName="aic"+$nonce.Substring(0,12)
@@ -56,6 +57,10 @@ try {
     }
     if ($SharedSpaceProof) {
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath 'tests/windows_shared_space_runtime.py') -Destination (Join-Path $tests 'windows_shared_space_runtime.py')
+        if ($OldSharedAgent) {
+            if ((Get-FileHash -LiteralPath $OldSharedAgent -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'f6adbe1ca69dd2976cd270f789ab461f7bea125fef7261e8bcbd9413b2577300') { throw 'signed prior Windows Agent pin mismatch' }
+            Copy-Item -LiteralPath (Resolve-Path -LiteralPath $OldSharedAgent) -Destination (Join-Path $target 'old-shared-agent.exe')
+        }
         [IO.File]::WriteAllText((Join-Path $fixture 'shared-space-proof-mode'),'isolated ordinary native WSS proof')
         if ($SharedSpaceOnly) { [IO.File]::WriteAllText((Join-Path $fixture 'shared-space-only'),'production-profile shared WSS proof') }
     }
@@ -155,7 +160,10 @@ try {
     } elseif (Test-Path -LiteralPath (Join-Path $lab 'file-transfer-mode')) {
         if (Test-Path -LiteralPath (Join-Path $lab 'shared-space-proof-mode')) {
             $env:NO_PROXY='127.0.0.1'
-            & $python -I -B (Join-Path $lab 'tests\windows_shared_space_runtime.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'transfer-tls') --harness (Join-Path $lab 'target\debug\file-transfer-tests.exe')
+            $oldShared=@()
+            $oldSharedPath=Join-Path $lab 'target\debug\old-shared-agent.exe'
+            if (Test-Path -LiteralPath $oldSharedPath) {$oldShared=@('--old-agent',$oldSharedPath)}
+            & $python -I -B (Join-Path $lab 'tests\windows_shared_space_runtime.py') (Join-Path $lab 'target\debug\agent.exe') --tls-dir (Join-Path $lab 'transfer-tls') --harness (Join-Path $lab 'target\debug\file-transfer-tests.exe') @oldShared
             if ($LASTEXITCODE -ne 0) { throw 'actual ordinary-account shared WSS fixture returned failure' }
         }
 
@@ -250,6 +258,8 @@ try {
         if ($FileTransferTls -and -not $SharedSpaceOnly -and (-not ($lines -contains 'PASS actual installed ordinary-account binary file transfer proof') -or -not ($lines -contains 'PASS original pairing retained, exact legacy and v2 native TLS sessions') -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases'))) { throw 'incomplete native file transfer assertions' }
         if ($TransferHarness -and -not $SharedSpaceOnly -and -not ($lines -contains 'PASS actual ordinary-account file transfer kernel and TLS direct tests')) {throw 'missing ordinary-user native direct proof'}
         if ($SharedSpaceProof -and (-not ($lines -contains 'PASS actual ordinary Windows native tray API + delegated WSS file/process, exact renew/withdraw and local revoke') -or -not ($lines -contains 'PASS actual Windows local tombstone retained after exact Cloud poll acknowledgement') -or -not ($lines -contains 'PASS actual Windows shared idle handoff refuses active process and pending consent, then closes cleanly') -or -not ($lines -contains 'PASS actual Windows shared idle handoff reconnect retains exact receipt and denies withdrawn share') -or -not ($lines -contains 'PASS old Cloud on fresh native created no shared mailbox or receipt')-or -not ($lines -contains 'PASS valid native state advertises but old Cloud without shared echo retains owner use') -or -not ($lines -contains 'PASS corrupt private shared state never advertises; owner use retained'))) { throw 'missing actual ordinary Windows shared WSS proof' }
+        if ($SharedSpaceProof -and -not ($lines -contains 'PASS actual ordinary Windows owner-managed sharing: no repeat prompt and exact revocations')) { throw 'missing owner-managed no-prompt Windows proof' }
+        if ($OldSharedAgent -and -not ($lines -contains 'PASS actual signed Windows v0.5.0 stopped upgrade retains original native pairing')) { throw 'missing signed old Windows pairing upgrade proof' }
         if ($SharedSpaceOnly -and -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases')) { throw 'incomplete release shared scratch cleanup' }
         if ($TransferBenchmark -and -not ($lines -contains 'PASS actual ordinary-account release file transfer benchmarks')) {throw 'missing ordinary-user release transfer benchmark'}
     } elseif (@($lines | Where-Object { $_ -like 'PASS *' }).Count -ne 26 -or -not ($lines -contains 'PASS exact ordinary-owned scratch empty after all EOF cases') -or -not ($lines -contains 'PASS native local profile synthetic control files removed')) { throw 'incomplete real stdio assertions' }

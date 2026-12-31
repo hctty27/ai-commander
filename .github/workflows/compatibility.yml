@@ -750,6 +750,8 @@ jobs:
         run: sudo python3 -u tests/linux_stopped_upgrade_v033.py target/debug/agent v0.4.3
       - name: Native stopped upgrade from exact publisher-signed Linux v0.5.0
         run: sudo python3 -u tests/linux_stopped_upgrade_v033.py target/debug/agent v0.5.0
+      - name: Native stopped upgrade with exact prior Linux v0.5.1 pair retained
+        run: sudo python3 -u tests/linux_stopped_upgrade_v033.py target/debug/agent v0.5.1
 
   upgrade-windows:
     defaults:
