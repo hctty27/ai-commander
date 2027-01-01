@@ -1,1 +1,39 @@
-<resources><string name="app_name">AI Commander</string><string name="accessibility_description">Remote UI control only during an explicitly started local session. The service reads visible app controls and performs taps, swipes and text input. Stop access anytime from the notification or app.</string></resources>
+<resources>
+    <string name="app_name">AI Commander</string>
+    <string name="accessibility_description">Remote UI control only during an explicitly started local session. The service reads visible app controls and performs taps, swipes and text input. Stop access anytime from the notification or app.</string>
+    <string name="paired_with">Paired with %1$s</string>
+    <string name="preview">Android Agent · Preview</string>
+    <string name="remote_default">Remote access is off by default. You must start each session here. Stop it from the ongoing notification at any time.</string>
+    <string name="accessibility_settings">Accessibility settings</string>
+    <string name="notification_permission">Allow session notification</string>
+    <string name="origin">Cloud HTTPS origin</string>
+    <string name="pair_trust">Pair only with a Cloud server you trust. Your AI may see visible app content and act while remote access is enabled.</string>
+    <string name="generate_code">Generate pairing code</string>
+    <string name="enter_code">Enter this code in your Cloud account</string>
+    <string name="cancel">Cancel</string>
+    <string name="start_control">Start remote control</string>
+    <string name="stop_control">Stop remote control</string>
+    <string name="forget_pair">Forget pairing</string>
+    <string name="safety">No local screen recording, password capture, root, shell or file access. Some apps and device system screens may block control. Keep payment and verification steps under your own control.</string>
+    <string name="consent_title">Allow remote control?</string>
+    <string name="consent_body">The selected Cloud account will be able to view and control supported foreground apps until you stop the session. Do not expose private accounts or payment screens.</string>
+    <string name="consent_check">I authorize this session</string>
+    <string name="start">Start</string>
+    <string name="state_disabled">Accessibility disabled</string>
+    <string name="state_ready">Ready — remote access stopped</string>
+    <string name="state_connecting">Connecting…</string>
+    <string name="state_connected">Connected — remote access active</string>
+    <string name="state_retry">Disconnected — reconnecting</string>
+    <string name="pair_cancelled">Pairing cancelled</string>
+    <string name="pair_forget">Local credentials removed. Revoke the device in Cloud as well.</string>
+    <string name="invalid_origin">Enter a valid HTTPS origin</string>
+    <string name="pair_request">Requesting pairing…</string>
+    <string name="pair_wait">Waiting for approval in Cloud</string>
+    <string name="pair_verify">Verifying Cloud authorization…</string>
+    <string name="pair_complete">Paired. Remote control remains off.</string>
+    <string name="pair_fail">Pairing failed or expired. Check the Cloud version and try again.</string>
+    <string name="notification_title">AI Commander remote access</string>
+    <string name="notification_message">Your AI can see and interact with supported apps. Tap Stop to disconnect.</string>
+    <string name="notification_stop">Stop</string>
+    <string name="notification_channel">Remote control</string>
+</resources>
