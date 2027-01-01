@@ -1,0 +1,1 @@
+<resources><string name="app_name">AI Commander</string><string name="accessibility_description">Remote UI control only during an explicitly started local session. The service reads visible app controls and performs taps, swipes and text input. Stop access anytime from the notification or app.</string></resources>
