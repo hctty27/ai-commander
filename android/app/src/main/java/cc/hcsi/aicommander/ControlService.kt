@@ -35,6 +35,7 @@ class ControlService : AccessibilityService() {
     private var epoch = ""
     private var revisionCounter = 0L
     private var cancelRequested = false
+    private var connected: () -> Boolean = { false }
     private val guard = ReplayGuard()
     private val notificationId = 12
     private val screenOff = object : BroadcastReceiver() {
@@ -61,8 +62,9 @@ class ControlService : AccessibilityService() {
                     epoch = UUID.randomUUID().toString()
                     state.value = "Connecting…"
                     try {
-                        RelayClient().run(record,guard,{ state.value = "Connected — remote access active"; wait = 1000L }) { tool,args ->
-                            if (!enabled || !unlocked()) Wire.error("LOCAL_ACCESS_STOPPED") else handle(tool,args)
+                        RelayClient().run(record,guard,{ state.value = "Connected — remote access active"; wait = 1000L }) { tool,args,link ->
+                            connected = link
+                            if (!enabled || !unlocked() || !connected()) Wire.error("LOCAL_ACCESS_STOPPED") else handle(tool,args)
                         }
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { state.value = "Disconnected — reconnecting" }
@@ -109,7 +111,7 @@ class ControlService : AccessibilityService() {
         fun close() { nodes.values.forEach { if (it !== root) it.recycle() }; root.recycle() }
     }
     private fun tree(): Tree {
-        check(enabled && unlocked()) { "LOCAL_ACCESS_STOPPED" }
+        check(enabled && unlocked() && connected()) { "LOCAL_ACCESS_STOPPED" }
         val root = rootInActiveWindow ?: error("NO_ACTIVE_WINDOW")
         val pkg = root.packageName?.toString().orEmpty()
         if (!permitted(pkg)) { root.recycle(); error("PROTECTED_WINDOW") }
@@ -184,7 +186,7 @@ class ControlService : AccessibilityService() {
             // Reject stale screenshot if the active window changed while the capture was in flight.
             val check = tree()
             try {
-                if (check.revision != current.revision || !enabled || !unlocked()) return Wire.error("PAGE_CHANGED")
+                if (check.revision != current.revision || !enabled || !unlocked() || !connected()) return Wire.error("PAGE_CHANGED")
             } finally { check.close() }
             val image = pic.optString("data")
             if (image.isEmpty()) return Wire.text(result.put("screenshotError",pic.optString("error")))
@@ -208,7 +210,7 @@ class ControlService : AccessibilityService() {
     private suspend fun action(args: JSONObject, expected: String): JSONObject {
         val tree = tree()
         try {
-            if (tree.revision != expected || !enabled || !unlocked() || cancelRequested) return JSONObject().put("error","PAGE_CHANGED_OR_CANCELLED")
+            if (tree.revision != expected || !enabled || !unlocked() || !connected() || cancelRequested) return JSONObject().put("error","PAGE_CHANGED_OR_CANCELLED")
             val node = tree.nodes[args.optString("nodeId")]
             val name = args.getString("action")
             val ok = when(name) {
@@ -219,6 +221,10 @@ class ControlService : AccessibilityService() {
                         Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,args.getString("text")) })
                 "tap", "swipe" -> {
                     val x = args.getInt("x"); val y = args.getInt("y")
+                    val x2 = if(name=="tap") x else args.getInt("x2")
+                    val y2 = if(name=="tap") y else args.getInt("y2")
+                    val safe = Rect().also(tree.root::getBoundsInScreen)
+                    if (!safe.contains(x,y) || !safe.contains(x2,y2)) return JSONObject().put("error","OUTSIDE_APP_WINDOW")
                     withTimeoutOrNull(2500) { gesture(x,y,if(name=="tap") x else args.getInt("x2"),if(name=="tap") y else args.getInt("y2"),if(name=="tap") 60 else args.optLong("durationMs",400)) } ?: false
                 }
                 "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -249,7 +255,7 @@ class ControlService : AccessibilityService() {
                     val results = JSONArray()
                     val revision = args.getString("revision")
                     for(i in 0 until steps.length()) {
-                        if (!enabled || !unlocked() || cancelRequested) break
+                        if (!enabled || !unlocked() || !connected() || cancelRequested) break
                         val result = action(steps.getJSONObject(i),revision)
                         results.put(result)
                         if (result.optBoolean("success") != true) break
@@ -257,7 +263,7 @@ class ControlService : AccessibilityService() {
                     }
                     Wire.text(JSONObject().put("results",results).put("completed",results.length()==steps.length() && results.optJSONObject(results.length()-1)?.optBoolean("success")==true))
                 }
-                "android_cancel" -> { cancelRequested = true; Wire.text(JSONObject().put("cancelled",true)) }
+                "android_cancel" -> { cancelRequested = true; Wire.text(JSONObject().put("cancelRequested",true).put("note","A gesture already dispatched may finish; stop locally for immediate session disconnection.")) }
                 "android_status" -> Wire.text(JSONObject().put("active",enabled).put("unlocked",unlocked()).put("capabilities",JSONArray(Wire.tools.toList())))
                 else -> Wire.error("UNSUPPORTED_TOOL")
             }
