@@ -645,6 +645,33 @@ mod tests {
     }
 
     #[test]
+    fn android_contract_is_distinct_from_desktop_contract() {
+        let desktop = fixture();
+        let android: Vec<FullRuntimeFrame> = desktop
+            .iter()
+            .map(|frame| {
+                let mut v = serde_json::to_value(frame).unwrap();
+                v["access_grant"]["mode"] = json!("android_accessibility_v1");
+                let mismatch: FullRuntimeFrame = serde_json::from_value(v.clone()).unwrap();
+                assert!(!mismatch.valid());
+                v["execution_contract"] = json!("android_accessibility_v1");
+                let correct: FullRuntimeFrame = serde_json::from_value(v).unwrap();
+                assert!(correct.valid());
+                correct
+            })
+            .collect();
+        assert_eq!(
+            FullRuntimeContract::for_access_mode(AccessMode::AndroidAccessibilityV1),
+            FullRuntimeContract::AndroidAccessibilityV1
+        );
+        let stamp = full_transcript(&desktop).completed_stamp().unwrap();
+        assert_eq!(
+            full_transcript(&android).check_job(&job(&stamp)),
+            Err(FullRuntimeWireError::InvalidJob)
+        );
+    }
+
+    #[test]
     fn transcript_requires_every_phase_and_exact_fresh_binding() {
         let frames = fixture();
         assert!(FullRuntimeTranscript::begin(&frames[1]).is_err());
