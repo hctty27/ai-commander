@@ -60,10 +60,16 @@ class ScreenLifecycleTest {
                 .put("epoch",1).put("client_id_digest","a".repeat(64)))
         try {
             waitUntil { status().getBoolean("unlocked") }
+            // Acquire while unlocked before shortening the device-wide timeout.
+            // Otherwise reducing it against stale last-user-activity immediately sleeps.
+            shell("input keyevent 224")
+            main { service.start(fake,true) }
+            val startStatus = status()
+            Log.i("AIC-LifecycleTest","Immediately after start=$startStatus")
+            assertTrue("Session not authorized: $startStatus", startStatus.getBoolean("authorizedSession"))
+            assertTrue("Dim lock unavailable: $startStatus", startStatus.getLong("keepAwakeRemainingMs")>0)
             shell("settings put global stay_on_while_plugged_in 0")
             shell("settings put system screen_off_timeout 1000")
-            main { service.start(fake,true) }
-            waitUntil { status().getBoolean("authorizedSession") && status().getLong("keepAwakeRemainingMs")>0 }
             SystemClock.sleep(6500)
             assertTrue("Bounded dim lock should prevent ordinary timeout",status().getBoolean("screenInteractive"))
             // Explicit power-button sleep wins over the app's dim lock.
