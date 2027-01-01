@@ -75,7 +75,7 @@ internal class RelayClient {
         val request = Request.Builder().url(origin.replaceFirst("https://","wss://") + "/agent")
             .header("Authorization","Bearer " + record.getString("device_token"))
             .header("x-aic-handshake",handshake).header("x-aic-platform","android")
-            .header("x-aic-release-version","0.1.0").build()
+            .header("x-aic-release-version","v"+BuildConfig.VERSION_NAME).build()
         val ws = client.newWebSocket(request, listener)
         try {
             withTimeout(8000) { listener.opened.await() }
